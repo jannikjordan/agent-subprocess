@@ -15,13 +15,13 @@ use crate::platform::{self, Platform};
 use crate::process::{
     Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment, run_child,
 };
-use crate::protocol::{InventoryFrame, RunFrame, RunResult, Writer};
+use crate::protocol::{InventoryFrame, RunEvent, RunFrame, RunResult, Writer};
 use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
     claude_session, codex_app_server, codex_run_launch, config_path, run_launch,
 };
 #[cfg(test)]
-use crate::reports::ReportSpec;
+use crate::reports::{Output as ReportOutput, ReportSpec};
 #[cfg(test)]
 use crate::schema_subset::{Schema, ValidationBudget, ValidationError};
 #[cfg(test)]
@@ -35,8 +35,24 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+#[cfg(test)]
+#[path = "../tests/conformance/run_producer_barrier.rs"]
+mod run_producer_barrier;
+
 const MAX_PROMPT_BYTES: usize = 1_048_576;
 pub(crate) const MAX_ANSWER_BYTES: usize = 4_194_304;
+
+pub(crate) fn check_answer_bytes(
+    bytes: usize,
+    remaining: usize,
+) -> std::result::Result<(), Failure> {
+    if bytes > remaining {
+        return Err(Failure::protocol(
+            "The CLI exceeded the 4 MiB answer limit.",
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 tokio::task_local! {
@@ -45,6 +61,13 @@ tokio::task_local! {
     static BEFORE_OUTPUT_VALIDATION: std::cell::RefCell<Option<ValidationHook>>;
     static OBSERVE_SCHEMA_EXIT: Arc<tokio::sync::Notify>;
     static OBSERVE_VALIDATION: Arc<ValidationObservation>;
+    static TEST_REPORT_REQUEST: TestReportRequest;
+}
+
+#[cfg(test)]
+struct TestReportRequest {
+    route: RunRoute,
+    spec: Box<RawValue>,
 }
 
 #[cfg(test)]
@@ -205,19 +228,6 @@ fn is_python_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
 }
 
-#[cfg(test)]
-struct ReportLaunch(ReportSpec);
-
-#[cfg(test)]
-impl ReportLaunch {
-    async fn guarded<T>(self, launch: impl std::future::Future<Output = T>) -> (ReportSpec, T) {
-        (
-            self.0,
-            crate::process::CHECK_RUN_ARGUMENTS.scope((), launch).await,
-        )
-    }
-}
-
 /// Prepare the report option after the base settings and before discovery.
 #[cfg(test)]
 fn prepare_report_launch(
@@ -226,7 +236,7 @@ fn prepare_report_launch(
     session: Session<'_>,
     reports: Option<&RawValue>,
     other_run_opt_in: bool,
-) -> std::result::Result<Option<ReportLaunch>, Failure> {
+) -> std::result::Result<Option<ReportSpec>, Failure> {
     let Some(reports) = reports else {
         return Ok(None);
     };
@@ -244,7 +254,7 @@ fn prepare_report_launch(
     }
     let spec = ReportSpec::read(reports.get().as_bytes())?;
     launch.add_reports(provider, &spec);
-    Ok(Some(ReportLaunch(spec)))
+    Ok(Some(spec))
 }
 
 /// State shared by a run's record handler.
@@ -424,8 +434,36 @@ fn validate_output(
 
 impl RunState<'_> {
     fn record(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
+        #[cfg(test)]
+        let event = self
+            .decoder
+            .decode_with_report_budget(record, MAX_ANSWER_BYTES - self.answer_bytes)?;
+        #[cfg(not(test))]
         let event = self.decoder.decode(record)?;
-        self.publish(event, true)
+        self.publish(event, true)?;
+        #[cfg(test)]
+        {
+            let record = self.decoder.take_report_record();
+            // The adapter accepted the original native bytes before editing
+            // its report state. Reassembled snapshots add no source bytes.
+            self.answer_bytes += record.original_answer_bytes;
+            self.publish_report_updates(record.events);
+        }
+        Ok(Reply::Nothing)
+    }
+
+    #[cfg(test)]
+    fn publish_report_updates(&self, updates: Vec<ReportOutput>) {
+        for update in updates {
+            let event = match update {
+                ReportOutput::Delta(text) => RunEvent::Plain(EventKind::AnswerDelta, Some(text)),
+                ReportOutput::Snapshot(text) => {
+                    RunEvent::Plain(EventKind::AnswerSnapshot, Some(text))
+                }
+                ReportOutput::Report(report) => RunEvent::Report(report),
+            };
+            self.writer.event(event);
+        }
     }
 
     #[cfg(test)]
@@ -464,26 +502,27 @@ impl RunState<'_> {
         &mut self,
         event: crate::providers::Decoded,
         visible: bool,
-    ) -> std::result::Result<Reply, Failure> {
+    ) -> std::result::Result<(), Failure> {
         let Some((kind, value)) = event else {
-            return Ok(Reply::Nothing);
+            return Ok(());
         };
         #[cfg(debug_assertions)]
         if kind == EventKind::Activity && crate::hooks::enabled(crate::hooks::PANIC_ON_ACTIVITY) {
             panic!("test hook: panic during a run");
         }
         if matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta) {
-            self.answer_bytes += value.len();
-            if self.answer_bytes > MAX_ANSWER_BYTES {
-                return Err(Failure::protocol(
-                    "The CLI exceeded the 4 MiB answer limit.",
-                ));
-            }
+            self.charge_answer(value.len())?;
         }
         if visible {
-            self.writer.event(kind, Some(value));
+            self.writer.event(RunEvent::Plain(kind, Some(value)));
         }
-        Ok(Reply::Nothing)
+        Ok(())
+    }
+
+    fn charge_answer(&mut self, bytes: usize) -> std::result::Result<(), Failure> {
+        check_answer_bytes(bytes, MAX_ANSWER_BYTES - self.answer_bytes)?;
+        self.answer_bytes += bytes;
+        Ok(())
     }
 }
 
@@ -545,18 +584,39 @@ async fn execute(
     #[cfg(test)]
     let (run, schema_operand) = {
         let mut run = run;
-        let operand = if let Some(schema) = schema {
-            let retention = match session {
+        let route = RunRoute {
+            provider: request.provider,
+            platform,
+            permission: _permissions,
+            retention: match session {
                 Session::Resume(_) => Retention::Resume,
                 Session::Persistent => Retention::Persistent,
                 Session::Ephemeral => Retention::Ephemeral,
-            };
-            let route = RunRoute {
-                provider: request.provider,
-                platform,
-                permission: _permissions,
-                retention,
-            };
+            },
+        };
+        // The wire cannot select this route before feature activation.
+        if let Ok(reports) = TEST_REPORT_REQUEST.try_with(|test| {
+            let executable = request.executable.as_deref().and_then(|argv| argv.first());
+            if test.route != route
+                || !executable.is_some_and(|path| Path::new(path) == evidence::schema_fake_cli())
+            {
+                return Err(Failure::new(
+                    "unsupported_setting",
+                    "This run route does not support task reports.",
+                ));
+            }
+            prepare_report_launch(
+                &mut run,
+                request.provider,
+                session,
+                Some(&test.spec),
+                schema.is_some(),
+            )
+        }) && let Some(spec) = reports?
+        {
+            state.decoder.enable_reports(spec);
+        }
+        let operand = if let Some(schema) = schema {
             if !evidence::supports_output_schema(route, request.executable.as_deref()) {
                 return Err(Failure::new(
                     "unsupported_setting",
@@ -623,7 +683,7 @@ async fn execute(
         command
     };
     let writer = state.writer;
-    let mut started = || writer.event(EventKind::Started, None);
+    let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
     let mut on_record = |record: &[u8]| {
         #[cfg(test)]
         if state.schema.is_some() {
@@ -811,10 +871,10 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         structured_output: None,
     };
     #[cfg(test)]
-    let schema_requested = request.output_schema.is_some();
+    let guarded = request.output_schema.is_some() || TEST_REPORT_REQUEST.try_with(|_| ()).is_ok();
     let execution = execute(&request, &mut state, stop, deadline);
     #[cfg(test)]
-    let outcome = if schema_requested {
+    let outcome = if guarded {
         crate::process::CHECK_RUN_ARGUMENTS
             .scope((), execution)
             .await
@@ -823,6 +883,11 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     };
     #[cfg(not(test))]
     let outcome = execution.await;
+    #[cfg(test)]
+    if outcome.is_err() {
+        let pending = state.decoder.interrupt_reports();
+        state.publish_report_updates(pending);
+    }
     RunOutcome {
         run_id: request.run_id,
         provider: request.provider,
@@ -1153,6 +1218,33 @@ mod schema_tests {
         budget: Duration,
         control: impl FnOnce(mpsc::Sender<Inbound>, std::path::PathBuf) -> F,
     ) -> Vec<u8> {
+        run_wire_with(
+            provider,
+            schema,
+            steps,
+            budget,
+            |sink| sink,
+            |input, root, mut output| async move {
+                let bytes = tokio::task::spawn_blocking(move || {
+                    let mut bytes = Vec::new();
+                    output.read_to_end(&mut bytes).unwrap();
+                    bytes
+                });
+                control(input, root).await;
+                bytes.await.unwrap()
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn run_wire_with<W: Write, F: Future<Output = Vec<u8>>>(
+        provider: Provider,
+        schema: Option<&str>,
+        steps: Vec<Value>,
+        budget: Duration,
+        wrap_sink: impl FnOnce(io::PipeWriter) -> W + Send + 'static,
+        control: impl FnOnce(mpsc::Sender<Inbound>, std::path::PathBuf, io::PipeReader) -> F,
+    ) -> Vec<u8> {
         let platform = platform::current().unwrap();
         let root = platform::TemporaryDirectory::new_unicode().unwrap();
         let cwd = root.path().join("workspace");
@@ -1174,7 +1266,7 @@ mod schema_tests {
                     "\n",
                     include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
                 ),
-                "  --json-schema",
+                "  --json-schema <value>\n  --append-system-prompt",
                 json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}),
             ),
         };
@@ -1203,16 +1295,11 @@ mod schema_tests {
             resume_session_id: None,
             output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),
         };
-        let (mut output, sink) = io::pipe().unwrap();
-        let bytes = tokio::task::spawn_blocking(move || {
-            let mut bytes = Vec::new();
-            output.read_to_end(&mut bytes).unwrap();
-            bytes
-        });
+        let (output, sink) = io::pipe().unwrap();
         crate::process::start_test_spawner();
         let (opened, input) = oneshot::channel();
         let serve = crate::serve(|identity, sender, _, _| {
-            let (writer, thread) = Writer::start_sink(identity, || sink)?;
+            let (writer, thread) = Writer::start_sink(identity, || wrap_sink(sink))?;
             let close = CloseWriter(writer.clone());
             sender.try_send(Inbound::Run(request)).expect("send run");
             assert!(opened.send(sender).is_ok());
@@ -1230,20 +1317,20 @@ mod schema_tests {
         let control = async {
             // Hold stdin open after the controller returns so EOF cannot decide the run.
             let input = input.await.unwrap();
-            control(input.clone(), root.path().to_path_buf()).await;
-            input
+            let bytes = control(input.clone(), root.path().to_path_buf(), output).await;
+            (input, bytes)
         };
         // The slow probe and filesystem bounds on Windows run under CI too.
-        let (code, _input) = tokio::time::timeout(Duration::from_secs(30), async {
+        let (code, (_input, bytes)) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(evidence::TEST_SCHEMA_ROUTES.scope(routes, serve), control)
         })
         .await
         .expect("run or controller stalled");
         assert_eq!(code, 0);
-        bytes.await.unwrap()
+        bytes
     }
 
-    fn terminal(wire: &[u8]) -> Value {
+    pub(super) fn terminal(wire: &[u8]) -> Value {
         let body = wire.strip_suffix(b"\n").expect("newline terminated frames");
         let mut frames = body.split(|byte| *byte == b'\n').map(|line| {
             assert!(line.len() < crate::protocol::MAX_CORE_FRAME);
@@ -1271,11 +1358,11 @@ mod schema_tests {
         assert!(result.get("structured_output").is_none());
     }
 
-    fn emit(event: Value) -> Value {
+    pub(super) fn emit(event: Value) -> Value {
         json!({"emit": event})
     }
 
-    fn codex_item(id: &str, phase: Option<&str>, text: &str) -> Value {
+    pub(super) fn codex_item(id: &str, phase: Option<&str>, text: &str) -> Value {
         let mut event = json!({"type":"item.completed","item":{
             "type":"agent_message","id":id,"text":text
         }});
@@ -1285,7 +1372,11 @@ mod schema_tests {
         event
     }
 
-    async fn wire(provider: Provider, schema: Option<&str>, steps: Vec<Value>) -> Vec<u8> {
+    pub(super) async fn wire(
+        provider: Provider,
+        schema: Option<&str>,
+        steps: Vec<Value>,
+    ) -> Vec<u8> {
         run_wire(provider, schema, steps, Duration::from_secs(18), |_, _| {
             ready(())
         })
@@ -2064,12 +2155,418 @@ mod schema_tests {
 
 #[cfg(test)]
 mod report_tests {
+    use super::run_producer_barrier::RunProducerBarrier;
+    use super::schema_tests::{codex_item, emit, run_wire_with, terminal, wire};
     use super::*;
+    use crate::protocol::Inbound;
     use crate::reports::Output;
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::sync::mpsc as thread_channel;
 
     const SPEC: &str = r#"{"reports":[{"name":"checked","fields":{"name":"string"}}]}"#;
     const MARKER: &str = r#"@@report {"name":"checked","fields":{"name":"café"}}"#;
     const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+    fn test_request(provider: Provider, spec: &str) -> TestReportRequest {
+        TestReportRequest {
+            route: RunRoute {
+                provider,
+                platform: platform::current().unwrap(),
+                permission: Permission::PromptOnly,
+                retention: Retention::Ephemeral,
+            },
+            spec: RawValue::from_string(spec.to_owned()).unwrap(),
+        }
+    }
+
+    fn all_frames(bytes: &[u8]) -> impl Iterator<Item = Value> {
+        bytes
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+    }
+
+    fn read_frame(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> Value {
+        let start = bytes.len();
+        assert_ne!(
+            reader.read_until(b'\n', bytes).unwrap(),
+            0,
+            "core stdout ended"
+        );
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        serde_json::from_slice(&bytes[start..]).unwrap()
+    }
+
+    const PRECISE_NUMBER: &str = "0.1234567890123456789012345678901234";
+
+    async fn report_barrier_wire(release: bool) -> Vec<u8> {
+        const RELEASE_FILE: &str = "allow-completion";
+        const PRECISE_SPEC: &str = r#"{"reports":[{"name":"checked","fields":{"name":"string"}},{"name":"precision","fields":{"number":"number"}}]}"#;
+        let precise_marker =
+            format!(r#"@@report {{"name":"precision","fields":{{"number":{PRECISE_NUMBER}}}}}"#);
+        TEST_REPORT_REQUEST
+            .scope(
+                test_request(Provider::Codex, PRECISE_SPEC),
+                run_wire_with(
+                    Provider::Codex,
+                    None,
+                    vec![
+                        emit(codex_item(
+                            "first",
+                            Some("commentary"),
+                            &format!("{MARKER}\n{precise_marker}\nWorking"),
+                        )),
+                        json!({"wait_for_file":RELEASE_FILE,"timeout_ms":if release {15000} else {2000}}),
+                        emit(codex_item("second", Some("final_answer"), "Answer")),
+                        emit(json!({"type":"turn.completed"})),
+                    ],
+                    Duration::from_secs(18),
+                    |sink| sink,
+                    move |_, root, output| async move {
+                        tokio::task::spawn_blocking(move || {
+                            let number: Value = serde_json::from_str(PRECISE_NUMBER).unwrap();
+                            let mut barrier = RunProducerBarrier::new(
+                                json!({"kind":"report","report":{
+                                    "name":"precision","fields":{"number":number}
+                                }}),
+                                root.join(RELEASE_FILE),
+                                release,
+                            );
+                            let mut reader = BufReader::new(output);
+                            let mut bytes = Vec::new();
+                            loop {
+                                let frame = read_frame(&mut reader, &mut bytes);
+                                let received = std::time::Instant::now();
+                                if frame["type"] == "finished" {
+                                    barrier.check(received, &frame["result"]).unwrap();
+                                    break;
+                                }
+                                barrier.observe(&frame, received).unwrap();
+                            }
+                            reader.read_to_end(&mut bytes).unwrap();
+                            bytes
+                        })
+                        .await
+                        .unwrap()
+                    },
+                ),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn ordered_exact_reports_cross_stdout_before_fake_completion() {
+        let bytes = report_barrier_wire(true).await;
+        let result = terminal(&bytes);
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_eq!(result["text"], "Answer");
+        let events: Vec<_> = all_frames(&bytes)
+            .filter(|frame| frame["type"] == "event")
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "started",
+                "report",
+                "report",
+                "answer_snapshot",
+                "answer_snapshot"
+            ]
+        );
+        for event in &events[1..3] {
+            assert_eq!(event.get("text"), Some(&Value::Null));
+            assert_eq!(event.get("activity"), Some(&Value::Null));
+        }
+        assert_eq!(events[1]["report"], milestone("café"));
+        assert_eq!(events[2]["report"]["name"], "precision");
+        assert!(String::from_utf8_lossy(&bytes).contains(&format!(r#""number":{PRECISE_NUMBER}"#)));
+        assert_eq!(events[3]["text"], "Working");
+        assert_eq!(events[4]["text"], "Answer");
+        assert!(
+            events
+                .iter()
+                .enumerate()
+                .all(|(index, event)| { [1, 2].contains(&index) == event.get("report").is_some() })
+        );
+    }
+
+    #[tokio::test]
+    async fn held_report_producer_cannot_complete() {
+        let bytes = report_barrier_wire(false).await;
+        assert_eq!(terminal(&bytes)["status"], "failed");
+        assert!(all_frames(&bytes).all(|frame| frame["text"] != "Answer"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_flushes_pending_report_text_without_another_report() {
+        let bytes = TEST_REPORT_REQUEST
+            .scope(
+                test_request(Provider::Claude, SPEC),
+                run_wire_with(
+                    Provider::Claude,
+                    None,
+                    vec![
+                        emit(init()),
+                        emit(message_start(Some("primary"))),
+                        emit(block_start(0, "text")),
+                        emit(delta(0, &format!("Before\n{MARKER}\n@@rep"))),
+                        json!({"wait_for_file":"never-release","timeout_ms":15000}),
+                    ],
+                    Duration::from_secs(18),
+                    |sink| sink,
+                    |input, _, output| async move {
+                        tokio::task::spawn_blocking(move || {
+                            let mut reader = BufReader::new(output);
+                            let mut bytes = Vec::new();
+                            loop {
+                                let frame = read_frame(&mut reader, &mut bytes);
+                                assert_ne!(frame["type"], "finished", "{frame}");
+                                if frame["kind"] == "report" {
+                                    input.blocking_send(Inbound::Cancel).unwrap();
+                                    break;
+                                }
+                            }
+                            reader.read_to_end(&mut bytes).unwrap();
+                            bytes
+                        })
+                        .await
+                        .unwrap()
+                    },
+                ),
+            )
+            .await;
+        let result = terminal(&bytes);
+        assert_eq!(result["status"], "cancelled", "{result}");
+        let reports = all_frames(&bytes).filter(|frame| frame["kind"] == "report");
+        assert_eq!(reports.count(), 1);
+        let text: String = all_frames(&bytes)
+            .filter(|frame| frame["kind"] == "answer_delta")
+            .map(|frame| frame["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(text, "Before\n@@rep");
+    }
+
+    /// Pause after a flushed frame independently of the reader and run task.
+    struct PausedSink {
+        output: io::PipeWriter,
+        remaining: usize,
+        resume: thread_channel::Receiver<()>,
+    }
+
+    impl Write for PausedSink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.output.write(data)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()?;
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                if self.remaining == 0 {
+                    self.resume
+                        .recv_timeout(Duration::from_secs(30))
+                        .map_err(io::Error::other)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    const EXPECTED_REPORT_QUEUE_CAPACITY: usize = 256;
+
+    async fn report_overflow_wire(later_snapshot: Option<&str>) -> Vec<u8> {
+        let burst: String = (0..EXPECTED_REPORT_QUEUE_CAPACITY + 20)
+            .map(|index| format!("{}\n", MARKER.replace("café", &index.to_string())))
+            .collect();
+        let burst = burst + "Old snapshot";
+        let first_phase = if later_snapshot.is_some() {
+            "commentary"
+        } else {
+            "final_answer"
+        };
+        let mut steps = vec![emit(codex_item("burst", Some(first_phase), &burst))];
+        if let Some(text) = later_snapshot {
+            steps.push(emit(codex_item("last", Some("final_answer"), text)));
+        }
+        steps.push(emit(json!({"type":"turn.completed"})));
+        let (resume, paused) = thread_channel::channel();
+        let (settled, wait_for_settlement) = thread_channel::channel();
+        crate::run_test_hooks::BEFORE_FINISHED
+            .scope(
+                Box::new(move || settled.send(()).unwrap()),
+                TEST_REPORT_REQUEST.scope(
+                    test_request(Provider::Codex, SPEC),
+                    run_wire_with(
+                        Provider::Codex,
+                        None,
+                        steps,
+                        Duration::from_secs(18),
+                        |output| PausedSink {
+                            output,
+                            remaining: 2,
+                            resume: paused,
+                        },
+                        |_, _, output| async move {
+                            tokio::task::spawn_blocking(move || {
+                                let mut reader = BufReader::new(output);
+                                let mut bytes = Vec::new();
+                                assert_eq!(read_frame(&mut reader, &mut bytes)["type"], "hello");
+                                assert_eq!(read_frame(&mut reader, &mut bytes)["kind"], "started");
+                                wait_for_settlement
+                                    .recv_timeout(Duration::from_secs(25))
+                                    .unwrap();
+                                resume.send(()).unwrap();
+                                reader.read_to_end(&mut bytes).unwrap();
+                                bytes
+                            })
+                            .await
+                            .unwrap()
+                        },
+                    ),
+                ),
+            )
+            .await
+    }
+
+    fn assert_report_overflow(bytes: &[u8], snapshot: &str) {
+        let result = terminal(bytes);
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_eq!(result["text"], snapshot);
+        let frames: Vec<_> = all_frames(bytes).collect();
+        let snapshot_index = 2 + EXPECTED_REPORT_QUEUE_CAPACITY - 1;
+        assert_eq!(frames.len(), snapshot_index + 2);
+        for (index, frame) in frames[2..snapshot_index].iter().enumerate() {
+            assert_eq!(frame["kind"], "report");
+            assert_eq!(frame["report"], milestone(&index.to_string()));
+        }
+        let latest = &frames[snapshot_index];
+        assert_eq!(latest["kind"], "answer_snapshot");
+        assert_eq!(latest["text"], result["text"]);
+        assert_eq!(frames.last().unwrap()["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn report_overflow_keeps_exactly_256_queued_frames_and_one_terminal() {
+        let bytes = report_overflow_wire(Some("Latest snapshot")).await;
+        assert_report_overflow(&bytes, "Latest snapshot");
+    }
+
+    #[tokio::test]
+    async fn dropped_reports_truncate_with_only_one_parked_snapshot() {
+        let bytes = report_overflow_wire(None).await;
+        assert_report_overflow(&bytes, "Old snapshot");
+    }
+
+    #[tokio::test]
+    async fn report_answer_budget_counts_source_and_not_reconciled_snapshots() {
+        let answer = "Answer";
+        let tail = "Tail";
+        let chunk = (MAX_ANSWER_BYTES - answer.len() - tail.len()) / 5;
+        let body = format!("{MARKER}\n{}", "x".repeat(chunk - MARKER.len() - 1));
+        let remainder = MAX_ANSWER_BYTES - 5 * body.len() - answer.len() - tail.len();
+        for extra in [0, 1] {
+            let mut repeat = emit(codex_item("repeat", Some("commentary"), &body));
+            repeat["repeat"] = json!(5);
+            let tail = format!("{tail}{}", "z".repeat(remainder + extra));
+            let bytes = TEST_REPORT_REQUEST
+                .scope(
+                    test_request(Provider::Codex, SPEC),
+                    wire(
+                        Provider::Codex,
+                        None,
+                        vec![
+                            repeat,
+                            emit(codex_item("final", Some("final_answer"), answer)),
+                            emit(codex_item("tail", Some("partial_answer"), &tail)),
+                            emit(json!({"type":"turn.completed"})),
+                        ],
+                    ),
+                )
+                .await;
+            let result = terminal(&bytes);
+            let snapshots: Vec<_> = all_frames(&bytes)
+                .filter(|frame| frame["kind"] == "answer_snapshot")
+                .map(|frame| frame["text"].as_str().unwrap().len())
+                .collect();
+            if extra == 0 {
+                assert_eq!(result["status"], "succeeded", "{result}");
+                assert_eq!(result["text"], answer);
+                assert_eq!(
+                    snapshots,
+                    [
+                        chunk - MARKER.len() - 1,
+                        answer.len(),
+                        tail.len(),
+                        answer.len()
+                    ]
+                );
+            } else {
+                assert_eq!(result["error"]["code"], "protocol_error");
+                assert!(
+                    result["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("4 MiB")
+                );
+                assert_eq!(snapshots, [chunk - MARKER.len() - 1, answer.len()]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn over_budget_claude_record_preserves_pending_text() {
+        let pending = "@@rep";
+        let prose_bytes = MAX_ANSWER_BYTES - pending.len() - 1;
+        let chunk = "x".repeat(prose_bytes / 5);
+        let mut repeat = emit(delta(0, &chunk));
+        repeat["repeat"] = json!(5);
+        let remainder = "x".repeat(prose_bytes % 5);
+        for rejected in [
+            result("Rejected result"),
+            delta(1, "Rejected mismatched delta"),
+            completed(Some("other"), &["Rejected replacement"]),
+        ] {
+            let bytes = TEST_REPORT_REQUEST
+                .scope(
+                    test_request(Provider::Claude, SPEC),
+                    wire(
+                        Provider::Claude,
+                        None,
+                        vec![
+                            emit(init()),
+                            emit(message_start(Some("primary"))),
+                            emit(block_start(0, "text")),
+                            repeat.clone(),
+                            emit(delta(0, &format!("{remainder}\n{pending}"))),
+                            emit(rejected),
+                        ],
+                    ),
+                )
+                .await;
+            let result = terminal(&bytes);
+            assert_eq!(result["error"]["code"], "protocol_error");
+            assert_eq!(
+                result["error"]["message"],
+                "The CLI exceeded the 4 MiB answer limit."
+            );
+            let mut deltas = Vec::new();
+            for frame in all_frames(&bytes) {
+                match frame["kind"].as_str() {
+                    Some("answer_delta") => deltas.push(frame["text"].as_str().unwrap().to_owned()),
+                    Some("report" | "answer_snapshot") => panic!("unexpected answer frame"),
+                    _ => {}
+                }
+            }
+            let text = deltas.concat();
+            assert_eq!(text.len(), MAX_ANSWER_BYTES);
+            assert_eq!(deltas.last().map(String::as_str), Some(pending));
+            assert!(text[..prose_bytes].bytes().all(|byte| byte == b'x'));
+            assert_eq!(&text[prose_bytes..], "\n@@rep");
+        }
+    }
 
     #[derive(Default)]
     struct Observed {
@@ -2710,17 +3207,13 @@ mod report_tests {
         assert_eq!(error.code, "permission_denied");
     }
 
-    fn codex_item(id: &str, phase: &str, text: &str) -> Value {
-        json!({"type":"item.completed","item":{"type":"agent_message","id":id,"phase":phase,"text":text}})
-    }
-
     #[test]
     fn codex_reports_share_completed_item_authority_and_preserve_todos() {
         let plan =
             |kind| json!({"type":kind,"item":{"id":"plan","type":"todo_list","text":MARKER}});
-        let earlier = codex_item("earlier", "commentary", MARKER);
-        let final_item = codex_item("final", "final_answer", &format!("{MARKER}\nAnswer"));
-        let tail = codex_item("later", "partial_answer", "Partial prose");
+        let earlier = codex_item("earlier", Some("commentary"), MARKER);
+        let final_item = codex_item("final", Some("final_answer"), &format!("{MARKER}\nAnswer"));
+        let tail = codex_item("later", Some("partial_answer"), "Partial prose");
         for enabled in [false, true] {
             let mut decoder = if enabled {
                 decoder(Provider::Codex)
@@ -2774,7 +3267,7 @@ mod report_tests {
             &mut decoder,
             [
                 earlier,
-                codex_item("final", "final_answer", MARKER),
+                codex_item("final", Some("final_answer"), MARKER),
                 json!({"type":"turn.completed"}),
             ],
         );
@@ -2906,7 +3399,7 @@ mod report_tests {
             .unwrap()
             .unwrap()
         };
-        let first = prepared(&mut launch);
+        prepared(&mut launch);
         let argv: Vec<_> = launch.argv().map(String::as_str).collect();
         let key = "developer_instructions=";
         let instruction = argv
@@ -2941,7 +3434,12 @@ mod report_tests {
             )
             .await
         };
-        assert_eq!(first.guarded(run(&argv)).await.1.unwrap().code, 0);
+        let guarded = async |argv: &[std::ffi::OsString]| {
+            crate::process::CHECK_RUN_ARGUMENTS
+                .scope((), run(argv))
+                .await
+        };
+        assert_eq!(guarded(&argv).await.unwrap().code, 0);
 
         let padding = "x".repeat(256);
         let padded = |count| command(&prefix, std::iter::repeat_n(&padding, count));
@@ -2967,9 +3465,9 @@ mod report_tests {
         }
         assert!(low > 0 && !fits(low + 1));
         let near_limit = padded(low);
-        let prepared = prepared(&mut unchanged);
+        prepared(&mut unchanged);
         let oversized = command(&near_limit, unchanged.argv());
-        let (_, refused) = prepared.guarded(run(&oversized)).await;
+        let refused = guarded(&oversized).await;
         assert_eq!(
             refused.err().unwrap().into_failure().code,
             "invalid_request"

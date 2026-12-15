@@ -26,6 +26,8 @@ mod claude_session;
 #[path = "conformance/codex_session.rs"]
 mod codex_session;
 mod common;
+#[path = "conformance/run_producer_barrier.rs"]
+mod run_producer_barrier;
 
 use agent_subprocess_core::discovery::{self, Host};
 use agent_subprocess_core::platform::{Environment, Platform};
@@ -35,6 +37,7 @@ use common::{
     lock_held, observations, release_core, repository, run_id, write_scenario,
 };
 use fake_cli::executable;
+use run_producer_barrier::RunProducerBarrier;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -686,6 +689,14 @@ impl Case<'_> {
     }
 
     fn run_with(&self, start: impl FnOnce(&str, bool) -> Core) -> Result<Option<Vec<u8>>, String> {
+        self.run_with_barrier(start, None)
+    }
+
+    fn run_with_barrier(
+        &self,
+        start: impl FnOnce(&str, bool) -> Core,
+        mut barrier: Option<&mut RunProducerBarrier>,
+    ) -> Result<Option<Vec<u8>>, String> {
         let workspace = self.root.path.join("workspace.with spaces");
         if self.setup()["workspace"].as_str().unwrap_or("present") == "present" {
             fs::create_dir(&workspace).unwrap();
@@ -744,6 +755,10 @@ impl Case<'_> {
         let sent = Instant::now();
         let control = &self.case["control"];
         let after_result = control["consume"] == "after_result";
+        ensure!(
+            barrier.is_none() || !after_result,
+            "the run producer barrier requires live events"
+        );
         let cancel_after = control["cancel_after_events"]
             .as_u64()
             .or(control["leave_after_events"].as_u64());
@@ -781,12 +796,18 @@ impl Case<'_> {
                     );
                     event.report = frame["report"].clone();
                     events.push(event);
+                    if let Some(barrier) = barrier.as_deref_mut() {
+                        barrier.observe(&frame, received)?;
+                    }
                     if Some(events.len() as u64) == cancel_after {
                         core.send(&json!({ "type": "cancel" }));
                     }
                 }
                 Some("finished") => {
                     self.check_terminal(|| {
+                        if let Some(barrier) = barrier.as_deref() {
+                            barrier.check(received, &frame["result"])?;
+                        }
                         check_solicited(&frame, &opted)?;
                         if let Some(expected) = exact_output {
                             check_exact_output(
@@ -3127,6 +3148,69 @@ fn flood_until_cap(step: Value, cap: Cap) -> (usize, String) {
         "the reader kept reading past the cap"
     );
     (frames, excess)
+}
+
+#[test]
+fn live_run_event_releases_the_fake_producer_before_completion() {
+    let tail =
+        json!({"type":"result","subtype":"success","is_error":false,"result":"After completion"});
+    let checkpoint = json!({"kind":"answer_delta","text":"Before completion"});
+    let delta = json!({"type":"stream_event","event":{
+        "type":"content_block_delta","delta":{"type":"text_delta","text":"Before completion"}
+    }});
+    let mut spec = json!({
+        "request": {"provider":"claude","prompt":{"text":"Synthetic request"}},
+        "fake": {"claude": {
+            "account": {"result":{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}},
+            "run": {"steps":[
+                {"read_stdin":{}},
+                {"emit":{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}},
+                {"emit":delta},
+                {"wait_for_file":"complete","timeout_ms":15000},
+                {"emit":tail},
+            ]}
+        }},
+        "expect": {"result":{"status":"succeeded","text":"After completion"}},
+    });
+    let run = |spec: &Value, release| {
+        let case = Case {
+            case: spec,
+            root: TempDir::new("run-producer-barrier"),
+        };
+        let mut barrier = RunProducerBarrier::new(
+            checkpoint.clone(),
+            case.case_path("complete").unwrap(),
+            release,
+        );
+        let mut launch = case.launch(None);
+        launch.native_env.push((
+            hooks::WRITER_GATE.into(),
+            case.root.path.as_os_str().to_owned(),
+        ));
+        fs::write(case.root.path.join("resume"), []).unwrap();
+        let result = case.run_with_barrier(|_, _| Core::start(launch), Some(&mut barrier));
+        if result.is_ok() {
+            assert_eq!(
+                case.root.path.join("writer-paused").exists(),
+                !hooks_ignored()
+            );
+        }
+        result
+    };
+    run(&spec, true).unwrap();
+
+    let mut held = spec.clone();
+    // Let the core end the held run before the fake's own wait expires.
+    held["request"]["deadline_seconds"] = json!(6);
+    held["expect"]["result"] = json!({"status":"timed_out","text":null,"error":{"code":"timeout"}});
+    run(&held, false).unwrap();
+
+    // A terminal frame alone must never satisfy the live checkpoint.
+    spec["fake"]["claude"]["run"]["steps"] = json!([{"emit":tail}]);
+    assert_eq!(
+        run(&spec, true).unwrap_err(),
+        "the fake run finished before the live checkpoint"
+    );
 }
 
 /// A release core ignores every test hook. Runs only against the prebuilt
