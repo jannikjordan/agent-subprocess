@@ -1287,6 +1287,7 @@ fn codex_close_reaps_a_provider_that_does_not_exit_after_eof() {
     steps.extend([
         turn_start(7, TEXT),
         start_response(),
+        json!({"touch":"native-turn-started"}),
         // Keep the turn running so the driver reaches its halfway cutoff.
         expect(json!({"method":"turn/interrupt","id":8,"params":{"threadId":ID,"turnId":TURN_ID}})),
         json!({"expect_eof":true}),
@@ -1309,6 +1310,7 @@ fn codex_close_reaps_a_provider_that_does_not_exit_after_eof() {
     await_mode(&core, "ask");
     send(&mut core, "send", TEXT);
     result(&core, "send", None);
+    work.wait("native-turn-started");
     let locks = ["provider-live", "descendant-live"].map(|name| work.root.path.join(name));
     assert!(locks.iter().all(|lock| lock_held(lock)));
     let bound = Duration::from_secs_f64(

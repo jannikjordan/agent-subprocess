@@ -456,6 +456,7 @@ where
     };
     let tree = &mut child.tree;
     wait_for_session_exit(
+        stop,
         outcome.as_ref().ok().and_then(close_deadline),
         move |limit| tree.wait_settled(limit),
     )
@@ -473,6 +474,7 @@ where
 }
 
 async fn wait_for_session_exit<Fut: Future<Output = bool>>(
+    stop: &Stop,
     close_deadline: Option<Instant>,
     wait_settled: impl FnOnce(Duration) -> Fut,
 ) -> bool {
@@ -480,7 +482,11 @@ async fn wait_for_session_exit<Fut: Future<Output = bool>>(
     let deadline = close_deadline.unwrap_or(now + GRACE);
     // Keep the driver's deadline even if the first settlement poll runs late.
     let wait = wait_settled(deadline.saturating_duration_since(now));
-    timeout_at(deadline, wait).await.unwrap_or(false)
+    tokio::select! {
+        biased;
+        () = stop.wait(), if close_deadline.is_some() => false,
+        result = timeout_at(deadline, wait) => result.unwrap_or(false),
+    }
 }
 
 async fn spawn_contained(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
@@ -843,9 +849,11 @@ mod tests {
             let close_deadline = Instant::now() + crate::session::CLOSE_GRACE;
             tokio::time::advance(crate::session::CLOSE_GRACE / 2).await;
             let settled = Cell::new(false);
-            let waiting = wait_for_session_exit(graceful.then_some(close_deadline), |limit| {
-                poll_until(limit, || settled.get())
-            });
+            let (_signal, stop) = stop_channel();
+            let waiting =
+                wait_for_session_exit(&stop, graceful.then_some(close_deadline), |limit| {
+                    poll_until(limit, || settled.get())
+                });
             tokio::pin!(waiting);
             let mut cx = Context::from_waker(Waker::noop());
             assert!(waiting.as_mut().poll(&mut cx).is_pending());
@@ -865,6 +873,26 @@ mod tests {
             }
             assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(settles));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_stop_ends_the_graceful_exit_wait_early() {
+        use super::{StopReason, wait_for_session_exit};
+        use std::{
+            future::{Future, pending},
+            task::{Context, Poll, Waker},
+        };
+
+        let (shutdown, stop) = stop_channel();
+        let deadline = Instant::now() + crate::session::CLOSE_GRACE;
+        let waiting = wait_for_session_exit(&stop, Some(deadline), |_| pending());
+        tokio::pin!(waiting);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+
+        shutdown.request(StopReason::Cancel);
+        assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(false));
+        assert!(Instant::now() < deadline);
     }
 
     #[cfg(unix)]
