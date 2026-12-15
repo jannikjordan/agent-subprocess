@@ -174,9 +174,11 @@ class NativeInventoryTest(unittest.TestCase):
         self.root = root
         self.run = root / "run"
         self.home = root / "home"
-        for path in (self.run / "ws", self.run / "tmp", self.run / "home",
-                     self.home / ".claude" / "projects", self.home / ".codex"):
-            path.mkdir(parents=True)
+        # parents=True would create the intermediate folders from the umask. The harness refuses
+        # group-writable state parents, so name each one with a private mode (a login umask may be 002).
+        for path in (self.run, self.run / "ws", self.run / "tmp", self.run / "home", self.home,
+                     self.home / ".claude", self.home / ".claude" / "projects", self.home / ".codex"):
+            path.mkdir(mode=0o700)
         self.executable = Path(sys.executable).resolve()
         self.plan = SyntheticPlan("claude", self.run, self.home, self.executable)
         self.plan.credential.write_bytes(b"synthetic credential")

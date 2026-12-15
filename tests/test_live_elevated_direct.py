@@ -1,5 +1,6 @@
 """Run direct elevated checks with credential-free provider processes."""
 
+import asyncio
 import errno
 import importlib.machinery
 import importlib.util
@@ -10,9 +11,8 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
 from pathlib import Path
 from unittest.mock import call, patch
 
@@ -22,6 +22,9 @@ loader = importlib.machinery.SourceFileLoader("live_elevated_direct_test", str(S
 direct = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 sys.modules[loader.name] = direct
 loader.exec_module(direct)
+
+# Generous because it only bounds how long a row may take to start its fake child.
+STARTUP_SECONDS = 60
 
 
 @unittest.skipIf(os.name == "nt", "The live campaign uses POSIX file locks")
@@ -351,17 +354,32 @@ auto_update = true
         self.assertEqual(list(root.iterdir()), [])
         self.assertTrue((target / "sentinel").is_file())
 
-    def measured_row_seconds(self):
-        """Time one passing row: everything a timing-out row does before its child starts."""
-        started = time.monotonic()
-        self.assertEqual(self.exercise("C-F")[0], 0)
-        return time.monotonic() - started
-
     def test_timeout_cancels_the_provider_group(self):
-        # The fake child starts a Python process inside the row budget. A fixed budget fails on a slow
-        # machine before the child exists, so scale it by how long a whole passing row took here.
-        budget = max(4, 3 * self.measured_row_seconds())
-        code, line = self.exercise("C-F", "timeout", keep=True, seconds=budget)
+        # The row budget is a bounded startup allowance. Once the fake child reports ready, a short timer
+        # fires instead, so a slow machine cannot let the row finish and a fast one does not wait it out.
+        real_session = direct.run_session
+
+        async def short_timeout_after_child_ready(workspace, *args):
+            async with asyncio.timeout(None) as limit:
+                async def arm():
+                    while not (workspace / "child.ready").exists():
+                        await asyncio.sleep(0.05)
+                    limit.reschedule(asyncio.get_running_loop().time() + 1)
+
+                watcher = asyncio.create_task(arm())
+                try:
+                    await real_session(workspace, *args)
+                finally:
+                    watcher.cancel()
+
+        def stop_survivor():
+            for ready in self.base.glob("*/home/Repository/temp/agent-subprocess-live/direct-*/child.ready"):
+                with suppress(ValueError, ProcessLookupError):
+                    os.kill(int(ready.read_text()), signal.SIGKILL)
+
+        self.addCleanup(stop_survivor)
+        with patch.object(direct, "run_session", short_timeout_after_child_ready):
+            code, line = self.exercise("C-F", "timeout", keep=True, seconds=STARTUP_SECONDS)
         self.assertEqual(code, 1)
         self.assertIn("fail (row timeout)", line)
         workspace, = self.base.glob("*/home/Repository/temp/agent-subprocess-live/direct-*")

@@ -19,6 +19,8 @@ from live_evidence import Marker  # noqa: E402
 THREAD = "0f8e3c62-3b1e-4c2a-9a59-1b0c2d3e4f50"
 VERSION = {"claude": "2.1.345 (Claude Code)", "codex": "codex-cli 0.177.0"}
 DIRECT_VERSION = {"claude": "2.1.346 (Claude Code)", "codex": "codex-cli 0.177.4"}
+# The timeout case waits for the harness to cancel it. The bound only limits a leak if cancellation fails.
+WAIT_FOR_CANCEL = 300
 
 
 class FixtureLaunch:
@@ -119,15 +121,15 @@ class DirectTurn:
         if self.case == "timeout":
             subprocess.Popen(
                 [sys.executable, "-c", (
-                    "import fcntl, pathlib, time\n"
+                    "import fcntl, os, pathlib, time\n"
                     "with open('child.lock', 'w') as lock:\n"
                     "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
-                    "    pathlib.Path('child.ready').touch()\n"
-                    "    time.sleep(60)\n"
+                    "    pathlib.Path('child.ready').write_text(str(os.getpid()))\n"
+                    f"    time.sleep({WAIT_FOR_CANCEL})\n"
                 )],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            time.sleep(60)
+            time.sleep(WAIT_FOR_CANCEL)
         if self.case != "missing-proof":
             marker.path.write_bytes(marker.content)
         if self.case == "outside":

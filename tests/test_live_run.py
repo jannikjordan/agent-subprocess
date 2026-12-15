@@ -75,9 +75,6 @@ def scratch_root(test: unittest.TestCase) -> Path:
         base = "/var/tmp"
     temporary = tempfile.TemporaryDirectory(dir=base)
     test.addCleanup(temporary.cleanup)
-    # The harness refuses group-writable state parents. Debian logins use umask 002, which would make
-    # every fixture folder created below group-writable and the row refuse before it starts.
-    test.addCleanup(os.umask, os.umask(0o022))
     return Path(temporary.name).resolve()
 
 
