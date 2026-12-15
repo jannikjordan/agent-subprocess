@@ -125,11 +125,15 @@ class DirectTurn:
                     "with open('child.lock', 'w') as lock:\n"
                     "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
                     "    pathlib.Path('child.ready').write_text(str(os.getpid()))\n"
-                    f"    time.sleep({WAIT_FOR_CANCEL})\n"
+                    f"    deadline = time.monotonic() + {WAIT_FOR_CANCEL}\n"
+                    "    while not pathlib.Path('fixture.stop').exists() and time.monotonic() < deadline:\n"
+                    "        time.sleep(0.05)\n"
                 )],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            time.sleep(WAIT_FOR_CANCEL)
+            deadline = time.monotonic() + WAIT_FOR_CANCEL
+            while not (marker.path.parent / "fixture.stop").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
         if self.case != "missing-proof":
             marker.path.write_bytes(marker.content)
         if self.case == "outside":

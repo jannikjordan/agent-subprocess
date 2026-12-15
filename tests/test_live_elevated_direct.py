@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager, redirect_stdout, suppress
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest.mock import call, patch
 
@@ -373,9 +373,20 @@ auto_update = true
                     watcher.cancel()
 
         def stop_survivor():
-            for ready in self.base.glob("*/home/Repository/temp/agent-subprocess-live/direct-*/child.ready"):
-                with suppress(ValueError, ProcessLookupError):
-                    os.kill(int(ready.read_text()), signal.SIGKILL)
+            for workspace in self.base.glob("*/home/Repository/temp/agent-subprocess-live/direct-*"):
+                (workspace / "fixture.stop").touch()
+                # Keep the marker until the child sees it, before TemporaryDirectory removes the scratch.
+                if (workspace / "child.lock").exists():
+                    with (workspace / "child.lock").open() as lock:
+                        deadline = direct.time.monotonic() + 5
+                        while True:
+                            try:
+                                direct.harness.fcntl.flock(lock, direct.harness.fcntl.LOCK_EX | direct.harness.fcntl.LOCK_NB)
+                                break
+                            except BlockingIOError:
+                                if direct.time.monotonic() >= deadline:
+                                    raise
+                                direct.time.sleep(0.05)
 
         self.addCleanup(stop_survivor)
         with patch.object(direct, "run_session", short_timeout_after_child_ready):
