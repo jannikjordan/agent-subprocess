@@ -10,6 +10,7 @@ import asyncio
 import dataclasses
 import json
 import math
+import pickle
 import sys
 import tempfile
 import time
@@ -27,7 +28,7 @@ from _scenarios import (
     launches,
     observations,
 )
-from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest
+from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest, SessionRequest
 
 MIB = 1_048_576
 BAD_EXECUTABLE = "Use a trusted codex or claude command with an absolute executable path."
@@ -36,6 +37,26 @@ BAD_DEADLINE = "The deadline must be a finite number of seconds above zero."
 FLOOD_MARKER = "PROVIDER-DIAGNOSTIC"
 FLOOD = {"stderr": FLOOD_MARKER + "\n", "repeat": 200_000}
 HOLD = [READ_PROMPT, {"emit": {"type": "turn.started"}}, {"sleep_ms": 60_000}]
+
+
+class SessionRequestPickleTest(unittest.TestCase):
+    def test_loads_a_0_5_0_request_as_persistent(self):
+        # Protocol 4 output from 0.5.0, before the session slot was added.
+        payload = (
+            b"\x80\x04\x95x\x00\x00\x00\x00\x00\x00\x00"
+            b"\x8c\x18agent_subprocess._models\x94\x8c\x0eSessionRequest\x94\x93\x94)\x81\x94]\x94("
+            b"\x8c\x05codex\x94\x8c\x01.\x94\x8c\ntest-model\x94N\x88"
+            b"\x8c\x08user_cli\x94\x8c\x03ask\x94N\x8c\nSaved chat\x94NNNNNN\x89eb."
+        )
+        request = pickle.loads(payload)
+        self.assertEqual(request.session, "persistent")
+        self.assertEqual(
+            request, SessionRequest("codex", ".", workspace_trusted=True, model="test-model", title="Saved chat"),
+        )
+
+    def test_preserves_an_explicit_ephemeral_request(self):
+        request = SessionRequest("codex", ".", workspace_trusted=True, session="ephemeral")
+        self.assertEqual(pickle.loads(pickle.dumps(request)), request)
 
 
 class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):

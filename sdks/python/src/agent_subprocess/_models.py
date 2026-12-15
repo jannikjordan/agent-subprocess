@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -94,6 +94,13 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     trust_workspace: bool | None = None
     acknowledge_unrestricted: bool = False
     session: SessionMode = "persistent"
+
+    def __setstate__(self, state: list[object]) -> None:
+        """Restore the persistent retention used by requests pickled in 0.5.0."""
+        for request_field, value in zip(fields(self), state):
+            object.__setattr__(self, request_field.name, value)
+        if not hasattr(self, "session"):
+            object.__setattr__(self, "session", "persistent")
 
 
 @dataclass(frozen=True, slots=True)
