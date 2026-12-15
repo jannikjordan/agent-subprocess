@@ -185,6 +185,13 @@ pub(crate) fn map_argument_size_error(error: Error) -> Error {
     error
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Guard every launch in an opt-in run, including its help and account probes.
+    pub(crate) static CHECK_RUN_ARGUMENTS: ();
+    pub(crate) static TEST_CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
+}
+
 #[cfg(unix)]
 pub(crate) type ChildInput = Box<dyn AsyncWrite + Send + Unpin>;
 #[cfg(windows)]
@@ -229,6 +236,24 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
     SPAWNER
         .set(std::sync::Mutex::new(sender))
         .map_err(|_| io::Error::other("the spawner is already running"))
+}
+
+/// Keep the reactor used by the shared spawner alive across test runtimes.
+#[cfg(test)]
+pub(crate) fn start_test_spawner() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let (ready, wait) = sync_mpsc::sync_channel(0);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            ready.send(start_spawner(runtime.handle().clone())).unwrap();
+            runtime.block_on(std::future::pending::<()>());
+        });
+        wait.recv().unwrap().unwrap();
+    });
 }
 
 fn request_spawn(spec: Spec) -> io::Result<oneshot::Receiver<Result<Child>>> {
@@ -364,6 +389,8 @@ pub(crate) async fn run_child_in<T>(
     env: Vec<(OsString, OsString)>,
     on_exit: impl FnOnce(Result<Exit>) -> T,
 ) -> T {
+    #[cfg(test)]
+    let env = TEST_CHILD_ENVIRONMENT.try_with(Clone::clone).unwrap_or(env);
     let spec = Spec {
         argv: invocation.argv.to_vec(),
         cwd: invocation.cwd.to_path_buf(),
@@ -372,7 +399,17 @@ pub(crate) async fn run_child_in<T>(
     };
     let mut child = match start_child(spec, stop, deadline).await {
         Ok(child) => child,
-        Err(error) => return on_exit(Err(error)),
+        Err(error) => {
+            // Unix can report execve failures after a contained child was
+            // created. Map both spawn and exec errors before probes see them.
+            #[cfg(test)]
+            let error = if CHECK_RUN_ARGUMENTS.try_with(|_| ()).is_ok() {
+                map_argument_size_error(error)
+            } else {
+                error
+            };
+            return on_exit(Err(error));
+        }
     };
     if let Some(started) = on_started {
         started();
@@ -393,6 +430,13 @@ async fn start_child(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child
         return Err(Failure::cancelled().into());
     }
     check_deadline(deadline)?;
+    #[cfg(test)]
+    {
+        if CHECK_RUN_ARGUMENTS.try_with(|_| ()).is_ok() {
+            spec.check_argument_size()?;
+        }
+        crate::run_test_hooks::before_spawn(&spec)?;
+    }
     let mut child = spawn_contained(spec, stop, deadline).await?;
     let started = before_stop(child.tree.start(), stop, deadline)
         .await
@@ -764,6 +808,8 @@ async fn cleanup(child: &mut Child) {
 /// child left. Like tree cleanup it retries without limit. Elsewhere it
 /// has nothing to do.
 pub async fn settle_orphans() {
+    #[cfg(test)]
+    crate::run_test_hooks::pause_settlement().await;
     #[cfg(debug_assertions)]
     if let Some((hold, marker)) = hooks::settle_hold() {
         let _ = std::fs::write(marker, b"");
@@ -804,7 +850,7 @@ async fn poll_until(limit: Duration, mut gone: impl FnMut() -> bool) -> bool {
 /// `test_any_exit_code_belongs_to_the_provider`).
 #[cfg(test)]
 mod tests {
-    use super::{Invocation, Reply, run_child, start_spawner, stop_channel};
+    use super::{Invocation, Reply, run_child, start_test_spawner, stop_channel};
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -853,8 +899,7 @@ mod tests {
 
     /// Run the fake CLI, which exits with `status`, and return the exit code the runner reports.
     async fn exit_code_of(status: i32) -> i32 {
-        // Every test shares one spawner thread; a second start only reports that.
-        let _ = start_spawner(tokio::runtime::Handle::current());
+        start_test_spawner();
         let directory =
             std::env::temp_dir().join(format!("exit-code-{}-{status}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("a scenario directory");

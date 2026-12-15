@@ -4,7 +4,11 @@ use crate::auth::{Window, account_launch, check_subscription, usage_launches};
 use crate::claims::{Claim, Store};
 use crate::compat::{HelpCache, Installation};
 use crate::discovery;
+#[cfg(test)]
+use crate::evidence::{self, Retention, RunRoute};
 use crate::failure::{Error, Failure, Result, os_failure};
+#[cfg(test)]
+use crate::platform::schema_file::SchemaFile;
 use crate::platform::{self, Platform};
 use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, command, run_child};
 use crate::protocol::{InventoryFrame, RunFrame, Writer};
@@ -12,6 +16,8 @@ use crate::providers::{
     Decoder, EventKind, Launch, Permission, Provider, Session, Settings, child_environment,
     claude_launch, claude_session, codex_app_server, codex_run_launch, config_path, run_launch,
 };
+#[cfg(test)]
+use crate::schema_subset::Schema;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
@@ -171,6 +177,10 @@ struct RunState<'a> {
     answer_bytes: usize,
     writer: &'a Writer,
     claim: Option<Claim>,
+    #[cfg(test)]
+    schema: Option<Schema>,
+    #[cfg(test)]
+    schema_file: Option<SchemaFile>,
 }
 
 impl RunState<'_> {
@@ -228,6 +238,19 @@ async fn execute(
         .into());
     }
     check_executable(request.executable.as_deref())?;
+    #[cfg(test)]
+    let schema = request
+        .output_schema
+        .as_ref()
+        .map(|raw| {
+            Schema::compile(raw.get().as_bytes()).map_err(|_| {
+                Failure::new(
+                    "invalid_request",
+                    "The output schema is outside the supported subset.",
+                )
+            })
+        })
+        .transpose()?;
     let settings = Settings {
         provider: request.provider,
         model: request.selection.model.as_deref(),
@@ -236,7 +259,40 @@ async fn execute(
         persistent: request.persistent,
         resume_session_id: request.resume_session_id.as_deref(),
     };
-    let (_, run) = run_launch(&settings, &cwd)?;
+    let launch = run_launch(&settings, &cwd)?;
+    #[cfg(test)]
+    let permissions = launch.0;
+    let run = launch.1;
+    #[cfg(test)]
+    let (run, schema_operand) = {
+        let mut run = run;
+        let operand = if let Some(schema) = schema {
+            let retention = match (settings.persistent, settings.resume_session_id) {
+                (_, Some(_)) => Retention::Resume,
+                (true, None) => Retention::Persistent,
+                (false, None) => Retention::Ephemeral,
+            };
+            let route = RunRoute {
+                provider: request.provider,
+                platform,
+                permission: permissions,
+                retention,
+            };
+            if !evidence::supports_output_schema(route, request.executable.as_deref()) {
+                return Err(Failure::new(
+                    "unsupported_setting",
+                    "This run route does not support output schemas.",
+                )
+                .into());
+            }
+            state.schema = Some(schema);
+            state.decoder.enable_output_schema();
+            Some(run.add_output_schema(request.provider))
+        } else {
+            None
+        };
+        (run, operand)
+    };
     let argv = {
         let check = probe_directory(request.provider)?;
         let account = account_launch(request.provider, check.path())?;
@@ -271,6 +327,22 @@ async fn execute(
         state.claim = Some(store.claim(id, true, stop, deadline).await?);
     }
     let run_command = command(&argv, run.argv());
+    #[cfg(test)]
+    let run_command = {
+        let mut command = run_command;
+        if let (Some(schema), Some(operand)) = (&state.schema, schema_operand) {
+            let value = match request.provider {
+                Provider::Claude => std::ffi::OsStr::new(schema.compact()),
+                Provider::Codex => state
+                    .schema_file
+                    .insert(SchemaFile::new(&cwd, schema.compact().as_bytes())?)
+                    .path_for_launch()?
+                    .as_os_str(),
+            };
+            operand.bind(&mut command[argv.len()..], value);
+        }
+        command
+    };
     let writer = state.writer;
     let mut started = || writer.event(EventKind::Started, None);
     let mut on_record = |record: &[u8]| state.record(record);
@@ -335,6 +407,8 @@ pub struct RunOutcome {
     error: Option<Failure>,
     decoder: Decoder,
     claim: Option<Claim>,
+    #[cfg(test)]
+    schema_file: Option<SchemaFile>,
 }
 
 impl RunOutcome {
@@ -342,6 +416,8 @@ impl RunOutcome {
     /// operation is gone: an invalid frame that arrives until then still
     /// turns the result into `invalid_request` (docs/protocol.md).
     pub fn finish(self, stop: &Stop) -> Value {
+        #[cfg(test)]
+        drop(self.schema_file);
         let release_error = Claim::release(self.claim).err();
         let error = if stop.reason() == Some(StopReason::Invalid) {
             Some(Failure::invalid_frame())
@@ -381,14 +457,32 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         answer_bytes: 0,
         writer,
         claim: None,
+        #[cfg(test)]
+        schema: None,
+        #[cfg(test)]
+        schema_file: None,
     };
-    let outcome = execute(&request, &mut state, stop, deadline).await;
+    #[cfg(test)]
+    let schema_requested = request.output_schema.is_some();
+    let execution = execute(&request, &mut state, stop, deadline);
+    #[cfg(test)]
+    let outcome = if schema_requested {
+        crate::process::CHECK_RUN_ARGUMENTS
+            .scope((), execution)
+            .await
+    } else {
+        execution.await
+    };
+    #[cfg(not(test))]
+    let outcome = execution.await;
     RunOutcome {
         run_id: request.run_id,
         provider: request.provider,
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
         claim: state.claim,
+        #[cfg(test)]
+        schema_file: state.schema_file,
     }
 }
 
