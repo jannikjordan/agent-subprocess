@@ -14,6 +14,7 @@ const MAX_CONTAINERS: usize = 32;
 const MAX_VALUES: usize = 65_536;
 const MAX_NUMBER_BYTES: usize = 64;
 const MAX_DIGITS: usize = 34;
+pub(crate) const MAX_SCHEMA_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Keep raw JSON in a selective projection without decoding it as a Value.
@@ -220,7 +221,7 @@ impl ScalarKind {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 pub(crate) enum ExactValue {
     Scalar(Scalar),
@@ -242,6 +243,14 @@ pub(crate) struct Object {
     pub(crate) fields: HashMap<String, ExactValue>,
     order: Vec<String>,
 }
+
+impl PartialEq for Object {
+    fn eq(&self, other: &Self) -> bool {
+        self.fields == other.fields
+    }
+}
+
+impl Eq for Object {}
 
 impl Serialize for Object {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

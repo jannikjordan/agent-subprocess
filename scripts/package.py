@@ -21,7 +21,7 @@ import time
 import tomllib
 import venv
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
 
@@ -804,8 +804,7 @@ def check_unpassed(sdk: str, manifest: Path, record: Path, pre_feature: bool = F
     A release comparison admits no feature skip. With `pre_feature`, the
     feature skips must equal the set derived here from the case files and
     the SDK's `supported-features.json`. Then the unpassed cases must equal
-    the record exactly, less the cases only the Rust harness runs
-    (`rust_only_operations`), which no SDK runner takes.
+    the record exactly, less the cases only the Rust harness runs.
     """
     if not manifest.is_file():
         raise ValueError(f"the {sdk} conformance runner reported no outcomes")
@@ -867,32 +866,38 @@ def rust_only_operations() -> set[str]:
     return set(json.loads(RUNNER_CONSTANTS.read_text("utf-8"))["rust_only_operations"])
 
 
+def is_rust_only_case(case: dict, operations: Collection[str]) -> bool:
+    """Whether a wire case has no public SDK equivalent."""
+    # A Python mapping cannot preserve repeated raw schema members.
+    return case["operation"] in operations or "output_schema_members" in case.get("request", {})
+
+
 def rust_only_cases() -> set[str]:
-    """The wire cases whose operation only the Rust harness runs."""
-    rust_only = rust_only_operations()
+    """The wire cases only the Rust harness runs."""
+    operations = rust_only_operations()
     return {
         file.relative_to(WIRE_CASES).with_suffix("").as_posix()
         for file in sorted(WIRE_CASES.rglob("*.json"))
-        if json.loads(file.read_text("utf-8"))["operation"] in rust_only
+        if is_rust_only_case(json.loads(file.read_text("utf-8")), operations)
     }
 
 
 def feature_skips(sdk: str) -> set[str]:
     """The wire cases a release core runs on this host that `sdk` must skip for features.
 
-    Derived independently of the runner: a case is host-eligible by its tags
-    and an operation SDK runners take (`rust_only_operations`),
-    a release core skips a case that leaves a provider to discovery, sets
-    a test hook or needs a scratch Windows Codex profile or a debug-only feature,
-    and the rest is skipped when it requires a feature outside
-    `sdks/<sdk>/supported-features.json`.
+    A case must be host-eligible and runnable through an SDK. A release
+    core skips cases that leave a provider to discovery, set a test hook,
+    or need a scratch Windows Codex profile or a debug-only feature. The
+    rest are skipped when they require a feature outside the SDK's list.
     """
     supported = supported_features(sdk)
-    rust_only = rust_only_operations()
+    operations = rust_only_operations()
     debug_only = set(json.loads(CORE_FEATURES.read_text("utf-8"))["debug_only"])
     skipped = set()
     for file in sorted(WIRE_CASES.rglob("*.json")):
         case = json.loads(file.read_text("utf-8"))
+        if is_rust_only_case(case, operations) or not all(HOST_TAGS[tag] for tag in case.get("tags", ())):
+            continue
         setup = case.get("setup", {})
         request = case.get("request", {})
         fake_profile = (
@@ -901,8 +906,7 @@ def feature_skips(sdk: str) -> set[str]:
         hooks = "path_executables" in setup or any(
             key.startswith("AGENT_SUBPROCESS_CORE_TEST_") for key in setup.get("host_env", {})
         ) or bool(debug_only & set(case.get("requires", ()))) or fake_profile
-        eligible = case["operation"] not in rust_only and all(HOST_TAGS[tag] for tag in case.get("tags", ()))
-        if eligible and not hooks and set(case.get("requires", ())) - supported:
+        if not hooks and set(case.get("requires", ())) - supported:
             skipped.add(file.relative_to(WIRE_CASES).with_suffix("").as_posix())
     return skipped
 

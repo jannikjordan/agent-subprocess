@@ -23,7 +23,7 @@ Losing the test (EOF) kills the launched cores, those still waiting for
 their answer included, and exits the worker at once.
 
 `spec` is a dict: `core` and `fake_core` (paths), `root`, `request`
-(provider, prompt, deadline_seconds), `scenario` (with `{run_id}`
+(a RunRequest), `scenario` (with `{run_id}`
 placeholders), `control` (cancel, consume), `fault` and, optionally,
 `hold_bound` (seconds, default HOLD_BOUND). `fault` is None or one of the
 harness's own regressions: "never_publish", "absorb_cancel" or
@@ -39,10 +39,11 @@ import subprocess
 import threading
 import time
 import traceback
+from contextlib import nullcontext
 from pathlib import Path
 
 from _scenarios import wait_for_path, with_run_id, write_scenario
-from agent_subprocess import Client, Prompt, RunRequest, Session, _core
+from agent_subprocess import Client, Session, _core
 
 CORE_OBSERVATIONS = "core.observations.jsonl"
 # How long a cancel case waits for the file the core creates first.
@@ -235,21 +236,17 @@ async def _case(spec: dict):
     shutil.copy2(spec["fake_core"], binary)
     os.environ[_core.CORE_PATH_VARIABLE] = spec["core"]
     request = spec["request"]
-    executable = str(Path(spec["root"]) / f"missing-{request['provider']}")
-    client = Client(executables={request["provider"]: executable})
-    run_request = RunRequest(
-        request["provider"],
-        Path(spec["root"]),
-        Prompt.text(request["prompt"]),
-        deadline_seconds=request["deadline_seconds"],
-    )
-    async with client.start(run_request) as session:
-        # The core starts once the loop runs the session's task, so the
-        # scenario can still take the run ID the SDK just chose.
-        scenario = with_run_id(spec["scenario"], session.run_id)
-        write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
-        events = await _consume(session, spec)
-    return session.run_id, events, await session.wait()
+    executable = str(Path(spec["root"]) / f"missing-{request.provider}")
+    client = Client(executables={request.provider: executable})
+    # Runner self-tests can supply a codec context while testing an inactive field.
+    with spec.get("case_context", nullcontext)():
+        async with client.start(request) as session:
+            # The core starts once the loop runs the session's task, so the
+            # scenario can still take the run ID the SDK just chose.
+            scenario = with_run_id(spec["scenario"], session.run_id)
+            write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
+            events = await _consume(session, spec)
+        return session.run_id, events, await session.wait()
 
 
 async def _consume(session, spec: dict) -> list:

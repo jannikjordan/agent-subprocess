@@ -35,12 +35,19 @@ use common::{
     lock_held, observations, release_core, repository, run_id, write_scenario,
 };
 use fake_cli::executable;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+// Compile the same parser in the harness without exposing core internals.
+#[path = "../src/exact_json.rs"]
+#[allow(dead_code)]
+mod exact_json;
 
 /// Left by an unusable PATH entry if a shell ever runs it.
 const SHELL_RAN: &str = "shell-ran";
@@ -117,6 +124,92 @@ fn values_equal(actual: &Value, expected: &Value) -> bool {
         }
         _ => actual == expected,
     }
+}
+
+fn check_exact_json(actual: &str, expected: &str, limit: usize) -> Outcome {
+    let parse = |text: &str| exact_json::Payload::read(text.as_bytes(), limit);
+    let actual = parse(actual).map_err(|error| format!("invalid actual exact JSON: {error:?}"))?;
+    let expected =
+        parse(expected).map_err(|error| format!("invalid fixture exact JSON: {error:?}"))?;
+    ensure!(actual.value == expected.value, "exact JSON values differ");
+    Ok(())
+}
+
+fn check_exact_output(finished_bytes: &[u8], expected: &Value) -> Outcome {
+    #[derive(Deserialize)]
+    struct Finished<'a> {
+        #[serde(borrow)]
+        result: ResultMembers<'a>,
+    }
+    #[derive(Deserialize)]
+    struct ResultMembers<'a> {
+        #[serde(default, borrow, deserialize_with = "present_raw")]
+        structured_output: Option<&'a RawValue>,
+    }
+    // Keep an explicit null visible. Serde also checks repeated known names.
+    fn present_raw<'de, D: serde::Deserializer<'de>>(
+        input: D,
+    ) -> Result<Option<&'de RawValue>, D::Error> {
+        Deserialize::deserialize(input).map(Some)
+    }
+
+    let frame: Finished<'_> = serde_json::from_slice(finished_bytes)
+        .map_err(|error| format!("invalid terminal projection: {error}"))?;
+    match (frame.result.structured_output, expected.as_str()) {
+        (Some(actual), Some(expected)) => {
+            ensure!(
+                actual.get().starts_with('{') && expected.trim_start().starts_with('{'),
+                "structured_output and structured_output_json must be JSON objects"
+            );
+            check_exact_json(actual.get(), expected, exact_json::MAX_OUTPUT_BYTES)
+        }
+        (None, None) if expected.is_null() => Ok(()),
+        _ => Err("unexpected presence or absence of structured_output".to_owned()),
+    }
+}
+
+fn run_with_exact_schema(frame: &Value, request: &Value) -> Result<Option<String>, String> {
+    let members = match (
+        request.get("output_schema"),
+        request.get("output_schema_json"),
+        request.get("output_schema_members"),
+    ) {
+        (None, Some(schema), None) => {
+            let text = schema.as_str().ok_or("output_schema_json must be text")?;
+            let schema: &RawValue = serde_json::from_str(text)
+                .map_err(|error| format!("invalid raw schema fixture: {error}"))?;
+            ensure!(
+                schema.get().starts_with('{'),
+                "output_schema_json must be a JSON object"
+            );
+            format!(r#"{{"output_schema":{}}}"#, schema.get())
+        }
+        (None, None, Some(members)) => members
+            .as_str()
+            .ok_or("output_schema_members must be text")?
+            .to_owned(),
+        (_, None, None) => return Ok(None),
+        _ => return Err("multiple schema fixture forms".to_owned()),
+    };
+    ensure!(
+        !members.contains(['\n', '\r']),
+        "raw schema fixture must be on one line"
+    );
+    let members = members.trim();
+    // Validate only the decoded outer names. Preserve their original
+    // spellings and values in the line we hand to the core.
+    let names: HashMap<String, &RawValue> = serde_json::from_str(members)
+        .map_err(|error| format!("invalid raw schema fixture: {error}"))?;
+    ensure!(
+        names.len() == 1 && names.contains_key("output_schema"),
+        "raw schema fixture may only supply output_schema members"
+    );
+    let mut line = frame.to_string();
+    ensure!(line.pop() == Some('}'), "expected a run frame object");
+    line.push(',');
+    line.push_str(&members[1..members.len() - 1]);
+    line.push_str("}\n");
+    Ok(Some(line))
 }
 
 fn host_allows(tag: &str) -> bool {
@@ -582,6 +675,17 @@ impl Case<'_> {
     }
 
     fn run(&self) -> Outcome {
+        self.run_with(|_, capture| Core::start_capturing_finished(self.launch(None), capture))
+            .map(|_| ())
+    }
+
+    fn check_terminal(&self, compare: impl FnOnce() -> Outcome) -> Outcome {
+        // A release after receipt cannot satisfy the terminal lock check.
+        self.released()?;
+        compare()
+    }
+
+    fn run_with(&self, start: impl FnOnce(&str, bool) -> Core) -> Result<Option<Vec<u8>>, String> {
         let workspace = self.root.path.join("workspace.with spaces");
         if self.setup()["workspace"].as_str().unwrap_or("present") == "present" {
             fs::create_dir(&workspace).unwrap();
@@ -619,14 +723,24 @@ impl Case<'_> {
                 frame[field] = value.clone();
             }
         }
-        let opted = opt_ins(request);
+        let mut opted = opt_ins(request);
         let mut executables = self.executables();
         if let Some(executable) = executables.remove(provider) {
             frame["executable"] = executable;
         }
         let deadline = frame["deadline_seconds"].as_f64().unwrap_or(0.0).max(0.0);
-        let mut core = self.start_core();
-        core.send(&frame);
+        let exact_output = self.expect()["result"].get("structured_output_json");
+        let raw_request = run_with_exact_schema(&frame, request)?;
+        if raw_request.is_some() {
+            opted.push("output_schema");
+        }
+        let mut core = self.started(start(&run_id, exact_output.is_some()));
+        if let Some(raw) = raw_request {
+            core.send_within(raw.as_bytes(), GIVE_UP)
+                .map_err(|error| format!("write raw schema fixture: {error}"))?;
+        } else {
+            core.send(&frame);
+        }
         let sent = Instant::now();
         let control = &self.case["control"];
         let after_result = control["consume"] == "after_result";
@@ -637,15 +751,16 @@ impl Case<'_> {
         let mut events: Vec<Event> = Vec::new();
         let mut sdk_overflow = false;
         let mut core_sequence = 0;
-        let result = loop {
-            let frame = match core.next_line(limit) {
-                Some(Line::Frame(frame)) => frame,
+        let (result, settled, terminal_bytes) = loop {
+            let (frame, finished_bytes) = match core.next_line_with_finished_bytes(limit) {
+                Some((Line::Frame(frame), finished_bytes)) => (frame, finished_bytes),
                 Some(other) => return Err(format!("core stdout ended early: {other:?}")),
                 None => return Err("no finished frame within the case budget".to_owned()),
             };
-            check_solicited(&frame, &opted)?;
+            let received = Instant::now();
             match frame["type"].as_str() {
                 Some("event") => {
+                    check_solicited(&frame, &opted)?;
                     core_sequence += 1;
                     ensure!(
                         frame["sequence"] == core_sequence,
@@ -671,19 +786,28 @@ impl Case<'_> {
                     }
                 }
                 Some("finished") => {
-                    // Released locks are checked once, when the result arrives.
-                    self.released()?;
+                    self.check_terminal(|| {
+                        check_solicited(&frame, &opted)?;
+                        if let Some(expected) = exact_output {
+                            check_exact_output(
+                                finished_bytes
+                                    .as_deref()
+                                    .ok_or("missing terminal wire bytes")?,
+                                expected,
+                            )?;
+                        }
+                        Ok(())
+                    })?;
                     if sdk_overflow || frame["truncated"] == true {
                         let truncated = json!("stream_truncated");
                         events.push(Event::new("activity", Value::Null, truncated));
                     }
                     events.push(Event::new("finished", Value::Null, Value::Null));
-                    break frame;
+                    break (frame, received.duration_since(sent), finished_bytes);
                 }
                 other => return Err(format!("unexpected frame type {other:?}")),
             }
         };
-        let settled = sent.elapsed();
         let result = &result["result"];
         check_deadline_timing(result, deadline, settled)?;
         ensure!(result["provider"] == provider, "result provider");
@@ -700,7 +824,8 @@ impl Case<'_> {
             .collect();
         self.check_events(&views)?;
         self.check_result(result)?;
-        self.check_redacted(&json!([views, result]), &core.stderr_text())
+        self.check_redacted(&json!([views, result]), &core.stderr_text())?;
+        Ok(terminal_bytes)
     }
 
     fn check_events(&self, views: &[Value]) -> Outcome {
@@ -2327,6 +2452,12 @@ fn check_recorded_file(name: &str, entries: &[Value], expected: &Value) -> Outco
             serde_json::from_str(content).map_err(|error| format!("{name}: {error}"))?;
         ensure_eq(&parsed, json, &format!("{name} recorded file"))?;
     }
+    if let Some(json_text) = expected.get("json_text").and_then(Value::as_str) {
+        let content = records[0]["content"]
+            .as_str()
+            .ok_or(format!("{name}: the file was unreadable"))?;
+        check_exact_json(content, json_text, exact_json::MAX_SCHEMA_BYTES)?;
+    }
     if expected["absent_after"] == true {
         // A dangling link is still an entry, so the metadata of the link
         // itself counts; only a lookup that says "not found" proves absence.
@@ -3345,6 +3476,170 @@ fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
     );
     let request = json!({ "provider": "codex", "resume_session_id": "x", "reports": {} });
     assert_eq!(opt_ins(&request), ["resume_session_id", "reports"]);
+}
+
+#[test]
+fn exact_wire_fixtures_detect_rounding_and_duplicates() {
+    let vectors: Value = serde_json::from_slice(
+        &fs::read(repository().join("protocol/conformance/exact-json.json")).unwrap(),
+    )
+    .unwrap();
+    let terminal = |payload: &str| format!(r#"{{"result":{{"structured_output":{payload}}}}}"#);
+    for vector in vectors["accept"].as_array().unwrap() {
+        let input = vector["input"].as_str().unwrap();
+        let frame = terminal(input);
+        assert!(
+            check_exact_output(frame.as_bytes(), &vector["equal"]).is_ok(),
+            "{vector}"
+        );
+        assert!(
+            check_exact_output(frame.as_bytes(), &vector["unequal"]).is_err(),
+            "{vector}"
+        );
+        let request = json!({"type": "run", "executable": ["fake"]});
+        let first = run_with_exact_schema(&request, &json!({"output_schema_json": input}))
+            .unwrap()
+            .unwrap();
+        assert!(
+            first.contains(&format!(r#""output_schema":{input}}}"#)),
+            "{vector}"
+        );
+    }
+    for vector in vectors["reject"].as_array().unwrap() {
+        let input = vector["input"].as_str().unwrap();
+        let error = check_exact_output(terminal(input).as_bytes(), &json!("{}")).unwrap_err();
+        assert!(
+            error.starts_with("invalid actual exact JSON:"),
+            "{vector}: {error}"
+        );
+    }
+    let duplicate = br#"{"result":{"structured_output":{"n":0},"structured_\u006futput":{"n":1}}}"#;
+    assert!(check_exact_output(duplicate, &json!(r#"{"n":1}"#)).is_err());
+    assert!(
+        run_with_exact_schema(
+            &json!({"type": "run"}),
+            &json!({"output_schema_members": r#"{"output_schema":{},"executable":["outside"]}"#}),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn exact_result_requires_an_object_or_fixture_null() {
+    assert!(check_exact_output(br#"{"result":{}}"#, &Value::Null).is_ok());
+    let explicit_null = br#"{"result":{"structured_output":null}}"#;
+    assert!(check_exact_output(explicit_null, &Value::Null).is_err());
+    assert!(check_exact_output(explicit_null, &json!("null")).is_err());
+}
+
+#[test]
+fn exact_recorded_file_expectation_checks_the_native_bytes() {
+    let root = TempDir::new("exact-recorded-file");
+    let entries = [json!({"file_arg": {
+        "path": root.path.join("schema.json"),
+        "content": r#"{"n":0.1234567890123456789012345678901234}"#,
+    }})];
+    let equal = json!({
+        "json_text": r#"{"n":1234567890123456789012345678901234e-34}"#,
+        "absent_after": true,
+    });
+    let unequal = json!({"json_text": r#"{"n":0.1234567890123456789012345678901235}"#});
+    assert!(check_recorded_file("run", &entries, &equal).is_ok());
+    assert!(check_recorded_file("run", &entries, &unequal).is_err());
+    let oversized = format!(r#"{{"n":"{}"}}"#, "x".repeat(exact_json::MAX_SCHEMA_BYTES));
+    let entries = [json!({"file_arg": {
+        "path": root.path.join("schema.json"),
+        "content": oversized,
+    }})];
+    assert_eq!(
+        check_recorded_file("run", &entries, &json!({"json_text": oversized})).unwrap_err(),
+        "invalid actual exact JSON: Limit"
+    );
+}
+
+#[test]
+fn exact_run_preserves_both_wire_boundaries() {
+    let fraction = r#"{"n":0.1234567890123456789012345678901234}"#;
+    let members = format!(r#""output_schema":{fraction},"output_\u0073chema":{{}}"#);
+    let mut case = json!({
+        "description": "Attribute raw schema members to a runner-owned request.",
+        "operation": "run",
+        "requires": ["output_schema"],
+        "request": {
+            "provider": "claude", "prompt": {"text":"Synthetic."},
+            "output_schema_members": format!("{{{members}}}"),
+        },
+        "expect": {"result": {"status":"succeeded","structured_output_json":fraction}},
+    });
+    let registry = fake_cli::schemas::registry().unwrap();
+    let schema = fake_cli::schemas::validator(&registry, "conformance-case.schema.json").unwrap();
+    assert!(schema.is_valid(&case));
+    let run = |case: &Value| {
+        let case = Case {
+            case,
+            root: TempDir::new("exact-reader"),
+        };
+        let mut terminal = String::new();
+        let mut id = String::new();
+        let result = case.run_with(|run_id, capture| {
+            id = run_id.to_owned();
+            terminal = format!(
+                r#"{{"type":"finished","result":{{"run_id":"{id}","provider":"claude","status":"succeeded","text":"","error":null,"structured_output":{fraction}}}}}"#,
+            );
+            let scenario = case.root.path.join("core.json");
+            write_scenario(&scenario, &json!({
+                "stdin": "on_demand",
+                "steps": [
+                    {"emit": {"type":"hello","protocol":1,"core_version":"0.4.0","features":["output_schema"]}},
+                    {"read_stdin": {"lines":1}},
+                    {"emit_raw": terminal},
+                ],
+            }), "core.jsonl");
+            Core::start_fake(case.launch(None), &scenario, capture)
+        });
+        if let Ok(bytes) = &result {
+            assert_eq!(bytes.as_deref(), Some(format!("{terminal}\n").as_bytes()));
+            let received: String = observations(&case.root.path.join("core.jsonl"))
+                .unwrap()
+                .iter()
+                .filter_map(|record| record["hex"].as_str())
+                .collect();
+            let (pairs, remainder) = received.as_bytes().as_chunks::<2>();
+            assert!(remainder.is_empty());
+            let received: Vec<u8> = pairs
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect();
+            let received = String::from_utf8(received).unwrap();
+            assert!(received.ends_with(&format!(",{members}}}\n")), "{received}");
+            let frame: Value = serde_json::from_str(&received).unwrap();
+            assert_eq!(frame["run_id"], id);
+            assert_eq!(frame["type"], "run");
+            assert_eq!(frame["provider"], "claude");
+            assert_eq!(frame["executable"], case.executables()["claude"]);
+        }
+        result
+    };
+    run(&case).unwrap();
+    case["expect"]["result"]["structured_output_json"] =
+        json!(r#"{"n":0.1234567890123456789012345678901235}"#);
+    assert_eq!(run(&case).unwrap_err(), "exact JSON values differ");
+}
+
+#[test]
+fn terminal_lock_is_checked_before_payload_comparison() {
+    let spec = json!({"expect":{"released_locks":["provider.lock"]}});
+    let case = Case {
+        case: &spec,
+        root: TempDir::new("terminal-lock"),
+    };
+    let lock = fs::File::create(case.root.path.join("provider.lock")).unwrap();
+    lock.lock().unwrap();
+    // This would make the late lock check pass as soon as comparison started.
+    let outcome = case.check_terminal(|| lock.unlock().map_err(|error| error.to_string()));
+    assert!(outcome.unwrap_err().contains("at the terminal result"));
+    lock.unlock().unwrap();
+    case.check_terminal(|| Ok(())).unwrap();
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Executables for the test suites of both crates: the fake CLI itself, and
+//! Executables for the test suites of both crates: the fake binaries, and
 //! files a test writes and then runs right away.
 //!
 //! Linux refuses to run a file that any process holds open for writing
@@ -134,11 +134,21 @@ struct Fixture {
 /// Use the supplied fake CLI or build one private copy for this test process.
 pub fn fake_cli(workspace: &Path) -> &'static Path {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
-    &FIXTURE.get_or_init(|| prepare_fixture(workspace)).path
+    &FIXTURE
+        .get_or_init(|| prepare_fixture(workspace, "fake-cli", "AGENT_SUBPROCESS_FAKE_CLI"))
+        .path
 }
 
-fn prepare_fixture(workspace: &Path) -> Fixture {
-    if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
+/// Use the supplied fake core or build and retain its own private copy.
+pub fn fake_core(workspace: &Path) -> &'static Path {
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    &FIXTURE
+        .get_or_init(|| prepare_fixture(workspace, "fake-core", "AGENT_SUBPROCESS_FAKE_CORE"))
+        .path
+}
+
+fn prepare_fixture(workspace: &Path, binary: &str, override_var: &str) -> Fixture {
+    if let Some(path) = std::env::var_os(override_var) {
         return Fixture {
             path: PathBuf::from(path),
             _lease: None,
@@ -149,46 +159,48 @@ fn prepare_fixture(workspace: &Path) -> Fixture {
         .join("target/rust-fixtures");
     prepare_built_fixture(
         &target,
-        || build_fake_cli(workspace, &target),
+        binary,
+        || build_fixture(workspace, &target, binary),
         |path| fs::remove_dir_all(path),
     )
 }
 
 fn prepare_built_fixture(
     target: &Path,
+    binary: &str,
     build: impl FnOnce() -> PathBuf,
     remove: impl FnMut(&Path) -> io::Result<()>,
 ) -> Fixture {
     let copies = target.join("copies");
-    fs::create_dir_all(&copies).expect("create the fake CLI build directory");
+    fs::create_dir_all(&copies).expect("create the fixture build directory");
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(target.join("fixture.lock"))
-        .expect("open the fake CLI build lock");
+        .expect("open the fixture build lock");
     // Cargo republishes its named executable even on fresh builds. Keep other
     // builders out of this target until we have copied the executable.
-    lock.lock().expect("lock the fake CLI build");
+    lock.lock().expect("lock the fixture build");
     prune_copies(&copies, remove);
     let built = build();
-    let directory = new_copy_directory(&copies).expect("reserve a fake CLI copy directory");
+    let directory = new_copy_directory(&copies).expect("reserve a fixture copy directory");
     let lease = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .open(directory.join("lease"))
-        .expect("create the fake CLI lease");
-    lease.lock().expect("lease the private fake CLI copy");
+        .expect("create the fixture lease");
+    lease.lock().expect("lease the private fixture copy");
 
     // An orphaned copy shell can only open the stage in its own directory.
     // `copy` waits for the writer to close before a test can run this image.
     let stage = directory.join("copying");
-    copy(&built, &stage).expect("copy the built fake CLI");
+    copy(&built, &stage).expect("copy the built fixture");
     let suffix = std::env::consts::EXE_SUFFIX;
-    let path = directory.join(format!("fake-cli{suffix}"));
-    fs::rename(stage, &path).expect("publish the retained fake CLI");
+    let path = directory.join(format!("{binary}{suffix}"));
+    fs::rename(stage, &path).expect("publish the retained fixture");
     Fixture {
         path,
         _lease: Some(lease),
@@ -212,7 +224,7 @@ fn new_copy_directory(copies: &Path) -> io::Result<PathBuf> {
             Err(error) => return Err(error),
         }
     }
-    Err(io::Error::other("no unique fake CLI copy directory"))
+    Err(io::Error::other("no unique fixture copy directory"))
 }
 
 fn prune_copies(copies: &Path, mut remove: impl FnMut(&Path) -> io::Result<()>) {
@@ -239,27 +251,27 @@ fn prune_copies(copies: &Path, mut remove: impl FnMut(&Path) -> io::Result<()>) 
     }
 }
 
-fn build_fake_cli(workspace: &Path, target: &Path) -> PathBuf {
+fn build_fixture(workspace: &Path, target: &Path, binary: &str) -> PathBuf {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .args(["build", "--locked", "--quiet", "--package", "fake-cli"])
         .arg("--target-dir")
         .arg(target)
-        .args(["--message-format", "json"])
+        .args(["--bin", binary, "--message-format", "json"])
         .current_dir(workspace)
         .stderr(Stdio::inherit())
         .output()
-        .expect("run cargo build for fake-cli");
-    assert!(output.status.success(), "building fake-cli failed");
+        .unwrap_or_else(|error| panic!("run cargo build for {binary}: {error}"));
+    assert!(output.status.success(), "building {binary} failed");
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find_map(|message| {
             let built =
-                message["reason"] == "compiler-artifact" && message["target"]["name"] == "fake-cli";
+                message["reason"] == "compiler-artifact" && message["target"]["name"] == binary;
             built.then(|| message["executable"].as_str().map(PathBuf::from))?
         })
-        .expect("cargo reports the fake-cli executable")
+        .unwrap_or_else(|| panic!("cargo did not report the {binary} executable"))
 }
 
 #[cfg(test)]
@@ -281,6 +293,7 @@ mod fixture_tests {
         let mut attempted = false;
         let current = prepare_built_fixture(
             &target,
+            "fake-cli",
             || source.clone(),
             |path| {
                 assert_eq!(path, old);
@@ -299,7 +312,12 @@ mod fixture_tests {
         assert!(launched.status.success());
         assert!(String::from_utf8_lossy(&launched.stdout).contains(test));
 
-        let next = prepare_built_fixture(&target, || source, |path| fs::remove_dir_all(path));
+        let next = prepare_built_fixture(
+            &target,
+            "fake-cli",
+            || source,
+            |path| fs::remove_dir_all(path),
+        );
         assert!(!old.exists());
         assert!(current.path.is_file());
         drop((current, next));

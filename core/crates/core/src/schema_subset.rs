@@ -1,11 +1,10 @@
 //! Compilation and bounded validation for the common output schema subset.
 
-use crate::exact_json::{ExactValue, Payload, ReadError, Scalar, ScalarKind};
+use crate::exact_json::{ExactValue, MAX_SCHEMA_BYTES, Payload, ReadError, Scalar, ScalarKind};
 use crate::process::{Stop, StopReason, check_deadline};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::time::Instant;
 
-const MAX_SCHEMA_BYTES: usize = 16 * 1024;
 const MAX_SCHEMA_DEPTH: usize = 10;
 const MAX_MEMBERS: usize = 100;
 const MAX_BRANCHES: usize = 8;

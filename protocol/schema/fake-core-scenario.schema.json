@@ -32,6 +32,9 @@
           "$ref": "fake-cli-scenario.schema.json#/$defs/step_emit"
         },
         {
+          "$ref": "fake-cli-scenario.schema.json#/$defs/step_emit_raw"
+        },
+        {
           "$ref": "fake-cli-scenario.schema.json#/$defs/step_stdout"
         },
         {
