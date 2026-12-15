@@ -61,6 +61,12 @@ the installed-package suite with the conformance cases, the example suite
 and `scripts/package.py check-source` on Linux, Windows and macOS 26
 (Apple Silicon). These jobs use fake executables and synthetic account
 responses.
+
+Release checks run the native IPC witness tests serially on macOS before
+the fixture suites. The tests use synthetic messages in the real unified
+log and fail if either test is skipped. To run them from a checkout on macOS,
+use `PYTHONPATH=scripts python3 -B tests/live_native_witnesses.py`.
+
 Pull requests into `main` also build and smoke test the release artifacts.
 On macOS, the release smoke tests also use macOS 26. Older versions from
 11.0 may work without test coverage.
