@@ -160,8 +160,8 @@ are planned.
 | --- | --- | --- |
 | Claude Code | `2.1.340` | Multiple turns, mode reports, host tool and question replies, interrupt and persistent resume with Haiku. |
 | Codex | `0.177.0` | App Server startup, command and file approvals, and cold `ask` resume with a same-connection locality check before the first turn. [Live and fake resume evidence](verification.md#interactive-release-evidence) |
-| Claude Code | `2.1.346` | One file-writing turn per elevated mode in an ephemeral chat with Haiku. |
-| Codex | `0.177.4` | One file-writing turn per elevated mode in an ephemeral chat with `gpt-6-luna` at low effort. |
+| Claude Code | `2.1.346` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with Haiku. |
+| Codex | `0.177.4` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with `gpt-6-luna` at low effort. |
 
 Version 0.5.1 accepts ephemeral interactive sessions only on the two CLI
 versions in the elevated rows. Elevated modes themselves use the usual
@@ -171,8 +171,8 @@ Claude maps `auto_review` to `auto` and `full_access` to `bypassPermissions`.
 Codex uses its `auto_review` reviewer with `workspace-write` and uses
 `danger-full-access` for `full_access`, which disables Codex's sandbox.
 The library adds no isolation in either elevated mode. Supply an independent
-host boundary if your app needs isolation. Both modes return
-`unsupported_setting` in 0.5.0.
+host boundary if your app needs isolation.
+Both modes return `unsupported_setting` in 0.5.0.
 [Live evidence](verification.md#interactive-release-evidence)
 [Claude permission modes](https://code.claude.com/docs/en/permissions#permission-modes)
 [Codex configuration](https://learn.chatgpt.com/docs/config-file/config-reference)
