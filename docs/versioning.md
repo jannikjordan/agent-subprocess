@@ -115,10 +115,14 @@ prompts out of issues.
   release PR. During `0.x`, use a minor version for new API behavior or
   breaking changes and a patch for compatible fixes. Call out changes that
   require a consuming project to adapt.
-- Cut a short-lived release branch from tested `dev` and open a PR into
-  `main`. It runs the three platform checks and the full **Build artifacts**
-  matrix, which a pull request into `main` never skips. Branch rules require
-  only the platform checks, so confirm that every **Build artifacts** job
+- Cut a short-lived release branch from tested `dev`. Before opening the
+  release PR into `main`, check `README.md`, the status sections of
+  `VISION.md`, the docs in `docs/` and the example READMEs against the new
+  version's changelog entry. Update anything stale. The release reviewer
+  checks the same files against the entry before approval.
+- Open the release PR into `main`. It runs the three platform checks and
+  the full **Build artifacts** matrix on every PR into `main`. Branch rules
+  require only the platform checks, so confirm that every **Build artifacts** job
   passed on the final head before asking for approval. After
   the owner approves and merges it, the **Publish release** workflow builds
   the release assets again from the merged commit, tags it `vX.Y.Z` and

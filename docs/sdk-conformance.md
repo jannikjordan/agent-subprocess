@@ -8,10 +8,16 @@ triggers, size limits, API differences and prompt files.
 
 ## Feature vocabulary
 
-- `requires` values are exactly the wire features a core lists in
-  `hello.features`: `output_schema`, `session`, `reports` and
-  `interactive`, plus the test-only interactive features below. Provider
-  inventory flags are a separate vocabulary and never `requires` values.
+- `requires` names wire features the core can list in `hello.features`.
+  The 0.5.1 release lists `session`, `interactive`,
+  `interactive_permission_modes` and `interactive_ephemeral`. Cases can
+  also name planned features (`output_schema` and `reports`) or the
+  test-only interactive features below.
+- Provider inventory flags never appear in `requires`.
+  `interactive_auto_review` and `interactive_full_access` indicate verified
+  modes for a specific provider. The SDK uses the wire feature
+  `interactive_permission_modes` before requesting either mode.
+  [Core feature negotiation](protocol.md#versioning)
 - A runner keeps one supported set, read from
   `sdks/<sdk>/supported-features.json`, with the features available in the
   SDK's public API. A case whose `requires` is
