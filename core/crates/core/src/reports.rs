@@ -29,6 +29,41 @@ impl ReportSpec {
         })
     }
 
+    /// Render only the validated identifiers and field types into the fixed instruction.
+    pub(crate) fn instruction(&self) -> String {
+        let definitions: BTreeMap<_, BTreeMap<_, _>> = self
+            .0
+            .iter()
+            .map(|(name, fields)| {
+                let fields = fields
+                    .iter()
+                    .map(|(key, kind)| {
+                        (
+                            key,
+                            match kind {
+                                ScalarKind::String => "string",
+                                ScalarKind::Number => "number",
+                                ScalarKind::Integer => "integer",
+                                ScalarKind::Boolean => "boolean",
+                                ScalarKind::Null => unreachable!("checked report field type"),
+                            },
+                        )
+                    })
+                    .collect();
+                (name, fields)
+            })
+            .collect();
+        format!(
+            "You may report a completed milestone in your primary answer. Put each report on \
+             its own line outside code fences, starting in column one with {PREFIX}followed by \
+             one JSON object with exactly name and fields. Use a declared name and exactly its \
+             required fields and types. Use JSON numbers for number and integer, JSON booleans \
+             for boolean, and strings of at most 1024 UTF-8 bytes for string. Keep the line within \
+             4096 UTF-8 bytes. Also provide a normal prose answer. Declared names and fields: {}",
+            serde_json::to_string(&definitions).expect("serializable report definitions"),
+        )
+    }
+
     fn compile(input: &[u8]) -> Option<Self> {
         let mut root = members(Payload::read(input, input.len()).ok()?.value)?;
         let ExactValue::Array(definitions) = root.remove("reports")? else {
@@ -136,7 +171,9 @@ pub(crate) enum Output {
 type Occurrence = (usize, TaskReport);
 
 struct Replay {
-    blocks: HashMap<BlockId, BTreeSet<Occurrence>>,
+    // The key survives corrections for replay deduplication. The value records
+    // whether the occurrence still belongs to the latest block.
+    blocks: HashMap<BlockId, BTreeMap<Occurrence, bool>>,
     bytes_left: usize,
     count: usize,
 }
@@ -145,12 +182,14 @@ impl Replay {
     fn batch(
         &mut self,
         block: &BlockId,
+        replace: bool,
         collect: impl FnOnce(&mut ReplayBatch<'_>) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         let seen = self.blocks.get(block);
         let mut batch = ReplayBatch {
             seen,
             new: BTreeSet::new(),
+            repeated: Vec::new(),
             identity_bytes: if seen.is_none() {
                 block.message.len()
             } else {
@@ -162,24 +201,32 @@ impl Replay {
         collect(&mut batch)?;
         // A failed call never returns its reports, so it must leave no replay history.
         let ReplayBatch {
-            new, bytes_left, ..
+            new,
+            repeated,
+            bytes_left,
+            ..
         } = batch;
-        if !new.is_empty() {
-            self.bytes_left = bytes_left;
-            self.count += new.len();
-            if let Some(seen) = self.blocks.get_mut(block) {
-                seen.extend(new);
-            } else {
-                self.blocks.insert(block.clone(), new);
+        self.bytes_left = bytes_left;
+        self.count += new.len();
+        if let Some(seen) = self.blocks.get_mut(block) {
+            if replace {
+                seen.values_mut().for_each(|present| *present = false);
             }
+            seen.extend(new.into_iter().chain(repeated).map(|key| (key, true)));
+        } else if !new.is_empty() {
+            self.blocks.insert(
+                block.clone(),
+                new.into_iter().map(|key| (key, true)).collect(),
+            );
         }
         Ok(())
     }
 }
 
 struct ReplayBatch<'a> {
-    seen: Option<&'a BTreeSet<Occurrence>>,
+    seen: Option<&'a BTreeMap<Occurrence, bool>>,
     new: BTreeSet<Occurrence>,
+    repeated: Vec<Occurrence>,
     identity_bytes: usize,
     bytes_left: usize,
     slots_left: usize,
@@ -193,9 +240,11 @@ impl ReplayBatch<'_> {
         report: TaskReport,
     ) -> Result<Option<TaskReport>, Failure> {
         let occurrence = (offset, report);
-        if self.seen.is_some_and(|seen| seen.contains(&occurrence))
-            || self.new.contains(&occurrence)
-        {
+        if self.seen.is_some_and(|seen| seen.contains_key(&occurrence)) {
+            self.repeated.push(occurrence);
+            return Ok(None);
+        }
+        if self.new.contains(&occurrence) {
             return Ok(None);
         }
         // Meter the source spelling as an upper bound on retained variable
@@ -239,6 +288,9 @@ impl Parser {
     pub(crate) fn begin(&mut self, id: Option<BlockId>) -> Vec<Output> {
         let output = self.interrupt();
         if self.spec.is_some() {
+            if let Some(history) = id.as_ref().and_then(|id| self.replay.blocks.get_mut(id)) {
+                history.values_mut().for_each(|present| *present = false);
+            }
             self.active = id.map(|id| (id, Block::new()));
         }
         output
@@ -251,8 +303,14 @@ impl Parser {
             if text.contains('\n') {
                 // Only a finished line can fail. Stage the block alongside its reports.
                 let mut next = block.clone();
-                self.replay
-                    .batch(id, |batch| next.append(text, spec, batch, &mut output))?;
+                self.replay.batch(id, false, |batch| {
+                    next.append(
+                        text,
+                        spec,
+                        &mut |a, b, c| batch.record(a, b, c),
+                        &mut output,
+                    )
+                })?;
                 *block = next;
             } else {
                 block.fragment(text, &mut output);
@@ -267,8 +325,9 @@ impl Parser {
     pub(crate) fn complete(&mut self) -> Result<Vec<Output>, Failure> {
         let mut output = Vec::new();
         if let (Some(spec), Some((id, block))) = (&self.spec, self.active.take()) {
-            self.replay
-                .batch(&id, |batch| block.complete(spec, batch, &mut output))?;
+            self.replay.batch(&id, false, |batch| {
+                block.complete(spec, &mut |a, b, c| batch.record(a, b, c), &mut output)
+            })?;
         }
         Ok(output)
     }
@@ -295,9 +354,10 @@ impl Parser {
         };
         let mut block = Block::new();
         let mut parts = Vec::new();
-        self.replay.batch(&id, |batch| {
-            block.append(text, spec, batch, &mut parts)?;
-            block.complete(spec, batch, &mut parts)
+        self.replay.batch(&id, true, |batch| {
+            let mut record = |a, b, c| batch.record(a, b, c);
+            block.append(text, spec, &mut record, &mut parts)?;
+            block.complete(spec, &mut record, &mut parts)
         })?;
         if self
             .active
@@ -318,6 +378,70 @@ impl Parser {
         parts.push(Output::Snapshot(snapshot));
         Ok(parts)
     }
+
+    /// Reconcile terminal ranges against original block bytes without issuing reports.
+    pub(crate) fn strip_aggregate<'a>(
+        &self,
+        text: &str,
+        blocks: impl IntoIterator<Item = (Option<&'a BlockId>, &'a str)>,
+    ) -> String {
+        let Some(spec) = &self.spec else {
+            return text.to_owned();
+        };
+        let mut source = String::new();
+        let mut accepted = BTreeMap::new();
+        for (id, raw) in blocks {
+            let start = source.len();
+            if let Some(history) = id.and_then(|id| self.replay.blocks.get(id)) {
+                scan_markers(spec, raw, |offset, bytes, report| {
+                    if history.get(&(offset, report)) == Some(&true) {
+                        accepted.insert(start + offset, bytes);
+                    }
+                    Ok(None)
+                });
+            }
+            source.push_str(raw);
+        }
+        if accepted.is_empty() || text.is_empty() {
+            return text.to_owned();
+        }
+        let Some(start) = source
+            .find(text)
+            .filter(|start| source.rfind(text) == Some(*start))
+        else {
+            return text.to_owned();
+        };
+        let mut snapshot = String::new();
+        let mut tail = 0;
+        scan_markers(spec, text, |offset, bytes, _| {
+            if accepted.get(&(start + offset)) == Some(&bytes) {
+                snapshot.push_str(&text[tail..offset]);
+                let end = offset + bytes;
+                tail = text[end..].find('\n').map_or(text.len(), |lf| end + lf + 1);
+            }
+            Ok(None)
+        });
+        snapshot.push_str(&text[tail..]);
+        snapshot
+    }
+}
+
+type RecordOccurrence<'a> =
+    dyn FnMut(usize, usize, TaskReport) -> Result<Option<TaskReport>, Failure> + 'a;
+
+fn scan_markers(
+    spec: &ReportSpec,
+    text: &str,
+    mut record: impl FnMut(usize, usize, TaskReport) -> Result<Option<TaskReport>, Failure>,
+) {
+    let mut block = Block::new();
+    let mut ignored = Vec::new();
+    block
+        .append(text, spec, &mut record, &mut ignored)
+        .expect("infallible matching");
+    block
+        .complete(spec, &mut record, &mut ignored)
+        .expect("infallible matching");
 }
 
 #[derive(Clone)]
@@ -347,7 +471,7 @@ impl Block {
         &mut self,
         text: &str,
         spec: &ReportSpec,
-        replay: &mut ReplayBatch<'_>,
+        replay: &mut RecordOccurrence<'_>,
         output: &mut Vec<Output>,
     ) -> Result<(), Failure> {
         for piece in text.split_inclusive('\n') {
@@ -368,7 +492,7 @@ impl Block {
     fn complete(
         mut self,
         spec: &ReportSpec,
-        replay: &mut ReplayBatch<'_>,
+        replay: &mut RecordOccurrence<'_>,
         output: &mut Vec<Output>,
     ) -> Result<(), Failure> {
         // At end of block a lone CR is content, so it counts against the cap.
@@ -381,14 +505,14 @@ impl Block {
     fn finish_line(
         &mut self,
         spec: &ReportSpec,
-        replay: &mut ReplayBatch<'_>,
+        replay: &mut RecordOccurrence<'_>,
         output: &mut Vec<Output>,
         newline: bool,
     ) -> Result<(), Failure> {
         if let Some(candidate) = &self.line.candidate
             && let Some(report) = spec.parse_marker(&candidate.text)
         {
-            if let Some(report) = replay.record(self.line_start, candidate.text.len(), report)? {
+            if let Some(report) = replay(self.line_start, candidate.text.len(), report)? {
                 output.push(Output::Report(report));
             }
         } else {

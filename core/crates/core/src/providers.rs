@@ -4,13 +4,15 @@
 use crate::evidence;
 use crate::failure::Failure;
 use crate::platform::{self, Platform};
+#[cfg(test)]
+use crate::reports::{BlockId, Output as ReportOutput, Parser as ReportParser, ReportSpec};
 pub use crate::user_cli::child_environment;
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 #[cfg(test)]
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -199,12 +201,28 @@ impl Launch {
             Provider::Claude => "--json-schema",
             Provider::Codex => "--output-schema",
         };
+        self.add_run_option(flag, String::new())
+    }
+
+    fn add_run_option(&mut self, flag: &str, value: String) -> SchemaOperand {
         // Codex exec options stay before the prompt positional or nested resume.
         let insertion =
             self.args.len() - usize::from(self.args.last().is_some_and(|arg| arg == "-"));
         self.args
-            .splice(insertion..insertion, [flag.to_owned(), String::new()]);
+            .splice(insertion..insertion, [flag.to_owned(), value]);
         SchemaOperand(self.globals.len() + self.scope.len() + insertion + 1)
+    }
+
+    /// Add the instruction to the already restricted launch without changing its tools.
+    pub(crate) fn add_reports(&mut self, provider: Provider, spec: &crate::reports::ReportSpec) {
+        let instruction = spec.instruction();
+        match provider {
+            Provider::Claude => self.add_run_option("--append-system-prompt", instruction),
+            Provider::Codex => self.add_run_option(
+                "--config",
+                format!("developer_instructions={}", json_string(&instruction)),
+            ),
+        };
     }
 }
 
@@ -722,6 +740,8 @@ pub enum Shape {
     /// Keep a payload as raw JSON text and reject repeated occurrences.
     #[cfg(test)]
     Raw,
+    #[cfg(test)]
+    Identity,
     Array(&'static Shape),
     Object(&'static [(&'static str, Shape)]),
     #[cfg(test)]
@@ -749,7 +769,7 @@ const CODEX_EVENT: Shape = Shape::Object(&[
 ]);
 
 #[cfg(test)]
-const SCHEMA_CODEX_EVENT: Shape = Shape::Extended(
+const IDENTIFIED_CODEX_EVENT: Shape = Shape::Extended(
     &CODEX_EVENT,
     &[
         ("turn_id", Shape::Leaf),
@@ -769,6 +789,14 @@ const SCHEMA_CODEX_EVENT: Shape = Shape::Extended(
 );
 
 const CLAUDE_BLOCK: Shape = Shape::Object(&[("type", Shape::Leaf), ("name", Shape::Leaf)]);
+const CLAUDE_PARTIAL: Shape = Shape::Object(&[
+    ("type", Shape::Leaf),
+    ("content_block", CLAUDE_BLOCK),
+    (
+        "delta",
+        Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]),
+    ),
+]);
 
 const CLAUDE_EVENT: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
@@ -782,17 +810,7 @@ const CLAUDE_EVENT: Shape = Shape::Object(&[
     ("is_error", Shape::Leaf),
     ("errors", Shape::Array(&Shape::Leaf)),
     ("usage", USAGE_SHAPE),
-    (
-        "event",
-        Shape::Object(&[
-            ("type", Shape::Leaf),
-            ("content_block", CLAUDE_BLOCK),
-            (
-                "delta",
-                Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]),
-            ),
-        ]),
-    ),
+    ("event", CLAUDE_PARTIAL),
     (
         "message",
         Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]),
@@ -805,6 +823,36 @@ const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
     &[
         ("structured_output", Shape::Raw),
         ("api_error_status", Shape::Leaf),
+    ],
+);
+
+#[cfg(test)]
+const REPORT_CLAUDE_BLOCK: Shape = Shape::Extended(&CLAUDE_BLOCK, &[("text", Shape::Leaf)]);
+
+#[cfg(test)]
+const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
+    &CLAUDE_EVENT,
+    &[
+        ("error", Shape::Leaf),
+        ("uuid", Shape::Identity),
+        (
+            "event",
+            Shape::Extended(
+                &CLAUDE_PARTIAL,
+                &[
+                    ("index", Shape::Leaf),
+                    ("message", Shape::Object(&[("id", Shape::Identity)])),
+                    ("content_block", REPORT_CLAUDE_BLOCK),
+                ],
+            ),
+        ),
+        (
+            "message",
+            Shape::Object(&[
+                ("id", Shape::Identity),
+                ("content", Shape::Array(&REPORT_CLAUDE_BLOCK)),
+            ]),
+        ),
     ],
 );
 
@@ -931,6 +979,12 @@ impl<'de> Visitor<'de> for &'static Shape {
         while let Some(name) = members.next_key::<String>()? {
             match self.member(&name) {
                 Some(shape) => {
+                    #[cfg(test)]
+                    if matches!(shape, Shape::Identity) && kept.contains_key(&name) {
+                        members.next_value::<IgnoredAny>()?;
+                        kept.insert(name, Value::Null);
+                        continue;
+                    }
                     let unique = matches!(self, Shape::Unique);
                     #[cfg(test)]
                     let unique = unique
@@ -1052,6 +1106,7 @@ struct AssistantItem<'a> {
 struct AssistantCompletion {
     reported_phase: Option<String>,
     text: String,
+    display: Option<String>,
 }
 
 #[cfg(test)]
@@ -1189,6 +1244,7 @@ impl CodexAuthority {
                 completion: item.completed_text.map(|text| AssistantCompletion {
                     reported_phase: reported_phase.map(str::to_owned),
                     text: text.to_owned(),
+                    display: None,
                 }),
             },
             None => CodexItem::Other,
@@ -1198,18 +1254,34 @@ impl CodexAuthority {
         Ok(false)
     }
 
-    fn final_text(&self) -> Option<&str> {
+    fn final_completion(&self) -> Option<&AssistantCompletion> {
         let mut candidates = self.items.values().filter_map(|item| match item {
             CodexItem::Assistant {
                 phase,
                 completion: Some(completion),
-            } if !self.has_phase || phase.as_deref() == Some("final_answer") => {
-                Some(completion.text.as_str())
-            }
+            } if !self.has_phase || phase.as_deref() == Some("final_answer") => Some(completion),
             _ => None,
         });
         let answer = candidates.next()?;
         candidates.next().is_none().then_some(answer)
+    }
+
+    fn final_text(&self) -> Option<&str> {
+        self.final_completion()
+            .map(|completion| completion.text.as_str())
+    }
+
+    fn set_display(&mut self, id: &str, display: String) {
+        let Some(CodexItem::Assistant {
+            completion: Some(completion),
+            ..
+        }) = self.items.get_mut(id)
+        else {
+            return;
+        };
+        if display != completion.text {
+            completion.display = Some(display);
+        }
     }
 }
 
@@ -1275,6 +1347,502 @@ pub(crate) fn output_invalid() -> Failure {
     )
 }
 
+#[cfg(test)]
+type ClaudeSlot = (usize, usize);
+
+#[cfg(test)]
+#[derive(Default)]
+struct ClaudeText {
+    id: Option<BlockId>,
+    source: String,
+    shown: String,
+}
+
+#[cfg(test)]
+struct ClaudeOpen {
+    index: Option<usize>,
+    slot: Option<ClaudeSlot>,
+    draft: Option<String>,
+    ended: bool,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ClaudeEdit {
+    replace: bool,
+    record: ReportRecord,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct ClaudeCompletion {
+    slot: ClaudeSlot,
+    width: usize,
+    text_count: usize,
+}
+
+#[cfg(test)]
+struct ClaudeReports {
+    parser: ReportParser,
+    message: Option<String>,
+    open: Option<ClaudeOpen>,
+    messages: HashMap<String, usize>,
+    completions: HashMap<[u8; 36], Option<ClaudeCompletion>>,
+    blocks: BTreeMap<ClaudeSlot, ClaudeText>,
+    next_group: usize,
+    frozen: bool,
+    metadata_bytes: usize,
+    source_bytes: usize,
+}
+
+#[cfg(test)]
+impl ClaudeReports {
+    fn new(parser: ReportParser) -> Self {
+        Self {
+            parser,
+            message: None,
+            open: None,
+            messages: HashMap::new(),
+            completions: HashMap::new(),
+            blocks: BTreeMap::new(),
+            next_group: 0,
+            frozen: false,
+            metadata_bytes: 0,
+            source_bytes: 0,
+        }
+    }
+
+    fn charge_metadata(&mut self, added: usize) -> Result<(), Failure> {
+        self.metadata_bytes += added;
+        if self.metadata_bytes > crate::operation::MAX_ANSWER_BYTES {
+            return Err(Failure::protocol(
+                "Claude exceeded the answer block metadata limit.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn slot(&mut self, id: Option<BlockId>) -> Result<ClaudeSlot, Failure> {
+        let slot = if let Some(id) = &id {
+            let group = match self.messages.get(&id.message) {
+                Some(&group) => group,
+                None => {
+                    self.charge_metadata(
+                        std::mem::size_of::<(String, usize)>() + id.message.len(),
+                    )?;
+                    let group = self.next_group;
+                    self.next_group += 1;
+                    self.messages.insert(id.message.clone(), group);
+                    group
+                }
+            };
+            (group, id.index)
+        } else {
+            let group = self.next_group;
+            self.next_group += 1;
+            (group, 0)
+        };
+        if !self.blocks.contains_key(&slot) {
+            self.charge_metadata(
+                std::mem::size_of::<(ClaudeSlot, ClaudeText)>()
+                    + id.as_ref().map_or(0, |id| id.message.len()),
+            )?;
+            self.blocks.insert(
+                slot,
+                ClaudeText {
+                    id,
+                    ..ClaudeText::default()
+                },
+            );
+        }
+        Ok(slot)
+    }
+
+    fn charge_source(&mut self, added: usize, replaced: usize) -> Result<(), Failure> {
+        self.source_bytes = self.source_bytes - replaced + added;
+        if self.source_bytes > crate::operation::MAX_ANSWER_BYTES {
+            return Err(Failure::protocol("Claude exceeded the 4 MiB answer limit."));
+        }
+        Ok(())
+    }
+
+    fn publish(&self, mut edit: ClaudeEdit, record: &mut ReportRecord) {
+        if edit.replace {
+            edit.record
+                .events
+                .retain(|part| matches!(part, ReportOutput::Report(_)));
+            edit.record.events.push(ReportOutput::Snapshot(
+                self.blocks
+                    .values()
+                    .map(|block| block.shown.as_str())
+                    .collect(),
+            ));
+        }
+        record.original_answer_bytes += edit.record.original_answer_bytes;
+        record.events.append(&mut edit.record.events);
+    }
+
+    fn apply(&mut self, slot: ClaudeSlot, parts: Vec<ReportOutput>, edit: &mut ClaudeEdit) {
+        let tail = self
+            .blocks
+            .last_key_value()
+            .is_some_and(|(key, _)| *key == slot);
+        let shown = &mut self.blocks.get_mut(&slot).expect("known block").shown;
+        for part in parts {
+            match part {
+                ReportOutput::Delta(text) => {
+                    shown.push_str(&text);
+                    edit.replace |= !tail;
+                    if !edit.replace {
+                        edit.record.events.push(ReportOutput::Delta(text));
+                    }
+                }
+                ReportOutput::Snapshot(text) if *shown != text => {
+                    *shown = text;
+                    edit.replace = true;
+                }
+                ReportOutput::Snapshot(_) => {}
+                report => edit.record.events.push(report),
+            }
+        }
+    }
+
+    fn flush(&mut self, edit: &mut ClaudeEdit) {
+        let parts = self.parser.interrupt();
+        if let Some(open) = &mut self.open
+            && let Some(slot) = open.slot
+        {
+            let draft = open.draft.take().filter(|draft| !draft.is_empty());
+            self.apply(slot, parts, edit);
+            if let Some(draft) = draft {
+                self.blocks
+                    .get_mut(&slot)
+                    .expect("known block")
+                    .source
+                    .push_str(&draft);
+                self.apply(slot, vec![ReportOutput::Delta(draft)], edit);
+            }
+        }
+    }
+
+    fn close(&mut self, edit: &mut ClaudeEdit) {
+        self.flush(edit);
+        self.open = None;
+    }
+
+    fn freeze(&mut self, edit: &mut ClaudeEdit) {
+        if !self.frozen {
+            self.flush(edit);
+            self.frozen = true;
+        }
+    }
+
+    fn append(&mut self, text: &str, edit: &mut ClaudeEdit) -> Result<(), Failure> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        edit.record.original_answer_bytes += text.len();
+        self.charge_source(text.len(), 0)?;
+        if let Some(open) = &mut self.open
+            && let Some(slot) = open.slot
+        {
+            if let Some(draft) = &mut open.draft {
+                draft.push_str(text);
+                return Ok(());
+            }
+            let parts = self.parser.append(text)?;
+            self.blocks
+                .get_mut(&slot)
+                .expect("known block")
+                .source
+                .push_str(text);
+            self.apply(slot, parts, edit);
+        }
+        Ok(())
+    }
+
+    fn start_block(
+        &mut self,
+        index: Option<usize>,
+        text: bool,
+        edit: &mut ClaudeEdit,
+    ) -> Result<(), Failure> {
+        if self.open.as_ref().is_some_and(|open| !open.ended) {
+            self.freeze(edit);
+        }
+        self.close(edit);
+        let mut open = ClaudeOpen {
+            index,
+            slot: None,
+            draft: None,
+            ended: false,
+        };
+        if text {
+            let id = self
+                .message
+                .clone()
+                .zip(index)
+                .map(|(message, index)| BlockId { message, index });
+            if id.is_none() {
+                self.freeze(edit);
+            }
+            let slot = self.slot(id.clone())?;
+            if !self.frozen {
+                if self.blocks[&slot].source.is_empty() {
+                    self.parser.begin(id);
+                } else {
+                    // A replay's deltas are provisional until its own completion arrives.
+                    open.draft = Some(String::new());
+                }
+            }
+            open.slot = Some(slot);
+        }
+        self.open = Some(open);
+        Ok(())
+    }
+
+    fn stream(
+        &mut self,
+        event: &Map<String, Value>,
+        record: &mut ReportRecord,
+    ) -> Result<(), Failure> {
+        let mut edit = ClaudeEdit::default();
+        let index = event
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        match event.get("type").and_then(Value::as_str) {
+            Some("message_start" | "message_stop") => {
+                if event["type"] == "message_start"
+                    && self.open.as_ref().is_some_and(|open| !open.ended)
+                {
+                    self.freeze(&mut edit);
+                }
+                self.close(&mut edit);
+                self.message = event
+                    .get("message")
+                    .filter(|_| event["type"] == "message_start")
+                    .and_then(message_id)
+                    .map(str::to_owned);
+                if self.message.is_none() && event["type"] == "message_start" {
+                    self.freeze(&mut edit);
+                }
+            }
+            Some("content_block_start") => {
+                let block = event.get("content_block").unwrap_or(&Value::Null);
+                let text = block["type"] == "text";
+                self.start_block(index, text, &mut edit)?;
+                if text && let Some(text) = block["text"].as_str() {
+                    self.append(text, &mut edit)?;
+                }
+            }
+            Some("content_block_delta")
+                if let Some(delta) = event.get("delta")
+                    && delta["type"] == "text_delta"
+                    && let Some(text) = delta["text"].as_str() =>
+            {
+                if self.open.as_ref().is_some_and(|open| {
+                    index.is_some() && open.index == index && open.slot.is_none()
+                }) {
+                    return Ok(());
+                }
+                if self
+                    .open
+                    .as_ref()
+                    .is_none_or(|open| open.ended || open.slot.is_none() || open.index != index)
+                {
+                    self.freeze(&mut edit);
+                    self.close(&mut edit);
+                    let slot = self.slot(None)?;
+                    self.open = Some(ClaudeOpen {
+                        index,
+                        slot: Some(slot),
+                        draft: None,
+                        ended: false,
+                    });
+                }
+                self.append(text, &mut edit)?;
+            }
+            Some("content_block_stop") if let Some(open) = &mut self.open => {
+                if index.is_some() && open.index == index {
+                    open.ended = true;
+                    if let Some(slot) = open.slot {
+                        let parts = self.parser.complete()?;
+                        self.apply(slot, parts, &mut edit);
+                    }
+                } else {
+                    self.freeze(&mut edit);
+                    self.close(&mut edit);
+                }
+            }
+            _ => {}
+        }
+        self.publish(edit, record);
+        Ok(())
+    }
+
+    fn assistant(
+        &mut self,
+        event: &Map<String, Value>,
+        record: &mut ReportRecord,
+    ) -> Result<(), Failure> {
+        let mut edit = ClaudeEdit::default();
+        let message = event.get("message").unwrap_or(&Value::Null);
+        let Some(blocks) = message["content"].as_array() else {
+            self.freeze(&mut edit);
+            self.publish(edit, record);
+            return Ok(());
+        };
+        let text_blocks = || {
+            blocks.iter().enumerate().filter_map(|(index, block)| {
+                block["text"]
+                    .as_str()
+                    .filter(|_| block["type"] == "text")
+                    .map(|text| (index, text))
+            })
+        };
+        let text_count = text_blocks().count();
+        let complete_text = blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .count()
+            == text_count;
+        if !complete_text {
+            self.freeze(&mut edit);
+        }
+        edit.record.original_answer_bytes = text_blocks().map(|(_, text)| text.len()).sum();
+        let id = message_id(message);
+        let uuid = event
+            .get("uuid")
+            .and_then(Value::as_str)
+            .filter(|uuid| is_session_id(uuid))
+            .and_then(|uuid| <[u8; 36]>::try_from(uuid.as_bytes()).ok());
+        let prior = uuid.and_then(|uuid| self.completions.get(&uuid).copied());
+        if let Some(prior) = prior {
+            let replay = prior.is_some_and(|prior| {
+                complete_text
+                    && id.and_then(|id| self.messages.get(id)) == Some(&prior.slot.0)
+                    && blocks.len() == prior.width
+                    && text_count == prior.text_count
+                    && text_blocks().all(|(index, text)| {
+                        let key = if blocks.len() == 1 {
+                            prior.slot
+                        } else {
+                            (prior.slot.0, index)
+                        };
+                        self.blocks
+                            .get(&key)
+                            .is_some_and(|block| block.source == text)
+                    })
+            });
+            self.freeze(&mut edit);
+            if replay {
+                self.publish(edit, record);
+                return Ok(());
+            }
+        } else if let Some(uuid) = uuid {
+            self.charge_metadata(std::mem::size_of::<([u8; 36], Option<ClaudeCompletion>)>())?;
+            self.completions.insert(uuid, None);
+        }
+        if text_count == 0 {
+            self.publish(edit, record);
+            return Ok(());
+        }
+        let native_index = self
+            .open
+            .as_ref()
+            .filter(|open| open.slot.is_some())
+            .and_then(|open| open.index);
+        let singleton = blocks.len() == 1;
+        let associated = complete_text
+            && id.is_some()
+            && self
+                .message
+                .as_deref()
+                .is_none_or(|active| Some(active) == id)
+            && uuid.is_some()
+            && prior.is_none()
+            && (!singleton || self.message.as_deref() == id && native_index.is_some())
+            && (singleton
+                || native_index.is_none_or(|index| text_blocks().any(|(i, _)| i == index)));
+        if !associated {
+            self.freeze(&mut edit);
+        }
+        let mut completion = None;
+        for (index, text) in text_blocks() {
+            let block_id = id.filter(|_| associated).map(|message| BlockId {
+                message: message.to_owned(),
+                index: if singleton {
+                    native_index.expect("associated singleton")
+                } else {
+                    index
+                },
+            });
+            let slot = self.slot(block_id.clone())?;
+            let draft = self
+                .open
+                .as_mut()
+                .filter(|open| open.slot == Some(slot))
+                .and_then(|open| open.draft.take());
+            self.charge_source(
+                text.len(),
+                self.blocks[&slot].source.len() + draft.as_ref().map_or(0, String::len),
+            )?;
+            let parts = if !self.frozen {
+                self.parser.replace(block_id, text)?
+            } else {
+                vec![ReportOutput::Snapshot(text.to_owned())]
+            };
+            self.blocks.get_mut(&slot).expect("known block").source = text.to_owned();
+            self.apply(slot, parts, &mut edit);
+            completion.get_or_insert(slot);
+        }
+        if associated {
+            if let Some((uuid, slot)) = uuid.zip(completion) {
+                self.completions.insert(
+                    uuid,
+                    Some(ClaudeCompletion {
+                        slot,
+                        width: blocks.len(),
+                        text_count,
+                    }),
+                );
+            }
+            self.close(&mut edit);
+        }
+        self.publish(edit, record);
+        Ok(())
+    }
+
+    fn interrupt(&mut self) -> Vec<ReportOutput> {
+        let mut record = ReportRecord::default();
+        let mut edit = ClaudeEdit::default();
+        self.close(&mut edit);
+        self.publish(edit, &mut record);
+        record.events
+    }
+}
+
+#[cfg(test)]
+fn message_id(message: &Value) -> Option<&str> {
+    message["id"].as_str().filter(|id| !id.is_empty())
+}
+
+#[cfg(test)]
+enum ReportAdapter {
+    Claude(Box<ClaudeReports>),
+    Codex(Box<ReportParser>),
+}
+
+/// Ordered answer updates from the report adapter. Charge the native text at
+/// the record boundary, before any stripping or display reconciliation.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReportRecord {
+    pub(crate) original_answer_bytes: usize,
+    pub(crate) events: Vec<ReportOutput>,
+}
+
 /// Interprets native events without exporting raw diagnostics or reasoning.
 pub struct Decoder {
     provider: Provider,
@@ -1291,6 +1859,10 @@ pub struct Decoder {
     output_schema: bool,
     #[cfg(test)]
     codex_authority: Option<CodexAuthority>,
+    #[cfg(test)]
+    reports: Option<ReportAdapter>,
+    #[cfg(test)]
+    report_record: ReportRecord,
     #[cfg(test)]
     pub(crate) schema_payload: Option<String>,
     /// The provider reported that the session started.
@@ -1325,6 +1897,10 @@ impl Decoder {
             #[cfg(test)]
             codex_authority: None,
             #[cfg(test)]
+            reports: None,
+            #[cfg(test)]
+            report_record: ReportRecord::default(),
+            #[cfg(test)]
             schema_payload: None,
             started: false,
             persistent: false,
@@ -1346,11 +1922,41 @@ impl Decoder {
     #[cfg(test)]
     pub(crate) fn enable_output_schema(&mut self) {
         self.output_schema = true;
+        self.enable_codex_authority();
+    }
+
+    #[cfg(test)]
+    fn enable_codex_authority(&mut self) {
         if self.provider == Provider::Codex {
             self.codex_authority = Some(CodexAuthority {
                 thread: self.resume.clone(),
                 ..CodexAuthority::default()
             });
+        }
+    }
+
+    /// Interpret task reports only on the opt-in route.
+    #[cfg(test)]
+    pub(crate) fn enable_reports(&mut self, spec: ReportSpec) {
+        let parser = ReportParser::new(Some(spec), crate::operation::MAX_ANSWER_BYTES);
+        self.enable_codex_authority();
+        self.reports = Some(match self.provider {
+            Provider::Claude => ReportAdapter::Claude(Box::new(ClaudeReports::new(parser))),
+            Provider::Codex => ReportAdapter::Codex(Box::new(parser)),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_report_record(&mut self) -> ReportRecord {
+        std::mem::take(&mut self.report_record)
+    }
+
+    /// Preserve pending prose when the runner stops processing native records.
+    #[cfg(test)]
+    pub(crate) fn interrupt_reports(&mut self) -> Vec<ReportOutput> {
+        match &mut self.reports {
+            Some(ReportAdapter::Claude(claude)) => claude.interrupt(),
+            _ => Vec::new(),
         }
     }
 
@@ -1403,8 +2009,13 @@ impl Decoder {
         #[cfg(test)]
         let shape = if self.output_schema {
             match self.provider {
-                Provider::Codex => &SCHEMA_CODEX_EVENT,
+                Provider::Codex => &IDENTIFIED_CODEX_EVENT,
                 Provider::Claude => &SCHEMA_CLAUDE_EVENT,
+            }
+        } else if self.reports.is_some() {
+            match self.provider {
+                Provider::Codex => &IDENTIFIED_CODEX_EVENT,
+                Provider::Claude => &REPORT_CLAUDE_EVENT,
             }
         } else {
             shape
@@ -1413,9 +2024,103 @@ impl Decoder {
         let Some(kind) = event.get("type").and_then(Value::as_str).map(str::to_owned) else {
             return Err(invalid_record());
         };
-        match self.provider {
+        #[cfg(test)]
+        if self.provider == Provider::Claude
+            && self.reports.is_some()
+            && matches!(kind.as_str(), "system" | "result")
+            && event
+                .get("parent_tool_use_id")
+                .is_some_and(|id| !id.is_null())
+        {
+            return Ok(None);
+        }
+        let decoded = match self.provider {
             Provider::Codex => self.codex(&kind, &event),
             Provider::Claude => self.claude(&kind, &event),
+        }?;
+        #[cfg(test)]
+        if self.reports.is_some() {
+            return self.report_event(&kind, &event, decoded);
+        }
+        Ok(decoded)
+    }
+
+    #[cfg(test)]
+    fn report_event(
+        &mut self,
+        kind: &str,
+        event: &Map<String, Value>,
+        decoded: Decoded,
+    ) -> Result<Decoded, Failure> {
+        let record = &mut self.report_record;
+        match self.reports.as_mut().expect("report route") {
+            ReportAdapter::Claude(claude) => {
+                if kind == "result" {
+                    record.events.extend(claude.interrupt());
+                    if let Some((EventKind::AnswerSnapshot, raw)) = decoded {
+                        record.original_answer_bytes += raw.len();
+                        let text = if claude.frozen {
+                            raw
+                        } else {
+                            claude.parser.strip_aggregate(
+                                &raw,
+                                claude
+                                    .blocks
+                                    .values()
+                                    .map(|block| (block.id.as_ref(), block.source.as_str())),
+                            )
+                        };
+                        self.text = Some(text.clone());
+                        record.events.push(ReportOutput::Snapshot(text));
+                    }
+                    return Ok(None);
+                }
+                if !self.terminal
+                    && self.claude_initialized
+                    && event.get("parent_tool_use_id").is_none_or(Value::is_null)
+                    && event.get("error").is_none_or(Value::is_null)
+                {
+                    match kind {
+                        "stream_event"
+                            if let Some(stream) = event.get("event").and_then(Value::as_object) =>
+                        {
+                            claude.stream(stream, record)?
+                        }
+                        "assistant" => claude.assistant(event, record)?,
+                        _ => {}
+                    }
+                }
+                Ok(decoded.filter(|(kind, _)| *kind != EventKind::AnswerDelta))
+            }
+            ReportAdapter::Codex(parser) => {
+                if kind == "item.completed"
+                    && event["item"]["type"] == "agent_message"
+                    && let Some(raw) = event["item"]["text"].as_str()
+                {
+                    record.original_answer_bytes += raw.len();
+                }
+                if let Some((EventKind::AnswerSnapshot, raw)) = decoded {
+                    // CodexAuthority already checked the ID, scope and completion.
+                    let id = event["item"]["id"]
+                        .as_str()
+                        .expect("checked assistant item ID");
+                    let block = BlockId {
+                        message: id.to_owned(),
+                        index: 0,
+                    };
+                    let parts = parser.replace(Some(block), &raw)?;
+                    let authority = self.codex_authority.as_mut().expect("report authority");
+                    for part in &parts {
+                        if let ReportOutput::Snapshot(display) = part {
+                            authority.set_display(id, display.clone());
+                            self.text = Some(display.clone());
+                        }
+                    }
+                    record.events.extend(parts);
+                    return Ok(None);
+                }
+                Ok(decoded)
+            }
         }
     }
 
@@ -1437,7 +2142,7 @@ impl Decoder {
         let activity = match kind {
             "item.started" | "item.completed" => self.codex_tool_activity(item_type)?,
             #[cfg(test)]
-            "item.updated" if self.output_schema => {
+            "item.updated" if self.codex_authority.is_some() => {
                 self.codex_tool_activity(item_type)?;
                 None
             }
@@ -1464,8 +2169,26 @@ impl Decoder {
                 self.usage = usage(event.get("usage"));
                 #[cfg(test)]
                 if let Some(authority) = &self.codex_authority {
-                    self.text = authority.final_text().map(str::to_owned);
-                    self.schema_payload = self.text.clone();
+                    if self.output_schema {
+                        self.text = authority.final_text().map(str::to_owned);
+                        self.schema_payload = self.text.clone();
+                    } else {
+                        let final_text = authority.final_completion().map(|completion| {
+                            completion
+                                .display
+                                .as_ref()
+                                .unwrap_or(&completion.text)
+                                .clone()
+                        });
+                        if self.text != final_text
+                            && let Some(text) = &final_text
+                        {
+                            self.report_record
+                                .events
+                                .push(ReportOutput::Snapshot(text.clone()));
+                        }
+                        self.text = final_text;
+                    }
                 }
             }
             "turn.failed" => {
@@ -1557,7 +2280,7 @@ impl Decoder {
             return self.claude_result(event);
         }
         #[cfg(test)]
-        let check_tools = self.claude_initialized || self.output_schema;
+        let check_tools = self.claude_initialized || self.output_schema || self.reports.is_some();
         #[cfg(not(test))]
         let check_tools = self.claude_initialized;
         if !check_tools {
@@ -1786,6 +2509,37 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_block_index_keeps_distinct_messages_out_of_lookup() {
+        let mut claude = ClaudeReports::new(ReportParser::new(None, 0));
+        for group in 0..16_000 {
+            let message = group.to_string();
+            let slot = claude.slot(Some(BlockId { message, index: 3 })).unwrap();
+            assert_eq!(slot, (group, 3));
+        }
+        let key = |index| {
+            Some(BlockId {
+                message: "0".into(),
+                index,
+            })
+        };
+        assert_eq!(claude.slot(key(1)).unwrap(), (0, 1));
+        assert_eq!(claude.slot(key(3)).unwrap(), (0, 3));
+        assert_eq!(claude.blocks.keys().next(), Some(&(0, 1)));
+        assert_eq!(claude.blocks.keys().next_back(), Some(&(15_999, 3)));
+        assert_eq!(claude.messages.len(), 16_000);
+    }
+
+    #[test]
+    fn unidentified_claude_slots_charge_metadata() {
+        let mut claude = ClaudeReports::new(ReportParser::new(None, 0));
+        claude.metadata_bytes =
+            crate::operation::MAX_ANSWER_BYTES - std::mem::size_of::<(ClaudeSlot, ClaudeText)>();
+        assert_eq!(claude.slot(None), Ok((0, 0)));
+        assert_eq!(claude.slot(None).unwrap_err().code, "protocol_error");
+        assert_eq!(claude.blocks.len(), 1);
+    }
 
     #[test]
     fn codex_selection_and_replay_share_exec_and_acknowledged_scope() {
