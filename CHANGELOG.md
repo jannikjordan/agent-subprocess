@@ -24,6 +24,9 @@
 
 ### Fixed
 
+- Reject repeated recognized run fields before selector and mode validation,
+  including a failed numeric decode followed by a valid replacement.
+
 - Preserve run selector errors for out-of-range JSON numbers before any CLI starts.
 
 - Accept newer stable CLI releases for ephemeral interactive sessions.

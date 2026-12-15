@@ -63,6 +63,11 @@ exchange JSON lines over the core's stdin and stdout.
 An SDK that follows this page never sends an invalid frame, so the core
 rows guard against SDK defects and protect the provider processes.
 
+Run frames reject repeated recognized members before selector and mode
+validation. Escaped keys with the same decoded spelling count as repeated.
+Unknown members remain ignored. The Python encoder never emits repeated
+run members.
+
 ## Versioning
 
 - `hello.protocol` carries the protocol major version. This page and the

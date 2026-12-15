@@ -111,6 +111,19 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
                                             "unsupported_setting", message,
                                             os=_run_rules.host_os(), eligible=_run_rules.verified)
 
+    def test_python_encodes_recognized_run_fields_once(self):
+        from agent_subprocess import _wire, ReportSpec, ReportType
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}},
+                  "required": ["ok"], "additionalProperties": False}
+        reports = ReportSpec((ReportType("done", {"ok": "boolean"}),))
+        for features in ({"output_schema": schema}, {"reports": reports}):
+            selection = request(session="persistent", resume_session_id=ID, **features)
+            pairs = json.loads(_wire.encode_run("preflight", selection), object_pairs_hook=list)
+            keys = [name for name, value in pairs]
+            self.assertEqual(len(keys), len(set(keys)))
+            for name in ("permissions", "deadline_seconds", "session", "resume_session_id", *features):
+                self.assertEqual(keys.count(name), 1)
+
     async def test_combined_poison_payloads_precede_copy_iteration_and_prompt_encoding(self):
         selection = request(output_schema=Poison(), reports=Poison())
         selection = dataclasses.replace(selection, prompt=Poison(), model=Poison())
@@ -256,6 +269,49 @@ class WireTest(unittest.IsolatedAsyncioTestCase):
                         raw = json.dumps(frame).replace('"overflow-selector"', "1e1000")
                         self.assertEqual(await self.wire({}, raw=raw), {"code": "invalid_request", "message": message})
                         self.assertEqual(observations(root, "claude"), [], "a provider was launched")
+
+    async def test_repeated_run_fields_fail_before_selectors_and_mode_rules(self):
+        expected = {"code": "invalid_request", "message": "The SDK sent an invalid protocol frame."}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            executable = install_fake(root, "claude", {"run": {"steps": []}})
+            base = dict(type="run", run_id="preflight", provider="claude", cwd=str(root),
+                        prompt="Synthetic.", permissions="prompt_only", deadline_seconds=20,
+                        executable=executable, output_schema={}, reports={})
+            values = base | {"model": "synthetic", "effort": "low", "session": "persistent", "resume_session_id": ID}
+            for parameter, value in values.items():
+                tokens = [json.dumps(value), json.dumps(value)]
+                if parameter not in ("type", "run_id", "provider"):
+                    sequences = [["1e1000", tokens[-1]], [tokens[0], "1e1000"], tokens]
+                else:
+                    sequences = [tokens]
+                for sequence in sequences:
+                    for features_first in (True, False):
+                        with self.subTest(parameter=parameter, sequence=sequence, features_first=features_first):
+                            frame = dict(base)
+                            frame.pop(parameter, None)
+                            fields = json.dumps(frame)[1:-1]
+                            repeated = ",".join(json.dumps(parameter) + ":" + token for token in sequence)
+                            raw = "{" + (fields + "," + repeated if features_first else repeated + "," + fields) + "}"
+                            self.assertEqual(await self.wire({}, raw=raw), expected)
+                            self.assertEqual(observations(root, "claude"), [], "a provider was launched")
+            frame = dict(base)
+            frame.pop("deadline_seconds")
+            fields = json.dumps(frame)[1:-1]
+            for duplicate in (
+                '"deadline_seconds":1e1000,"deadline_seconds":20,"deadline_seconds":30',
+                r'"deadline_seconds":1e1000,"deadl\u0069ne_seconds":20',
+                '"deadline_seconds":0,"deadline_seconds":20',
+            ):
+                self.assertEqual(await self.wire({}, raw="{" + duplicate + "," + fields + "}"), expected)
+            for parameter in ("cwd", "prompt", "model", "effort", "executable"):
+                frame = base | {parameter: "overflow-selector"}
+                raw = json.dumps(frame).replace('"overflow-selector"', "1e1000")
+                self.assertEqual(await self.wire({}, raw=raw), expected)
+            self.assertEqual(observations(root, "claude"), [], "a provider was launched")
+            error = await self.wire({}, raw=json.dumps(base)[:-1] + ',"ignored":1e1000,"ignored":20}')
+            self.assertEqual(error["code"], "unsupported_setting")
+            self.assertTrue(error["message"].startswith(COMBINED))
 
     async def test_wire_selector_errors_and_malformed_envelope_precede_exclusion(self):
         fields = {"output_schema": {}, "reports": {}}

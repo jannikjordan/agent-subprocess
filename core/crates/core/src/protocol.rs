@@ -316,6 +316,7 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
 struct Members<'a> {
     fields: &'static [Field],
     repeated: Option<&'a mut bool>,
+    presence_only: bool,
 }
 
 struct Field {
@@ -402,11 +403,17 @@ impl<'de> Visitor<'de> for Members<'_> {
                 access.next_value::<IgnoredAny>()?;
                 continue;
             }
+            if self.presence_only {
+                access.next_value::<IgnoredAny>()?;
+                members.insert(key, Value::Null);
+                continue;
+            }
             let value = match field.projection {
                 Projection::Value => access.next_value()?,
                 Projection::Object(inner) => Value::Object(access.next_value_seed(Members {
                     fields: inner,
                     repeated: None,
+                    presence_only: false,
                 })?),
                 Projection::Payload { unique, ref format } => {
                     // Keep the command attributable when a value cannot be decoded. Null
@@ -447,6 +454,7 @@ fn members(text: &str, fields: &'static [Field]) -> Option<Map<String, Value>> {
     Members {
         fields,
         repeated: None,
+        presence_only: false,
     }
     .read(text)
 }
@@ -500,6 +508,7 @@ fn parse_session_frame(text: &str) -> Inbound {
     let header = Members {
         fields: TYPE_HEADER,
         repeated: Some(&mut repeated),
+        presence_only: false,
     };
     let Some(header) = header.read(text) else {
         return Inbound::Invalid;
@@ -520,6 +529,7 @@ fn parse_session_frame(text: &str) -> Inbound {
     let command = Members {
         fields,
         repeated: Some(&mut repeated),
+        presence_only: false,
     };
     let Some(mut frame) = command.read(text) else {
         return Inbound::Invalid;
@@ -554,6 +564,30 @@ const RUN: &[Field] = &[
     raw_payload("output_schema"),
     raw_payload("reports"),
 ];
+/// Reject duplicate recognized keys before decoding can discard an earlier failure.
+fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
+    let Some(RunIdentity { run_id, provider }) = identity(&header, "run_id") else {
+        return Inbound::Invalid;
+    };
+    let mut repeated = false;
+    let Some(presence) = (Members {
+        fields: RUN,
+        repeated: Some(&mut repeated),
+        presence_only: true,
+    })
+    .read(text) else {
+        return Inbound::Invalid;
+    };
+    if !repeated && let Some(frame) = members(text, RUN) {
+        return parse_run(&frame);
+    }
+    Inbound::InvalidRun {
+        run_id,
+        provider,
+        scoped: presence.contains_key("output_schema") || presence.contains_key("reports"),
+    }
+}
+
 const INVENTORY: &[Field] = &[
     plain("type"),
     plain("include_usage"),
@@ -583,9 +617,7 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
         return Inbound::Invalid;
     };
     match (header.get("type").and_then(Value::as_str), first) {
-        // Without its request members the header alone yields an invalid
-        // run for a valid identity.
-        (Some("run"), true) => parse_run(&members(text, RUN).unwrap_or(header)),
+        (Some("run"), true) => parse_run_frame(text, header),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
         (Some("open_session"), true) => members(text, SESSION_IDENTITY)
@@ -1672,6 +1704,75 @@ mod tests {
             let failure = request.selector_failure.unwrap();
             assert_eq!(failure.code, "invalid_request");
             assert_eq!(failure.message, message);
+        }
+    }
+
+    #[test]
+    fn repeated_run_fields_precede_selector_and_mode_validation() {
+        for (parameter, value) in [
+            ("deadline_seconds", "20"),
+            ("permissions", "\"prompt_only\""),
+            ("session", "\"persistent\""),
+            (
+                "resume_session_id",
+                "\"00000000-0000-0000-0000-000000000000\"",
+            ),
+            ("cwd", "\"/w\""),
+            ("prompt", "\"Synthetic.\""),
+            ("model", "\"synthetic\""),
+            ("effort", "\"low\""),
+            ("executable", "[\"/absent-synthetic-cli\"]"),
+            ("output_schema", "{}"),
+            ("reports", "{}"),
+        ] {
+            for (first, last) in [("1e1000", value), (value, "1e1000"), (value, value)] {
+                for features_first in [true, false] {
+                    let mut frame = json!({"type":"run", "run_id":"r1", "provider":"claude", "cwd":"/w",
+                        "prompt":"Synthetic.", "permissions":"prompt_only", "deadline_seconds":20,
+                        "output_schema":{}, "reports":{}});
+                    frame.as_object_mut().unwrap().remove(parameter);
+                    let text = frame.to_string();
+                    let body = &text[1..text.len() - 1];
+                    let duplicate = format!("\"{parameter}\":{first},\"{parameter}\":{last}");
+                    let raw = if features_first {
+                        format!("{{{body},{duplicate}}}")
+                    } else {
+                        format!("{{{duplicate},{body}}}")
+                    };
+                    assert!(
+                        matches!(
+                            parse_frame(raw.as_bytes(), true),
+                            Inbound::InvalidRun { scoped: true, .. }
+                        ),
+                        "{raw}"
+                    );
+                }
+            }
+        }
+        for duplicate in [
+            r#""deadline_seconds":1e1000,"deadl\u0069ne_seconds":20"#,
+            r#""deadline_seconds":1e1000,"deadline_seconds":20,"deadline_seconds":30"#,
+            r#""deadline_seconds":0,"deadline_seconds":20"#,
+        ] {
+            let raw = format!(
+                r#"{{"type":"run","run_id":"r1","provider":"claude","cwd":"/w","prompt":"Synthetic.",{duplicate},"permissions":"prompt_only","output_schema":{{}},"reports":{{}}}}"#
+            );
+            let Inbound::InvalidRun {
+                scoped,
+                run_id,
+                provider,
+            } = parse_frame(raw.as_bytes(), true)
+            else {
+                panic!("a duplicate field escaped frame validation");
+            };
+            assert!(scoped);
+            let failure = Failure::invalid_frame();
+            assert_eq!(failure.code, "invalid_request");
+            assert_eq!(failure.message, "The SDK sent an invalid protocol frame.");
+            assert_eq!(
+                failed_result(&run_id, provider, &failure).error.unwrap()["message"],
+                failure.message
+            );
         }
     }
 
