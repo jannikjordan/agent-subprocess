@@ -40,6 +40,13 @@ from ._session_events import SessionResult
 PROTOCOL_VERSION = 1
 MAX_OUTBOUND_FRAME_BYTES = 8 * 1024 * 1024
 MAX_INBOUND_FRAME_BYTES = 32 * 1024 * 1024
+MAX_SCHEMA_BYTES = 16 * 1024
+MAX_STRUCTURED_OUTPUT_BYTES = 1024 * 1024
+_MAX_EXACT_CONTAINERS = 32
+_MAX_EXACT_VALUES = 65_536
+_MAX_NUMBER_BYTES = 64
+_MIN_INTEGER = -(2**63)
+_MAX_INTEGER = 2**63 - 1
 # Counts on the wire (sequence, usage, window minutes) are unsigned 64-bit.
 MAX_COUNT = 2**64 - 1
 CANCEL_FRAME = b'{"type":"cancel"}\n'
@@ -317,6 +324,7 @@ _TOKEN = re.compile(
     r"|(\[(?:[ \t\n\r]*\[)*+)|(\](?:[ \t\n\r]*\])*+)|([{},:]))"
 )
 _WHITESPACE = re.compile(r"[ \t\n\r]*")
+_EXACT_NUMBER = re.compile(_NUMBER)
 
 
 def _skip_space(text: str, pos: int) -> int:
@@ -343,6 +351,20 @@ class _JsonBuilder:
         self.append(container)
         self.containers.append(container)
 
+    def read_key(self, text: str, start: int, end: int) -> None:
+        self.key, _ = _scalar_value(text, start)
+
+    def read_scalar(self, text: str, start: int, end: int, is_string: bool) -> None:
+        value, _ = _scalar_value(text, start)
+        self.append(value)
+
+    def push_arrays(self, count: int) -> None:
+        for _ in range(count):
+            self.push([])
+
+    def close(self, delimiter: bytes, count: int = 1) -> None:
+        del self.containers[-count:]
+
 
 def _skip_value(text: str, pos: int, builder: _JsonBuilder | None = None) -> int:
     """Scan a JSON value, optionally retaining each of its parsed tokens."""
@@ -362,16 +384,15 @@ def _skip_value(text: str, pos: int, builder: _JsonBuilder | None = None) -> int
             state = "value"
         elif state in ("key", "object_start") and kind == 1:
             if builder is not None:
-                builder.key, _ = _scalar_value(text, match.start(1))
+                builder.read_key(text, match.start(1), match.end(1))
             state = "colon"
         elif state == "after" and punct == ",":
             state = "key" if stack.endswith(b"{") else "value"
         elif opening and kind == 3:
             count = text.count("[", match.start(3), match.end(3))
-            stack += b"[" * count
             if builder is not None:
-                for _ in range(count):
-                    builder.push([])
+                builder.push_arrays(count)
+            stack += b"[" * count
             state = "array_start"
         elif opening and punct == "{":
             stack += b"{"
@@ -380,8 +401,7 @@ def _skip_value(text: str, pos: int, builder: _JsonBuilder | None = None) -> int
             state = "object_start"
         elif opening and kind in (1, 2):
             if builder is not None:
-                value, _ = _scalar_value(text, match.start(kind))
-                builder.append(value)
+                builder.read_scalar(text, match.start(kind), match.end(kind), kind == 1)
             if not stack:
                 return pos
             state = "after"
@@ -391,7 +411,7 @@ def _skip_value(text: str, pos: int, builder: _JsonBuilder | None = None) -> int
                 raise _Syntax
             del stack[-count:]
             if builder is not None:
-                del builder.containers[-count:]
+                builder.close(b"]", count)
             if not stack:
                 return pos
             state = "after"
@@ -400,7 +420,7 @@ def _skip_value(text: str, pos: int, builder: _JsonBuilder | None = None) -> int
         ):
             stack.pop()
             if builder is not None:
-                builder.containers.pop()
+                builder.close(b"}")
             if not stack:
                 return pos
             state = "after"
@@ -449,6 +469,201 @@ def _scalar_value(text: str, pos: int) -> tuple[Any, int]:
     return value, end
 
 
+def _read_exact_number(token: str) -> int | Decimal:
+    """Check the wire bounds before converting a number to its public type."""
+    if len(token) > _MAX_NUMBER_BYTES or not _EXACT_NUMBER.fullmatch(token):
+        raise _Syntax
+    _, _, explicit = token.lower().partition("e")
+    if explicit and abs(int(explicit)) > 999:
+        raise _Syntax
+    value = _parse_decimal(token)
+    if value.is_zero():
+        return 0
+    adjusted = value.adjusted()
+    digits = value.as_tuple().digits
+    # Strip trailing zeros without rounding in the caller's decimal context.
+    significant = len(digits)
+    while digits[significant - 1] == 0:
+        significant -= 1
+    if significant > 34 or not -308 <= adjusted <= 18:
+        raise _Syntax
+    if not _MIN_INTEGER <= value <= _MAX_INTEGER:
+        raise _Syntax
+    if adjusted >= significant - 1:
+        return int(value)
+    return value
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class _ExactPayload:
+    """Keep the typed JSON and its compact wire bytes out of reprs."""
+
+    _value: Any
+    _compact: bytes
+
+    def value(self) -> Any:
+        return self._value
+
+    def compact(self) -> bytes:
+        return self._compact
+
+
+class _ExactJsonBuilder(_JsonBuilder):
+    """Build typed JSON and emit the same bounded compact form for either input."""
+
+    def __init__(self, byte_limit: int) -> None:
+        super().__init__()
+        self._data = bytearray()
+        self._byte_limit = byte_limit
+        self._values_left = _MAX_EXACT_VALUES
+
+    def payload(self) -> _ExactPayload:
+        return _ExactPayload(self.value, bytes(self._data))
+
+    @property
+    def _remaining(self) -> int:
+        return self._byte_limit - len(self._data)
+
+    def _write(self, chunk: bytes) -> None:
+        if len(chunk) > self._remaining:
+            raise _Syntax
+        self._data.extend(chunk)
+
+    def _write_string(self, value: str) -> None:
+        if len(value) + 2 > self._remaining:
+            raise _Syntax
+        self._write(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+    def _read_string(self, text: str, start: int, end: int) -> str:
+        # A JSON escape consumes at most six input bytes per compact byte.
+        if end - start > 6 * self._remaining + 2:
+            raise _Syntax
+        value, _ = _DECODER.raw_decode(text, start)
+        return value
+
+    def read_key(self, text: str, start: int, end: int) -> None:
+        self.member(self._read_string(text, start, end))
+
+    def member(self, key: str) -> None:
+        parent = self.containers[-1]
+        if key in parent:
+            raise _Syntax
+        if parent:
+            self._write(b",")
+        self._write_string(key)
+        self._write(b":")
+        self.key = key
+
+    def append(self, value: Any) -> None:
+        self._values_left -= 1
+        if self._values_left < 0:
+            raise _Syntax
+        if self.containers and isinstance(parent := self.containers[-1], list) and parent:
+            self._write(b",")
+        super().append(value)
+
+    def read_scalar(self, text: str, start: int, end: int, is_string: bool) -> None:
+        if is_string:
+            self.string(self._read_string(text, start, end))
+        elif text[start] in "-0123456789":
+            if end - start > _MAX_NUMBER_BYTES:
+                raise _Syntax
+            self.number(text[start:end])
+        else:
+            self.literal(_scalar_value(text, start)[0])
+
+    def string(self, value: str) -> None:
+        self.append(value)
+        self._write_string(value)
+
+    def number(self, token: str) -> None:
+        value = _read_exact_number(token)
+        self.append(value)
+        self._write(b"0" if value == 0 else token.encode("ascii"))
+
+    def literal(self, value: bool | None) -> None:
+        self.append(value)
+        self._write(json.dumps(value).encode("ascii"))
+
+    def push(self, container: dict | list) -> None:
+        if len(self.containers) == _MAX_EXACT_CONTAINERS:
+            raise _Syntax
+        super().push(container)
+        self._write(b"[" if isinstance(container, list) else b"{")
+
+    def close(self, delimiter: bytes, count: int = 1) -> None:
+        super().close(delimiter, count)
+        self._write(delimiter * count)
+
+    def push_arrays(self, count: int) -> None:
+        if count > _MAX_EXACT_CONTAINERS - len(self.containers):
+            raise _Syntax
+        super().push_arrays(count)
+
+
+def _snapshot_exact_object(source: object, byte_limit: int) -> _ExactPayload:
+    """Read caller-owned containers once and return a bounded wire snapshot."""
+    builder = _ExactJsonBuilder(byte_limit)
+    active: set[int] = set()
+    # Keep the owners alive so a temporary container's identity cannot be reused.
+    memo: dict[int, tuple[object, list[tuple[Any, Any]]]] = {}
+
+    def visit_container(value: Mapping | list | tuple) -> None:
+        identity = id(value)
+        if identity in active:
+            raise _Syntax
+        active.add(identity)
+        mapping = isinstance(value, Mapping)
+        builder.push({} if mapping else [])
+        saved = memo.get(identity)
+        captured: list[tuple[Any, Any]] = []
+        entries = saved[1] if saved is not None else (
+            value.items() if mapping else enumerate(value)
+        )
+        # Capture entries incrementally so the wire limits also bound custom iterators.
+        for key, item in entries:
+            if saved is None:
+                captured.append((key, item))
+            if mapping:
+                if not isinstance(key, str):
+                    raise _Syntax
+                builder.member(str.__str__(key))
+            visit(item)
+        builder.close(b"}" if mapping else b"]")
+        if saved is None:
+            memo[identity] = (value, captured)
+        active.remove(identity)
+
+    def visit(value: object) -> None:
+        if isinstance(value, (Mapping, list, tuple)):
+            visit_container(value)
+        elif isinstance(value, str):
+            builder.string(str.__str__(value))
+        elif value is None or isinstance(value, bool):
+            builder.literal(value)
+        elif isinstance(value, int):
+            integer = int.__int__(value)
+            if not _MIN_INTEGER <= integer <= _MAX_INTEGER:
+                raise _Syntax
+            builder.number(str(integer))
+        elif isinstance(value, float):
+            builder.number(float.__repr__(value))
+        elif isinstance(value, Decimal):
+            # Keep the spelling independent of the caller's context capitals.
+            builder.number(Decimal.__format__(value, "G"))
+        else:
+            raise _Syntax
+
+    try:
+        if isinstance(source, Mapping):
+            visit(source)
+            return builder.payload()
+    except Exception:
+        # Iterating a custom mapping can execute caller code and raise.
+        pass
+    raise _bad_request("The request payload must be a strict JSON object within its limits.")
+
+
 Check = Callable[[object], bool]
 
 
@@ -460,9 +675,19 @@ class ByMember:
     fields: Mapping[str, "Field"]
 
 
+@dataclass(frozen=True, slots=True)
+class ExactPayload:
+    """A strict nested JSON field with an inclusive compact byte limit."""
+
+    byte_limit: int
+
+
 # A field can hold a shaped object, an array of shaped objects or scalars,
-# or arbitrary JSON (True).
-Inner = Mapping[str, "Field"] | tuple[Mapping[str, "Field"] | None] | ByMember | Literal[True]
+# strict JSON, or arbitrary JSON (True).
+Inner = (
+    Mapping[str, "Field"] | tuple[Mapping[str, "Field"] | None] | ByMember | ExactPayload
+    | Literal[True]
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,6 +703,33 @@ class Field:
     inner: Inner | None = None
     content_limit: int | None = None
     counts_as_content: bool = False
+    strict_descendants_only: bool = False
+
+
+def _exact_projection(field: Field) -> Field | None:
+    """Keep the strict descendants of a value that the frame will discard."""
+    inner = field.inner
+    if isinstance(inner, ExactPayload):
+        return Field(field.check, inner=inner)
+    children = inner[0] if isinstance(inner, tuple) else inner
+    if not isinstance(children, Mapping):
+        return None
+    if isinstance(children, _EveryMember):
+        strict = _exact_projection(children._field)
+        if strict is None:
+            return None
+        projected = _EveryMember(strict)
+    else:
+        projected = {
+            name: strict for name, child in children.items()
+            if (strict := _exact_projection(child)) is not None
+        }
+        if not projected:
+            return None
+    return Field(
+        field.check, inner=(projected,) if isinstance(inner, tuple) else projected,
+        strict_descendants_only=True,
+    )
 
 
 @dataclass(slots=True)
@@ -510,11 +762,15 @@ def _value(
         return _members(text, pos, inner, budget)
     if isinstance(inner, tuple) and text.startswith("[", pos):
         return _items(text, pos, inner[0], budget)
+    if isinstance(inner, ExactPayload):
+        exact = _ExactJsonBuilder(inner.byte_limit)
+        end = _skip_value(text, pos, exact)
+        return exact.payload(), end
     if inner is True:
         builder = _JsonBuilder()
         end = _skip_value(text, pos, builder)
         return builder.value, end
-    if text.startswith(("{", "["), pos):
+    if field.strict_descendants_only or text.startswith(("{", "["), pos):
         return _OPAQUE, _skip_value(text, pos)
     return _scalar_value(text, pos)
 
@@ -548,6 +804,8 @@ def _store(
     """Decode a known member into `members`, or skip an unknown one."""
     if field is None:
         return _skip_value(text, _skip_space(text, pos))
+    if isinstance(field.inner, ExactPayload) and key in members:
+        raise _Syntax
     _check_text(key)
     members[key], pos = _value(text, pos, field, budget)
     return pos
@@ -557,8 +815,8 @@ def _members(
     text: str, pos: int, fields: Mapping[str, Field], budget: _ByteBudget | None,
 ) -> tuple[dict, int]:
     members: dict[str, Any] = {}
-    # A capped object charges the retained values. Scan its members first
-    # so an overwritten value is neither materialized nor charged.
+    # A capped object charges the retained values. Only strict descendants
+    # need to be decoded in overwritten values.
     pending: dict[str, tuple[int, Field]] | None = {} if budget is not None else None
     _, pos = _expect(text, pos, "{")
     if _at(text, pos, "}"):
@@ -566,9 +824,12 @@ def _members(
     while True:
         key, pos = _key(text, pos)
         field = fields.get(key)
-        if pending is None or field is None:
+        if pending is None or field is None or isinstance(field.inner, ExactPayload):
             pos = _store(text, pos, key, field, members, budget)
         else:
+            prior = pending.get(key)
+            if prior is not None and (strict := _exact_projection(prior[1])) is not None:
+                _value(text, prior[0], strict)
             start = _skip_space(text, pos)
             pending[key] = (start, field)
             pos = _skip_value(text, start)
@@ -605,48 +866,66 @@ def _read(text: str, tables: Mapping[str, Mapping[str, Field]]) -> dict | None:
     """Decode the known members of the frame in `text`, or None.
 
     `tables` maps each frame type to its fields. Members that precede `type`
-    are syntax-checked once and decoded after it, so the order of members
-    never changes the outcome. The members of other frame types are unknown.
+    are scanned without saving offsets and decoded after the table is known.
+    The members of other frame types are unknown.
     """
     members: dict[str, Any] = {}
-    deferred: dict[str, tuple[int, ByMember]] = {}
+    fields: Mapping[str, Field] = {}
+    deferred: dict[str, tuple[int, ByMember, bool]] = {}
+    overwritten: dict[str, tuple[int, Field]] = {}
 
-    def store(key: str, pos: int, field: Field | None) -> int:
+    def store(key: str, pos: int) -> int:
+        field = fields.get(key)
         if field is not None and isinstance(field.inner, ByMember):
-            start = _skip_space(text, pos)
-            deferred[key] = (start, field.inner)
-            return _skip_value(text, start)
+            deferred[key] = (pos, field.inner, key in deferred)
+            return _skip_value(text, _skip_space(text, pos))
         return _store(text, pos, key, field, members)
 
+    def check_prior(key: str, pos: int) -> int:
+        retained = overwritten.get(key)
+        if retained is not None and pos < retained[0]:
+            return _value(text, pos, retained[1])[1]
+        return _skip_value(text, _skip_space(text, pos))
+
+    def revisit(stop: int, project: Callable[[str, int], int]) -> None:
+        pos = first
+        while pos < stop:
+            key, start = _key(text, pos)
+            if start >= stop:
+                break
+            _, pos = _expect(text, project(key, start), ",", "}")
+
     try:
-        _, pos = _expect(text, _skip_space(text, 0), "{")
-        fields: Mapping[str, Field] | None = None  # None until `type` is read
-        before: list[tuple[str, int]] = []  # members seen before `type`
+        _, first = _expect(text, _skip_space(text, 0), "{")
+        pos = first
         while True:
-            key, pos = _key(text, pos)
-            if key == "type" and fields is None:
-                pos = _store(text, pos, key, _TYPE, members)
+            key, start = _key(text, pos)
+            if key == "type":
+                if key in members:
+                    raise _Syntax  # two types
+                end = _store(text, start, key, _TYPE, members)
                 kind = members["type"]
                 fields = tables.get(kind, {}) if isinstance(kind, str) else {}
-                for name, start in before:
-                    store(name, start, fields.get(name))
-            elif fields is None:
-                start = _skip_space(text, pos)
-                pos = _skip_value(text, start)
-                before.append((key, start))
-            elif key == "type":
-                raise _Syntax  # two types
+                revisit(pos, store)
             else:
-                pos = store(key, pos, fields.get(key))
-            token, pos = _expect(text, pos, ",", "}")
+                end = store(key, start)
+            token, pos = _expect(text, end, ",", "}")
             if token == "}":
                 break
         if "type" not in members or _skip_space(text, pos) != len(text):
             return None
-        for name, (start, choice) in deferred.items():
+        for name, (start, choice, repeated) in deferred.items():
             key = members.get(choice.name)
             field = choice.fields.get(key) if isinstance(key, str) else None
+            if repeated and field is not None:
+                if isinstance(field.inner, ExactPayload):
+                    raise _Syntax
+                if (strict := _exact_projection(field)) is not None:
+                    overwritten[name] = (start, strict)
             _store(text, start, name, field, members)
+        if overwritten:
+            # Only a resolved strict descendant needs materializing from a discarded value.
+            revisit(max(start for start, _ in overwritten.values()), check_prior)
     except (_Syntax, ValueError, RecursionError):
         return None
     return members
@@ -821,6 +1100,8 @@ def _validate(values: object, label: str, fields: Mapping[str, Field]) -> None:
         field = fields.get(name)
         if field is None:
             continue
+        if isinstance(value, _ExactPayload):
+            value = value.value()
         if not field.check(value):
             # Free member names, such as usage keys, came from the frame.
             member = f" ({name})" if name in fields else ""
