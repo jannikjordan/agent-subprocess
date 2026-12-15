@@ -146,14 +146,17 @@ fn windows_rejects_a_junction_even_when_its_target_is_private() {
 
 #[cfg(unix)]
 #[test]
-fn posix_requires_a_private_or_system_sticky_base() {
+fn posix_requires_a_private_or_trusted_sticky_base() {
     let fixture = Fixture::new();
     let base = fixture.base("shared");
     chmod(&base, 0o755);
     fixture.refuse(&base);
-    // Verify the system base without creating any fixture there.
-    let location = os::location(Path::new("/tmp")).unwrap();
-    Base::walk(&fixture.security, &location, os::verify_mount).unwrap();
+    let child = fixture.private(&base, "private");
+    chmod(&base, 0o777);
+    fixture.refuse(&child);
+    chmod(&base, 0o1777);
+    drop(fixture.schema(&base));
+    drop(fixture.schema(&child));
 }
 
 #[cfg(target_os = "macos")]
@@ -205,11 +208,24 @@ fn linux_acl_mask_bounds_named_user_writes() {
                 0,
             )
         };
-        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     };
-    set_access_acl(5);
+    if let Err(error) = set_access_acl(5) {
+        if error.raw_os_error() == Some(libc::EOPNOTSUPP) {
+            let _ = writeln!(
+                io::stderr(),
+                "Skipping the named-user ACL test because the filesystem lacks POSIX ACL support."
+            );
+            return;
+        }
+        panic!("setting the initial POSIX ACL failed: {error}");
+    }
     drop(fixture.schema(&base));
-    set_access_acl(7);
+    set_access_acl(7).unwrap();
     fixture.refuse(&base);
     assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
 }

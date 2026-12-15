@@ -92,13 +92,13 @@ pub(super) fn verify(
     let owner = info.uid();
     let mode = info.mode() & 0o7777;
     // The local Linux filesystems above expose the POSIX access ACL mask in
-    // the group mode bits. Root-owned sticky directories protect trusted children.
-    let sticky = owner == 0 && mode & 0o1000 != 0;
+    // the group mode bits. In a sticky directory, the directory owner can
+    // replace children, so that owner must also be trusted.
+    let trusted = owner == 0 || owner == namespace.0;
+    let sticky = trusted && mode & 0o1000 != 0;
     let private = owner == namespace.0 && mode == 0o700;
     let allowed = match (kind, access) {
-        (Kind::Directory, Access::Ancestor) => {
-            sticky || (owner == 0 || owner == namespace.0) && mode & 0o022 == 0
-        }
+        (Kind::Directory, Access::Ancestor) => sticky || trusted && mode & 0o022 == 0,
         (Kind::Directory, Access::Base) => sticky || private,
         (Kind::Directory, Access::Private) => private,
         (Kind::File, _) => owner == namespace.0 && mode == 0o600,
