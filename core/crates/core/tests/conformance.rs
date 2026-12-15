@@ -3261,7 +3261,6 @@ fn release_core_ignores_test_hooks() {
         include_str!("../../../../protocol/conformance/help/claude.txt"),
         "\n",
         include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
-        "\nOptions:\n  --json-schema <JSON>\n",
     );
     let scenario = json!({
         "help": { "raw": help },

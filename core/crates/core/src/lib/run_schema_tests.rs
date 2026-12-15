@@ -35,6 +35,22 @@ fn schema_flag(provider: Provider) -> &'static str {
     }
 }
 
+fn with_schema_help(help: &str, provider: Provider, present: bool) -> String {
+    // Checkout line endings vary, so match declarations by their option name.
+    let flag = schema_flag(provider);
+    let declares_schema = |line: &str| line.split_whitespace().next() == Some(flag);
+    let mut lines: Vec<_> = help.lines().collect();
+    if !present {
+        lines.retain(|line| !declares_schema(line));
+    } else if !lines.iter().copied().any(declares_schema) {
+        lines.push(match provider {
+            Provider::Claude => "  --json-schema <schema>",
+            Provider::Codex => "      --output-schema <FILE>",
+        });
+    }
+    lines.join("\n")
+}
+
 fn help(provider: Provider, schema: bool) -> String {
     let (built_in, account) = match provider {
         Provider::Codex => (EXEC_HELP, APP_HELP),
@@ -44,15 +60,10 @@ fn help(provider: Provider, schema: bool) -> String {
         ),
     };
     // The fake's custom help is shared by the root and account scopes.
-    if schema {
-        format!("{built_in}\n{account}")
-    } else {
-        let without_schema: Vec<_> = built_in
-            .lines()
-            .filter(|line| !line.trim_start().starts_with(schema_flag(provider)))
-            .collect();
-        format!("{}\n{account}", without_schema.join("\n"))
-    }
+    format!(
+        "{}\n{account}",
+        with_schema_help(built_in, provider, schema)
+    )
 }
 
 fn init(tools: &[&str], servers: Value) -> Value {
@@ -618,7 +629,8 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
     let provider = Provider::Codex;
     let nested_help =
         include_str!("../../../../../protocol/conformance/help/codex-exec-resume.txt");
-    let schema_declaration = "\n      --output-schema <FILE>\n";
+    // Exercise Windows checkout line endings on every host.
+    let as_crlf = |help: &str| help.lines().collect::<Vec<_>>().join("\r\n");
     for (parent_schema, nested_positionals) in [(true, true), (false, true), (true, false)] {
         let fake = Fake::new(provider, false, vec![], terminal(provider));
         let scenario_path = fake.root.path().join("scenario.json");
@@ -626,6 +638,8 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
         platform::create_private_directory(&store).unwrap();
         let mut env = crate::providers::child_environment();
         env.push(("CODEX_HOME".into(), store.into_os_string()));
+        let parent_help = as_crlf(EXEC_HELP);
+        let nested_help = as_crlf(nested_help);
         let hook = Box::new(move |spec: &Spec| {
             let help = match spec.argv[2..]
                 .iter()
@@ -633,15 +647,13 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
                 .collect::<Vec<_>>()
                 .as_slice()
             {
-                ["exec", "--help"] if parent_schema => EXEC_HELP.to_owned(),
-                ["exec", "--help"] => EXEC_HELP.replace(schema_declaration, "\n"),
+                ["exec", "--help"] => with_schema_help(&parent_help, provider, parent_schema),
                 ["exec", "resume", "--help"] if !nested_positionals => {
                     nested_help.replace("[SESSION_ID]", "")
                 }
-                ["exec", "resume", "--help"] if !parent_schema => {
-                    format!("{nested_help}{schema_declaration}")
+                ["exec", "resume", "--help"] => {
+                    with_schema_help(&nested_help, provider, !parent_schema)
                 }
-                ["exec", "resume", "--help"] => nested_help.to_owned(),
                 ["app-server", "--help"] => APP_HELP.to_owned(),
                 _ => return Ok(()),
             };
