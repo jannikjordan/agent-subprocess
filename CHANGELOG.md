@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Accept newer stable CLI releases for ephemeral interactive sessions.
+  The minimums are Claude Code 2.1.346 and Codex CLI 0.177.4.
 - Keep the Python asyncio loop responsive while the SDK prepares a request,
   checks the core executable and starts the core process. The process owner
   cleans up a late launch even after startup exceeds the watchdog.

@@ -163,9 +163,10 @@ are planned.
 | Claude Code | `2.1.346` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with Haiku. |
 | Codex | `0.177.4` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with `gpt-6-luna` at low effort. |
 
-Version 0.5.1 accepts ephemeral interactive sessions only on the two CLI
-versions in the elevated rows. Elevated modes themselves use the usual
-help and runtime checks. See the [retention contract](session-contract.md#interactive-sessions).
+Ephemeral interactive sessions require a stable CLI version at or above
+the minimum for each provider. Elevated modes use the usual help and
+runtime checks.
+[Retention contract](session-contract.md#interactive-sessions)
 
 Claude maps `auto_review` to `auto` and `full_access` to `bypassPermissions`.
 Codex uses its `auto_review` reviewer with `workspace-write` and uses

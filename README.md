@@ -29,8 +29,9 @@ Rust does the work, and Python is the one SDK that ships today.
   Choose `ask`, `accept_edits`, `plan`, `auto_review` or `full_access`.
 - Resume a saved chat by native session ID, or open an ephemeral chat
   with `SessionRequest(session="ephemeral", ...)` to keep it out of native
-  session history. Version 0.5.1 supports ephemeral chat on Claude Code
-  2.1.346 and Codex CLI 0.177.4. [Embedding guide](docs/integration.md#embed-an-interactive-chat)
+  session history. Ephemeral chat requires a stable release of Claude Code
+  2.1.346 or newer, or Codex CLI 0.177.4 or newer.
+  [Embedding guide](docs/integration.md#embed-an-interactive-chat)
 
 The library adds no isolation in `auto_review` or `full_access`.
 Codex `auto_review` uses Codex's own `workspace-write` sandbox.

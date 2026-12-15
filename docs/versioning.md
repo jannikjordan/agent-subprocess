@@ -89,10 +89,10 @@ To roll back, install `v0.3.0` as shown in [pin a version](#pin-a-version).
 
 The package version in `sdks/python/pyproject.toml` covers the Python API
 and the core, which release together. The library checks options against
-installed CLI help. Ephemeral chat in 0.5.1 also requires Claude Code
-2.1.346 or Codex CLI 0.177.4. The
-[provider guide](providers.md#compatibility-checks) records compatibility
-checks.
+installed CLI help. Ephemeral chat also requires a stable CLI version at
+or above the [provider minimum](session-contract.md#interactive-sessions).
+The [provider guide](providers.md#compatibility-checks) records
+compatibility checks.
 
 ## Report bugs and request changes
 
