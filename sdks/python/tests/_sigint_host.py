@@ -26,11 +26,11 @@ def publish_core_pid(path: str) -> None:
     """Write the PID of each core the SDK launches, atomically, once it exists."""
 
     class Published(_core._CoreProcess):
-        def __init__(self, *args):
-            super().__init__(*args)
+        def _await_attachment(self, offer):
             with open(path + ".tmp", "w") as file:
                 file.write(str(self.pid))
             os.replace(path + ".tmp", path)
+            super()._await_attachment(offer)
 
     _core._CoreProcess = Published
 

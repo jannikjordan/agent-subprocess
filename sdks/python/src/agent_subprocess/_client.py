@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from . import _protocol_tables
-from ._core import CoreTransport, InventoryOperation, RunOperation, resolve_core
+from ._core import CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_api import AssistantSession
 from ._wire import Finished, WireError, _deadline
@@ -31,10 +31,10 @@ class Session:
         request: RunRequest,
         executable: str | tuple[str, ...] | None,
         *,
-        _core: Path | None = None,
+        _core: CoreLocation | None = None,
     ):
-        # A client passes the core it resolved; a session built alone resolves its own.
-        core = resolve_core() if _core is None else _core
+        # A client passes its captured selection, including the bundled default.
+        core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
         self._queue: asyncio.Queue[RunEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + 2)
@@ -123,7 +123,7 @@ class Client:
                     "Use a trusted codex or claude command with an absolute executable path."
                 )
             self._executables[provider] = tuple(map(str, argv))
-        self._core = resolve_core()
+        self._core = configured_core()
 
     async def list_providers(
         self, *, include_usage: bool = False, deadline_seconds: float = 15
