@@ -90,10 +90,8 @@ NATIVE_PROBE_SECONDS = 16
 WATCHDOG_SETTLE_SECONDS = 20
 # Help, backend, optional security fallback, TLS and its retry, sentinel and auth.
 # Five probes can audit IPC. Each probe can spend 10 s settling its group, 3 s
-# joining its proxy and 1 s draining its reply. Allow setup and final cleanup too.
-NATIVE_STARTUP_SECONDS = (
-    7 * (NATIVE_PROBE_SECONDS + 14) + 5 * live_native.IPC_OBSERVATION_SECONDS + WATCHDOG_SETTLE_SECONDS
-)
+# joining its proxy and 1 s draining its reply.
+NATIVE_STARTUP_SECONDS = 7 * (NATIVE_PROBE_SECONDS + 14) + 5 * live_native.IPC_OBSERVATION_SECONDS
 RULE_GUARD_FAILED = 3
 
 
@@ -1089,7 +1087,12 @@ class ElevatedLaunch:
     def watch(self, lease_lock):
         """Hold the lease in a child that survives the driver and takes over on EOF."""
         startup_seconds = 5 if self.fixture is not None else 45 if self.archive_only else NATIVE_STARTUP_SECONDS
-        startup_deadline = min(self.deadline, time.monotonic() + startup_seconds)
+        now = time.monotonic()
+        # Split a short budget so archive recovery can still start and settle.
+        startup_settle_seconds = min(startup_seconds, WATCHDOG_SETTLE_SECONDS, (self.deadline - now) / 2)
+        startup_deadline = min(self.deadline - startup_settle_seconds, now + startup_seconds)
+        if startup_deadline <= now:
+            raise WatchdogStartupError("The campaign has no time left for watchdog startup and cleanup.")
         self.ticket.mkdir(mode=0o700)
         config = self.ticket / "fixture.json"
         lease = control_dir() / ELEVATED_LEASE
@@ -1149,7 +1152,7 @@ class ElevatedLaunch:
                     os.write(live_write, b"+")
                 settle_timeout = WATCHDOG_SETTLE_SECONDS
                 if not started:
-                    settle_timeout = min(settle_timeout, max(0, startup_deadline - time.monotonic()))
+                    settle_timeout = min(startup_settle_seconds, max(0, self.deadline - time.monotonic()))
                 try:
                     code = watcher.wait(timeout=settle_timeout)
                 except subprocess.TimeoutExpired:

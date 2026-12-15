@@ -276,8 +276,8 @@ class IpcEvidence:
                 )
         if missing:
             raise ValueError("A later native diagnostic snapshot omitted earlier adverse evidence")
-        # A later snapshot can lack a witness that already constrained a record.
-        self.pending |= adverse
+        # Accounted records no longer need to reappear, but earlier witnesses still constrain them.
+        self.pending = adverse
         if start != -1:
             self.after_start.update(adverse)
         if end is not None:

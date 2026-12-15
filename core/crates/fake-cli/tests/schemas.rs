@@ -499,6 +499,10 @@ fn number_end(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+fn number_start(byte: u8) -> bool {
+    matches!(byte, b'-' | b'0'..=b'9')
+}
+
 /// Byte spans of number tokens in valid JSON, with their dotted paths.
 /// A repeated key replaces the earlier member, so the last one wins as in
 /// every decoder the SDKs use.
@@ -549,7 +553,7 @@ fn number_tokens(text: &str) -> Vec<(String, Range<usize>)> {
                 i + 1
             }
             b'"' => string_end(bytes, i),
-            b'-' | b'0'..=b'9' => {
+            byte if number_start(byte) => {
                 let start = i;
                 i = number_end(bytes, start);
                 out.push((path.join("."), start..i));
@@ -568,29 +572,71 @@ fn number_tokens(text: &str) -> Vec<(String, Range<usize>)> {
     out
 }
 
-/// The exact value of an integral number token such as `1.0` or `1e2`, or
-/// None for a fraction or a value beyond 20 digits.
-fn integral(token: &str) -> Option<i128> {
-    let (negative, token) = token
-        .strip_prefix('-')
-        .map_or((false, token), |rest| (true, rest));
-    let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = format!("{whole}{fraction}");
-    let digits = digits.trim_start_matches('0');
-    if digits.is_empty() {
-        return Some(0);
+struct DecimalToken {
+    negative: bool,
+    digits: String,
+    exponent: i64,
+}
+
+impl DecimalToken {
+    /// Decode a syntax-checked JSON number with the Python Decimal constructor's
+    /// exponent limits. The upper limit applies after adjusting for precision.
+    fn parse(token: &str) -> Option<Self> {
+        const MAX_ADJUSTED: i64 = 999_999_999_999_999_999;
+        const MIN_EXPONENT: i64 = -1_999_999_999_999_999_997;
+        let (negative, token) = token
+            .strip_prefix('-')
+            .map_or((false, token), |rest| (true, rest));
+        let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = format!("{whole}{fraction}");
+        let digits = digits.trim_start_matches('0');
+        let digits = if digits.is_empty() { "0" } else { digits };
+        let exponent = exponent
+            .parse::<i64>()
+            .ok()?
+            .checked_sub(i64::try_from(fraction.len()).ok()?)?;
+        let adjusted = exponent.checked_add(i64::try_from(digits.len() - 1).ok()?)?;
+        (exponent >= MIN_EXPONENT && adjusted <= MAX_ADJUSTED).then(|| Self {
+            negative,
+            digits: digits.to_owned(),
+            exponent,
+        })
     }
-    let trimmed = digits.trim_end_matches('0');
-    let exponent: i64 = exponent.trim_start_matches('+').parse().ok()?;
-    let scale = exponent
-        .checked_sub(i64::try_from(fraction.len()).ok()?)?
-        .checked_add(i64::try_from(digits.len() - trimmed.len()).ok()?)?;
-    if !(0..=20).contains(&scale) || i64::try_from(trimmed.len()).ok()? > 20 - scale {
-        return None;
+
+    /// Get the exact integer if it fits a protocol field of at most 20 digits.
+    fn integral(&self) -> Option<i128> {
+        let trimmed = self.digits.trim_end_matches('0');
+        if trimmed.is_empty() {
+            return Some(0);
+        }
+        let scale = self.exponent + i64::try_from(self.digits.len() - trimmed.len()).ok()?;
+        if !(0..=20).contains(&scale) || i64::try_from(trimmed.len()).ok()? > 20 - scale {
+            return None;
+        }
+        let value = trimmed.parse::<i128>().ok()? * 10i128.pow(u32::try_from(scale).ok()?);
+        Some(if self.negative { -value } else { value })
     }
-    let value = trimmed.parse::<i128>().ok()? * 10i128.pow(u32::try_from(scale).ok()?);
-    Some(if negative { -value } else { value })
+
+    /// Format like Python's str(Decimal), retaining the stored precision.
+    fn text(&self) -> String {
+        let sign = if self.negative { "-" } else { "" };
+        let adjusted = self.exponent + i64::try_from(self.digits.len() - 1).unwrap();
+        if self.exponent == 0 {
+            return format!("{sign}{}", self.digits);
+        }
+        if self.exponent > 0 || adjusted < -6 {
+            let (first, rest) = self.digits.split_at(1);
+            let point = if rest.is_empty() { "" } else { "." };
+            return format!("{sign}{first}{point}{rest}E{adjusted:+}");
+        }
+        if adjusted < 0 {
+            let zeros = "0".repeat(usize::try_from(-adjusted - 1).unwrap());
+            return format!("{sign}0.{zeros}{}", self.digits);
+        }
+        let (whole, fraction) = self.digits.split_at(usize::try_from(adjusted + 1).unwrap());
+        format!("{sign}{whole}.{fraction}")
+    }
 }
 
 type ExactIntegers = Vec<(String, i128)>;
@@ -612,7 +658,8 @@ fn normalize_session_integers<'a>(
             _ => continue,
         };
         let token = &text[span.clone()];
-        let value = integral(token)
+        let value = DecimalToken::parse(token)
+            .and_then(|decimal| decimal.integral())
             .filter(|value| range.contains(value))
             .ok_or_else(|| format!("{path}: {token} is no exact integer in range"))?;
         normalized.push_str(&text[offset..span.start]);
@@ -680,21 +727,32 @@ fn opaque_payload_paths(kind: &str) -> &'static [&'static str] {
     }
 }
 
-/// Validate the scalars that need decoding within an opaque, syntax-checked value.
-fn validate_opaque_scalars(text: &str) -> Result<(), serde_json::Error> {
+/// Check the representation of a syntax-checked scalar.
+fn validate_scalar(text: &str) -> Result<(), String> {
+    let first = text.as_bytes()[0];
+    if first == b'"' {
+        serde_json::from_str::<String>(text).map_err(|error| error.to_string())?;
+    } else if number_start(first) && DecimalToken::parse(text).is_none() {
+        return Err("decimal number out of range".into());
+    }
+    Ok(())
+}
+
+/// Validate the scalars within an opaque value without recursing into containers.
+fn validate_opaque_scalars(text: &str) -> Result<(), String> {
     let bytes = text.as_bytes();
     let mut end = 0;
     while end < bytes.len() {
         let start = end;
         end = match bytes[start] {
             b'"' => string_end(bytes, start),
-            b'-' | b'0'..=b'9' => number_end(bytes, start),
+            byte if number_start(byte) => number_end(bytes, start),
             _ => {
                 end += 1;
                 continue;
             }
         };
-        serde_json::from_slice::<Value>(&bytes[start..end])?;
+        validate_scalar(&text[start..end])?;
     }
     Ok(())
 }
@@ -704,10 +762,12 @@ fn validate_opaque_scalars(text: &str) -> Result<(), serde_json::Error> {
 fn project_opaque<'a>(raw: &'a RawValue, paths: &[&str]) -> Result<Cow<'a, str>, String> {
     let text = raw.get();
     if paths.contains(&"") {
-        validate_opaque_scalars(text).map_err(|error| error.to_string())?;
+        validate_opaque_scalars(text)?;
+        // The schema still checks the payload type, while assertions use the original bytes.
         return Ok(match text.as_bytes()[0] {
             b'[' => "[]",
             b'{' => "{}",
+            byte if number_start(byte) => "0",
             _ => text,
         }
         .into());
@@ -739,6 +799,39 @@ fn project_opaque<'a>(raw: &'a RawValue, paths: &[&str]) -> Result<Cow<'a, str>,
     Ok(projected.into())
 }
 
+/// Validate each eagerly decoded envelope member before projecting its last
+/// value. The Python decoder defers `data`, so only its last value is decoded.
+fn validate_event_envelope(frame: &RawValue) -> Result<(), String> {
+    let mut remaining = frame.get()[1..].trim_start();
+    let mut saw_type = false;
+    while !remaining.starts_with('}') {
+        let end = string_end(remaining.as_bytes(), 0);
+        let key: String =
+            serde_json::from_str(&remaining[..end]).map_err(|error| error.to_string())?;
+        remaining = remaining[end..].trim_start()[1..].trim_start();
+        let mut stream = serde_json::Deserializer::from_str(remaining).into_iter::<&RawValue>();
+        let value = stream.next().unwrap().map_err(|error| error.to_string())?;
+        match key.as_str() {
+            "type" => {
+                if saw_type {
+                    return Err("duplicate frame type".into());
+                }
+                saw_type = true;
+                validate_scalar(value.get())?;
+            }
+            "session_ref" | "provider" | "sequence" | "kind" | "turn_id" => {
+                validate_scalar(value.get())?;
+            }
+            _ => {}
+        }
+        remaining = remaining[stream.byte_offset()..].trim_start();
+        if let Some(next) = remaining.strip_prefix(',') {
+            remaining = next.trim_start();
+        }
+    }
+    Ok(())
+}
+
 /// Check the cap on retained source spans before projecting the event for
 /// schema validation. Field assertions can still read the original spans.
 fn project_session_event<'a>(
@@ -746,6 +839,7 @@ fn project_session_event<'a>(
     kind: &str,
     spec: &Value,
 ) -> Result<Cow<'a, str>, String> {
+    validate_event_envelope(frame)?;
     let fields = spec["fields"][kind].as_array().into_iter().flatten();
     let size: usize = fields
         .flat_map(|path| raw_values(frame, &format!("data.{}", path.as_str().unwrap())))
@@ -760,6 +854,22 @@ fn project_session_event<'a>(
         return Ok(frame.get().into());
     }
     project_opaque(frame, paths)
+}
+
+/// Render a decoded scalar for an assertion, without rounding opaque numbers.
+fn field_text(raw: &RawValue) -> String {
+    let text = raw.get();
+    if number_start(text.as_bytes()[0]) {
+        // The SDK uses a Python int for short integer tokens.
+        if text.len() <= 18 && !text.contains(['.', 'e', 'E']) {
+            return text.parse::<i64>().unwrap().to_string();
+        }
+        return DecimalToken::parse(text).unwrap().text();
+    }
+    match serde_json::from_str::<Value>(text).unwrap() {
+        Value::String(text) => text,
+        value => value.to_string(),
+    }
 }
 
 /// A reference decoder for the codec vectors: the rules every SDK codec applies,
@@ -926,13 +1036,8 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
                                 .next()
                                 .unwrap_or_else(|| panic!("{name}: no {field}"));
                             let exact = codec.integers.iter().find(|(path, _)| path == field);
-                            let text = exact.map_or_else(
-                                || match serde_json::from_str::<Value>(found.get()).unwrap() {
-                                    Value::String(text) => text,
-                                    value => value.to_string(),
-                                },
-                                |(_, value)| value.to_string(),
-                            );
+                            let text = exact
+                                .map_or_else(|| field_text(found), |(_, value)| value.to_string());
                             assert_eq!(json!(text), *value, "{name}: {field}");
                         }
                     }
@@ -991,7 +1096,14 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
         ("10e9223372036854775807", None),
         ("1e-1", None),
     ] {
-        assert_eq!(integral(token), value, "{token}");
+        assert_eq!(
+            DecimalToken::parse(token).and_then(|decimal| decimal.integral()),
+            value,
+            "{token}"
+        );
+    }
+    for token in ["10e999999999999999999", "1.0e-1999999999999999997"] {
+        assert!(DecimalToken::parse(token).is_none(), "{token}");
     }
     let tokens = |text: &'static str| {
         number_tokens(text)

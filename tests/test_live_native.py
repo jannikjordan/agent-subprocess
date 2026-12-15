@@ -906,11 +906,11 @@ assert sys.stdin.read() == ""
         self.assertEqual(elapsed, 17)
         self.assertEqual([entry.deadline for entry in timers], [16])
 
-    def test_native_readiness_shares_a_startup_deadline_for_all_probes_and_cleanup(self):
+    def test_native_readiness_reserves_cleanup_within_the_campaign_deadline(self):
         help_text = " ".join(native.CLAUDE_FLAGS).encode() + b" --session-id --model --permission-mode"
         ready_probes = ["help", "ipc_probe", "tls_probe", "boundary_probe", "auth"]
         real_read, real_select = os.read, harness.select.select
-        for campaign_budget in (60, 50, 600):
+        for campaign_budget in (80, 50, 600):
             with self.subTest(campaign_budget=campaign_budget):
                 now = 100
                 campaign_deadline = now + campaign_budget
@@ -924,6 +924,7 @@ assert sys.stdin.read() == ""
                 child_process = Mock(stdout=channel)
                 phases = []
                 child = ready_fd = None
+                timed_out = campaign_budget == 50
 
                 def probe_call(_args, kind):
                     nonlocal now
@@ -956,15 +957,25 @@ assert sys.stdin.read() == ""
                     driver_cutoff = now + timeout
                     startup_cutoff = child.deadline
                     with redirect_stdout(report):
-                        child_process.wait.return_value = child.watch(ready_fd)
+                        code = child.watch(ready_fd)
                     channel.write(report.getvalue().encode())
                     channel.seek(0)
                     self.assertEqual(driver_cutoff, startup_cutoff)
                     if campaign_budget == 600:
                         self.assertLess(startup_cutoff, campaign_deadline)
+                    if timed_out:
+                        def settle(*, timeout):
+                            nonlocal now
+                            if timeout < 1:
+                                raise subprocess.TimeoutExpired("watchdog", timeout)
+                            now += 1
+                            return code
+
+                        child_process.wait.side_effect = settle
+                    else:
+                        child_process.wait.return_value = code
                     return real_select(readers, writers, errors, 0) if now < driver_cutoff else ([], [], [])
 
-                timed_out = campaign_budget == 50
                 outcome = (self.assertRaisesRegex(native.Unestablished, "reached its startup deadline")
                            if timed_out else nullcontext())
                 with (
@@ -989,9 +1000,10 @@ assert sys.stdin.read() == ""
                         if ready_fd is not None:
                             with suppress(OSError):
                                 os.close(ready_fd)
-                self.assertEqual(phases, ready_probes)
-                self.assertEqual(now, min(156, campaign_deadline))
-                child_process.wait.assert_called_once_with(timeout=0 if timed_out else 20)
+                self.assertEqual(phases, ready_probes[:3] if timed_out else ready_probes)
+                self.assertEqual(now, campaign_deadline - harness.WATCHDOG_SETTLE_SECONDS + 1 if timed_out else 156)
+                child_process.wait.assert_called_once_with(timeout=harness.WATCHDOG_SETTLE_SECONDS)
+                self.assertFalse((self.root / harness.ELEVATED_LEASE).exists())
 
     def test_native_inventory_sentinel(self):
         from test_live_modes import require_seatbelt, require_socket
@@ -1155,6 +1167,15 @@ print(json.dumps({"eventMessage": "fixture:end"}))
                 patch.object(probe.time, "sleep"),
             ):
                 self.assertEqual(probe.ipc("start", "end", "fixture", 456, True), ([], False))
+
+    def test_ipc_does_not_require_an_accounted_for_record_on_another_retry(self):
+        start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
+        coverage = {"processID": 456, "eventMessage": "authentication status"}
+        prompt = {"processImagePath": "/usr/libexec/SecurityAgent", "eventMessage": "Showing authorization dialog"}
+        snapshots = [[start, prompt], [start, end, prompt], [start, coverage, end]]
+        with patch.object(probe, "log_events", side_effect=snapshots) as query, patch.object(probe.time, "sleep"):
+            self.assertEqual(probe.ipc("start", "end", "fixture", 456, True), ([], False))
+        self.assertEqual(query.call_count, len(snapshots))
 
     def test_ipc_refuses_adverse_records_that_cross_an_already_observed_witness(self):
         start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}
