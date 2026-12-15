@@ -132,7 +132,8 @@ Rules:
   A mode change in a persistent session reopens the provider between turns
   on the same native session and expires process-scoped grants.
 - **Retention.** Interactive chat is persistent by default. Version 0.5.1
-  also supports ephemeral chat on Claude Code 2.1.346 and Codex CLI 0.177.4.
+  added ephemeral chat. See the
+  [CLI version requirements](session-contract.md#interactive-sessions).
   Ephemeral chats cannot resume, set a title or switch modes.
 - **Attestation.** The core compares what the provider reports with what
   was requested and fails closed on any difference.

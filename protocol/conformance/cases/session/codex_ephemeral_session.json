@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "The verified Codex app-server starts an ephemeral thread with no history path and attests the requested effort.",
+  "description": "Codex newer than the minimum starts an ephemeral thread with no history path and attests the requested effort.",
   "requires": ["interactive", "interactive_ephemeral"],
   "operation": "session",
   "request": {
@@ -9,7 +9,7 @@
   },
   "fake": {
     "codex": {
-      "version": "codex-cli 0.177.4",
+      "version": "codex-cli 0.177.10",
       "session": {
         "script": [
           {"expect": {"id": 1, "method": "initialize"}},

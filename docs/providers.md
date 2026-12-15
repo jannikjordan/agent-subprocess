@@ -15,11 +15,12 @@ for chat.
 
 Before the account check and the prompt, each operation probes the binary:
 
-- Restricted runs check CLI help. Ephemeral chat also requires an exact
-  verified version. Provider inventory reads `--version` after its other
-  checks, for at most 5 seconds.
-  `ProviderInfo.version` is null when that probe gets no answer in time or the
-  banner is not `codex-cli X.Y.Z` or `X.Y.Z (Claude Code)`.
+- Restricted runs check CLI help. Provider inventory reads `--version`
+  after its other checks, for at most 5 seconds.
+  `ProviderInfo.version` is null when the probe times out or returns an
+  unrecognized banner. Inventory accepts prerelease and build suffixes.
+- Ephemeral chat checks the CLI version before opening a session.
+  [Minimum versions and banner requirements](session-contract.md#interactive-sessions)
 - Every option the operation is about to pass must be declared in the `Options:`
   block of the matching `--help` output. An option that is only mentioned in a
   description does not count. Help is read from stdout, up to 256 KiB.
@@ -163,9 +164,10 @@ are planned.
 | Claude Code | `2.1.346` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with Haiku. |
 | Codex | `0.177.4` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with `gpt-6-luna` at low effort. |
 
-Version 0.5.1 accepts ephemeral interactive sessions only on the two CLI
-versions in the elevated rows. Elevated modes themselves use the usual
-help and runtime checks. See the [retention contract](session-contract.md#interactive-sessions).
+Ephemeral interactive sessions require a stable CLI version at or above
+the minimum for each provider. Elevated modes use the usual help and
+runtime checks.
+[Retention contract](session-contract.md#interactive-sessions)
 
 Claude maps `auto_review` to `auto` and `full_access` to `bypassPermissions`.
 Codex uses its `auto_review` reviewer with `workspace-write` and uses

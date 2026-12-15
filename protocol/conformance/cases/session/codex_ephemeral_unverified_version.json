@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Codex cannot start an ephemeral thread when its CLI version has unverified retention.",
+  "description": "Codex below the minimum cannot start an ephemeral thread.",
   "requires": ["interactive", "interactive_ephemeral"],
   "operation": "session",
   "request": {"provider": "codex", "approval_mode": "ask", "session": "ephemeral"},
