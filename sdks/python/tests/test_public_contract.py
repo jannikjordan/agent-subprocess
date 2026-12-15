@@ -17,8 +17,10 @@ import time
 import unittest
 from contextlib import chdir
 from pathlib import Path
+from unittest.mock import patch
 
-from _binaries import fake_cli
+from _binaries import fake_cli, fake_core
+from _process_fixture import RELEASE_BOUND
 from _scenarios import (
     ANSWER,
     READ_PROMPT,
@@ -27,8 +29,9 @@ from _scenarios import (
     install_sidecar,
     launches,
     observations,
+    with_run_id,
 )
-from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest, SessionRequest
+from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest, SessionRequest, _client, _core
 
 MIB = 1_048_576
 BAD_EXECUTABLE = "Use a trusted codex or claude command with an absolute executable path."
@@ -105,7 +108,14 @@ class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(Path(run["cwd"]).samefile(directory))
 
     async def assert_succeeds(self, client, request):
-        result = await client.run(request)
+        session = None
+        try:
+            async with client.start(request) as session:
+                result = await session.wait()
+        finally:
+            if session is not None:
+                # The core inherits the host cwd. Windows keeps it open until the core exits.
+                await asyncio.wait_for(session._transport.closed(), RELEASE_BOUND)
         self.assertEqual((result.status, result.error), ("succeeded", None))
         return result
 
@@ -176,6 +186,47 @@ class RunValidationTest(_FakeCodexTest):
         with chdir(self.workspace):
             await self.assert_succeeds(client, self.request(cwd=""))
         self.assert_ran_in(self.workspace)
+
+    async def test_workspace_run_drains_the_core_after_receiving_a_result(self):
+        from test_sdk_conformance import HELLO, READY
+
+        fake = fake_core()
+        binary = self.root / fake.name
+        release = self.root / "release"
+        transport = None
+        closed = _core.CoreTransport.closed
+        drained = False
+
+        def held_core(_, operation, sink, **options):
+            nonlocal transport
+            steps = [
+                HELLO, {"read_stdin": {"lines": 1}},
+                {"emit": {"type": "finished", "result": READY}},
+                {"wait_for_file": release.name, "timeout_ms": 60000},
+            ]
+            scenario = with_run_id({"stdin": "on_demand", "steps": steps}, operation.run_id)
+            install_sidecar(fake, binary, scenario, "core.observations.jsonl")
+            transport = _core.CoreTransport(binary, operation, sink, **options)
+            return transport
+
+        async def release_on_cleanup(owner):
+            nonlocal drained
+            self.assertIsNone(owner._process.returncode, "the core exited before cleanup began")
+            release.touch()
+            await closed(owner)
+            drained = True
+
+        client = Client(executables={"codex": self.root / "missing-codex"})
+        try:
+            with chdir(self.workspace), patch.object(_client, "CoreTransport", held_core), patch.object(
+                _core.CoreTransport, "closed", release_on_cleanup,
+            ):
+                await self.assert_succeeds(client, self.request(cwd=""))
+            self.assertTrue(drained, "the fixture returned while the core still held the workspace")
+        finally:
+            if transport is not None and not drained:
+                release.touch()
+                await asyncio.wait_for(closed(transport), RELEASE_BOUND)
 
     async def test_path_and_tuple_overrides_are_accepted(self):
         scenario = codex_scenario(READ_PROMPT, *ANSWER)

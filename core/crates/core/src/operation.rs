@@ -357,8 +357,7 @@ impl RunOutcome {
 }
 
 /// Run one provider session and return its outcome.
-pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, start: Instant) -> RunOutcome {
-    let deadline = deadline_after(request.deadline_seconds, start);
+pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Instant) -> RunOutcome {
     let permissions = if request.permissions == "workspace_read" {
         crate::providers::Permission::WorkspaceRead
     } else {
