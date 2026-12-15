@@ -190,8 +190,20 @@ packaging scripts and workflows, `core/Cargo.*` and each SDK's manifest and
    (`panic = "abort"`, LTO, stripped). `scripts/package.py stage` checks
    each core's format, architecture, minimum macOS version and static
    linking, that no test hook text remains in it, and that it refuses a
-   command line before `hello` (on macOS with the fixed discovery roots
-   hidden).
+   command line before `hello`. The check hides the fixed provider discovery
+   roots on macOS and Linux. Linux staging requires PRoot and checks that a
+   fake at `/usr/local/bin/codex` is visible in a control filesystem and
+   absent in the filesystem used to run the core. Staging checks the fake
+   CLI for static linking and verifies that a normal `--version` invocation
+   records itself in that filesystem before launching the core.
+
+   The Linux runners verify the SHA-256 of the
+   [PRoot v5.5.0 source archive](https://codeload.github.com/proot-me/proot/tar.gz/25dc6a3134891f98a79f57ce1c2c1b23ff15cad1)
+   before building it. The source commit is
+   `25dc6a3134891f98a79f57ce1c2c1b23ff15cad1` and the archive SHA-256 is
+   `6adb0d808dad47d66f503d6d5a699b455ac1a0a519b905378be4ffc0af92f40e`.
+   PRoot is used solely for Linux staging in CI and is licensed under
+   [GPL-2.0-or-later](https://github.com/proot-me/proot/blob/v5.5.0/README.rst#license).
 2. Build the sdist with the pinned setuptools in
    `scripts/build-requirements.txt`, then repack the pure wheel once per
    target with the core and the platform tags (`scripts/package.py wheels`).
