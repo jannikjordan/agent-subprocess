@@ -99,7 +99,7 @@ struct Fake {
 
 impl Fake {
     fn new(provider: Provider, schema_help: bool, prelude: Vec<Value>, finish: Vec<Value>) -> Self {
-        let root = TemporaryDirectory::new_unicode().unwrap();
+        let root = TemporaryDirectory::for_test();
         let workspace = root.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
         let account = match provider {
@@ -456,7 +456,7 @@ async fn schema_flags_keep_existing_permissions_and_are_absent_on_plain_runs() {
 
 #[test]
 fn persistent_schema_arguments_keep_resume_restrictions_and_scope() {
-    let workspace = TemporaryDirectory::new_unicode().unwrap();
+    let workspace = TemporaryDirectory::for_test();
     for provider in Provider::ALL {
         for permissions in ["prompt_only", "workspace_read"] {
             if permissions == "workspace_read" && platform::current() != Some(Platform::Darwin) {
@@ -612,7 +612,7 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
     const CHILD: &str = "S2A_RESUME_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         // The native writer claim must use the confined root, including on Windows.
-        let root = TemporaryDirectory::new().unwrap();
+        let root = TemporaryDirectory::for_test();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

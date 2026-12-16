@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 #[path = "../../src/hooks/names.rs"]
 pub mod hooks;
 
+pub mod workspace;
+
 const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
 /// Largest core frame, newline included.
 const MAX_CORE_FRAME: usize = 32 * 1024 * 1024;
@@ -99,31 +101,40 @@ pub struct TempDir {
 }
 
 impl TempDir {
+    /// Create one in the first usable base without `.codex` ancestors.
     pub fn new(label: &str) -> Self {
-        Self::new_in(&std::env::temp_dir(), label)
+        let name = Self::unique_name(label);
+        workspace::bases()
+            .find_map(|base| Self::create(&base.join(&name)).ok())
+            .expect("a writable temporary directory without .codex ancestors")
     }
 
     /// Create a private temporary directory under a caller-selected safe base.
     pub fn new_in(base: &Path, label: &str) -> Self {
+        Self::create(&base.join(Self::unique_name(label))).expect("create test directory")
+    }
+
+    fn unique_name(label: &str) -> String {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let path = base.join(format!(
+        format!(
             "core-test-{label}-{}-{serial}-{nanos:x}",
             std::process::id()
-        ));
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&path).expect("create test directory");
+        )
+    }
+
+    fn create(path: &Path) -> std::io::Result<Self> {
+        agent_subprocess_core::platform::create_private_directory(path)?;
         // Own cleanup before canonicalization or any later setup can panic.
-        let mut directory = Self { path };
+        let mut directory = Self {
+            path: path.to_path_buf(),
+        };
         directory.path = canonical(&directory.path);
-        directory
+        Ok(directory)
     }
 }
 

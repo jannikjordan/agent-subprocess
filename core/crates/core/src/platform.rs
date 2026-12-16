@@ -356,13 +356,16 @@ fn holds_files(base: &Path) -> bool {
 /// and on Windows the protected ACL Python 3.13's `os.mkdir(path, 0o700)`
 /// sets, instead of the parent's inherited one.
 #[cfg(unix)]
-pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
+#[doc(hidden)]
+pub fn create_private_directory(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(path)
 }
 
+/// Create a directory with the core's protected private ACL.
 #[cfg(windows)]
-pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
+#[doc(hidden)]
+pub fn create_private_directory(path: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
     let descriptor =
         SecurityDescriptor::new("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)")?;
@@ -517,7 +520,17 @@ fn create_unique_directory<T>(
     Err(io::Error::other("no unique probe directory"))
 }
 
+#[cfg(test)]
+#[path = "../tests/common/workspace.rs"]
+mod test_workspace;
+
 impl TemporaryDirectory {
+    /// A test workspace with confined discovery and no host config ancestors.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::new_in(test_workspace::bases(), true).expect("configuration-free test workspace")
+    }
+
     /// Create one in the first usable temporary base.
     pub fn new() -> io::Result<Self> {
         Self::new_in(temp_bases(), false)

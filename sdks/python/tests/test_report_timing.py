@@ -18,7 +18,7 @@ from unittest.mock import patch
 import _report_timing
 from _binaries import fake_cli, needs_debug_core, real_core
 from _process_fixture import eventually
-from _scenarios import install_fake
+from _scenarios import install_fake, workspace_directory
 from agent_subprocess import Client, Prompt, RunRequest, _client
 from agent_subprocess._core import CORE_PATH_VARIABLE
 from test_conformance import fixture_preflight, CONFINE_HOOK, FIXTURE_ACCOUNTS, HOOK_PREFIX, report_scenario, report_spec
@@ -147,7 +147,7 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def observe(self, provider: str, *, final_only: bool, quantum: int):
         """Run the fixture route through the observer; return its log and report times."""
-        with tempfile.TemporaryDirectory() as directory:
+        with workspace_directory() as directory:
             root = Path(directory).resolve()
             workspace = root / "workspace"
             workspace.mkdir()

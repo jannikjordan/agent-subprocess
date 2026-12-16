@@ -12,7 +12,6 @@ import json
 import math
 import pickle
 import sys
-import tempfile
 import time
 import unittest
 from contextlib import chdir
@@ -30,6 +29,7 @@ from _scenarios import (
     launches,
     observations,
     with_run_id,
+    workspace_directory,
 )
 from agent_subprocess import (
     Client, ProviderInfo, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
@@ -132,7 +132,7 @@ class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
     """A temporary workspace and a fake Codex that runs the given steps."""
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.workspace = self.root / "workspace.with spaces"
@@ -527,7 +527,7 @@ class SessionBehaviorTest(_FakeCodexTest):
 
 class InventoryTypeTest(unittest.IsolatedAsyncioTestCase):
     async def test_list_providers_returns_provider_info_for_both_providers_in_order(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with workspace_directory() as directory:
             root = Path(directory).resolve()
             signed_in = {
                 "codex": codex_scenario(),
@@ -556,7 +556,7 @@ class InventoryTypeTest(unittest.IsolatedAsyncioTestCase):
 
 class PromptFromFileTest(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 

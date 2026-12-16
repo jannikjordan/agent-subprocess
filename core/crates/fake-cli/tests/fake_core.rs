@@ -964,6 +964,30 @@ fn reading_lines_stops_right_after_the_last_line_feed() {
 }
 
 #[test]
+fn line_observations_are_batched_instead_of_rewriting_per_byte() {
+    for size in [1024, 4096, 65536] {
+        let directory = scratch(
+            &json!({"stdin":"on_demand", "steps":[
+                {"read_stdin":{"lines":1}},
+            ]}),
+            true,
+        );
+        let mut payload = vec![b'x'; size - 1];
+        payload.push(b'\n');
+        let path = directory.join("input");
+        fs::write(&path, &payload).unwrap();
+        let started = Instant::now();
+        let mut core = Core::run(directory, Stdio::from(fs::File::open(path).unwrap()));
+        assert_eq!(core.exit_code(), Some(0), "{}", core.stderr());
+        let observed = core.observations();
+        assert_eq!(inbound(&observed), payload);
+        // A file has all bytes ready, so only the chunk cap may split this line.
+        assert_eq!(events(&observed, "read").len(), size.div_ceil(8192));
+        eprintln!("line input {size} bytes: {:?}", started.elapsed());
+    }
+}
+
+#[test]
 fn a_lines_read_fails_when_stdin_ends_first() {
     let mut core = Core::start(json!({ "stdin": "on_demand", "steps": [
         { "emit": hello() },

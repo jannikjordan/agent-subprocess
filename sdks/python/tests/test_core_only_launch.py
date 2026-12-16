@@ -9,14 +9,13 @@ launch can pass more than one of these boundaries.
 
 import os
 import subprocess
-import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 from _binaries import fake_cli, real_core
-from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake, launches
+from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake, launches, workspace_directory
 from agent_subprocess import Client, Prompt, RunRequest, _core
 
 CLAUDE = {"version": "2.1.330 (Claude Code)"}
@@ -69,7 +68,7 @@ class CoreOnlyLaunchTest(unittest.IsolatedAsyncioTestCase):
         real_core()
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 

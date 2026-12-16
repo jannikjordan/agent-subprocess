@@ -26,6 +26,8 @@ mod claude_session;
 #[path = "conformance/codex_session.rs"]
 mod codex_session;
 mod common;
+#[path = "conformance/fixture_allocation.rs"]
+mod fixture_allocation;
 #[path = "conformance/run_producer_barrier.rs"]
 mod run_producer_barrier;
 
@@ -3019,6 +3021,16 @@ fn sdk_cases_are_never_wire_cases() {
             "{name} is read from outside the cases area"
         );
     }
+}
+
+#[test]
+fn workspace_roots_reject_codex_ancestors_with_a_confined_home() {
+    let root = TempDir::new("config-free");
+    let cwd = root.path.join("nested/workspace");
+    fs::create_dir_all(&cwd).unwrap();
+    assert!(common::workspace::config_free(&cwd));
+    fs::write(root.path.join(".codex"), "synthetic").unwrap();
+    assert!(!common::workspace::config_free(&cwd));
 }
 
 /// The raw driver's hold really stops draining: while it lasts, a core

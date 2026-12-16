@@ -18,7 +18,6 @@ import os
 import select
 import signal
 import sys
-import tempfile
 import threading
 import time
 import types
@@ -30,7 +29,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from _binaries import fake_core
-from _scenarios import install_sidecar, read_observations
+from _scenarios import install_sidecar, read_observations, workspace_directory
 from agent_subprocess import Client, Prompt, RunRequest, Session, _core
 from test_sdk_conformance import HELLO, READY, with_run_id
 
@@ -58,7 +57,7 @@ class _PidLog(logging.Handler):
 
 class LoopShutdownTest(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.core = self.root / ("fake-core" + (".exe" if os.name == "nt" else ""))
@@ -388,7 +387,7 @@ class CoreProcessTest(unittest.TestCase):
     }
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
@@ -584,7 +583,7 @@ class OverlappedSpawnTest(unittest.TestCase):
                 self.assertEqual(leaked, [], "a handle made before the failure stayed open")
 
     def missing(self) -> Path:
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         return Path(temporary.name) / "missing-core.exe"
 

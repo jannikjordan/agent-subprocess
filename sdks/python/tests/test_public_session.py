@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from _binaries import fake_core
-from _scenarios import install_sidecar, read_observations, wait_for_path
+from _scenarios import install_sidecar, read_observations, wait_for_path, workspace_directory
 from agent_subprocess import (
     ApprovalRequest,
     ApprovalReviewCompleted,
@@ -114,7 +114,7 @@ class PublicEventTest(unittest.TestCase):
 class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.binary = fake_core()
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = Path(self.enterContext(workspace_directory())).resolve()
 
     async def open(self, script, *ids, **settings):
         self.case = Path(tempfile.mkdtemp(dir=self.root))

@@ -2,14 +2,13 @@
 
 import asyncio
 import json
-import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from _binaries import fake_cli, real_core
 from _repository import RUNNER
-from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake, wait_for_path
+from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake, wait_for_path, workspace_directory
 from _transport_clock import TransportClock
 from agent_subprocess import Client, Prompt, RunRequest
 
@@ -27,7 +26,7 @@ class SharedDeadlineTest(unittest.IsolatedAsyncioTestCase):
         real_core()
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 

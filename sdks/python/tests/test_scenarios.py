@@ -11,7 +11,21 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from _binaries import fake_cli
-from _scenarios import CODEX_VERSION, open_observations, read_observations, write_scenario
+from _scenarios import CODEX_VERSION, open_observations, read_observations, workspace_directory, write_scenario
+
+
+class WorkspaceDirectoryTest(unittest.TestCase):
+    def test_workspace_avoids_config_above_the_default_temp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory).resolve()
+            (profile / ".codex").mkdir()
+            temporary = profile / "nested" / "temp"
+            temporary.mkdir(parents=True)
+            with patch("tempfile.gettempdir", return_value=str(temporary)):
+                with workspace_directory() as workspace:
+                    root = Path(workspace).resolve()
+                    self.assertNotIn(profile, root.parents)
+                    self.assertFalse(any((p / ".codex").exists() for p in (root, *root.parents)))
 
 
 class ObservationReaderTest(unittest.TestCase):

@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import Mock, patch
 
 from _binaries import needs_debug_core
-from _process_fixture import ProcessHandle, lock_held
+from _process_fixture import ProcessHandle, eventually, lock_held
 from _scenarios import CODEX_ACCOUNT, install_fake, launches, observations, wait_for_path, write_scenario
 from _session_cases import BOUND
 from agent_subprocess import (
@@ -271,6 +271,11 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     async def written(self, path):
         """Wait for the provider's final write before asking the core to close."""
         self.assertTrue(await wait_for_path(self.root / path, BOUND), path)
+
+    async def observed_step(self, provider, step):
+        """Wait for the fake's next blocking step before comparing snapshots."""
+        ready = lambda: any(record.get("step") == step for record in observations(self.root, provider))
+        self.assertTrue(await asyncio.to_thread(eventually, ready, BOUND), f"{provider} step {step}")
 
     def session_launches(self, provider):
         """Check fake assertions and return argv without depending on an EOF receipt."""
@@ -613,6 +618,9 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.accepted(session.send("Before"))
                 await self.until(events, TurnFinished, outcome="completed")
                 await self.written("before-written")
+                await self.observed_step(
+                    "claude", scenario["session"]["script"].index(claude_input("After", CLAUDE_ID)),
+                )
                 before = observations(self.root, "claude")
                 result = await session.set_approval_mode("full_access")
                 self.assertEqual(result.outcome, "rejected")
@@ -624,6 +632,25 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 await self.accepted(session.close())
                 await self.terminal(events, "closed", error=None)
         self.assertEqual(len(self.session_launches("claude")), 1)
+
+    @needs_debug_core
+    async def test_native_full_access_snapshot_waits_for_the_next_step(self):
+        # Replay the snapshot immediately before the fake publishes its next step.
+        first = True
+        recorded = observations
+
+        def snapshot(root, provider):
+            nonlocal first
+            if first:
+                first = False
+                self.assertTrue(eventually(
+                    lambda: any(record.get("step") == 6 for record in recorded(root, provider)), BOUND,
+                ))
+                return [record for record in recorded(root, provider) if record.get("step") != 6]
+            return recorded(root, provider)
+
+        with patch(f"{__name__}.observations", side_effect=snapshot):
+            await self.test_native_full_access_requires_fresh_acknowledgement_on_open_and_switch()
 
     def assert_ack_error(self, error):
         """Check the typed acknowledgement refusal on both outcomes."""

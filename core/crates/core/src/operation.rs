@@ -1253,7 +1253,7 @@ mod tests {
             ]
         };
         for (a_options, b_options, a_base, a_schema, b_schema) in cases {
-            let root = platform::TemporaryDirectory::new_unicode().unwrap();
+            let root = platform::TemporaryDirectory::for_test();
             let a = inventory_candidate(root.path(), "a", a_version, &a_options);
             let b = inventory_candidate(root.path(), "b", b_version, &b_options);
             let (_handle, stop) = crate::process::stop_channel();
@@ -1368,7 +1368,7 @@ mod tests {
     #[tokio::test]
     async fn codex_inventory_never_lists_unprobeable_reports() {
         crate::process::start_test_spawner();
-        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let root = platform::TemporaryDirectory::for_test();
         let scenario = root.path().join("codex.json");
         let help = concat!(
             include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
@@ -1487,7 +1487,7 @@ mod schema_tests {
         control: impl FnOnce(mpsc::Sender<Inbound>, std::path::PathBuf, io::PipeReader) -> F,
     ) -> Vec<u8> {
         let platform = platform::current().unwrap();
-        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let root = platform::TemporaryDirectory::for_test();
         let cwd = root.path().join("workspace");
         std::fs::create_dir(&cwd).unwrap();
         let scenario_path = root.path().join("scenario.json");
@@ -2250,7 +2250,7 @@ mod schema_tests {
     fn timely_validation_survives_late_provider_drain_once() {
         let Some(gate) = crate::hooks::exit_gate_directory("run") else {
             // The debug hook reads the environment. Isolate it from other tests.
-            let gate = platform::TemporaryDirectory::new_unicode().unwrap();
+            let gate = platform::TemporaryDirectory::for_test();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -2941,7 +2941,7 @@ mod report_tests {
             .iter()
             .map(|record| json!({"emit":record,"chunk_bytes":1}))
             .collect();
-        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let root = platform::TemporaryDirectory::for_test();
         let argv = fake_reports_command(root.path(), json!({"run":{"steps":steps}}));
         crate::process::start_test_spawner();
         let (_handle, stop) = crate::process::stop_channel();
@@ -3560,7 +3560,7 @@ mod report_tests {
 
     #[test]
     fn report_instruction_rebuilds_on_claude_resume_and_is_absent_on_opt_out() {
-        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let root = platform::TemporaryDirectory::for_test();
         let changed = SPEC.replace("checked", "reviewed");
         for (session, spec, expected) in [
             (Session::Persistent, Some(SPEC), "checked"),
@@ -3631,7 +3631,7 @@ mod report_tests {
 
     #[tokio::test]
     async fn report_arguments_use_guarded_native_launch_with_strict_codex_config() {
-        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let root = platform::TemporaryDirectory::for_test();
         let cwd = root.path();
         let launch = report_argv(Provider::Codex, Session::Ephemeral, cwd, Some(SPEC)).unwrap();
         let argv: Vec<_> = launch.argv().map(String::as_str).collect();
@@ -3708,7 +3708,7 @@ mod report_tests {
 
     #[tokio::test]
     async fn claude_report_launch_requires_instruction_flag_in_native_help() {
-        let root = platform::TemporaryDirectory::new_unicode().unwrap();
+        let root = platform::TemporaryDirectory::for_test();
         let cwd = root.path();
         let baseline = report_argv(Provider::Claude, Session::Ephemeral, cwd, None).unwrap();
         let opted_in = report_argv(Provider::Claude, Session::Ephemeral, cwd, Some(SPEC)).unwrap();
