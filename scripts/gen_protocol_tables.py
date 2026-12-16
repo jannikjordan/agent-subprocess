@@ -342,8 +342,8 @@ def render_python(data: dict) -> str:
     lines.append("# (kind, tool_call status or None): the frames a queue may drop.")
     rules = ", ".join(f"({json.dumps(kind)}, {json.dumps(status) if status else None})" for kind, status in data["DROPPABLE"])
     lines.append(f"DROPPABLE = frozenset({{{rules}}})")
-    lines.append(f"PERSISTENT_SESSION_COMMANDS = {tuple(load("common")["x-persistent-session-commands"])!r}")
-    lines.append(f"DISCOVERY_FEATURES = {tuple(load("common")["x-discovery-features"])!r}")
+    lines.append(f"PERSISTENT_SESSION_COMMANDS = {tuple(load('common')['x-persistent-session-commands'])!r}")
+    lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
     run = data["RUN_MODE"]
     lines.append("# Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).")
     lines.append(f"RUN_LABELS = {run['labels']!r}")
@@ -382,7 +382,7 @@ def render_rust(data: dict) -> str:
         "use super::{Feature, Rule, Route};",
         "",
     ]
-    lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load("common")["x-persistent-session-commands"])};")
+    lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
     for key in ROUTE_KEYS:
         pairs = ", ".join(f"({rust_str(name)}, {rust_str(label)})" for name, label in run["labels"][key].items())
         lines.append(f"pub(super) const {key.upper()}_LABELS: &[(&str, &str)] = &[{pairs}];")
