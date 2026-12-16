@@ -9,21 +9,20 @@ const CONFLICT: &str = "Claude user configuration selects an administrator-manag
 /// The CLI resolves aliases itself and reports the canonical ID in system/init.
 /// Full IDs require equality; bare lowercase aliases match only their own family.
 pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
+    if let Some(id) = requested.strip_prefix("claude-") {
+        return !id.is_empty() && super::super::is_token(requested) && requested == reported;
+    }
     let Some((family, rest)) = reported
         .strip_prefix("claude-")
         .and_then(|v| v.split_once('-'))
     else {
         return false;
     };
-    let word = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_lowercase());
-    if !word(family) || rest.is_empty() || !super::super::is_token(reported) {
-        return false;
-    }
-    if requested.starts_with("claude-") {
-        requested == reported
-    } else {
-        word(requested) && requested == family
-    }
+    !requested.is_empty()
+        && requested.bytes().all(|c| c.is_ascii_lowercase())
+        && requested == family
+        && !rest.is_empty()
+        && super::super::is_token(reported)
 }
 
 /// Model identifiers are bounded and quoted so diagnostics cannot inject log lines.
