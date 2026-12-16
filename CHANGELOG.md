@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Add explicit `operation="run"` and `operation="interactive"` selectors to
+  `ProviderInfo.feature_status()`. These checks use the returned inventory
+  candidate and worker capabilities, with version remedies and deferred
+  launch checks. Calls without `operation` keep the static S/T/D behavior.
+  Configured one-shot runs and automatic approval policies remain unavailable.
+
 ## 0.6.0
 
 ### Upgrade: catch entry errors and coordinate Linux callers

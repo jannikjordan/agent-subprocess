@@ -342,6 +342,7 @@ def render_python(data: dict) -> str:
     lines.append("# (kind, tool_call status or None): the frames a queue may drop.")
     rules = ", ".join(f"({json.dumps(kind)}, {json.dumps(status) if status else None})" for kind, status in data["DROPPABLE"])
     lines.append(f"DROPPABLE = frozenset({{{rules}}})")
+    lines.append(f"DISCOVERY_FEATURES = {tuple(load("common")["x-discovery-features"])!r}")
     run = data["RUN_MODE"]
     lines.append("# Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).")
     lines.append(f"RUN_LABELS = {run['labels']!r}")

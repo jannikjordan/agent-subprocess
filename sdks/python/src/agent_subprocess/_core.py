@@ -1132,6 +1132,7 @@ class CoreTransport:
         self._request: RequestFrame | bytes | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
+        self._inventory_hello: tuple[str, ...] = ()
         self._greeted = False
         self._request_pending = False
         self._gave_up_stdin = False
@@ -1658,6 +1659,8 @@ class CoreTransport:
         # Authorized only before the deadline; nothing runs before the write.
         budget = decide(self._facts, self._loop.time(), self._watchdog_seconds).budget
         self._greeted = True
+        if isinstance(self._operation, InventoryOperation):
+            self._inventory_hello = tuple(hello.features)
         if budget is None:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
@@ -1788,6 +1791,9 @@ class CoreTransport:
             if not self._settled.done():
                 self._sink(frame)
             return
+        if isinstance(self._operation, InventoryOperation):
+            for entry in frame.result:
+                object.__setattr__(entry, "_hello_features", self._inventory_hello)
         self._facts.finished = frame
         self._evaluate()
         if self._settled.done() and self._settled.result() is frame:

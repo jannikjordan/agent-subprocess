@@ -899,6 +899,7 @@ pub struct ProviderInfo {
     /// The run opt-ins requestable on the local fresh prompt_only route.
     features: Vec<&'static str>,
     interactive: bool,
+    feature_checks: Option<Value>,
     auth_status: &'static str,
     plan: Option<String>,
     limits: Vec<Window>,
@@ -932,6 +933,27 @@ impl ProviderInfo {
         if !features.is_empty() {
             entry["features"] = json!(features);
         }
+        entry["feature_checks"] = self.feature_checks.clone().unwrap_or_else(|| {
+            json!({
+                "run": {
+                    "source": "base", "version": self.version, "compatible": self.compatible,
+                    "problem": null, "capabilities": {},
+                    "evidence": evidence::inventory_routes(self.provider),
+                    "session": evidence::supports(self.provider, evidence::SESSION),
+                    "deferred": ["account", "workspace", "runtime", "credentials"],
+                }
+            })
+        });
+        if entry["feature_checks"].get("interactive").is_none() {
+            entry["feature_checks"]["interactive"] = json!({
+                "source": "base", "version": self.version, "compatible": false,
+                "problem": "Select a compatible interactive CLI with Client(executables=...).",
+                "minimum_version": crate::compat::ephemeral_minimum(self.provider),
+                "ephemeral_error": null,
+                "evidence": evidence::inventory_interactive(self.provider),
+                "deferred": ["account", "workspace_trust", "runtime", "rpc", "credentials"],
+            });
+        }
         entry
     }
 }
@@ -948,25 +970,20 @@ async fn probe_provider(
     check_executable(executable)?;
     let check = probe_directory(info.provider)?;
     // Compatible means: account status and a prompt_only run can launch.
-    let base_run = || -> Result<Launch> {
-        Ok(match info.provider {
+    let provider = info.provider;
+    let base_run = |session| -> Result<Launch> {
+        Ok(match provider {
             Provider::Codex => codex_run_launch(
                 Permission::PromptOnly,
                 None,
                 None,
                 config_path(check.path())?,
-                Session::Ephemeral,
+                session,
             ),
-            Provider::Claude => claude_launch(
-                Permission::PromptOnly,
-                None,
-                None,
-                "text",
-                Session::Ephemeral,
-            ),
+            Provider::Claude => claude_launch(Permission::PromptOnly, None, None, "text", session),
         })
     };
-    let run = base_run()?;
+    let run = base_run(Session::Ephemeral)?;
     let mut opt_in_runs = Vec::new();
     for opt_in in RunOptIn::ALL {
         let route = RunRoute::new(
@@ -982,7 +999,7 @@ async fn probe_provider(
             RunOptIn::Reports | RunOptIn::AnswerDeltas => info.provider == Provider::Claude,
         };
         if probeable && evidence::supports_route(opt_in, route, executable) {
-            let mut launch = base_run()?;
+            let mut launch = base_run(Session::Ephemeral)?;
             launch.add_opt_in_option(info.provider, opt_in);
             opt_in_runs.push((opt_in.name(), launch));
         }
@@ -1028,6 +1045,33 @@ async fn probe_provider(
             )
             .await;
             info.version = installation.read_version().await?;
+            let mut capabilities = serde_json::Map::new();
+            for (feature, launch) in &opt_in_runs {
+                capabilities.insert(
+                    (*feature).to_owned(),
+                    json!(installation.missing(&[launch]).await?),
+                );
+            }
+            for (name, session) in [
+                ("persistent", Session::Persistent),
+                ("resume", Session::Resume("inventory")),
+            ] {
+                capabilities.insert(
+                    name.to_owned(),
+                    json!(installation.missing(&[&base_run(session)?]).await?),
+                );
+            }
+            // Reports use a launch-time config key, not a help-declared option.
+            if provider == Provider::Codex {
+                capabilities.insert("reports".to_owned(), Value::Null);
+            }
+            info.feature_checks = Some(json!({"run": {
+                "source": "base", "version": info.version, "compatible": info.compatible,
+                "problem": installation.problem, "capabilities": capabilities,
+                "evidence": evidence::inventory_routes(provider),
+                "session": evidence::supports(provider, evidence::SESSION),
+                "deferred": ["account", "workspace", "runtime", "credentials"],
+            }}));
             outcome
         },
         async {
@@ -1040,9 +1084,9 @@ async fn probe_provider(
                 {
                     codex_app_server::launch()
                 }
-                _ => return false,
+                _ => return None,
             };
-            select_installation(
+            let mut candidate = select_installation(
                 provider,
                 platform,
                 executable,
@@ -1052,10 +1096,30 @@ async fn probe_provider(
                 deadline,
             )
             .await
-            .is_ok_and(|candidate| candidate.compatible())
+            .ok()?;
+            let (version, ephemeral_error) = candidate.session_version_facts().await.ok()?;
+            let ephemeral_error = ephemeral_error.map(|failure| failure.to_json());
+            Some((
+                candidate.argv.clone(),
+                json!({
+                    "source": "base", "version": version, "compatible": candidate.compatible(),
+                    "problem": candidate.problem.take(),
+                    "minimum_version": crate::compat::ephemeral_minimum(provider),
+                    "ephemeral_error": ephemeral_error,
+                    "evidence": evidence::inventory_interactive(provider),
+                    "deferred": ["account", "workspace_trust", "runtime", "rpc", "credentials"],
+                }),
+            ))
         },
     );
-    info.interactive = interactive;
+    if let Some((argv, mut facts)) = interactive {
+        info.interactive = facts["compatible"] == true;
+        let same = argv.first().map(|path| platform::display_path(path)) == info.executable;
+        facts["source"] = json!(if same { "base" } else { "fallback" });
+        if let Some(checks) = &mut info.feature_checks {
+            checks["interactive"] = facts;
+        }
+    }
     outcome
 }
 
@@ -1108,6 +1172,7 @@ async fn provider_info(
         compatible: false,
         features: Vec::new(),
         interactive: false,
+        feature_checks: None,
         auth_status: "unknown",
         plan: None,
         limits: Vec::new(),
@@ -1299,6 +1364,15 @@ mod tests {
                         assert!(info.compatible);
                         assert_eq!(info.features.contains(&feature), has_schema);
                         assert!(info.interactive, "{}", info.to_json());
+                        let checks = &info.to_json()["feature_checks"];
+                        assert_eq!(checks["run"]["source"], "base");
+                        assert_eq!(checks["run"]["version"], version);
+                        assert_eq!(checks["interactive"]["version"], b_version);
+                        assert_eq!(
+                            checks["interactive"]["source"],
+                            if a_base { "fallback" } else { "base" }
+                        );
+                        assert_eq!(checks["interactive"]["minimum_version"], "2.1.346");
 
                         for (binary, version, base, schema, interactive) in [
                             (&a, a_version, a_base, a_schema, false),
@@ -1353,6 +1427,160 @@ mod tests {
                     }),
                 )
                 .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_chat_fallback_keeps_its_own_minimum_remedy() {
+        crate::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let a = inventory_candidate(root.path(), "a", "2.1.350 (Claude Code)", &["--resume"]);
+        let b = inventory_candidate(root.path(), "b", "2.1.345 (Claude Code)", &[]);
+        let (_handle, stop) = crate::process::stop_channel();
+        TEST_DISCOVERY_CANDIDATES
+            .scope(vec![a.clone(), b], async {
+                let info = provider_info(
+                    Provider::Claude,
+                    None,
+                    false,
+                    &stop,
+                    Instant::now() + Duration::from_secs(15),
+                )
+                .await;
+                assert_eq!(info.executable.as_deref(), a.to_str());
+                assert_eq!(info.version.as_deref(), Some("2.1.350 (Claude Code)"));
+                let entry = info.to_json();
+                let chat = &entry["feature_checks"]["interactive"];
+                assert_eq!(chat["source"], "fallback");
+                assert_eq!(chat["version"], "2.1.345 (Claude Code)");
+                assert_eq!(chat["minimum_version"], "2.1.346");
+                assert_eq!(chat["ephemeral_error"]["code"], "unsupported_setting");
+                assert!(
+                    chat["ephemeral_error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Detected 2.1.345.")
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn private_configured_selection_uses_its_own_floor_and_help() {
+        // Future configured routes remain private synthetic selectors. They do
+        // not activate worker evidence, inference or any public feature name.
+        crate::process::start_test_spawner();
+        let provider = Provider::Claude;
+        let platform = platform::current().unwrap();
+        let root = platform::TemporaryDirectory::for_test();
+        let (_handle, stop) = crate::process::stop_channel();
+        let floor = [9, 0, 10];
+        let evidence_key = (
+            platform.name(),
+            "user_cli",
+            "ephemeral",
+            "synthetic",
+            "text",
+        );
+        for (a_version, b_version, omit, enabled, expected) in [
+            (
+                "9.0.9 (Claude Code)",
+                "9.0.10 (Claude Code)",
+                false,
+                true,
+                Some(1),
+            ),
+            (
+                "9.0.9 (Claude Code)",
+                "9.1.0 (Claude Code)",
+                false,
+                true,
+                Some(1),
+            ),
+            ("9.0.9 (Claude Code)", "unknown", false, true, None),
+            (
+                "9.0.9 (Claude Code)",
+                "9.0.10 (Claude Code)",
+                true,
+                true,
+                None,
+            ),
+            (
+                "9.0.9 (Claude Code)",
+                "9.0.10 (Claude Code)",
+                false,
+                false,
+                None,
+            ),
+        ] {
+            let a = inventory_candidate(root.path(), "a", a_version, &[]);
+            let b = inventory_candidate(
+                root.path(),
+                "b",
+                b_version,
+                if omit {
+                    &["--json-schema", "--resume"]
+                } else {
+                    &["--resume"]
+                },
+            );
+            let mut required = claude_launch(
+                Permission::PromptOnly,
+                None,
+                None,
+                "text",
+                Session::Ephemeral,
+            );
+            required.add_opt_in_option(provider, RunOptIn::OutputSchema);
+            let mut eligible = Vec::new();
+            for path in [&a, &b] {
+                let argv = [path.to_str().unwrap().to_owned()];
+                let candidate = find_installation(
+                    provider,
+                    platform,
+                    Some(&argv),
+                    &[&required],
+                    root.path(),
+                    &stop,
+                    Instant::now() + Duration::from_secs(15),
+                )
+                .await
+                .unwrap();
+                let version = candidate.read_version().await.unwrap().unwrap_or_default();
+                let rows = if enabled {
+                    vec![evidence_key]
+                } else {
+                    Vec::new()
+                };
+                let route_enabled = rows.contains(&evidence_key);
+                eligible.push(
+                    route_enabled
+                        && candidate.compatible()
+                        && crate::compat::meets_ephemeral_minimum(
+                            provider,
+                            version.as_bytes(),
+                            floor,
+                        ),
+                );
+                // The explicit candidate never falls back to another binary.
+                assert_eq!(candidate.argv[0], path.as_os_str());
+            }
+            assert_eq!(eligible.iter().position(|ok| *ok), expected);
+            assert!(!eligible[0]);
+            let reversed = [eligible[1], eligible[0]];
+            assert_eq!(reversed.iter().position(|ok| *ok), expected.map(|_| 0));
+            // B qualifies independently of interactive help; A's base facts stay A's.
+            let argv = [a.to_str().unwrap().to_owned()];
+            let info = provider_info(
+                provider,
+                Some(&argv),
+                false,
+                &stop,
+                Instant::now() + Duration::from_secs(15),
+            )
+            .await;
+            assert_eq!(info.version.as_deref(), Some(a_version));
+            assert_eq!(info.to_json()["feature_checks"]["run"]["source"], "base");
         }
     }
 

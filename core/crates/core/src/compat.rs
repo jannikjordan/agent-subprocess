@@ -157,7 +157,11 @@ fn inventory_version(provider: Provider, output: &[u8]) -> Option<&str> {
         .map(|_| line)
 }
 
-fn meets_ephemeral_minimum(provider: Provider, output: &[u8], minimum: [u32; 3]) -> bool {
+pub(crate) fn meets_ephemeral_minimum(
+    provider: Provider,
+    output: &[u8],
+    minimum: [u32; 3],
+) -> bool {
     let line = output
         .strip_suffix(b"\r\n")
         .or_else(|| output.strip_suffix(b"\n"))
@@ -176,6 +180,12 @@ fn minimum_ephemeral_version(provider: Provider) -> [u32; 3] {
         Provider::Claude => [2, 1, 346],
         Provider::Codex => [0, 177, 4],
     }
+}
+
+/// The minimum advertised by operation-aware inventory.
+pub(crate) fn ephemeral_minimum(provider: Provider) -> String {
+    let [a, b, c] = minimum_ephemeral_version(provider);
+    format!("{a}.{b}.{c}")
 }
 
 /// Report only parsed stable versions; other banners stay private.
@@ -317,6 +327,15 @@ impl<'a> Installation<'a> {
     pub async fn read_version(&self) -> Result<Option<String>> {
         let output = self.probe_version().await?;
         Ok(inventory_version(self.provider, &output).map(str::to_owned))
+    }
+
+    /// Bind inventory metadata and the session floor to the same version reply.
+    pub(crate) async fn session_version_facts(&self) -> Result<(Option<String>, Option<Failure>)> {
+        let output = self.probe_version().await?;
+        Ok((
+            inventory_version(self.provider, &output).map(str::to_owned),
+            ephemeral_version_failure(self.provider, &output),
+        ))
     }
 
     async fn probe_version(&self) -> Result<Vec<u8>> {

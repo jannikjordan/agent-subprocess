@@ -1,0 +1,201 @@
+"""Operation discovery is bound to the returned worker and candidate facts."""
+
+import asyncio
+import dataclasses
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from agent_subprocess import ProviderInfo, Client
+from agent_subprocess._wire import _provider_info, WireError
+from test_wire import info
+
+BITS = ('output_schema', 'reports', 'answer_deltas', 'session', 'interactive',
+        'interactive_ephemeral', 'interactive_permission_modes')
+
+
+def entry(provider='codex', *, bits=BITS, missing=False, evidence=True):
+    raw = info(provider, executable=None if missing else '/synthetic/cli', version='codex-cli 0.177.4', compatible=not missing)
+    raw['feature_checks'] = {
+        'run': dict(source='base', version=raw['version'], compatible=not missing, problem=None,
+                    capabilities={'output_schema': None, 'reports': None, 'persistent': None, 'resume': None},
+                    evidence=[['reports', 'prompt_only', 'ephemeral']] if evidence else [],
+                    session=evidence, deferred=['account', 'workspace', 'runtime', 'credentials']),
+        'interactive': dict(source='fallback', version='codex-cli 0.177.5', compatible=True, problem=None,
+                            evidence=['interactive', 'interactive_auto_review', 'interactive_full_access'],
+                            minimum_version='0.177.4', ephemeral_error=None,
+                            deferred=['account', 'workspace_trust', 'runtime', 'rpc', 'credentials']),
+    }
+    result = _provider_info(raw, provider)
+    object.__setattr__(result, '_hello_features', bits)
+    return result
+
+
+def statuses(entry, **kwargs):
+    return {item.name: item for item in entry.feature_status(operation='run', **kwargs)}
+
+
+class OperationDiscoveryTest(unittest.TestCase):
+    def test_static_default_is_independent_and_immutable(self):
+        a, b = ProviderInfo('codex'), entry(bits=())
+        self.assertEqual(a.feature_status(), b.feature_status())
+        self.assertEqual(len(a.feature_status()), 3)
+        status = statuses(b)['reports']
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            status.available = True
+
+    def test_reports_are_requestable_with_deferred_key_and_exact_missing_bit(self):
+        a = entry()
+        report = statuses(a)['reports']
+        self.assertTrue(report.available)
+        self.assertNotIn('reports', a.features)
+        self.assertIn('developer_instructions', report.deferred_checks)
+        self.assertEqual(report.message, 'Codex task reports (reports) are requestable. Codex checks developer_instructions at launch.')
+        absent = statuses(entry(bits=tuple(x for x in BITS if x != 'reports')))['reports']
+        self.assertEqual((absent.code, absent.message), ('core_error', 'Codex reports needs a worker advertising reports. Upgrade the SDK and bundled core together.'))
+        missing = statuses(entry(missing=True))['reports']
+        self.assertEqual((missing.code, missing.message), ('cli_missing', 'Install Codex CLI or select it with Client(executables=...).'))
+        self.assertEqual(statuses(entry(evidence=False))['reports'].code, 'unsupported_setting')
+
+    def test_static_exclusions_precede_hello_and_all_configured_options_stay_off(self):
+        a = entry(bits=())
+        self.assertEqual(statuses(a)['answer_deltas'].code, 'unsupported_setting')
+        self.assertTrue(all(not x.available for x in statuses(a, permissions='user_cli').values()))
+        self.assertEqual(statuses(a, selected=('output_schema',))['reports'].code, 'unsupported_setting')
+
+    def test_chat_uses_its_own_version_floor_and_modes(self):
+        a = entry()
+        checks = {x.name: x for x in a.feature_status(operation='interactive')}
+        self.assertTrue(checks['text'].available)
+        self.assertTrue(checks['auto_review'].available)
+        self.assertEqual(checks['text'].minimum_version, '0.177.4')
+        self.assertFalse(checks['reports'].available)
+        self.assertFalse(checks['auto_approve'].available)
+        self.assertEqual(a.version, 'codex-cli 0.177.4')
+
+    def test_chat_floor_refusal_and_contradictory_base_facts(self):
+        a = entry()
+        facts = dict(a._feature_checks)
+        chat = dict(facts['interactive'])
+        chat['ephemeral_error'] = ('unsupported_setting', 'Codex ephemeral interactive session requires Codex CLI 0.177.4 or newer. Detected 0.177.3. Upgrade the CLI or select a compatible installation with Client(executables=...).')
+        object.__setattr__(a, '_feature_checks', (('interactive', tuple(chat.items())),))
+        status = {x.name: x for x in a.feature_status(operation='interactive')}['text']
+        self.assertEqual(status.code, 'unsupported_setting')
+        self.assertEqual(status.minimum_version, '0.177.4')
+        self.assertIn('Detected 0.177.3.', status.message)
+        run = dict(facts['run'])
+        run.update(version='codex-cli 0.177.5', capabilities=dict(run['capabilities']),
+                   evidence=list(map(list, run['evidence'])), deferred=list(run['deferred']))
+        raw = info('codex', version='codex-cli 0.177.4', compatible=True, feature_checks={'run': run})
+        with self.assertRaises(WireError):
+            _provider_info(raw, 'codex')
+
+    def test_old_core_and_old_pickles_have_safe_defaults(self):
+        a = ProviderInfo('codex')
+        self.assertEqual(statuses(a)['text'].code, 'core_error')
+        del a  # An older pickle has no newly appended slots.
+        a = object.__new__(ProviderInfo)
+        a.__setstate__(['codex'])
+        self.assertEqual(statuses(a)['text'].code, 'core_error')
+
+    def test_known_bad_facts_refuse_and_unknown_additions_are_ignored(self):
+        raw = info('codex', feature_checks={'run': {'source': 'other'}})
+        with self.assertRaises(WireError):
+            _provider_info(raw, 'codex')
+        raw = info('codex', feature_checks={'future': {'anything': 1}})
+        self.assertEqual(_provider_info(raw, 'codex')._feature_checks, ())
+
+    def test_every_registered_feature_has_an_independent_expected_route(self):
+        import sys
+        expected_names = ('text', 'workspace_read', 'user_cli', 'output_schema', 'reports',
+                          'answer_deltas', 'persistent', 'resume', 'approval_forwarding', 'timeout',
+                          'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan',
+                          'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage')
+        a = entry()
+        run = statuses(a)
+        self.assertEqual(tuple(run), expected_names)
+        self.assertEqual({name for name, value in run.items() if value.available},
+                         {'text', 'reports', 'persistent', 'resume', 'timeout'} |
+                         ({'workspace_read'} if sys.platform == 'darwin' else set()))
+        chat = a.feature_status(operation='interactive')
+        self.assertEqual(tuple(x.name for x in chat), expected_names)
+        self.assertEqual({x.name for x in chat if x.available},
+                         set(expected_names) - {'workspace_read', 'output_schema', 'reports',
+                                                'answer_deltas', 'auto_approve', 'auto_deny'})
+
+    def test_old_reader_skips_optional_facts_and_known_duplicates_refuse(self):
+        from agent_subprocess import _wire
+        raw = info('codex', feature_checks={'future': {}})
+        finished = {'type': 'finished', 'providers': [raw, info('claude')]}
+        hello = b'{"type":"hello","protocol":1,"core_version":"0.6.0"}'
+        fields = {k: v for k, v in _wire._PROVIDER_INFO.items() if k != 'feature_checks'}
+        with patch.dict(_wire._PROVIDER_INFO, fields, clear=True):
+            stream = _wire.InboundFrames()
+            stream.accept(hello)
+            result = stream.accept(json.dumps(finished).encode())
+            self.assertEqual(result.result[0]._feature_checks, ())
+        stream = _wire.InboundFrames()
+        stream.accept(hello)
+        duplicate = json.dumps(finished).replace('"future": {}', '"run": {}, "run": {}')
+        with self.assertRaises(WireError):
+            stream.accept(duplicate.encode())
+
+
+class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
+    async def test_overlapping_inventories_keep_their_own_hello_after_settlement(self):
+        # Exercise the actual transport frame reader with two scripted core processes.
+        import os
+        import tempfile
+        from agent_subprocess import _core, _client
+        from _binaries import fake_core
+        from _scenarios import install_sidecar
+        with tempfile.TemporaryDirectory() as directory:
+            binaries = []
+            for i, bits in enumerate((BITS, tuple(x for x in BITS if x != 'reports'))):
+                root = Path(directory, str(i))
+                root.mkdir()
+                binary = root / ('fake-core.exe' if os.name == 'nt' else 'fake-core')
+                raw = info('codex', executable='/synthetic/cli', version='codex-cli 0.177.4', compatible=True)
+                facts = dict(entry()._feature_checks)
+                run = dict(facts['run'])
+                run.update(capabilities=dict(run['capabilities']), evidence=list(map(list, run['evidence'])), deferred=list(run['deferred']))
+                raw['feature_checks'] = {'run': run}
+                steps = [
+                    {'emit': {'type': 'hello', 'protocol': 1, 'core_version': '0.6.0', 'features': bits}},
+                    {'read_stdin': {'lines': 1}}, {'sleep_ms': 100 if i == 0 else 10},
+                    {'emit': {'type': 'finished', 'providers': [raw, info('claude')]}},
+                ]
+                install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
+                binaries.append(binary)
+            transports = []
+            def transport(_, operation, sink):
+                value = _core.CoreTransport(binaries[len(transports)], operation, sink)
+                transports.append(value)
+                return value
+            with patch.object(_client, 'CoreTransport', transport):
+                a, b = await asyncio.gather(Client().list_providers(), Client().list_providers())
+            for owner in transports:
+                await owner.closed()
+            self.assertTrue(statuses(a[0])['reports'].available, (a[0], statuses(a[0])['reports']))
+            self.assertEqual(statuses(b[0])['reports'].code, 'core_error')
+            self.assertTrue(statuses(a[0])['reports'].available, (a[0], statuses(a[0])['reports']))
+            self.assertEqual(a[1]._hello_features, BITS)
+
+    async def test_real_inventory_decodes_candidate_facts_without_inference(self):
+        from _binaries import real_core
+        from _scenarios import install_fake, codex_scenario, workspace_directory, launches
+        real_core()
+        with workspace_directory() as directory:
+            root = Path(directory).resolve()
+            client = Client(executables={
+                'codex': install_fake(root, 'codex', codex_scenario()),
+                'claude': install_fake(root, 'claude', {'version': '2.1.350 (Claude Code)'}),
+            })
+            codex, claude = await client.list_providers()
+            self.assertTrue(statuses(codex)['reports'].available, codex.error)
+            self.assertEqual(len(codex.feature_status()), 3)
+            self.assertNotIn('reports', codex.features)
+            self.assertTrue(all(not x.available for x in statuses(codex, permissions='user_cli').values()))
+            for provider in ('codex', 'claude'):
+                self.assertNotIn('run', {x['kind'] for x in launches(root, provider)})
