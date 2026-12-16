@@ -9,6 +9,7 @@ cleanup belong to the core.
 
 import asyncio
 import uuid
+from dataclasses import replace
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,7 +22,7 @@ from ._models import (
     EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, RunSettingError,
     SessionRequest, TaskReport,
 )
-from ._session_api import AssistantSession, _ReceiptDispatcher
+from ._session_api import AssistantSession, _ReceiptDispatcher, offer_session_event
 from ._session_events import CommandResult, SessionError, SessionFailure, SessionEvent, public_event
 from ._session_wire import encode_command
 from ._session_queue import CreditedSessionQueue
@@ -48,6 +49,7 @@ class Session:
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
         self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2)
+        self._available = asyncio.Event()
         self._control_bytes = 0
         self._control_sizes: dict[int, int] = {}
         self._configured = request.permissions == "user_cli"
@@ -102,33 +104,50 @@ class Session:
         if isinstance(event, CommandResult):
             self._receipts.consume(event)
         if self._credited_queue is not None:
-            await self._transport.session_offer(lambda: self._credited_queue.offer(frame, size))
+            self._sequence += 1
+            frame = {**frame, "_run_sequence": self._sequence}
+            await offer_session_event(self._transport, self._credited_queue, self._receipts, frame, size,
+                awaiting_result=bool(self._receipts), settled_result=isinstance(event, CommandResult))
+            self._available.set()
+            return
         elif len(self._control_sizes) >= SESSION_QUEUE_FRAMES or self._control_bytes + size > CONTROL_RESERVE_BYTES:
             raise WireError("consumer_stalled", "The run approval reserve is exhausted.")
         self._sequence += 1
-        from dataclasses import replace
         event = replace(event, sequence=self._sequence)
         self._control_sizes[id(event)] = size
         self._control_bytes += size
         self._queue.put_nowait(event)
+        self._available.set()
 
     async def events(self) -> AsyncIterator[RunEvent | SessionEvent]:
         """Read queued events, through the single terminal event."""
         if self._consumer:
             raise RuntimeError("A session supports one event iterator.")
         self._consumer = True
+        public_sequence = 0
         while True:
-            event = await self._queue.get()
-            size = self._control_sizes.pop(id(event), None)
-            if size is None:
-                self._ordinary -= 1
+            control = self._credited_queue.peek() if self._credited_queue is not None else None
+            ordinary = self._queue._queue[0] if not self._queue.empty() else None
+            if control is not None and (ordinary is None or control.get("_run_sequence", self._sequence) <= ordinary.sequence):
+                raw = self._credited_queue.pop()
+                event = public_event(raw)
+                if self._credited_queue.consumed is not None:
+                    through, self._credited_queue.consumed = self._credited_queue.consumed, None
+                    self._receipts.acknowledge(self.run_id, through)
+            elif ordinary is not None:
+                event = self._queue.get_nowait()
+                size = self._control_sizes.pop(id(event), None)
+                if size is None:
+                    self._ordinary -= 1
+                else:
+                    self._control_bytes -= size
             else:
-                self._control_bytes -= size
-                if self._credited_queue is not None:
-                    self._credited_queue.pop()
-                    if self._credited_queue.consumed is not None:
-                        through, self._credited_queue.consumed = self._credited_queue.consumed, None
-                        self._receipts.acknowledge(self.run_id, through)
+                self._available.clear()
+                await self._available.wait()
+                continue
+            if event.sequence is not None:
+                public_sequence += 1
+                event = replace(event, sequence=public_sequence)
             self._transport.session_progress()
             yield event
             if event.kind == "finished":
@@ -167,6 +186,7 @@ class Session:
         if not required and (self._overflow or self._ordinary >= _BUFFERED_EVENTS):
             self._overflow = True
             return
+        self._available.set()
         self._sequence += 1
         self._ordinary += 1
         self._queue.put_nowait(
@@ -179,6 +199,8 @@ class Session:
     def _publish(self, finished: Finished) -> None:
         result = finished.result
         assert isinstance(result, RunResult)
+        if self._credited_queue is not None:
+            self._credited_queue.finish()
         # The core's own overflow and the queue's merge into one activity.
         if self._overflow or finished.truncated:
             self._emit("activity", activity="stream_truncated", required=True)

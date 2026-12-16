@@ -98,3 +98,8 @@ Workspace consent is checked before feature payloads are read.
 
 Raw-wire callers keep stdin open through the terminal result. Closing it during
 startup signals cancellation, just as an explicit cancel frame does.
+
+Invalid event-window bounds or missing members return `invalid_request` before
+provider launch. Cancelling during terminal control backpressure uses the shared
+counted drain: discarded controls are omitted from delivery and summarized once
+in an `events_discarded` notice with core and SDK counts.

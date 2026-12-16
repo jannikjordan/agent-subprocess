@@ -269,12 +269,25 @@ class CreditedSessionQueue(SessionQueue):
         self._used += wire_bytes
         return True
 
+    def peek(self) -> _Event | None:
+        """Inspect the next delivery without returning credit or retiring accounting."""
+        if self._turn_notice is not None:
+            return self._turn_notice
+        if self._receipts and (not self._fifo or self._receipts[0]["sequence"] < self._fifo[0][0]["sequence"]):
+            return self._receipts[0]
+        if self._fifo:
+            return self._fifo[0][0]
+        if self._finished and (self._core_discarded or self._sdk_discarded):
+            return self._notice("events_discarded", None, count=self._core_discarded+self._sdk_discarded,
+                core_count=self._core_discarded, sdk_count=self._sdk_discarded)
+        return None
+
     def pop(self) -> _Event | None:
         """Merge lane heads by wire sequence and return credit only on delivery."""
         if self._turn_notice is not None:
             notice, self._turn_notice = self._turn_notice, None
             return notice
-        if self._receipts and (not self._fifo or self._receipts[0]["sequence"] < self._fifo[0][0]["sequence"]):
+        if self._receipts and self.peek() is self._receipts[0]:
             return self._receipts.popleft()
         if self._fifo:
             event, size = self._fifo.popleft()
