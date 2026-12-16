@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- Accept Claude model aliases against their canonical init model family in
+  configured runs, while preserving full-ID and family mismatch refusals.
+- Accept bounded display names in Claude init metadata and identify malformed
+  init fields without exposing their values.
+
 - Fix configured Claude startup ordering, retain answer frames until init checks pass,
   and interrupt turns on model or account mismatches.
 - Preserve manual Codex command acceptance and denial with native approval requests,

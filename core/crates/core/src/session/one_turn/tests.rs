@@ -962,7 +962,7 @@ mod claude_configured {
             crate::providers::claude_session::configured::Sources(Some(case.home.clone()));
         let mut request = case.request();
         request.selection.model = caller.map(str::to_owned);
-        let model = "managed-model";
+        let model = "claude-managed-model";
         let init = json!({"type":"system","subtype":"init","permissionMode":"manual","cwd":case.cwd,
             "session_id":ID,"model":model,"tools":[],"mcp_servers":[],"apiKeySource":"none"});
         let script = json!([
@@ -997,6 +997,58 @@ mod claude_configured {
         fs::write(path, value.to_string()).unwrap();
     }
     #[tokio::test]
+    async fn uc_alias_and_realistic_init_metadata_follow_the_configured_path() {
+        for (requested, reported, managed, success) in [
+            ("haiku", "claude-haiku-5-5", None, true),
+            ("haiku", "claude-haiku-5-5", Some("claude-haiku-5-5"), true),
+            ("claude-haiku-5-5", "claude-haiku-5-5", None, true),
+            ("haiku", "claude-sonnet-5-5", None, false),
+            ("claude-haiku-5-5", "claude-haiku-5-6", None, false),
+            ("haiku-extra", "claude-haiku-5-5", None, false),
+        ] {
+            let (case, request, fixture) =
+                setup(Some(requested), managed.map(|m| json!({"model":m})));
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                steps[3]["send"]["model"] = json!(reported);
+                steps[3]["send"]["tools"] = json!(["Read", "claude.ai Docs search", "日本語 tool"]);
+                steps[3]["send"]["mcp_servers"] = json!([
+                    {"name":"claude.ai Gmail", "status":"connected", "future":17},
+                    {"name":"claude.ai Claude Docs", "status":"Needs authentication"}]);
+                for field in ["plugins", "slash_commands", "agents", "skills"] {
+                    steps[3]["send"][field] = json!(["Display name.v2 日本語"]);
+                }
+                steps[3]["send"]["unknown_member"] = json!({"future":true});
+                steps[4]["send"]["message"]["model"] = json!(reported);
+                if !success {
+                    steps.truncate(4);
+                    steps.push(json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}));
+                    steps.push(json!({"expect_eof":true}));
+                }
+            });
+            let (result, events) = case.run(request, fixture).await;
+            if success {
+                assert_eq!(result["result"]["text"], "Answer", "{result}");
+                assert_eq!(result["result"]["actual_model"], reported);
+            } else {
+                assert_eq!(
+                    result["result"]["error"]["code"], "unsupported_setting",
+                    "{result}"
+                );
+                let message = result["result"]["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains(requested) && message.contains(reported),
+                    "{result}"
+                );
+                assert!(events.iter().all(|e| !matches!(
+                    e["kind"].as_str(),
+                    Some("answer_delta" | "answer_snapshot" | "approval_request")
+                )));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn uc_early_init_remains_supported() {
         let (case, request, fixture) = setup(None, None);
         edit(&case, |v| {
@@ -1009,7 +1061,8 @@ mod claude_configured {
     #[tokio::test]
     async fn uc_pre_init_answers_and_cards_are_held_until_checks_pass() {
         for mismatch in [false, true] {
-            let (case, request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            let (case, request, fixture) =
+                setup(None, Some(json!({"model":"claude-managed-model"})));
             edit(&case, |v| {
                 let steps = v["session"]["script"].as_array_mut().unwrap();
                 let mut init = steps[3].clone();
@@ -1111,8 +1164,9 @@ mod claude_configured {
 
     #[tokio::test]
     async fn uc_managed_model_omits_flag_even_when_equal() {
-        for caller in [None, Some("managed-model")] {
-            let (case, request, fixture) = setup(caller, Some(json!({"model":"managed-model"})));
+        for caller in [None, Some("claude-managed-model")] {
+            let (case, request, fixture) =
+                setup(caller, Some(json!({"model":"claude-managed-model"})));
             let (result, _) = case.run(request, fixture).await;
             assert_eq!(result["result"]["status"], "succeeded", "{result}");
             #[cfg(unix)]
@@ -1167,7 +1221,7 @@ mod claude_configured {
         for (model, policy, message) in [
             (
                 Some("other"),
-                Some(json!({"model":"managed-model"})),
+                Some(json!({"model":"claude-managed-model"})),
                 "Claude user configuration selects an administrator-managed model that conflicts with model. Omit model or request the same verified managed model; no CLI was launched.",
             ),
             (
@@ -1188,7 +1242,7 @@ mod claude_configured {
     }
     #[tokio::test]
     async fn uc_explicit_model_without_managed_selection_preserves_flag() {
-        let (case, request, fixture) = setup(Some("managed-model"), None);
+        let (case, request, fixture) = setup(Some("claude-managed-model"), None);
         let (result, _) = case.run(request, fixture).await;
         assert_eq!(result["result"]["status"], "succeeded", "{result}");
         assert!(
@@ -1196,13 +1250,14 @@ mod claude_configured {
                 .iter()
                 .any(|r| r["argv"].as_array().is_some_and(|a| a
                     .windows(2)
-                    .any(|p| p == [json!("--model"), json!("managed-model")])))
+                    .any(|p| p == [json!("--model"), json!("claude-managed-model")])))
         );
     }
     #[tokio::test]
     async fn uc_startup_failures_settle_once() {
         for failure in ["account", "mode", "model", "tools", "cwd", "init"] {
-            let (case, request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            let (case, request, fixture) =
+                setup(None, Some(json!({"model":"claude-managed-model"})));
             edit(&case, |v| {
                 let script = v["session"]["script"].as_array_mut().unwrap();
                 match failure {
@@ -1241,14 +1296,15 @@ mod claude_configured {
     }
     #[tokio::test]
     async fn uc_fragment_precedence_and_ignored_keys() {
-        let (case, request, fixture) = setup(Some("managed-model"), Some(json!({"model":"lower"})));
+        let (case, request, fixture) =
+            setup(Some("claude-managed-model"), Some(json!({"model":"lower"})));
         let dir = case.home.join("managed-settings.d");
         fs::create_dir(&dir).unwrap();
         for (name, value) in [
             ("10-first.json", json!({"model":"first"})),
             (
                 "20-final.json",
-                json!({"model":"managed-model", "modelOverrides":{}, "availableModels":[],
+                json!({"model":"claude-managed-model", "modelOverrides":{}, "availableModels":[],
                 "env":{"ANTHROPIC_MODEL":"unread-env"},"fallbackModel":"unread-fallback"}),
             ),
             (".hidden.json", json!({"model":"hidden"})),
@@ -1271,7 +1327,7 @@ mod claude_configured {
         for raw in [
             r#"{"model":null}"#,
             r#"{"model":""}"#,
-            r#"{"model":"managed-model","model":"other"}"#,
+            r#"{"model":"claude-managed-model","model":"other"}"#,
             "{",
             "[]",
         ] {
@@ -1284,14 +1340,14 @@ mod claude_configured {
             );
             assert!(records(&case).is_empty());
         }
-        for caller in ["haiku", "managed-model-alias"] {
+        for caller in ["haiku", "claude-managed-model-alias"] {
             let (case, request, fixture) =
-                setup(Some(caller), Some(json!({"model":"managed-model"})));
+                setup(Some(caller), Some(json!({"model":"claude-managed-model"})));
             let (result, _) = case.run(request, fixture).await;
             assert_eq!(result["result"]["error"]["code"], "unsupported_setting");
             assert!(records(&case).is_empty());
         }
-        let (case, request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+        let (case, request, fixture) = setup(None, Some(json!({"model":"claude-managed-model"})));
         fs::write(
             case.home.join(".claude/settings.json"),
             r#"{"apiKeyHelper":"inert"}"#,
@@ -1305,7 +1361,8 @@ mod claude_configured {
     #[tokio::test]
     async fn uc_probe_identity_and_source_changes_never_reach_prompt() {
         for kind in ["key", "provider", "missing", "changed"] {
-            let (case, request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            let (case, request, fixture) =
+                setup(None, Some(json!({"model":"claude-managed-model"})));
             edit(&case, |v| match kind {
                 "key" => v["account"]["result"]["authMethod"] = json!("api_key"),
                 "provider" => v["account"]["result"]["apiProvider"] = json!("bedrock"),
@@ -1337,7 +1394,8 @@ mod claude_configured {
             "cwd",
             "absent",
         ] {
-            let (case, mut request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            let (case, mut request, fixture) =
+                setup(None, Some(json!({"model":"claude-managed-model"})));
             request.deadline_seconds = 0.5;
             edit(&case, |v| {
                 let script = v["session"]["script"].as_array_mut().unwrap();
@@ -1381,7 +1439,7 @@ mod claude_configured {
             steps.insert(
                 9,
                 json!({"send":{"type":"assistant","session_id":ID,"message":{"role":"assistant",
-                "model":"managed-model","content":[{"type":"text","text":"Replacement"}]}}}),
+                "model":"claude-managed-model","content":[{"type":"text","text":"Replacement"}]}}}),
             );
         });
         let (result, events) = case.run(request, fixture).await;
@@ -1418,7 +1476,7 @@ mod claude_configured {
                         steps[5]["send"]["is_error"] = json!(true);
                         steps[5]["send"]["errors"] = json!(["status 429"]);
                         steps.insert(5, json!({"send":{"type":"assistant","session_id":ID,"uuid":"tool-frame",
-                            "message":{"model":"managed-model","content":[{"type":"tool_use","id":"inert-loop","name":"Read","input":{"file_path":"synthetic.txt"}}]}}}));
+                            "message":{"model":"claude-managed-model","content":[{"type":"tool_use","id":"inert-loop","name":"Read","input":{"file_path":"synthetic.txt"}}]}}}));
                         steps.insert(6, json!({"send":{"type":"user","session_id":ID,"uuid":"tool-result",
                             "message":{"content":[{"type":"tool_result","tool_use_id":"inert-loop","content":"Synthetic"}]}}}));
                     }
@@ -1465,7 +1523,8 @@ mod claude_configured {
     #[tokio::test]
     async fn uc_policy_drift_and_cancellation_stop_a_live_child() {
         for kind in ["cancel", "file", "fragment", "status", "model", "session"] {
-            let (case, mut request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            let (case, mut request, fixture) =
+                setup(None, Some(json!({"model":"claude-managed-model"})));
             request.deadline_seconds = 2.0;
             fs::create_dir(case.home.join("managed-settings.d")).unwrap();
             edit(&case, |v| {
@@ -1531,7 +1590,7 @@ mod claude_configured {
         });
         let (result, events) = case.run(request, fixture).await;
         assert_eq!(result["result"]["status"], "succeeded", "{result}");
-        assert_eq!(result["result"]["actual_model"], "managed-model");
+        assert_eq!(result["result"]["actual_model"], "claude-managed-model");
         assert_eq!(
             events
                 .iter()
@@ -1793,7 +1852,7 @@ fn delta_case(provider: Provider) -> (Case, RunFrame, Fixture) {
                 let steps = v["session"]["script"].as_array_mut().unwrap();
                 let stream = |event: Value| json!({"send":{"type":"stream_event","session_id":"00000000-0000-4000-8000-000000000c1a","parent_tool_use_id":null,"event":event}});
                 steps.splice(4..4, [
-                            stream(json!({"type":"message_start","message":{"id":"a1","model":"managed-model"}})),
+                            stream(json!({"type":"message_start","message":{"id":"a1","model":"claude-managed-model"}})),
                             stream(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})),
                             stream(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Answer"}})),
                             json!({"wait_for_file":"delta-release","timeout_ms":15000}),

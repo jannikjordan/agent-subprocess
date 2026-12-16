@@ -46,7 +46,7 @@ fn input_pipe() -> (ChildInput, std::fs::File) {
 
 fn tool_use() -> Value {
     json!({"type":"assistant","session_id":ID,"uuid":"tool-start",
-        "message":{"model":"managed-model","content":[{"type":"tool_use",
+        "message":{"model":"claude-managed-model","content":[{"type":"tool_use",
             "id":"read-1","name":"Read","input":{"file_path":"synthetic.txt"}}]}})
 }
 
@@ -99,7 +99,7 @@ async fn writer_verification_orders_tool_use_and_results_and_discards_on_failure
                 Box::new(std::io::Cursor::new(Vec::<u8>::new())),
             );
             connection.native_id = Some(ID.into());
-            connection.model = Some("managed-model".into());
+            connection.model = Some("claude-managed-model".into());
             connection.ready = true;
             // Exercise a new writer check after init, with either an empty
             // call registry or a tool whose start was already published.

@@ -719,8 +719,9 @@ The file-managed model guard reads `model` from the system
 `managed-settings.json`, then visible `*.json` fragments in
 `managed-settings.d` in alphabetical order. A later model replaces an earlier
 one. A matching or omitted caller selection leaves `--model` absent; a different
-caller selection refuses before any CLI launch. Unverified aliases are compared
-literally. Other managed keys, including model environment variables, model
+caller selection refuses before any CLI launch. A bare lowercase caller alias
+can match a canonical managed ID from the same model family. Init attestation
+uses that same family matcher; full requested IDs must match exactly. Other managed keys, including model environment variables, model
 lists and overrides, are left to Claude and can cause an effective-model
 mismatch refusal. [Managed file locations and fragments](https://code.claude.com/docs/en/managed-settings)
 

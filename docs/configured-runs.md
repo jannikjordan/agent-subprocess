@@ -147,11 +147,22 @@ verification. Queue exhaustion fails closed.
 
 The C16 file-managed model guard still omits `--model` for an authoritative
 managed selection and refuses a conflicting caller selection before launch.
-Effective-model verification happens at init, after prompt dispatch.
+Effective-model verification happens at init, after prompt dispatch. The CLI
+resolves bare lowercase aliases such as `haiku`; the core matches them to the
+reported `claude-haiku-...` family. Requested full IDs require exact equality.
+Decorated aliases and other unknown shapes fail closed. Existing identifier
+validation can reject malformed requests before launch.
+
+Init tool and connector names are informational bounded strings, including spaces,
+dots and Unicode. Unused plugin, slash-command, agent and skill metadata and extra
+unknown members do not select behavior. Invalid init metadata names the failing
+field in the error message without including its contents.
 
 Codex command cards use chat's native decision mapping: `accept` permits the
 command, `decline` denies it and lets the turn continue, and `cancel` ends the
-turn with a cancelled result. Persistent grants are removed. A missing native
+turn with a cancelled result. For a denial, select the offered `decline` choice;
+when native offers only `accept` and `cancel`, refusal uses `cancel` and ends the
+turn. The shared chat refusal selector follows this same order. Persistent grants are removed. A missing native
 `environmentId` does not prevent manual review of an otherwise complete card.
 Automatic policies retain their separate scope checks.
 The mapping was checked against the installed 0.178.0 generated App Server schema

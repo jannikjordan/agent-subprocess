@@ -1353,25 +1353,18 @@ impl<'a> Connection<'a> {
             if frame["apiKeySource"] != "none" {
                 return Err(Failure::new("subscription_required", "Claude configured runs require subscription authentication without an API key.").into());
             }
-            if self
-                .model
-                .as_deref()
-                .is_some_and(|model| frame["model"] != model)
+            if let Some(previous) = self.model.as_deref()
+                && !frame["model"]
+                    .as_str()
+                    .is_some_and(|actual| configured::model_matches(previous, actual))
             {
-                return Err(selection_mismatch().into());
+                return Err(configured::model_mismatch(
+                    previous,
+                    frame["model"].as_str().unwrap_or("<invalid>"),
+                )
+                .into());
             }
-            if !frame["tools"].as_array().is_some_and(|tools| {
-                tools
-                    .iter()
-                    .all(|v| v.as_str().is_some_and(super::is_token))
-            }) || !frame["mcp_servers"].as_array().is_some_and(|servers| {
-                servers.iter().all(|v| {
-                    v["name"].as_str().is_some_and(super::is_token)
-                        && v["status"].as_str().is_some_and(super::is_token)
-                })
-            }) {
-                return Err(codec::invalid().into());
-            }
+            configured::init_metadata(frame)?;
         }
         if frame["cwd"].as_str().is_none_or(|cwd| {
             crate::platform::simplify(cwd.into()) != Path::new(&self.settings.cwd)
@@ -1382,7 +1375,13 @@ impl<'a> Connection<'a> {
             )
             .into());
         }
-        let id = self.reported_session_id(frame)?;
+        let id = self.reported_session_id(frame).map_err(|error| {
+            if error.code() == Some("protocol_error") {
+                codec::invalid_field("system/init.session_id").into()
+            } else {
+                error
+            }
+        })?;
         let model = frame["model"]
             .as_str()
             .filter(|model| super::is_token(model));
@@ -1613,3 +1612,6 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
 
 #[cfg(test)]
 mod verification_tests;
+
+#[cfg(test)]
+mod configured_tests;

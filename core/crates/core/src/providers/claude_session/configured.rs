@@ -6,6 +6,72 @@ use crate::user_cli::screen::Screen;
 const UNRESOLVED: &str = "Claude user configuration could not establish the administrator-managed model before launch. Use a worker that can resolve the applicable managed policy; no CLI was launched.";
 const CONFLICT: &str = "Claude user configuration selects an administrator-managed model that conflicts with model. Omit model or request the same verified managed model; no CLI was launched.";
 
+/// The CLI resolves aliases itself and reports the canonical ID in system/init.
+/// Full IDs require equality; bare lowercase aliases match only their own family.
+pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
+    let Some((family, rest)) = reported
+        .strip_prefix("claude-")
+        .and_then(|v| v.split_once('-'))
+    else {
+        return false;
+    };
+    let word = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_lowercase());
+    if !word(family) || rest.is_empty() || !super::super::is_token(reported) {
+        return false;
+    }
+    if requested.starts_with("claude-") {
+        requested == reported
+    } else {
+        word(requested) && requested == family
+    }
+}
+
+/// Model identifiers are bounded and quoted so diagnostics cannot inject log lines.
+pub(super) fn model_mismatch(requested: &str, reported: &str) -> Failure {
+    let requested: String = requested.chars().take(200).collect();
+    let reported: String = reported.chars().take(200).collect();
+    Failure::new(
+        "unsupported_setting",
+        format!(
+            "Claude reported model {reported:?}, which differs from requested model {requested:?}."
+        ),
+    )
+}
+
+/// Init tools and connectors are informational here, not executable identifiers.
+pub(super) fn init_metadata(frame: &Value) -> Result<()> {
+    let display = |v: &Value| v.as_str().is_some_and(|s| s.len() <= 4096);
+    let list = |field: &'static str| {
+        frame[field]
+            .as_array()
+            .filter(|items| items.len() <= 4096)
+            .ok_or_else(|| {
+                codec::invalid_field(if field == "tools" {
+                    "system/init.tools"
+                } else {
+                    "system/init.mcp_servers"
+                })
+            })
+    };
+    if !list("tools")?.iter().all(display) {
+        return Err(codec::invalid_field("system/init.tools[]").into());
+    }
+    for server in list("mcp_servers")? {
+        if !server.is_object() {
+            return Err(codec::invalid_field("system/init.mcp_servers[]").into());
+        }
+        if !display(&server["name"]) {
+            return Err(codec::invalid_field("system/init.mcp_servers[].name").into());
+        }
+        if !display(&server["status"]) {
+            return Err(codec::invalid_field("system/init.mcp_servers[].status").into());
+        }
+    }
+    // Plugins, slash commands, agents and skills are unused metadata. Unknown
+    // fields are ignored, with their total size bounded by the native frame reader.
+    Ok(())
+}
+
 /// The private fixture may substitute the system directory, never a wire field.
 #[derive(Clone, Default)]
 pub(crate) struct Sources(pub Option<PathBuf>);
@@ -82,7 +148,7 @@ impl Policy {
             selection
                 .model
                 .as_ref()
-                .is_some_and(|caller| caller != model)
+                .is_some_and(|caller| caller != model && !model_matches(caller, model))
         }) {
             return Err(Failure::new("unsupported_setting", CONFLICT));
         }
@@ -118,17 +184,21 @@ impl Policy {
         }
     }
     pub(crate) fn model(&self, value: &Value, selection: &ModelSelection) -> Result<()> {
-        let actual = value
-            .as_str()
-            .filter(|v| super::super::is_token(v))
-            .ok_or_else(selection_mismatch)?;
-        if self
-            .model
-            .as_ref()
-            .or(selection.model.as_ref())
-            .is_some_and(|m| m != actual)
+        let actual = value.as_str().unwrap_or("<invalid>");
+        if !model_matches(actual, actual) {
+            return Err(model_mismatch(
+                self.model
+                    .as_deref()
+                    .or(selection.model.as_deref())
+                    .unwrap_or("<default>"),
+                actual,
+            )
+            .into());
+        }
+        if let Some(requested) = self.model.as_ref().or(selection.model.as_ref())
+            && !model_matches(requested, actual)
         {
-            return Err(selection_mismatch().into());
+            return Err(model_mismatch(requested, actual).into());
         }
         Ok(())
     }
@@ -206,9 +276,15 @@ impl Turn {
                 return Err(failure.into());
             }
             if frame["message"]["model"] != "<synthetic>"
-                && frame["message"]["model"].as_str() != model
+                && !model
+                    .zip(frame["message"]["model"].as_str())
+                    .is_some_and(|(requested, reported)| model_matches(requested, reported))
             {
-                return Err(selection_mismatch().into());
+                return Err(model_mismatch(
+                    model.unwrap_or("<missing>"),
+                    frame["message"]["model"].as_str().unwrap_or("<invalid>"),
+                )
+                .into());
             }
         }
         Ok(false)
