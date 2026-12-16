@@ -7,47 +7,16 @@ use serde_json::{Map, Value};
 use std::fmt;
 
 // Order is part of the redacted refusal contract, independent of JSON key order.
-pub(crate) const REFUSED: &[&str] = &[
-    "apiKeyHelper",
-    "awsAuthRefresh",
-    "awsCredentialExport",
-    "gcpAuthRefresh",
-    "modelOverrides",
-    "forceLoginMethod",
-    "forceLoginOrgUUID",
-    "fastMode",
-    "env",
-    "customHeadersHelper",
-    "otelHeadersHelper",
-    "forceLoginGatewayUrl",
-    "allowedAdminConsoleOrgUUIDs",
-    "allowedProviders",
-    "allowNestedModelAccessUnderForceLogin",
-    "enforceAnthropicSignIn",
-    "gatewayInternalNetworks",
-    "inferenceIdpOidc",
-    "attributionProject",
-    "attributionProjectPolicy",
-    "feedbackDrafts",
-    "feedbackSurveyRate",
-];
-pub(super) const REDIRECTIONS: &[&str] = &[
-    "config",
-    "configDir",
-    "configFile",
-    "configPath",
-    "configRoot",
-    "profile",
-    "profiles",
-    "include",
-    "includes",
-    "extends",
-    "settingsFile",
-    "settingsSources",
-    "policyHelper",
-];
+pub(crate) const REFUSED: &str = "apiKeyHelper awsAuthRefresh awsCredentialExport gcpAuthRefresh modelOverrides
+forceLoginMethod forceLoginOrgUUID fastMode env customHeadersHelper
+otelHeadersHelper forceLoginGatewayUrl allowedAdminConsoleOrgUUIDs allowedProviders allowNestedModelAccessUnderForceLogin
+enforceAnthropicSignIn gatewayInternalNetworks inferenceIdpOidc attributionProject attributionProjectPolicy
+feedbackDrafts feedbackSurveyRate processWrapper";
+pub(super) const REDIRECTIONS: &str = "config configDir configFile configPath configRoot
+profile profiles include includes extends
+settingsFile settingsSources policyHelper";
 // Compatible top-level settings from the official reference, checked 2026-12-16.
-// Nested settings inherit their top-level classification; user code remains consented.
+// Nested routing and credential paths are screened separately below.
 pub(super) const COMPATIBLE: &str = "$schema advisorModel agent agentPushNotifEnabled allowAllClaudeAiMcps allowClaudeInChromeWithManagedMcp
 allowedChannelPlugins allowedHttpHookUrls allowedMcpServers allowManagedHooksOnly allowManagedMcpServersOnly
 allowManagedPermissionRulesOnly alwaysThinkingEnabled askUserQuestionTimeout appendPlugins attribution
@@ -68,7 +37,7 @@ idleCompaction includeCoAuthoredBy includeGitInstructions inputNeededNotifEnable
 language leftArrowOpensAgents managedMcpServers managedSourcesBehavior maxEffortLevel maxProseWidth minimumVersion
 model modelPicker modelPricing modelSettings outputStyle parentSettingsBehavior permissionExplainerEnabled permissions
 plansDirectory pluginConfigs pluginSuggestionMarketplaces pluginTrustMessage precomputeCompactionEnabled
-preferredNotifChannel prefersReducedMotion prependPlugins processWrapper promptCacheTtl promptSuggestionEnabled
+preferredNotifChannel prefersReducedMotion prependPlugins promptCacheTtl promptSuggestionEnabled
 prStatusFooterEnabled prUrlTemplate remote remoteControlAtStartup requiredMaximumVersion requiredMinimumVersion
 respectGitignore respondToBashCommands sandbox showClearContextOnPlanAccept showThinkingSummaries showTurnDuration
 skillListingBudgetFraction skillListingMaxDescChars skillOverrides skipAutoPermissionPrompt skipDangerousModePermissionPrompt
@@ -77,7 +46,33 @@ sshHostCommands statusLine strictKnownMarketplaces strictPluginOnlyCustomization
 syncClaudeAiPlugins syncClaudeAiSkills syntaxHighlightingDisabled taskOutputMaxChars teammateDefaultModel teammateMode
 terminalProgressBarEnabled terminalTitleFromRename theme timeFormat timeZone tui ultracode useAutoModeDuringPlan
 verbose viewMode vimInsertModeRemaps voice voiceEnabled wheelScrollAccelerationEnabled workflowKeywordTriggerEnabled
-workflowSizeGuideline worktree wslInheritsWindowsSettings mcpServers gitInstructions";
+workflowSizeGuideline worktree wslInheritsWindowsSettings mcpServers gitInstructions additionalMarketplaces allowedMarketplaces";
+
+// Slash paths: * matches one map key/array element; ** matches any depth; | joins alternatives.
+const NESTED: &str = "sandbox/credentials sandbox.credentials
+sandbox/network/httpProxyPort|socksProxyPort|tlsTerminate sandbox.network.routing
+pluginConfigs/*/options/* pluginConfigs.*.options.*
+pluginConfigs/*/mcpServers/* pluginConfigs.*.mcpServers.*
+extraKnownMarketplaces|additionalMarketplaces|strictKnownMarketplaces|allowedMarketplaces/*/**/headers|headersHelper|command|args|env marketplace.auth
+mcpServers|managedMcpServers/*/url|headers|headersHelper|env|oauth mcpServers.*.auth
+sshConfigs|sshHostCommands/*/sshIdentityFile|sshHost|command ssh.*.routing";
+fn path_present(value: &Value, path: &[&str]) -> bool {
+    let Some((head, tail)) = path.split_first() else {
+        return true;
+    };
+    let children: Vec<_> = match value {
+        Value::Object(map) => map.values().collect(),
+        Value::Array(array) => array.iter().collect(),
+        _ => vec![],
+    };
+    match *head {
+        "**" => path_present(value, tail) || children.iter().any(|v| path_present(v, path)),
+        "*" => children.iter().any(|v| path_present(v, tail)),
+        keys => keys
+            .split('|')
+            .any(|key| value.get(key).is_some_and(|v| path_present(v, tail))),
+    }
+}
 
 struct Node<'a> {
     depth: usize,
@@ -180,10 +175,13 @@ fn parse(bytes: &[u8]) -> Result<Map<String, Value>> {
 /// Refuse the first ordinary source/key; never merge it with managed policy.
 pub(crate) fn settings(bytes: &[u8], source: Source) -> Result<()> {
     let object = parse(bytes)?;
-    if REDIRECTIONS.iter().any(|key| object.contains_key(*key)) {
+    if REDIRECTIONS
+        .split_ascii_whitespace()
+        .any(|key| object.contains_key(key))
+    {
         return Err(refusal(Provider::Claude, Refusal::Federation));
     }
-    for &key in REFUSED {
+    for key in REFUSED.split_ascii_whitespace() {
         if let Some(value) = object.get(key) {
             let allowed = match key {
                 "fastMode" => value == &Value::Bool(false),
@@ -195,11 +193,18 @@ pub(crate) fn settings(bytes: &[u8], source: Source) -> Result<()> {
             }
         }
     }
+    let value = Value::Object(object.clone());
+    for row in NESTED.lines() {
+        let (pattern, label) = row.split_once(' ').expect("constant path and label");
+        if path_present(&value, &pattern.split('/').collect::<Vec<_>>()) {
+            return Err(risky(Provider::Claude, source, label));
+        }
+    }
     if object.keys().any(|key| {
         !COMPATIBLE
             .split_ascii_whitespace()
             .any(|known| known == key)
-            && !REFUSED.contains(&key.as_str())
+            && !REFUSED.split_ascii_whitespace().any(|known| known == key)
     }) {
         return Err(risky(Provider::Claude, source, "unverified_setting"));
     }

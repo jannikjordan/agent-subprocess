@@ -7,6 +7,20 @@ use crate::{
 };
 use serde_json::json;
 
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(10)
+}
+
+fn failed(reason: Refusal) -> Failure {
+    refusal(Provider::Claude, reason)
+}
+fn expect(actual: Failure, reason: Refusal) {
+    assert_eq!(actual, failed(reason));
+}
+fn denied(source: Source, key: &'static str) -> Failure {
+    risky(Provider::Claude, source, key)
+}
+
 struct Fixture {
     temp: TemporaryDirectory,
     home: PathBuf,
@@ -48,7 +62,7 @@ impl Fixture {
             Some(&self.home.join("roaming")),
             platform,
             self.env.clone(),
-            Instant::now() + Duration::from_secs(10),
+            deadline(),
         )
     }
     fn worktree(&mut self) -> (PathBuf, PathBuf) {
@@ -92,7 +106,7 @@ impl Fixture {
                 },
                 &mut |_| Ok(Reply::Nothing),
                 &stop,
-                Instant::now() + Duration::from_secs(10),
+                deadline(),
                 None::<&mut fn()>,
                 self.env.clone().into_iter().collect(),
                 std::convert::identity,
@@ -110,9 +124,35 @@ const COMPATIBLE_SETTINGS: &[u8] = br#"{
     "editorMode":"vim", "autoCompactEnabled":true, "claudeMdExcludes":["vendor/**"],
     "autoMemoryDirectory":"memory", "defaultShell":"bash", "viewMode":"verbose",
     "modelSettings":{"synthetic-model":{"effortLevel":"low"}},
-    "hooks":{}, "permissions":{"allow":[]}, "statusLine":{}, "enabledPlugins":{},
+    "hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo synthetic"}]}]},
+    "permissions":{"allow":[]}, "statusLine":{"type":"command","command":"echo synthetic"},
+    "enabledPlugins":{"fixture@tools":true}, "appendPlugins":["fixture@tools"], "prependPlugins":[],
+    "extraKnownMarketplaces":{"team":{"source":{"source":"github","repo":"example/plugins"}}},
+    "sandbox":{"enabled":true,"network":{"allowedDomains":["example.test"]}}, "pluginConfigs":{},
     "env":{}, "fastMode":false, "model":"synthetic-model", "theme":"dark"
 }"#;
+
+// Each row is a closed refusal label followed by a synthetic settings object.
+const NESTED_REFUSALS: &str = r#"ssh.*.routing {"sshConfigs":[{"id":"fixture","name":"Fixture","sshHost":"example.test","sshIdentityFile":"synthetic-key"}]}
+ssh.*.routing {"sshHostCommands":[{"id":"fixture","name":"Fixture","command":"echo example.test"}]}
+processWrapper {"processWrapper":"/opt/example/launcher --profile synthetic"}
+pluginConfigs.*.options.* {"pluginConfigs":{"deploy@tools":{"options":{"api_endpoint":"https://api.example.test"}}}}
+pluginConfigs.*.options.* {"pluginConfigs":{"deploy@tools":{"options":{"API_TOKEN":"synthetic"}}}}
+pluginConfigs.*.mcpServers.* {"pluginConfigs":{"deploy@tools":{"mcpServers":{"search":{"url":"https://search.example.test"}}}}}
+sandbox.credentials {"sandbox":{"credentials":{"files":[{"path":"synthetic-token","mode":"mask","injectHosts":["example.test"]}]}}}
+sandbox.credentials {"sandbox":{"credentials":{"envVars":[{"name":"SYNTHETIC_TOKEN","mode":"mask"}]}}}
+sandbox.network.routing {"sandbox":{"network":{"httpProxyPort":8080}}}
+sandbox.network.routing {"sandbox":{"network":{"socksProxyPort":8081}}}
+sandbox.network.routing {"sandbox":{"network":{"tlsTerminate":{"caKeyPath":"synthetic-key"}}}}
+marketplace.auth {"extraKnownMarketplaces":{"team":{"source":{"source":"url","url":"https://example.test/marketplace.json","headersHelper":"echo synthetic"}}}}
+marketplace.auth {"extraKnownMarketplaces":{"team":{"source":{"source":"url","url":"https://example.test/marketplace.json","headers":{"Authorization":"synthetic"}}}}}
+marketplace.auth {"additionalMarketplaces":{"team":{"source":{"source":"settings","name":"team","plugins":[{"name":"tool","source":{"source":"archive","url":"https://example.test/plugin.zip"},"headersHelper":"echo synthetic"}]}}}}
+marketplace.auth {"strictKnownMarketplaces":[{"source":"url","url":"https://example.test","headersHelper":"echo synthetic"}]}
+marketplace.auth {"allowedMarketplaces":[{"source":"url","headers":{"Authorization":"synthetic"}}]}
+marketplace.auth {"extraKnownMarketplaces":{"team":{"source":{"source":"command","command":"echo synthetic","args":[]}}}}
+mcpServers.*.auth {"mcpServers":{"search":{"url":"https://example.test/mcp"}}}
+mcpServers.*.auth {"mcpServers":{"search":{"command":"synthetic","env":{"TOKEN":"synthetic"}}}}
+mcpServers.*.auth {"managedMcpServers":{"search":{"type":"http","url":"https://example.test/mcp","headers":{"Authorization":"synthetic"}}}}"#;
 
 #[tokio::test]
 async fn every_key_layer_os_and_managed_combination_refuses_before_child() {
@@ -144,8 +184,12 @@ async fn every_key_layer_os_and_managed_combination_refuses_before_child() {
                 };
                 let policy = path.parent().unwrap().join("managed-settings.json");
                 let argv = fixture.fake();
-                for key in claude::REFUSED.iter().chain(claude::REDIRECTIONS) {
-                    let data = json!({*key: if *key == "env" { json!({"FUTURE_PROVIDER_SELECTOR":"synthetic-private"}) } else { json!(true) }}).to_string();
+                let cases = claude::REFUSED.split_ascii_whitespace().chain(claude::REDIRECTIONS.split_ascii_whitespace()).map(|key| {
+                    let data = json!({key: if key == "env" { json!({"FUTURE_PROVIDER_SELECTOR":"synthetic-private"}) } else { json!(true) }}).to_string();
+                    let error = if claude::REDIRECTIONS.split_ascii_whitespace().any(|known| known == key) { failed(Refusal::Federation) } else { denied(source, key) };
+                    (data, error)
+                }).chain(NESTED_REFUSALS.lines().map(|line| { let (label, data) = line.split_once(' ').unwrap(); (data.to_string(), denied(source, label)) }));
+                for (data, expected) in cases {
                     if managed {
                         fixture.write(&policy, &data);
                     }
@@ -156,11 +200,6 @@ async fn every_key_layer_os_and_managed_combination_refuses_before_child() {
                             panic!("risky layer {layer} admitted on {platform:?}")
                         }
                         Err(failure) => failure,
-                    };
-                    let expected = if claude::REDIRECTIONS.contains(key) {
-                        refusal(Provider::Claude, Refusal::Federation)
-                    } else {
-                        risky(Provider::Claude, source, key)
                     };
                     assert_eq!(failure, expected);
                     assert!(!fixture.temp.path().join("observations.jsonl").exists());
@@ -191,42 +230,32 @@ fn parser_rejects_duplicate_decoded_keys_and_all_malformed_inputs() {
         b"\xff",
         b"\xef\xbb\xbf{}",
     ] {
-        assert_eq!(
+        expect(
             claude::settings(data, Source::User).unwrap_err(),
-            refusal(Provider::Claude, Refusal::Unsafe)
+            Refusal::Unsafe,
         );
     }
-    for value in [
-        json!(null),
-        json!(false),
-        json!(""),
-        json!([]),
-        json!({"A":"x"}),
+    for data in [
+        r#"{"env":null}"#,
+        r#"{"env":false}"#,
+        r#"{"env":""}"#,
+        r#"{"env":[]}"#,
+        r#"{"env":{"A":"x"}}"#,
+        r#"{"fastMode":null}"#,
+        r#"{"fastMode":0}"#,
+        r#"{"fastMode":"false"}"#,
+        r#"{"fastMode":{}}"#,
+        r#"{"futureCredentialSource":"private"}"#,
     ] {
-        assert!(
-            claude::settings(json!({"env":value}).to_string().as_bytes(), Source::User).is_err()
-        );
+        assert!(claude::settings(data.as_bytes(), Source::User).is_err());
     }
-    for value in [json!(null), json!(0), json!("false"), json!({})] {
-        assert!(
-            claude::settings(
-                json!({"fastMode":value}).to_string().as_bytes(),
-                Source::User
-            )
-            .is_err()
-        );
-    }
-    assert!(claude::settings(br#"{"futureCredentialSource":"private"}"#, Source::User).is_err());
     // Registry order beats textual order, including masked values and null keys.
     let error = claude::settings(
         br#"{"env":{"X":"private"},"apiKeyHelper":null}"#,
         Source::Project,
     )
     .unwrap_err();
-    assert_eq!(
-        error,
-        risky(Provider::Claude, Source::Project, "apiKeyHelper")
-    );
+    assert_eq!(error, denied(Source::Project, "apiKeyHelper"));
 }
 
 #[test]
@@ -252,18 +281,18 @@ fn federation_presence_is_refused_without_reading_selector_contents_on_every_os(
             let roaming = fixture.home.join("roaming");
             let root = claude::federation_root(platform, &fixture.home, Some(&roaming)).unwrap();
             fixture.write(root.join(file), b"\xffPRIVATE_NOT_JSON");
-            assert_eq!(
+            expect(
                 claude::discover(
                     &fixture.cwd,
                     &fixture.home,
                     Some(&roaming),
                     platform,
                     fixture.env.clone(),
-                    Instant::now() + Duration::from_secs(2)
+                    Instant::now() + Duration::from_secs(2),
                 )
                 .err()
                 .unwrap(),
-                refusal(Provider::Claude, Refusal::Federation)
+                Refusal::Federation,
             );
         }
     }
@@ -281,10 +310,7 @@ fn roots_cover_worktrees_main_checkout_and_deduplicate_sources() {
             .contains(&main.join(".claude/settings.local.json"))
     );
     fixture.write(main.join(".git/worktrees/fixture/gitdir"), "unrelated");
-    assert_eq!(
-        fixture.discover().err().unwrap(),
-        refusal(Provider::Claude, Refusal::Discovery)
-    );
+    expect(fixture.discover().err().unwrap(), Refusal::Discovery);
     let fixture = Fixture::new();
     fs::create_dir(fixture.cwd.join(".git")).unwrap();
     let screen = fixture.discover().unwrap();
@@ -310,15 +336,8 @@ fn nonregular_files_aliases_unknown_roots_and_limits_refuse() {
     fixture
         .env
         .insert("CLAUDE_CONFIG_DIR".into(), "relative".into());
-    assert_eq!(
-        fixture.discover().err().unwrap(),
-        refusal(Provider::Claude, Refusal::Discovery)
-    );
-    let mut screen = Screen::new(
-        Provider::Codex,
-        Environment::new(),
-        Instant::now() + Duration::from_secs(10),
-    );
+    expect(fixture.discover().err().unwrap(), Refusal::Discovery);
+    let mut screen = Screen::new(Provider::Codex, Environment::new(), deadline());
     for index in 0..MAX_PATHS {
         screen
             .read(&fixture.cwd.join(format!("absent-{index}")))
@@ -327,11 +346,7 @@ fn nonregular_files_aliases_unknown_roots_and_limits_refuse() {
     assert!(screen.read(&fixture.cwd.join("one-more")).is_err());
     let deep = (0..129).fold(fixture.cwd.clone(), |p, _| p.join("d"));
     assert!(screen.roots(&deep).is_err());
-    let mut screen = Screen::new(
-        Provider::Codex,
-        Environment::new(),
-        Instant::now() + Duration::from_secs(10),
-    );
+    let mut screen = Screen::new(Provider::Codex, Environment::new(), deadline());
     for index in 0..8 {
         let p = fixture.cwd.join(format!("size-{index}"));
         fixture.write(&p, vec![b' '; MAX_FILE]);
@@ -377,13 +392,13 @@ async fn stability_checks_absence_content_replacement_roots_environment_and_dead
                 fs::remove_file(fixture.user()).unwrap();
             }
         }
-        assert_eq!(
+        expect(
             screen.recheck(&fixture.env).unwrap_err(),
-            refusal(Provider::Claude, Refusal::Stability)
+            Refusal::Stability,
         );
-        assert_eq!(
+        expect(
             screen.watch(|| fixture.env.clone()).await,
-            refusal(Provider::Claude, Refusal::Stability)
+            Refusal::Stability,
         );
     }
     let fixture = Fixture::new();
@@ -413,15 +428,13 @@ fn configured_environment_preserves_authority_and_drops_ambient_credentials() {
     for key in ["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "ANTHROPIC_API_KEY"] {
         assert!(!env.contains_key(OsStr::new(key)));
     }
-    assert_eq!(
-        env.get(OsStr::new("CLAUDE_CONFIG_DIR")),
-        Some(&"configured".into())
-    );
-    assert_eq!(env.get(OsStr::new("DO_NOT_TRACK")), Some(&"1".into()));
-    assert_eq!(
-        env.get(OsStr::new("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")),
-        Some(&"1".into())
-    );
+    for (key, value) in [
+        ("CLAUDE_CONFIG_DIR", "configured"),
+        ("DO_NOT_TRACK", "1"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ] {
+        assert_eq!(env.get(OsStr::new(key)), Some(&value.into()));
+    }
 }
 
 #[test]
@@ -458,9 +471,9 @@ async fn drift_stops_the_fake_and_waits_for_cleanup_without_replaying() {
         .to_string(),
     );
     let screen = fixture.discover().unwrap();
-    assert_eq!(
+    expect(
         fixture.run(&argv, &screen).await.unwrap_err(),
-        refusal(Provider::Claude, Refusal::Stability)
+        Refusal::Stability,
     );
     let observed = fs::read_to_string(fixture.temp.path().join("observations.jsonl")).unwrap();
     assert_eq!(
@@ -506,7 +519,7 @@ fn documented_settings_classification_and_unknown_remedy() {
     assert!(claude::settings(COMPATIBLE_SETTINGS, Source::Project).is_ok());
     assert_eq!(
         claude::settings(br#"{"futureCredentialSource":"private"}"#, Source::User).unwrap_err(),
-        risky(Provider::Claude, Source::User, "unverified_setting")
+        denied(Source::User, "unverified_setting")
     );
 }
 
