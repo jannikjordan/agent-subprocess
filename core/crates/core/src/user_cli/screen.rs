@@ -94,7 +94,7 @@ pub(crate) fn risky(provider: Provider, source: Source, key: &'static str) -> Fa
     )
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Identity(Vec<u8>);
 fn identity(file: &File) -> std::io::Result<Identity> {
     #[cfg(unix)]
@@ -179,7 +179,7 @@ fn git_directory(base: &Path, text: &str) -> Option<PathBuf> {
     fs::canonicalize(joined).ok()
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Stamp {
     id: Identity,
     len: u64,
@@ -195,15 +195,17 @@ fn stamp(file: &File) -> std::io::Result<Stamp> {
         created: meta.created().ok(),
     })
 }
+#[derive(Clone)]
 struct Witness {
     path: PathBuf,
-    handle: Option<File>,
+    handle: Option<std::sync::Arc<File>>,
     stamp: Option<Stamp>,
     digest: Option<String>,
     directory: bool,
 }
 
 /// Own all source witnesses and budgets for one operation, reusable by adapters.
+#[derive(Clone)]
 pub(crate) struct Screen {
     provider: Provider,
     deadline: Instant,
@@ -211,6 +213,7 @@ pub(crate) struct Screen {
     candidates: HashSet<PathBuf>,
     witnesses: Vec<Witness>,
     environment: Environment,
+    slow_check: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 impl Screen {
     /// Bind the effective launch environment without reading the real host.
@@ -222,6 +225,7 @@ impl Screen {
             candidates: HashSet::new(),
             witnesses: vec![],
             environment,
+            slow_check: None,
         }
     }
     fn error(&self, reason: Refusal) -> Failure {
@@ -273,7 +277,7 @@ impl Screen {
                 }
                 let file = open(path).map_err(|_| self.error(Refusal::Unsafe))?;
                 let state = stamp(&file).map_err(|_| self.error(Refusal::Unsafe))?;
-                (Some(file), Some(state))
+                (Some(std::sync::Arc::new(file)), Some(state))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
             Err(_) => return Err(self.error(Refusal::Unsafe)),
@@ -424,14 +428,28 @@ impl Screen {
         }
         Ok(())
     }
-    /// Wait for observed drift. The lifecycle owner interrupts and cleans up its tree.
+    /// Keep filesystem reads and hashing off the lifecycle executor.
+    pub(crate) async fn check_async(&self, environment: Environment) -> Result<()> {
+        let screen = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(check) = &screen.slow_check {
+                check();
+            }
+            screen.recheck(&environment)
+        })
+        .await
+        .map_err(|_| self.error(Refusal::Stability))?
+    }
+    /// Wait for observed drift without overdue scans monopolizing the executor.
     pub(crate) async fn watch(&self, environment: impl Fn() -> Environment) -> Failure {
         let mut interval = tokio::time::interval(WATCH_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            if let Err(failure) = self.recheck(&environment()) {
+            if let Err(failure) = self.check_async(environment()).await {
                 return failure;
             }
+            tokio::task::yield_now().await;
         }
     }
     /// Find a single nearest Git root and its main checkout without invoking Git.

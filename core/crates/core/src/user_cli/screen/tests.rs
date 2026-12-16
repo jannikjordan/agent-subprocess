@@ -39,14 +39,28 @@ impl Fixture {
         fs::write(path, data).unwrap();
     }
     fn discover(&self) -> Result<Screen> {
+        self.discover_on(Platform::Linux)
+    }
+    fn discover_on(&self, platform: Platform) -> Result<Screen> {
         claude::discover(
             &self.cwd,
             &self.home,
             Some(&self.home.join("roaming")),
-            Platform::Linux,
+            platform,
             self.env.clone(),
             Instant::now() + Duration::from_secs(10),
         )
+    }
+    fn worktree(&mut self) -> (PathBuf, PathBuf) {
+        let root = self.cwd.clone();
+        let main = self.home.join("main");
+        let admin = main.join(".git/worktrees/fixture");
+        self.write(admin.join("commondir"), b"../..");
+        self.write(admin.join("gitdir"), root.join(".git").to_str().unwrap());
+        self.write(root.join(".git"), format!("gitdir: {}", admin.display()));
+        self.cwd = root.join("nested");
+        fs::create_dir(&self.cwd).unwrap();
+        (root, main)
     }
     fn user(&self) -> PathBuf {
         self.home.join(".claude/settings.json")
@@ -92,50 +106,76 @@ impl Fixture {
     }
 }
 
+const COMPATIBLE_SETTINGS: &[u8] = br#"{
+    "editorMode":"vim", "autoCompactEnabled":true, "claudeMdExcludes":["vendor/**"],
+    "autoMemoryDirectory":"memory", "defaultShell":"bash", "viewMode":"verbose",
+    "modelSettings":{"synthetic-model":{"effortLevel":"low"}},
+    "hooks":{}, "permissions":{"allow":[]}, "statusLine":{}, "enabledPlugins":{},
+    "env":{}, "fastMode":false, "model":"synthetic-model", "theme":"dark"
+}"#;
+
 #[tokio::test]
-async fn every_ordinary_key_refuses_before_any_child_and_safe_settings_reach_fake() {
-    let fixture = Fixture::new();
-    let argv = fixture.fake();
-    for key in claude::REFUSED {
-        for (path, label) in [
-            (fixture.user(), "user"),
-            (fixture.cwd.join(".claude/settings.json"), "project"),
-            (fixture.cwd.join(".claude/settings.local.json"), "local"),
-        ] {
-            fixture.write(&path, json!({*key: if *key == "env" { json!({"FUTURE_PROVIDER_SELECTOR":"synthetic-private"}) } else { json!(true) }}).to_string());
-            let failure = match fixture.discover() {
-                Ok(screen) => {
-                    fixture.run(&argv, &screen).await.unwrap();
-                    panic!("risky source admitted")
+async fn every_key_layer_os_and_managed_combination_refuses_before_child() {
+    for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
+        for managed in [false, true] {
+            for layer in 0..6 {
+                let mut fixture = Fixture::new();
+                let (root, main) = fixture.worktree();
+                let alternate = fixture.home.join("alternate");
+                if layer == 1 {
+                    fixture.env.insert(
+                        "CLAUDE_CONFIG_DIR".into(),
+                        alternate.clone().into_os_string(),
+                    );
                 }
-                Err(f) => f,
-            };
-            assert_eq!(
-                failure,
-                risky(
-                    Provider::Claude,
-                    match label {
-                        "user" => Source::User,
-                        "project" => Source::Project,
-                        _ => Source::Local,
-                    },
-                    key
-                )
-            );
-            assert!(!failure.message.contains("synthetic-private"));
-            assert!(!fixture.temp.path().join("observations.jsonl").exists());
-            fs::remove_file(path).unwrap();
+                let paths = [
+                    fixture.user(),
+                    alternate.join("settings.json"),
+                    fixture.cwd.join(".claude/settings.json"),
+                    fixture.cwd.join(".claude/settings.local.json"),
+                    root.join(".claude/settings.local.json"),
+                    main.join(".claude/settings.local.json"),
+                ];
+                let path = &paths[layer];
+                let source = match layer {
+                    0 | 1 => Source::User,
+                    2 => Source::Project,
+                    _ => Source::Local,
+                };
+                let policy = path.parent().unwrap().join("managed-settings.json");
+                let argv = fixture.fake();
+                for key in claude::REFUSED.iter().chain(claude::REDIRECTIONS) {
+                    let data = json!({*key: if *key == "env" { json!({"FUTURE_PROVIDER_SELECTOR":"synthetic-private"}) } else { json!(true) }}).to_string();
+                    if managed {
+                        fixture.write(&policy, &data);
+                    }
+                    fixture.write(path, &data);
+                    let failure = match fixture.discover_on(platform) {
+                        Ok(screen) => {
+                            fixture.run(&argv, &screen).await.unwrap();
+                            panic!("risky layer {layer} admitted on {platform:?}")
+                        }
+                        Err(failure) => failure,
+                    };
+                    let expected = if claude::REDIRECTIONS.contains(key) {
+                        refusal(Provider::Claude, Refusal::Federation)
+                    } else {
+                        risky(Provider::Claude, source, key)
+                    };
+                    assert_eq!(failure, expected);
+                    assert!(!fixture.temp.path().join("observations.jsonl").exists());
+                    fs::remove_file(path).unwrap();
+                    if managed {
+                        assert_eq!(fs::read_to_string(&policy).unwrap(), data);
+                    }
+                }
+                fixture.write(path, COMPATIBLE_SETTINGS);
+                let screen = fixture.discover_on(platform).unwrap();
+                fixture.run(&argv, &screen).await.unwrap();
+                assert!(fixture.temp.path().join("observations.jsonl").exists());
+            }
         }
     }
-    fixture.write(fixture.user(), br#"{"hooks":{},"mcpServers":{},"enabledPlugins":{},"env":{},"fastMode":false,"model":"synthetic-model"}"#);
-    let screen = fixture.discover().unwrap();
-    fixture.run(&argv, &screen).await.unwrap();
-    let observations = fs::read_to_string(fixture.temp.path().join("observations.jsonl")).unwrap();
-    let record: serde_json::Value =
-        serde_json::from_str(observations.lines().next().unwrap()).unwrap();
-    assert!(record["env"]["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"].is_null());
-    assert!(record["env"]["ANTHROPIC_API_KEY"].is_null());
-    assert_eq!(record["env"]["DO_NOT_TRACK"], "1");
 }
 
 #[test]
@@ -176,22 +216,6 @@ fn parser_rejects_duplicate_decoded_keys_and_all_malformed_inputs() {
             .is_err()
         );
     }
-    for key in [
-        "config",
-        "profile",
-        "profiles",
-        "include",
-        "includes",
-        "extends",
-        "configRoot",
-        "settingsSources",
-    ] {
-        assert_eq!(
-            claude::settings(json!({key:"private"}).to_string().as_bytes(), Source::User)
-                .unwrap_err(),
-            refusal(Provider::Claude, Refusal::Federation)
-        );
-    }
     assert!(claude::settings(br#"{"futureCredentialSource":"private"}"#, Source::User).is_err());
     // Registry order beats textual order, including masked values and null keys.
     let error = claude::settings(
@@ -218,42 +242,6 @@ fn parser_depth_entry_and_byte_limits_are_bounded() {
         .is_err()
     );
     assert!(claude::settings(&vec![b' '; MAX_FILE + 1], Source::User).is_err());
-}
-
-#[test]
-fn discovery_order_overrides_and_managed_policy_are_separate() {
-    let mut fixture = Fixture::new();
-    fixture.write(fixture.user(), br#"{"env":{"PRIVATE":"x"}}"#);
-    fixture.write(
-        fixture.cwd.join(".claude/settings.json"),
-        br#"{"apiKeyHelper":"x"}"#,
-    );
-    assert_eq!(
-        fixture.discover().err().unwrap(),
-        risky(Provider::Claude, Source::User, "env")
-    );
-    let alternate = fixture.home.join("alternate");
-    fixture.write(alternate.join("settings.json"), b"{}");
-    fixture
-        .env
-        .insert("CLAUDE_CONFIG_DIR".into(), alternate.into_os_string());
-    assert_eq!(
-        fixture.discover().err().unwrap(),
-        risky(Provider::Claude, Source::Project, "apiKeyHelper")
-    );
-    fs::remove_file(fixture.cwd.join(".claude/settings.json")).unwrap();
-    // Native managed authority remains untouched even when it contains refused ordinary keys.
-    let managed = fixture.home.join("alternate/managed-settings.json");
-    let policy =
-        br#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"},"modelOverrides":{},"model":"managed-model"}"#;
-    fixture.write(&managed, policy);
-    assert!(fixture.discover().is_ok());
-    assert_eq!(fs::read(managed).unwrap(), policy);
-    fixture.write(
-        fixture.home.join("alternate/settings.json"),
-        br#"{"modelOverrides":{}}"#,
-    );
-    assert!(fixture.discover().is_err());
 }
 
 #[test]
@@ -284,34 +272,15 @@ fn federation_presence_is_refused_without_reading_selector_contents_on_every_os(
 
 #[test]
 fn roots_cover_worktrees_main_checkout_and_deduplicate_sources() {
-    let fixture = Fixture::new();
-    let main = fixture.home.join("main");
-    let admin = main.join(".git/worktrees/fixture");
-    fixture.write(admin.join("commondir"), b"../..\n");
-    fixture.write(
-        admin.join("gitdir"),
-        fixture.cwd.join(".git").to_str().unwrap(),
-    );
-    fixture.write(
-        fixture.cwd.join(".git"),
-        format!("gitdir: {}\n", admin.display()),
-    );
-    fixture.write(
-        main.join(".claude/settings.local.json"),
-        br#"{"apiKeyHelper":false}"#,
-    );
-    assert_eq!(
-        fixture.discover().err().unwrap(),
-        risky(Provider::Claude, Source::Local, "apiKeyHelper")
-    );
-    fs::remove_file(main.join(".claude/settings.local.json")).unwrap();
+    let mut fixture = Fixture::new();
+    let (_, main) = fixture.worktree();
     let screen = fixture.discover().unwrap();
     assert!(
         screen
             .candidates
             .contains(&main.join(".claude/settings.local.json"))
     );
-    fixture.write(admin.join("gitdir"), "unrelated");
+    fixture.write(main.join(".git/worktrees/fixture/gitdir"), "unrelated");
     assert_eq!(
         fixture.discover().err().unwrap(),
         refusal(Provider::Claude, Refusal::Discovery)
@@ -530,4 +499,55 @@ async fn non_key_refusals_never_execute_the_fake() {
     fixture.write(fixture.user(), b"{}");
     assert!(fixture.run(&argv, &screen).await.is_err());
     assert!(!fixture.temp.path().join("observations.jsonl").exists());
+}
+
+#[test]
+fn documented_settings_classification_and_unknown_remedy() {
+    assert!(claude::settings(COMPATIBLE_SETTINGS, Source::Project).is_ok());
+    assert_eq!(
+        claude::settings(br#"{"futureCredentialSource":"private"}"#, Source::User).unwrap_err(),
+        risky(Provider::Claude, Source::User, "unverified_setting")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_scan_yields_to_launch_and_cancellation_without_catchup() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+    let fixture = Fixture::new();
+    let mut screen = fixture.discover().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let observed = entered.clone();
+    let (release, receiver) = mpsc::channel();
+    let receiver = Mutex::new(receiver);
+    let calls = AtomicUsize::new(0);
+    screen.slow_check = Some(Arc::new(move || {
+        // Preflight passes; the watch's first scan stays blocked until cancellation settles.
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            observed.notify_one();
+            receiver.lock().unwrap().recv().unwrap();
+        }
+    }));
+    let (handle, stop) = process::stop_channel();
+    let launched = tokio::sync::Notify::new();
+    let settled = tokio::sync::Notify::new();
+    let run = crate::operation::screened_fixture(&screen, &fixture.env, &handle, &stop, async {
+        launched.notify_one();
+        stop.wait().await;
+        settled.notify_one();
+        Err::<(), _>(Failure::cancelled())
+    });
+    let controller = async {
+        entered.notified().await;
+        launched.notified().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        handle.request(process::StopReason::Cancel);
+        settled.notified().await;
+        release.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(run, controller);
+    assert_eq!(result.unwrap_err(), Failure::cancelled());
 }

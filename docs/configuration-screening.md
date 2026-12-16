@@ -36,8 +36,18 @@ Refused keys, in registry order: `apiKeyHelper`, `awsAuthRefresh`,
 `awsCredentialExport`, `gcpAuthRefresh`, `modelOverrides`, `forceLoginMethod`,
 `forceLoginOrgUUID`, `fastMode` (except literal false), and `env` (except an
 empty object). Masking a key with managed settings does not make it safe.
-Profile, include and root-redirection keys refuse the source. Unknown top-level
-fields refuse safe screening until reviewed. Hooks, plugins and MCP settings
+Auth/provider additions from the reference (`customHeadersHelper`,
+`forceLoginGatewayUrl`, `allowedAdminConsoleOrgUUIDs`, `allowedProviders`,
+`allowNestedModelAccessUnderForceLogin`, `enforceAnthropicSignIn`,
+`gatewayInternalNetworks`, `inferenceIdpOidc`) and telemetry (`otelHeadersHelper`,
+`attributionProject`, `attributionProjectPolicy`, `feedbackDrafts`, `feedbackSurveyRate`)
+also refuse with their own constant key labels. Profile/include/redirection keys,
+including `policyHelper`, use the unverified-source remedy. Other documented
+settings are compatible, including editor, memory, compaction, model preferences,
+permissions, UI, tools, automation, sandbox and plugin settings. The complete
+classification lives in `screen/claude.rs`. Unknown top-level fields use the
+`unverified_setting` remedy because future routing/auth effects remain unverified;
+valid files never receive a malformed-file message for an unknown key. Hooks, plugins and MCP settings
 are consented code, whose effects this check does not certify.
 
 Managed settings are never read or refused by this ordinary-source scanner.
@@ -45,7 +55,8 @@ The configured environment uses the existing allowlist with no extra names,
 keeps config roots and telemetry disables, and omits
 `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`. Managed model and routing authority must
 be qualified natively before activation; file fixtures cannot establish it.
-[Settings precedence](https://code.claude.com/docs/en/settings) and
+[Settings reference](https://code.claude.com/docs/en/settings-reference),
+[settings precedence](https://code.claude.com/docs/en/settings) and
 [environment behavior](https://code.claude.com/docs/en/env-vars) were checked
 on 2026-12-16. No installed CLI was launched for this implementation.
 
@@ -60,7 +71,8 @@ symlinks/reparse points refuse screening. Unresolved directory aliases refuse.
 
 Witnesses bind open-handle identity, metadata, SHA-256 contents, directory
 identities and absent paths. Recheck before each child, after attestation,
-before the first prompt and on a 100 ms watch. Observed file, root or environment
+before the first prompt and on a 100 ms watch. Watch I/O and hashing run on
+blocking workers. Missed ticks delay subsequent scans, and each scan yields. Observed file, root or environment
 drift stops the process tree, awaits cleanup and refuses without replay.
 This is change detection, not an atomic snapshot or isolation from a concurrent
 malicious writer. Cloud and MDM policy changes require separate qualification.

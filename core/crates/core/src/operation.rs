@@ -4145,7 +4145,7 @@ pub(crate) async fn screened_fixture<T>(
     if stop.is_set() {
         return Err(Failure::cancelled());
     }
-    screen.recheck(environment)?;
+    screen.check_async(environment.clone()).await?;
     tokio::pin!(launch);
     tokio::select! {
         biased;
@@ -4158,7 +4158,7 @@ pub(crate) async fn screened_fixture<T>(
         result = &mut launch => {
             if stop.is_set() { return Err(Failure::cancelled()); }
             if result.as_ref().is_err_and(|e| matches!(e.code, "timeout" | "cancelled")) { return result; }
-            screen.recheck(environment)?;
+            screen.check_async(environment.clone()).await?;
             result
         },
     }

@@ -17,8 +17,21 @@ pub(crate) const REFUSED: &[&str] = &[
     "forceLoginOrgUUID",
     "fastMode",
     "env",
+    "customHeadersHelper",
+    "otelHeadersHelper",
+    "forceLoginGatewayUrl",
+    "allowedAdminConsoleOrgUUIDs",
+    "allowedProviders",
+    "allowNestedModelAccessUnderForceLogin",
+    "enforceAnthropicSignIn",
+    "gatewayInternalNetworks",
+    "inferenceIdpOidc",
+    "attributionProject",
+    "attributionProjectPolicy",
+    "feedbackDrafts",
+    "feedbackSurveyRate",
 ];
-const REDIRECTIONS: &[&str] = &[
+pub(super) const REDIRECTIONS: &[&str] = &[
     "config",
     "configDir",
     "configFile",
@@ -31,52 +44,40 @@ const REDIRECTIONS: &[&str] = &[
     "extends",
     "settingsFile",
     "settingsSources",
+    "policyHelper",
 ];
-// Unknown fields fail closed until their routing/auth implications are reviewed.
-const SAFE: &[&str] = &[
-    "$schema",
-    "model",
-    "fallbackModel",
-    "effortLevel",
-    "availableModels",
-    "permissions",
-    "hooks",
-    "disableAllHooks",
-    "allowManagedHooksOnly",
-    "enabledPlugins",
-    "extraKnownMarketplaces",
-    "strictKnownMarketplaces",
-    "blockedMarketplaces",
-    "mcpServers",
-    "enableAllProjectMcpServers",
-    "enabledMcpjsonServers",
-    "disabledMcpjsonServers",
-    "allowedMcpServers",
-    "deniedMcpServers",
-    "statusLine",
-    "outputStyle",
-    "language",
-    "theme",
-    "alwaysThinkingEnabled",
-    "plansDirectory",
-    "cleanupPeriodDays",
-    "respectGitignore",
-    "sandbox",
-    "spinnerTipsEnabled",
-    "spinnerVerbs",
-    "spinnerTipsOverride",
-    "terminalProgressBarEnabled",
-    "prefersReducedMotion",
-    "showTurnDuration",
-    "includeCoAuthoredBy",
-    "attribution",
-    "companyAnnouncements",
-    "autoUpdatesChannel",
-    "skipWebFetchPreflight",
-    "autoMemoryEnabled",
-    "fileSuggestion",
-    "gitInstructions",
-];
+// Compatible top-level settings from the official reference, checked 2026-12-16.
+// Nested settings inherit their top-level classification; user code remains consented.
+pub(super) const COMPATIBLE: &str = "$schema advisorModel agent agentPushNotifEnabled allowAllClaudeAiMcps allowClaudeInChromeWithManagedMcp
+allowedChannelPlugins allowedHttpHookUrls allowedMcpServers allowManagedHooksOnly allowManagedMcpServersOnly
+allowManagedPermissionRulesOnly alwaysThinkingEnabled askUserQuestionTimeout appendPlugins attribution
+autoCompactEnabled autoCompactWindow autoConnectIde autoContinueAtUsageLimit autoInstallIdeExtension
+autoMemoryDirectory autoMemoryEnabled autoMode autoScrollEnabled autoUpdatesChannel availableModels
+availableModelsMatch awaySummaryEnabled axScreenReader bashEditDiffEnabled bashOutputMaxChars blockedMarketplaces
+browserExternalPageTools channelsEnabled claudeInChromeDefaultEnabled claudeMd claudeMdExcludes cleanupPeriodDays
+companyAnnouncements copyFullResponse copyOnSelect crossSessionInbound defaultShell defaultToAgentsView
+deniedMcpServers deniedModels desktopMcpServersListScope desktopSessionCleanupPeriodDays dialogExpiry diffTool
+disableAgentView disableAllHooks disableArtifact disableAutoMode disableBrowserExternalNavigation disableBundledSkills
+disableClaudeAiConnectors disableCommandPluginSources disableDeepLinkRegistration disableDesktopLocalSessions
+disableDirectMcpSkills disabledMcpjsonServers disableMobileSimulatorTools disableRemoteControl disableRemotePreviewScripts
+disableSideloadFlags disableSkillShellExecution disableWindowsBashCommandSplit disableWorkflows editorMode effortLevel
+emojiCompletionEnabled enableAllProjectMcpServers enableArtifact enabledMcpjsonServers enabledPlugins enableWorkflows
+enforceAvailableModels externalEditorContext extraKnownMarketplaces fallbackModel fastModePerSessionOptIn
+fileCheckpointingEnabled fileSuggestion footerLinksRegexes forceRemoteSettingsRefresh hooks httpHookAllowedEnvVars
+idleCompaction includeCoAuthoredBy includeGitInstructions inputNeededNotifEnabled isolatePeerMachines keybindingFlavor
+language leftArrowOpensAgents managedMcpServers managedSourcesBehavior maxEffortLevel maxProseWidth minimumVersion
+model modelPicker modelPricing modelSettings outputStyle parentSettingsBehavior permissionExplainerEnabled permissions
+plansDirectory pluginConfigs pluginSuggestionMarketplaces pluginTrustMessage precomputeCompactionEnabled
+preferredNotifChannel prefersReducedMotion prependPlugins processWrapper promptCacheTtl promptSuggestionEnabled
+prStatusFooterEnabled prUrlTemplate remote remoteControlAtStartup requiredMaximumVersion requiredMinimumVersion
+respectGitignore respondToBashCommands sandbox showClearContextOnPlanAccept showThinkingSummaries showTurnDuration
+skillListingBudgetFraction skillListingMaxDescChars skillOverrides skipAutoPermissionPrompt skipDangerousModePermissionPrompt
+skipWebFetchPreflight spellcheck spinnerTipsEnabled spinnerTipsOverride spinnerVerbs sshConfigs sshHostAllowlist
+sshHostCommands statusLine strictKnownMarketplaces strictPluginOnlyCustomization subagentPromptCacheTtl switchModelsOnFlag
+syncClaudeAiPlugins syncClaudeAiSkills syntaxHighlightingDisabled taskOutputMaxChars teammateDefaultModel teammateMode
+terminalProgressBarEnabled terminalTitleFromRename theme timeFormat timeZone tui ultracode useAutoModeDuringPlan
+verbose viewMode vimInsertModeRemaps voice voiceEnabled wheelScrollAccelerationEnabled workflowKeywordTriggerEnabled
+workflowSizeGuideline worktree wslInheritsWindowsSettings mcpServers gitInstructions";
 
 struct Node<'a> {
     depth: usize,
@@ -194,11 +195,13 @@ pub(crate) fn settings(bytes: &[u8], source: Source) -> Result<()> {
             }
         }
     }
-    if object
-        .keys()
-        .any(|key| !SAFE.contains(&key.as_str()) && !REFUSED.contains(&key.as_str()))
-    {
-        return Err(refusal(Provider::Claude, Refusal::Unsafe));
+    if object.keys().any(|key| {
+        !COMPATIBLE
+            .split_ascii_whitespace()
+            .any(|known| known == key)
+            && !REFUSED.contains(&key.as_str())
+    }) {
+        return Err(risky(Provider::Claude, source, "unverified_setting"));
     }
     Ok(())
 }
