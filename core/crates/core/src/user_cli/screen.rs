@@ -168,15 +168,31 @@ fn git_directory(base: &Path, text: &str) -> Option<PathBuf> {
         return None;
     }
     let joined = base.join(text);
+    if !joined.is_absolute() {
+        return None;
+    }
     let mut path = PathBuf::new();
     for component in joined.components() {
         path.push(component.as_os_str());
+        // A Windows prefix (especially \\?\C:) is not a rooted directory yet.
+        if matches!(component, std::path::Component::Prefix(_)) {
+            continue;
+        }
         let meta = fs::symlink_metadata(&path).ok()?;
         if alias(&meta) || !meta.is_dir() {
             return None;
         }
     }
     fs::canonicalize(joined).ok()
+}
+
+// Canonicalize both sides: Windows resolves verbatim, drive-case and 8.3 spellings.
+// Distinct hard-link names still identify different checkout paths and must not merge.
+fn same_source(left: &Path, right: &Path) -> bool {
+    fs::canonicalize(left)
+        .ok()
+        .zip(fs::canonicalize(right).ok())
+        .is_some_and(|(left, right)| left == right)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -496,12 +512,13 @@ impl Screen {
                     let common = git_directory(&gitdir, common)
                         .ok_or_else(|| self.error(Refusal::Discovery))?;
                     self.directory(&common)?;
-                    if common.file_name() != Some(OsStr::new(".git")) {
-                        return Err(self.error(Refusal::Discovery));
-                    }
                     let main = common
                         .parent()
                         .ok_or_else(|| self.error(Refusal::Discovery))?;
+                    self.directory(&main.join(".git"))?;
+                    if !same_source(&common, &main.join(".git")) {
+                        return Err(self.error(Refusal::Discovery));
+                    }
                     // Backlink prevents accepting an unrelated worktree's administration directory.
                     let backlink = self
                         .read(&gitdir.join("gitdir"))?
@@ -509,9 +526,13 @@ impl Screen {
                     let backlink = std::str::from_utf8(&backlink)
                         .map_err(|_| self.error(Refusal::Discovery))?
                         .trim();
-                    if fs::canonicalize(gitdir.join(backlink)).ok().as_deref()
-                        != Some(marker.as_path())
-                    {
+                    let backlink = gitdir.join(backlink);
+                    if !backlink.is_absolute() {
+                        return Err(self.error(Refusal::Discovery));
+                    }
+                    self.parents(&backlink)?;
+                    self.witness(&backlink, false)?;
+                    if !same_source(&backlink, &marker) {
                         return Err(self.error(Refusal::Discovery));
                     }
                     return Ok((root.into(), main.into()));

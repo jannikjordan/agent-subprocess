@@ -581,3 +581,49 @@ async fn slow_scan_yields_to_launch_and_cancellation_without_catchup() {
     let (result, ()) = tokio::join!(run, controller);
     assert_eq!(result.unwrap_err(), Failure::cancelled());
 }
+
+#[test]
+fn git_pointer_paths_preserve_roots_and_canonical_comparisons() {
+    let mut fixture = Fixture::new();
+    let (root, main) = fixture.worktree();
+    let admin = main.join(".git/worktrees/fixture");
+    assert_eq!(
+        git_directory(&root, admin.to_str().unwrap()),
+        Some(fs::canonicalize(&admin).unwrap())
+    );
+    assert_eq!(
+        git_directory(&admin, "../.."),
+        Some(fs::canonicalize(main.join(".git")).unwrap())
+    );
+    let backlink = admin.join("gitdir");
+    fixture.write(&backlink, "../../../../../workspace/.git");
+    assert!(fixture.discover().is_ok());
+    assert!(same_source(
+        &root.join(".git"),
+        &root.join("nested/../.git")
+    ));
+    assert!(!same_source(&root.join(".git"), &backlink));
+    assert!(!same_source(&root.join(".git"), &root.join("missing")));
+    let other = root.join("other-marker");
+    fs::hard_link(root.join(".git"), &other).unwrap();
+    assert!(!same_source(&root.join(".git"), &other));
+    #[cfg(windows)]
+    {
+        let verbatim = fs::canonicalize(&admin).unwrap();
+        let plain = crate::platform::simplify(verbatim.clone());
+        let text = plain.to_str().unwrap();
+        let drive_case = PathBuf::from(format!("{}{}", text[..1].to_ascii_lowercase(), &text[1..]));
+        for path in [
+            verbatim,
+            plain.clone(),
+            PathBuf::from(plain.to_str().unwrap().replace('\\', "/")),
+            drive_case,
+        ] {
+            assert_eq!(
+                git_directory(&root, path.to_str().unwrap()),
+                Some(fs::canonicalize(&admin).unwrap())
+            );
+        }
+        assert!(git_directory(&root, "C:relative").is_none());
+    }
+}
