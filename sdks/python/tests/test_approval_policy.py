@@ -65,6 +65,25 @@ class PolicyTest(unittest.TestCase):
             failed = policy.check(value, operation="interactive", provider="codex", mode="ask", retention="persistent")
             self.assertEqual(failed, ("invalid_request", tables.APPROVAL_POLICY["invalid"]))
 
+    def test_run_discovery_matches_preflight_policy_precedence(self):
+        from agent_subprocess import ProviderInfo
+        for provider in ("claude", "codex"):
+            for profile in ("prompt_only", "workspace_read", "user_cli"):
+                for retention in ("ephemeral", "persistent", "resume"):
+                    for selected in ((), ("output_schema",), ("answer_deltas",)):
+                        statuses = ProviderInfo(provider).feature_status(operation="run", permissions=profile,
+                            session="persistent" if retention == "resume" else retention,
+                            resume=retention == "resume", selected=selected)
+                        for status in (x for x in statuses if x.name in ("auto_approve", "auto_deny")):
+                            request = RunRequest(provider, ".", Prompt.text("test"), permissions=profile,
+                                session="persistent" if retention == "resume" else retention,
+                                resume_session_id="00000000-0000-0000-0000-000000000001" if retention == "resume" else None,
+                                approval_policy=status.name, output_schema={} if "output_schema" in selected else None,
+                                answer_deltas="answer_deltas" in selected)
+                            with self.assertRaises(RunSettingError) as caught:
+                                _run_rules.preflight(request)
+                            self.assertEqual((status.code, status.message), (caught.exception.code, caught.exception.message))
+
     def test_run_bound_rejects_nonfinite_boolean_and_oversized_values(self):
         for value in (False, 0, -1, float("nan"), float("inf"), 10 ** 400):
             with self.assertRaises(RunSettingError) as caught:
@@ -240,3 +259,60 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(session._receipts)
                     self.assertEqual(len({x["command_id"] for x in transport.frames}), 4)
                 session._fail_pending(_CLOSING)
+
+class PolicyCoreQueueTest(unittest.IsolatedAsyncioTestCase):
+    async def test_real_core_policy_with_paused_reader_and_exhausted_reserve(self):
+        import os
+        from functools import partial
+        from agent_subprocess._core import CoreTransport
+        from test_session_conformance import CloseWithoutConsumerTest
+        from _binaries import debug_core
+        from _session_cases import ADAPTER_HOOK, adapter_handoff
+        from _scenarios import wait_for_path
+        from agent_subprocess import Client, _session_api
+        from agent_subprocess._session_queue import SessionQueue
+        for choice in ("auto_approve", "auto_deny"):
+            for overflow in (False, True):
+                owner = CloseWithoutConsumerTest()
+                case, root, workspace, executable, environment = owner.fixture()
+                self.addAsyncCleanup(owner.remove_fixture, root)
+                environment.update(AGENT_SUBPROCESS_CORE_PATH=str(debug_core()),
+                                   AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI=executable[0])
+                adapter = case["adapter"]
+                adapter["turns"] = [[{"approval": card("tool", decisions=["deny"]), "as": "pending"},
+                    {"await_reply": "pending"}, {"touch": "replied"},
+                    {"snapshots": {"count": 30 if overflow else 4, "text_bytes": 1024}},
+                    {"touch": "filled"}, {"await_interrupt_request": {}},
+                    {"touch": "interrupt-observed"}, {"stop_reading": {}}]]
+                adapter["turns"][0][0]["approval"].pop("request_id")
+                environment[ADAPTER_HOOK] = adapter_handoff(root, adapter)
+                row = ("interactive", "codex", _run_rules.host_os(), "ask", "persistent", choice)
+                class Queue(SessionQueue):
+                    def __init__(self, ref, provider):
+                        super().__init__(ref, provider, frames=3, reserve_bytes=4096 if overflow else 65536)
+                session = None
+                try:
+                    with patch.dict(os.environ, environment, clear=True), patch.object(tables, "POLICY_EVIDENCE", (row,)), patch.object(_session_api, "SessionQueue", Queue), patch.object(_session_api, "CoreTransport", partial(CoreTransport, watchdog_seconds=_BUDGET / 4 if overflow else _BUDGET)):
+                        async with asyncio.timeout(_BUDGET):
+                            session = await Client(executables={"codex": executable}).open_session(
+                                SessionRequest("codex", workspace, workspace_trusted=True, approval_policy=choice))
+                            await session.send("Synthetic task.")
+                            self.assertTrue(await wait_for_path(root / "replied", _BUDGET))
+                            if overflow:
+                                await session._transport.closed()
+                            else:
+                                self.assertTrue(await wait_for_path(root / "filled", _BUDGET))
+                                await session.close()
+                            events = [event async for event in session.events()]
+                            self.assertEqual(sum(event.kind == "approval_resolved" for event in events), 1)
+                            receipts = [event for event in events if event.kind == "command_result"]
+                            self.assertGreaterEqual(len(receipts), 2)
+                            observed = json.loads((root / "adapter-observed.json").read_text())
+                            self.assertEqual([x["decision"] for x in observed["replies"]], ["deny"])
+                            self.assertFalse(session._receipts)
+                            self.assertEqual(events[-1].result.status, "failed" if overflow else "closed")
+                finally:
+                    (root / "release-provider").touch()
+                    if session is not None:
+                        session._transport.cancel()
+                        await asyncio.wait_for(session._transport.closed(), _BUDGET)

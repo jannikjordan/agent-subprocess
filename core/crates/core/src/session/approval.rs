@@ -245,10 +245,6 @@ impl Request {
         if !complete {
             self.preview["action"] = serde_json::json!({});
         }
-        self.preview
-            .as_object_mut()
-            .unwrap()
-            .remove("_automatic_scope");
         self.preview["decisions"] = decisions;
         self.preview["preview_complete"] = Value::Bool(complete);
         Ok(())
@@ -712,7 +708,7 @@ pub(crate) fn policy_decision<'a>(policy: &str, preview: &'a Value) -> Option<&'
 }
 
 impl Request {
-    /// Remove positive scope before normalization can discard native metadata.
+    /// Filter choices using the retained original native-scope verdict.
     pub(crate) fn restrict_policy(&mut self, policy: &str) {
         let eligible = (policy == "auto_approve")
             .then(|| automatic_choice(&self.preview))
@@ -836,4 +832,19 @@ fn policy_cells_are_disabled_and_elevated_modes_refuse() {
             "invalid_request"
         );
     }
+}
+
+/// Reuse the confined fake-CLI evidence hook without qualifying installed CLIs.
+pub(crate) fn policy_fixture(_frame: &Map<String, Value>) -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(argv) = _frame["executable"].as_array()
+        && let [binary, scenario] = argv.as_slice()
+        && let (Some(binary), Some(scenario)) = (binary.as_str(), scenario.as_str())
+        && crate::hooks::get("AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI").as_deref()
+            == Some(std::ffi::OsStr::new(binary))
+        && let Some(root) = crate::hooks::get(crate::hooks::CONFINE)
+    {
+        return std::path::Path::new(scenario).parent() == Some(std::path::Path::new(&root));
+    }
+    false
 }

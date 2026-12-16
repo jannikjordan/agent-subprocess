@@ -175,7 +175,16 @@ impl OpenSession {
             } else {
                 "persistent"
             },
-        )?;
+        )
+        .or_else(|failure| {
+            if failure.message == crate::run_rules::POLICY_UNAVAILABLE
+                && approval::policy_fixture(&frame)
+            {
+                Ok(frame["approval_policy"].as_str().map(str::to_owned))
+            } else {
+                Err(failure)
+            }
+        })?;
         let executable = protocol::executable(frame.get("executable")).map_err(|()| invalid())?;
         let names = match frame.get("env_passthrough") {
             Some(names) => serde_json::from_value(names.clone()).map_err(|_| invalid())?,
@@ -2196,6 +2205,7 @@ impl<'a> Session<'a> {
         self.approval_count += 1;
         let id = format!("a{:016x}-{}", self.approval_scope, self.approval_count);
         let mut frame = pending.request.preview.clone();
+        frame.as_object_mut().unwrap().remove("_automatic_scope");
         frame["request_id"] = json!(id);
         let frame = self.event_frame("approval_request", Some(turn), frame);
         if let Some(slot) = self.writer.approval_slot() {

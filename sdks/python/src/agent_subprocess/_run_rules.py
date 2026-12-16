@@ -283,6 +283,13 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         keep = "resume" if "resume" in names else "persistent" if "persistent" in names else retention
         opts = tuple(x for x in FEATURES if x in names)
         if operation == "run":
+            for policy in (x for x in names if x in ("auto_approve", "auto_deny")):
+                from ._approval_policy import check
+                failed = selection(profile, "persistent" if keep == "resume" else keep, None)
+                if failed is None:
+                    failed = check(policy, operation="run", provider=info.provider, mode="ask", retention=keep)
+                if failed:
+                    return failed
             if profile == "user_cli":
                 return "unsupported_setting", 'Configured runs are unavailable in this build. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True.'
             mode = RunMode(info.provider, host_os(), profile, keep, opts)

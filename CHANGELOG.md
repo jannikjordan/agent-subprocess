@@ -25,6 +25,9 @@
 
 ### Fixed
 
+- Preserve native approval scope through adapter normalization and native dispatch.
+  Run policy discovery now returns the same refusal as request preflight.
+
 - Register interactive commands before waiting for a writable pipe and consume
   their receipts independently of event iteration. Backpressure command
   admission and preserve ordinary update truncation while approvals are pending.
