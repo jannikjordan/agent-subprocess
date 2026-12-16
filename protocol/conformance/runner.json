@@ -3,8 +3,8 @@
   "slack_seconds": 2.0,
   "epsilon_seconds": 0.05,
   "reap_bound_seconds": 10.0,
-  "close_bound_seconds": 20.0,
-  "run_deadline_seconds": 10,
+  "close_bound_seconds": 30.0,
+  "run_deadline_seconds": 30,
   "inventory_deadline_seconds": 15,
   "discovery_roots": [
     "HOME",

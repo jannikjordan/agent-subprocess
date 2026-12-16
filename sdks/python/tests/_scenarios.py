@@ -176,11 +176,16 @@ def with_run_id(value, run_id: str):
     return value
 
 
-async def wait_for_path(path: Path, bound: float) -> bool:
-    """Wait until `path` exists; False once `bound` seconds passed."""
+async def wait_until(condition, bound: float) -> bool:
+    """Poll observed state until it holds or the monotonic deadline expires."""
     give_up = time.monotonic() + bound
-    while not path.exists():
-        if time.monotonic() > give_up:
+    while not condition():
+        if time.monotonic() >= give_up:
             return False
         await asyncio.sleep(0.01)
     return True
+
+
+async def wait_for_path(path: Path, bound: float) -> bool:
+    """Wait until `path` exists; False once `bound` seconds passed."""
+    return await wait_until(path.exists, bound)

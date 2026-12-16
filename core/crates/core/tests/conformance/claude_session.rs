@@ -1551,6 +1551,11 @@ fn claude_store_work_leaves_close_and_deadlines_responsive() {
             } else {
                 steps.push(result());
             }
+            // Simulate a descheduled fake after it receives the refusal. Its
+            // completion record is written only after stdin EOF.
+            if live {
+                steps.push(json!({"sleep_ms":400}));
+            }
             let timeout = if deadline { 1 } else { 10 };
             if deadline && live {
                 let control = if stage == "claude-store-attest" {
@@ -1558,7 +1563,10 @@ fn claude_store_work_leaves_close_and_deadlines_responsive() {
                 } else {
                     "session-writer-claim"
                 };
-                work.test_env(hooks::SESSION_CONTROL_TIMEOUT, format!("{control}:500"));
+                work.test_env(
+                    hooks::SESSION_CONTROL_TIMEOUT,
+                    format!("{control}:500,session-exit:5000"),
+                );
             }
             let mut script = work.script(steps, "manual", resume);
             script["session"]["before"] = json!([{"hold_lock":"provider-live"}]);
