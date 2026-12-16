@@ -22,7 +22,8 @@ jobs:
     name: Offline fixtures (${{ matrix.os }})
     if: github.event.action != 'edited' || github.event.changes.base || github.base_ref == 'main'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # The macOS job already runs 13-15 minutes on shared runners.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:

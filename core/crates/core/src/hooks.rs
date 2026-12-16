@@ -24,10 +24,16 @@ pub fn enabled(name: &str) -> bool {
 /// The duration a `<label>:<milliseconds>` hook sets for `label`.
 fn labeled_duration(name: &str, label: &str) -> Option<std::time::Duration> {
     let value = get(name)?.into_string().ok()?;
-    let (hook_label, millis) = value.split_once(':')?;
-    (hook_label == label)
-        .then(|| millis.parse().ok().map(std::time::Duration::from_millis))
-        .flatten()
+    durations(&value, label)
+}
+
+fn durations(value: &str, label: &str) -> Option<std::time::Duration> {
+    value.split(',').find_map(|entry| {
+        let (hook_label, millis) = entry.split_once(':')?;
+        (hook_label == label)
+            .then(|| millis.parse().ok().map(std::time::Duration::from_millis))
+            .flatten()
+    })
 }
 
 /// True while the window a `<label>:<milliseconds>` hook sets for `label`
@@ -147,4 +153,28 @@ pub fn evidence_off(provider: &str, feature: &str) -> bool {
                 .split(',')
                 .any(|row| row.split_once(':') == Some((provider, feature)))
         })
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::durations;
+    use std::time::Duration;
+
+    #[test]
+    fn independent_control_budgets_can_share_one_hook() {
+        let value = "session-writer-claim:500,session-exit:5000";
+        assert_eq!(
+            durations(value, "session-writer-claim"),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            durations(value, "session-exit"),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(durations(value, "other"), None);
+        assert_eq!(
+            durations("session-exit:5000", "session-exit"),
+            Some(Duration::from_secs(5))
+        );
+    }
 }
