@@ -1,6 +1,7 @@
 //! Bounded ordinary-source screening. Private until configured runs qualify.
 
 pub(crate) mod claude;
+pub(crate) mod codex;
 #[path = "../claims/sha256.rs"]
 mod digest;
 #[cfg(test)]

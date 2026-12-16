@@ -627,3 +627,6 @@ fn git_pointer_paths_preserve_roots_and_canonical_comparisons() {
         assert!(git_directory(&root, "C:relative").is_none());
     }
 }
+
+#[path = "codex_tests.rs"]
+mod codex_tests;
