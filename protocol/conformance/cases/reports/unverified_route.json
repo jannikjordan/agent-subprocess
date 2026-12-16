@@ -2,6 +2,7 @@
   "$schema": "../../../schema/conformance-case.schema.json",
   "description": "A reports request on a route without live evidence is refused before any CLI launch, naming the feature and the remedy.",
   "operation": "run",
+  "run_evidence": [{"feature": "reports", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": false}],
   "requires": ["reports"],
   "request": {"provider": "claude", "prompt": {"text": "Report the synthetic milestone."}, "reports": {"reports": [{"name": "checks_finished", "fields": {"passed": "boolean"}}]}},
   "fake": {"claude": {"account": {"result": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}}}},

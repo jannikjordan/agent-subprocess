@@ -46,7 +46,7 @@ from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
 # The release smoke and this runner must classify the same wire-only cases.
 sys.path.insert(0, str(PACKAGE_SCRIPT.parent))
-from package import is_rust_only_case  # noqa: E402
+from package import evidence_allows, is_rust_only_case  # noqa: E402
 
 DEFAULT_RUN_DEADLINE = RUNNER["run_deadline_seconds"]
 DEFAULT_INVENTORY_DEADLINE = RUNNER["inventory_deadline_seconds"]
@@ -91,7 +91,10 @@ def load_cases() -> list[tuple[str, str, dict]]:
 
 
 def excluded_tags(case: dict) -> list[str]:
-    return [tag for tag in case.get("tags", ()) if not HOST_TAGS[tag]]
+    excluded = [tag for tag in case.get("tags", ()) if not HOST_TAGS[tag]]
+    if not evidence_allows(case, os_name=_run_rules.host_os()):
+        excluded.append("run_evidence")
+    return excluded
 
 
 def opt_in_fields(spec: dict) -> dict:
@@ -887,6 +890,28 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
 
 class RunnerSelfTest(_CaseMixin, unittest.TestCase):
     """The runner's feature rule and opt-in checks fail on known-wrong expectations."""
+
+    def test_evidence_selects_cases_for_simulated_hosts_and_removed_rows(self):
+        cases = {path: case for _, path, case in load_cases()}
+        verified = cases["reports/codex_persistent_macos"]
+        unverified = cases["reports/codex_persistent"]
+        for host in ("darwin", "linux", "win32"):
+            mode = _run_rules.RunMode("codex", host, "prompt_only", "ephemeral", ("reports",))
+            present = _run_rules.verified("reports", mode)
+            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+                self.assertEqual(bool(excluded_tags(verified)), not present)
+                self.assertEqual(bool(excluded_tags(unverified)), present)
+                self.assertEqual(exclusion(unverified), HOST_EXCLUDED if present else None)
+        rows = json.loads((REPOSITORY / "protocol/run-evidence.json").read_text("utf-8"))["routes"]
+        self.assertTrue(evidence_allows(verified, os_name="linux", rows=rows))
+        without_linux = [row for row in rows if row["os"] != "linux"]
+        self.assertFalse(evidence_allows(verified, os_name="linux", rows=without_linux))
+        self.assertTrue(evidence_allows(unverified, os_name="linux", rows=without_linux))
+        for path, case in cases.items():
+            if case.get("run_evidence"):
+                self.assertFalse(set(case.get("tags", ())) & {"macos_only", "non_macos"}, path)
+                if all(condition["present"] for condition in case["run_evidence"]):
+                    self.assertTrue(evidence_allows(case, os_name="linux"), path)
 
     def test_a_case_is_skipped_exactly_for_unsupported_features(self):
         case = {"operation": "run", "requires": ["reports", "output_schema"]}

@@ -1,8 +1,8 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Compatible macOS installations advertise the verified fresh schema route.",
+  "description": "Compatible installations advertise their verified schema and answer-delta routes.",
   "operation": "list_providers",
-  "tags": ["macos_only"],
+  "run_evidence": [{"feature": "output_schema", "provider": "codex", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "output_schema", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "answer_deltas", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}],
   "requires": ["output_schema", "interactive"],
   "request": {"include_usage": false, "deadline_seconds": 15},
   "fake": {

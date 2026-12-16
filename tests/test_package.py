@@ -400,6 +400,12 @@ class PackageTest(unittest.TestCase):
         production = set(features["release"]) - set(features["debug_only"])
         self.assertLessEqual(DECLARED_FEATURES, production)
 
+    def test_feature_skip_accounting_respects_case_evidence_conditions(self):
+        with patch.object(package, "supported_features", return_value=set()):
+            self.assertTrue(package.feature_skips("python"))
+            with patch.object(package, "evidence_allows", return_value=False):
+                self.assertEqual(package.feature_skips("python"), set())
+
     def test_packaged_inventory_covers_codex_interactive(self):
         name = "inventory/signed_in_without_usage"
         case = json.loads((package.WIRE_CASES / f"{name}.json").read_text("utf-8"))

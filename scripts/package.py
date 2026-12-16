@@ -849,6 +849,19 @@ HOST_TAGS = {
 }
 
 
+def evidence_allows(case: dict, *, os_name: str | None = None, rows: list[dict] | None = None) -> bool:
+    """Whether the case's evidence conditions match the host's packaged rows."""
+    if not (conditions := case.get("run_evidence")):
+        return True
+    if rows is None:
+        rows = json.loads((ROOT / "protocol/run-evidence.json").read_text("utf-8"))["routes"]
+    if os_name is None:
+        os_name = "linux" if sys.platform.startswith("linux") else sys.platform
+    keys = ("feature", "provider", "permissions", "retention")
+    return all(any(row["os"] == os_name and all(row[key] == condition[key] for key in keys)
+                   for row in rows) == condition["present"] for condition in conditions)
+
+
 def supported_features(sdk: str) -> set[str]:
     """The production features `sdks/<sdk>/supported-features.json` declares."""
     return set(json.loads((ROOT / "sdks" / sdk / "supported-features.json").read_text("utf-8")))
@@ -896,7 +909,8 @@ def feature_skips(sdk: str) -> set[str]:
     skipped = set()
     for file in sorted(WIRE_CASES.rglob("*.json")):
         case = json.loads(file.read_text("utf-8"))
-        if is_rust_only_case(case, operations) or not all(HOST_TAGS[tag] for tag in case.get("tags", ())):
+        if (is_rust_only_case(case, operations) or not all(HOST_TAGS[tag] for tag in case.get("tags", ()))
+                or not evidence_allows(case)):
             continue
         setup = case.get("setup", {})
         request = case.get("request", {})

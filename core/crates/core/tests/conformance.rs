@@ -30,7 +30,7 @@ mod common;
 mod run_producer_barrier;
 
 use agent_subprocess_core::discovery::{self, Host};
-use agent_subprocess_core::platform::{Environment, Platform};
+use agent_subprocess_core::platform::{self, Environment, Platform};
 use agent_subprocess_core::providers::Provider;
 use common::{
     Cap, Core, Gate, Launch, Line, TempDir, confined_env, fake_cli, fake_override, hooks,
@@ -232,27 +232,49 @@ fn host_allows(tag: &str) -> bool {
     }
 }
 
+fn run_evidence() -> &'static [Value] {
+    static ROWS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        let evidence: Value =
+            serde_json::from_str(include_str!("../../../../protocol/run-evidence.json")).unwrap();
+        evidence["routes"].as_array().unwrap().clone()
+    })
+}
+
+fn evidence_row_matches(condition: &Value, os: &str, row: &Value) -> bool {
+    row["os"] == os
+        && ["feature", "provider", "permissions", "retention"]
+            .iter()
+            .all(|key| row[*key] == condition[*key])
+}
+
+fn evidence_allows(case: &Value, os: &str, rows: &[Value]) -> bool {
+    case["run_evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .all(|condition| {
+            let present = rows
+                .iter()
+                .any(|row| evidence_row_matches(condition, os, row));
+            present
+                == condition["present"]
+                    .as_bool()
+                    .expect("evidence condition boolean")
+        })
+}
+
 fn expected_inventory_features(provider: &str, run_capable: bool, interactive: &[&str]) -> Value {
-    let evidence: Value =
-        serde_json::from_str(include_str!("../../../../protocol/run-evidence.json")).unwrap();
-    let os = if cfg!(target_os = "macos") {
-        "darwin"
-    } else if cfg!(windows) {
-        "win32"
-    } else {
-        "linux"
-    };
+    let os = platform::current().unwrap().name();
     let features: Vec<_> = ["output_schema", "answer_deltas"]
         .into_iter()
         .filter(|feature| {
+            let condition = json!({"feature":feature,"provider":provider,
+                "permissions":"prompt_only","retention":"ephemeral"});
             run_capable
-                && evidence["routes"].as_array().unwrap().iter().any(|row| {
-                    row["feature"] == *feature
-                        && row["provider"] == provider
-                        && row["os"] == os
-                        && row["permissions"] == "prompt_only"
-                        && row["retention"] == "ephemeral"
-                })
+                && run_evidence()
+                    .iter()
+                    .any(|row| evidence_row_matches(&condition, os, row))
         })
         .chain(interactive.iter().copied())
         .collect();
@@ -295,15 +317,19 @@ fn load_cases() -> Vec<(String, Value)> {
         .collect()
 }
 
-/// The case's tags that exclude this host.
+/// The tags or evidence conditions that exclude this host.
 fn excluded_tags(case: &Value) -> Vec<&str> {
-    case["tags"]
+    let mut excluded: Vec<_> = case["tags"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .filter(|tag| !host_allows(tag))
-        .collect()
+        .collect();
+    if !evidence_allows(case, platform::current().unwrap().name(), run_evidence()) {
+        excluded.push("run_evidence");
+    }
+    excluded
 }
 
 /// Whether the core under test ignores the test hooks: a prebuilt release
@@ -2716,6 +2742,49 @@ fn run_case(case: &Value, release: bool) -> Verdict {
     match outcome {
         Ok(()) => Verdict::Pass,
         Err(message) => Verdict::Fail(message),
+    }
+}
+
+#[test]
+fn case_evidence_selects_simulated_hosts_and_tracks_removed_rows() {
+    let cases: HashMap<_, _> = load_cases().into_iter().collect();
+    let verified = &cases["reports/codex_persistent_macos"];
+    let unverified = &cases["reports/codex_persistent"];
+    for os in ["darwin", "linux", "win32"] {
+        assert_ne!(
+            evidence_allows(verified, os, run_evidence()),
+            evidence_allows(unverified, os, run_evidence())
+        );
+    }
+    assert!(evidence_allows(verified, "linux", run_evidence()));
+    let registry = fake_cli::schemas::registry().unwrap();
+    let schema = fake_cli::schemas::validator(&registry, "conformance-case.schema.json").unwrap();
+    for (name, case) in &cases {
+        let Some(conditions) = case["run_evidence"].as_array() else {
+            continue;
+        };
+        assert!(schema.is_valid(case), "{name}");
+        assert!(
+            !case["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|tag| tag == "macos_only" || tag == "non_macos")
+        );
+        for condition in conditions
+            .iter()
+            .filter(|condition| condition["present"] == true)
+        {
+            let rows: Vec<_> = run_evidence()
+                .iter()
+                .filter(|row| !evidence_row_matches(condition, "linux", row))
+                .cloned()
+                .collect();
+            assert!(!evidence_allows(case, "linux", &rows), "{name}");
+        }
+        let mut malformed = case.clone();
+        malformed["run_evidence"][0]["present"] = json!("true");
+        assert!(!schema.is_valid(&malformed), "{name}");
     }
 }
 
