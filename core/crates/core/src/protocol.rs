@@ -1216,14 +1216,15 @@ impl Queue {
         self.notice.get_or_insert_with(|| {
             json!({
                 "type": "session_event", "kind": "notice", "turn_id": null,
-                "session_ref": frame["session_ref"], "provider": frame["provider"]
+                "session_ref": frame.get("session_ref").or_else(|| frame.get("run_id")), "provider": frame["provider"]
             })
         });
     }
 }
 
 fn droppable(frame: &Value) -> bool {
-    droppable_kind(frame["kind"].as_str().unwrap_or_default(), &frame["data"])
+    frame["type"] != "event"
+        && droppable_kind(frame["kind"].as_str().unwrap_or_default(), &frame["data"])
 }
 
 pub(crate) fn droppable_kind(kind: &str, data: &Value) -> bool {
@@ -1499,7 +1500,9 @@ impl Writer {
             };
             match capacity {
                 SessionCapacity::Event if queue.session_events == WRITER_QUEUE => {
-                    queue.count(&frame, droppable(&frame));
+                    if frame["type"] != "event" {
+                        queue.count(&frame, droppable(&frame));
+                    }
                     delivered = droppable(&frame);
                     return;
                 }
@@ -2386,6 +2389,46 @@ mod tests {
             parse_operation_frame(raw, false, true),
             Inbound::Invalid
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn configured_delta_grace_notice_keeps_identity_and_cancelled_result() {
+        let writer = idle_writer();
+        for _ in 0..2 {
+            assert!(writer.session_event(
+                json!({"type":"event","run_id":"configured",
+                "provider":"codex","kind":"answer_delta","text":"partial"}),
+                SessionCapacity::Event
+            ));
+        }
+        writer.discard_session_events_after(Instant::now() + std::time::Duration::from_secs(5));
+        writer.finish_run(RunResult {
+            run_id: "configured".into(),
+            provider: "codex",
+            status: "cancelled",
+            text: None,
+            error: Some(json!({"code":"cancelled","message":"Cancelled."})),
+            native_session_id: None,
+            actual_model: None,
+            usage: None,
+            structured_output: None,
+        });
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        let mut queue = writer.shared.0.lock().unwrap();
+        let Some(Pending::Session(notice, _)) = queue.next() else {
+            panic!("discard notice");
+        };
+        assert_eq!(notice["session_ref"], "configured");
+        assert_eq!(notice["provider"], "codex");
+        assert_eq!(notice["kind"], "notice");
+        assert_eq!(
+            notice["data"],
+            json!({"reason":"events_discarded","count":2})
+        );
+        assert!(queue.next().is_none());
+        let terminal = serde_json::to_value(queue.finished.as_ref().unwrap()).unwrap();
+        assert_eq!(terminal["result"]["status"], "cancelled");
+        assert_eq!(terminal["result"]["run_id"], "configured");
     }
 
     #[test]

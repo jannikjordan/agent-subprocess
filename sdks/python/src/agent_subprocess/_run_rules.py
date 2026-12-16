@@ -44,7 +44,10 @@ Eligible = Callable[[str, RunMode], bool]
 
 def verified(feature: str, mode: RunMode) -> bool:
     """Whether the packaged evidence has a passing receipt for this route."""
-    return (feature, *(getattr(mode, key) for key in _ROUTE_KEYS)) in _tables.RUN_EVIDENCE
+    route = tuple(getattr(mode, key) for key in _ROUTE_KEYS)
+    return (feature, *route) in _tables.RUN_EVIDENCE and (
+        mode.permissions != "user_cli" or ("run_user_cli", *route) in _tables.RUN_EVIDENCE
+    )
 
 
 def refusal(mode: RunMode, eligible: Eligible = verified) -> tuple[str, str] | None:
@@ -85,13 +88,16 @@ def _alternative(feature: str, mode: RunMode, eligible: Eligible) -> str:
     it qualifies, else the fallback profile. Without evidence for either, the
     text names the build it needs instead of a local switch."""
     if future := _FEATURES[feature]["future"].get(mode.provider):
+        target = replace(mode, permissions="user_cli", retention="ephemeral", features=(feature,))
+        if not _reasons(target, eligible):
+            return future.split(". ", 1)[1]
         return future
     remedy = _tables.RUN_REMEDY
     target = replace(mode, retention=remedy["retention"], features=(feature,))
     if _reasons(target, eligible):
         target = replace(target, permissions=remedy["fallback_permissions"])
     settings = [
-        *(clause.format(permissions=target.permissions) for clause in remedy["settings"]),
+        *(clause.format(permissions=target.permissions).replace("workspace_trusted=False", "workspace_trusted=True" if target.permissions == "user_cli" else "workspace_trusted=False") for clause in remedy["settings"]),
         *(_FEATURES[name]["keep" if name == feature else "omit"] for name in FEATURES),
     ]
     text = remedy["alternative"].format(feature=_FEATURES[feature]["label"], settings=", ".join(settings))

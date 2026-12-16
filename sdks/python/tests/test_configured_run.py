@@ -32,7 +32,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
     def test_cells_are_provisional_and_never_generated_as_enabled(self):
         root = Path(__file__).resolve().parents[3]
         rows = json.loads((root / 'protocol/run-evidence.json').read_text())['configured_routes']
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 12)
         self.assertTrue(all(row['status'] == 'PROVISIONAL' and row['enabled'] is False for row in rows))
         self.assertFalse(any(row[0] == 'run_user_cli' for row in _protocol_tables.RUN_EVIDENCE))
         for provider in ('claude', 'codex'):

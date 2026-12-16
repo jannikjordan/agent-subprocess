@@ -144,6 +144,16 @@ async fn wire_run(
     fixture: Fixture,
     cancel_start: bool,
 ) -> Vec<Value> {
+    wire_run_mode(case, request, fixture, cancel_start, false).await
+}
+
+async fn wire_run_mode(
+    case: &Case,
+    request: RunFrame,
+    fixture: Fixture,
+    cancel_start: bool,
+    cancel_delta: bool,
+) -> Vec<Value> {
     use std::io::{BufRead, BufReader, Write};
     crate::process::start_test_spawner();
     let (input, mut send) = std::io::pipe().unwrap();
@@ -160,29 +170,38 @@ async fn wire_run(
     let provider = request.provider;
     let frame = json!({"type":"run","run_id":request.run_id,"provider":provider.name(),"cwd":request.cwd,
         "prompt":request.prompt,"permissions":"user_cli","workspace_trusted":true,"deadline_seconds":10,
-        "event_window":{"frames":1,"bytes":33554432},
+        "event_window":{"frames":1,"bytes":33554432}, "answer_deltas":request.answer_deltas,
         "model":request.selection.model,"effort":request.selection.effort,"executable":request.executable});
     let marker = case.root.path().join("wire-startup");
-    let serve = Box::pin(crate::evidence::TEST_CONFIGURED_ROUTES.scope(
-        vec![(provider, crate::platform::current().unwrap())],
-        FIXTURE.scope(
-            fixture,
-            crate::serve(move |identity, sender, close, stop| {
-                let (writer, thread) = Writer::start_sink(identity, move || sink)?;
-                let reader_writer = writer.clone();
-                std::thread::spawn(move || {
-                    crate::protocol::read_frames(
-                        &mut BufReader::new(input),
-                        sender,
-                        close,
-                        stop,
-                        reader_writer,
-                    )
-                });
-                Ok((writer, move || thread.join().unwrap()))
-            }),
+    let serve = Box::pin(crate::evidence::TEST_CONFIGURED_DELTA_ROUTES.scope(
+        if request.answer_deltas {
+            vec![(provider, crate::platform::current().unwrap())]
+        } else {
+            vec![]
+        },
+        crate::evidence::TEST_CONFIGURED_ROUTES.scope(
+            vec![(provider, crate::platform::current().unwrap())],
+            FIXTURE.scope(
+                fixture,
+                crate::serve(move |identity, sender, close, stop| {
+                    let (writer, thread) = Writer::start_sink(identity, move || sink)?;
+                    let reader_writer = writer.clone();
+                    std::thread::spawn(move || {
+                        crate::protocol::read_frames(
+                            &mut BufReader::new(input),
+                            sender,
+                            close,
+                            stop,
+                            reader_writer,
+                        )
+                    });
+                    Ok((writer, move || thread.join().unwrap()))
+                }),
+            ),
         ),
     ));
+    let release = case.root.path().join("delta-release");
+    let completion = case.root.path().join("delta-completed");
     let observer = async move {
         let mut frames = Vec::new();
         assert_eq!(receive.recv().await.unwrap()["type"], "hello");
@@ -201,10 +220,22 @@ async fn wire_run(
             if !barrier
                 && matches!(
                     frame["kind"].as_str(),
-                    Some("approval_request" | "approval_resolved")
+                    Some("approval_request" | "approval_resolved" | "answer_delta")
                 )
             {
                 writeln!(send, "{}", json!({"type":"event_credit","session_ref":"configured","through":frame["sequence"]})).unwrap();
+            }
+            if frame["kind"] == "answer_delta" {
+                assert_eq!(frame["text"], "Answer");
+                assert!(
+                    !completion.exists(),
+                    "native completion preceded public wire delivery"
+                );
+                if cancel_delta {
+                    writeln!(send, "{{\"type\":\"cancel\"}}").unwrap();
+                } else {
+                    fs::write(&release, []).unwrap();
+                }
             }
             if frame["kind"] == "approval_request" {
                 let decisions = frame["data"]["decisions"].as_array().unwrap();
@@ -229,7 +260,7 @@ async fn wire_run(
     assert_eq!(code, 0);
     collector.join().unwrap();
     assert_eq!(frames.iter().filter(|f| f["type"] == "finished").count(), 1);
-    if cancel_start {
+    if cancel_start || cancel_delta {
         assert_eq!(
             frames.last().unwrap()["result"]["status"],
             "cancelled",
@@ -253,9 +284,10 @@ async fn wire_run(
             "{frames:?}"
         );
         assert!(
-            frames.iter().any(|f| f["kind"] == "command_result"
-                && f["data"]["command_id"] == "wire-reply"
-                && f["data"]["outcome"] == "accepted"),
+            request.answer_deltas
+                || frames.iter().any(|f| f["kind"] == "command_result"
+                    && f["data"]["command_id"] == "wire-reply"
+                    && f["data"]["outcome"] == "accepted"),
             "{frames:?}"
         );
     }
@@ -910,7 +942,7 @@ async fn approvals_and_saturation_are_processed_while_native_child_is_alive() {
 mod claude_configured {
     use super::*;
     const ID: &str = "00000000-0000-4000-8000-000000000c1a";
-    fn setup(caller: Option<&str>, managed: Option<Value>) -> (Case, RunFrame, Fixture) {
+    pub(super) fn setup(caller: Option<&str>, managed: Option<Value>) -> (Case, RunFrame, Fixture) {
         let case = Case::new(vec![]);
         crate::platform::create_private_directory(&case.home.join(".claude")).unwrap();
         let mut fixture = case.fixture();
@@ -951,7 +983,7 @@ mod claude_configured {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
-    fn edit(case: &Case, update: impl FnOnce(&mut Value)) {
+    pub(super) fn edit(case: &Case, update: impl FnOnce(&mut Value)) {
         let path = case.root.path().join("native.json");
         let mut value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         update(&mut value);
@@ -1630,3 +1662,137 @@ mod claude_configured {
 }
 
 mod codex;
+
+#[tokio::test]
+async fn configured_deltas_native_wire_barrier_snapshot_and_cancel() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        for cancel in [false, true] {
+            let (case, mut request, fixture) = delta_case(provider);
+            request.answer_deltas = true;
+            let frames = wire_run_mode(&case, request, fixture, false, cancel).await;
+            let deltas: Vec<_> = frames
+                .iter()
+                .filter(|f| f["kind"] == "answer_delta")
+                .collect();
+            assert_eq!(deltas.len(), 1, "{provider:?}: {frames:?}");
+            let result = &frames.last().unwrap()["result"];
+            assert_eq!(
+                result["status"],
+                if cancel { "cancelled" } else { "succeeded" },
+                "{frames:?}"
+            );
+            if !cancel {
+                assert_eq!(result["text"], "Answer");
+                assert!(
+                    frames
+                        .iter()
+                        .any(|f| f["kind"] == "answer_snapshot" && f["text"] == "Answer")
+                );
+                assert!(case.root.path().join("delta-completed").exists());
+            }
+        }
+    }
+}
+
+fn delta_case(provider: Provider) -> (Case, RunFrame, Fixture) {
+    match provider {
+        Provider::Claude => {
+            let (case, request, fixture) = claude_configured::setup(None, None);
+            claude_configured::edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let stream = |event: Value| json!({"send":{"type":"stream_event","session_id":"00000000-0000-4000-8000-000000000c1a","parent_tool_use_id":null,"event":event}});
+                steps.splice(4..4, [
+                            stream(json!({"type":"message_start","message":{"id":"a1","model":"managed-model"}})),
+                            stream(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})),
+                            stream(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Answer"}})),
+                            json!({"wait_for_file":"delta-release","timeout_ms":15000}),
+                            json!({"touch":"delta-completed"}),
+                        ]);
+                steps.insert(10, stream(json!({"type":"message_stop"})));
+            });
+            (case, request, fixture)
+        }
+        Provider::Codex => codex::delta_case(),
+    }
+}
+
+/// Run public Python iteration against the candidate serve loop, with typed isolated inputs.
+#[tokio::test]
+async fn configured_deltas_public_python_native_barrier() {
+    use std::io::BufReader;
+    use std::process::{Command, Stdio};
+    crate::process::start_test_spawner();
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let python = std::env::var("AGENT_SUBPROCESS_TEST_PYTHON")
+        .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+    for provider in [Provider::Claude, Provider::Codex] {
+        for cancel in [false, true] {
+            let (case, request, fixture) = delta_case(provider);
+            let descriptor = json!({"root":case.root.path(), "cwd":case.cwd, "argv":request.executable,
+                "provider":provider.name(), "cancel":cancel,
+                "model":request.selection.model,"effort":request.selection.effort});
+            let mut child = Command::new(&python)
+                .args([
+                    "-m",
+                    "unittest",
+                    "test_configured_deltas.NativePublicTest",
+                    "-q",
+                ])
+                .env(
+                    "PYTHONPATH",
+                    std::env::join_paths([
+                        repository.join("sdks/python/src"),
+                        repository.join("sdks/python/tests"),
+                    ])
+                    .unwrap(),
+                )
+                .env("AGENT_SUBPROCESS_D2B_BRIDGE", descriptor.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("Python SDK test interpreter");
+            let input = child.stdout.take().unwrap();
+            let output = child.stdin.take().unwrap();
+            let scope = vec![(provider, crate::platform::current().unwrap())];
+            let code = crate::evidence::TEST_CONFIGURED_DELTA_ROUTES
+                .scope(
+                    scope.clone(),
+                    crate::evidence::TEST_CONFIGURED_ROUTES.scope(
+                        scope,
+                        FIXTURE.scope(
+                            fixture,
+                            crate::serve(move |identity, sender, close, stop| {
+                                let (writer, thread) =
+                                    Writer::start_sink(identity, move || output)?;
+                                let read_writer = writer.clone();
+                                std::thread::spawn(move || {
+                                    crate::protocol::read_frames(
+                                        &mut BufReader::new(input),
+                                        sender,
+                                        close,
+                                        stop,
+                                        read_writer,
+                                    )
+                                });
+                                Ok((writer, move || thread.join().unwrap()))
+                            }),
+                        ),
+                    ),
+                )
+                .await;
+            assert_eq!(code, 0);
+            let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}

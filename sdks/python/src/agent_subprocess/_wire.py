@@ -1412,7 +1412,7 @@ class InboundFrames:
             control = self._controls.accept(line)
             if kind == "commands_done":
                 return control
-            if control["kind"] not in ("approval_request", "approval_resolved", "command_result"):
+            if control["kind"] not in ("approval_request", "approval_resolved", "command_result", "notice"):
                 raise _bad_frame("The core sent an unsupported run control frame.")
             self._last_sequence = self._controls._sequence
             return control
@@ -1447,6 +1447,8 @@ class InboundFrames:
         if frame["run_id"] != run_id or frame["provider"] != provider:
             raise _bad_frame("The core sent an event for a different run.")
         self._solicited(_OPT_IN_EVENT_KINDS.get(frame["kind"]))
+        if frame["kind"] == "answer_delta" and "workspace_trusted" in self._opt_ins and "answer_deltas" not in self._opt_ins:
+            raise _bad_frame("The core sent configured deltas the request did not opt into.")
         for name in frame.keys() & _OPT_IN_EVENT_MEMBERS.keys():
             self._solicited(_OPT_IN_EVENT_MEMBERS[name])
         sequence = _next_sequence(frame["sequence"], self._last_sequence)

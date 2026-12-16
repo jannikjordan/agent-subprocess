@@ -33,6 +33,13 @@ _BUFFERED_EVENTS = 128
 _Executable = str | Path | tuple[str | Path, ...]
 
 
+def _public_run_control(frame: dict) -> RunEvent | SessionEvent:
+    """Preserve run delta types through both credited and legacy delivery."""
+    if frame["type"] == "event":
+        return RunEvent(frame["session_ref"], frame["provider"], frame["sequence"], "answer_delta", frame["data"]["text"])
+    return public_event(frame)
+
+
 class Session:
     """A live run handle with one event iterator and one shared result."""
 
@@ -100,7 +107,7 @@ class Session:
             self._credited_queue.commands_done()
             self._receipts.commands_done(SessionFailure(frame["error_code"], "The run has ended.") if frame["error_code"] else SessionFailure("session_closing", "The run has ended."))
             return
-        event = public_event(frame)
+        event = _public_run_control(frame)
         if isinstance(event, CommandResult):
             self._receipts.consume(event)
         if self._credited_queue is not None:
@@ -130,7 +137,7 @@ class Session:
             ordinary = self._queue._queue[0] if not self._queue.empty() else None
             if control is not None and (ordinary is None or control.get("_run_sequence", self._sequence) <= ordinary.sequence):
                 raw = self._credited_queue.pop()
-                event = public_event(raw)
+                event = _public_run_control(raw)
                 if self._credited_queue.consumed is not None:
                     through, self._credited_queue.consumed = self._credited_queue.consumed, None
                     self._receipts.acknowledge(self.run_id, through)

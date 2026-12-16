@@ -363,6 +363,12 @@ Without the variable, the test tries `/tmp` and skips if it is not OverlayFS.
 
 ## Answer deltas
 
+Configured Claude and Codex native deltas are implemented through the shared
+one-turn driver. Their provider/OS evidence rows remain PROVISIONAL and disabled.
+They require separate timing and gate C qualification in addition to the ordinary
+configured route. No new permission mode or isolation claim is introduced.
+See [configured runs](configured-runs.md#native-delta-qualification).
+
 On December 16, 2026, explicit `answer_deltas=True` passed for Claude
 Code with `haiku` on Apple Silicon macOS (Claude Code 2.1.347) for
 `prompt_only` and `workspace_read`, each with a fresh ephemeral run, a

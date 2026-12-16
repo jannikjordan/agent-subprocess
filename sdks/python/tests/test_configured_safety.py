@@ -13,6 +13,7 @@ from _scenarios import install_sidecar, workspace_directory
 from agent_subprocess import (
     Client,
     RunRequest,
+    RunEvent,
     Prompt,
     _client,
     _core,
@@ -76,11 +77,20 @@ class ConfiguredSafetyTest(unittest.IsolatedAsyncioTestCase):
                         self.assertFalse((root / "provider.jsonl").exists())
 
     async def test_cancel_releases_terminal_control_backpressure(self):
+        await self.cancel_drain(deltas=False)
+
+    async def test_cancel_combines_core_and_sdk_delta_discards_once(self):
+        await self.cancel_drain(deltas=True)
+
+    async def cancel_drain(self, *, deltas):
         with workspace_directory() as directory:
             root = Path(directory).resolve()
             binary = root / ("core.exe" if os.name == "nt" else "core")
 
             def card(sequence):
+                if deltas:
+                    return dict(type="event", run_id=RUN, provider="codex", sequence=sequence,
+                                kind="answer_delta", text="Synthetic delta")
                 return control(
                     "codex",
                     sequence,
@@ -98,7 +108,7 @@ class ConfiguredSafetyTest(unittest.IsolatedAsyncioTestCase):
                         type="hello",
                         protocol=1,
                         core_version="0.6.0",
-                        features=["run_user_cli", "interactive_event_credit"],
+                        features=["run_user_cli", "interactive_event_credit", *(["answer_deltas"] if deltas else [])],
                     )
                 },
                 {"read_stdin": {"lines": 1}},
@@ -133,6 +143,8 @@ class ConfiguredSafetyTest(unittest.IsolatedAsyncioTestCase):
                     )
                 },
             ]
+            if deltas:
+                steps.insert(-1, {"emit": control("codex", 4, "notice", reason="events_discarded", count=2)})
             install_sidecar(
                 fake_core(),
                 binary,
@@ -168,6 +180,8 @@ class ConfiguredSafetyTest(unittest.IsolatedAsyncioTestCase):
                     )
                 }
             )
+            if deltas:
+                evidence = evidence | {("answer_deltas", "codex", _run_rules.host_os(), "user_cli", "ephemeral")}
             with (
                 patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
                 patch.object(_protocol_tables, "RUN_EVIDENCE", evidence),
@@ -185,6 +199,7 @@ class ConfiguredSafetyTest(unittest.IsolatedAsyncioTestCase):
                         Prompt.text("Synthetic"),
                         permissions="user_cli",
                         workspace_trusted=True,
+                        answer_deltas=deltas,
                     )
                 ) as run:
                     run._transport._watchdog_seconds = 30
@@ -202,13 +217,18 @@ class ConfiguredSafetyTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(run._credited_queue._fifo), 1)
                     events = [event async for event in run.events()]
                     self.assertEqual(
-                        sum(event.kind == "approval_request" for event in events), 1
+                        sum(event.kind == ("answer_delta" if deltas else "approval_request") for event in events), 1
                     )
                     notices = [event for event in events if event.kind == "notice"]
                     self.assertEqual(len(notices), 1)
                     self.assertEqual(
                         (notices[0].reason, notices[0].count, notices[0].sdk_count),
-                        ("events_discarded", 2, 2),
+                        ("events_discarded", 4 if deltas else 2, 2),
                     )
+                    if deltas:
+                        self.assertEqual(notices[0].core_count, 2)
+                        self.assertIsInstance(next(event for event in events if event.kind == "answer_delta"), RunEvent)
+                    self.assertEqual(sum(event.kind == "finished" for event in events), 1)
+                    self.assertEqual(events[-1].result.status, "cancelled")
                     self.assertEqual(len(run._control_sizes), 0)
                     await run._transport.closed()
