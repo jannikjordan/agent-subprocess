@@ -63,11 +63,25 @@ pub(super) fn verify_linux_filesystem(magic: impl Into<i128>, access: Access) ->
         i128::from(libc::XFS_SUPER_MAGIC),
         i128::from(libc::TMPFS_MAGIC),
     ];
-    // OverlayFS enforces DAC on overlay inodes. Keep storage on a verified
-    // native filesystem so schema identity does not depend on overlay copy-up.
-    let overlay_ancestor =
-        access == Access::Ancestor && magic == i128::from(libc::OVERLAYFS_SUPER_MAGIC);
-    (supported.contains(&magic) || overlay_ancestor)
+    verify_linux_storage(
+        supported.contains(&magic),
+        magic == i128::from(libc::OVERLAYFS_SUPER_MAGIC),
+        access,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn verify_linux_storage(native: bool, overlay: bool, access: Access) -> io::Result<()> {
+    // Ancestor DAC checks protect traversal. Storage additionally needs stable
+    // device/inode identity for launch binding and identity-checked cleanup.
+    // See docs/providers.md#linux-schema-file-storage for the OverlayFS analysis.
+    if overlay && access != Access::Ancestor {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            super::OverlayStorageRefused,
+        ));
+    }
+    (native || overlay && access == Access::Ancestor)
         .then_some(())
         .ok_or_else(refused)
 }

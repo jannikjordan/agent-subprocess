@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Explain refused OverlayFS temporary storage in Codex structured-output
+  errors when no safe schema-file base is available. The error advises
+  mounting a tmpfs for `TMPDIR` or selecting a native volume. OverlayFS
+  storage remains refused; verified native storage fallbacks still work.
+
 ## 0.6.0
 
 ### Upgrade: catch entry errors and coordinate Linux callers

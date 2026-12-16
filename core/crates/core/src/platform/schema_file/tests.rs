@@ -469,6 +469,112 @@ fn linux_accepts_overlay_ancestors_only() {
 
 #[cfg(unix)]
 #[test]
+fn injected_linux_storage_facts_preserve_the_boundary() {
+    for access in [Access::Ancestor, Access::Base, Access::Private] {
+        os::verify_linux_storage(true, false, access).unwrap();
+        assert!(os::verify_linux_storage(false, false, access).is_err());
+        let overlay = os::verify_linux_storage(false, true, access);
+        if access == Access::Ancestor {
+            overlay.unwrap();
+        } else {
+            let error = overlay.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            let failure = preparation_failure(error);
+            assert_eq!(failure.code, "provider_error");
+            assert_eq!(failure.message, OVERLAY_STORAGE_MESSAGE);
+            assert!(failure.message.contains("mount a tmpfs for TMPDIR"));
+            assert!(failure.message.contains("set TMPDIR to a native"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn overlay_refusal_survives_failed_candidates_but_allows_native_fallback() {
+    let fixture = Fixture::new();
+    let overlay = fixture.base("overlay");
+    let native = fixture.base("native");
+    let overlay_id = os::identity(&os::open_root(&overlay).unwrap(), Kind::Directory).unwrap();
+    let mount = |directory: &File, access| {
+        if os::identity(directory, Kind::Directory)? == overlay_id {
+            os::verify_linux_storage(false, true, access)
+        } else {
+            os::verify_mount(directory, access)
+        }
+    };
+    let missing = fixture.root.path().join("missing");
+    let error = SchemaFile::prepare(
+        [overlay.clone(), missing],
+        &fixture.workspace,
+        |_| panic!("wrote on OverlayFS"),
+        Hooks {
+            mount: &mount,
+            before_directory: &|_| panic!("created on OverlayFS"),
+            ..Hooks::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(preparation_failure(error).message, OVERLAY_STORAGE_MESSAGE);
+    assert_eq!(fs::read_dir(&overlay).unwrap().count(), 0);
+
+    let schema = SchemaFile::prepare(
+        [overlay.clone(), native.clone()],
+        &fixture.workspace,
+        |file| file.write_all(SCHEMA),
+        Hooks {
+            mount: &mount,
+            ..Hooks::default()
+        },
+    )
+    .unwrap();
+    assert_base(schema.path_for_launch().unwrap().parent().unwrap(), &native);
+    drop(schema);
+    assert_eq!(fs::read_dir(overlay).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(native).unwrap().count(), 0);
+}
+
+#[test]
+fn linux_real_overlay_base_refuses_without_residue() {
+    #[cfg(not(target_os = "linux"))]
+    eprintln!("Skipping real OverlayFS storage test: requires Linux.");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let base = std::env::var_os("AGENT_SUBPROCESS_OVERLAY_TEST_BASE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let handle = os::open_root(&base).unwrap();
+        // SAFETY: the live descriptor and initialized output buffer are valid.
+        let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstatfs(handle.as_raw_fd(), &mut info) }, 0);
+        if info.f_type != libc::OVERLAYFS_SUPER_MAGIC {
+            assert!(
+                std::env::var_os("AGENT_SUBPROCESS_OVERLAY_TEST_BASE").is_none(),
+                "explicit test base must be on OverlayFS"
+            );
+            eprintln!(
+                "Skipping real OverlayFS storage test: /tmp is not OverlayFS; set AGENT_SUBPROCESS_OVERLAY_TEST_BASE to an OverlayFS directory."
+            );
+            return;
+        }
+        let root = TemporaryDirectory::new_in([base], false).unwrap();
+        let workspace = root.path().join("workspace");
+        Namespace::new()
+            .unwrap()
+            .create_directory(&workspace)
+            .unwrap();
+        let failure = SchemaFile::new_in([root.path().to_owned()], &workspace, SCHEMA)
+            .err()
+            .unwrap();
+        assert_eq!(failure.code, "provider_error");
+        assert_eq!(failure.message, OVERLAY_STORAGE_MESSAGE);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn search_only_ancestor_allows_preparation_and_cleanup() {
     // SAFETY: geteuid has no preconditions. Root can list directories without read bits.
     if unsafe { libc::geteuid() } == 0 {
