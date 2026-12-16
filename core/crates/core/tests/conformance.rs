@@ -28,6 +28,8 @@ mod codex_session;
 mod common;
 #[path = "conformance/fixture_allocation.rs"]
 mod fixture_allocation;
+#[path = "conformance/policy_assertions.rs"]
+mod policy_assertions;
 #[path = "conformance/run_producer_barrier.rs"]
 mod run_producer_barrier;
 

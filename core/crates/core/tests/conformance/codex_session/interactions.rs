@@ -1,3 +1,4 @@
+use super::super::policy_assertions::{self, Settlement};
 use super::*;
 
 #[path = "fidelity.rs"]
@@ -1582,38 +1583,26 @@ fn policy_native_scope_has_no_grants_or_effects() {
             before.push(completed());
             let mut core = policy_turn(&work, policy, before);
             let card = event(&core, "approval_request");
-            assert_eq!(
-                card["data"]["decisions"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("accept")),
-                scope == "single" && policy == "auto_approve"
+            policy_assertions::choice(
+                &card,
+                "accept",
+                scope == "single" && policy == "auto_approve",
             );
             reply(&mut core, &card, "decision", decision, None);
-            let (mut receipts, mut resolutions, mut ended) = (0, 0, false);
+            let mut settled = Settlement::default();
             read_until(&core, |frame| {
-                if frame["kind"] == "command_result" && frame["data"]["command_id"] == "decision" {
-                    receipts += 1;
-                    assert!(frame["data"]["error"].is_null());
-                }
-                if frame["kind"] == "approval_resolved" {
-                    resolutions += 1;
-                    assert_eq!(frame["data"]["request_id"], card["data"]["request_id"]);
-                }
-                ended |= frame["kind"] == "turn_finished";
-                receipts > 0 && resolutions > 0 && ended
+                settled.observe(frame, &card, "decision", Some(decision), false, &[&card]);
+                settled.complete()
             });
-            assert_eq!((receipts, resolutions), (1, 1));
+            settled.assert_once();
             work.wait("native-settled");
             close(core);
             assert_eq!(work.root.path.join("effect").exists(), decision == "accept");
-            let writes: Vec<_> = work
-                .records()
-                .into_iter()
-                .filter(|x| x["received"]["id"] == 0 && x["received"].get("result").is_some())
-                .collect();
-            assert_eq!(writes.len(), 1);
-            assert_eq!(writes[0]["received"]["result"]["decision"], decision);
+            policy_assertions::native_reply(
+                &work.records(),
+                |x| x["id"] == 0 && x.get("result").is_some(),
+                json!({"id":0,"result":{"decision":decision}}),
+            );
         }
     }
 }
