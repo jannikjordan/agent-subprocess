@@ -1458,12 +1458,15 @@ impl Case<'_> {
 
     fn inventory(&self) -> Outcome {
         let request = &self.case["request"];
-        let frame = json!({
+        let mut frame = json!({
             "type": "list_providers",
             "include_usage": request.get("include_usage").unwrap_or(&json!(false)),
             "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(inventory_deadline())),
             "executables": self.executables(),
         });
+        if let Some(operation) = request.get("operation") {
+            frame["operation"] = operation.clone();
+        }
         let mut core = self.start_core();
         core.send(&frame);
         let limit = Duration::from_secs_f64(frame["deadline_seconds"].as_f64().unwrap()) + GIVE_UP;

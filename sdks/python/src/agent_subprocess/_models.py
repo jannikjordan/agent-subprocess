@@ -232,7 +232,7 @@ class RateLimitWindow:
 
 @dataclass(frozen=True, slots=True)
 class FeatureStatus:
-    """Static eligibility for one run feature, independent of installed CLI checks."""
+    """Eligibility for one feature, with remaining launch checks listed separately."""
 
     name: str
     available: bool
@@ -257,18 +257,32 @@ class ProviderInfo:
     error: RunError | None = None
     features: tuple[str, ...] = ()
 
+    _hello_features: tuple[str, ...] = field(default=(), repr=False, compare=False, init=False)
+    _feature_checks: tuple = field(default=(), repr=False, compare=False, init=False)
+    _requested_operation: str | None = field(default=None, repr=False, compare=False, init=False)
+
+    __setstate__ = _restore_slots
+
     def feature_status(
-        self, *, permissions: Permission = "prompt_only", session: SessionMode = "ephemeral",
+        self, *, permissions: Permission | Literal["user_cli"] = "prompt_only", session: SessionMode | None = None,
         resume: bool = False, selected: tuple[str, ...] = (),
+        operation: Literal["run", "interactive"] | None = None, approval_mode: str = "ask",
     ) -> tuple[FeatureStatus, ...]:
-        """Check schema, report and delta eligibility from packaged rules, without launching a process.
+        """Check feature eligibility without launching a process.
 
-        Each feature is checked together with `selected`. Availability describes
-        this build's static rules, not installation, authentication or runtime
-        success. Those checks remain deferred to the core when the run starts.
+        Omit operation for the legacy static schema, report and delta rules.
+        Explicit run or interactive queries use this inventory's worker and
+        candidate facts. Interactive defaults to user_cli, persistent and ask. Each feature
+        is checked together with selected. Availability means eligible to
+        request, with deferred_checks still required at launch. Workspace trust
+        is a launch prerequisite and is never authorized by discovery.
         """
-        from ._run_rules import FEATURES, RunMode, host_os, refusal, selection
+        from ._run_rules import FEATURES, RunMode, host_os, refusal, selection, operation_status
 
+        if operation is not None:
+            return operation_status(self, operation, permissions, session, resume, selected, approval_mode)
+
+        session = "ephemeral" if session is None else session
         if type(resume) is not bool:
             raise ValueError("resume must be a boolean.")
         failed = selection(permissions, session, "00000000-0000-0000-0000-000000000000" if resume else None)

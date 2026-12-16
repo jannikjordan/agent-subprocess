@@ -66,6 +66,7 @@ pub struct RunFrame {
 /// A validated `list_providers` frame.
 #[derive(Debug)]
 pub struct InventoryFrame {
+    pub operation: Option<String>,
     pub include_usage: bool,
     pub deadline_seconds: f64,
     pub codex: Option<Vec<String>>,
@@ -315,7 +316,15 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             ),
             Some(_) => return Err(()),
         };
+        let operation = match frame.get("operation") {
+            None => None,
+            Some(Value::String(value)) if matches!(value.as_str(), "run" | "interactive") => {
+                Some(value.clone())
+            }
+            _ => return Err(()),
+        };
         Ok(InventoryFrame {
+            operation,
             include_usage,
             deadline_seconds,
             codex,
@@ -610,6 +619,7 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
 const INVENTORY: &[Field] = &[
     plain("type"),
     plain("include_usage"),
+    plain("operation"),
     plain("deadline_seconds"),
     Field {
         name: "executables",

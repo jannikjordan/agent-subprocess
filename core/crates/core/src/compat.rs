@@ -157,7 +157,11 @@ fn inventory_version(provider: Provider, output: &[u8]) -> Option<&str> {
         .map(|_| line)
 }
 
-fn meets_ephemeral_minimum(provider: Provider, output: &[u8], minimum: [u32; 3]) -> bool {
+pub(crate) fn meets_ephemeral_minimum(
+    provider: Provider,
+    output: &[u8],
+    minimum: [u32; 3],
+) -> bool {
     let line = output
         .strip_suffix(b"\r\n")
         .or_else(|| output.strip_suffix(b"\n"))
@@ -176,6 +180,12 @@ fn minimum_ephemeral_version(provider: Provider) -> [u32; 3] {
         Provider::Claude => [2, 1, 346],
         Provider::Codex => [0, 177, 4],
     }
+}
+
+/// The minimum advertised by operation-aware inventory.
+pub(crate) fn ephemeral_minimum(provider: Provider) -> String {
+    let [a, b, c] = minimum_ephemeral_version(provider);
+    format!("{a}.{b}.{c}")
 }
 
 /// Report only parsed stable versions; other banners stay private.
@@ -219,7 +229,10 @@ type HelpProbe = Arc<OnceCell<Option<Help>>>;
 
 /// Scoped to one operation. Searches reuse successful help probes by argv and scope.
 #[derive(Clone, Default)]
-pub(crate) struct HelpCache(Arc<Mutex<HashMap<HelpKey, HelpProbe>>>);
+pub(crate) struct HelpCache(
+    Arc<Mutex<HashMap<HelpKey, HelpProbe>>>,
+    Arc<Mutex<HashMap<Vec<OsString>, Arc<OnceCell<Vec<u8>>>>>>,
+);
 
 impl HelpCache {
     fn probe(&self, argv: &[OsString], scope: &[String]) -> HelpProbe {
@@ -313,13 +326,43 @@ impl<'a> Installation<'a> {
         }))
     }
 
+    /// Reserve both cleanup grace periods plus one grace period for the reply.
+    pub(crate) fn limit_discovery_budget(&mut self) {
+        let reserve = crate::process::GRACE * 3;
+        self.deadline = self.deadline.checked_sub(reserve).unwrap_or(self.deadline);
+    }
+
     /// The version metadata, or None when the probe does not deliver it.
     pub async fn read_version(&self) -> Result<Option<String>> {
         let output = self.probe_version().await?;
         Ok(inventory_version(self.provider, &output).map(str::to_owned))
     }
 
+    /// Bind inventory metadata and the session floor to the same version reply.
+    pub(crate) async fn session_version_facts(&self) -> Result<(Option<String>, Option<Failure>)> {
+        let output = self.probe_version().await?;
+        Ok((
+            inventory_version(self.provider, &output).map(str::to_owned),
+            ephemeral_version_failure(self.provider, &output),
+        ))
+    }
+
     async fn probe_version(&self) -> Result<Vec<u8>> {
+        let probe = Arc::clone(
+            self.help
+                .1
+                .lock()
+                .unwrap()
+                .entry(self.argv.clone())
+                .or_default(),
+        );
+        probe
+            .get_or_try_init(|| self.read_version_output())
+            .await
+            .cloned()
+    }
+
+    async fn read_version_output(&self) -> Result<Vec<u8>> {
         let args = ["--version".to_owned()];
         let deadline = self.deadline.min(Instant::now() + VERSION_TIME);
         let probe = self.capture(&args, MAX_VERSION_BYTES, deadline).await;

@@ -3,6 +3,7 @@
 
 use super::{Feature, Rule, Route};
 
+pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = &["set_mode", "set_title"];
 pub(super) const PROVIDER_LABELS: &[(&str, &str)] = &[("claude", "Claude"), ("codex", "Codex")];
 pub(super) const OS_LABELS: &[(&str, &str)] = &[("darwin", "macOS"), ("linux", "Linux"), ("win32", "Windows")];
 pub(super) const PERMISSIONS_LABELS: &[(&str, &str)] = &[("prompt_only", "prompt_only"), ("workspace_read", "workspace_read")];

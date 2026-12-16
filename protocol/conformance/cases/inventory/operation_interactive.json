@@ -1,0 +1,9 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Explicit interactive discovery reuses both help surfaces and the single base-candidate version reply.",
+  "requires": ["interactive"],
+  "operation": "list_providers",
+  "request": {"include_usage": false, "deadline_seconds": 15, "operation": "interactive"},
+  "fake": {"codex": {"version": "codex-cli 0.171.0", "help": {"omit": ["--output-schema"]}, "account": {"result": {"account": {"type": "chatgpt", "planType": "prolite", "email": "private-user@example.com"}, "requiresOpenaiAuth": true}}}, "claude": {"version": "2.1.330 (Claude Code)", "account": {"result": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max", "email": "private-user@example.com"}}}},
+  "expect": {"providers": [{"provider": "codex", "executable": "fake", "version": "codex-cli 0.171.0", "compatible": true, "features": ["interactive", "interactive_auto_review", "interactive_full_access"], "auth_status": "signed_in", "plan": "prolite", "limits": [], "usage_status": "not_requested", "error": null}, {"provider": "claude", "executable": "fake", "version": "2.1.330 (Claude Code)", "compatible": true, "auth_status": "signed_in", "plan": "max", "limits": [], "usage_status": "not_requested", "error": null}], "redacted": ["private-user"], "observed": {"codex": {"invocations": ["help", "help", "account", "version"], "usage_requested": false, "control_eof": true}, "claude": {"invocations": ["help", "help", "account", "version"]}}}
+}

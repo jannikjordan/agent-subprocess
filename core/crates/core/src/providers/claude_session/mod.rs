@@ -66,11 +66,16 @@ pub(crate) fn supported(provider: Provider) -> bool {
 
 /// Visible options for open and reopen, shared by inventory and launch.
 pub(crate) fn requirements() -> Launch {
+    requirements_for(false, false)
+}
+
+/// Derive capability requirements from the same builder as the real launch.
+pub(crate) fn requirements_for(ephemeral: bool, title: bool) -> Launch {
     let selection = ModelSelection {
         model: Some(String::new()),
         effort: Some(String::new()),
     };
-    launch("ask", &selection, Some(""), None, false)
+    launch("ask", &selection, Some(""), title.then_some(""), ephemeral)
 }
 
 fn launch(
@@ -130,13 +135,7 @@ pub(crate) async fn prepare(
     {
         return Err(invalid_title());
     }
-    let mut requirements = requirements();
-    if request.ephemeral {
-        requirements.args.push("--no-session-persistence".into());
-    }
-    if request.title.is_some() {
-        requirements.args.push("--name".into());
-    }
+    let requirements = requirements_for(request.ephemeral, request.title.is_some());
     let installation = find_installation(
         Provider::Claude,
         platform,
