@@ -38,6 +38,7 @@ impl Case {
             home: self.home.clone(),
             adapter: self.adapter.clone(),
             workspace_trusted: true,
+            managed: Default::default(),
             environment: crate::auth::configured_environment(
                 &[
                     ("HOME".into(), self.home.clone().into_os_string()),
@@ -731,5 +732,163 @@ async fn approvals_and_saturation_are_processed_while_native_child_is_alive() {
             if count == 2 { "succeeded" } else { "failed" }
         );
         assert!(case.root.path().join("cleanup-started").exists());
+    }
+}
+
+mod claude_configured {
+    use super::*;
+    const ID: &str = "00000000-0000-4000-8000-000000000c1a";
+    fn identity() -> Value {
+        json!({"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"})
+    }
+    fn setup(caller: Option<&str>, managed: Option<Value>) -> (Case, RunFrame, Fixture) {
+        let case = Case::new(vec![]);
+        fs::create_dir(case.home.join(".claude")).unwrap();
+        let mut fixture = case.fixture();
+        fixture.adapter = PathBuf::new();
+        let policy = case.home.join("managed.json");
+        if let Some(managed) = managed {
+            fs::write(&policy, managed.to_string()).unwrap();
+        }
+        fixture.managed = crate::providers::claude_session::configured::Sources(Some(vec![policy]));
+        let mut request = case.request();
+        request.selection.model = caller.map(str::to_owned);
+        let model = "managed-model";
+        let init = json!({"type":"system","subtype":"init","permissionMode":"manual","cwd":case.cwd,
+            "session_id":ID,"model":model,"tools":[],"mcp_servers":[],"account":identity()});
+        let script = json!([
+            {"expect":{"type":"control_request","request_id":"initialize"}},
+            {"send":{"type":"control_response","response":{"request_id":"initialize","subtype":"success",
+                "response":{"current_permission_mode":"manual","account":identity(),"model":model}}}},
+            {"send":init},
+            {"expect":{"type":"user"}},
+            {"send":{"type":"assistant","session_id":ID,"message":{"role":"assistant","model":model,
+                "content":[{"type":"text","text":"Answer"}]}}},
+            {"send":{"type":"result","session_id":ID,"subtype":"success","is_error":false,"uuid":"result"}}
+        ]);
+        fs::write(case.root.path().join("native.json"), json!({
+            "version":"2.1.348 (Claude Code)", "observe":"native-observed.jsonl",
+            "record_env":["HOME","CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"],
+            "account":{"result":{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}},
+            "session":{"script":script}
+        }).to_string()).unwrap();
+        (case, request, fixture)
+    }
+    fn records(case: &Case) -> Vec<Value> {
+        fs::read_to_string(case.root.path().join("native-observed.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+    fn edit(case: &Case, update: impl FnOnce(&mut Value)) {
+        let path = case.root.path().join("native.json");
+        let mut value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        update(&mut value);
+        fs::write(path, value.to_string()).unwrap();
+    }
+    #[tokio::test]
+    async fn uc_managed_model_omits_flag_even_when_equal() {
+        for caller in [None, Some("managed-model")] {
+            let (case, request, fixture) = setup(caller, Some(json!({"model":"managed-model"})));
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+            let records = records(&case);
+            let runs: Vec<_> = records
+                .iter()
+                .filter(|r| {
+                    r["argv"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == "--print"))
+                })
+                .collect();
+            assert_eq!(runs.len(), 1);
+            let argv = runs[0]["argv"].as_array().unwrap();
+            assert!(
+                !argv
+                    .iter()
+                    .any(|a| a == "--model" || a == "--safe-mode" || a == "--restricted")
+            );
+            assert!(argv.iter().any(|a| a == "--no-session-persistence"));
+            for record in records.iter().filter(|r| r.get("argv").is_some()) {
+                assert_eq!(
+                    record["env"]["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"],
+                    Value::Null
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn uc_model_conflict_and_unresolved_have_zero_exec() {
+        for (model, policy, message) in [
+            (
+                Some("other"),
+                Some(json!({"model":"managed-model"})),
+                "Claude user configuration selects an administrator-managed model that conflicts with model. Omit model or request the same verified managed model; no CLI was launched.",
+            ),
+            (
+                None,
+                Some(json!({"modelOverrides":{}})),
+                "Claude user configuration could not establish the administrator-managed model before launch. Use a worker that can resolve the applicable managed policy; no CLI was launched.",
+            ),
+        ] {
+            let (case, request, fixture) = setup(model, policy);
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(
+                result["result"]["error"]["code"], "unsupported_setting",
+                "{result}"
+            );
+            assert_eq!(result["result"]["error"]["message"], message);
+            assert!(records(&case).is_empty());
+        }
+    }
+    #[tokio::test]
+    async fn uc_explicit_model_without_managed_selection_preserves_flag() {
+        let (case, request, fixture) = setup(Some("managed-model"), None);
+        let (result, _) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert!(
+            records(&case)
+                .iter()
+                .any(|r| r["argv"].as_array().is_some_and(|a| a
+                    .windows(2)
+                    .any(|p| p == [json!("--model"), json!("managed-model")])))
+        );
+    }
+    #[tokio::test]
+    async fn uc_startup_failures_settle_once() {
+        for failure in ["account", "mode", "model", "tools", "cwd", "init"] {
+            let (case, request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            edit(&case, |v| {
+                let script = v["session"]["script"].as_array_mut().unwrap();
+                match failure {
+                    "account" => {
+                        script[1]["send"]["response"]["response"]["account"]["authMethod"] =
+                            json!("api_key")
+                    }
+                    "mode" => {
+                        script[1]["send"]["response"]["response"]["current_permission_mode"] =
+                            json!("auto")
+                    }
+                    "model" => script[1]["send"]["response"]["response"]["model"] = json!("other"),
+                    "tools" => script[2]["send"]["tools"] = Value::Null,
+                    "cwd" => script[2]["send"]["cwd"] = json!("different"),
+                    "init" => script[1]["send"]["response"]["request_id"] = json!("wrong"),
+                    _ => unreachable!(),
+                }
+                script.truncate(3);
+                script.push(json!({"expect_eof":true}));
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(result["result"]["status"], "failed", "{failure}: {result}");
+            if matches!(failure, "account" | "mode" | "model" | "init") {
+                assert!(
+                    !records(&case)
+                        .iter()
+                        .any(|r| r["received"]["type"] == "user"),
+                    "{failure}"
+                );
+            }
+        }
     }
 }

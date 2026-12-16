@@ -588,7 +588,19 @@ async fn check_claude(
         status.extend_from_slice(record);
         Ok(Reply::Nothing)
     };
-    let status_command = command(argv, claude_status_launch().argv());
+    #[cfg(test)]
+    let status_launch = if crate::session::one_turn::claude_policy().is_some() {
+        {
+            let mut launch = claude_status_launch();
+            launch.globals.clear();
+            launch
+        }
+    } else {
+        claude_status_launch()
+    };
+    #[cfg(not(test))]
+    let status_launch = claude_status_launch();
+    let status_command = command(argv, status_launch.argv());
     let invocation = Invocation {
         argv: &status_command,
         cwd,
@@ -713,4 +725,22 @@ pub(crate) fn configured_environment(
             .collect();
     environment.remove(std::ffi::OsStr::new("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"));
     Ok(environment)
+}
+
+/// Verify redacted configured same-process evidence without exposing account identifiers.
+#[cfg(test)]
+pub(crate) fn configured_claude_identity(data: &Value) -> Result<()> {
+    if !data.is_object() || data["authMethod"].is_null() || data["apiProvider"].is_null() {
+        return Err(unverified().into());
+    }
+    if data["authMethod"] != "claude.ai" || data["apiProvider"] != "firstParty" {
+        return Err(subscription_required().into());
+    }
+    if !data["subscriptionType"]
+        .as_str()
+        .is_some_and(|p| plan_supported(p, &CLAUDE_PLANS))
+    {
+        return Err(unverified().into());
+    }
+    Ok(())
 }

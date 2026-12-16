@@ -153,7 +153,7 @@ impl<'de> Visitor<'de> for Node<'_> {
 }
 
 /// Parse bounded JSON with duplicate decoded keys rejected at every depth.
-fn parse(bytes: &[u8]) -> Result<Map<String, Value>> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<Map<String, Value>> {
     let bad = || refusal(Provider::Claude, Refusal::Unsafe);
     if bytes.len() > MAX_FILE {
         return Err(bad());
