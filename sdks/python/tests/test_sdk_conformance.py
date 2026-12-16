@@ -63,6 +63,9 @@ EPSILON = RUNNER["epsilon_seconds"]
 REAP_BOUND = RUNNER["reap_bound_seconds"]
 # How long a core or holder may take to exit once the runner released it.
 CLOSE_BOUND = RUNNER["close_bound_seconds"]
+# The fake core logs each request byte it reads with an atomic rewrite of its observation log (quadratic
+# in the log, and scanned by antivirus on Windows): a fixture run needs about 6 s there, under 1 s on POSIX.
+FIXTURE_RUN_BOUND = REAP_BOUND
 # How long a public worker process may take to start serving.
 WORKER_START_BOUND = 30.0
 # What a killed core reports: SIGKILL on POSIX, TerminateProcess(1) on Windows.
@@ -1294,7 +1297,7 @@ class PublicFixtureTest(_PublicRunCase):
                         self.reserved = False
                 super()._send("held", pid)
 
-        _, _, result = await self.run_public(self.request(), self.SCENARIO, {}, 5.0, worker_type=WrongPid, hold_bound=0.5)
+        _, _, result = await self.run_public(self.request(), self.SCENARIO, {}, FIXTURE_RUN_BOUND, worker_type=WrongPid, hold_bound=0.5)
         self.assert_failed_launch(result)
         self.assertTrue(self.worker.cores, "no core was launched")
         self.assertTrue(await wait_until(lambda: not self.worker.core_alive(), CLOSE_BOUND), "the core outlived its launch")
@@ -1314,7 +1317,7 @@ class PublicFixtureTest(_PublicRunCase):
                 self.refused_at = time.monotonic()
                 raise ProcessLookupError(errno.ESRCH, "No such process")
 
-        _, _, result = await self.run_public(self.request(), self.SCENARIO, {}, 5.0, worker_type=Refusing)
+        _, _, result = await self.run_public(self.request(), self.SCENARIO, {}, FIXTURE_RUN_BOUND, worker_type=Refusing)
         self.assert_failed_launch(result)
         self.assertIsNotNone(self.worker.refused_at, "no core was reported")
         self.assertLess(time.monotonic() - self.worker.refused_at, _public_worker.HOLD_BOUND, "the launch waited for its bound")
@@ -1364,7 +1367,7 @@ class PublicFixtureTest(_PublicRunCase):
 
         try:
             await self.run_public(
-                self.request(), self.SCENARIO, {}, 5.0, fault="slow_reap", worker_type=RefusingThenLost
+                self.request(), self.SCENARIO, {}, FIXTURE_RUN_BOUND, fault="slow_reap", worker_type=RefusingThenLost
             )
         except AssertionError:
             pass  # the worker ended before it reported the failed launch; either order is fine
@@ -1397,7 +1400,7 @@ class PublicFixtureTest(_PublicRunCase):
                 checked.set()
                 return alive
 
-        await self.run_public(self.request(), self.SCENARIO, {}, 5.0, worker_type=LateReport)
+        await self.run_public(self.request(), self.SCENARIO, {}, FIXTURE_RUN_BOUND, worker_type=LateReport)
         problems, error = await self.worker.end(1.0)
         self.assertEqual(problems, ["the worker's reports never ended"])
         self.assertIsNone(error)
@@ -1590,7 +1593,7 @@ class PublicFixtureTest(_PublicRunCase):
         self.worker._ended = [], None  # reported above; the registered teardown passes
 
     async def test_teardown_probes_the_os_refuses_still_close_everything(self):
-        await self.run_public(self.request(), self.SCENARIO, {}, 5.0)
+        await self.run_public(self.request(), self.SCENARIO, {}, FIXTURE_RUN_BOUND)
         worker, core = self.worker, self.worker.cores[0]
         probe_failure, check_failure = OSError(errno.EIO, "probe failed"), ValueError("handle is closed")
         alive, exited = worker.alive, core.exited
@@ -1651,7 +1654,7 @@ class PublicFixtureTest(_PublicRunCase):
     async def test_a_worker_whose_start_fails_is_still_torn_down(self):
         with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
             with self.assertRaises(RuntimeError):
-                await self.run_public(self.request(), self.SCENARIO, {}, 5.0)
+                await self.run_public(self.request(), self.SCENARIO, {}, FIXTURE_RUN_BOUND)
         self.assertFalse(self.worker.alive(), "the worker started without its reader")
         problems, error = await self.worker.end(CLOSE_BOUND)
         self.assertEqual(problems, [])

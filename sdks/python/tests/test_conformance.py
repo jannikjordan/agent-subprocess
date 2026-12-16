@@ -34,7 +34,7 @@ from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, miss
 from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
 from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
-from _scenarios import install_fake, install_sidecar, read_observations, with_run_id
+from _scenarios import install_fake, install_sidecar, read_observations, scratch_directory, with_run_id
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
 from agent_subprocess import (
     Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
@@ -517,8 +517,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
 
     async def test_exact_run_preserves_wire_and_result(self):
         for expected in (PAYLOAD, MUTATED):
-            with self.subTest(expected=expected), tempfile.TemporaryDirectory(dir=self.root) as directory:
-                root = Path(directory)
+            with self.subTest(expected=expected), scratch_directory(self.root) as root:
                 binary = root / ("fake-core.exe" if os.name == "nt" else "fake-core")
                 case = exact_run_case(expected)
                 scenario = with_run_id(case["core"]["scenario"], "fixture-run")

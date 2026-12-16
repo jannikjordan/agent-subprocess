@@ -4,7 +4,9 @@ import asyncio
 import json
 import shutil
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TextIO
 
@@ -38,6 +40,30 @@ def install_sidecar(fake: Path, binary: Path, scenario: dict, observe: str) -> N
     """Copy the fake to `binary`, where it reads the sidecar scenario next to it."""
     shutil.copy2(fake, binary)
     write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, observe)
+
+
+@contextmanager
+def scratch_directory(parent: Path, release_seconds: float = 5.0):
+    """A temporary directory under `parent` that holds a copied executable.
+
+    The SDK reports a run before the OS lets go of the core's image, and
+    Windows refuses to delete a running image (WinError 5) until the exiting
+    process is gone: about 0.1 s on a slow disk. The removal therefore
+    retries for `release_seconds` instead of racing that exit.
+    """
+    directory = Path(tempfile.mkdtemp(dir=parent))
+    try:
+        yield directory
+    finally:
+        give_up = time.monotonic() + release_seconds
+        while True:
+            try:
+                shutil.rmtree(directory)
+                break
+            except PermissionError:
+                if time.monotonic() > give_up:
+                    raise
+                time.sleep(0.05)
 
 
 def _open_windows_observation_fd(path: str, flags: int) -> int:
