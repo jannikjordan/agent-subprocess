@@ -646,15 +646,21 @@ async fn configured_codex_requires_existing_unchanged_native_trust() {
         }
         steps.push(json!({"expect_eof":true}));
         codex.script(steps);
-        let (result, _) = codex.run().await;
+        let frames = wire_run_mode(
+            &codex.case,
+            codex.request(),
+            codex.case.fixture(),
+            false,
+            false,
+            Some("unsupported_setting"),
+        )
+        .await;
+        let result = frames.last().unwrap();
         assert_eq!(
             result["result"]["error"]["message"], message,
             "{name}: {result}"
         );
-        assert_eq!(
-            result["result"]["error"]["reason"], "workspace_untrusted",
-            "{name}"
-        );
+        assert_eq!(result["result"]["error"].get("reason"), None, "{name}");
         assert!(
             !codex.methods().contains(&"turn/start".to_owned()),
             "{name}"
@@ -787,7 +793,7 @@ async fn configured_codex_accepts_only_a_successful_consistent_completion() {
         (
             "interrupted",
             vec![final_item.clone(), completed("interrupted")],
-            "failed",
+            "cancelled",
         ),
         (
             "invalid status",
@@ -901,20 +907,33 @@ async fn configured_codex_refuses_requests_outside_command_and_file_approvals() 
 fn command_request(cwd: &str) -> Value {
     json!({"send":{"id":"srv-1","method":"item/commandExecution/requestApproval","params":{
         "threadId":ID,"turnId":TURN,"itemId":"cmd-1","command":"echo synthetic","cwd":cwd,
-        "environmentId":"local","availableDecisions":["accept","acceptForSession","decline"],
+        "kind":"command","startedAtMs":0,"environmentId":null,
+        "reason":"Write requires escalation from read-only sandbox",
+        "approvalId":null,"commandActions":[],"proposedExecpolicyAmendment":null,
+        "proposedNetworkPolicyAmendments":null,"networkApprovalContext":null,
     }}})
 }
 
 #[tokio::test]
 async fn configured_codex_forwards_a_command_approval_and_writes_the_manual_reply() {
-    let codex = Codex::new();
-    let mut traffic = vec![
-        command_request(&codex.cwd()),
-        json!({"expect":{"id":"srv-1","result":{"decision":"accept"}},"exact":true}),
-    ];
-    traffic.extend(answer("Answer"));
-    codex.script(codex.turn(traffic));
-    let (result, events) = codex
+    for decision in ["accept", "decline", "cancel"] {
+        let codex = Codex::new();
+        let mut traffic = vec![
+            command_request(&codex.cwd()),
+            json!({"expect":{"id":"srv-1","result":{"decision":decision}},"exact":true}),
+        ];
+        if decision == "cancel" {
+            traffic.push(completed("interrupted"));
+            traffic.push(json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},"exact":true}));
+            traffic.push(json!({"send":{"id":9,"result":{}}}));
+        } else {
+            if decision == "accept" {
+                traffic.push(json!({"touch":"approved-write.txt"}));
+            }
+            traffic.extend(answer("Answer"));
+        }
+        codex.script(codex.turn(traffic));
+        let (result, events) = codex
         .case
         .run_controlled(codex.request(), codex.case.fixture(), vec![], |writer, _, inbound| async move {
             let card = tokio::time::timeout(_BUDGET, async {
@@ -932,25 +951,44 @@ async fn configured_codex_forwards_a_command_approval_and_writes_the_manual_repl
             // Lasting grants are removed from configured cards.
             let decisions = card["data"]["decisions"].as_array().unwrap();
             assert!(decisions.contains(&json!("accept")), "{card}");
+            assert!(decisions.contains(&json!("decline")), "{card}");
+            assert!(decisions.contains(&json!("cancel")), "{card}");
             assert!(!decisions.contains(&json!("accept_for_session")), "{card}");
-            let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"accept"});
+            let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":decision});
             inbound
                 .try_send(Inbound::Command("configured-prompt".into(), reply.as_object().unwrap().clone()))
                 .unwrap();
         })
         .await;
-    assert_eq!(result["result"]["status"], "succeeded", "{result}");
-    codex.assert_no_failed_assertions();
-    assert!(
-        events.iter().any(
-            |e| e["kind"] == "command_result" && e["data"]["command_id"] == "configured-prompt"
-        ),
-        "caller IDs must receive receipts: {events:?}"
-    );
-    assert!(
-        events.iter().any(|e| e["kind"] == "approval_resolved"),
-        "{events:?}"
-    );
+        assert_eq!(
+            result["result"]["status"],
+            if decision == "cancel" {
+                "cancelled"
+            } else {
+                "succeeded"
+            },
+            "{result} {:?} {events:?}",
+            codex.records()
+        );
+        assert_eq!(
+            codex.case.root.path().join("approved-write.txt").exists(),
+            decision == "accept"
+        );
+        codex.assert_no_failed_assertions();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "command_result"
+                    && e["data"]["command_id"] == "configured-prompt"),
+            "caller IDs must receive receipts: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["kind"] == "approval_resolved" && e["data"]["decision"] == decision),
+            "{events:?}"
+        );
+    }
 }
 
 #[tokio::test]

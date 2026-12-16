@@ -36,6 +36,7 @@ struct State {
     model: Option<String>,
     bytes: usize,
     completed: bool,
+    interrupted: bool,
     failure: Option<Failure>,
     environment: crate::platform::Environment,
     policy: Option<crate::providers::claude_session::configured::Policy>,
@@ -54,6 +55,7 @@ impl State {
             model: None,
             bytes: 0,
             completed: false,
+            interrupted: false,
             failure: None,
             policy: None,
             environment: crate::platform::Environment::default(),
@@ -184,6 +186,7 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
             }
             Some("turn_finished") => {
                 state.completed = frame["data"]["outcome"] == "completed";
+                state.interrupted = frame["data"]["outcome"] == "interrupted";
             }
             Some("approval_request" | "approval_resolved") => {
                 // Reuse the session writer's protected permits and A1 receipts.
@@ -195,10 +198,11 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
     })
 }
 
-/// Keep the native scope verdict and remove grants lasting beyond this turn.
+/// Keep manual choices for complete previews and remove grants lasting beyond this turn.
 pub(super) fn restrict_request(request: &mut approval::Request) {
     let action = &request.preview["action"];
-    let refusal_only = request.preview["_automatic_scope"] == false
+    // Automatic policies enforce their stricter scope separately from manual consent.
+    let refusal_only = request.preview["preview_complete"] != true
         || request.preview["kind"] == "plan_exit"
         || !action["grant_root"].is_null()
         || !action["network"].is_null();
@@ -520,14 +524,16 @@ pub(crate) async fn run(
                 Some(cancelled())
             } else {
                 execution.err().or_else(|| state.failure.take()).or_else(|| {
-                    (!state.completed || state.text.trim().is_empty()).then(|| Failure::protocol("The CLI ended without a usable completed answer."))
+                    if state.interrupted { Some(cancelled()) } else {
+                        (!state.completed || state.text.trim().is_empty()).then(|| Failure::protocol("The CLI ended without a usable completed answer."))
+                    }
                 })
             };
             RunResult {
                 run_id: request.run_id, provider: request.provider.name(),
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
                 text: failure.is_none().then(|| std::mem::take(&mut state.text)),
-                error: failure.map(|f| f.to_json()), native_session_id: None,
+                error: failure.map(|f| json!({"code":f.code,"message":f.message})), native_session_id: None,
                 actual_model: state.model.take(), usage: None, structured_output: None,
             }
         })

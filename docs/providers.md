@@ -706,7 +706,11 @@ for each provider.
 
 Configured one-shot runs remain unavailable to users. The private adapter tests
 use auth status for subscription and first-party account checks, followed by a
-correlated initialize response and `system/init` before sending the prompt.
+correlated initialize response before sending the prompt. Claude emits
+`system/init` after the first user frame. The core withholds answer deltas,
+snapshots, tool cards and results until init and writer verification pass.
+A mismatch interrupts the native turn and fails before publishing its answers.
+The existing control deadline bounds this wait; early init remains supported.
 The init must report the expected model, workspace, manual mode, session ID,
 tool and MCP arrays, and `apiKeySource="none"`. Missing or contradictory startup
 data refuses the run. The same checks apply to later init and mode reports.

@@ -173,12 +173,13 @@ fn command_preview(params: &Value, scope_visible: bool) -> (Value, Value, bool) 
     let offered = params.get("availableDecisions");
     if let Some(action) = action {
         let decisions = match offered {
-            // Legacy defaults after removing both kinds of persistent amendment.
-            // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/protocol/src/approvals.rs#L366-L397
+            // Remove persistent amendments. Ordinary commands can also be declined
+            // through the native response when no explicit choices are supplied.
+            // Checked with the generated 0.178.0 App Server response schema.
             None | Some(Value::Null) if action["network"].is_object() => {
                 Some(json!(["accept", "accept_for_session", "cancel"]))
             }
-            None | Some(Value::Null) => Some(json!(["accept", "cancel"])),
+            None | Some(Value::Null) => Some(json!(["accept", "decline", "cancel"])),
             Some(Value::Array(choices)) if choices.iter().all(valid_command_decision) => {
                 Some(json!(
                     choices

@@ -144,7 +144,7 @@ async fn wire_run(
     fixture: Fixture,
     cancel_start: bool,
 ) -> Vec<Value> {
-    wire_run_mode(case, request, fixture, cancel_start, false).await
+    wire_run_mode(case, request, fixture, cancel_start, false, None).await
 }
 
 async fn wire_run_mode(
@@ -153,6 +153,7 @@ async fn wire_run_mode(
     fixture: Fixture,
     cancel_start: bool,
     cancel_delta: bool,
+    expected_error: Option<&str>,
 ) -> Vec<Value> {
     use std::io::{BufRead, BufReader, Write};
     crate::process::start_test_spawner();
@@ -260,7 +261,13 @@ async fn wire_run_mode(
     assert_eq!(code, 0);
     collector.join().unwrap();
     assert_eq!(frames.iter().filter(|f| f["type"] == "finished").count(), 1);
-    if cancel_start || cancel_delta {
+    if let Some(code) = expected_error {
+        assert_eq!(
+            frames.last().unwrap()["result"]["error"]["code"],
+            code,
+            "{frames:?}"
+        );
+    } else if cancel_start || cancel_delta {
         assert_eq!(
             frames.last().unwrap()["result"]["status"],
             "cancelled",
@@ -747,7 +754,7 @@ fn configured_scope_keeps_native_refusal_and_removes_lasting_grants() {
                 item: None,
             },
             credit: None,
-            preview: json!({"kind":"tool","preview_complete":true,"_automatic_scope":!unsafe_scope,
+            preview: json!({"kind":"tool","preview_complete":!unsafe_scope,"_automatic_scope":!unsafe_scope,
                 "decisions":["allow","allow_for_session","deny"], "action":{"tool":"Write","input":{},"paths":[],"rule":{"scope":"session","text":"rule"}}}),
         };
         restrict_request(&mut request);
@@ -962,8 +969,8 @@ mod claude_configured {
             {"expect":{"type":"control_request","request_id":"initialize"}},
             {"send":{"type":"control_response","response":{"request_id":"initialize","subtype":"success",
                 "response":{"current_permission_mode":"manual"}}}},
-            {"send":init},
             {"expect":{"type":"user"}},
+            {"send":init},
             {"send":{"type":"assistant","session_id":ID,"message":{"role":"assistant","model":model,
                 "content":[{"type":"text","text":"Answer"}]}}},
             {"send":{"type":"result","session_id":ID,"subtype":"success","is_error":false,"uuid":"result"}}
@@ -989,6 +996,78 @@ mod claude_configured {
         update(&mut value);
         fs::write(path, value.to_string()).unwrap();
     }
+    #[tokio::test]
+    async fn uc_early_init_remains_supported() {
+        let (case, request, fixture) = setup(None, None);
+        edit(&case, |v| {
+            v["session"]["script"].as_array_mut().unwrap().swap(2, 3)
+        });
+        let (result, _) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["text"], "Answer", "{result}");
+    }
+
+    #[tokio::test]
+    async fn uc_pre_init_answers_and_cards_are_held_until_checks_pass() {
+        for mismatch in [false, true] {
+            let (case, request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let mut init = steps[3].clone();
+                if mismatch {
+                    init["send"]["model"] = json!("other");
+                }
+                let answer = steps[4].clone();
+                steps.truncate(3);
+                steps.push(answer);
+                steps.push(json!({"send":{"type":"stream_event","session_id":ID,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Held"}}}}));
+                steps.push(json!({"send":{"type":"control_request","request_id":"held","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"synthetic.txt","content":"Synthetic"},"tool_use_id":"tool-1"}}}));
+                steps.push(init);
+                if mismatch {
+                    steps.push(json!({"expect":{"type":"control_response","response":{"request_id":"held","response":{"behavior":"deny"}}}}));
+                    steps.push(json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}));
+                } else {
+                    steps.push(json!({"expect":{"type":"control_response","response":{"request_id":"held","response":{"behavior":"deny"}}}}));
+                    steps.push(json!({"send":{"type":"result","session_id":ID,"subtype":"success","is_error":false,"uuid":"result"}}));
+                }
+                steps.push(json!({"expect_eof":true}));
+            });
+            let (result, events) = case.run_controlled(request, fixture, vec![], |writer, _, inbound| async move {
+                if mismatch { return; }
+                let card = tokio::time::timeout(_BUDGET, async {
+                    loop {
+                        if let Some(event) = writer.take_event_for_one_turn_test()
+                            && event["kind"] == "approval_request" { break event; }
+                        tokio::task::yield_now().await;
+                    }
+                }).await.unwrap();
+                let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"deny"});
+                inbound.try_send(Inbound::Command("held-reply".into(), reply.as_object().unwrap().clone())).unwrap();
+            }).await;
+            if mismatch {
+                assert_eq!(
+                    result["result"]["error"]["code"], "unsupported_setting",
+                    "{result}"
+                );
+                assert!(
+                    events.iter().all(|e| !matches!(
+                        e["kind"].as_str(),
+                        Some("answer_delta" | "answer_snapshot" | "approval_request" | "tool_call")
+                    )),
+                    "{events:?}"
+                );
+            } else {
+                assert_eq!(result["result"]["text"], "Answer", "{result}");
+            }
+            assert!(
+                records(&case)
+                    .iter()
+                    .all(|r| r.get("assertion_failed").is_none()),
+                "{:?}",
+                records(&case)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn configured_discovery_launches_only_the_qualified_candidate() {
         let (case, mut request, fixture) = setup(None, None);
@@ -1127,23 +1206,30 @@ mod claude_configured {
             edit(&case, |v| {
                 let script = v["session"]["script"].as_array_mut().unwrap();
                 match failure {
-                    "account" => script[2]["send"]["apiKeySource"] = json!("user"),
+                    "account" => script[3]["send"]["apiKeySource"] = json!("user"),
                     "mode" => {
                         script[1]["send"]["response"]["response"]["current_permission_mode"] =
                             json!("auto")
                     }
-                    "model" => script[2]["send"]["model"] = json!("other"),
-                    "tools" => script[2]["send"]["tools"] = Value::Null,
-                    "cwd" => script[2]["send"]["cwd"] = json!("different"),
+                    "model" => script[3]["send"]["model"] = json!("other"),
+                    "tools" => script[3]["send"]["tools"] = Value::Null,
+                    "cwd" => script[3]["send"]["cwd"] = json!("different"),
                     "init" => script[1]["send"]["response"]["request_id"] = json!("wrong"),
                     _ => unreachable!(),
                 }
-                script.truncate(3);
+                script.truncate(if matches!(failure, "mode" | "init") {
+                    2
+                } else {
+                    4
+                });
+                if !matches!(failure, "mode" | "init") {
+                    script.push(json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}));
+                }
                 script.push(json!({"expect_eof":true}));
             });
             let (result, _) = case.run(request, fixture).await;
             assert_eq!(result["result"]["status"], "failed", "{failure}: {result}");
-            if matches!(failure, "account" | "mode" | "model" | "init") {
+            if matches!(failure, "mode" | "init") {
                 assert!(
                     !records(&case)
                         .iter()
@@ -1240,7 +1326,7 @@ mod claude_configured {
     }
 
     #[tokio::test]
-    async fn uc_missing_init_and_each_init_contradiction_write_zero_prompts() {
+    async fn uc_missing_init_and_each_init_contradiction_withhold_answers() {
         for field in [
             "model",
             "permissionMode",
@@ -1256,19 +1342,24 @@ mod claude_configured {
             edit(&case, |v| {
                 let script = v["session"]["script"].as_array_mut().unwrap();
                 if field == "absent" {
-                    script.remove(2);
+                    script.remove(3);
                 } else {
-                    script[2]["send"].as_object_mut().unwrap().remove(field);
+                    script[3]["send"].as_object_mut().unwrap().remove(field);
                 }
-                script.truncate(if field == "absent" { 2 } else { 3 });
+                script.truncate(if field == "absent" { 3 } else { 4 });
+                script.push(
+                    json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}),
+                );
                 script.push(json!({"expect_eof":true}));
             });
-            let (result, _) = case.run(request, fixture).await;
+            let (result, events) = case.run(request, fixture).await;
             assert_ne!(result["result"]["status"], "succeeded", "{field}: {result}");
             assert!(
-                records(&case)
-                    .iter()
-                    .all(|r| r["received"]["type"] != "user")
+                events.iter().all(|e| !matches!(
+                    e["kind"].as_str(),
+                    Some("answer_delta" | "answer_snapshot" | "approval_request" | "tool_call")
+                )),
+                "{events:?}"
             );
         }
     }
@@ -1383,8 +1474,8 @@ mod claude_configured {
                 steps.push(json!({"touch":"active-child"}));
                 match kind {
                     "status" => steps.push(json!({"send":{"type":"system","subtype":"status","session_id":ID,"permissionMode":"auto"}})),
-                    "model" => { let mut init = steps[2].clone(); init["send"]["model"] = json!("other"); steps.push(init); },
-                    "session" => { let mut init = steps[2].clone(); init["send"]["session_id"] = json!("00000000-0000-4000-8000-000000000c1b"); steps.push(init); },
+                    "model" => { let mut init = steps[3].clone(); init["send"]["model"] = json!("other"); steps.push(init); },
+                    "session" => { let mut init = steps[3].clone(); init["send"]["session_id"] = json!("00000000-0000-4000-8000-000000000c1b"); steps.push(init); },
                     _ => {},
                 }
                 steps.push(json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}},"capture":{"interrupt":"/request_id"}}));
@@ -1479,7 +1570,7 @@ mod claude_configured {
                     .iter()
                     .filter(|r| r["received"]["type"] == "user")
                     .count(),
-                if startup { 0 } else { 1 }
+                1
             );
         }
     }
@@ -1669,7 +1760,7 @@ async fn configured_deltas_native_wire_barrier_snapshot_and_cancel() {
         for cancel in [false, true] {
             let (case, mut request, fixture) = delta_case(provider);
             request.answer_deltas = true;
-            let frames = wire_run_mode(&case, request, fixture, false, cancel).await;
+            let frames = wire_run_mode(&case, request, fixture, false, cancel, None).await;
             let deltas: Vec<_> = frames
                 .iter()
                 .filter(|f| f["kind"] == "answer_delta")

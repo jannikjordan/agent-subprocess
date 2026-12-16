@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Fix configured Claude startup ordering, retain answer frames until init checks pass,
+  and interrupt turns on model or account mismatches.
+- Preserve manual Codex command acceptance and denial with native approval requests,
+  and classify interrupted configured turns as cancelled.
+- Keep configured-run errors within the run wire schema so workspace trust remedies
+  reach Python callers.
+
 - Reject invalid configured event windows before provider launch using the shared
   validator. Release terminal control backpressure on cancellation through the
   shared counted drain, without retaining discarded controls in the public queue.

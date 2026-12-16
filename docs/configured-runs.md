@@ -132,3 +132,32 @@ native receipt of the same answer item's completion on one monotonic clock.
 Clock samples alone, tied observations, commentary alone and a snapshot arriving
 after completion do not prove native streaming. Gate C must repeat the public
 Python timing and cancel checks on each candidate before enabling its cell.
+
+## Startup checks and result metadata
+
+Claude sends the prompt after the correlated initialize response confirms manual
+mode. The first `system/init` normally follows that prompt. Until its model,
+account source, workspace and writer checks pass, the core withholds all answer
+deltas, snapshots, tool cards and results. A mismatch interrupts the native turn
+and returns the existing typed failure. The startup/control deadline bounds the
+wait. A CLI that emits init before the prompt remains supported.
+
+The C16 file-managed model guard still omits `--model` for an authoritative
+managed selection and refuses a conflicting caller selection before launch.
+Effective-model verification happens at init, after prompt dispatch.
+
+Codex command cards use chat's native decision mapping: `accept` permits the
+command, `decline` denies it and lets the turn continue, and `cancel` ends the
+turn with a cancelled result. Persistent grants are removed. A missing native
+`environmentId` does not prevent manual review of an otherwise complete card.
+Automatic policies retain their separate scope checks.
+The mapping was checked against the installed 0.178.0 generated App Server schema
+and [native approval definitions](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/protocol/src/approvals.rs).
+
+An untrusted Codex workspace returns `unsupported_setting` with the workspace
+trust remedy in its message. Run errors carry code and message; session-only
+`reason` details are omitted at the configured-run boundary.
+
+`RunResult.actual_model` reports the observed model. This API has no separate
+account, route or service-tier result fields. Account and route checks are
+internal launch/turn checks; qualification receipts record what is observable.
