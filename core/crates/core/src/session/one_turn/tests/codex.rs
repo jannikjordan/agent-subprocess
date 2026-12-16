@@ -10,6 +10,28 @@ const MODEL: &str = "gpt-6-luna";
 const EFFORT: &str = "low";
 const PROMPT: &str = "Synthetic\n\"escaped\"";
 
+#[test]
+fn configured_fixture_pins_codex_store_independently_of_profile() {
+    let codex = Codex::new();
+    let mut fixture = codex.case.fixture();
+    let other = codex.base.join("other-profile");
+    fs::create_dir(&other).unwrap();
+    for key in ["HOME", "USERPROFILE"] {
+        fixture
+            .environment
+            .insert(key.into(), other.clone().into_os_string());
+    }
+    let environment: Vec<_> = fixture.environment.into_iter().collect();
+    let selected = Provider::Codex
+        .store(&environment, &codex.case.cwd)
+        .unwrap();
+    let expected = crate::platform::resolve(&codex.case.home.join(".codex")).unwrap();
+    assert_eq!(crate::platform::resolve(&selected).unwrap(), expected);
+    let store = crate::claims::Store::new(Provider::Codex, Some(selected));
+    store.bind(false, false).unwrap();
+    store.verify_reported(&expected).unwrap();
+}
+
 /// The qualified 0.178.0 launch: strict config plus routing, telemetry and capability pins.
 fn argv() -> Value {
     let mut argv = vec![

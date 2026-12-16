@@ -43,6 +43,11 @@ impl Case {
                 &[
                     ("HOME".into(), self.home.clone().into_os_string()),
                     ("USERPROFILE".into(), self.home.clone().into_os_string()),
+                    // Windows Codex uses the account profile, not USERPROFILE.
+                    (
+                        "CODEX_HOME".into(),
+                        self.home.join(".codex").into_os_string(),
+                    ),
                 ]
                 .into(),
             )
