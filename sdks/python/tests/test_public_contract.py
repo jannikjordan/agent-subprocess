@@ -33,7 +33,7 @@ from _scenarios import (
 )
 from agent_subprocess import (
     Client, ProviderInfo, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
-    SessionRequest, TaskReport, _client, _core, _run_rules,
+    SessionRequest, TaskReport, _client, _core, _protocol_tables, _run_rules,
 )
 
 SPEC = ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),))
@@ -215,9 +215,9 @@ class RunValidationTest(_FakeCodexTest):
                 await self.assert_rejected(self.request(reports=reports))
 
     async def test_refused_reports_raise_before_any_launch(self):
-        # Fresh prompt_only Codex reports are verified on macOS only, so
-        # there the refused route is workspace_read and the remedy names it.
-        verified = sys.platform == "darwin"
+        # Where fresh prompt_only Codex reports have evidence, the refused
+        # route is workspace_read and the remedy names the verified one.
+        verified = ("reports", "codex", _run_rules.host_os(), "prompt_only", "ephemeral") in _protocol_tables.RUN_EVIDENCE
         request = self.request(reports=SPEC, permissions="workspace_read" if verified else "prompt_only")
         with self.assertRaises(RunSettingError) as refusal:
             async with self.client(READ_PROMPT, *ANSWER).start(request):

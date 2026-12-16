@@ -88,7 +88,7 @@ def record_delivery(log: Path, message: int | None = None) -> Observation:
 
 
 class Messages:
-    """Number primary answer messages and report each first completion once."""
+    """Number primary messages; Claude message_stop and Codex item.completed end them."""
 
     def __init__(self) -> None:
         self._ordinals: dict[str, int] = {}
@@ -111,8 +111,9 @@ class Messages:
                 self._current = self._ordinal("claude:" + identity) if isinstance(identity, str) and identity else None
             elif event.get("type") == "message_stop":
                 ordinal = self._current
-        elif kind == "assistant" and record.get("parent_tool_use_id") is None:
-            ordinal = self._ordinal("claude:" + str((record.get("message") or {}).get("id")))
+                self._current = None
+        # Claude assistant snapshots complete individual blocks, even when they
+        # share a message ID. Only message_stop proves that all blocks ended.
         if ordinal is None or ordinal in self._completed:
             return None
         self._completed.add(ordinal)

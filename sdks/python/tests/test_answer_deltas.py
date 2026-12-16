@@ -1,4 +1,4 @@
-"""Explicit D refuses before launch; fixture-only Claude D proves live ordering."""
+"""Explicit D follows packaged evidence; fake Claude streams prove live ordering."""
 
 import dataclasses
 import itertools
@@ -18,6 +18,7 @@ from agent_subprocess._core import CORE_PATH_VARIABLE
 from test_conformance import CONFINE_HOOK, FIXTURE_ACCOUNTS, HOOK_PREFIX, fixture_preflight
 import test_run_preflight as _preflight_tests
 from test_run_preflight import Poison, ID
+from test_run_rules import expected_alternative
 
 # Independent expected literals, never taken from the evaluator or generated rules.
 S = ('For structured output (output_schema), use permissions="prompt_only", workspace_trusted=False, '
@@ -39,7 +40,7 @@ LABELS = {'output_schema': 'structured output (output_schema)', 'reports': 'task
           'answer_deltas': 'live answer deltas (answer_deltas=True)'}
 
 
-def cases(os_name):
+def cases(os_name, eligible=_run_rules.verified):
     """All clean D profiles, retentions and S/T overlaps against packaged evidence."""
     os_label = {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}[os_name]
     for provider, profile, retention, extra in itertools.product(
@@ -53,6 +54,7 @@ def cases(os_name):
         if retention == 'resume':
             fields['resume_session_id'] = ID
         fields.update({name: {} for name in extra})
+        mode = _run_rules.RunMode(provider, os_name, profile, retention, names)
         reasons = []
         title = 'Claude' if provider == 'claude' else 'Codex'
         labels = ', '.join(LABELS[name] for name in names)
@@ -68,6 +70,9 @@ def cases(os_name):
             reasons.append(f'{title} {labels} cannot use permissions="workspace_read" on {os_label}. '
                            'Workspace reads require macOS.')
         if not reasons:
+            if all(eligible(name, mode) for name in names):
+                yield fields, None
+                continue
             retained = {'ephemeral': 'fresh ephemeral', 'persistent': 'fresh persistent', 'resume': 'persistent resume'}[retention]
             reasons.append(f'Claude live answer streaming (answer_deltas=True) is unverified for permissions="{profile}" '
                            f'with {retained} on {os_label} in this build.')
@@ -75,9 +80,9 @@ def cases(os_name):
             if provider == 'codex' and name == 'answer_deltas':
                 reasons.append(CODEX_D)
                 continue
-            if name == 'answer_deltas' or os_name != 'darwin' or (name == 'reports' and provider == 'claude'):
-                reasons.append(f'Requires a {title} build and worker advertising {name} for prompt_only and fresh ephemeral.')
-            reasons.append({'output_schema': S, 'reports': T, 'answer_deltas': D}[name])
+            reasons.append(expected_alternative(name, provider, os_name,
+                                                {'output_schema': S, 'reports': T, 'answer_deltas': D}[name],
+                                                permissions=profile, eligible=eligible))
         yield fields, ' '.join(reasons)
 
 
@@ -88,6 +93,8 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
     async def test_every_clean_d_selection_and_overlap_on_three_entry_paths(self):
         for os_name in ('darwin', 'linux', 'win32'):
             for fields, message in cases(os_name):
+                if message is None:
+                    continue
                 with self.subTest(os=os_name, fields=fields):
                     fields = dict(fields)
                     provider = fields.pop('provider')
@@ -98,11 +105,23 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
                     await self.assert_entry_failure(request, 'unsupported_setting', message,
                                                     os=os_name, eligible=_run_rules.verified)
 
-    async def test_attributed_wire_refuses_every_host_cell_without_any_cli_launch(self):
+    def test_verified_clean_d_selections_pass_preflight_and_encoding(self):
+        for os_name in ('darwin', 'linux', 'win32'):
+            for fields, message in cases(os_name):
+                if message is not None:
+                    continue
+                with self.subTest(os=os_name, fields=fields):
+                    request = RunRequest(**fields, cwd='.', prompt=Prompt.text('Synthetic.'))
+                    _run_rules.preflight(request, os=os_name)
+                    self.assertIs(json.loads(_wire.encode_run('r', request))['answer_deltas'], True)
+
+    async def test_attributed_wire_refuses_unverified_host_cells_without_any_cli_launch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / ".codex").mkdir()
             for fields, message in cases(_run_rules.host_os()):
+                if message is None:
+                    continue
                 with self.subTest(fields=fields):
                     provider = fields['provider']
                     argv = install_fake(root, provider, {'run': {'steps': []}})
@@ -152,7 +171,7 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
     @needs_debug_core
     async def test_disabled_d_evidence_wins_over_the_fixture_route(self):
         os_name = _run_rules.host_os()
-        message = next(message for fields, message in cases(os_name) if fields == {
+        message = next(message for fields, message in cases(os_name, eligible=lambda *_: False) if fields == {
             'provider': 'claude', 'permissions': 'prompt_only', 'answer_deltas': True})
         request = RunRequest('claude', '.', Prompt.text('Synthetic.'), answer_deltas=True)
         await self.assert_entry_failure(request, 'unsupported_setting', message, os=os_name, eligible=lambda *_: False)
@@ -170,16 +189,15 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.wire({'answer_deltas': False}), await self.wire({}))
 
     async def test_feature_status_includes_d_and_selected_combinations(self):
-        for provider in ('claude', 'codex'):
-            info = ProviderInfo(provider)
-            for fields, message in cases(_run_rules.host_os()):
-                if fields['provider'] != provider:
-                    continue
+        for os_name in ('darwin', 'linux', 'win32'):
+            for fields, message in cases(os_name):
+                info = ProviderInfo(fields['provider'])
                 selected = tuple(name for name in ('output_schema', 'reports') if name in fields)
-                status = info.feature_status(permissions=fields['permissions'], session=fields.get('session', 'ephemeral'),
-                                             resume='resume_session_id' in fields, selected=selected)[2]
-                self.assertEqual((status.name, status.available, status.code, status.message),
-                                 ('answer_deltas', False, 'unsupported_setting', message))
+                with self.subTest(os=os_name, fields=fields), patch.object(_run_rules, 'host_os', return_value=os_name):
+                    status = info.feature_status(permissions=fields['permissions'], session=fields.get('session', 'ephemeral'),
+                                                 resume='resume_session_id' in fields, selected=selected)[2]
+                    self.assertEqual((status.name, status.available, status.code, status.message),
+                                     ('answer_deltas', message is None, None if message is None else 'unsupported_setting', message))
 
 
 class EncodingTest(unittest.TestCase):
@@ -215,6 +233,12 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         await self.observe(explicit=True, cancel=False)
 
     @needs_debug_core
+    async def test_multiblock_messages_keep_final_message_deltas(self):
+        for shape in ('thinking_first', 'split_text'):
+            with self.subTest(shape=shape):
+                await self.observe(explicit=True, cancel=False, shape=shape)
+
+    @needs_debug_core
     async def test_cancel_after_native_delta(self):
         await self.observe(explicit=True, cancel=True)
 
@@ -222,13 +246,13 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_default_claude_streaming_keeps_its_native_deltas(self):
         await self.observe(explicit=False, cancel=False)
 
-    async def observe(self, *, explicit, cancel):
+    async def observe(self, *, explicit, cancel, shape='plain'):
         """Repeat delivery with fine, 15.6 ms and constant diagnostic clock samples."""
         for quantum in (1, 15_600_000, 10**30):
             with self.subTest(quantum=quantum):
-                await self.observe_clock(explicit=explicit, cancel=cancel, quantum=quantum)
+                await self.observe_clock(explicit=explicit, cancel=cancel, quantum=quantum, shape=shape)
 
-    async def observe_clock(self, *, explicit, cancel, quantum):
+    async def observe_clock(self, *, explicit, cancel, quantum, shape):
         """Hold completion until public iteration records causal delivery."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -236,17 +260,29 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
             workspace.mkdir()
             stream = lambda event: {'emit': {'type': 'stream_event', 'parent_tool_use_id': None, 'event': event}}
             text = 'Synthetic answer.'
+            def assistant(identity, block):
+                return {'emit': {'type': 'assistant', 'parent_tool_use_id': None,
+                                 'message': {'id': identity, 'content': [block]}}}
+
             steps = [
                 {'emit': {'type': 'system', 'subtype': 'init', 'tools': [], 'mcp_servers': []}},
                 stream({'type': 'message_start', 'message': {'id': 'primary'}}),
-                stream({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text'}}),
-                stream({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': text}}),
-                {'wait_for_file': 'release', 'timeout_ms': 15000},
-                {'emit': {'type': 'assistant', 'parent_tool_use_id': None,
-                          'message': {'id': 'primary', 'content': [{'type': 'text', 'text': text}]}}},
-                stream({'type': 'content_block_stop', 'index': 0}), stream({'type': 'message_stop'}),
-                {'emit': {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': text}},
             ]
+            thinking = shape == 'thinking_first'
+            if thinking:
+                steps += [stream({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'thinking'}}),
+                          assistant('primary', {'type': 'thinking', 'thinking': 'Synthetic.'}),
+                          stream({'type': 'content_block_stop', 'index': 0})]
+            chunks = ['Synthetic ', 'answer.'] if shape == 'split_text' else [text]
+            for number, chunk in enumerate(chunks):
+                index = number + int(thinking)
+                steps += [stream({'type': 'content_block_start', 'index': index, 'content_block': {'type': 'text'}}),
+                          stream({'type': 'content_block_delta', 'index': index, 'delta': {'type': 'text_delta', 'text': chunk}}),
+                          {'wait_for_file': f'release-{number}', 'timeout_ms': 15000},
+                          assistant('primary', {'type': 'text', 'text': chunk}),
+                          stream({'type': 'content_block_stop', 'index': index})]
+            steps += [stream({'type': 'message_stop'}),
+                      {'emit': {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': text}}]
             run = {'expect_argv': {'contains': ['--include-partial-messages'],
                                   'absent': ['--json-schema', '--append-system-prompt']}, 'steps': steps}
             # Both preflight and the debug core require the explicit confined fake route.
@@ -261,7 +297,7 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
                     async for event in handle.events():
                         events.append(event)
                         if event.kind == 'answer_delta':
-                            self.assertEqual(event.text, text)
+                            self.assertEqual(event.text, chunks[len(delivered)])
                             native = _report_timing.read_deltas(log)
                             self.assertEqual(len(native), len(delivered) + 1)
                             message, forwarded_at = native[-1]
@@ -274,10 +310,11 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
                             if cancel:
                                 await handle.cancel()
                             else:
-                                (root / 'release').touch()
+                                (root / f'release-{len(delivered) - 1}').touch()
                     result = await handle.wait()
                     self.assertIs(result, await handle.wait())
-            self.assertEqual(len(delivered), 1)
+            self.assertEqual(len(delivered), len(chunks))
+            self.assertEqual(''.join(event.text for event in events if event.kind == 'answer_delta'), text)
             self.assertEqual([event.sequence for event in events], list(range(1, len(events) + 1)))
             self.assertIs(events[-1].result, result)
             if cancel:
@@ -287,6 +324,8 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((result.status, result.text), ('succeeded', text), result.error)
                 self.assertEqual([event.text for event in events if event.kind == 'answer_snapshot'], [text])
                 completions = _report_timing.read_completions(log)
+                self.assertEqual([message for message, _ in completions], [1])
+                self.assertEqual({message for message, _ in delivered}, {completions[-1][0]})
                 if quantum == 10**30:
                     self.assertEqual({stamp.timestamp_ns for _, stamp in completions}, {0})
                 self.assertEqual(_report_timing.delta_verdict(completions, delivered), _report_timing.PASS)

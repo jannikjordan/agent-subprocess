@@ -1,8 +1,8 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Compatible macOS installations advertise the verified fresh schema route.",
+  "description": "Compatible installations advertise their verified schema and answer-delta routes.",
   "operation": "list_providers",
-  "tags": ["macos_only"],
+  "run_evidence": [{"feature": "output_schema", "provider": "codex", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "output_schema", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "answer_deltas", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}],
   "requires": ["output_schema", "interactive"],
   "request": {"include_usage": false, "deadline_seconds": 15},
   "fake": {
@@ -11,6 +11,6 @@
   },
   "expect": {"providers": [
     {"provider": "codex", "executable": "fake", "version": "codex-cli 0.177.4", "compatible": true, "error": null, "features": ["output_schema", "interactive", "interactive_auto_review", "interactive_full_access"]},
-    {"provider": "claude", "executable": "fake", "version": "2.1.347 (Claude Code)", "compatible": true, "error": null, "features": ["output_schema", "interactive", "interactive_auto_review", "interactive_full_access"]}
+    {"provider": "claude", "executable": "fake", "version": "2.1.347 (Claude Code)", "compatible": true, "error": null, "features": ["output_schema", "answer_deltas", "interactive", "interactive_auto_review", "interactive_full_access"]}
   ]}
 }

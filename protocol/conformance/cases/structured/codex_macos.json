@@ -2,7 +2,7 @@
   "$schema": "../../../schema/conformance-case.schema.json",
   "description": "A verified Codex run returns its final object and removes the private schema file.",
   "operation": "run",
-  "tags": ["macos_only"],
+  "run_evidence": [{"feature": "output_schema", "provider": "codex", "permissions": "prompt_only", "retention": "ephemeral", "present": true}],
   "requires": ["output_schema"],
   "request": {"provider": "codex", "prompt": {"text": "Return the synthetic count."},
     "output_schema_json": "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"additionalProperties\":false}"},

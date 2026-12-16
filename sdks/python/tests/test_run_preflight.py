@@ -13,7 +13,7 @@ from _binaries import real_core
 from _scenarios import install_fake, observations
 from agent_subprocess import Client, FeatureStatus, Prompt, ProviderInfo, RunRequest, RunSettingError, Session
 from agent_subprocess import _client, _run_rules
-from test_run_rules import SCHEMA_FRESH, REPORTS_FRESH
+from test_run_rules import SCHEMA_FRESH, REPORTS_FRESH, expected_alternative
 
 ID = "00000000-0000-0000-0000-000000000000"
 COMBINED = "Claude cannot combine structured output (output_schema), task reports (reports) in one run. "
@@ -48,11 +48,8 @@ def packaged_cases():
     from sys import platform
     os = "linux" if platform.startswith("linux") else platform
     label = {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}[os]
-    schema = SCHEMA_FRESH
-    reports = REPORTS_FRESH
-    if os != "darwin":
-        schema = "Requires a Claude build and worker advertising output_schema for prompt_only and fresh ephemeral. " + schema
-        reports = "Requires a Codex build and worker advertising reports for prompt_only and fresh ephemeral. " + reports
+    schema = expected_alternative("output_schema", "claude", os, SCHEMA_FRESH)
+    reports = expected_alternative("reports", "codex", os, REPORTS_FRESH)
     yield {"output_schema": {"type": "string"}, "session": "persistent"}, (
         'Claude structured output (output_schema) is unverified for permissions="prompt_only" '
         f"with fresh persistent on {label} in this build. " + schema)
@@ -66,8 +63,7 @@ def packaged_cases():
         yield {"permissions": "workspace_read", "output_schema": None}, (
             f'Claude structured output (output_schema) cannot use permissions="workspace_read" on {label}. '
             "Workspace reads require macOS. " + schema)
-    codex_schema = SCHEMA_FRESH if os == "darwin" else (
-        "Requires a Codex build and worker advertising output_schema for prompt_only and fresh ephemeral. " + SCHEMA_FRESH)
+    codex_schema = expected_alternative("output_schema", "codex", os, SCHEMA_FRESH)
     overlap = ("Codex cannot combine structured output (output_schema), task reports (reports) in one run. "
                "Codex task reports (reports) require fresh ephemeral exec instructions. ")
     if os != "darwin":
@@ -130,10 +126,8 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
         await self.assert_entry_failure(selection, "unsupported_setting", COMBINED + SCHEMA_FRESH + " " + REPORTS_FRESH)
 
     async def test_packaged_combination_matches_the_raw_wire_literal(self):
-        from sys import platform
-        prerequisite = "Requires a Claude build and worker advertising output_schema for prompt_only and fresh ephemeral. " if platform != "darwin" else ""
         await self.assert_entry_failure(request(output_schema=Poison(), reports=Poison()), "unsupported_setting",
-            COMBINED + prerequisite + SCHEMA_FRESH + " Requires a Claude build and worker advertising reports for "
+            COMBINED + expected_alternative("output_schema", "claude", _run_rules.host_os(), SCHEMA_FRESH) + " Requires a Claude build and worker advertising reports for "
             "prompt_only and fresh ephemeral. " + REPORTS_FRESH,
             os=_run_rules.host_os(), eligible=_run_rules.verified)
 
@@ -238,13 +232,8 @@ class WireTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_attributed_wire_refuses_combination_before_invalid_payload(self):
         # The installed core has a fixture-independent packaged matrix.
-        from sys import platform
         prefix = COMBINED
-        if platform != "darwin":
-            # Both fresh alternatives need an explicit build on these hosts.
-            schema = "Requires a Claude build and worker advertising output_schema for prompt_only and fresh ephemeral. " + SCHEMA_FRESH
-        else:
-            schema = SCHEMA_FRESH
+        schema = expected_alternative("output_schema", "claude", _run_rules.host_os(), SCHEMA_FRESH)
         reports = "Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. " + REPORTS_FRESH
         error = await self.wire({"output_schema": None, "reports": {"malformed": True}})
         self.assertEqual(error, {"code": "unsupported_setting", "message": prefix + schema + " " + reports})

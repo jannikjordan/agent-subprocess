@@ -44,12 +44,37 @@ def every_mode():
         yield RunMode(*values)
 
 
+def expected_alternative(feature, provider, os_name, text, *, permissions="prompt_only", eligible=verified):
+    """Keep literal remedy wording while deriving its route from the evidence."""
+    target = RunMode(provider, os_name, permissions, "ephemeral", (feature,))
+    if not eligible(feature, target):
+        target = RunMode(provider, os_name, "prompt_only", "ephemeral", (feature,))
+    text = text.replace('permissions="prompt_only"', f'permissions="{target.permissions}"')
+    if eligible(feature, target):
+        return text
+    title = {"claude": "Claude", "codex": "Codex"}[provider]
+    return f"Requires a {title} build and worker advertising {feature} for prompt_only and fresh ephemeral. {text}"
+
+
 class EvaluatorTest(unittest.TestCase):
     def test_verified_routes_and_plain_runs_pass(self):
+        for feature, provider, os_name, permissions, retention in _protocol_tables.RUN_EVIDENCE:
+            mode = RunMode(provider, os_name, permissions, retention, (feature,))
+            with self.subTest(mode=mode):
+                self.assertIsNone(refusal(mode))
         for provider in DOMAINS["provider"]:
-            self.assertIsNone(refusal(RunMode(provider, "darwin", "prompt_only", "ephemeral", ("output_schema",))))
             # Plain runs keep their established result paths.
             self.assertIsNone(refusal(RunMode(provider, "linux", "workspace_read", "resume", ())))
+
+    def test_removing_each_evidence_row_restores_refusal(self):
+        evidence = _protocol_tables.RUN_EVIDENCE
+        for row in evidence:
+            feature, provider, os_name, permissions, retention = row
+            mode = RunMode(provider, os_name, permissions, retention, (feature,))
+            with self.subTest(mode=mode), patch.object(_protocol_tables, "RUN_EVIDENCE", evidence - {row}):
+                code, message = refusal(mode)
+                self.assertEqual(code, "unsupported_setting")
+                self.assertIn("is unverified", message)
 
     def test_a_combination_names_every_feature_and_one_alternative_each(self):
         mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("reports", "output_schema"))
@@ -66,7 +91,7 @@ class EvaluatorTest(unittest.TestCase):
             "unsupported_setting",
             "Codex task reports (reports) require fresh ephemeral exec instructions. Codex task reports "
             '(reports) cannot use permissions="workspace_read" on Linux. Workspace reads require macOS. '
-            f"Requires a Codex build and worker advertising reports for prompt_only and fresh ephemeral. {REPORTS_FRESH}",
+            f"{REPORTS_FRESH}",
         ))
         mode = RunMode("claude", "win32", "workspace_read", "ephemeral", ("output_schema",))
         self.assertEqual(refusal(mode), (
@@ -156,10 +181,9 @@ class EvaluatorTest(unittest.TestCase):
     def test_the_rules_match_the_packaged_tables(self):
         self.assertEqual(FEATURES, ("output_schema", "reports", "answer_deltas"))
         self.assertEqual({key: tuple(labels) for key, labels in _protocol_tables.RUN_LABELS.items()}, DOMAINS)
+        routes = json.loads(generator.RUN_EVIDENCE.read_text(encoding="utf-8"))["routes"]
         self.assertEqual(_protocol_tables.RUN_EVIDENCE, {
-            ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),
-            ("output_schema", "codex", "darwin", "prompt_only", "ephemeral"),
-            ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
+            tuple(row[key] for key in ("feature", *DOMAINS)) for row in routes
         })
 
 
@@ -241,7 +265,7 @@ class GeneratorTest(unittest.TestCase):
         forward = self.generate(edit_routes=lambda rows: rows.append(row))["evidence"]
         backward = self.generate(edit_routes=lambda rows: (rows.append(row), rows.reverse()))["evidence"]
         self.assertEqual(forward, backward)
-        self.assertEqual(forward[-2:], [
+        self.assertEqual([row for row in forward if row[0] == "reports" and row[2] == "darwin"], [
             ("reports", "claude", "darwin", "prompt_only", "ephemeral"),
             ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
         ])

@@ -67,15 +67,73 @@ class VerdictTest(unittest.TestCase):
         delta = {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Synthetic."}}}
         self.assertEqual(messages.delta(delta), 1)
         self.assertIsNone(messages.delta(delta | {"parent_tool_use_id": "nested"}))
-        self.assertEqual([messages.completion(record) for record in (assistant, stop)], [1, None])
+        self.assertEqual([messages.completion(record) for record in (assistant, stop, stop)], [None, 1, None])
         self.assertIsNone(messages.delta(delta))
         unknown = _report_timing.Messages()
+        self.assertIsNone(unknown.completion(assistant))
+        self.assertIsNone(unknown.completion(stop))
         self.assertIsNone(unknown.delta(delta))
         item = {"type": "item.completed", "item": {"type": "agent_message", "id": "a"}}
         self.assertEqual([messages.completion(item), messages.completion(item)], [2, None])
 
 
 class LauncherTest(unittest.TestCase):
+    def test_tool_turn_then_final_answer_uses_message_stop_not_block_snapshots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            log = root / "timing.jsonl"
+            child = [sys.executable, "-u", "-c", "import sys; [print(line, end='', flush=True) for line in sys.stdin]"]
+            executable = _report_timing.install(root, child, log, clock_quantum_ns=10**30)
+            stream = lambda event: {"type": "stream_event", "event": event}
+            snapshot = lambda identity, content: {"type": "assistant", "message": {"id": identity, "content": [content]}}
+            stop = stream({"type": "message_stop"})
+            steps = [
+                stream({"type": "message_start", "message": {"id": "tool-message"}}),
+                stream({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "call", "name": "Read"}}),
+                snapshot("tool-message", {"type": "tool_use", "id": "call", "name": "Read", "input": {}}),
+                stream({"type": "content_block_stop", "index": 0}),
+                stop,
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "call", "content": "Synthetic."}]}},
+                stream({"type": "message_start", "message": {"id": "final-message"}}),
+                stream({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}}),
+                snapshot("final-message", {"type": "thinking", "thinking": "Synthetic."}),
+                stream({"type": "content_block_stop", "index": 0}),
+                stream({"type": "content_block_start", "index": 1, "content_block": {"type": "text"}}),
+                stream({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Done."}}),
+                snapshot("final-message", {"type": "text", "text": "Done."}),
+                stream({"type": "content_block_stop", "index": 1}),
+                stop, stop,
+            ]
+            with (subprocess.Popen(executable, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process,
+                  ThreadPoolExecutor(max_workers=1) as reader):
+                try:
+                    delivered = []
+                    for record in steps:
+                        line = json.dumps(record) + "\n"
+                        process.stdin.write(line)
+                        process.stdin.flush()
+                        self.assertEqual(reader.submit(process.stdout.readline).result(timeout=15), line)
+                        if record.get("event", {}).get("type") == "content_block_delta":
+                            self.assertEqual([message for message, _ in _report_timing.read_completions(log)], [1])
+                            native = _report_timing.read_deltas(log)
+                            self.assertEqual([message for message, _ in native], [2])
+                            delivered.append((2, _report_timing.record_delivery(log, 2)))
+                            self.assertTrue(_report_timing.precedes(native[-1][1], delivered[-1][1]))
+                    process.stdin.close()
+                    self.assertEqual(process.wait(timeout=15), 0)
+                finally:
+                    if process.poll() is None:
+                        process.stdin.close()
+                        process.kill()
+            completions = _report_timing.read_completions(log)
+            self.assertEqual([message for message, _ in completions], [1, 2])
+            self.assertEqual(_report_timing.delta_verdict(completions, delivered), _report_timing.PASS)
+            self.assertEqual(_report_timing.delta_verdict(completions, [(1, delivered[0][1])]), _report_timing.FAIL)
+            self.assertEqual(_report_timing.verdict("claude", completions, [delivered[0][1]]), _report_timing.PASS)
+            late = _report_timing.record_delivery(log, 2)
+            self.assertEqual(_report_timing.delta_verdict(completions, [(2, late)]), _report_timing.FAIL)
+            self.assertEqual(_report_timing.verdict("claude", completions, [late]), _report_timing.FAIL)
+
     def test_native_interpreter_launcher_preserves_arguments_and_stdin(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve() / "observer with spaces and café"
@@ -153,6 +211,16 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
             workspace.mkdir()
             run = report_scenario(provider, MARKER)
             steps = run["steps"]
+            if provider == "claude":
+                # A completed thinking block must not end the report's message.
+                for index in (2, 3, 5):
+                    steps[index]["emit"]["event"]["index"] = 1
+                steps[2:2] = [
+                    {"emit": {"type": "stream_event", "event": {"type": "content_block_start", "index": 0,
+                                                                     "content_block": {"type": "thinking"}}}},
+                    {"emit": {"type": "assistant", "message": {"id": "primary", "content": [{"type": "thinking", "thinking": "Synthetic."}]}}},
+                    {"emit": {"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}}},
+                ]
             if final_only:
                 steps[:2] = [{"emit": {"type": "item.completed", "item": {
                     "id": "final", "type": "agent_message", "text": MARKER + "\nDone."}}}]

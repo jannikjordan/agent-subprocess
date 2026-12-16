@@ -241,8 +241,9 @@ changes still affect what the provider accepts when a job starts.
 
 On December 15, 2026, fresh ephemeral `prompt_only` runs passed on
 Apple Silicon macOS with Claude Code 2.1.347 (`haiku`) and codex-cli
-0.177.4 (`gpt-6-luna`, low effort). Other run routes return
-`unsupported_setting` for `output_schema`.
+0.177.4 (`gpt-6-luna`, low effort), and on Linux x64 (Debian 13) with
+Claude Code 2.1.348 (`haiku`) and codex-cli 0.177.4. Other run routes
+return `unsupported_setting` for `output_schema`.
 
 Claude Code print mode accepts an inline `--json-schema` argument. The
 schema can appear in the process list. Use schemas without secrets. The
@@ -257,9 +258,16 @@ residue. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interac
 
 ## Answer deltas
 
-Explicit `answer_deltas=True` has no passing live evidence rows yet, including
-Claude. `ProviderInfo.feature_status()` reports it unavailable. Claude's
-default native streaming remains enabled. Clean Codex exec supplies complete
+On December 16, 2026, explicit `answer_deltas=True` passed for Claude
+Code with `haiku` on Apple Silicon macOS (Claude Code 2.1.347) for
+`prompt_only` and `workspace_read`, each with a fresh ephemeral run, a
+fresh persistent run and a persistent resume; the `workspace_read` cells
+included a tool turn before the answer. On Linux x64 (Debian 13, Claude
+Code 2.1.348) the `prompt_only` fresh ephemeral and fresh persistent runs
+passed. Linux resume stays off until the writer claim location works
+with a umask of 002 (issue #151). Windows cells are not verified yet.
+`ProviderInfo.feature_status()` reports every other Claude D route
+unavailable. Claude's default native streaming remains enabled. Clean Codex exec supplies complete
 snapshots. Every clean Codex D request is refused before CLI discovery,
 including help and account probes. No clean run uses App Server inference.
 
@@ -279,8 +287,8 @@ the observer independently and does not qualify a live provider.
 ## Task reports
 
 On December 15, 2026, fresh ephemeral `prompt_only` Codex runs passed
-on Apple Silicon macOS with codex-cli 0.177.4 (`gpt-6-luna`, low
-effort). Every other route returns `unsupported_setting` for `reports`
+on Apple Silicon macOS and Linux x64 (Debian 13) with codex-cli 0.177.4
+(`gpt-6-luna`, low effort). Every other route returns `unsupported_setting` for `reports`
 before any CLI starts. Claude Code routes are not verified yet: with
 Claude Code 2.1.347 (`haiku`), the fresh ephemeral run did not emit the
 instructed report line, and the persistent run delivered its report after
@@ -304,6 +312,16 @@ checks. Diagnostic clock samples can tie, including across processes.
 Deadlines still bound timeliness. Raw timestamp-only evidence or observations
 from different runs give an inconclusive verdict and cannot qualify a cell.
 The legacy `read_log` clock samples remain available for diagnostic displays.
+
+For Claude, the observer associates deltas with the primary `message_start`
+ID and records completion only at `stream_event.event.type=message_stop`.
+An `assistant` record completes one content block. Thinking, text and tool
+blocks can share a message ID, so none of those snapshots ends the message.
+Missing start/stop events cannot qualify that message. Codex still completes
+at `item.completed`. This follows the official
+[streaming message flow](https://code.claude.com/docs/en/agent-sdk/streaming-output#message-flow).
+Checked December 16, 2026 with Claude Code 2.1.347, `claude --version` and
+`claude --help` (`--output-format stream-json`, `--include-partial-messages`).
 
 Claude Code receives the instruction through `--append-system-prompt` and
 keeps `--system-prompt-snapshot off` on persistent launches. Codex exec

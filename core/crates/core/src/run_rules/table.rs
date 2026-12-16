@@ -104,6 +104,17 @@ pub(super) const ALTERNATIVE: &str = "For {feature}, use {settings}, omit approv
 pub(super) const MISSING_BUILD: &str = "Requires a {provider} build and worker advertising {capability} for {permissions} and {retention}.";
 pub(crate) const EVIDENCE: &[Route] = &[
     ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),
+    ("output_schema", "claude", "linux", "prompt_only", "ephemeral"),
     ("output_schema", "codex", "darwin", "prompt_only", "ephemeral"),
+    ("output_schema", "codex", "linux", "prompt_only", "ephemeral"),
     ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
+    ("reports", "codex", "linux", "prompt_only", "ephemeral"),
+    ("answer_deltas", "claude", "darwin", "prompt_only", "ephemeral"),
+    ("answer_deltas", "claude", "darwin", "prompt_only", "persistent"),
+    ("answer_deltas", "claude", "darwin", "prompt_only", "resume"),
+    ("answer_deltas", "claude", "darwin", "workspace_read", "ephemeral"),
+    ("answer_deltas", "claude", "darwin", "workspace_read", "persistent"),
+    ("answer_deltas", "claude", "darwin", "workspace_read", "resume"),
+    ("answer_deltas", "claude", "linux", "prompt_only", "ephemeral"),
+    ("answer_deltas", "claude", "linux", "prompt_only", "persistent"),
 ];

@@ -248,18 +248,16 @@ mod tests {
                         Session::Resume("id"),
                     ] {
                         let route = RunRoute::new(provider, platform, permission, session);
-                        let verified = platform == Platform::Darwin
-                            && permission == Permission::PromptOnly
-                            && session == Session::Ephemeral;
-                        assert!(!supports_route(RunOptIn::AnswerDeltas, route, None));
-                        assert_eq!(
-                            supports_route(RunOptIn::OutputSchema, route, None),
-                            verified
-                        );
-                        assert_eq!(
-                            supports_route(RunOptIn::Reports, route, None),
-                            verified && provider == Provider::Codex
-                        );
+                        for feature in RunOptIn::ALL {
+                            let verified = run_rules::EVIDENCE.contains(&(
+                                feature.name(),
+                                provider.name(),
+                                platform.name(),
+                                permission.name(),
+                                route.retention.name(),
+                            ));
+                            assert_eq!(supports_route(feature, route, None), verified);
+                        }
                     }
                 }
             }

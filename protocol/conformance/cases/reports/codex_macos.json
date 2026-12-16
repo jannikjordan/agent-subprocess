@@ -1,8 +1,8 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A verified fresh Codex run on macOS turns a declared marker line into a typed report and keeps it out of the answer.",
+  "description": "A verified fresh Codex run turns a declared marker line into a typed report and keeps it out of the answer.",
   "operation": "run",
-  "tags": ["macos_only"],
+  "run_evidence": [{"feature": "reports", "provider": "codex", "permissions": "prompt_only", "retention": "ephemeral", "present": true}],
   "requires": ["reports"],
   "request": {"provider": "codex", "prompt": {"text": "Report the synthetic milestone."}, "reports": {"reports": [{"name": "milestone", "fields": {"step": "string"}}]}},
   "fake": {"codex": {
