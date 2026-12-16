@@ -4,6 +4,14 @@
 
 ### Added
 
+- Add keyword-only `approval_policy` to both requests and
+  `approval_timeout_seconds` to run requests. The policy vocabulary is negotiated
+  independently of interactive support. All policy cells remain unqualified and
+  fail before launch; configured runs still require separate activation.
+- Implement automatic one-use approval replies with independent SDK and core
+  action checks, native scope filtering and a frozen-policy check at native write.
+  Policy receipts use the existing bounded dispatcher without requiring an iterator.
+
 - Add opt-in `list_providers(operation="run" | "interactive")` to collect
   candidate facts with extra help or fallback-version probes as needed. Default
   inventory keeps its existing probe sequence. Synchronous feature checks never

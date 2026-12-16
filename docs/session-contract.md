@@ -303,6 +303,54 @@ In `full_access`, the app can answer questions. If Codex requests an action
 approval for the active turn, the core declines it and ends the session
 with `unsupported_setting`.
 
+### Optional approval policies
+
+Both request types accept keyword-only `approval_policy=None`, `"auto_approve"`
+or `"auto_deny"`. Omission preserves manual chat behavior. Every policy cell is
+currently unavailable: requesting either value raises `SessionError` at chat open
+or `RunSettingError` at run entry, before a transport or provider starts.
+`approval_timeout_seconds=None` is also present on run requests, with positive
+finite overrides reserved for configured manual runs. Those routes remain disabled.
+The `approval_policy` hello bit declares vocabulary, not qualification or permission.
+
+Qualification is separate for each operation, provider, OS, approval mode,
+retention and policy value. Policies require `ask`, `accept_edits` or `plan`.
+Opening an elevated mode with a policy, or switching an active policy into
+`auto_review` or `full_access`, is refused. No fallback removes the policy.
+
+Check availability before showing a policy option. This example keeps manual
+approvals until the selected policy cell has evidence:
+
+```python
+checks = provider.feature_status(operation="interactive", approval_mode="ask")
+auto_deny = next(item for item in checks if item.name == "auto_deny")
+request = SessionRequest(
+    "codex", workspace, workspace_trusted=True, approval_mode="ask",
+    approval_timeout_seconds=30,
+    approval_policy="auto_deny" if auto_deny.available else None,
+)
+```
+
+Native allow rules, preauthorized tools, hooks and MCP can act without a host
+request. Neither manual mode nor auto-deny confines them. Workspace consent
+is still required. Auto-approve can execute arbitrary code.
+
+For a qualified policy, the SDK submits one ordinary reply and rejects competing
+manual replies. It consumes receipts without a public iterator. The core never
+creates a positive reply. It rechecks the offered decision, frozen policy,
+unchanged action and scope at the native write boundary. A positive automatic
+reply requires a complete current local preview, an offered refusal and a
+one-use Claude tool input, Codex command or exact root-free patch. Network
+approvals, extra permissions, amendments, lasting grants, questions, plan exits
+and unknown scope cannot be automatically accepted. Native scope is checked
+before projecting choices onto the public card.
+
+Auto-deny and ineligible auto-approve choose offered `deny`, then `decline`,
+then `cancel`. Without an offered safe refusal, the core uses native denial or
+interrupts the exact turn under the existing control timeout, even without a
+chat approval timer. A missing or rejected SDK policy reply cancels the exchange.
+Pending IDs are invalidated when their action changes or the turn stops.
+
 ### Turns and approvals
 
 Use one `events()` iterator for the entire session. Wait for `TurnFinished`

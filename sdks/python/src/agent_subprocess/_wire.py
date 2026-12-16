@@ -76,6 +76,8 @@ _OPT_IN_FIELDS = {
     "resume_session_id": "session",
     "reports": "reports",
     "answer_deltas": "answer_deltas",
+    "approval_policy": "approval_policy",
+    "approval_timeout_seconds": "run_user_cli",
 }
 # The exact values each declared report field type accepts (S1a numbers:
 # integral values decode to int, fractions to Decimal; bool is distinct).
@@ -180,6 +182,13 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
     fields: dict[str, Any] = {}
+    if request.approval_policy is not None:
+        from . import _protocol_tables as tables
+        if request.approval_policy not in tables.APPROVAL_POLICY["values"]:
+            raise WireError("invalid_request", tables.APPROVAL_POLICY["invalid"])
+        fields["approval_policy"] = request.approval_policy
+    if request.approval_timeout_seconds is not None:
+        fields["approval_timeout_seconds"] = _deadline(request.approval_timeout_seconds)
     if type(request.answer_deltas) is not bool:
         raise WireError(*invalid_selector("answer_deltas"))
     if request.answer_deltas:

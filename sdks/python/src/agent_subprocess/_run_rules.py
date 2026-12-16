@@ -154,7 +154,7 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
     features = tuple(name for name in FEATURES if (
         request.answer_deltas is True if name == "answer_deltas" else getattr(request, name) is not None
     ))
-    if not features and request.answer_deltas is False:
+    if not features and request.answer_deltas is False and request.approval_policy is None and request.approval_timeout_seconds is None:
         return
     try:
         _provider(request.provider)
@@ -163,6 +163,20 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
     except WireError as error:
         raise RunSettingError(error.code, error.message) from None
     failed = selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas)
+    if failed:
+        raise RunSettingError(*failed)
+    if request.approval_policy is not None or request.approval_timeout_seconds is not None:
+        from ._approval_policy import check
+        if request.approval_timeout_seconds is not None:
+            try:
+                _deadline(request.approval_timeout_seconds)
+            except WireError:
+                raise RunSettingError("invalid_request", "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero.") from None
+        failed = check(request.approval_policy, operation="run", provider=request.provider,
+                       mode="ask", retention="resume" if request.resume_session_id else request.session)
+        if failed:
+            raise RunSettingError(*failed)
+        raise RunSettingError("unsupported_setting", "Run approval bounds require a configured manual route. Omit approval_timeout_seconds.")
     if failed is None:
         mode = RunMode(request.provider, host_os() if os is None else os, request.permissions,
                        "resume" if request.resume_session_id is not None else request.session, features)
@@ -286,7 +300,13 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             if opts or "workspace_read" in names:
                 return "unsupported_setting", "Run-only features are unavailable for interactive sessions. Use operation=\"run\"."
             if any(x in names for x in ("auto_approve", "auto_deny")):
-                return "unsupported_setting", "Approval policies are unavailable in this build. Omit approval_policy and handle approvals with events() and reply()."
+                from ._approval_policy import check
+                for policy in (x for x in names if x in ("auto_approve", "auto_deny")):
+                    failed = check(policy, operation=operation, provider=info.provider, mode=approval_mode, retention=keep)
+                    if failed:
+                        return failed
+                if "approval_policy" not in hello:
+                    return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
         bits = [*(opts if operation == "run" else ("interactive",))]
         if keep != "ephemeral":
             bits.append("session" if operation == "run" else "interactive")

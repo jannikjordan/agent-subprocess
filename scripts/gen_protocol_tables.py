@@ -271,6 +271,8 @@ def run_mode() -> dict:
     routes = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["routes"]
     keys = set()
     for route in routes:
+        if route["feature"] == "approval_policy":
+            continue
         key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
         if (
             set(route) != {"feature", *ROUTE_KEYS, "receipt"}
@@ -344,6 +346,8 @@ def render_python(data: dict) -> str:
     lines.append(f"DROPPABLE = frozenset({{{rules}}})")
     lines.append(f"PERSISTENT_SESSION_COMMANDS = {tuple(load('common')['x-persistent-session-commands'])!r}")
     lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
+    lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
+    lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
     run = data["RUN_MODE"]
     lines.append("# Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).")
     lines.append(f"RUN_LABELS = {run['labels']!r}")
@@ -359,6 +363,33 @@ def render_python(data: dict) -> str:
     lines.extend(f"    {key!r}," for key in run["evidence"])
     lines.append("})")
     return "\n".join(lines) + "\n"
+
+
+def policy_evidence() -> tuple:
+    """Validate policy rows independently from ordinary run qualification."""
+    config = load("run")["x-approval-policy"]
+    if any(load(name)["properties"]["approval_policy"].get("enum") != config["values"]
+           for name in ("run", "open-session")):
+        raise ValueError("Policy selector domains disagree")
+    keys = ("operation", "provider", "os", "mode", "retention", "policy")
+    domains = (("run", "interactive"), ("claude", "codex"), ("darwin", "linux", "win32"),
+               ("ask", "accept_edits", "plan"), ("ephemeral", "persistent", "resume"),
+               tuple(load("run")["x-approval-policy"]["values"]))
+    rows = []
+    for row in json.loads(RUN_EVIDENCE.read_text())["routes"]:
+        if row["feature"] != "approval_policy":
+            continue
+        if (set(row) != {"feature", "receipt", *keys}
+            or not isinstance(row["receipt"], str) or not row["receipt"].strip()
+            or any(row[key] not in domain for key, domain in zip(keys, domains))):
+            raise ValueError("Invalid approval policy evidence row")
+        value = tuple(row[key] for key in keys)
+        if value in rows:
+            raise ValueError("Duplicate approval policy evidence row")
+        if row["operation"] == "run":
+            raise ValueError("Run policy evidence requires a configured manual route (U3)")
+        rows.append(value)
+    return tuple(sorted(rows))
 
 
 def rust_str(text: str) -> str:
@@ -383,6 +414,13 @@ def render_rust(data: dict) -> str:
         "",
     ]
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
+    config = load("run")["x-approval-policy"]
+    for name in ("invalid", "elevated", "unavailable"):
+        lines.append(f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};")
+    for name in ("values", "modes"):
+        lines.append(f"pub(crate) const POLICY_{name.upper()}: &[&str] = {rust_strs(config[name])};")
+    rows = ", ".join("(" + ", ".join(map(rust_str, row)) + ")" for row in policy_evidence())
+    lines.append(f"pub(crate) const POLICY_EVIDENCE: &[(&str, &str, &str, &str, &str, &str)] = &[{rows}];")
     for key in ROUTE_KEYS:
         pairs = ", ".join(f"({rust_str(name)}, {rust_str(label)})" for name, label in run["labels"][key].items())
         lines.append(f"pub(super) const {key.upper()}_LABELS: &[(&str, &str)] = &[{pairs}];")

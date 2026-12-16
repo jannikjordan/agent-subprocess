@@ -54,6 +54,7 @@ pub(crate) struct OpenSession {
     turn: Option<f64>,
     idle: Option<f64>,
     approval_timeout: Option<f64>,
+    approval_policy: Option<String>,
 }
 
 fn invalid() -> Failure {
@@ -162,6 +163,19 @@ impl OpenSession {
         {
             return Err(invalid());
         }
+        let approval_policy = approval::check_policy(
+            frame.get("approval_policy"),
+            "interactive",
+            provider.name(),
+            mode,
+            if resume.is_some() {
+                "resume"
+            } else if ephemeral {
+                "ephemeral"
+            } else {
+                "persistent"
+            },
+        )?;
         let executable = protocol::executable(frame.get("executable")).map_err(|()| invalid())?;
         let names = match frame.get("env_passthrough") {
             Some(names) => serde_json::from_value(names.clone()).map_err(|_| invalid())?,
@@ -192,6 +206,7 @@ impl OpenSession {
             turn: seconds(&frame, "turn_deadline_seconds")?,
             idle: seconds(&frame, "idle_close_seconds")?,
             approval_timeout: seconds(&frame, "approval_timeout_seconds")?,
+            approval_policy,
         })
     }
 }
@@ -246,6 +261,7 @@ pub(crate) enum Replacement {
 // The adapter serializes native request publication, dispatch and input cutoff.
 struct ProviderState {
     live: Vec<approval::Live>,
+    policy: Option<String>,
     approvals_changed: watch::Sender<()>,
     writing: Option<WritingApproval>,
     next_instance: u64,
@@ -260,6 +276,7 @@ impl Default for ProviderState {
     fn default() -> Self {
         Self {
             live: Vec::new(),
+            policy: None,
             approvals_changed: watch::channel(()).0,
             writing: None,
             next_instance: 0,
@@ -412,7 +429,13 @@ impl ProviderEvents {
                 state
                     .live
                     .retain(|live| !live.key.same_native(&request.key));
-                state.live.push(approval::Live::new(request));
+                if let Some(policy) = state.policy.as_deref() {
+                    request.restrict_policy(policy);
+                }
+                let policy = state.policy.clone();
+                state
+                    .live
+                    .push(approval::Live::with_policy(request, policy));
             }
             ProviderEvent::Withdraw(key) => state.live.retain(|live| &live.key != key),
             ProviderEvent::ApprovalDispatched(instance, approval::Outcome::Unwritable(_)) => {
@@ -1000,7 +1023,10 @@ pub(crate) async fn run(
     let (outcome, native_id) = match prepared {
         Ok(Some((adapter, request, startup, claim, modes))) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
-            let gate = Arc::new(Mutex::new(ProviderState::default()));
+            let gate = Arc::new(Mutex::new(ProviderState {
+                policy: request.approval_policy.clone(),
+                ..ProviderState::default()
+            }));
             let mut transport = adapter.start(
                 &request,
                 ProviderEvents {
@@ -1562,6 +1588,14 @@ impl<'a> Session<'a> {
             }
             "interrupt" => return self.interrupt(Some(command)),
             "set_mode" => match mode.expect("set_mode").and_then(|(mode, acknowledged)| {
+                if self.request.approval_policy.is_some()
+                    && !crate::run_rules::POLICY_MODES.contains(&mode)
+                {
+                    return Err(Failure::new(
+                        "unsupported_setting",
+                        crate::run_rules::POLICY_ELEVATED,
+                    ));
+                }
                 validate_mode(self.id.provider, mode, acknowledged)?;
                 require_mode_mapping(mode, self.permission_modes)?;
                 Ok(mode)
@@ -2146,6 +2180,14 @@ impl<'a> Session<'a> {
             self.approvals.push(pending);
             return Ok(());
         }
+        if let Some(policy) = self.request.approval_policy.as_deref() {
+            pending.request.restrict_policy(policy);
+            if approval::offered_refusal(&pending.request.preview).is_none() {
+                pending.terminal = Some("turn_ended");
+                self.approvals.push(pending);
+                return Ok(());
+            }
+        }
         if let Err(error) = pending.request.normalize() {
             pending.terminal = Some("draining");
             self.approvals.push(pending);
@@ -2187,6 +2229,17 @@ impl<'a> Session<'a> {
                 })
                 .ok_or_else(|| approval::rejected("request_not_pending"))?;
             let reply = self.approvals[index].validate_reply(frame)?;
+            if self
+                .request
+                .approval_policy
+                .as_deref()
+                .is_some_and(|policy| {
+                    approval::policy_decision(policy, &self.approvals[index].request.preview)
+                        != Some(reply.decision.as_str())
+                })
+            {
+                return Err(approval::rejected("decision_not_offered"));
+            }
             if self.request.ephemeral && reply.plan_exit_mode().is_some() {
                 return Err(unsupported());
             }
@@ -2447,6 +2500,19 @@ mod tests {
             crate::process::StopHandle,
         ),
     ) {
+        with_policy_turn(None, test);
+    }
+
+    fn with_policy_turn(
+        policy: Option<&str>,
+        test: impl FnOnce(
+            Session<'_>,
+            mpsc::Receiver<Control>,
+            ProviderEvents,
+            mpsc::Receiver<ProviderEvent>,
+            crate::process::StopHandle,
+        ),
+    ) {
         let (signal, stop) = stop_channel();
         let writer = Writer::new();
         let id = RunIdentity {
@@ -2469,6 +2535,7 @@ mod tests {
             startup: 120.0,
             turn: None,
             approval_timeout: None,
+            approval_policy: policy.map(str::to_owned),
             idle: None,
         };
         let (control, controls) = mpsc::channel(1);
@@ -2483,7 +2550,10 @@ mod tests {
             admission_dir: Default::default(),
         };
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
-        let gate = Arc::new(Mutex::new(ProviderState::default()));
+        let gate = Arc::new(Mutex::new(ProviderState {
+            policy: policy.map(str::to_owned),
+            ..ProviderState::default()
+        }));
         let provider = ProviderEvents {
             claim: Arc::new(WriterClaim::new(Store::new(id.provider, None), None)),
             events,
@@ -2511,6 +2581,109 @@ mod tests {
             next_mode: None,
         });
         test(session, controls, provider, rx, signal);
+    }
+
+    #[test]
+    fn policy_reply_rechecks_the_frozen_choice_and_settles_one_receipt() {
+        for policy in ["auto_approve", "auto_deny"] {
+            for forged in [false, true] {
+                with_policy_turn(
+                    Some(policy),
+                    |mut session, mut controls, provider, mut events, _| {
+                        runtime().block_on(async {
+                        let (_, close) = watch::channel(None);
+                        provider.send(ProviderEvent::Approval(request("native"))).await.unwrap();
+                        session.pump(&mut events, &close, false).unwrap();
+                        let card = session.writer.take_session_event().unwrap();
+                        let choice = if (policy == "auto_approve") != forged { "allow" } else { "deny" };
+                        session.approval_reply(Command { id:"reply".into(), result:session.writer.command_slots_for_test() },
+                            json!({"request_id":card["data"]["request_id"],"decision":choice}).as_object().unwrap()).unwrap();
+                        session.pump(&mut events, &close, false).unwrap();
+                        if forged {
+                            let receipt = session.writer.take_session_event().unwrap();
+                            assert_eq!(receipt["data"]["outcome"], "rejected");
+                            assert!(controls.try_recv().is_err());
+                        } else {
+                            let Control::Approval(dispatch) = controls.try_recv().unwrap() else { panic!("expected reply") };
+                            provider.dispatch(dispatch, |reply| { assert_eq!(reply.decision, choice); Ok(()) }).await.unwrap();
+                            session.pump(&mut events, &close, false).unwrap();
+                            let receipt = session.writer.take_session_event().unwrap();
+                            assert_eq!(receipt["data"]["outcome"], "accepted");
+                            let resolution = session.writer.take_session_event().unwrap();
+                            assert_eq!(resolution["kind"], "approval_resolved");
+                            assert!(session.approvals.is_empty());
+                            assert!(session.writer.take_session_event().is_none());
+                        }
+                    });
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn policy_rejects_elevated_switch_before_native_control() {
+        for policy in ["auto_approve", "auto_deny"] {
+            for mode in ["auto_review", "full_access"] {
+                with_policy_turn(Some(policy), |mut session, mut controls, _, _, _| {
+                    session.turn = None;
+                    session
+                        .command(
+                            "switch".into(),
+                            json!({"type":"set_mode", "approval_mode":mode,
+                        "acknowledge_unrestricted":true})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                            session.writer.command_slots_for_test(),
+                        )
+                        .unwrap();
+                    let result = session.writer.take_session_event().unwrap();
+                    assert_eq!(result["data"]["outcome"], "rejected");
+                    assert_eq!(
+                        result["data"]["error"]["message"],
+                        crate::run_rules::POLICY_ELEVATED
+                    );
+                    assert!(controls.try_recv().is_err());
+                    assert!(!session.closing);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn policy_accept_only_refuses_without_card_or_timer() {
+        for policy in ["auto_approve", "auto_deny"] {
+            with_policy_turn(
+                Some(policy),
+                |mut session, mut controls, provider, mut events, _| {
+                    runtime().block_on(async {
+                        let (_, close) = watch::channel(None);
+                        let mut native = request("native");
+                        native.preview["decisions"] = json!(["allow"]);
+                        provider
+                            .send(ProviderEvent::Approval(native))
+                            .await
+                            .unwrap();
+                        session.pump(&mut events, &close, false).unwrap();
+                        assert!(session.writer.take_session_event().is_none());
+                        let Control::Approval(dispatch) = controls.try_recv().unwrap() else {
+                            panic!("expected denial")
+                        };
+                        assert!(dispatch.deadline.is_none());
+                        provider
+                            .dispatch(dispatch, |reply| {
+                                assert_eq!(reply.decision, "deny");
+                                Ok(())
+                            })
+                            .await
+                            .unwrap();
+                        session.pump(&mut events, &close, false).unwrap();
+                        assert!(session.approvals.is_empty());
+                    });
+                },
+            );
+        }
     }
 
     #[test]

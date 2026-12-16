@@ -6,6 +6,7 @@
   "type": "object",
   "required": ["type", "session_ref", "provider", "cwd", "permissions", "workspace_trusted", "approval_mode"],
   "properties": {
+    "approval_policy": {"type": "string", "enum": ["auto_approve", "auto_deny"]},
     "type": {"const": "open_session"},
     "session_ref": {
       "description": "Assigned by the SDK and echoed by the core in every session_event and in the session result.",

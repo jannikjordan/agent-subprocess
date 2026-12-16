@@ -88,6 +88,11 @@ def encode_open_session(
     if request.session == "ephemeral" and (request.resume_session_id is not None or request.title is not None):
         raise _bad_request("Resume and titles require a persistent interactive session.")
 
+    from ._approval_policy import check
+    failed = check(request.approval_policy, operation="interactive", provider=request.provider,
+                   mode=request.approval_mode, retention="resume" if request.resume_session_id else request.session)
+    if failed:
+        raise WireError(*failed)
     frame: dict[str, Any] = {
         "type": "open_session",
         "session_ref": session_ref,
@@ -101,6 +106,7 @@ def encode_open_session(
         **_model_fields(request),
         "resume_session_id": request.resume_session_id,
         "title": request.title,
+        "approval_policy": request.approval_policy,
     }.items():
         if value is not None:
             frame[key] = value
@@ -437,10 +443,11 @@ def _validate_event(frame: dict[str, Any]) -> None:
 class SessionFrames:
     """Decode hello and one session's ordered, identity-checked frames."""
 
-    def __init__(self, session_ref: str, provider: Provider, *, approval_mode: str = "ask", ephemeral: bool = False):
+    def __init__(self, session_ref: str, provider: Provider, *, approval_mode: str = "ask", ephemeral: bool = False, policy: bool = False):
         self._identity = session_ref, provider
         self._approval_mode = approval_mode
         self._ephemeral = ephemeral
+        self._policy = policy
         self._greeted = False
         self._finished = False
         self._sequence = 0
@@ -457,6 +464,8 @@ class SessionFrames:
             hello = _decode_hello(frame)
             if "interactive" not in hello.features:
                 raise WireError("unsupported_setting", "The core does not support interactive sessions.")
+            if self._policy and "approval_policy" not in hello.features:
+                raise WireError("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
             check_permission_modes(self._approval_mode, hello.features)
             if self._ephemeral and EPHEMERAL_SESSIONS_FEATURE not in hello.features:
                 raise WireError("unsupported_setting", "The core does not support ephemeral interactive sessions.")
