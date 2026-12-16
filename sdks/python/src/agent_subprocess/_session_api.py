@@ -1,12 +1,14 @@
 """One interactive session handle for all provider adapters."""
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 from uuid import uuid4
 
 from ._core import CoreLocation, CoreTransport, SessionOperation
 from ._models import SessionRequest
+from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
 from ._session_events import (
     CommandResult,
     SessionError,
@@ -24,6 +26,107 @@ _CLOSING = SessionFailure("session_closing", "The session is closing or has clos
 _Outcome = CommandResult | SessionFailure
 
 
+class _ReceiptDispatcher:
+    """Register bounded commands and serialize writes independently of receipts."""
+
+    def __init__(self, transport: CoreTransport):
+        self._transport = transport
+        self._pending: dict[str, asyncio.Future[_Outcome]] = {}
+        self._sizes: dict[str, int] = {}
+        self._bytes = 0
+        self._queued: deque[tuple[str, bytes]] = deque()
+        self._sent: set[str] = set()
+        self._writer: asyncio.Task[None] | None = None
+        self._failure: SessionFailure | None = None
+        self._closing = False
+        self._capacity = asyncio.Event()
+
+    def __bool__(self) -> bool:
+        return bool(self._pending)
+
+    @property
+    def stopped(self) -> bool:
+        """Whether receipt loss has ended dispatch and public buffering must drain."""
+        return self._failure is not None
+
+    async def register(
+        self, command_id: str, frame: bytes, *, closing: bool = False,
+    ) -> asyncio.Future[_Outcome]:
+        """Await admission outside the reader, then register before scheduling I/O."""
+        pending: asyncio.Future[_Outcome] = asyncio.get_running_loop().create_future()
+        if len(frame) > CONTROL_RESERVE_BYTES:
+            pending.set_result(SessionFailure("invalid_request", "The session command is too large."))
+            return pending
+        while True:
+            failure = self._failure or (_CLOSING if self._closing and not closing else None)
+            if failure is not None:
+                pending.set_result(failure)
+                return pending
+            if len(self._pending) < SESSION_QUEUE_FRAMES and self._bytes + len(frame) <= CONTROL_RESERVE_BYTES:
+                break
+            self._capacity.clear()
+            await self._capacity.wait()
+        self._pending[command_id] = pending
+        self._sizes[command_id] = len(frame)
+        self._bytes += len(frame)
+        self._queued.append((command_id, frame))
+        self._transport.flow_changed()
+        if self._writer is None:
+            self._writer = asyncio.create_task(self._write_commands())
+        return pending
+
+    async def _write_commands(self) -> None:
+        try:
+            while self._queued:
+                if not await self._transport.session_writable():
+                    await self._transport.result()
+                    return
+                if self._failure is not None or not self._queued:
+                    return
+                command_id, frame = self._queued.popleft()
+                self._sent.add(command_id)
+                self._transport.write_frame(frame)
+        except (OSError, RuntimeError):
+            error = WireError("core_error", "The session command could not be written.")
+            self.finish(SessionFailure(error.code, error.message))
+            self._transport.session_failed(error)
+        finally:
+            self._writer = None
+
+    def discard_queued(self, failure: SessionFailure) -> None:
+        """Withdraw commands which have not reached the writer when close wins."""
+        self._closing = True
+        self._capacity.set()
+        while self._queued:
+            command_id, _ = self._queued.popleft()
+            self._bytes -= self._sizes.pop(command_id)
+            self._pending.pop(command_id).set_result(failure)
+
+    def consume(self, result: CommandResult) -> None:
+        """Settle a receipt before its public event can encounter backpressure."""
+        command_id = result.command_id
+        if command_id not in self._sent:
+            raise _bad_frame("The core sent a command result without a submitted command.")
+        self._sent.remove(command_id)
+        self._bytes -= self._sizes.pop(command_id)
+        self._pending.pop(command_id).set_result(result)
+        self._capacity.set()
+
+    def finish(self, failure: SessionFailure) -> None:
+        """Release all reservations and settle even abandoned receipt waiters."""
+        self._failure = failure
+        self._capacity.set()
+        for pending in self._pending.values():
+            pending.set_result(failure)
+        self._pending.clear()
+        self._sizes.clear()
+        self._sent.clear()
+        self._queued.clear()
+        self._bytes = 0
+        if self._writer is not None and self._writer is not asyncio.current_task():
+            self._writer.cancel()
+
+
 class AssistantSession:
     """An interactive session with one ordered event stream and many turns."""
 
@@ -36,14 +139,15 @@ class AssistantSession:
         self._queue = SessionQueue(self._ref, self._provider)
         self._available = asyncio.Event()
         self._consumer = False
-        self._pending: dict[str, asyncio.Future[_Outcome]] = {}
+        self._approvals: set[str] = set()
         self._close: asyncio.Task[_Outcome] | None = None
         self._finished: SessionResult | None = None
         self._transport = CoreTransport(
             core, SessionOperation(self._ref, request, executable), lambda frame: None,
             on_settled=self._settle, session_sink=self._on_frame,
-            session_can_read=lambda: self._queue.can_read(awaiting_result=bool(self._pending)),
+            session_can_read=lambda: self._queue.can_read(awaiting_result=bool(self._receipts) or bool(self._approvals)),
         )
+        self._receipts = _ReceiptDispatcher(self._transport)
 
     async def _open(self) -> None:
         try:
@@ -63,7 +167,7 @@ class AssistantSession:
         while True:
             frame = self._queue.pop()
             if frame is not None:
-                self._transport.flow_changed()
+                self._transport.session_progress()
                 yield public_event(frame)
             elif self._finished is not None:
                 yield SessionFinished(
@@ -118,6 +222,7 @@ class AssistantSession:
         if self._close is None:
             self._check_open()
             command_id = uuid4().hex
+            self._receipts.discard_queued(_CLOSING)
             self._queue.begin_close(command_id)
             self._transport.start_session_close()
             self._close = asyncio.create_task(self._finish_close(command_id))
@@ -178,33 +283,34 @@ class AssistantSession:
         return outcome
 
     async def _submit(self, command_id: str, frame: bytes, *, closing: bool = False) -> _Outcome:
-        if not await self._transport.session_writable():
-            await self._transport.result()
-            assert self._finished is not None
-            return self._finished.error or _CLOSING
         if self._close is not None and not closing:
             return _CLOSING
-        # The writable check, registration and write run together on this loop.
-        pending: asyncio.Future[_Outcome] = asyncio.get_running_loop().create_future()
-        self._pending[command_id] = pending
-        self._transport.flow_changed()
-        self._transport.write_frame(frame)
-        return await asyncio.shield(pending)
+        pending = await self._receipts.register(command_id, frame, closing=closing)
+        outcome = await asyncio.shield(pending)
+        self._transport.session_progress()
+        return outcome
 
     async def _on_frame(self, frame: dict[str, Any], size: int) -> None:
-        settled = frame["kind"] == "command_result"
+        kind = frame["kind"]
+        if kind == "approval_request":
+            self._approvals.add(frame["data"]["request_id"])
+            if len(self._approvals) > SESSION_QUEUE_FRAMES:
+                raise WireError("consumer_stalled", "The session approval reserve is exhausted.")
+        elif kind == "approval_resolved":
+            self._approvals.discard(frame["data"]["request_id"])
+        settled = kind == "command_result"
         if settled:
             result = public_event(frame)
             assert isinstance(result, CommandResult)
-            pending = self._pending.pop(result.command_id, None)
-            if pending is None:
-                raise _bad_frame("The core sent a command result without a pending command.")
-            pending.set_result(result)
+            self._receipts.consume(result)
 
         def offer() -> bool:
-            if self._transport.session_cancelled:
+            if self._transport.session_cancelled or self._receipts.stopped:
                 self._queue.begin_cancel()
-            if self._queue.offer(frame, size, awaiting_result=bool(self._pending), settled_result=settled):
+            if self._queue.offer(
+                frame, size, awaiting_result=bool(self._receipts) or bool(self._approvals),
+                settled_result=settled or kind == "approval_resolved",
+            ):
                 self._available.set()
                 return True
             return False
@@ -216,14 +322,13 @@ class AssistantSession:
             raise
 
     def _fail_pending(self, failure: SessionFailure) -> None:
-        for pending in self._pending.values():
-            pending.set_result(failure)
-        self._pending.clear()
+        self._receipts.finish(failure)
 
     def _settle(self, finished: Finished) -> None:
         result = finished.result
         assert isinstance(result, SessionResult)
         self._finished = result
+        self._approvals.clear()
         self._fail_pending(result.error or _CLOSING)
         self._queue.finish()
         self._available.set()

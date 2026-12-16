@@ -17,6 +17,15 @@
 
 ### Fixed
 
+- Register interactive commands before waiting for a writable pipe and consume
+  their receipts independently of event iteration. Backpressure command
+  admission and preserve ordinary update truncation while approvals are pending.
+  Wait for consumer progress at exhausted control capacity, with cancellation-aware
+  draining and the existing transport watchdog bound. A consumer that stops
+  reading still fails with `consumer_stalled`. EOF and write failures
+  settle abandoned receipt waiters. Manual approval choices and chat
+  timeout semantics remain unchanged.
+
 - Recheck interactive approval decisions and exact permission scope at the
   native write boundary. Bound native refusal writes even when chat has no
   approval timer, and prevent further grants after a refusal write fails.

@@ -134,7 +134,9 @@ class SessionQueueTest(unittest.TestCase):
         first, second = _event("answer_snapshot"), _event("turn_finished")
         result = _event("command_result", None, command_id="c1")
         queue = saturated()
-        self.assertFalse(queue.offer(result, 1, settled_result=True))
+        with self.assertRaises(WireError) as error:
+            queue.offer(result, 1, settled_result=True)
+        self.assertEqual(error.exception.code, "consumer_stalled")
         self.assertFalse(queue.can_read())
         self.assertIs(queue.pop(), first)
         self.assertTrue(queue.offer(result, 1, settled_result=True))

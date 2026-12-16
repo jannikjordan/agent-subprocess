@@ -1108,6 +1108,7 @@ class CoreTransport:
         self._opening_hello: Hello | None = None
         self._session_hello: Hello | None = None
         self._flow = asyncio.Event()
+        self._session_progress = 0
         self._watchdog_seconds = watchdog_seconds
         self._trace = trace
         self._facts = Facts()
@@ -1193,9 +1194,48 @@ class CoreTransport:
                 self._facts.reader_resumed_at = self._now()
                 self._evaluate()
 
+    def session_progress(self) -> None:
+        """Record public consumption or a resumed receipt waiter and wake the reader."""
+        self._session_progress += 1
+        self.flow_changed()
+
     async def session_offer(self, offer: Callable[[], bool]) -> None:
-        """Retry the held frame without reading another until there is capacity."""
-        await self._wait_flow(offer, reading=True)
+        """Hold a full control frame until progress, cancellation or the stall bound."""
+        progress = self._session_progress
+        deadline: float | None = None
+        timer: asyncio.TimerHandle | None = None
+
+        def ready() -> bool:
+            nonlocal progress, deadline, timer
+            now = self._loop.time()
+            if progress != self._session_progress:
+                progress = self._session_progress
+                deadline = None
+            try:
+                return offer()
+            except WireError as error:
+                if error.code != "consumer_stalled":
+                    raise
+                if deadline is None:
+                    deadline = now + self._watchdog_seconds
+                if now >= deadline:
+                    raise
+                if timer is None or timer.when() != deadline:
+                    if timer is not None:
+                        timer.cancel()
+                    timer = self._loop.call_at(deadline, self.flow_changed)
+                return False
+
+        try:
+            await self._wait_flow(ready, reading=True)
+        finally:
+            if timer is not None:
+                timer.cancel()
+
+    def session_failed(self, error: WireError) -> None:
+        """Stop command dispatch and drain after bounded SDK control overflow."""
+        self._frame_error(error)
+        self.flow_changed()
 
     async def session_writable(self) -> bool:
         """Wait for the preceding write to flush, without waiting for its result."""

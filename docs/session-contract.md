@@ -321,6 +321,48 @@ provider is ready. `SessionState` reports readiness and attestation, and
 `SessionFinished.result` is the authoritative terminal outcome. Handle
 `SessionError` around commands that may race startup or settlement.
 
+Python waits asynchronously for command admission, then registers each command
+before scheduling its write. A bounded dispatcher serializes writes and consumes
+receipts before putting them in `events()`. Admission waits are cancellable;
+close or terminal loss settles callers still waiting for admission.
+Awaiting `reply()` inside iteration works while the intervening lossless events
+fit the queue and reserve. Commands also settle without an event iterator.
+Cancelling a command's waiter leaves the submitted command in flight; it does
+not withdraw a decision. EOF or terminal loss settles every outstanding waiter
+and clears pending cards.
+
+Pending commands and unresolved approval cards keep control processing active.
+Ordinary deltas still truncate with `stream_truncated` accounting when the
+ordinary queue fills; they do not consume the control reserve. Lossless frames
+use bounded read-ahead space so the reader can reach cards, receipts and
+resolutions behind them. Their arrival order is preserved. Before treating
+exhausted capacity as a stalled consumer, the reader waits for consumption or
+a resumed receipt waiter. Progress restarts the existing 30-second transport
+watchdog bound. Cancellation continues draining through the transport lifecycle.
+If the bound passes without progress and capacity remains exhausted, the SDK
+closes command input and reports `consumer_stalled`. A receipt already consumed can
+still return its core outcome before that terminal failure. Always check the
+terminal result and clear displayed cards on terminal loss. Ordinary streaming
+backpressure and the existing chat approval timeout remain unchanged.
+
+There is a hard limit when an iterator awaits a reply and more lossless events
+arrive before its receipt than the ordinary queue and control reserve can hold.
+Both lanes are bounded by 256 frames, and the reserve also has a byte cap.
+Interactive snapshots represent separate finished messages and are never
+coalesced or silently dropped. Completed tool calls and other non-droppable
+events also retain their lossless contract. At this limit the reader cannot
+reach the receipt until consumption resumes. After 30 seconds without progress,
+the session fails with `consumer_stalled`, settles outstanding command and
+admission waiters, and drains under the existing cleanup watchdog. Version
+0.6.0 also failed with `consumer_stalled` in this case, without the progress grace.
+
+For potentially large lossless bursts, keep consuming events concurrently with
+the reply. For example, schedule `asyncio.create_task(session.reply(...))`,
+continue iterating, and inspect its `CommandResult` from a separate task. Do not
+await that task inside the iterator. This lets consumption free queue capacity
+while the reader reaches the receipt. Always handle reply failures and the
+terminal result.
+
 Show the exact `ApprovalRequest.action` and the offered `decisions`.
 Send the user's choice through `reply` with that request's ID only while
 it is pending. Incomplete previews offer refusal decisions. Claude tool
