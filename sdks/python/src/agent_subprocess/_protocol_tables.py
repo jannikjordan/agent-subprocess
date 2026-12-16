@@ -95,10 +95,13 @@ RUN_REMEDY = {'fallback_permissions': 'prompt_only', 'retention': 'ephemeral', '
 RUN_EVIDENCE = frozenset({
     ('output_schema', 'claude', 'darwin', 'prompt_only', 'ephemeral'),
     ('output_schema', 'claude', 'linux', 'prompt_only', 'ephemeral'),
+    ('output_schema', 'claude', 'win32', 'prompt_only', 'ephemeral'),
     ('output_schema', 'codex', 'darwin', 'prompt_only', 'ephemeral'),
     ('output_schema', 'codex', 'linux', 'prompt_only', 'ephemeral'),
+    ('output_schema', 'codex', 'win32', 'prompt_only', 'ephemeral'),
     ('reports', 'codex', 'darwin', 'prompt_only', 'ephemeral'),
     ('reports', 'codex', 'linux', 'prompt_only', 'ephemeral'),
+    ('reports', 'codex', 'win32', 'prompt_only', 'ephemeral'),
     ('answer_deltas', 'claude', 'darwin', 'prompt_only', 'ephemeral'),
     ('answer_deltas', 'claude', 'darwin', 'prompt_only', 'persistent'),
     ('answer_deltas', 'claude', 'darwin', 'prompt_only', 'resume'),
@@ -107,4 +110,8 @@ RUN_EVIDENCE = frozenset({
     ('answer_deltas', 'claude', 'darwin', 'workspace_read', 'resume'),
     ('answer_deltas', 'claude', 'linux', 'prompt_only', 'ephemeral'),
     ('answer_deltas', 'claude', 'linux', 'prompt_only', 'persistent'),
+    ('answer_deltas', 'claude', 'linux', 'prompt_only', 'resume'),
+    ('answer_deltas', 'claude', 'win32', 'prompt_only', 'ephemeral'),
+    ('answer_deltas', 'claude', 'win32', 'prompt_only', 'persistent'),
+    ('answer_deltas', 'claude', 'win32', 'prompt_only', 'resume'),
 })

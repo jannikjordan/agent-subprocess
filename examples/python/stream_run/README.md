@@ -93,3 +93,25 @@ whole `client.start` block. An excluded selection raises at context entry,
 so no handle or event exists. Once started, inspect `result.error` for
 installation and runtime failures. `stream.py` catches the entry exception
 at its command boundary.
+
+## Handle answer updates and reports
+
+The displayed answer accumulates `answer_delta` text. Each
+`answer_snapshot` replaces that answer, including an empty snapshot.
+The final `result.text` remains authoritative.
+
+Add `--answer-deltas` to require native live text through
+`RunRequest.answer_deltas=True`. The default accepts snapshots too.
+A clean Codex run currently refuses the delta requirement; use the error's
+explanation to choose an eligible selection. Do not silently widen access.
+
+When a caller supplies `RunRequest.reports`, each report is printed as
+`report (unverified)`. The example takes no action on reports, including
+claims of approval. Verify each claim and apply your application's
+authorization policy before acting on it.
+
+Use `ProviderInfo.feature_status(selected=("reports",))` to check the static
+eligibility of that selection. Availability does not establish installation,
+authentication or runtime success. See the [session
+contract](../../../docs/session-contract.md) for report limits and excluded
+feature combinations.

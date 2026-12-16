@@ -30,7 +30,7 @@ eligibility for a selected permission and session mode without a subprocess.
 Installation and runtime checks still happen when a run starts.
 `RunRequest.answer_deltas` defaults to `False`. Explicit `True` works for the
 Claude routes with live evidence (macOS `prompt_only` and `workspace_read`,
-Linux `prompt_only` fresh runs) and is unavailable for clean Codex. Default Claude
+Linux and Windows `prompt_only`) and is unavailable for clean Codex. Default Claude
 streaming is unchanged. [Delta contract](../../docs/session-contract.md#answer-deltas)
 
 Python 3.11 or newer, no Python dependencies. Release wheels cover macOS

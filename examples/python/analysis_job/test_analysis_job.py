@@ -1,15 +1,23 @@
 """Smoke-test the public Python API from the example application."""
 
+import argparse
+import asyncio
+import io
+import json
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from contextlib import redirect_stdout, redirect_stderr
+from unittest.mock import patch
 
-from analyze import workspace_prompt
+from agent_subprocess import Client, ProviderInfo, RunSettingError
+
+from analyze import analyze, main, workspace_prompt
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
-from _test_support import require_core  # noqa: E402
+from _test_support import require_core, scripted_provider  # noqa: E402
 
 
 class AnalysisJobTest(unittest.TestCase):
@@ -64,10 +72,115 @@ class AnalysisJobTest(unittest.TestCase):
                     else:
                         self.assertEqual(result.stderr, "")
 
+    def test_schema_valid_object_still_needs_application_authorization(self) -> None:
+        """The core accepts the shape; the app refuses the proposed publish action."""
+        providers = [
+            provider
+            for provider in ("codex", "claude")
+            if next(
+                s.available
+                for s in ProviderInfo(provider).feature_status()
+                if s.name == "output_schema"
+            )
+        ]
+        if not providers:
+            self.skipTest("No verified structured-output route on this host.")
+        for provider in providers:
+            for action, expected in (("display", 0), ("publish", 1)):
+                with (
+                    self.subTest(provider=provider, action=action),
+                    TemporaryDirectory() as directory,
+                ):
+                    proposal = {"action": action, "summary": "Synthetic summary."}
+                    if provider == "claude":
+                        events = [
+                            {
+                                "kind": "system",
+                                "subtype": "init",
+                                "tools": ["StructuredOutput"],
+                                "mcp_servers": [],
+                            },
+                            {
+                                "kind": "result",
+                                "subtype": "success",
+                                "is_error": False,
+                                "result": "",
+                                "session_id": "00000000-0000-4000-8000-000000000001",
+                                "structured_output": proposal,
+                            },
+                        ]
+                    else:
+                        events = [
+                            {
+                                "kind": "item.completed",
+                                "item": {
+                                    "id": "final",
+                                    "type": "agent_message",
+                                    "phase": "final_answer",
+                                    "text": json.dumps(proposal),
+                                },
+                            },
+                            {"kind": "turn.completed"},
+                        ]
+                    executable = scripted_provider(directory, events)
+                    args = argparse.Namespace(
+                        provider=provider,
+                        provider_read=False,
+                        cwd=Path(directory),
+                        prompt_file=Path(__file__).with_name("task.md"),
+                        model=None,
+                        effort=None,
+                        command="stream" if action == "publish" else "run",
+                        structured=True,
+                        answer_deltas=False,
+                    )
+                    output, errors = io.StringIO(), io.StringIO()
+                    with redirect_stdout(output), redirect_stderr(errors):
+                        code = asyncio.run(
+                            analyze(
+                                args,
+                                Client(
+                                    executables={
+                                        provider: (
+                                            sys.executable,
+                                            str(executable),
+                                            provider,
+                                        )
+                                    }
+                                ),
+                            )
+                        )
+                    self.assertEqual(code, expected, errors.getvalue())
+                    if action == "display":
+                        self.assertEqual(output.getvalue(), "Synthetic summary.\n")
+                    else:
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertIn("Summary action is not authorized.\n", errors.getvalue())
+                        self.assertNotIn("Synthetic summary.", errors.getvalue())
 
 
 class ArgumentTest(unittest.TestCase):
     """Argument and path checks that end before any core starts, so they always run."""
+
+    def test_selection_error_is_handled_at_command_boundary(self) -> None:
+        """A pre-entry refusal prints a stable error without a traceback."""
+        with (
+            patch("analyze.parse_args") as parse,
+            patch(
+                "analyze.analyze",
+                side_effect=RunSettingError(
+                    "unsupported_setting", "Selection excluded."
+                ),
+            ),
+        ):
+            parse.return_value.live = False
+            parse.return_value.provider = "claude"
+            errors = io.StringIO()
+            with redirect_stderr(errors):
+                self.assertEqual(main(), 1)
+            self.assertEqual(
+                errors.getvalue(), "unsupported_setting: Selection excluded.\n"
+            )
 
     def test_provider_side_read_requires_live_opt_in(self) -> None:
         """Require explicit approval before choosing provider-side file reads."""

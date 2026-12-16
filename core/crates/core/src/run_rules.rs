@@ -349,7 +349,7 @@ mod tests {
             &["output_schema"],
         );
         let expected = format!(
-            "Claude structured output (output_schema) cannot use permissions=\"workspace_read\" on Windows. Workspace reads require macOS. Requires a Claude build and worker advertising output_schema for prompt_only and fresh ephemeral. {SCHEMA_FRESH}"
+            "Claude structured output (output_schema) cannot use permissions=\"workspace_read\" on Windows. Workspace reads require macOS. {SCHEMA_FRESH}"
         );
         assert_eq!(
             check(windows, &packaged),

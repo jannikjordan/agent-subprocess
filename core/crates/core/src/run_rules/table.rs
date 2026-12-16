@@ -105,10 +105,13 @@ pub(super) const MISSING_BUILD: &str = "Requires a {provider} build and worker a
 pub(crate) const EVIDENCE: &[Route] = &[
     ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),
     ("output_schema", "claude", "linux", "prompt_only", "ephemeral"),
+    ("output_schema", "claude", "win32", "prompt_only", "ephemeral"),
     ("output_schema", "codex", "darwin", "prompt_only", "ephemeral"),
     ("output_schema", "codex", "linux", "prompt_only", "ephemeral"),
+    ("output_schema", "codex", "win32", "prompt_only", "ephemeral"),
     ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
     ("reports", "codex", "linux", "prompt_only", "ephemeral"),
+    ("reports", "codex", "win32", "prompt_only", "ephemeral"),
     ("answer_deltas", "claude", "darwin", "prompt_only", "ephemeral"),
     ("answer_deltas", "claude", "darwin", "prompt_only", "persistent"),
     ("answer_deltas", "claude", "darwin", "prompt_only", "resume"),
@@ -117,4 +120,8 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("answer_deltas", "claude", "darwin", "workspace_read", "resume"),
     ("answer_deltas", "claude", "linux", "prompt_only", "ephemeral"),
     ("answer_deltas", "claude", "linux", "prompt_only", "persistent"),
+    ("answer_deltas", "claude", "linux", "prompt_only", "resume"),
+    ("answer_deltas", "claude", "win32", "prompt_only", "ephemeral"),
+    ("answer_deltas", "claude", "win32", "prompt_only", "persistent"),
+    ("answer_deltas", "claude", "win32", "prompt_only", "resume"),
 ];
