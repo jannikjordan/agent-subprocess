@@ -70,6 +70,8 @@ class EvaluatorTest(unittest.TestCase):
         evidence = _protocol_tables.RUN_EVIDENCE
         for row in evidence:
             feature, provider, os_name, permissions, retention = row
+            if feature == "run_user_cli":
+                continue  # Manual route gating is checked by configured preflight tests.
             mode = RunMode(provider, os_name, permissions, retention, (feature,))
             with self.subTest(mode=mode), patch.object(_protocol_tables, "RUN_EVIDENCE", evidence - {row}):
                 code, message = refusal(mode)
@@ -189,7 +191,8 @@ class EvaluatorTest(unittest.TestCase):
     def test_the_rules_match_the_packaged_tables(self):
         self.assertEqual(FEATURES, ("output_schema", "reports", "answer_deltas"))
         self.assertEqual({key: tuple(labels) for key, labels in _protocol_tables.RUN_LABELS.items()}, DOMAINS)
-        routes = json.loads(generator.RUN_EVIDENCE.read_text(encoding="utf-8"))["routes"]
+        data = json.loads(generator.RUN_EVIDENCE.read_text(encoding="utf-8"))
+        routes = data["routes"] + [row for row in data["configured_routes"] if row["enabled"]]
         self.assertEqual(_protocol_tables.RUN_EVIDENCE, {
             tuple(row[key] for key in ("feature", *DOMAINS)) for row in routes
         })

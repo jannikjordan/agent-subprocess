@@ -310,6 +310,9 @@ mod tests {
     #[test]
     fn verified_routes_and_plain_runs_pass() {
         for &(feature, provider, os, permissions, retention) in EVIDENCE {
+            if feature == "run_user_cli" {
+                continue; // Manual route gating has its own configured evidence tests.
+            }
             let features = [feature];
             let selection = mode(provider, os, permissions, retention, &features);
             assert!(check(selection, &packaged).is_none());

@@ -275,6 +275,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn configured_live_evidence_matches_qualified_platforms() {
+        for provider in Provider::ALL {
+            for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
+                let enabled = platform != Platform::Darwin;
+                assert_eq!(configured(provider, platform), enabled);
+                assert_eq!(configured_deltas(provider, platform), enabled);
+                for policy in ["auto_deny", "auto_approve"] {
+                    assert_eq!(
+                        run_rules::POLICY_EVIDENCE.contains(&(
+                            "run",
+                            provider.name(),
+                            platform.name(),
+                            "ask",
+                            "ephemeral",
+                            policy
+                        )),
+                        enabled && policy == "auto_deny"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_verified_routes_enable_run_opt_ins() {
         for provider in Provider::ALL {
             for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {

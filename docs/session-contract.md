@@ -98,7 +98,7 @@ switches. On an unqualified host its remedy names the required
 `run_user_cli_answer_deltas` build and workspace consent parameters. On a host
 with verified configured deltas the remedy keeps the consent parameters and
 omits that build prerequisite. Configured ordinary text and native deltas have
-separate qualification cells; all packaged configured cells remain disabled. Do not retry with those parameters automatically.
+separate qualification cells; Linux and Windows are enabled, while macOS awaits a live run. Do not retry with those parameters automatically.
 [Provider evidence](providers.md#answer-deltas)
 
 `False` preserves default streaming and is omitted on the wire. Claude
@@ -308,12 +308,17 @@ with `unsupported_setting`.
 ### Optional approval policies
 
 Both request types accept keyword-only `approval_policy=None`, `"auto_approve"`
-or `"auto_deny"`. Omission preserves manual chat behavior. Every policy cell is
-currently unavailable: requesting either value raises `SessionError` at chat open
-or `RunSettingError` at run entry, before a transport or provider starts.
+or `"auto_deny"`. Omission preserves manual chat behavior. Configured ephemeral
+runs enable `auto_deny` for Claude and Codex on Linux and Windows. macOS awaits a
+live run. Interactive policy cells remain disabled. `auto_approve` is disabled on
+every OS: Codex requests have unverified environment/amendment scope
+([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)); Claude requests
+lack the network marker needed to refuse network tools
+([#174](https://github.com/jannikjordan/agent-subprocess/issues/174)).
+A disabled cell raises `SessionError` at chat open or `RunSettingError` at run entry
+with `unsupported_setting`, before transport allocation or provider launch.
 `approval_timeout_seconds=None` is also present on run requests, with positive
-finite overrides for configured runs, with or without a policy. Configured
-routes and their separate policy cells remain disabled pending qualification.
+finite overrides for configured runs, with or without a policy.
 The `approval_policy` hello bit declares vocabulary, not qualification or permission.
 
 Qualification is separate for each operation, provider, OS, approval mode,
@@ -345,7 +350,8 @@ unchanged action and scope at the native write boundary. A positive automatic
 reply requires a complete current local preview, an offered refusal and a
 one-use Claude tool input, Codex command or exact root-free patch. Network
 approvals, extra permissions, amendments, lasting grants, questions, plan exits
-and unknown scope cannot be automatically accepted. Native scope is checked
+and unknown scope are intended to be refused. Auto-approve remains disabled because
+the scope checks have not qualified on real requests, as described above. Native scope is checked
 before projecting choices onto the public card.
 
 Auto-deny and ineligible auto-approve choose offered `deny`, then `decline`,
@@ -689,10 +695,11 @@ Raw observations can contain prompts, paths or account information. Keep raw
 stderr and provider event payloads out of default diagnostics. Use synthetic
 fixtures for parser examples and tests.
 
-Configured one-shot runs remain unavailable. Their private
+Configured one-shot runs are enabled on Linux and Windows. Their private
 [screening fixtures](configuration-screening.md) do not change clean or
 interactive request validation, launch behavior or error handling.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
-approval API, with every provider/OS cell disabled pending qualification. See
+approval API on Linux and Windows, including native deltas and auto-deny.
+macOS awaits a live run; auto-approve remains disabled for both providers. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

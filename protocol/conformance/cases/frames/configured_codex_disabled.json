@@ -1,8 +1,9 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Configured codex disabled consent or evidence refuses before any provider launch.",
+  "description": "Configured codex auto_approve remains unqualified and refuses before provider launch.",
   "requires": [
-    "run_user_cli"
+    "run_user_cli",
+    "approval_policy"
   ],
   "operation": "frames",
   "request": {
@@ -15,7 +16,8 @@
         "prompt": "Synthetic",
         "permissions": "user_cli",
         "deadline_seconds": 5,
-        "workspace_trusted": true
+        "workspace_trusted": true,
+        "approval_policy": "auto_approve"
       }
     ]
   },

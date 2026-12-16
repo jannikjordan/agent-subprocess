@@ -504,8 +504,10 @@ nonzero exit, timeout, cancellation and live file/policy drift. Each run asserts
 one terminal result through the existing U1 harness. A fixture-local claim
 namespace keeps these checks independent of the worker account's claim store.
 
-All configured public routes and evidence remain disabled. Live qualification
-and cross-platform execution are separate activation gates. The managed-source
+Configured ordinary, delta and auto-deny routes for both providers passed live
+gate C on Linux and Windows on 2026-12-16 (Claude Code 2.1.348, codex-cli 0.178.0).
+macOS awaits a live run. Auto-approve remains disabled; see
+[policy qualification](configured-runs.md#optional-approval-policies). The managed-source
 limitations are recorded in [the provider guide](providers.md#private-claude-configured-adapter).
 
 ### Private Codex configured adapter checks
@@ -548,5 +550,6 @@ Policy (A2) replies are not exercised through these fixtures.
 later configured answer-delta activation would use.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
-approval API, with every provider/OS cell disabled pending qualification. See
+approval API on Linux and Windows, including native deltas and auto-deny.
+macOS awaits a live run; auto-approve remains disabled for both providers. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

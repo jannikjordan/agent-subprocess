@@ -1,4 +1,4 @@
-//! Private file-managed model guard. Public configured runs remain disabled.
+//! Configured Claude model attestation and informational init metadata checks.
 
 use super::*;
 use crate::user_cli::screen::Screen;

@@ -1,6 +1,7 @@
-# Configured-run screening (unavailable)
+# Configured-run screening
 
-Configured runs stay disabled; private Rust fixtures exercise screening.
+Configured runs are enabled on Linux and Windows; macOS awaits a live run.
+Private Rust fixtures exercise screening.
 Python never reads settings; clean/interactive routes are unchanged. Use only a
 trusted setup/workspace: hooks, plugins and MCP processes are unconfined consented code.
 Plain marketplace download URLs (including aliases and inline archive URLs) are

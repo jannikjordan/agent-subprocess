@@ -1869,7 +1869,16 @@ mod tests {
                             retention: route.retention.name(),
                             features: &features,
                         },
-                        &|_, mode| mode.permissions != "user_cli",
+                        &|feature, mode| {
+                            mode.permissions != "user_cli"
+                                || crate::run_rules::EVIDENCE.contains(&(
+                                    feature,
+                                    mode.provider,
+                                    mode.os,
+                                    mode.permissions,
+                                    mode.retention,
+                                ))
+                        },
                     );
                     let refusal = |executable| {
                         run_mode_refusal(&features, provider, platform, selection, executable)

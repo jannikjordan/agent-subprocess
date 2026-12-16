@@ -78,7 +78,9 @@ def cases(os_name, eligible=_run_rules.verified):
                            f'with {retained} on {os_label} in this build.')
         for name in names:
             if provider == 'codex' and name == 'answer_deltas':
-                reasons.append(CODEX_D)
+                configured = _run_rules.RunMode(provider, os_name, 'user_cli', 'ephemeral', (name,))
+                qualified = all(eligible(feature, configured) for feature in ('run_user_cli', name))
+                reasons.append(CODEX_D.split('. ', 1)[1] if qualified else CODEX_D)
                 continue
             reasons.append(expected_alternative(name, provider, os_name,
                                                 {'output_schema': S, 'reports': T, 'answer_deltas': D}[name],

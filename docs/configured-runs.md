@@ -1,9 +1,10 @@
 # Configured one-turn runs
 
 The library implements configured runs for Claude and Codex through the same
-`Client.start()` and `Client.run()` entry points as clean runs. All packaged
-provider and OS cells are currently PROVISIONAL and disabled pending real-account
-qualification. A wire feature advertises implemented vocabulary, not permission
+`Client.start()` and `Client.run()` entry points as clean runs. Live-qualified
+ordinary runs, native deltas and `auto_deny` are enabled for Claude and Codex on
+Linux and Windows. macOS (`darwin`) remains PROVISIONAL and disabled pending a
+live run. A wire feature advertises implemented vocabulary, not permission
 to launch an unqualified route. Check the returned provider's
 `feature_status(operation="run", permissions="user_cli")` before offering it.
 
@@ -19,8 +20,8 @@ retries are bounded by cancellation and the run deadline.
 Ordinary snapshots and explicit native answer deltas have independent
 qualification. Set `answer_deltas=True` only when the configured delta cell for
 that provider and OS is verified. Persistent runs, resume, output schemas and
-reports are refused before provider launch. Approval policies remain separately disabled. No request is
-replayed using a weaker profile or a different provider.
+reports are refused before provider launch. Only the separately qualified
+`auto_deny` policy is enabled on Linux and Windows. No request is replayed using a weaker profile or a different provider.
 
 ## Manual approvals
 
@@ -67,8 +68,9 @@ a configured failure never borrows a chat candidate's evidence.
 `protocol/run-evidence.json` holds the qualification cells. Enabling one requires
 both `status="PASS"` and `enabled=true`, followed by regenerating protocol tables.
 A configured `answer_deltas` row also requires an enabled `run_user_cli` row for
-the same provider and OS. All six configured delta cells remain PROVISIONAL and
-disabled until their own native timing and gate C checks pass. An ordinary
+the same provider and OS. The four Linux and Windows configured delta cells passed
+native timing and gate C checks; both macOS delta cells remain PROVISIONAL and
+disabled. An ordinary
 snapshot qualification does not qualify deltas.
 Synthetic evidence in tests does not qualify a real account or host. See
 [provider verification](providers.md) and [the session contract](session-contract.md).
@@ -184,10 +186,20 @@ Configured runs accept `approval_policy="auto_approve"` or
 cards. The default approval bound is 30 seconds, capped by the run deadline;
 an explicit approval bound is also capped by that deadline. No reply means deny.
 
-Policy qualification is separate from the manual route. All twelve configured
-policy cells (two providers, three operating systems, two policies) are
-`PROVISIONAL` and disabled in `protocol/run-evidence.json`. Gate C must qualify
-both the manual route and the selected policy cell before either can launch.
+Policy qualification is separate from the manual route. Both providers enable
+`auto_deny` on Linux and Windows. macOS manual, delta and policy cells await a
+live run. The tested CLIs were Claude Code 2.1.348 and codex-cli 0.178.0 on
+2026-12-16. `protocol/run-evidence.json` is the qualification source.
+
+`auto_approve` ships disabled on every OS for both providers:
+
+- Codex native patch requests carry no environment, and shell requests carry
+  policy amendment proposals. They fail the automatic scope check, so a positive
+  grant was not qualified. [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173).
+- Claude approval requests carry no network marker. Network tools were granted
+  during qualification, so the promised network refusal was not established.
+  [Issue #174](https://github.com/jannikjordan/agent-subprocess/issues/174).
+
 Setting a policy does not bypass workspace consent, the ephemeral-only route,
 or refusals for schemas, reports and unqualified delta routes.
 
@@ -201,7 +213,8 @@ request = RunRequest(
 )
 ```
 
-This example currently raises `RunSettingError` before transport allocation.
+This example is accepted on qualified Linux and Windows workers. A disabled
+policy cell raises `RunSettingError` (`unsupported_setting`) before transport allocation.
 The refusal says to omit `approval_policy` and handle approvals with `events()`
 and `reply()`. The manual route still needs its own qualification. A worker
 missing the `approval_policy` hello bit returns `core_error` with the remedy
@@ -210,9 +223,10 @@ credit support cannot substitute for the policy bit. Omitting the policy keeps
 manual runs independent of that bit.
 
 Automatic decisions use the same evaluator and native scope checks as chat.
-Auto-approve can execute arbitrary code. It accepts only complete one-use
-local actions with an offered refusal. Network requests, additional permissions,
-lasting grants, changed input, questions and plan exits are refused. Auto-deny
+Auto-approve can execute arbitrary code and remains disabled for the qualification
+failures above. Its intended automatic scope covers complete one-use local actions
+with an offered refusal; the Claude network boundary has not been established.
+Auto-deny
 chooses an offered refusal. An accept-only request receives native denial or
 bounded interruption, never an automatic grant. Elevated modes remain rejected
 for configured runs.

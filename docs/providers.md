@@ -364,7 +364,8 @@ Without the variable, the test tries `/tmp` and skips if it is not OverlayFS.
 ## Answer deltas
 
 Configured Claude and Codex native deltas are implemented through the shared
-one-turn driver. Their provider/OS evidence rows remain PROVISIONAL and disabled.
+one-turn driver. Their Linux and Windows rows are live-qualified and enabled;
+macOS rows remain PROVISIONAL and disabled pending a live run.
 They require separate timing and gate C qualification in addition to the ordinary
 configured route. No new permission mode or isolation claim is introduced.
 See [configured runs](configured-runs.md#native-delta-qualification).
@@ -684,18 +685,18 @@ its refusal names the detected stable version or says it could not be verified.
 Older cores keep ordinary inventory and static checks. Unknown optional facts
 are ignored; malformed known facts fail decoding.
 
-Configured one-shot runs (`operation="run", permissions="user_cli"`) and
-`auto_approve` / `auto_deny` policies remain unavailable. No configured run,
-policy qualification is implied by these inventory names. The `approval_policy`
-hello bit declares policy vocabulary only. Policy fields exist on both Python
-requests, but every policy cell is currently unqualified and refused before launch.
+Configured one-shot runs (`operation="run", permissions="user_cli"`), native deltas
+and `auto_deny` are enabled for both providers on Linux and Windows. macOS awaits
+a live run. `auto_approve` remains disabled for both providers, and interactive
+policy cells remain disabled. See [policy qualification and reasons](configured-runs.md#optional-approval-policies).
+The `approval_policy` hello bit declares vocabulary only.
 A cell needs its own operation, provider, OS, mode, retention and policy receipt;
 chat evidence cannot qualify a run. Run policies also need a configured manual route.
 
 The private [ordinary-source screening fixtures](configuration-screening.md)
 cover Claude settings. They do not qualify or enable configured runs.
 
-The U1 one-turn lifecycle is available only through typed Rust test fixtures.
+The configured one-turn lifecycle is enabled on qualified routes and also exercised through typed Rust test fixtures.
 It reuses the session driver for approvals, interruption and drain, screens
 Claude and Codex settings before adapter preparation, and checks configuration
 stability until cleanup completes. No provider, feature bit or evidence cell is
@@ -704,7 +705,7 @@ for each provider.
 
 ### Private Claude configured adapter
 
-Configured one-shot runs remain unavailable to users. The private adapter tests
+Configured one-shot runs are enabled on Linux and Windows. The private adapter tests
 use auth status for subscription and first-party account checks, followed by a
 correlated initialize response before sending the prompt. Claude emits
 `system/init` after the first user frame. The core withholds answer deltas,
@@ -771,5 +772,6 @@ text. The run also needs a zero exit and settled descendants within the one-turn
 close budget. Native deltas stay off for ordinary configured runs.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
-approval API, with every provider/OS cell disabled pending qualification. See
+approval API on Linux and Windows, including native deltas and auto-deny.
+macOS awaits a live run; auto-approve remains disabled for both providers. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

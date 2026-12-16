@@ -29,17 +29,33 @@ class ConfiguredSelectionTest(unittest.TestCase):
         return RunRequest(provider, '.', Prompt.text('Synthetic'), permissions='user_cli',
                           workspace_trusted=True, **changes)
 
-    def test_cells_are_provisional_and_never_generated_as_enabled(self):
+    def test_live_cells_and_typed_refusals_match_generated_evidence(self):
         root = Path(__file__).resolve().parents[3]
         rows = json.loads((root / 'protocol/run-evidence.json').read_text())['configured_routes']
         self.assertEqual(len(rows), 12)
-        self.assertTrue(all(row['status'] == 'PROVISIONAL' and row['enabled'] is False for row in rows))
-        self.assertFalse(any(row[0] == 'run_user_cli' for row in _protocol_tables.RUN_EVIDENCE))
-        for provider in ('claude', 'codex'):
-            with self.assertRaises(RunSettingError) as error:
-                _run_rules.preflight(self.request(provider))
-            self.assertEqual(error.exception.code, 'unsupported_setting')
-            self.assertEqual(error.exception.message, _run_rules.CONFIGURED_UNAVAILABLE)
+        for row in rows:
+            enabled = row['os'] in ('linux', 'win32')
+            self.assertEqual((row['status'], row['enabled']), ('PASS', True) if enabled else ('PROVISIONAL', False))
+            key = tuple(row[k] for k in ('feature', 'provider', 'os', 'permissions', 'retention'))
+            self.assertEqual(key in _protocol_tables.RUN_EVIDENCE, enabled)
+        for system in ('linux', 'win32', 'darwin'):
+            with patch.object(_run_rules, 'host_os', return_value=system):
+                for provider in ('claude', 'codex'):
+                    for settings in ({}, dict(answer_deltas=True), dict(approval_policy='auto_deny'), dict(approval_policy='auto_approve')):
+                        request = self.request(provider, **settings)
+                        enabled = system != 'darwin' and settings.get('approval_policy') != 'auto_approve'
+                        if enabled:
+                            _run_rules.preflight(request)
+                        else:
+                            with self.assertRaises(RunSettingError) as error:
+                                _run_rules.preflight(request)
+                            self.assertEqual(error.exception.code, 'unsupported_setting')
+                            if settings.get('answer_deltas'):
+                                self.assertIn('answer_deltas=True', error.exception.message)
+                                self.assertIn('unverified', error.exception.message)
+                            else:
+                                message = (_protocol_tables.APPROVAL_POLICY['unavailable'] if 'approval_policy' in settings else _run_rules.CONFIGURED_UNAVAILABLE)
+                                self.assertEqual(error.exception.message, message)
 
     def test_consent_precedes_evidence_and_excluded_settings(self):
         for value in (False, None, 1, 'true'):
@@ -47,7 +63,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
                 _run_rules.preflight(dataclasses.replace(self.request(), workspace_trusted=value))
             self.assertEqual(error.exception.code, 'invalid_request')
         for settings in (dict(session='persistent'), dict(answer_deltas=True), dict(output_schema={}), dict(approval_policy='auto_deny')):
-            with self.subTest(settings=settings), self.assertRaises(RunSettingError) as error:
+            with patch.object(_protocol_tables, 'RUN_EVIDENCE', ()), patch.object(_protocol_tables, 'POLICY_EVIDENCE', ()), self.subTest(settings=settings), self.assertRaises(RunSettingError) as error:
                 _run_rules.preflight(self.request(**settings))
             self.assertEqual(error.exception.code, 'unsupported_setting')
 
@@ -86,6 +102,8 @@ class ConfiguredSelectionTest(unittest.TestCase):
         generator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(generator)
         rows = json.loads((root / 'protocol/run-evidence.json').read_text())
+        for row in rows['configured_routes']:
+            row.update(status='PROVISIONAL', enabled=False)
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory) / 'evidence.json'
             with patch.object(generator, 'RUN_EVIDENCE', evidence):

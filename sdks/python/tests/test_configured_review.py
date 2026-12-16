@@ -55,6 +55,10 @@ class ConfiguredReviewTest(unittest.IsolatedAsyncioTestCase):
             scenario = root / "never.json"
             scenario.write_text(json.dumps({"observe": "provider.jsonl"}))
             for feature, expected in CASES:
+                if feature == "answer_deltas" and (
+                    "answer_deltas", "codex", _run_rules.host_os(), "user_cli", "ephemeral"
+                ) in _protocol_tables.RUN_EVIDENCE:
+                    continue  # Qualified deltas use the positive configured delivery tests.
                 for consent in (True, False):
                     message = expected if consent else CONSENT
                     code = "unsupported_setting" if consent else "invalid_request"

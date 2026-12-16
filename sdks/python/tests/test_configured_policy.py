@@ -24,7 +24,7 @@ class ConfiguredPolicyTest(unittest.TestCase):
     def test_policy_success_does_not_skip_manual_route_or_timeout_validation(self):
         for provider in ('claude', 'codex'):
             row = ('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', 'auto_deny')
-            with patch.object(tables, 'POLICY_EVIDENCE', (row,)):
+            with patch.object(tables, 'POLICY_EVIDENCE', (row,)), patch.object(tables, 'RUN_EVIDENCE', ()):
                 request = self.request(provider)
                 self.assertEqual(_run_rules.configured_failure(request),
                                  ('unsupported_setting', _run_rules.CONFIGURED_UNAVAILABLE))
@@ -76,7 +76,7 @@ class ConfiguredPolicyTest(unittest.TestCase):
                     self.assertEqual((checks[name].code, checks[name].message), ('core_error',
                         'The core does not support approval_policy. Upgrade the SDK and bundled core together.'))
 
-    def test_policy_evidence_stays_provisional_and_requires_manual_pass(self):
+    def test_policy_evidence_retains_disabled_cells_and_requires_manual_pass(self):
         import importlib.util
         import tempfile
         root = Path(__file__).resolve().parents[3]
@@ -89,7 +89,13 @@ class ConfiguredPolicyTest(unittest.TestCase):
         self.assertEqual({(r['provider'], r['os'], r['policy']) for r in rows},
                          {(p, o, c) for p in ('claude', 'codex') for o in ('darwin', 'linux', 'win32')
                           for c in ('auto_approve', 'auto_deny')})
-        self.assertTrue(all(r['status'] == 'PROVISIONAL' and r['enabled'] is False for r in rows))
+        for row in rows:
+            enabled = row['os'] != 'darwin' and row['policy'] == 'auto_deny'
+            self.assertEqual((row['status'], row['enabled']), ('PASS', True) if enabled else ('PROVISIONAL', False))
+            if row['policy'] == 'auto_approve':
+                self.assertIn('#173' if row['provider'] == 'codex' else '#174', row['receipt'])
+        for row in (*data['configured_routes'], *rows):
+            row.update(status='PROVISIONAL', enabled=False)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'evidence.json'
             with patch.object(generator, 'RUN_EVIDENCE', path):
