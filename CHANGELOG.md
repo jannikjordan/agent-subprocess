@@ -41,6 +41,11 @@
 
 ### Fixed
 
+- Retry failed Windows job termination while draining pending pipe reads.
+  Contained writers are stopped when termination becomes available again,
+  so completed results and missing-terminal errors need not wait for the
+  operation deadline after a temporary cleanup failure.
+
 - On Windows, keep draining CLI output while an IOCP read completion is pending.
   A pending read no longer starts the cleanup idle timer and discards buffered
   help or account status under load. EOF, cancellation or the operation deadline
