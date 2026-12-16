@@ -971,19 +971,15 @@ async fn probe_provider(
     let check = probe_directory(info.provider)?;
     // Compatible means: account status and a prompt_only run can launch.
     let provider = info.provider;
-    let base_run = |session| -> Result<Launch> {
+    let base_run = |permission, session| -> Result<Launch> {
         Ok(match provider {
-            Provider::Codex => codex_run_launch(
-                Permission::PromptOnly,
-                None,
-                None,
-                config_path(check.path())?,
-                session,
-            ),
-            Provider::Claude => claude_launch(Permission::PromptOnly, None, None, "text", session),
+            Provider::Codex => {
+                codex_run_launch(permission, None, None, config_path(check.path())?, session)
+            }
+            Provider::Claude => claude_launch(permission, None, None, "text", session),
         })
     };
-    let run = base_run(Session::Ephemeral)?;
+    let run = base_run(Permission::PromptOnly, Session::Ephemeral)?;
     let mut opt_in_runs = Vec::new();
     for opt_in in RunOptIn::ALL {
         let route = RunRoute::new(
@@ -999,7 +995,7 @@ async fn probe_provider(
             RunOptIn::Reports | RunOptIn::AnswerDeltas => info.provider == Provider::Claude,
         };
         if probeable && evidence::supports_route(opt_in, route, executable) {
-            let mut launch = base_run(Session::Ephemeral)?;
+            let mut launch = base_run(Permission::PromptOnly, Session::Ephemeral)?;
             launch.add_opt_in_option(info.provider, opt_in);
             opt_in_runs.push((opt_in.name(), launch));
         }
@@ -1058,8 +1054,36 @@ async fn probe_provider(
             ] {
                 capabilities.insert(
                     name.to_owned(),
-                    json!(installation.missing(&[&base_run(session)?]).await?),
+                    json!(
+                        installation
+                            .missing(&[&base_run(Permission::PromptOnly, session)?])
+                            .await?
+                    ),
                 );
+            }
+            let mut route_checks = serde_json::Map::new();
+            for permission in [Permission::PromptOnly, Permission::WorkspaceRead] {
+                for (retention, session) in [
+                    ("ephemeral", Session::Ephemeral),
+                    ("persistent", Session::Persistent),
+                    ("resume", Session::Resume("inventory")),
+                ] {
+                    let launch = base_run(permission, session)?;
+                    route_checks.insert(
+                        format!("{}/{retention}", permission.name()),
+                        json!(installation.missing(&[&account, &launch]).await?),
+                    );
+                    for opt_in in RunOptIn::ALL {
+                        let mut launch = base_run(permission, session)?;
+                        if !(provider == Provider::Codex && opt_in == RunOptIn::Reports) {
+                            launch.add_opt_in_option(provider, opt_in);
+                        }
+                        route_checks.insert(
+                            format!("{}/{retention}/{}", permission.name(), opt_in.name()),
+                            json!(installation.missing(&[&account, &launch]).await?),
+                        );
+                    }
+                }
             }
             // Reports use a launch-time config key, not a help-declared option.
             if provider == Provider::Codex {
@@ -1068,6 +1092,7 @@ async fn probe_provider(
             info.feature_checks = Some(json!({"run": {
                 "source": "base", "version": info.version, "compatible": info.compatible,
                 "problem": installation.problem, "capabilities": capabilities,
+                "route_checks": route_checks,
                 "evidence": evidence::inventory_routes(provider),
                 "session": evidence::supports(provider, evidence::SESSION),
                 "deferred": ["account", "workspace", "runtime", "credentials"],
@@ -1099,12 +1124,26 @@ async fn probe_provider(
             .ok()?;
             let (version, ephemeral_error) = candidate.session_version_facts().await.ok()?;
             let ephemeral_error = ephemeral_error.map(|failure| failure.to_json());
+            let mut route_checks = serde_json::Map::new();
+            for retention in ["ephemeral", "persistent", "resume"] {
+                let launch = match provider {
+                    Provider::Claude => {
+                        claude_session::requirements_for(retention == "ephemeral", false)
+                    }
+                    Provider::Codex => codex_app_server::launch(),
+                };
+                route_checks.insert(
+                    format!("user_cli/{retention}"),
+                    json!(candidate.missing(&[&launch]).await.ok()?),
+                );
+            }
             Some((
                 candidate.argv.clone(),
                 json!({
                     "source": "base", "version": version, "compatible": candidate.compatible(),
                     "problem": candidate.problem.take(),
                     "minimum_version": crate::compat::ephemeral_minimum(provider),
+                    "route_checks": route_checks,
                     "ephemeral_error": ephemeral_error,
                     "evidence": evidence::inventory_interactive(provider),
                     "deferred": ["account", "workspace_trust", "runtime", "rpc", "credentials"],
@@ -1465,6 +1504,60 @@ mod tests {
             .await;
     }
 
+    struct PrivateSelector<'a> {
+        provider: Provider,
+        platform: Platform,
+        required: &'a Launch,
+        root: &'a Path,
+        stop: &'a Stop,
+        floor: [u32; 3],
+        enabled: bool,
+    }
+
+    impl PrivateSelector<'_> {
+        async fn select(&self, candidates: &[PathBuf], explicit: Option<&Path>) -> Option<PathBuf> {
+            let key = (
+                self.platform.name(),
+                "user_cli",
+                "ephemeral",
+                "synthetic",
+                "text",
+            );
+            let rows = if self.enabled { vec![key] } else { Vec::new() };
+            if !rows.contains(&key) {
+                return None;
+            }
+            let inputs = explicit
+                .map(|path| vec![path.to_owned()])
+                .unwrap_or_else(|| candidates.to_vec());
+            for path in inputs {
+                let argv = [path.to_str().unwrap().to_owned()];
+                let candidate = find_installation(
+                    self.provider,
+                    self.platform,
+                    Some(&argv),
+                    &[self.required],
+                    self.root,
+                    self.stop,
+                    Instant::now() + Duration::from_secs(15),
+                )
+                .await
+                .unwrap();
+                let version = candidate.read_version().await.unwrap().unwrap_or_default();
+                if candidate.compatible()
+                    && crate::compat::meets_ephemeral_minimum(
+                        self.provider,
+                        version.as_bytes(),
+                        self.floor,
+                    )
+                {
+                    return Some(path);
+                }
+            }
+            None
+        }
+    }
+
     #[tokio::test]
     async fn private_configured_selection_uses_its_own_floor_and_help() {
         // Future configured routes remain private synthetic selectors. They do
@@ -1475,13 +1568,6 @@ mod tests {
         let root = platform::TemporaryDirectory::for_test();
         let (_handle, stop) = crate::process::stop_channel();
         let floor = [9, 0, 10];
-        let evidence_key = (
-            platform.name(),
-            "user_cli",
-            "ephemeral",
-            "synthetic",
-            "text",
-        );
         for (a_version, b_version, omit, enabled, expected) in [
             (
                 "9.0.9 (Claude Code)",
@@ -1496,6 +1582,13 @@ mod tests {
                 false,
                 true,
                 Some(1),
+            ),
+            (
+                "9.0.10 (Claude Code)",
+                "9.0.11 (Claude Code)",
+                false,
+                true,
+                Some(0),
             ),
             ("9.0.9 (Claude Code)", "unknown", false, true, None),
             (
@@ -1532,43 +1625,31 @@ mod tests {
                 Session::Ephemeral,
             );
             required.add_opt_in_option(provider, RunOptIn::OutputSchema);
-            let mut eligible = Vec::new();
-            for path in [&a, &b] {
-                let argv = [path.to_str().unwrap().to_owned()];
-                let candidate = find_installation(
-                    provider,
-                    platform,
-                    Some(&argv),
-                    &[&required],
-                    root.path(),
-                    &stop,
-                    Instant::now() + Duration::from_secs(15),
-                )
-                .await
-                .unwrap();
-                let version = candidate.read_version().await.unwrap().unwrap_or_default();
-                let rows = if enabled {
-                    vec![evidence_key]
-                } else {
-                    Vec::new()
-                };
-                let route_enabled = rows.contains(&evidence_key);
-                eligible.push(
-                    route_enabled
-                        && candidate.compatible()
-                        && crate::compat::meets_ephemeral_minimum(
-                            provider,
-                            version.as_bytes(),
-                            floor,
-                        ),
-                );
-                // The explicit candidate never falls back to another binary.
-                assert_eq!(candidate.argv[0], path.as_os_str());
-            }
-            assert_eq!(eligible.iter().position(|ok| *ok), expected);
-            assert!(!eligible[0]);
-            let reversed = [eligible[1], eligible[0]];
-            assert_eq!(reversed.iter().position(|ok| *ok), expected.map(|_| 0));
+            let selector = PrivateSelector {
+                provider,
+                platform,
+                required: &required,
+                root: root.path(),
+                stop: &stop,
+                floor,
+                enabled,
+            };
+            let inputs = [a.clone(), b.clone()];
+            let winner = selector.select(&inputs, None).await;
+            assert_eq!(winner, expected.map(|index| inputs[index].clone()));
+            let reversed = [b.clone(), a.clone()];
+            let reverse_expected = if expected.is_some() {
+                Some(b.clone())
+            } else {
+                None
+            };
+            assert_eq!(selector.select(&reversed, None).await, reverse_expected);
+            let explicit_expected = if expected == Some(0) {
+                Some(a.clone())
+            } else {
+                None
+            };
+            assert_eq!(selector.select(&inputs, Some(&a)).await, explicit_expected);
             // B qualifies independently of interactive help; A's base facts stay A's.
             let argv = [a.to_str().unwrap().to_owned()];
             let info = provider_info(

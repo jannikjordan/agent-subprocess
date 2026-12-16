@@ -147,8 +147,8 @@
       "methods": {
         "feature_status": {
           "kind": "function",
-          "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read'] | Literal['user_cli'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume: bool = False, selected: tuple[str, ...] = (), operation: Literal['run', 'interactive'] | None = None, approval_mode: str = 'ask') -> tuple[agent_subprocess.FeatureStatus, ...]",
-          "doc": "Check feature eligibility without launching a process.\n\nOmit operation for the legacy static schema, report and delta rules.\nExplicit run or interactive queries use this inventory's worker and\ncandidate facts. Interactive defaults to user_cli and ask. Each feature\nis checked together with selected. Availability means eligible to\nrequest, with deferred_checks still required at launch. Workspace trust\nis a launch prerequisite and is never authorized by discovery."
+          "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read'] | Literal['user_cli'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] | None = None, resume: bool = False, selected: tuple[str, ...] = (), operation: Literal['run', 'interactive'] | None = None, approval_mode: str = 'ask') -> tuple[agent_subprocess.FeatureStatus, ...]",
+          "doc": "Check feature eligibility without launching a process.\n\nOmit operation for the legacy static schema, report and delta rules.\nExplicit run or interactive queries use this inventory's worker and\ncandidate facts. Interactive defaults to user_cli, persistent and ask. Each feature\nis checked together with selected. Availability means eligible to\nrequest, with deferred_checks still required at launch. Workspace trust\nis a launch prerequisite and is never authorized by discovery."
         }
       },
       "dataclass": {

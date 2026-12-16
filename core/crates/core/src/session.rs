@@ -1506,7 +1506,11 @@ impl<'a> Session<'a> {
         let mode = (kind == "set_mode").then(|| mode_request(&frame));
         let rejection = match kind {
             _ if self.closing => session_closing(),
-            "set_title" | "set_mode" if self.request.ephemeral => unsupported(),
+            kind if self.request.ephemeral
+                && crate::run_rules::PERSISTENT_SESSION_COMMANDS.contains(&kind) =>
+            {
+                unsupported()
+            }
             "set_mode" if mode.as_ref().is_some_and(Result::is_err) => invalid(),
             "send" | "set_mode" if self.turn.is_some() || self.pending_send.is_some() => {
                 Failure::new("turn_active", "A turn is already running.")

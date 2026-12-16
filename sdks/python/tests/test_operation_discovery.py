@@ -21,10 +21,10 @@ def entry(provider='codex', *, bits=BITS, missing=False, evidence=True):
         'run': dict(source='base', version=raw['version'], compatible=not missing, problem=None,
                     capabilities={'output_schema': None, 'reports': None, 'persistent': None, 'resume': None},
                     evidence=[['reports', 'prompt_only', 'ephemeral']] if evidence else [],
-                    session=evidence, deferred=['account', 'workspace', 'runtime', 'credentials']),
+                    session=evidence, route_checks={f'{profile}/{retention}{suffix}': None for profile in ('prompt_only', 'workspace_read') for retention in ('ephemeral', 'persistent', 'resume') for suffix in ('', '/output_schema', '/reports', '/answer_deltas')}, deferred=['account', 'workspace', 'runtime', 'credentials']),
         'interactive': dict(source='fallback', version='codex-cli 0.177.5', compatible=True, problem=None,
                             evidence=['interactive', 'interactive_auto_review', 'interactive_full_access'],
-                            minimum_version='0.177.4', ephemeral_error=None,
+                            minimum_version='0.177.4', ephemeral_error=None, route_checks={f'user_cli/{retention}': None for retention in ('ephemeral', 'persistent', 'resume')},
                             deferred=['account', 'workspace_trust', 'runtime', 'rpc', 'credentials']),
     }
     result = _provider_info(raw, provider)
@@ -66,7 +66,7 @@ class OperationDiscoveryTest(unittest.TestCase):
 
     def test_chat_uses_its_own_version_floor_and_modes(self):
         a = entry()
-        checks = {x.name: x for x in a.feature_status(operation='interactive')}
+        checks = {x.name: x for x in a.feature_status(operation='interactive', session='ephemeral')}
         self.assertTrue(checks['text'].available)
         self.assertTrue(checks['auto_review'].available)
         self.assertEqual(checks['text'].minimum_version, '0.177.4')
@@ -80,16 +80,33 @@ class OperationDiscoveryTest(unittest.TestCase):
         chat = dict(facts['interactive'])
         chat['ephemeral_error'] = ('unsupported_setting', 'Codex ephemeral interactive session requires Codex CLI 0.177.4 or newer. Detected 0.177.3. Upgrade the CLI or select a compatible installation with Client(executables=...).')
         object.__setattr__(a, '_feature_checks', (('interactive', tuple(chat.items())),))
-        status = {x.name: x for x in a.feature_status(operation='interactive')}['text']
+        status = {x.name: x for x in a.feature_status(operation='interactive', session='ephemeral')}['text']
         self.assertEqual(status.code, 'unsupported_setting')
         self.assertEqual(status.minimum_version, '0.177.4')
         self.assertIn('Detected 0.177.3.', status.message)
         run = dict(facts['run'])
-        run.update(version='codex-cli 0.177.5', capabilities=dict(run['capabilities']),
+        run.update(version='codex-cli 0.177.5', capabilities=dict(run['capabilities']), route_checks=dict(run['route_checks']),
                    evidence=list(map(list, run['evidence'])), deferred=list(run['deferred']))
         raw = info('codex', version='codex-cli 0.177.4', compatible=True, feature_checks={'run': run})
         with self.assertRaises(WireError):
             _provider_info(raw, 'codex')
+
+    def test_chat_defaults_and_command_admission_match_both_retentions(self):
+        from agent_subprocess import SessionRequest
+        a = entry(bits=('interactive',))
+        default = {x.name: x for x in a.feature_status(operation='interactive')}
+        self.assertEqual(SessionRequest('codex', '.', workspace_trusted=True).session, 'persistent')
+        self.assertTrue(default['text'].available)
+        for control in ('set_mode', 'set_title'):
+            self.assertTrue(default[control].available)
+        ephemeral = {x.name: x for x in entry().feature_status(operation='interactive', session='ephemeral')}
+        for control in ('set_mode', 'set_title'):
+            self.assertFalse(ephemeral[control].available)
+            self.assertIn('session="persistent"', ephemeral[control].message)
+        missing_bit = {x.name: x for x in a.feature_status(operation='interactive', session='ephemeral')}
+        self.assertEqual(missing_bit['text'].code, 'core_error')
+        self.assertIn('interactive_ephemeral', missing_bit['text'].message)
+        self.assertEqual(len(a.feature_status()), 3)
 
     def test_old_core_and_old_pickles_have_safe_defaults(self):
         a = ProviderInfo('codex')
@@ -118,11 +135,11 @@ class OperationDiscoveryTest(unittest.TestCase):
         self.assertEqual({name for name, value in run.items() if value.available},
                          {'text', 'reports', 'persistent', 'resume', 'timeout'} |
                          ({'workspace_read'} if sys.platform == 'darwin' else set()))
-        chat = a.feature_status(operation='interactive')
+        chat = a.feature_status(operation='interactive', session='ephemeral')
         self.assertEqual(tuple(x.name for x in chat), expected_names)
         self.assertEqual({x.name for x in chat if x.available},
                          set(expected_names) - {'workspace_read', 'output_schema', 'reports',
-                                                'answer_deltas', 'auto_approve', 'auto_deny'})
+                                                'answer_deltas', 'auto_approve', 'auto_deny', 'set_mode', 'set_title'})
 
     def test_old_reader_skips_optional_facts_and_known_duplicates_refuse(self):
         from agent_subprocess import _wire
@@ -159,7 +176,7 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
                 raw = info('codex', executable='/synthetic/cli', version='codex-cli 0.177.4', compatible=True)
                 facts = dict(entry()._feature_checks)
                 run = dict(facts['run'])
-                run.update(capabilities=dict(run['capabilities']), evidence=list(map(list, run['evidence'])), deferred=list(run['deferred']))
+                run.update(capabilities=dict(run['capabilities']), route_checks=dict(run['route_checks']), evidence=list(map(list, run['evidence'])), deferred=list(run['deferred']))
                 raw['feature_checks'] = {'run': run}
                 steps = [
                     {'emit': {'type': 'hello', 'protocol': 1, 'core_version': '0.6.0', 'features': bits}},
@@ -199,3 +216,33 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(not x.available for x in statuses(codex, permissions='user_cli').values()))
             for provider in ('codex', 'claude'):
                 self.assertNotIn('run', {x['kind'] for x in launches(root, provider)})
+
+    async def test_missing_workspace_switch_is_unavailable(self):
+        await self.missing_switch('--allowedTools')
+
+    async def test_missing_ephemeral_switch_is_unavailable(self):
+        await self.missing_switch('--no-session-persistence')
+
+    async def missing_switch(self, switch):
+        import sys
+        from _binaries import real_core
+        from _scenarios import install_fake, codex_scenario, workspace_directory
+        real_core()
+        with workspace_directory() as directory:
+            root = Path(directory).resolve()
+            client = Client(executables={
+                'codex': install_fake(root, 'codex', codex_scenario()),
+                'claude': install_fake(root, 'claude', {'version': '2.1.350 (Claude Code)', 'help': {'omit': [switch]}}),
+            })
+            _, claude = await client.list_providers()
+            if switch == '--allowedTools':
+                if sys.platform != 'darwin':
+                    return
+                status = statuses(claude, permissions='workspace_read')['text']
+            else:
+                status = {x.name: x for x in claude.feature_status(operation='interactive', session='ephemeral')}['text']
+                persistent = {x.name: x for x in claude.feature_status(operation='interactive', session='persistent')}['text']
+                self.assertTrue(persistent.available, persistent)
+            self.assertFalse(status.available)
+            self.assertEqual(status.code, 'unsupported_setting')
+            self.assertIn(switch + ' on claude', status.message)

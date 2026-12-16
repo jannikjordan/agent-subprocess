@@ -599,7 +599,11 @@ queries return immutable records in stable order for text, permission profiles,
 S/T/D, retention, approvals, timeout and interactive controls and modes. Use
 `selected=("output_schema",)` to check each option together with that selection.
 Run selectors default to `prompt_only` and fresh ephemeral; interactive queries
-default to `user_cli`, fresh ephemeral and `ask`.
+default to `user_cli`, fresh persistent and `ask`, matching `SessionRequest`.
+Pass `session="ephemeral"` explicitly for ephemeral chat checks. Those checks
+require the ephemeral hello bit and minimum CLI version. `set_mode` and
+`set_title` require `session="persistent"`. Profile and retention capability
+checks use the same launch requirements as execution.
 
 `available=True` means eligible to request from that operation's recorded
 candidate. Check `deferred_checks` for account, workspace, credentials and

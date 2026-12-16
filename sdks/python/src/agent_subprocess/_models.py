@@ -263,7 +263,7 @@ class ProviderInfo:
     __setstate__ = _restore_slots
 
     def feature_status(
-        self, *, permissions: Permission | Literal["user_cli"] = "prompt_only", session: SessionMode = "ephemeral",
+        self, *, permissions: Permission | Literal["user_cli"] = "prompt_only", session: SessionMode | None = None,
         resume: bool = False, selected: tuple[str, ...] = (),
         operation: Literal["run", "interactive"] | None = None, approval_mode: str = "ask",
     ) -> tuple[FeatureStatus, ...]:
@@ -271,7 +271,7 @@ class ProviderInfo:
 
         Omit operation for the legacy static schema, report and delta rules.
         Explicit run or interactive queries use this inventory's worker and
-        candidate facts. Interactive defaults to user_cli and ask. Each feature
+        candidate facts. Interactive defaults to user_cli, persistent and ask. Each feature
         is checked together with selected. Availability means eligible to
         request, with deferred_checks still required at launch. Workspace trust
         is a launch prerequisite and is never authorized by discovery.
@@ -281,6 +281,7 @@ class ProviderInfo:
         if operation is not None:
             return operation_status(self, operation, permissions, session, resume, selected, approval_mode)
 
+        session = "ephemeral" if session is None else session
         if type(resume) is not bool:
             raise ValueError("resume must be a boolean.")
         failed = selection(permissions, session, "00000000-0000-0000-0000-000000000000" if resume else None)

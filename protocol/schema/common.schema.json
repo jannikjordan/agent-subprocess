@@ -4,6 +4,7 @@
   "title": "Shared protocol definitions",
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
   "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage"],
+  "x-persistent-session-commands": ["set_mode", "set_title"],
   "$defs": {
     "provider": {
       "enum": [
@@ -395,7 +396,8 @@
         "version": {"$ref": "#/$defs/optional_string"},
         "compatible": {"type": "boolean"},
         "problem": {"$ref": "#/$defs/optional_string"},
-        "deferred": {"type": "array", "items": {"type": "string"}}
+        "deferred": {"type": "array", "items": {"type": "string"}},
+        "route_checks": {"type": "object", "additionalProperties": {"$ref": "#/$defs/optional_string"}}
       }
     },
     "run_candidate_checks": {

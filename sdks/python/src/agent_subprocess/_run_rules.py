@@ -227,6 +227,10 @@ def freeze_facts(raw: dict) -> tuple:
                 raise ValueError()
             parsed.update(evidence=tuple(facts["evidence"]), minimum_version=facts.get("minimum_version"),
                           ephemeral_error=None if error is None else (error["code"], error["message"]))
+        routes = facts.get("route_checks", {})
+        if type(routes) is not dict or any(type(key) is not str or (value is not None and type(value) is not str) for key, value in routes.items()):
+            raise ValueError()
+        parsed["route_checks"] = tuple(routes.items())
         result.append((operation, tuple(parsed.items())))
     return tuple(result)
 
@@ -238,6 +242,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     registry = _tables.DISCOVERY_FEATURES
     if operation not in ("run", "interactive"):
         raise ValueError("operation must be run or interactive.")
+    session = ("persistent" if operation == "interactive" else "ephemeral") if session is None else session
     if type(resume) is not bool or session not in ("ephemeral", "persistent") or (resume and session != "persistent"):
         raise ValueError("Invalid session or resume selector.")
     if permissions not in ("prompt_only", "workspace_read", "user_cli"):
@@ -271,6 +276,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         else:
             if profile != "user_cli":
                 return "unsupported_setting", 'Interactive sessions require permissions="user_cli" and workspace_trusted=True.'
+            if keep == "ephemeral" and any(name in _tables.PERSISTENT_SESSION_COMMANDS for name in names):
+                return "unsupported_setting", 'This control requires session="persistent". Use session="persistent" to change the mode or title.'
             if opts or "workspace_read" in names:
                 return "unsupported_setting", "Run-only features are unavailable for interactive sessions. Use operation=\"run\"."
             if any(x in names for x in ("auto_approve", "auto_deny")):
@@ -298,13 +305,21 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             return "unsupported_setting", "Use a worker with verified interactive mode support."
         if info.executable is None:
             return "cli_missing", f"Install {label} CLI or select it with Client(executables=...)."
-        if not facts["compatible"]:
+        if operation == "interactive" and not facts["compatible"]:
             return "unsupported_setting", facts["problem"] or f"Select a compatible {label} CLI with Client(executables=...)."
+        routes = dict(facts.get("route_checks", ()))
+        key = f"{profile}/{keep}"
+        if key not in routes:
+            return "core_error", f"{label} {names[-1]} needs a worker advertising feature_checks. Upgrade the SDK and bundled core together."
+        if routes[key] is not None:
+            return "unsupported_setting", routes[key]
         if operation == "run":
-            caps = dict(facts["capabilities"])
-            for opt in (*opts, *((keep,) if keep != "ephemeral" else ())):
-                if opt not in caps or caps[opt] is not None:
-                    return "unsupported_setting", caps.get(opt) or f"Select a {label} CLI declaring {opt}."
+            for opt in opts:
+                opt_key = f"{key}/{opt}"
+                if opt_key not in routes:
+                    return "core_error", f"{label} {names[-1]} needs a worker advertising feature_checks. Upgrade the SDK and bundled core together."
+                if routes[opt_key] is not None:
+                    return "unsupported_setting", routes[opt_key]
         elif keep == "ephemeral" and facts.get("ephemeral_error"):
             return facts["ephemeral_error"]
         return None
