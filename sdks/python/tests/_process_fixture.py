@@ -17,8 +17,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
+from _repository import RUNNER
+
 # How long a process may take to exit once the test let it go or killed it.
-RELEASE_BOUND = 10.0
+RELEASE_BOUND = RUNNER["close_bound_seconds"]
 
 
 def lock_byte(stream: BinaryIO) -> None:

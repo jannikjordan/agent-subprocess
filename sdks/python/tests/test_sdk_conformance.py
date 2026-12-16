@@ -45,7 +45,7 @@ from _binaries import FixtureMissing, fake_core
 from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
 from _process_fixture import ProcessHandle
 from _repository import RUNNER, SDK_CASES
-from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, with_run_id
+from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, wait_until, with_run_id
 from _transport_clock import TransportClock
 from agent_subprocess import Client, Prompt, RunEvent, RunRequest, SessionFinished, SessionRequest, _core, _session_api, _wire
 from agent_subprocess._wire import CANCEL_FRAME, Finished
@@ -64,7 +64,7 @@ REAP_BOUND = RUNNER["reap_bound_seconds"]
 # How long a core or holder may take to exit once the runner released it.
 CLOSE_BOUND = RUNNER["close_bound_seconds"]
 # How long a public worker process may take to start serving.
-WORKER_START_BOUND = 30.0
+WORKER_START_BOUND = CLOSE_BOUND
 # What a killed core reports: SIGKILL on POSIX, TerminateProcess(1) on Windows.
 KILLED = 1 if os.name == "nt" else -signal.SIGKILL
 CORE_OBSERVATIONS = "core.observations.jsonl"
@@ -270,16 +270,6 @@ def strict_json(data: bytes) -> dict:
         raise ValueError(f"{constant} is not JSON")
 
     return json.loads(data.decode("utf-8"), parse_constant=refuse)
-
-
-async def wait_until(condition, bound: float) -> bool:
-    """Poll `condition` until it holds or `bound` seconds passed."""
-    give_up = time.monotonic() + bound
-    while not condition():
-        if time.monotonic() > give_up:
-            return False
-        await asyncio.sleep(0.01)
-    return True
 
 
 async def unlink_when_released(path: Path, bound: float) -> None:
@@ -2494,6 +2484,11 @@ class CoreTransportTest(_CoreCase):
             transport = self.start(core, self.run_operation(run_id), watchdog_seconds=1, trace=trace)
             await asyncio.wait_for(entered.wait(), CLOSE_BOUND)
             launch = transport._launching
+            # Entering the mocked attachment says nothing about the owner's
+            # preparation thread. Cancel only once it has offered a child;
+            # otherwise startup can finish early and no expiry is needed.
+            await asyncio.wait_for(asyncio.shield(transport._startup_ready), CLOSE_BOUND)
+            self.assertIs(transport._startup._state, _core._StartupState.OFFERED)
             transport.cancel()
             finished = await asyncio.wait_for(transport.result(), REAP_BOUND)
             await asyncio.wait_for(transport.closed(), CLOSE_BOUND)

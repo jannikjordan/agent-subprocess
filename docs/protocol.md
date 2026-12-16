@@ -437,7 +437,15 @@ The SDK turns frames into the public session contract:
   exit counts only when the core observed it within the budget. A
   descendant can hold the output streams open after the exit: the core
   reads them until they end, the deadline passes, or the forced stop
-  leaves them open.
+  leaves them open. Each stop round allows 250 ms of reader idle time.
+  The idle window starts once every unfinished reader has been polled
+  after exit and returned Pending (no bytes available to that read call).
+  A reader that has not been polled cannot start the idle clock. Consuming
+  stdout records or stderr bytes restarts the window. The operation deadline
+  and cancellation still bound every phase. Two idle windows leave an
+  open-stream error even when the writer escaped the process group or
+  holds a duplicated handle outside the Windows job. Empty containment
+  does not extend the drain to the deadline.
 - A CLI whose exit the core observes only after the deadline times out.
   After an exit observed in time, a run with a terminal record decoded in
   time keeps that result however the drain ends, even when the drain,

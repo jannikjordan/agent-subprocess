@@ -6,8 +6,7 @@
     "provider": "codex",
     "prompt": {
       "text": "Follow the synthetic instructions."
-    },
-    "deadline_seconds": 3
+    }
   },
   "fake": {
     "codex": {
