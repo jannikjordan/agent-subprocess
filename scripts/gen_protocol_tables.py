@@ -22,6 +22,7 @@ RUN_EVIDENCE = ROOT / "protocol" / "run-evidence.json"
 TARGETS = {
     "python": ROOT / "sdks/python/src/agent_subprocess/_protocol_tables.py",
     "rust": ROOT / "core/crates/core/src/run_rules/table.rs",
+    "case_schema": SCHEMAS / "conformance-case.schema.json",
 }
 
 # Table name, schema file and JSON pointer of an enum or const.
@@ -459,7 +460,19 @@ def render_rust(data: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-RENDERERS = {"python": render_python, "rust": render_rust}
+def render_case_schema(_data: dict) -> str:
+    """Use the hello feature manifest for both case schemas' requires vocabulary."""
+    features = json.loads((ROOT / "protocol/conformance/core-features.json").read_text())["debug"]
+    source = TARGETS["case_schema"].read_text(encoding="utf-8")
+    values = ",\n".join("        " + json.dumps(name) for name in features)
+    pattern = r'("feature": \{\n      "enum": \[\n).*?(\n      \])'
+    result, count = re.subn(pattern, lambda match: match[1] + values + match[2], source, flags=re.S)
+    if count != 1:
+        raise ValueError("Missing conformance feature vocabulary")
+    return result
+
+
+RENDERERS = {"python": render_python, "rust": render_rust, "case_schema": render_case_schema}
 
 
 class ArgumentParser(argparse.ArgumentParser):
