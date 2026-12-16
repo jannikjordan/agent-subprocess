@@ -1072,6 +1072,17 @@ impl Writer {
     }
 
     #[cfg(test)]
+    pub(crate) fn take_event_for_one_turn_test(&self) -> Option<Value> {
+        match self.shared.0.lock().unwrap().next()? {
+            Pending::Event(RunEvent::Plain(kind, text)) => {
+                Some(json!({"kind":kind.name(),"text":text}))
+            }
+            Pending::Session(frame, _) => Some(frame),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_finished_for_test(&self) -> Option<Value> {
         let frame = self.shared.0.lock().unwrap().finished.take()?;
         // Only the queue-inspection tests use this view. The wire can carry

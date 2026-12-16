@@ -1,6 +1,8 @@
 //! Interactive session lifecycle shared by provider adapters.
 
 pub(crate) mod approval;
+#[cfg(test)]
+pub(crate) mod one_turn;
 #[cfg(debug_assertions)]
 mod scripted;
 pub(crate) mod transport;
@@ -943,6 +945,10 @@ async fn adapter(
     stop: &Stop,
     startup: Instant,
 ) -> Result<Box<dyn Adapter>> {
+    #[cfg(test)]
+    if let Some(path) = one_turn::adapter_path() {
+        return Ok(Box::new(scripted::load(&path)?));
+    }
     #[cfg(debug_assertions)]
     if let Some(path) = crate::hooks::get(crate::hooks::ADAPTER) {
         let load = tokio::task::spawn_blocking(move || scripted::load(Path::new(&path)));
@@ -985,6 +991,8 @@ pub(crate) async fn run(
 ) {
     let prepared = async {
         let request = OpenSession::parse(id.provider, frame.ok_or_else(invalid)?)?;
+        #[cfg(test)]
+        let request = one_turn::bind_environment(request);
         let startup = deadline_after(request.startup, start);
         let (adapter, claim, modes) = {
             let (cancel, prep_stop) = crate::process::stop_channel();
@@ -1123,6 +1131,10 @@ pub(crate) async fn run(
         Ok(None) => (Ok(()), Value::Null),
         Err(error) => (Err(error), Value::Null),
     };
+    #[cfg(test)]
+    if one_turn::complete(outcome.as_ref().err()) {
+        return;
+    }
     let status = match outcome.as_ref().err().map(|error| error.code) {
         None => "closed",
         Some("timeout") => "timed_out",
@@ -1375,7 +1387,16 @@ impl<'a> Session<'a> {
             #[cfg(debug_assertions)]
             observations: transport.observations.clone(),
             commands: HashSet::new(),
-            pending_send: None,
+            pending_send: {
+                #[cfg(test)]
+                {
+                    one_turn::initial_send(writer)
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
             pending_mode: None,
             pending_title: None,
             title_control: transport.title_control,
@@ -1518,6 +1539,10 @@ impl<'a> Session<'a> {
     }
 
     fn emit(&self, kind: &str, turn: Option<u64>, data: Value, capacity: SessionCapacity) -> bool {
+        #[cfg(test)]
+        if one_turn::active() {
+            return one_turn::event(self.writer, self.event_frame(kind, turn, data), capacity);
+        }
         self.writer
             .session_event(self.event_frame(kind, turn, data), capacity)
     }
@@ -1549,6 +1574,11 @@ impl<'a> Session<'a> {
         frame: Map<String, Value>,
         result: OwnedSemaphorePermit,
     ) -> Result<()> {
+        #[cfg(test)]
+        if one_turn::active() && frame.get("type").and_then(Value::as_str) != Some("approval_reply")
+        {
+            return Err(invalid());
+        }
         let command = Command { id, result };
         if let Err(failure) = admit_id(&mut self.commands, &command.id, COMMAND_LIMIT) {
             if failure.code == "command_limit" {
@@ -2122,6 +2152,8 @@ impl<'a> Session<'a> {
             }
             ProviderEvent::InputClosed => self.input_closed = true,
             ProviderEvent::Failed(error) => {
+                #[cfg(test)]
+                one_turn::complete(Some(&error));
                 // A native result may still arrive while the failed connection drains.
                 if stop.is_none()
                     && let Some(turn) = &mut self.turn
@@ -2191,6 +2223,15 @@ impl<'a> Session<'a> {
         }
         if let Some(policy) = self.request.approval_policy.as_deref() {
             pending.request.restrict_policy(policy);
+            if approval::offered_refusal(&pending.request.preview).is_none() {
+                pending.terminal = Some("turn_ended");
+                self.approvals.push(pending);
+                return Ok(());
+            }
+        }
+        #[cfg(test)]
+        if one_turn::active() {
+            one_turn::restrict_request(&mut pending.request);
             if approval::offered_refusal(&pending.request.preview).is_none() {
                 pending.terminal = Some("turn_ended");
                 self.approvals.push(pending);
@@ -2445,6 +2486,10 @@ impl<'a> Session<'a> {
             #[cfg(debug_assertions)]
             self.observations
                 .send_modify(|state| state.finished = turn.id);
+        }
+        #[cfg(test)]
+        if one_turn::active() {
+            self.closing = true;
         }
         self.reset_idle();
     }

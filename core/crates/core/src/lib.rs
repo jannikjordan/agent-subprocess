@@ -138,6 +138,17 @@ async fn dispatch(
         }
         other => other,
     };
+    #[cfg(test)]
+    if let Inbound::Run(request) = &first
+        && request.permissions == "user_cli"
+        && session::one_turn::fixture_enabled()
+    {
+        if let Inbound::Run(request) = first {
+            session::one_turn::run(request, writer, frames, close, &stop, start).await;
+            return 0;
+        }
+        unreachable!();
+    }
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             match frame {

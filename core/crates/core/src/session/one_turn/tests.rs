@@ -1,0 +1,599 @@
+use super::*;
+use crate::platform::TemporaryDirectory;
+use std::fs;
+
+const _BUDGET: Duration = Duration::from_secs(10);
+
+struct Case {
+    root: TemporaryDirectory,
+    cwd: PathBuf,
+    home: PathBuf,
+    adapter: PathBuf,
+}
+impl Case {
+    fn new(turn: Vec<Value>) -> Self {
+        let root = TemporaryDirectory::for_test();
+        let base = fs::canonicalize(root.path()).unwrap();
+        let cwd = base.join("workspace");
+        let home = base.join("home");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(base.join("native.json"), json!({"observe":"native-observed.jsonl", "run":{"steps":[{"read_stdin":{"expect":"Synthetic\n\"escaped\""}}]}}).to_string()).unwrap();
+        let adapter = base.join("adapter.json");
+        fs::write(
+            &adapter,
+            json!({"case_dir": base, "adapter": {
+                "start":[{"report":{}}], "turns":[turn], "mark_cleanup":true,
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        Self {
+            root,
+            cwd,
+            home,
+            adapter,
+        }
+    }
+    fn fixture(&self) -> Fixture {
+        Fixture {
+            home: self.home.clone(),
+            adapter: self.adapter.clone(),
+            workspace_trusted: true,
+            environment: crate::auth::configured_environment(
+                &[
+                    ("HOME".into(), self.home.clone().into_os_string()),
+                    ("USERPROFILE".into(), self.home.clone().into_os_string()),
+                ]
+                .into(),
+            )
+            .unwrap(),
+        }
+    }
+    fn request(&self) -> RunFrame {
+        // S2a's typed serve seam is the only way past the public configured refusal.
+        let Inbound::Run(mut request) = crate::protocol::parse_frame(json!({
+            "type":"run", "run_id":"configured", "provider":"claude", "cwd":self.cwd,
+            "prompt":"Synthetic\n\"escaped\"", "permissions":"prompt_only", "deadline_seconds":_BUDGET.as_secs_f64(),
+        }).to_string().as_bytes(), true) else { panic!("run frame"); };
+        request.permissions = "user_cli".into();
+        request.executable = Some(vec![
+            crate::evidence::schema_fake_cli().to_str().unwrap().into(),
+            self.root
+                .path()
+                .join("native.json")
+                .to_str()
+                .unwrap()
+                .into(),
+        ]);
+        request
+    }
+    async fn run(&self, request: RunFrame, fixture: Fixture) -> (Value, Vec<Value>) {
+        self.run_with_frames(request, fixture, vec![]).await
+    }
+    async fn run_with_frames(
+        &self,
+        request: RunFrame,
+        fixture: Fixture,
+        extra: Vec<Inbound>,
+    ) -> (Value, Vec<Value>) {
+        crate::process::start_test_spawner();
+        let output = Writer::new();
+        let writer = output.clone();
+        FIXTURE
+            .scope(
+                fixture,
+                crate::serve(|_, sender, _, _| {
+                    sender.try_send(Inbound::Run(request)).unwrap();
+                    for frame in extra {
+                        sender.try_send(frame).unwrap();
+                    }
+                    // Retain the reader until completion, without sending EOF.
+                    Ok((writer, move || drop(sender)))
+                }),
+            )
+            .await;
+        let result = output.take_finished_for_test().unwrap();
+        let mut frames = Vec::new();
+        // Inspect both ordinary and protected frames through the production encoder in later wire tests.
+        while let Some(frame) = output.take_event_for_one_turn_test() {
+            frames.push(frame);
+        }
+        (result, frames)
+    }
+}
+fn success() -> Vec<Value> {
+    vec![
+        json!({"event":{"kind":"answer_snapshot","data":{"text":"Answer"}}}),
+        json!({"finish":"completed"}),
+    ]
+}
+
+#[tokio::test]
+async fn configured_serve_sends_one_prompt_and_settles_before_finished() {
+    let case = Case::new(success());
+    let (result, events) = case.run(case.request(), case.fixture()).await;
+    assert_eq!(result["result"]["status"], "succeeded", "{result}");
+    assert_eq!(result["result"]["text"], "Answer");
+    assert_eq!(result["result"]["native_session_id"], Value::Null);
+    assert_eq!(events.iter().filter(|e| e["kind"] == "started").count(), 1);
+    assert!(case.root.path().join("cleanup-started").exists());
+    let report: Value =
+        serde_json::from_slice(&fs::read(case.root.path().join("adapter-observed.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["turns"], 1);
+    let native = fs::read_to_string(case.root.path().join("native-observed.jsonl")).unwrap();
+    assert_eq!(
+        native
+            .lines()
+            .filter(|line| serde_json::from_str::<Value>(line)
+                .unwrap()
+                .get("argv")
+                .is_some())
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn configured_screening_and_codex_seam_refuse_before_adapter_load() {
+    let case = Case::new(success());
+    fs::create_dir_all(case.home.join(".claude")).unwrap();
+    fs::write(
+        case.home.join(".claude/settings.json"),
+        r#"{"apiKeyHelper":"private-canary"}"#,
+    )
+    .unwrap();
+    let mut fixture = case.fixture();
+    fixture.adapter = case.home.join("missing-adapter");
+    let (result, events) = case.run(case.request(), fixture).await;
+    assert_eq!(result["result"]["error"]["code"], "unsupported_setting");
+    assert!(!result.to_string().contains("private-canary"));
+    assert!(events.is_empty());
+    assert!(!case.root.path().join("cleanup-started").exists());
+    let mut request = case.request();
+    request.provider = Provider::Codex;
+    let (result, _) = case.run(request, case.fixture()).await;
+    assert!(
+        result["result"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("S1-X")
+    );
+}
+
+#[tokio::test]
+async fn configured_refuses_missing_consent_and_feature_combinations() {
+    let case = Case::new(success());
+    for variant in 0..5 {
+        let mut request = case.request();
+        let mut fixture = case.fixture();
+        match variant {
+            0 => fixture.workspace_trusted = false,
+            1 => request.persistent = true,
+            2 => request.answer_deltas = true,
+            3 => request.resume_session_id = Some("opaque".into()),
+            _ => request.prompt = "x".repeat(TEXT_LIMIT + 1),
+        }
+        let (result, events) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["status"], "failed", "{result}");
+        assert!(events.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn configured_requires_completion_and_usable_text() {
+    for turn in [
+        vec![json!({"exit":true})],
+        vec![json!({"finish":"completed"})],
+        vec![json!({"finish":"failed"})],
+    ] {
+        let case = Case::new(turn);
+        let (result, _) = case.run(case.request(), case.fixture()).await;
+        assert_eq!(result["result"]["status"], "failed", "{result}");
+    }
+}
+
+#[tokio::test]
+async fn configured_native_exit_and_record_limits_are_authoritative() {
+    for (bytes, code, expected) in [
+        (TEXT_LIMIT - 1, 0, "succeeded"),
+        (TEXT_LIMIT, 0, "failed"),
+        (0, 7, "failed"),
+    ] {
+        let case = Case::new(success());
+        fs::write(case.root.path().join("native.json"), json!({"run":{
+            "steps":[{"read_stdin":{"expect":"Synthetic\n\"escaped\""}}, {"stdout":format!("{}\n", "x".repeat(bytes))}, {"exit":code}]}
+        }).to_string()).unwrap();
+        let (result, _) = case.run(case.request(), case.fixture()).await;
+        assert_eq!(result["result"]["status"], expected, "{result}");
+    }
+}
+
+#[tokio::test]
+async fn configured_answer_limit_boundary_and_overflow() {
+    for bytes in [
+        crate::operation::MAX_ANSWER_BYTES,
+        crate::operation::MAX_ANSWER_BYTES + 1,
+    ] {
+        let case = Case::new(vec![
+            json!({"event":{"kind":"answer_snapshot","data":{"text":"x".repeat(bytes)}}}),
+            json!({"finish":"completed"}),
+        ]);
+        let (result, _) = case.run(case.request(), case.fixture()).await;
+        assert_eq!(
+            result["result"]["status"],
+            if bytes == crate::operation::MAX_ANSWER_BYTES {
+                "succeeded"
+            } else {
+                "failed"
+            },
+            "{}",
+            result["result"]["error"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn configured_escaped_prompt_boundary_stays_on_stdin() {
+    let case = Case::new(success());
+    let mut request = case.request();
+    request.prompt = "\"".repeat(TEXT_LIMIT);
+    fs::write(case.root.path().join("native.json"), json!({"observe":"native-observed.jsonl", "run":{"steps":[{"read_stdin":{"expect":request.prompt}}]}}).to_string()).unwrap();
+    let (result, _) = case.run(request, case.fixture()).await;
+    assert_eq!(result["result"]["status"], "succeeded", "{result}");
+    let observations = fs::read_to_string(case.root.path().join("native-observed.jsonl")).unwrap();
+    // The scenario carries its synthetic expectation, argv never carries the prompt.
+    assert!(observations.lines().all(|line| {
+        serde_json::from_str::<Value>(line).unwrap()["argv"]
+            .to_string()
+            .len()
+            < TEXT_LIMIT
+    }));
+}
+
+#[tokio::test]
+async fn configured_deadline_interrupts_stalled_script_and_cleans_up() {
+    let case = Case::new(vec![
+        json!({"await_interrupt":true}),
+        json!({"await_close":true}),
+    ]);
+    let mut request = case.request();
+    request.deadline_seconds = _BUDGET.as_secs_f64() / 20.0;
+    let (result, _) = case.run(request, case.fixture()).await;
+    assert_eq!(result["result"]["status"], "timed_out", "{result}");
+    assert!(case.root.path().join("cleanup-started").exists());
+    let report: Value =
+        serde_json::from_slice(&fs::read(case.root.path().join("adapter-observed.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["interrupted"], true);
+}
+
+#[tokio::test]
+async fn configured_startup_mismatch_never_writes_prompt() {
+    let case = Case::new(success());
+    let mut script: Value = serde_json::from_slice(&fs::read(&case.adapter).unwrap()).unwrap();
+    script["adapter"]["start"] = json!([{"report":{"cwd":"elsewhere"}}]);
+    fs::write(&case.adapter, script.to_string()).unwrap();
+    let (result, _) = case.run(case.request(), case.fixture()).await;
+    assert_eq!(result["result"]["status"], "failed", "{result}");
+    assert!(!case.root.path().join("native-observed.jsonl").exists());
+}
+
+#[tokio::test]
+async fn typed_routes_preserve_restricted_permissions() {
+    let case = Case::new(success());
+    let mut request = case.request();
+    request.permissions = "prompt_only".into();
+    assert!(matches!(
+        crate::providers::RunLaunch::select(&request, false).unwrap(),
+        crate::providers::RunLaunch::Restricted(
+            crate::providers::Permission::PromptOnly,
+            crate::providers::Session::Ephemeral
+        )
+    ));
+    request.permissions = "workspace_read".into();
+    let selected = crate::providers::RunLaunch::select(&request, false);
+    if crate::platform::current() == Some(crate::platform::Platform::Darwin) {
+        assert!(matches!(
+            selected.unwrap(),
+            crate::providers::RunLaunch::Restricted(
+                crate::providers::Permission::WorkspaceRead,
+                crate::providers::Session::Ephemeral
+            )
+        ));
+    }
+}
+
+#[tokio::test]
+async fn configured_ordinary_overflow_keeps_the_final_snapshot() {
+    let case = Case::new(vec![
+        json!({"snapshots":{"count":1024,"text_bytes":16}}),
+        json!({"event":{"kind":"answer_snapshot","data":{"text":"Final"}}}),
+        json!({"finish":"completed"}),
+    ]);
+    let (result, events) = case.run(case.request(), case.fixture()).await;
+    assert_eq!(result["result"]["status"], "succeeded", "{result}");
+    assert_eq!(result["result"]["text"], "Final");
+    assert_eq!(events.iter().filter(|e| e["kind"] == "started").count(), 1);
+    assert!(events.len() <= crate::protocol::WRITER_QUEUE + 2);
+}
+
+fn card(name: &str) -> Value {
+    json!({"approval":{"kind":"tool","preview_complete":true,"decisions":["allow","deny","cancel"],
+        "action":{"tool":"Write","input":{},"paths":[]}}, "as":name})
+}
+
+#[tokio::test]
+async fn configured_pending_cards_resolve_without_reader_or_reply() {
+    let mut turn = vec![
+        json!({"snapshots":{"count":1024,"text_bytes":16}}),
+        card("one"),
+        card("two"),
+    ];
+    turn.extend(success());
+    let case = Case::new(turn);
+    let (result, events) = case.run(case.request(), case.fixture()).await;
+    assert_eq!(result["result"]["status"], "succeeded", "{result}");
+    let requests: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "approval_request")
+        .collect();
+    let resolutions: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "approval_resolved")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(resolutions.len(), 2);
+    for request in requests {
+        assert_eq!(
+            resolutions
+                .iter()
+                .filter(|e| e["data"]["request_id"] == request["data"]["request_id"])
+                .count(),
+            1
+        );
+    }
+    let report: Value =
+        serde_json::from_slice(&fs::read(case.root.path().join("adapter-observed.json")).unwrap())
+            .unwrap();
+    assert!(
+        report["replies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|reply| reply["decision"] == "deny")
+    );
+}
+
+#[tokio::test]
+async fn configured_extra_input_and_cancellation_cannot_send_another_prompt() {
+    for extra in [
+        Inbound::Cancel,
+        Inbound::Command(
+            "second".into(),
+            json!({"type":"send", "text":"Second prompt"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ),
+    ] {
+        let case = Case::new(success());
+        let (result, _) = case
+            .run_with_frames(case.request(), case.fixture(), vec![extra])
+            .await;
+        assert_ne!(result["result"]["status"], "succeeded", "{result}");
+        if let Ok(bytes) = fs::read(case.root.path().join("adapter-observed.json")) {
+            let report: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(report["turns"].as_u64().unwrap() <= 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn configured_saturated_control_reserve_fails_closed() {
+    let mut turn: Vec<_> = (0..260).map(|i| card(&format!("card-{i}"))).collect();
+    turn.extend(success());
+    let case = Case::new(turn);
+    let (result, _) = case.run(case.request(), case.fixture()).await;
+    assert_eq!(result["result"]["status"], "failed", "{result}");
+    let report: Value =
+        serde_json::from_slice(&fs::read(case.root.path().join("adapter-observed.json")).unwrap())
+            .unwrap();
+    assert!(
+        report["replies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|reply| reply["decision"] != "allow")
+    );
+}
+
+#[tokio::test]
+async fn configured_blocked_input_early_eof_and_descendants_settle() {
+    for steps in [
+        json!([{"wait_for_file":"never-released"}]),
+        json!([{"close_stdio":true},{"wait_for_file":"never-released"}]),
+        json!([{"spawn":{"steps":[{"wait_for_file":"never-released"}]}},{"exit":0}]),
+    ] {
+        let case = Case::new(success());
+        fs::write(
+            case.root.path().join("native.json"),
+            json!({"run":{"steps":steps}}).to_string(),
+        )
+        .unwrap();
+        let mut request = case.request();
+        request.deadline_seconds = _BUDGET.as_secs_f64() / 20.0;
+        request.prompt = "x".repeat(TEXT_LIMIT);
+        let (result, _) = case.run(request, case.fixture()).await;
+        assert_ne!(result["result"]["status"], "succeeded", "{result}");
+        assert!(case.root.path().join("cleanup-started").exists());
+    }
+}
+
+#[tokio::test]
+async fn configured_and_clean_serve_routes_keep_separate_environments_in_both_orders_and_overlap() {
+    for (reverse, overlap) in [(false, false), (true, false), (false, true)] {
+        let case = Case::new(success());
+        let setup = case.home.join(".claude");
+        fs::create_dir_all(&setup).unwrap();
+        fs::write(setup.join("settings.json"), "{}").unwrap();
+        fs::write(case.root.path().join("native.json"), json!({
+            "observe":"native-observed.jsonl", "record_env":["CLAUDE_CONFIG_DIR"],
+            "account":{"result":{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}},
+            "run":{"steps":[{"read_stdin":{"expect":"Synthetic\n\"escaped\""}},
+                {"emit":{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}},
+                {"emit":{"type":"result","subtype":"success","is_error":false,"result":"Answer"}}]}
+        }).to_string()).unwrap();
+        let case_ref = &case;
+        let setup_ref = &setup;
+        let run = |configured: bool| async move {
+            let case = case_ref;
+            let setup = setup_ref;
+            let mut request = case.request();
+            let mut fixture = case.fixture();
+            fixture
+                .environment
+                .insert("CLAUDE_CONFIG_DIR".into(), setup.clone().into_os_string());
+            if !configured {
+                request.permissions = "prompt_only".into();
+            }
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        };
+        if overlap {
+            tokio::join!(run(true), run(false));
+        } else {
+            run(reverse).await;
+            run(!reverse).await;
+        }
+        let observations =
+            fs::read_to_string(case.root.path().join("native-observed.jsonl")).unwrap();
+        let runs: Vec<Value> = observations
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|frame| {
+                frame["argv"]
+                    .as_array()
+                    .is_some_and(|argv| argv.iter().any(|a| a == "exec" || a == "--print"))
+            })
+            .collect();
+        assert_eq!(runs.len(), 2);
+        if overlap {
+            assert_eq!(
+                runs.iter()
+                    .filter(|frame| !frame["env"]["CLAUDE_CONFIG_DIR"].is_null())
+                    .count(),
+                1
+            );
+            continue;
+        }
+        for (frame, configured) in runs.iter().zip([reverse, !reverse]) {
+            assert_eq!(!frame["env"]["CLAUDE_CONFIG_DIR"].is_null(), configured);
+        }
+    }
+}
+
+#[tokio::test]
+async fn configured_accept_only_is_natively_denied_without_a_card() {
+    let mut request = card("accept-only");
+    request["approval"]["decisions"] = json!(["allow"]);
+    let mut turn = vec![request];
+    turn.extend(success());
+    let case = Case::new(turn);
+    let (result, events) = case.run(case.request(), case.fixture()).await;
+    assert_eq!(result["result"]["status"], "succeeded", "{result}");
+    assert!(events.iter().all(|e| e["kind"] != "approval_request"));
+    let report: Value =
+        serde_json::from_slice(&fs::read(case.root.path().join("adapter-observed.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["replies"][0]["decision"], "deny");
+}
+
+#[test]
+fn configured_scope_keeps_native_refusal_and_removes_lasting_grants() {
+    for unsafe_scope in [false, true] {
+        let mut request = approval::Request {
+            key: approval::Key {
+                instance: 0,
+                generation: 1,
+                turn: 1,
+                request: "scope".into(),
+                item: None,
+            },
+            credit: None,
+            preview: json!({"kind":"tool","preview_complete":true,"_automatic_scope":!unsafe_scope,
+                "decisions":["allow","allow_for_session","deny"], "action":{"tool":"Write","input":{},"paths":[],"rule":{"scope":"session","text":"rule"}}}),
+        };
+        restrict_request(&mut request);
+        assert_eq!(
+            request.preview["decisions"],
+            if unsafe_scope {
+                json!(["deny"])
+            } else {
+                json!(["allow", "deny"])
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn configured_argument_budget_refuses_before_native_exec() {
+    let case = Case::new(success());
+    let mut request = case.request();
+    request
+        .executable
+        .as_mut()
+        .unwrap()
+        .push("x".repeat(1024 * 1024));
+    let (result, _) = case.run(request, case.fixture()).await;
+    assert_eq!(
+        result["result"]["error"]["code"], "invalid_request",
+        "{result}"
+    );
+    assert!(!case.root.path().join("native-observed.jsonl").exists());
+}
+
+#[test]
+fn configured_sdk_frame_boundary_including_newline_and_escaped_data() {
+    use crate::protocol::{MAX_SDK_FRAME, read_line};
+    let prefix = b"{\"type\":\"cancel\",\"ignored\":\"";
+    let suffix = b"\"}\n";
+    let mut frame = prefix.to_vec();
+    let remaining = MAX_SDK_FRAME - prefix.len() - suffix.len();
+    for _ in 0..remaining / 2 {
+        frame.extend_from_slice(b"\\\"");
+    }
+    if remaining % 2 == 1 {
+        frame.push(b'x');
+    }
+    frame.extend_from_slice(suffix);
+    assert_eq!(frame.len(), MAX_SDK_FRAME);
+    assert!(matches!(
+        crate::protocol::parse_frame(
+            &read_line(&mut std::io::Cursor::new(&frame))
+                .unwrap()
+                .unwrap(),
+            false
+        ),
+        Inbound::Cancel
+    ));
+    frame.insert(prefix.len(), b'x');
+    assert!(read_line(&mut std::io::Cursor::new(&frame)).is_err());
+}
+
+#[tokio::test]
+async fn configured_source_change_before_prompt_refuses_native_launch() {
+    let case = Case::new(success());
+    fs::create_dir(case.cwd.join(".claude")).unwrap();
+    let mut script: Value = serde_json::from_slice(&fs::read(&case.adapter).unwrap()).unwrap();
+    script["adapter"]["start"] = json!([{"touch":"workspace/.claude/settings.json"},{"report":{}}]);
+    fs::write(&case.adapter, script.to_string()).unwrap();
+    let (result, _) = case.run(case.request(), case.fixture()).await;
+    assert_eq!(
+        result["result"]["error"]["code"], "unsupported_setting",
+        "{result}"
+    );
+    assert!(!case.root.path().join("native-observed.jsonl").exists());
+    assert!(case.root.path().join("cleanup-started").exists());
+}

@@ -510,12 +510,30 @@ where
         result = exchange(input, output) => result,
     };
     let tree = &mut child.tree;
-    wait_for_session_exit(
+    #[cfg(test)]
+    let observe_exit = ONE_TURN_EXIT.try_with(|_| ()).is_ok();
+    let settled = wait_for_session_exit(
         stop,
         outcome.as_ref().ok().and_then(close_deadline),
-        move |limit| tree.wait_settled(limit),
+        |limit| async move {
+            #[cfg(test)]
+            if observe_exit {
+                let until = Instant::now() + limit;
+                if let Ok(code) = timeout_at(until, tree.wait()).await {
+                    let _ = ONE_TURN_EXIT.try_with(|exit| exit.set(Some(code)));
+                }
+                return tree
+                    .wait_settled(until.saturating_duration_since(Instant::now()))
+                    .await;
+            }
+            tree.wait_settled(limit).await
+        },
     )
     .await;
+    #[cfg(test)]
+    let _ = ONE_TURN_SETTLED.try_with(|exit| exit.set(settled));
+    #[cfg(not(test))]
+    let _ = settled;
     cleanup(&mut child).await;
     let sample = match timeout(GRACE, &mut drain).await {
         Ok(result) => result.unwrap_or_default(),
@@ -526,6 +544,66 @@ where
         }
     };
     outcome.map_err(|error| classify(error, &String::from_utf8_lossy(&sample)))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static ONE_TURN_EXIT: std::cell::Cell<Option<i32>>;
+    static ONE_TURN_SETTLED: std::cell::Cell<bool>;
+}
+
+/// One-turn completion also requires a timely zero exit and settled descendants.
+#[cfg(test)]
+pub(crate) async fn with_one_turn_child<T, F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    deadline: Instant,
+    exchange: F,
+) -> Result<T>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    ONE_TURN_EXIT
+        .scope(
+            std::cell::Cell::new(None),
+            ONE_TURN_SETTLED.scope(std::cell::Cell::new(false), async {
+                let result = with_session_child_diagnostics(
+                    spec,
+                    stop,
+                    deadline,
+                    |input, output| async move {
+                        before_stop(exchange(input, output), stop, deadline).await?
+                    },
+                    |_| Some(deadline.min(Instant::now() + GRACE)),
+                    |error, _| error,
+                )
+                .await;
+                let value = result?;
+                if stop.is_set() {
+                    return Err(Failure::cancelled().into());
+                }
+                if !ONE_TURN_SETTLED.with(|settled| settled.get()) {
+                    return Err(Failure::protocol(
+                        "The CLI did not exit and settle within the close budget.",
+                    )
+                    .into());
+                }
+                match ONE_TURN_EXIT.with(|exit| exit.get()) {
+                    Some(0) => Ok(value),
+                    Some(_) => Err(Failure::new(
+                        "provider_error",
+                        "The CLI exited unsuccessfully after its answer.",
+                    )
+                    .into()),
+                    None => Err(Failure::protocol(
+                        "The CLI ended without an observed exit status.",
+                    )
+                    .into()),
+                }
+            }),
+        )
+        .await
 }
 
 async fn wait_for_session_exit<Fut: Future<Output = bool>>(

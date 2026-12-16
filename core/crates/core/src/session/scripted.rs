@@ -28,6 +28,8 @@ pub(super) struct Script {
     mark_cleanup: bool,
     replies: Vec<Value>,
     interrupted: bool,
+    #[cfg(test)]
+    one_turn_child: Option<super::one_turn::Child>,
 }
 
 #[derive(Default)]
@@ -149,6 +151,8 @@ pub(super) fn load(path: &Path) -> Result<Script> {
         mark_cleanup: script.get("mark_cleanup").and_then(Value::as_bool) == Some(true),
         replies: Vec::new(),
         interrupted: false,
+        #[cfg(test)]
+        one_turn_child: None,
     })
 }
 
@@ -163,6 +167,10 @@ impl Adapter for Script {
         events: ProviderEvents,
         _startup: Instant,
     ) -> Transport {
+        #[cfg(test)]
+        {
+            self.one_turn_child = super::one_turn::child_spec(request);
+        }
         self.report = json!({
             "native_session_id": request.resume, "state": "attested", "approval_mode": request.mode,
             "model": request.selection.model, "cwd": request.cwd, "title": request.title,
@@ -267,6 +275,10 @@ impl Script {
         while let Some(control) = controls.recv().await {
             match control {
                 Control::Send { turn, text } => {
+                    #[cfg(test)]
+                    if let Some(child) = self.one_turn_child.take() {
+                        super::one_turn::native_child(child, &events.stop, &text).await?;
+                    }
                     drop(text);
                     self.turns_started += 1;
                     self.record()?;

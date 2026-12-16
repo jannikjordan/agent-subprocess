@@ -688,3 +688,11 @@ chat evidence cannot qualify a run. Run policies also need a configured manual r
 
 The private [ordinary-source screening fixtures](configuration-screening.md)
 cover Claude settings. They do not qualify or enable configured runs.
+
+The U1 one-turn lifecycle is available only through typed Rust test fixtures.
+It reuses the session driver for approvals, interruption and drain, screens
+Claude settings before adapter preparation, and checks configuration stability
+until cleanup completes. Codex remains refused at the screening seam pending
+S1-X. No provider, feature bit or evidence cell is enabled by these fixtures.
+Provider startup and account attestation still belong to the configured adapter
+work, followed by separate public activation and qualification.

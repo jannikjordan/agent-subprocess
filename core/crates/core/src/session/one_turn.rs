@@ -1,0 +1,332 @@
+//! Private configured-run driver. Activation and provider startup belong to U3 and UC/UX.
+
+use super::*;
+use crate::protocol::{RunEvent, RunFrame, RunResult};
+use crate::providers::EventKind;
+use crate::user_cli::screen::{self, Screen};
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+/// Inputs supplied only by the typed `serve` fixture, never by wire fields or environment.
+pub(crate) struct Fixture {
+    pub home: PathBuf,
+    pub environment: crate::platform::Environment,
+    pub adapter: PathBuf,
+    pub workspace_trusted: bool,
+}
+
+tokio::task_local! {
+    pub(crate) static FIXTURE: Fixture;
+    static STATE: RefCell<State>;
+}
+
+struct State {
+    prompt: Option<String>,
+    deadline: Instant,
+    screen: Option<Arc<Screen>>,
+    text: String,
+    bytes: usize,
+    completed: bool,
+    failure: Option<Failure>,
+}
+
+pub(crate) fn fixture_enabled() -> bool {
+    FIXTURE.try_with(|_| ()).is_ok()
+}
+pub(super) fn active() -> bool {
+    STATE.try_with(|_| ()).is_ok()
+}
+pub(super) fn adapter_path() -> Option<PathBuf> {
+    active().then(|| FIXTURE.with(|fixture| fixture.adapter.clone()))
+}
+pub(super) fn bind_environment(mut request: OpenSession) -> OpenSession {
+    if active() {
+        request.environment =
+            FIXTURE.with(|fixture| fixture.environment.clone().into_iter().collect());
+    }
+    request
+}
+pub(super) fn initial_send(writer: &Writer) -> Option<(Command, String)> {
+    STATE
+        .try_with(|state| {
+            state.borrow_mut().prompt.take().map(|text| {
+                (
+                    Command {
+                        id: "configured-prompt".into(),
+                        result: writer.command_slots_for_test(),
+                    },
+                    text,
+                )
+            })
+        })
+        .ok()
+        .flatten()
+}
+
+pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) -> bool {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        match frame["kind"].as_str() {
+            Some("turn_started") => writer.event(RunEvent::Plain(EventKind::Started, None)),
+            Some(kind @ ("answer_snapshot" | "answer_delta")) => {
+                let Some(text) = frame["data"]["text"].as_str() else {
+                    return false;
+                };
+                if let Err(failure) = crate::operation::check_answer_bytes(
+                    text.len(),
+                    crate::operation::MAX_ANSWER_BYTES - state.bytes,
+                ) {
+                    state.failure.get_or_insert(failure);
+                    return false;
+                }
+                state.bytes += text.len();
+                // U1 does not qualify native deltas. Snapshots remain ordinary text.
+                if kind == "answer_snapshot" {
+                    state.text = text.to_owned();
+                    writer.event(RunEvent::Plain(
+                        EventKind::AnswerSnapshot,
+                        Some(text.to_owned()),
+                    ));
+                }
+            }
+            Some("turn_finished") => {
+                state.completed = frame["data"]["outcome"] == "completed";
+            }
+            Some("approval_request" | "approval_resolved") => {
+                // Reuse the session writer's protected permits and A1 receipts.
+                return writer.session_event(frame, capacity);
+            }
+            _ => {}
+        }
+        true
+    })
+}
+
+/// Keep the native scope verdict and remove grants lasting beyond this turn.
+pub(super) fn restrict_request(request: &mut approval::Request) {
+    let action = &request.preview["action"];
+    let refusal_only = request.preview["_automatic_scope"] == false
+        || request.preview["kind"] == "plan_exit"
+        || !action["grant_root"].is_null()
+        || !action["network"].is_null();
+    if let Some(decisions) = request.preview["decisions"].as_array_mut() {
+        decisions.retain(|decision| {
+            matches!(decision.as_str(), Some("deny" | "decline" | "cancel"))
+                || (!refusal_only
+                    && !matches!(
+                        decision.as_str(),
+                        Some("allow_for_session" | "accept_for_session")
+                    ))
+        });
+    }
+}
+
+/// Hold terminal publication until the enclosing screening/stop guard has settled.
+pub(super) fn complete(failure: Option<&Failure>) -> bool {
+    STATE
+        .try_with(|state| {
+            if let Some(failure) = failure {
+                state
+                    .borrow_mut()
+                    .failure
+                    .get_or_insert_with(|| failure.clone());
+            }
+        })
+        .is_ok()
+}
+
+/// Capture owned child inputs before the scripted adapter starts its task.
+pub(super) struct Child {
+    spec: crate::process::Spec,
+    deadline: Instant,
+    screen: Arc<Screen>,
+    environment: crate::platform::Environment,
+}
+
+pub(super) fn child_spec(request: &OpenSession) -> Option<Child> {
+    if !active() {
+        return None;
+    }
+    let mut argv: Vec<OsString> = request
+        .executable
+        .as_ref()?
+        .iter()
+        .map(OsString::from)
+        .collect();
+    argv.push("exec".into());
+    let deadline = STATE.with(|state| state.borrow().deadline);
+    Some(Child {
+        spec: crate::process::Spec {
+            argv,
+            cwd: PathBuf::from(&request.cwd),
+            env: request.environment.clone(),
+            label: "configured",
+        },
+        deadline,
+        screen: STATE.with(|state| state.borrow().screen.clone())?,
+        environment: request.environment.iter().cloned().collect(),
+    })
+}
+
+/// The shared fake runner feeds exactly one prompt and retains the actual child exit.
+pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    child.screen.check_async(child.environment).await?;
+    if stop.is_set() {
+        return Err(cancelled());
+    }
+    let Child { spec, deadline, .. } = child;
+    crate::process::CHECK_RUN_ARGUMENTS
+        .scope(
+            (),
+            crate::process::with_one_turn_child(
+                spec,
+                stop,
+                deadline,
+                |mut input, output| async move {
+                    input.write_all(text.as_bytes()).await?;
+                    input.shutdown().await?;
+                    drop(input);
+                    let mut output = BufReader::new(output);
+                    loop {
+                        let mut record = Vec::new();
+                        (&mut output)
+                            .take((TEXT_LIMIT + 1) as u64)
+                            .read_until(b'\n', &mut record)
+                            .await?;
+                        if record.len() > TEXT_LIMIT {
+                            return Err(Failure::protocol(
+                                "The CLI exceeded the 1 MiB native record limit.",
+                            )
+                            .into());
+                        }
+                        if record.is_empty() {
+                            break;
+                        }
+                        if record.last() != Some(&b'\n') {
+                            return Err(Failure::protocol(
+                                "The CLI ended with an unterminated record.",
+                            )
+                            .into());
+                        }
+                    }
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .map_err(crate::failure::Error::into_failure)
+}
+
+/// The single screening seam for configured runs. Codex remains refused until S1-X.
+fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::platform::Environment)> {
+    FIXTURE.with(|fixture| {
+        let environment = fixture.environment.clone();
+        let selected = match request.provider {
+            Provider::Claude => screen::claude::discover(
+                Path::new(&request.cwd),
+                &fixture.home,
+                Some(&fixture.home.join("roaming")),
+                crate::operation::check_platform()?,
+                environment.clone(),
+                deadline,
+            )?,
+            Provider::Codex => {
+                return Err(Failure::new(
+                    "unsupported_setting",
+                    "Codex configured runs require S1-X screening and remain unavailable.",
+                ));
+            }
+        };
+        Ok((selected, environment))
+    })
+}
+
+pub(crate) async fn run(
+    request: RunFrame,
+    writer: &Writer,
+    frames: mpsc::Receiver<Inbound>,
+    close: watch::Receiver<Option<String>>,
+    stop: &Stop,
+    start: Instant,
+) {
+    let deadline = deadline_after(request.deadline_seconds, start);
+    let state = RefCell::new(State {
+        prompt: Some(request.prompt.clone()),
+        deadline,
+        screen: None,
+        text: String::new(),
+        bytes: 0,
+        completed: false,
+        failure: None,
+    });
+    let result = STATE.scope(state, async {
+        let execution = async {
+            crate::process::check_deadline(deadline)?;
+            if stop.is_set() { return Err(cancelled()); }
+            let consent = FIXTURE.with(|fixture| fixture.workspace_trusted);
+            let route = crate::providers::RunLaunch::select(&request, consent)?;
+            if !matches!(route, crate::providers::RunLaunch::Configured) { return Err(invalid()); }
+            if request.prompt.len() > TEXT_LIMIT || request.prompt.trim().is_empty() || request.prompt.contains('\0') {
+                return Err(Failure::new("invalid_request", "Supply a nonempty prompt within the 1 MiB limit without NUL characters."));
+            }
+            crate::operation::check_executable(request.executable.as_deref())?;
+            // This happens before adapter preparation, including help/version and account probes.
+            let (screen, environment) = screen(&request, deadline)?;
+            screen.check_async(environment.clone()).await?;
+            let screen = Arc::new(screen);
+            STATE.with(|state| state.borrow_mut().screen = Some(screen.clone()));
+            let id = RunIdentity { run_id: request.run_id.clone(), provider: request.provider };
+            let mut frame = json!({
+                "permissions":"user_cli", "workspace_trusted":true, "approval_mode":"ask",
+                "cwd":request.cwd, "session":"ephemeral",
+                "startup_timeout_seconds":request.deadline_seconds,
+                "approval_timeout_seconds":request.deadline_seconds.min(CONTROL_TIMEOUT.as_secs_f64()),
+            }).as_object().unwrap().clone();
+            if let Some(argv) = &request.executable { frame.insert("executable".into(), json!(argv)); }
+            if let Some(model) = &request.selection.model { frame.insert("model".into(), json!(model)); }
+            if let Some(effort) = &request.selection.effort { frame.insert("effort".into(), json!(effort)); }
+            let (cancel, local_stop) = crate::process::stop_channel();
+            let operation = super::run(id, Some(frame), writer, frames, close, &local_stop, start);
+            tokio::pin!(operation);
+            let failure = tokio::select! {
+                biased;
+                () = stop.wait() => Some(if stop.reason() == Some(StopReason::Invalid) { invalid() } else { cancelled() }),
+                () = sleep_until(deadline) => Some(Failure::timeout()),
+                failure = screen.watch(|| environment.clone()) => Some(failure),
+                () = &mut operation => None,
+            };
+            if let Some(failure) = failure {
+                cancel.request(StopReason::Cancel);
+                operation.await;
+                return Err(failure);
+            }
+            screen.check_async(environment).await?;
+            Ok(())
+        }.await;
+        crate::process::settle_orphans().await;
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            let failure = if stop.reason() == Some(StopReason::Invalid) {
+                Some(invalid())
+            } else if stop.is_set() {
+                Some(cancelled())
+            } else {
+                execution.err().or_else(|| state.failure.take()).or_else(|| {
+                    (!state.completed || state.text.trim().is_empty()).then(|| Failure::protocol("The CLI ended without a usable completed answer."))
+                })
+            };
+            RunResult {
+                run_id: request.run_id, provider: request.provider.name(),
+                status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
+                text: failure.is_none().then(|| std::mem::take(&mut state.text)),
+                error: failure.map(|f| f.to_json()), native_session_id: None,
+                actual_model: None, usage: None, structured_output: None,
+            }
+        })
+    }).await;
+    writer.finish_run(result);
+}
+
+#[cfg(test)]
+mod tests;

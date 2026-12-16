@@ -465,3 +465,22 @@ loader.exec_module(live_run)
   and confirm the app renders it according to its content policy.
 - If structured results can trigger downstream work, submit a schema-valid
   but unauthorized result and verify the application refuses the action.
+
+## Private configured one-turn lifecycle
+
+The `session::one_turn` Rust unit fixtures enter through `serve` and reuse the
+session approval and cleanup state machine. They launch a synthetic child with
+one stdin prompt and preserve its exit status through cleanup. Cases cover
+screening before adapter loading, consent and route refusals, prompt and answer
+limits, native record limits, nonzero exit, blocked stdin, early EOF, descendants
+holding pipes, deadline interruption, ordinary overflow, protected approvals,
+accept-only native denial and extra input. Clean/configured ordering tests use
+the same workspace and verify separate child environments in both orders and during overlap.
+
+The fixture injects trusted roots and a scripted adapter through task-local
+Rust state. It has no wire switch or environment activation. The existing
+protocol tests cover the 8 MiB inbound and 32 MiB outbound frame limits. Shared
+session tests cover approval receipt ordering, expiry, stale grants and blocked
+writes. Provider adapters must repeat their own startup and control scripts
+before qualification. Full stage-B checks through a long-lived Python client,
+provider startup attestations and stage-C account checks remain pending.

@@ -2941,3 +2941,52 @@ fn non_unicode_codex_home_uses_the_same_store_as_the_restricted_launch() {
         Provider::Codex.store(&restricted, &cwd),
     );
 }
+
+/// Exhaustive launch policy for the private one-turn fixture. Restricted permissions stay closed.
+#[cfg(test)]
+pub(crate) enum RunLaunch<'a> {
+    Restricted(Permission, Session<'a>),
+    Configured,
+}
+
+#[cfg(test)]
+impl<'a> RunLaunch<'a> {
+    pub(crate) fn select(
+        request: &'a crate::protocol::RunFrame,
+        consent: bool,
+    ) -> Result<Self, crate::failure::Failure> {
+        if request.permissions != "user_cli" {
+            return select_run(
+                &Settings {
+                    provider: request.provider,
+                    model: request.selection.model.as_deref(),
+                    effort: request.selection.effort.as_deref(),
+                    permissions: &request.permissions,
+                    persistent: request.persistent,
+                    resume_session_id: request.resume_session_id.as_deref(),
+                },
+                false,
+            )
+            .map(|(permission, session)| Self::Restricted(permission, session));
+        }
+        if !consent {
+            return Err(crate::failure::Failure::invalid_frame());
+        }
+        if request.persistent
+            || request.resume_session_id.is_some()
+            || request.output_schema.is_some()
+            || request.reports.is_some()
+            || request.answer_deltas
+        {
+            return Err(crate::failure::Failure::new(
+                "unsupported_setting",
+                "Configured one-turn fixtures require fresh ephemeral ordinary text.",
+            ));
+        }
+        validate_model_effort(
+            request.selection.model.as_deref(),
+            request.selection.effort.as_deref(),
+        )?;
+        Ok(Self::Configured)
+    }
+}
