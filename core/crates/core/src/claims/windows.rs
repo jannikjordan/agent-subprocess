@@ -49,7 +49,7 @@ static TRUSTED_INSTALLER: ServiceSid = ServiceSid {
     service: [956008885, 3418522649, 1831038044, 1853292631, 2271478464],
 };
 
-fn drive_letter(path: &Path) -> Option<u8> {
+pub(crate) fn drive_letter(path: &Path) -> Option<u8> {
     let Component::Prefix(prefix) = path.components().next()? else {
         return None;
     };
@@ -70,10 +70,9 @@ fn is_substituted_target(target: &[u16]) -> bool {
     target.starts_with(&b"\\??\\".map(u16::from))
 }
 
-fn verified_volume_root(path: &Path) -> Option<&Path> {
+fn mapped_drive(path: &Path, buffer: &mut [u16]) -> Option<u8> {
     let drive = drive_letter(path)?;
     let device = [u16::from(drive), u16::from(b':'), 0];
-    let mut buffer = vec![0u16; 32_768];
     // SAFETY: device is NUL-terminated and the output buffer has the given length.
     let count =
         unsafe { QueryDosDeviceW(device.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
@@ -82,6 +81,16 @@ fn verified_volume_root(path: &Path) -> Option<&Path> {
         return None;
     }
 
+    Some(drive)
+}
+
+pub(crate) fn verified_drive(path: &Path) -> Option<u8> {
+    mapped_drive(path, &mut vec![0; 32_768])
+}
+
+fn verified_volume_root(path: &Path) -> Option<&Path> {
+    let mut buffer = vec![0u16; 32_768];
+    let drive = mapped_drive(path, &mut buffer)?;
     let wide_path = platform::wide_path(path);
     // SAFETY: the path is NUL-terminated and the output buffer has the given length.
     if unsafe { GetVolumePathNameW(wide_path.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
@@ -117,7 +126,7 @@ fn default_profile_container(path: &Path) -> bool {
         })
 }
 
-pub(super) struct Namespace(Vec<usize>);
+pub(crate) struct Namespace(Vec<usize>);
 
 impl Namespace {
     pub(super) fn account_paths() -> Option<(PathBuf, PathBuf)> {
@@ -129,7 +138,7 @@ impl Namespace {
         Some((verified_volume_root(&claim_path)?.to_path_buf(), base))
     }
 
-    pub(super) fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         let token = platform::process_token(TOKEN_QUERY)?;
         // Aligned storage for TOKEN_USER and the SID it points into.
         let mut data = vec![0usize; 32];
@@ -155,7 +164,7 @@ impl Namespace {
         unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
 
-    fn descriptor(&self, flags: &str) -> io::Result<platform::SecurityDescriptor> {
+    pub(crate) fn descriptor(&self, flags: &str) -> io::Result<platform::SecurityDescriptor> {
         let mut sid = null_mut();
         // SAFETY: the token SID and out pointer are valid.
         if unsafe { ConvertSidToStringSidW(self.user(), &mut sid) } == 0 {
@@ -169,7 +178,7 @@ impl Namespace {
         platform::SecurityDescriptor::new(&format!("O:{name}D:P(A;{flags};FA;;;{name})"))
     }
 
-    pub(super) fn create_directory(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn create_directory(&self, path: &Path) -> io::Result<()> {
         let descriptor = self.descriptor("OICI")?;
         let path = platform::wide_path(path);
         // SAFETY: the path and security attributes remain alive through this call.
@@ -228,6 +237,16 @@ impl Namespace {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        self.verify_acl(file, private, default_container, |_| true)
+    }
+
+    pub(crate) fn verify_acl(
+        &self,
+        file: &File,
+        private: bool,
+        default_container: bool,
+        descriptor_check: impl FnOnce(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) -> bool,
+    ) -> io::Result<()> {
         let (mut owner, mut acl, mut descriptor) = (null_mut(), null_mut(), null_mut());
         // SAFETY: the handle and out pointers are valid. Both outputs point into descriptor.
         let status = unsafe {
@@ -248,7 +267,7 @@ impl Namespace {
         // SAFETY: the returned owner and ACL are valid until descriptor is freed.
         let allowed = unsafe {
             self.trusted(owner, private) && self.safe_acl(acl, private, default_container)
-        };
+        } && descriptor_check(descriptor);
         unsafe { LocalFree(descriptor) };
         if !allowed {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -338,10 +357,28 @@ mod tests {
         let security = Namespace::new().unwrap();
         for path in [root.to_path_buf(), root.join("Users")] {
             assert!(default_profile_container(&path));
+            let verbatim = PathBuf::from(format!(r"\\?\{}", path.display()));
+            assert!(!default_profile_container(&verbatim));
             security.verify_directory(&path, false).unwrap();
         }
         let (anchor, base) = Namespace::account_paths().unwrap();
         assert_eq!(Some(anchor.as_path()), volume_root(&base));
+    }
+
+    #[test]
+    fn existing_nonempty_claim_is_rejected_without_truncating_it() {
+        use std::io::Write;
+        let directory = platform::TemporaryDirectory::new().unwrap();
+        let security = Namespace::new().unwrap();
+        let path = directory.path().join("nonempty.lock");
+        let mut file = security.open_file(&path).unwrap();
+        file.write_all(b"owned").unwrap();
+        drop(file);
+        assert_eq!(
+            security.open_file(&path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"owned");
     }
 
     #[test]

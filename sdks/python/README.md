@@ -20,6 +20,27 @@ has a quick start, and the
 [session contract](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md)
 describes the API behavior.
 
+
+Requests for structured output, task reports or explicit answer deltas can
+raise `RunSettingError` at operation entry, before a handle, event or core
+process exists. Catch around `await client.run(...)` or the
+`async with client.start(...)` block.
+The error names the feature, why it is excluded and the settings or build
+that enables it. `ProviderInfo.feature_status(...)` checks static schema,
+report and delta eligibility for a selected permission and session mode without a subprocess.
+Installation and runtime checks still happen when a run starts.
+`RunRequest.answer_deltas` defaults to `False`. Explicit `True` works for the
+Claude routes with live evidence (macOS `prompt_only` and `workspace_read`,
+Linux and Windows `prompt_only`) and is unavailable for clean Codex. Default Claude
+streaming is unchanged. [Delta contract](../../docs/session-contract.md#answer-deltas)
+
+See the [structured output](../../docs/session-contract.md#structured-output)
+and [task report](../../docs/session-contract.md#task-reports) contracts for
+combinations and limits. Claude task reports do not work and remain refused
+on every route ([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
+Codex reports are available only on verified fresh ephemeral `prompt_only`
+routes and are absent from provider inventory; use `feature_status()`.
+
 Python 3.11 or newer, no Python dependencies. Release wheels cover macOS
 (Apple Silicon), Linux (x64 and arm64), and Windows (x64 and arm64). The
 [MIT license](LICENSE) applies.

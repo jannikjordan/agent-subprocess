@@ -684,6 +684,96 @@ fn a_stream_left_open_without_a_result_is_a_protocol_error() {
     assert_exits_cleanly(&mut core);
 }
 
+/// A quiet descendant in the contained tree is killed, then its pipes reach EOF.
+#[test]
+fn a_silent_contained_descendant_does_not_wait_for_the_deadline() {
+    let harness = Harness::new("drain-contained-quiet");
+    let scenario = exiting_with_held_stdout(
+        answer(),
+        vec![json!({"ignore_sigterm":true}), json!({"sleep_ms":60000})],
+        false,
+    );
+    let start = Instant::now();
+    let mut core = harness.launch(&[], None);
+    core.send(&harness.run_frame(&scenario, "Answer.", 60.0));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
+    assert!(
+        start.elapsed() < PATIENCE,
+        "quiet descendant waited for the 60 second deadline"
+    );
+    assert!(harness.path("grandchild.started").exists());
+    assert_exits_cleanly(&mut core);
+}
+
+/// A quiet writer outside the provider group still gets the open-stream error.
+#[cfg(unix)]
+#[test]
+fn a_silent_setsid_descendant_keeps_the_idle_cutoff() {
+    struct Release(std::path::PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, b"");
+            let lock = self.0.with_file_name("escapee.lock");
+            let _ = eventually(PATIENCE, || !lock_held(&lock));
+        }
+    }
+    let harness = Harness::new("drain-escaped-quiet");
+    let release = Release(harness.path("release-escapee"));
+    let scenario = exiting_with_held_stdout(
+        vec![],
+        vec![
+            json!({"setsid":true}),
+            json!({"hold_lock":"escapee.lock"}),
+            json!({"touch":"escapee.ready"}),
+            json!({"wait_for_file":"release-escapee", "timeout_ms":60000}),
+        ],
+        false,
+    );
+    // The leader exits only after setsid and lock acquisition, not just fork.
+    let mut scenario = scenario;
+    let steps = scenario["run"]["steps"].as_array_mut().unwrap();
+    steps.insert(steps.len() - 1, json!({"wait_for_file":"escapee.ready"}));
+    let mut core = harness.launch(&[], None);
+    core.send(&harness.run_frame(&scenario, "Answer.", 60.0));
+    let (frame, _) = finished(&core, PATIENCE);
+    drop(release);
+    assert_eq!(
+        frame["result"]["error"]["code"], "protocol_error",
+        "{frame}"
+    );
+    assert_exits_cleanly(&mut core);
+    assert!(eventually(PATIENCE, || harness.released("escapee.lock")));
+}
+
+/// A live inherited pipe may restart the idle grace, but cannot extend the budget.
+#[test]
+fn a_slowly_writing_descendant_cannot_extend_the_drain_deadline() {
+    let harness = Harness::new("drain-writing");
+    let mut writing = Vec::new();
+    for _ in 0..200 {
+        writing.extend([json!({"stdout":"\n"}), json!({"sleep_ms":100})]);
+    }
+    let scenario = exiting_with_held_stdout(vec![], writing, false);
+    let mut core = harness.launch(
+        &[
+            (hooks::CLEANUP_FAULT, "run:12000"),
+            (hooks::DRAIN_GRACE, "run:1000"),
+        ],
+        None,
+    );
+    core.send(&harness.run_frame(&scenario, "Answer.", DRAIN_BUDGET.as_secs_f64()));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert_eq!(frame["result"]["error"]["code"], "timeout", "{frame}");
+    assert_exits_cleanly(&mut core);
+    assert!(
+        eventually(PATIENCE, || core
+            .stderr_text()
+            .contains(hooks::DRAIN_DEADLINE_MARKER)),
+        "an idle timeout ended the drain before the deadline"
+    );
+}
+
 // ---- Stalled stdout -------------------------------------------------------
 
 fn flood(count: u64, then: Vec<Value>) -> Value {
@@ -1586,15 +1676,16 @@ fn a_member_the_job_hides_after_a_failed_list_is_found_by_the_sweep() {
     let watch = harness.watch_tree();
     let started = Instant::now();
     std::fs::File::create(harness.path("watching")).unwrap();
-    let _ = finished(&core, PATIENCE);
+    let (frame, _) = finished(&core, PATIENCE);
+    assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
+    assert_eq!(frame["result"]["text"], "Ready.", "{frame}");
     assert!(watch.terminated(), "the hidden member outlived finished");
     let waited = started.elapsed();
     assert!(
         waited >= window,
         "finished after {waited:?}, inside the window"
     );
-    // The hidden member holds stdout past the pipe grace, so the run itself
-    // fails; only the member's fate matters here.
+    // Retried termination closes the contained writer before the run deadline.
     assert_exits_cleanly(&mut core);
 }
 

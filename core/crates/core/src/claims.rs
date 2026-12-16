@@ -7,9 +7,13 @@ mod unix;
 mod windows;
 
 #[cfg(unix)]
-use unix::Namespace;
+pub(crate) use unix::Namespace;
+#[cfg(target_os = "macos")]
+pub(crate) use unix::darwin_acl::check_file as check_schema_acl;
 #[cfg(windows)]
-use windows::Namespace;
+pub(crate) use windows::Namespace;
+#[cfg(windows)]
+pub(crate) use windows::{drive_letter, verified_drive};
 
 use crate::failure::Failure;
 use crate::platform::{self, Identity};
@@ -21,6 +25,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::time::Instant;
 
+#[cfg(target_os = "linux")]
+const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = [".agent-subprocess", "claims"];
+#[cfg(not(target_os = "linux"))]
 const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = ["agent-subprocess", "claims"];
 
 /// Keep the file open until the provider and its children have been cleaned up.
@@ -205,7 +212,7 @@ impl Store {
             }
         };
         let key = claim_key(self.provider, &binding.identity, id);
-        let file = open_claim(&key).map_err(|_| claim_error())?;
+        let file = open_claim(&key).map_err(|_| namespace_error())?;
         #[cfg(debug_assertions)]
         crate::hooks::exit_gate("session-claim-file-open");
         lock_claim(file, id, check)
@@ -279,7 +286,21 @@ fn claim_error() -> Failure {
     )
 }
 
+fn namespace_error() -> Failure {
+    #[cfg(target_os = "linux")]
+    return Failure::new(
+        "core_error",
+        "The session writer claim could not be acquired. Check account-home ancestry ownership, symlinks and group/world write access; .agent-subprocess and claims must be account-owned 0700 directories with empty 0600 lock files. Stop all library operations before repairing this namespace.",
+    );
+    #[cfg(not(target_os = "linux"))]
+    claim_error()
+}
+
 fn namespace_paths() -> Option<(PathBuf, PathBuf)> {
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    if let Some(home) = crate::hooks::get(crate::hooks::CLAIM_ACCOUNT_HOME) {
+        return Namespace::home_paths(PathBuf::from(home));
+    }
     #[cfg(debug_assertions)]
     if let Some(path) = crate::hooks::get(crate::hooks::CONFINE).map(PathBuf::from) {
         return Some((path.clone(), path));
@@ -351,6 +372,8 @@ mod tests {
             let mut command = Command::new(std::env::current_exe().unwrap());
             #[cfg(debug_assertions)]
             command.env_remove(crate::hooks::CONFINE);
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            command.env_remove(crate::hooks::CLAIM_ACCOUNT_HOME);
             let output = command
                 .args([
                     "--exact",

@@ -1,0 +1,326 @@
+"""Run entry refuses static exclusions before handles, payloads or processes."""
+
+import asyncio
+import dataclasses
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from collections.abc import Mapping
+from unittest.mock import patch
+
+from _binaries import real_core
+from _scenarios import install_fake, observations
+from agent_subprocess import Client, FeatureStatus, Prompt, ProviderInfo, RunRequest, RunSettingError, Session
+from agent_subprocess import _client, _run_rules
+from test_run_rules import SCHEMA_FRESH, REPORTS_FRESH, expected_alternative
+
+ID = "00000000-0000-0000-0000-000000000000"
+COMBINED = "Claude cannot combine structured output (output_schema), task reports (reports) in one run. "
+
+
+class Poison(Mapping):
+    """An excluded payload must never be copied, iterated or converted."""
+
+    def __len__(self):
+        raise AssertionError("measured payload")
+
+    def __getitem__(self, key):
+        raise AssertionError("read payload")
+
+    def __iter__(self):
+        raise AssertionError("visited payload")
+
+    def __str__(self):
+        raise AssertionError("converted payload")
+
+    def __deepcopy__(self, memo):
+        raise AssertionError("copied payload")
+
+
+def request(**settings):
+    """A selection whose prompt and specs are not validated during construction."""
+    return RunRequest("claude", ".", Prompt.text("Synthetic."), **settings)
+
+
+def packaged_cases():
+    """Independent literals shared by operation entry and attributed wire checks."""
+    from sys import platform
+    os = "linux" if platform.startswith("linux") else platform
+    label = {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}[os]
+    schema = expected_alternative("output_schema", "claude", os, SCHEMA_FRESH)
+    reports = expected_alternative("reports", "codex", os, REPORTS_FRESH)
+    yield {"output_schema": {"type": "string"}, "session": "persistent"}, (
+        'Claude structured output (output_schema) is unverified for permissions="prompt_only" '
+        f"with fresh persistent on {label} in this build. " + schema)
+    yield {"provider": "codex", "reports": {}, "session": "persistent"}, (
+        "Codex task reports (reports) require fresh ephemeral exec instructions. " + reports)
+    yield {"reports": {}}, (
+        'Claude task reporting (reports) is unverified for permissions="prompt_only" '
+        f"with fresh ephemeral on {label} in this build. Requires a Claude build and worker advertising "
+        "reports for prompt_only and fresh ephemeral. " + REPORTS_FRESH)
+    if os != "darwin":
+        yield {"permissions": "workspace_read", "output_schema": None}, (
+            f'Claude structured output (output_schema) cannot use permissions="workspace_read" on {label}. '
+            "Workspace reads require macOS. " + schema)
+    codex_schema = expected_alternative("output_schema", "codex", os, SCHEMA_FRESH)
+    overlap = ("Codex cannot combine structured output (output_schema), task reports (reports) in one run. "
+               "Codex task reports (reports) require fresh ephemeral exec instructions. ")
+    if os != "darwin":
+        overlap += (f'Codex structured output (output_schema), task reports (reports) cannot use permissions="workspace_read" '
+                    f"on {label}. Workspace reads require macOS. ")
+    yield {"provider": "codex", "permissions": "workspace_read", "session": "persistent",
+           "output_schema": {}, "reports": {}}, overlap + codex_schema + " " + reports
+
+
+class EntryTest(unittest.IsolatedAsyncioTestCase):
+    async def assert_entry_failure(self, selection, code, message, *, os="darwin", eligible=lambda *_: True):
+        client = Client()
+        for path in ("direct", "start", "run"):
+            with self.subTest(path=path), patch.object(_client, "CoreTransport") as transport, \
+                    patch.object(_client, "configured_core") as core, \
+                    patch.object(_client.uuid, "uuid4") as identity, \
+                    patch.object(_client, "preflight", lambda req: _run_rules.preflight(req, os=os, eligible=eligible)):
+                with self.assertRaises(RunSettingError) as caught:
+                    if path == "direct":
+                        Session(selection, None)
+                    elif path == "start":
+                        async with client.start(selection):
+                            self.fail("preflight yielded a handle")
+                    else:
+                        await client.run(selection)
+                self.assertIs(type(caught.exception), RunSettingError)
+                self.assertEqual((caught.exception.code, caught.exception.message, str(caught.exception)),
+                                 (code, message, message))
+                transport.assert_not_called()
+                core.assert_not_called()
+                identity.assert_not_called()
+
+    async def test_packaged_rows_have_identical_entry_and_wire_messages(self):
+        for fields, message in packaged_cases():
+            fields = dict(fields)
+            provider = fields.pop("provider", "claude")
+            # None is absent in Python; any non-None payload requests the feature.
+            if fields.get("output_schema", False) is None:
+                fields["output_schema"] = Poison()
+            await self.assert_entry_failure(dataclasses.replace(request(**fields), provider=provider),
+                                            "unsupported_setting", message,
+                                            os=_run_rules.host_os(), eligible=_run_rules.verified)
+
+    def test_python_encodes_recognized_run_fields_once(self):
+        from agent_subprocess import _wire, ReportSpec, ReportType
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}},
+                  "required": ["ok"], "additionalProperties": False}
+        reports = ReportSpec((ReportType("done", {"ok": "boolean"}),))
+        for features in ({"output_schema": schema}, {"reports": reports}):
+            selection = request(session="persistent", resume_session_id=ID, **features)
+            pairs = json.loads(_wire.encode_run("preflight", selection), object_pairs_hook=list)
+            keys = [name for name, value in pairs]
+            self.assertEqual(len(keys), len(set(keys)))
+            for name in ("permissions", "deadline_seconds", "session", "resume_session_id", *features):
+                self.assertEqual(keys.count(name), 1)
+
+    async def test_combined_poison_payloads_precede_copy_iteration_and_prompt_encoding(self):
+        selection = request(output_schema=Poison(), reports=Poison())
+        selection = dataclasses.replace(selection, prompt=Poison(), model=Poison())
+        await self.assert_entry_failure(selection, "unsupported_setting", COMBINED + SCHEMA_FRESH + " " + REPORTS_FRESH)
+
+    async def test_packaged_combination_matches_the_raw_wire_literal(self):
+        await self.assert_entry_failure(request(output_schema=Poison(), reports=Poison()), "unsupported_setting",
+            COMBINED + expected_alternative("output_schema", "claude", _run_rules.host_os(), SCHEMA_FRESH) + " Requires a Claude build and worker advertising reports for "
+            "prompt_only and fresh ephemeral. " + REPORTS_FRESH,
+            os=_run_rules.host_os(), eligible=_run_rules.verified)
+
+    async def test_every_static_reason_and_overlap_has_exact_words(self):
+        await self.assert_entry_failure(
+            dataclasses.replace(request(reports=Poison(), session="persistent", permissions="workspace_read"), provider="codex"),
+            "unsupported_setting", "Codex task reports (reports) require fresh ephemeral exec instructions. "
+            'Codex task reports (reports) cannot use permissions="workspace_read" on Linux. Workspace reads require macOS. '
+            "Requires a Codex build and worker advertising reports for prompt_only and fresh ephemeral. " + REPORTS_FRESH,
+            os="linux", eligible=lambda *_: False,
+        )
+        await self.assert_entry_failure(
+            request(output_schema=Poison(), permissions="workspace_read"), "unsupported_setting",
+            'Claude structured output (output_schema) cannot use permissions="workspace_read" on Windows. '
+            "Workspace reads require macOS. Requires a Claude build and worker advertising output_schema for "
+            "prompt_only and fresh ephemeral. " + SCHEMA_FRESH, os="win32", eligible=lambda *_: False,
+        )
+        for feature, label, remedy in (("output_schema", "structured output (output_schema)", SCHEMA_FRESH),
+                                       ("reports", "task reporting (reports)", REPORTS_FRESH)):
+            await self.assert_entry_failure(request(**{feature: Poison()}), "unsupported_setting",
+                f'Claude {label} is unverified for permissions="prompt_only" with fresh ephemeral on macOS in this build. '
+                f"Requires a Claude build and worker advertising {feature} for prompt_only and fresh ephemeral. {remedy}",
+                eligible=lambda *_: False)
+
+    async def test_selector_domains_and_first_error_precede_poison_payloads(self):
+        cases = [
+            ({"deadline_seconds": True, "permissions": "private-value"}, "The deadline must be a finite number of seconds above zero."),
+            ({"permissions": "private-value", "session": "private-value"}, "Invalid permissions. Expected prompt_only or workspace_read."),
+            ({"permissions": None}, "Invalid permissions. Expected prompt_only or workspace_read."),
+            ({"session": None, "resume_session_id": "private-value"}, "Invalid session. Expected ephemeral or persistent."),
+            ({"resume_session_id": False}, "Invalid resume_session_id. Expected a lowercase UUID."),
+            ({"resume_session_id": ID}, 'resume_session_id requires session="persistent". Remove resume_session_id to start fresh.'),
+        ]
+        for selectors, message in cases:
+            await self.assert_entry_failure(request(output_schema=Poison(), reports=Poison(), **selectors), "invalid_request", message)
+
+    async def test_valid_selection_reaches_transport_and_runtime_errors_stay_results(self):
+        from agent_subprocess import RunError, RunResult
+        from agent_subprocess._wire import Finished
+
+        def fail_runtime(core, operation, on_frame, *, on_settled):
+            result = RunResult(operation.run_id, "claude", "failed", error=RunError("unsupported_setting", "Runtime capability unavailable."))
+            on_settled(Finished(result, opt_ins=frozenset({"output_schema"})))
+            return unittest.mock.Mock()
+
+        with patch.object(_client, "preflight", lambda req: _run_rules.preflight(req, os="darwin")), \
+                patch.object(_client, "CoreTransport", side_effect=fail_runtime) as transport:
+            async with Client().start(request(output_schema={"type": "object"})) as handle:
+                result = await handle.wait()
+                self.assertEqual(result.error.message, "Runtime capability unavailable.")
+                self.assertEqual([event.kind async for event in handle.events()], ["finished"])
+            transport.assert_called_once()
+
+    async def test_static_discovery_uses_the_same_rules_and_is_immutable(self):
+        with patch.object(_run_rules, "host_os", return_value="darwin"), patch.object(_client, "CoreTransport") as transport:
+            info = ProviderInfo("codex")
+            checks = info.feature_status()
+            self.assertEqual(tuple(check.name for check in checks), ("output_schema", "reports", "answer_deltas"))
+            self.assertTrue(all(check.available and check.code is None for check in checks[:2]))
+            self.assertIn("developer_instructions", checks[1].deferred_checks)
+            blocked = info.feature_status(session="persistent")
+            self.assertFalse(blocked[1].available)
+            await self.assert_entry_failure(dataclasses.replace(request(reports=Poison(), session="persistent"), provider="codex"),
+                                            blocked[1].code, blocked[1].message, eligible=_run_rules.verified)
+            selected = ProviderInfo("claude").feature_status(selected=("output_schema",))
+            self.assertIn(COMBINED, selected[1].message)
+            self.assertIs(type(checks[0]), FeatureStatus)
+            with self.assertRaises(dataclasses.FrozenInstanceError):
+                checks[0].available = False
+            transport.assert_not_called()
+
+
+class WireTest(unittest.IsolatedAsyncioTestCase):
+    async def wire(self, fields, *, raw=None):
+        """Use the real core with an absent override: static refusal wins discovery."""
+        process = await asyncio.create_subprocess_exec(str(real_core()), stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            hello = json.loads(await asyncio.wait_for(process.stdout.readline(), 15))
+            self.assertEqual(hello["type"], "hello")
+            frame = dict(type="run", run_id="preflight", provider="claude", cwd=".", prompt="Synthetic.",
+                         permissions="prompt_only", deadline_seconds=20, executable=[str(Path.cwd() / "absent-synthetic-cli")]) | fields
+            process.stdin.write((raw or json.dumps(frame)).encode() + b"\n")
+            await process.stdin.drain()
+            result = json.loads(await asyncio.wait_for(process.stdout.readline(), 15))
+            self.assertEqual(result["type"], "finished", result)
+            process.stdin.close()
+            rest, diagnostics = await asyncio.wait_for(process.communicate(), 15)
+            self.assertEqual(rest, b"")
+            self.assertEqual(diagnostics, b"")
+            self.assertEqual(process.returncode, 0)
+            return result["result"]["error"]
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+
+    async def test_packaged_rows_have_identical_entry_and_wire_messages(self):
+        for fields, message in packaged_cases():
+            with self.subTest(fields=fields):
+                self.assertEqual(await self.wire(fields), {"code": "unsupported_setting", "message": message})
+
+    async def test_attributed_wire_refuses_combination_before_invalid_payload(self):
+        # The installed core has a fixture-independent packaged matrix.
+        prefix = COMBINED
+        schema = expected_alternative("output_schema", "claude", _run_rules.host_os(), SCHEMA_FRESH)
+        reports = "Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. " + REPORTS_FRESH
+        error = await self.wire({"output_schema": None, "reports": {"malformed": True}})
+        self.assertEqual(error, {"code": "unsupported_setting", "message": prefix + schema + " " + reports})
+
+    async def test_overflowing_numeric_selectors_keep_their_attributed_error(self):
+        expected = {
+            "deadline_seconds": "The deadline must be a finite number of seconds above zero.",
+            "permissions": "Invalid permissions. Expected prompt_only or workspace_read.",
+            "session": "Invalid session. Expected ephemeral or persistent.",
+            "resume_session_id": "Invalid resume_session_id. Expected a lowercase UUID.",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            executable = install_fake(root, "claude", {"run": {"steps": []}})
+            for features in ({"output_schema": {}}, {"reports": {}}, {"output_schema": {}, "reports": {}}):
+                for parameter, message in expected.items():
+                    with self.subTest(features=features, parameter=parameter):
+                        frame = dict(type="run", run_id="preflight", provider="claude", cwd=str(root),
+                                     prompt="Synthetic.", permissions="prompt_only", deadline_seconds=20,
+                                     executable=executable, **features)
+                        frame[parameter] = "overflow-selector"
+                        raw = json.dumps(frame).replace('"overflow-selector"', "1e1000")
+                        self.assertEqual(await self.wire({}, raw=raw), {"code": "invalid_request", "message": message})
+                        self.assertEqual(observations(root, "claude"), [], "a provider was launched")
+
+    async def test_repeated_run_fields_fail_before_selectors_and_mode_rules(self):
+        expected = {"code": "invalid_request", "message": "The SDK sent an invalid protocol frame."}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            executable = install_fake(root, "claude", {"run": {"steps": []}})
+            base = dict(type="run", run_id="preflight", provider="claude", cwd=str(root),
+                        prompt="Synthetic.", permissions="prompt_only", deadline_seconds=20,
+                        executable=executable, output_schema={}, reports={})
+            values = base | {"model": "synthetic", "effort": "low", "session": "persistent", "resume_session_id": ID}
+            for parameter, value in values.items():
+                tokens = [json.dumps(value), json.dumps(value)]
+                if parameter not in ("type", "run_id", "provider"):
+                    sequences = [["1e1000", tokens[-1]], [tokens[0], "1e1000"], tokens]
+                else:
+                    sequences = [tokens]
+                for sequence in sequences:
+                    for features_first in (True, False):
+                        with self.subTest(parameter=parameter, sequence=sequence, features_first=features_first):
+                            frame = dict(base)
+                            frame.pop(parameter, None)
+                            fields = json.dumps(frame)[1:-1]
+                            repeated = ",".join(json.dumps(parameter) + ":" + token for token in sequence)
+                            raw = "{" + (fields + "," + repeated if features_first else repeated + "," + fields) + "}"
+                            self.assertEqual(await self.wire({}, raw=raw), expected)
+                            self.assertEqual(observations(root, "claude"), [], "a provider was launched")
+            frame = dict(base)
+            frame.pop("deadline_seconds")
+            fields = json.dumps(frame)[1:-1]
+            for duplicate in (
+                '"deadline_seconds":1e1000,"deadline_seconds":20,"deadline_seconds":30',
+                r'"deadline_seconds":1e1000,"deadl\u0069ne_seconds":20',
+                '"deadline_seconds":0,"deadline_seconds":20',
+            ):
+                self.assertEqual(await self.wire({}, raw="{" + duplicate + "," + fields + "}"), expected)
+            for parameter in ("cwd", "prompt", "model", "effort", "executable"):
+                frame = base | {parameter: "overflow-selector"}
+                raw = json.dumps(frame).replace('"overflow-selector"', "1e1000")
+                self.assertEqual(await self.wire({}, raw=raw), expected)
+            self.assertEqual(observations(root, "claude"), [], "a provider was launched")
+            error = await self.wire({}, raw=json.dumps(base)[:-1] + ',"ignored":1e1000,"ignored":20}')
+            self.assertEqual(error["code"], "unsupported_setting")
+            self.assertTrue(error["message"].startswith(COMBINED))
+
+    async def test_wire_selector_errors_and_malformed_envelope_precede_exclusion(self):
+        fields = {"output_schema": {}, "reports": {}}
+        for selector, value, message in (
+            ("deadline_seconds", False, "The deadline must be a finite number of seconds above zero."),
+            ("permissions", "private-value", "Invalid permissions. Expected prompt_only or workspace_read."),
+            ("session", None, "Invalid session. Expected ephemeral or persistent."),
+            ("resume_session_id", None, "Invalid resume_session_id. Expected a lowercase UUID."),
+            ("resume_session_id", ID, 'resume_session_id requires session="persistent". Remove resume_session_id to start fresh.'),
+        ):
+            self.assertEqual(await self.wire(fields | {selector: value}), {"code": "invalid_request", "message": message})
+        error = await self.wire(fields | {"prompt": None})
+        self.assertEqual(error, {"code": "invalid_request", "message": "The SDK sent an invalid protocol frame."})
+
+    async def test_eligible_bad_payload_is_a_result_and_plain_legacy_refusals_stay_results(self):
+        real_core()
+        with patch.object(_client, "preflight", wraps=_run_rules.preflight):
+            result = await Client(executables={"claude": Path.cwd() / "absent-synthetic-cli"}).run(request(resume_session_id=ID))
+            self.assertEqual((result.status, result.error.code), ("failed", "invalid_request"))
+        # Route-excluded tests above never reach this payload error.
+        with patch.object(_client, "preflight", lambda req: _run_rules.preflight(req, eligible=lambda *_: True)):
+            result = await Client().run(request(output_schema=[]))
+            self.assertEqual((result.status, result.error.code), ("failed", "invalid_request"))

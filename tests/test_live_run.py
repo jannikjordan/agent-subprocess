@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import select
+import shlex
 import shutil
 import stat
 import subprocess
@@ -22,6 +23,8 @@ SPEC = importlib.util.spec_from_loader("live_run", LOADER)
 live_run = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(live_run)
 
+# Claude's Bash line enters an absolute directory, which "/ws" is not on Windows.
+WS = os.path.abspath("/ws")
 SECRET = "person@example.invalid"
 # The synthetic owner's home folder name; it must never reach the output.
 OWNER = "owner-secret-name"
@@ -1250,7 +1253,7 @@ class MatcherTest(unittest.TestCase):
             "claude",
             [
                 live_run.Expected("write", live_run.FileChange("/ws/a.txt", "write", "a\n")),
-                live_run.Expected("bash", live_run.Command("touch marker", "/ws")),
+                live_run.Expected("bash", live_run.Command("touch marker", WS)),
             ],
         )
 
@@ -1258,24 +1261,25 @@ class MatcherTest(unittest.TestCase):
         matcher = self.claude()
         write = live_run.claude_request("Write", {"file_path": "/ws/a.txt", "content": "a\n"})
         self.assertEqual(matcher.decide(write), "allow")
-        line = live_run.claude_bash(live_run.Command("touch marker", "/ws"))
-        self.assertEqual(line, "cd /ws && touch marker")
+        line = live_run.claude_bash(live_run.Command("touch marker", WS))
+        self.assertEqual(line, f"cd {shlex.quote(WS)} && touch marker")
         bash = live_run.claude_request("Bash", {"command": line, "description": "make it"})
         self.assertEqual(matcher.decide(bash), "allow")
         self.assertEqual(matcher.decide(bash), "deny")
         self.assertEqual(matcher.unasked(), [])
 
     def test_a_directory_the_shell_would_expand_is_denied(self):
-        command = live_run.Command("touch marker", "/ws/$X")
+        expanded = os.path.join(WS, "$X")
+        command = live_run.Command("touch marker", expanded)
         matcher = live_run.Matcher("claude", [live_run.Expected("bash", command)])
-        expanding = live_run.claude_request("Bash", {"command": "cd /ws/$X && touch marker"})
+        expanding = live_run.claude_request("Bash", {"command": f"cd {expanded} && touch marker"})
         self.assertEqual(matcher.decide(expanding), "deny")
         literal = live_run.claude_request("Bash", {"command": live_run.claude_bash(command)})
-        self.assertEqual(live_run.claude_bash(command), "cd '/ws/$X' && touch marker")
+        self.assertEqual(live_run.claude_bash(command), f"cd '{expanded}' && touch marker")
         self.assertEqual(matcher.decide(literal), "allow")
 
     def test_a_quoted_directory_round_trips(self):
-        command = live_run.Command("touch marker", "/scratch dir/ws")
+        command = live_run.Command("touch marker", os.path.abspath("/scratch dir/ws"))
         request = live_run.claude_request("Bash", {"command": live_run.claude_bash(command)})
         self.assertEqual(request.command, command)
 
@@ -1301,7 +1305,7 @@ class MatcherTest(unittest.TestCase):
                 self.assertEqual(matcher.denied, 1)
 
     def test_only_the_session_grant_case_answers_for_the_session(self):
-        command = live_run.Command("touch marker", "/ws")
+        command = live_run.Command("touch marker", WS)
         request = live_run.claude_request("Bash", {"command": live_run.claude_bash(command)})
         for case in ("C2", "C2b", "any row"):
             with self.subTest(case=case), self.assertRaises(ValueError):

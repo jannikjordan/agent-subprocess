@@ -6,7 +6,9 @@
 use crate::failure::Failure;
 use crate::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
+use crate::reports::TaskReport;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
@@ -23,6 +25,9 @@ pub const FEATURES: &[&str] = &[
     "interactive",
     "interactive_permission_modes",
     "interactive_ephemeral",
+    crate::evidence::OUTPUT_SCHEMA,
+    crate::evidence::REPORTS,
+    crate::evidence::ANSWER_DELTAS,
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]
@@ -44,11 +49,18 @@ pub struct RunFrame {
     pub prompt: String,
     pub selection: ModelSelection,
     pub permissions: String,
+    pub(crate) selector_failure: Option<Box<Failure>>,
     pub deadline_seconds: f64,
     pub executable: Option<Vec<String>>,
     /// `session` is `persistent`; the default `ephemeral` is false.
     pub persistent: bool,
     pub resume_session_id: Option<String>,
+    /// Keep the exact JSON for the schema compiler, including duplicate
+    /// names and numeric spelling.
+    pub(crate) output_schema: Option<Box<RawValue>>,
+    /// The exact report specification, compiled once the route is eligible.
+    pub(crate) reports: Option<Box<RawValue>>,
+    pub(crate) answer_deltas: bool,
 }
 
 /// A validated `list_providers` frame.
@@ -74,6 +86,7 @@ pub enum Inbound {
     InvalidRun {
         run_id: String,
         provider: Provider,
+        scoped: bool,
     },
     /// A `list_providers` frame that broke its schema.
     InvalidInventory,
@@ -153,10 +166,50 @@ pub(crate) fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, (
     Ok(Some(argv))
 }
 
+/// Validate only the selection, before any opt-in payload is compiled.
+fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
+    let invalid = crate::run_rules::invalid_selector;
+    if deadline(frame).is_err() {
+        return Some(crate::run_rules::validation_failure("deadline"));
+    }
+    if !matches!(
+        frame.get("permissions").and_then(Value::as_str),
+        Some("prompt_only" | "workspace_read")
+    ) {
+        return Some(invalid("permissions"));
+    }
+    if persistent(frame).is_err() {
+        return Some(invalid("session"));
+    }
+    if frame
+        .get("resume_session_id")
+        .is_some_and(|value| !value.as_str().is_some_and(crate::providers::is_session_id))
+    {
+        return Some(invalid("resume_session_id"));
+    }
+    if frame
+        .get("answer_deltas")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Some(invalid("answer_deltas"));
+    }
+    if frame.contains_key("resume_session_id") && persistent(frame) == Ok(false) {
+        return Some(crate::run_rules::validation_failure("retention_pair"));
+    }
+    None
+}
+
 fn parse_run(frame: &Map<String, Value>) -> Inbound {
     let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
     };
+    let scoped = frame.contains_key("output_schema")
+        || frame.contains_key("reports")
+        || frame
+            .get("answer_deltas")
+            .is_some_and(|value| value != &Value::Bool(false));
+    // Keep selector errors attributable until the operation applies stop precedence.
+    // Placeholder selector values cannot reach launch when selector_failure is set.
     let parsed = (|| {
         Ok::<_, ()>(RunFrame {
             run_id: run_id.clone(),
@@ -172,21 +225,70 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 .ok_or(())?
                 .to_owned(),
             selection: ModelSelection::parse(frame)?,
-            permissions: frame
-                .get("permissions")
-                .and_then(Value::as_str)
-                .ok_or(())?
-                .to_owned(),
-            deadline_seconds: deadline(frame)?,
+            permissions: if scoped {
+                frame
+                    .get("permissions")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                frame
+                    .get("permissions")
+                    .and_then(Value::as_str)
+                    .ok_or(())?
+                    .to_owned()
+            },
+            selector_failure: scoped
+                .then(|| run_selector_failure(frame))
+                .flatten()
+                .map(Box::new),
+            deadline_seconds: if scoped {
+                deadline(frame).unwrap_or(120.0)
+            } else {
+                deadline(frame)?
+            },
             executable: executable(frame.get("executable"))?,
-            persistent: persistent(frame)?,
-            resume_session_id: string_if_present(frame, "resume_session_id")?,
+            persistent: if scoped {
+                persistent(frame).unwrap_or(false)
+            } else {
+                persistent(frame)?
+            },
+            resume_session_id: if scoped {
+                frame
+                    .get("resume_session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                string_if_present(frame, "resume_session_id")?
+            },
+            output_schema: raw_object(frame, "output_schema")?,
+            reports: raw_object(frame, "reports")?,
+            answer_deltas: frame
+                .get("answer_deltas")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     })();
     match parsed {
         Ok(run) => Inbound::Run(run),
-        Err(()) => Inbound::InvalidRun { run_id, provider },
+        Err(()) => Inbound::InvalidRun {
+            run_id,
+            provider,
+            scoped,
+        },
     }
+}
+
+/// Preserve even a non-object payload until static eligibility is checked.
+/// A repeated member projects to null and makes the frame invalid.
+fn raw_object(frame: &Map<String, Value>, key: &str) -> Result<Option<Box<RawValue>>, ()> {
+    frame
+        .get(key)
+        .map(|value| {
+            let raw = value.as_str().ok_or(())?;
+            RawValue::from_string(raw.to_owned()).map_err(|_| ())
+        })
+        .transpose()
 }
 
 fn identity(frame: &Map<String, Value>, key: &str) -> Option<RunIdentity> {
@@ -230,6 +332,7 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
 struct Members<'a> {
     fields: &'static [Field],
     repeated: Option<&'a mut bool>,
+    presence_only: bool,
 }
 
 struct Field {
@@ -240,8 +343,13 @@ struct Field {
 enum Projection {
     Value,
     Object(&'static [Field]),
-    Payload { unique: bool },
+    Payload { unique: bool, format: PayloadFormat },
     Presence,
+}
+
+enum PayloadFormat {
+    Decoded,
+    Raw,
 }
 
 const fn plain(name: &'static str) -> Field {
@@ -254,14 +362,31 @@ const fn plain(name: &'static str) -> Field {
 const fn payload(name: &'static str) -> Field {
     Field {
         name,
-        projection: Projection::Payload { unique: false },
+        projection: Projection::Payload {
+            unique: false,
+            format: PayloadFormat::Decoded,
+        },
+    }
+}
+
+/// A unique exact opt-in object whose bytes reach its own validator.
+const fn raw_payload(name: &'static str) -> Field {
+    Field {
+        name,
+        projection: Projection::Payload {
+            unique: true,
+            format: PayloadFormat::Raw,
+        },
     }
 }
 
 const fn consent(name: &'static str) -> Field {
     Field {
         name,
-        projection: Projection::Payload { unique: true },
+        projection: Projection::Payload {
+            unique: true,
+            format: PayloadFormat::Decoded,
+        },
     }
 }
 
@@ -294,20 +419,31 @@ impl<'de> Visitor<'de> for Members<'_> {
                 access.next_value::<IgnoredAny>()?;
                 continue;
             }
+            if self.presence_only {
+                access.next_value::<IgnoredAny>()?;
+                members.insert(key, Value::Null);
+                continue;
+            }
             let value = match field.projection {
                 Projection::Value => access.next_value()?,
                 Projection::Object(inner) => Value::Object(access.next_value_seed(Members {
                     fields: inner,
                     repeated: None,
+                    presence_only: false,
                 })?),
-                Projection::Payload { unique } => {
+                Projection::Payload { unique, ref format } => {
                     // Keep the command attributable when a value cannot be decoded. Null
                     // also prevents ambiguous permission or consent fields from being applied.
                     let raw: &RawValue = access.next_value()?;
                     if unique && members.contains_key(&key) {
                         Value::Null
                     } else {
-                        serde_json::from_str(raw.get()).unwrap_or(Value::Null)
+                        match format {
+                            PayloadFormat::Decoded => {
+                                serde_json::from_str(raw.get()).unwrap_or(Value::Null)
+                            }
+                            PayloadFormat::Raw => crate::exact_json::raw_text(raw),
+                        }
                     }
                 }
                 Projection::Presence => {
@@ -334,6 +470,7 @@ fn members(text: &str, fields: &'static [Field]) -> Option<Map<String, Value>> {
     Members {
         fields,
         repeated: None,
+        presence_only: false,
     }
     .read(text)
 }
@@ -387,6 +524,7 @@ fn parse_session_frame(text: &str) -> Inbound {
     let header = Members {
         fields: TYPE_HEADER,
         repeated: Some(&mut repeated),
+        presence_only: false,
     };
     let Some(header) = header.read(text) else {
         return Inbound::Invalid;
@@ -407,6 +545,7 @@ fn parse_session_frame(text: &str) -> Inbound {
     let command = Members {
         fields,
         repeated: Some(&mut repeated),
+        presence_only: false,
     };
     let Some(mut frame) = command.read(text) else {
         return Inbound::Invalid;
@@ -432,12 +571,42 @@ const RUN: &[Field] = &[
     plain("prompt"),
     plain("model"),
     plain("effort"),
-    plain("permissions"),
-    plain("deadline_seconds"),
+    // A numeric decode failure must not discard the feature presence or identity.
+    payload("permissions"),
+    payload("deadline_seconds"),
     plain("executable"),
-    plain("session"),
-    plain("resume_session_id"),
+    payload("session"),
+    payload("resume_session_id"),
+    raw_payload("output_schema"),
+    raw_payload("reports"),
+    payload("answer_deltas"),
 ];
+/// Reject duplicate recognized keys before decoding can discard an earlier failure.
+fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
+    let Some(RunIdentity { run_id, provider }) = identity(&header, "run_id") else {
+        return Inbound::Invalid;
+    };
+    let mut repeated = false;
+    let Some(presence) = (Members {
+        fields: RUN,
+        repeated: Some(&mut repeated),
+        presence_only: true,
+    })
+    .read(text) else {
+        return Inbound::Invalid;
+    };
+    if !repeated && let Some(frame) = members(text, RUN) {
+        return parse_run(&frame);
+    }
+    Inbound::InvalidRun {
+        run_id,
+        provider,
+        scoped: presence.contains_key("output_schema")
+            || presence.contains_key("reports")
+            || presence.contains_key("answer_deltas"),
+    }
+}
+
 const INVENTORY: &[Field] = &[
     plain("type"),
     plain("include_usage"),
@@ -467,9 +636,7 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
         return Inbound::Invalid;
     };
     match (header.get("type").and_then(Value::as_str), first) {
-        // Without its request members the header alone yields an invalid
-        // run for a valid identity.
-        (Some("run"), true) => parse_run(&members(text, RUN).unwrap_or(header)),
+        (Some("run"), true) => parse_run_frame(text, header),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
         (Some("open_session"), true) => members(text, SESSION_IDENTITY)
@@ -583,10 +750,124 @@ pub fn spawn_reader(
 enum Pending {
     Hello,
     Session(Value, SessionCapacity),
-    Event {
-        kind: EventKind,
-        value: Option<String>,
+    Event(RunEvent),
+}
+
+pub(crate) enum RunEvent {
+    Plain(EventKind, Option<String>),
+    Report(TaskReport),
+}
+
+struct RunEventFrame<'a> {
+    activity: Option<String>,
+    kind: &'static str,
+    provider: &'static str,
+    report: Option<TaskReport>,
+    run_id: &'a str,
+    sequence: u64,
+    text: Option<String>,
+}
+
+impl Serialize for RunEventFrame<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut frame = serializer.serialize_map(None)?;
+        frame.serialize_entry("activity", &self.activity)?;
+        frame.serialize_entry("kind", self.kind)?;
+        frame.serialize_entry("provider", self.provider)?;
+        if let Some(report) = &self.report {
+            frame.serialize_entry("report", report)?;
+        }
+        frame.serialize_entry("run_id", self.run_id)?;
+        frame.serialize_entry("sequence", &self.sequence)?;
+        frame.serialize_entry("text", &self.text)?;
+        frame.serialize_entry("type", "event")?;
+        frame.end()
+    }
+}
+
+impl RunEvent {
+    fn frame(self, run: &RunIdentity, sequence: u64) -> RunEventFrame<'_> {
+        let mut frame = RunEventFrame {
+            activity: None,
+            kind: "started",
+            provider: run.provider.name(),
+            report: None,
+            run_id: &run.run_id,
+            sequence,
+            text: None,
+        };
+        match self {
+            Self::Plain(kind, value) => {
+                frame.kind = kind.name();
+                match kind {
+                    EventKind::Activity => frame.activity = value,
+                    EventKind::AnswerDelta | EventKind::AnswerSnapshot => frame.text = value,
+                    EventKind::Started => {}
+                }
+            }
+            Self::Report(report) => {
+                frame.kind = "report";
+                frame.report = Some(report);
+            }
+        }
+        frame
+    }
+}
+
+pub(crate) struct RunResult {
+    pub(crate) run_id: String,
+    pub(crate) provider: &'static str,
+    pub(crate) status: &'static str,
+    pub(crate) text: Option<String>,
+    pub(crate) error: Option<Value>,
+    pub(crate) native_session_id: Option<String>,
+    pub(crate) actual_model: Option<String>,
+    pub(crate) usage: Option<Map<String, Value>>,
+    // Keep exact decimals out of serde_json::Value through the final write.
+    pub(crate) structured_output: Option<Box<RawValue>>,
+}
+
+impl Serialize for RunResult {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut result = serializer.serialize_map(None)?;
+        result.serialize_entry("actual_model", &self.actual_model)?;
+        result.serialize_entry("error", &self.error)?;
+        result.serialize_entry("native_session_id", &self.native_session_id)?;
+        result.serialize_entry("provider", self.provider)?;
+        result.serialize_entry("run_id", &self.run_id)?;
+        result.serialize_entry("status", self.status)?;
+        if let Some(output) = &self.structured_output {
+            result.serialize_entry("structured_output", output)?;
+        }
+        result.serialize_entry("text", &self.text)?;
+        result.serialize_entry("usage", &self.usage)?;
+        result.end()
+    }
+}
+
+enum Finished {
+    Run {
+        result: Box<RunResult>,
+        truncated: bool,
     },
+    Other(Value),
+}
+
+impl Serialize for Finished {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Run { result, truncated } => {
+                let mut frame = serializer.serialize_map(None)?;
+                frame.serialize_entry("result", result)?;
+                if *truncated {
+                    frame.serialize_entry("truncated", truncated)?;
+                }
+                frame.serialize_entry("type", "finished")?;
+                frame.end()
+            }
+            Self::Other(frame) => frame.serialize(serializer),
+        }
+    }
 }
 
 pub(crate) enum SessionCapacity {
@@ -614,7 +895,7 @@ struct Queue {
     session_events: usize,
     /// The newest snapshot that arrived while the queue was full.
     snapshot: Option<Pending>,
-    finished: Option<Value>,
+    finished: Option<Finished>,
     #[cfg(debug_assertions)]
     session_cleanup_complete: Option<bool>,
     truncated: bool,
@@ -716,7 +997,7 @@ pub struct RunIdentity {
 /// The bounded stdout writer.
 ///
 /// It holds at most [`WRITER_QUEUE`] live frames. When full it drops further
-/// `activity` and `answer_delta` frames, keeps the newest `answer_snapshot`
+/// `activity`, `report` and `answer_delta` frames, keeps the newest `answer_snapshot`
 /// and always has room for `finished`, which then carries `truncated: true`.
 /// Sequence numbers are assigned when a frame is written, so they stay
 /// contiguous among the frames the SDK receives.
@@ -755,7 +1036,10 @@ impl Writer {
 
     #[cfg(test)]
     pub(crate) fn take_finished_for_test(&self) -> Option<Value> {
-        self.shared.0.lock().unwrap().finished.take()
+        let frame = self.shared.0.lock().unwrap().finished.take()?;
+        // Only the queue-inspection tests use this view. The wire can carry
+        // exact numbers that this Value representation would round.
+        Some(serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap())
     }
 
     /// Start the writer thread. The returned handle finishes when
@@ -763,13 +1047,21 @@ impl Writer {
     pub fn start(
         identity: Arc<Mutex<Option<RunIdentity>>>,
     ) -> io::Result<(Self, std::thread::JoinHandle<()>)> {
+        Self::start_sink(identity, || io::stdout().lock())
+    }
+
+    /// Run the real writer against a sink created on its output thread.
+    pub(crate) fn start_sink<W: Write>(
+        identity: Arc<Mutex<Option<RunIdentity>>>,
+        sink: impl FnOnce() -> W + Send + 'static,
+    ) -> io::Result<(Self, std::thread::JoinHandle<()>)> {
         let writer = Self::new();
         let shared = Arc::clone(&writer.shared);
         let command_slots = Arc::clone(&writer.command_slots);
         let thread = std::thread::Builder::new()
             .name("stdout".to_owned())
             .spawn(move || {
-                write_frames(&shared, &identity);
+                write_frames(&mut sink(), &shared, &identity);
                 command_slots.close();
             })?;
         writer.push_hello();
@@ -791,27 +1083,29 @@ impl Writer {
     }
 
     /// Queue a live event, dropping it under the overflow policy.
-    pub fn event(&self, kind: EventKind, value: Option<String>) {
+    pub(crate) fn event(&self, event: RunEvent) {
         self.with_queue(|queue| {
-            let frame = Pending::Event { kind, value };
-            match kind {
-                EventKind::Activity | EventKind::AnswerDelta if queue.full() => {
+            if !queue.full() || matches!(event, RunEvent::Plain(EventKind::Started, _)) {
+                queue.frames.push_back(Pending::Event(event));
+            } else if matches!(event, RunEvent::Plain(EventKind::AnswerSnapshot, _)) {
+                if queue.snapshot.replace(Pending::Event(event)).is_some() {
                     queue.truncated = true;
                 }
-                EventKind::AnswerSnapshot if queue.full() => {
-                    if queue.snapshot.replace(frame).is_some() {
-                        queue.truncated = true;
-                    }
-                }
-                _ => queue.frames.push_back(frame),
+            } else {
+                queue.truncated = true;
             }
         });
     }
 
     /// Queue the run's `finished` frame. `truncated` is added on write.
-    pub fn finish_run(&self, result: Value) {
+    pub fn finish_run(&self, result: RunResult) {
+        #[cfg(test)]
+        let _ = crate::run_test_hooks::BEFORE_FINISHED.try_with(|check| check());
         self.with_queue(|queue| {
-            queue.finished = Some(json!({ "type": "finished", "result": result }))
+            queue.finished = Some(Finished::Run {
+                result: Box::new(result),
+                truncated: false,
+            });
         });
     }
 
@@ -895,7 +1189,7 @@ impl Writer {
             } else {
                 frame
             };
-            queue.finished = Some(frame);
+            queue.finished = Some(Finished::Other(frame));
         });
     }
 
@@ -912,7 +1206,9 @@ impl Writer {
     /// Queue the inventory's `finished` frame.
     pub fn finish_inventory(&self, providers: Vec<Value>) {
         self.with_queue(|queue| {
-            queue.finished = Some(json!({ "type": "finished", "providers": providers }));
+            queue.finished = Some(Finished::Other(
+                json!({ "type": "finished", "providers": providers }),
+            ));
         });
     }
 }
@@ -926,10 +1222,12 @@ fn hello() -> Value {
     })
 }
 
-fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIdentity>>) {
+fn write_frames(
+    output: &mut impl Write,
+    shared: &(Mutex<Queue>, Condvar),
+    identity: &Mutex<Option<RunIdentity>>,
+) {
     let (lock, ready) = shared;
-    let stdout = io::stdout();
-    let mut output = stdout.lock();
     let mut sequence = 0u64;
     #[cfg(debug_assertions)]
     let mut frame_gate = crate::hooks::get(crate::hooks::WRITER_GATE).map(std::path::PathBuf::from);
@@ -943,8 +1241,8 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
                     break (Some(pending), None);
                 }
                 if let Some(mut finished) = queue.finished.take() {
-                    if queue.truncated && finished.get("result").is_some() {
-                        finished["truncated"] = Value::Bool(true);
+                    if let Finished::Run { truncated, .. } = &mut finished {
+                        *truncated = queue.truncated;
                     }
                     break (None, Some(finished));
                 }
@@ -965,7 +1263,12 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
                     SessionCapacity::Command(permit) | SessionCapacity::ConfirmedTitle(permit) => {
                         command_credit = Some(permit);
                     }
-                    SessionCapacity::TurnEnd(permit) | SessionCapacity::ApprovalEnd(permit) => {
+                    SessionCapacity::TurnEnd(permit) => {
+                        // The reader can send its next turn as soon as the
+                        // newline reaches the pipe, before this write returns.
+                        drop(permit);
+                    }
+                    SessionCapacity::ApprovalEnd(permit) => {
                         reservation = Some(permit);
                     }
                     _ => {}
@@ -974,7 +1277,7 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
                 frame["sequence"] = json!(sequence);
                 frame
             }
-            (Some(Pending::Event { kind, value }), _) => {
+            (Some(Pending::Event(event)), _) => {
                 let Some(run) = identity
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -983,67 +1286,111 @@ fn write_frames(shared: &(Mutex<Queue>, Condvar), identity: &Mutex<Option<RunIde
                     continue;
                 };
                 sequence += 1;
-                let (text, activity) = match kind {
-                    EventKind::Activity => (None, value),
-                    EventKind::AnswerDelta | EventKind::AnswerSnapshot => (value, None),
-                    EventKind::Started => (None, None),
-                };
-                json!({
-                    "type": "event",
-                    "run_id": run.run_id,
-                    "provider": run.provider.name(),
-                    "sequence": sequence,
-                    "kind": kind.name(),
-                    "text": text,
-                    "activity": activity,
-                })
+                // Serialize reports directly so exact decimal tokens never
+                // pass through the floating-point Value representation.
+                let frame = event.frame(&run, sequence);
+                if write_line(output, &frame).is_err() {
+                    return;
+                }
+                #[cfg(debug_assertions)]
+                if !after_writer_start(frame.kind == "started", &mut frame_gate) {
+                    return;
+                }
+                continue;
             }
-            (None, Some(finished)) => finished,
+            (None, Some(finished)) => {
+                let _ = write_line(output, &finished);
+                return;
+            }
             (None, None) => continue,
         };
-        let mut line = value.to_string().into_bytes();
-        line.push(b'\n');
-        debug_assert!(line.len() <= MAX_CORE_FRAME, "core frame over the cap");
         // A closed or failed stdout ends the writer; cleanup never waits on it.
-        if output
-            .write_all(&line)
-            .and_then(|()| output.flush())
-            .is_err()
-        {
+        if write_line(output, &value).is_err() {
             return;
         }
         drop(reservation);
         drop(command_credit);
         #[cfg(debug_assertions)]
-        if value["kind"] == "turn_started"
-            && let Some(directory) = frame_gate.take()
-            && crate::hooks::writer_gate(&directory).is_err()
-        {
-            return;
-        }
-        if value.get("type").and_then(Value::as_str) == Some("finished") {
+        if !after_writer_start(value["kind"] == "turn_started", &mut frame_gate) {
             return;
         }
     }
 }
 
+#[cfg(debug_assertions)]
+fn after_writer_start(started: bool, gate: &mut Option<std::path::PathBuf>) -> bool {
+    !started
+        || gate
+            .take()
+            .is_none_or(|directory| crate::hooks::writer_gate(&directory).is_ok())
+}
+
+fn write_line(output: &mut impl Write, frame: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(frame)?;
+    line.push(b'\n');
+    if line.len() > MAX_CORE_FRAME {
+        return Err(io::Error::other("core frame over the cap"));
+    }
+    output.write_all(&line)?;
+    output.flush()
+}
+
 /// A failed run result for a request the core rejected or stopped.
-pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Value {
-    json!({
-        "run_id": run_id,
-        "provider": provider.name(),
-        "status": "failed",
-        "text": null,
-        "error": failure.to_json(),
-        "native_session_id": null,
-        "actual_model": null,
-        "usage": null,
-    })
+pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> RunResult {
+    RunResult {
+        run_id: run_id.to_owned(),
+        provider: provider.name(),
+        status: "failed",
+        text: None,
+        error: Some(failure.to_json()),
+        native_session_id: None,
+        actual_model: None,
+        usage: None,
+        structured_output: None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exact_json::{Payload, ReadError};
+
+    #[test]
+    fn raw_request_projection_retains_attribution_and_rejects_repeated_payloads() {
+        const FIELDS: &[Field] = &[
+            plain("type"),
+            plain("run_id"),
+            plain("provider"),
+            raw_payload("output_schema"),
+        ];
+        let project = |body: &str| {
+            members(
+                &format!(r#"{{"type":"run","run_id":"job","provider":"claude",{body}}}"#),
+                FIELDS,
+            )
+            .unwrap()
+        };
+        let captured =
+            project(r#""output_schema":{"value":9007199254740993.0},"ignored":1e999,"ignored":2"#);
+        assert_eq!(captured["output_schema"], r#"{"value":9007199254740993.0}"#);
+        assert!(!captured.contains_key("ignored"));
+        let nullable = project(r#""output_schema":null"#);
+        assert_eq!(nullable["output_schema"], "null");
+        let missing = project(r#""ignored":null"#);
+        assert!(!missing.contains_key("output_schema"));
+
+        let repeated = project(r#""output_schema":{},"\u006futput_schema":{}"#);
+        assert_eq!(repeated["run_id"], "job");
+        assert_eq!(repeated["provider"], "claude");
+        assert!(repeated["output_schema"].is_null());
+
+        let nested = project(r#""output_schema":{"x":1,"\u0078":2}"#);
+        let raw = nested["output_schema"].as_str().unwrap();
+        assert_eq!(
+            Payload::read(raw.as_bytes(), 1024).err(),
+            Some(ReadError::DuplicateMember)
+        );
+    }
 
     fn kinds(writer: &Writer) -> (Vec<&'static str>, bool) {
         let (lock, _) = &*writer.shared;
@@ -1052,7 +1399,8 @@ mod tests {
         while let Some(frame) = queue.next() {
             kinds.push(match frame {
                 Pending::Hello => "hello",
-                Pending::Event { kind, .. } => kind.name(),
+                Pending::Event(RunEvent::Plain(kind, _)) => kind.name(),
+                Pending::Event(RunEvent::Report(_)) => "report",
                 Pending::Session(..) => "session_event",
             });
         }
@@ -1176,6 +1524,47 @@ mod tests {
         assert!(writer.take_session_event().is_none());
     }
 
+    #[test]
+    fn writing_turn_finished_allows_an_immediate_follow_up() {
+        struct FollowUpOnWrite<'a> {
+            writer: &'a Writer,
+            next_turn: Option<OwnedSemaphorePermit>,
+        }
+
+        impl Write for FollowUpOnWrite<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert!(bytes.ends_with(b"\n"));
+                let frame: Value = serde_json::from_slice(bytes).unwrap();
+                assert_eq!(frame["kind"], "turn_finished");
+                // The reader can submit the next turn before this write returns.
+                self.next_turn = self.writer.turn_slot();
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let writer = idle_writer();
+        let terminal = writer.turn_slot().unwrap();
+        assert!(writer.session_event(
+            json!({"kind":"turn_finished"}),
+            SessionCapacity::TurnEnd(terminal),
+        ));
+        assert!(writer.turn_slot().is_none());
+        writer.close();
+        let mut output = FollowUpOnWrite {
+            writer: &writer,
+            next_turn: None,
+        };
+        write_frames(&mut output, &writer.shared, &Mutex::new(None));
+        assert!(
+            output.next_turn.is_some(),
+            "the follow-up could not reserve its turn"
+        );
+    }
+
     #[tokio::test]
     async fn protected_session_frames_have_independent_capacity() {
         let writer = idle_writer();
@@ -1235,11 +1624,18 @@ mod tests {
     fn overflow_drops_live_updates_and_keeps_the_newest_snapshot() {
         let writer = idle_writer();
         for _ in 0..WRITER_QUEUE {
-            writer.event(EventKind::Activity, Some("turn_started".to_owned()));
+            writer.event(RunEvent::Plain(
+                EventKind::Activity,
+                Some("turn_started".to_owned()),
+            ));
         }
-        writer.event(EventKind::AnswerDelta, Some("lost".to_owned()));
-        writer.event(EventKind::AnswerSnapshot, Some("old".to_owned()));
-        writer.event(EventKind::AnswerSnapshot, Some("new".to_owned()));
+        for (kind, text) in [
+            (EventKind::AnswerDelta, "lost"),
+            (EventKind::AnswerSnapshot, "old"),
+            (EventKind::AnswerSnapshot, "new"),
+        ] {
+            writer.event(RunEvent::Plain(kind, Some(text.to_owned())));
+        }
         {
             let (lock, _) = &*writer.shared;
             let queue = lock.lock().unwrap();
@@ -1297,6 +1693,109 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_run_selectors_remain_attributable() {
+        for (parameter, message) in [
+            (
+                "deadline_seconds",
+                "The deadline must be a finite number of seconds above zero.",
+            ),
+            (
+                "permissions",
+                "Invalid permissions. Expected prompt_only or workspace_read.",
+            ),
+            (
+                "session",
+                "Invalid session. Expected ephemeral or persistent.",
+            ),
+            (
+                "resume_session_id",
+                "Invalid resume_session_id. Expected a lowercase UUID.",
+            ),
+        ] {
+            let mut frame = json!({"type":"run", "run_id":"r1", "provider":"claude", "cwd":"/w",
+                "prompt":"Synthetic.", "permissions":"prompt_only", "deadline_seconds":1,
+                "output_schema":{}, "reports":{}});
+            frame[parameter] = json!("overflow-selector");
+            let raw = frame.to_string().replace("\"overflow-selector\"", "1e1000");
+            let Inbound::Run(request) = parse_frame(raw.as_bytes(), true) else {
+                panic!("a selector decode failure lost attribution: {parameter}");
+            };
+            let failure = request.selector_failure.unwrap();
+            assert_eq!(failure.code, "invalid_request");
+            assert_eq!(failure.message, message);
+        }
+    }
+
+    #[test]
+    fn repeated_run_fields_precede_selector_and_mode_validation() {
+        for (parameter, value) in [
+            ("deadline_seconds", "20"),
+            ("permissions", "\"prompt_only\""),
+            ("session", "\"persistent\""),
+            (
+                "resume_session_id",
+                "\"00000000-0000-0000-0000-000000000000\"",
+            ),
+            ("cwd", "\"/w\""),
+            ("prompt", "\"Synthetic.\""),
+            ("model", "\"synthetic\""),
+            ("effort", "\"low\""),
+            ("executable", "[\"/absent-synthetic-cli\"]"),
+            ("output_schema", "{}"),
+            ("reports", "{}"),
+        ] {
+            for (first, last) in [("1e1000", value), (value, "1e1000"), (value, value)] {
+                for features_first in [true, false] {
+                    let mut frame = json!({"type":"run", "run_id":"r1", "provider":"claude", "cwd":"/w",
+                        "prompt":"Synthetic.", "permissions":"prompt_only", "deadline_seconds":20,
+                        "output_schema":{}, "reports":{}});
+                    frame.as_object_mut().unwrap().remove(parameter);
+                    let text = frame.to_string();
+                    let body = &text[1..text.len() - 1];
+                    let duplicate = format!("\"{parameter}\":{first},\"{parameter}\":{last}");
+                    let raw = if features_first {
+                        format!("{{{body},{duplicate}}}")
+                    } else {
+                        format!("{{{duplicate},{body}}}")
+                    };
+                    assert!(
+                        matches!(
+                            parse_frame(raw.as_bytes(), true),
+                            Inbound::InvalidRun { scoped: true, .. }
+                        ),
+                        "{raw}"
+                    );
+                }
+            }
+        }
+        for duplicate in [
+            r#""deadline_seconds":1e1000,"deadl\u0069ne_seconds":20"#,
+            r#""deadline_seconds":1e1000,"deadline_seconds":20,"deadline_seconds":30"#,
+            r#""deadline_seconds":0,"deadline_seconds":20"#,
+        ] {
+            let raw = format!(
+                r#"{{"type":"run","run_id":"r1","provider":"claude","cwd":"/w","prompt":"Synthetic.",{duplicate},"permissions":"prompt_only","output_schema":{{}},"reports":{{}}}}"#
+            );
+            let Inbound::InvalidRun {
+                scoped,
+                run_id,
+                provider,
+            } = parse_frame(raw.as_bytes(), true)
+            else {
+                panic!("a duplicate field escaped frame validation");
+            };
+            assert!(scoped);
+            let failure = Failure::invalid_frame();
+            assert_eq!(failure.code, "invalid_request");
+            assert_eq!(failure.message, "The SDK sent an invalid protocol frame.");
+            assert_eq!(
+                failed_result(&run_id, provider, &failure).error.unwrap()["message"],
+                failure.message
+            );
+        }
+    }
+
+    #[test]
     fn frames_are_validated() {
         let run = br#"{"type":"run","run_id":"r1","provider":"codex","cwd":"/w","prompt":"Hi","permissions":"prompt_only","deadline_seconds":1,"extra":true}"#;
         assert!(matches!(parse_frame(run, true), Inbound::Run(_)));
@@ -1330,5 +1829,18 @@ mod tests {
         assert_eq!(read_line(&mut big), Err(()));
         let mut empty = io::Cursor::new(Vec::new());
         assert_eq!(read_line(&mut empty), Ok(None));
+    }
+
+    #[test]
+    fn outbound_frame_cap_counts_the_newline_before_writing() {
+        let mut sink = Vec::new();
+        let mut text = "x".repeat(MAX_CORE_FRAME - 3);
+        write_line(&mut sink, &text).unwrap();
+        assert_eq!(sink.len(), MAX_CORE_FRAME);
+        assert_eq!(sink.last(), Some(&b'\n'));
+        sink.clear();
+        text.push('x');
+        assert!(write_line(&mut sink, &text).is_err());
+        assert!(sink.is_empty());
     }
 }

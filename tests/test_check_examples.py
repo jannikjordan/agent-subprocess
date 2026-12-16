@@ -14,10 +14,20 @@ from unittest.mock import patch
 from scripts import check_examples
 
 
+def clean_directory() -> tempfile.TemporaryDirectory:
+    """A scratch root the checker itself accepts.
+
+    The checker refuses every directory below a provider config folder, and a
+    profile with a real Codex install has one, so the default temp directory
+    is not a fixture root there.
+    """
+    return check_examples.staging_directory()
+
+
 class ExampleCheckerTest(unittest.TestCase):
     def test_examples_can_stage_below_a_traversal_only_parent(self):
         listdir = os.listdir
-        with tempfile.TemporaryDirectory() as temporary:
+        with clean_directory() as temporary:
             root = Path(temporary).resolve()
             parent = root / "traversal-only"
             usable = parent / "temp"
@@ -40,7 +50,7 @@ class ExampleCheckerTest(unittest.TestCase):
 
     def test_examples_use_a_clean_profile_temp_when_system_temp_is_denied(self):
         create = tempfile.TemporaryDirectory
-        with create() as temporary:
+        with clean_directory() as temporary:
             root = Path(temporary).resolve()
             configured = root / "configured"
             unsafe = configured / "temp"

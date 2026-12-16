@@ -2,9 +2,14 @@
 
 import asyncio
 import json
+import os
 import shutil
+import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import TextIO
 
 from _binaries import fake_cli, real_core
 
@@ -38,14 +43,91 @@ def install_sidecar(fake: Path, binary: Path, scenario: dict, observe: str) -> N
     write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, observe)
 
 
+def workspace_directory(**kwargs) -> tempfile.TemporaryDirectory:
+    """Create a private workspace with no host .codex in its ancestry."""
+    candidates = [tempfile.gettempdir()]
+    if os.name != "nt":
+        candidates.append("/tmp")
+    elif system := os.environ.get("SystemRoot"):
+        candidates.append(str(Path(system) / "Temp"))
+    for candidate in dict.fromkeys(candidates):
+        try:
+            base = Path(candidate).resolve(strict=True)
+            for ancestor in (base, *base.parents):
+                try:
+                    (ancestor / ".codex").lstat()
+                except FileNotFoundError:
+                    continue
+                break
+            else:
+                return tempfile.TemporaryDirectory(dir=base, **kwargs)
+        except OSError:
+            continue
+    raise OSError("No writable temporary directory without .codex ancestors.")
+
+
+@contextmanager
+def scratch_directory(parent: Path, release_seconds: float = 5.0):
+    """A temporary directory under `parent` that holds a copied executable.
+
+    The SDK reports a run before the OS lets go of the core's image, and
+    Windows refuses to delete a running image (WinError 5) until the exiting
+    process is gone: about 0.1 s on a slow disk. The removal therefore
+    retries for `release_seconds` instead of racing that exit.
+    """
+    directory = Path(tempfile.mkdtemp(dir=parent))
+    try:
+        yield directory
+    finally:
+        give_up = time.monotonic() + release_seconds
+        while True:
+            try:
+                shutil.rmtree(directory)
+                break
+            except PermissionError:
+                if time.monotonic() > give_up:
+                    raise
+                time.sleep(0.05)
+
+
+def _open_windows_observation_fd(path: str, flags: int) -> int:
+    import _winapi
+    import msvcrt
+
+    share_read, share_write, share_delete = 1, 2, 4
+    handle = _winapi.CreateFile(
+        path,
+        _winapi.GENERIC_READ,
+        share_read | share_write | share_delete,
+        _winapi.NULL,
+        _winapi.OPEN_EXISTING,
+        0,
+        _winapi.NULL,
+    )
+    try:
+        return msvcrt.open_osfhandle(handle, flags)
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
+
+
+def open_observations(path: Path) -> TextIO:
+    """Open one snapshot of the observations log."""
+    # Delete sharing lets the fake publish a new snapshot while we read this one.
+    opener = _open_windows_observation_fd if sys.platform == "win32" else None
+    return open(path, encoding="utf-8", opener=opener)
+
+
 def read_observations(path: Path) -> list[dict]:
     """What a fake recorded at `path`, empty when it never ran.
 
     A failed assertion of the fake fails the test, whoever reads the file.
     """
-    if not path.exists():
+    try:
+        with open_observations(path) as snapshot:
+            entries = [json.loads(line) for line in snapshot]
+    except FileNotFoundError:
         return []
-    entries = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
     for entry in entries:
         if "assertion_failed" in entry:
             raise AssertionError(f"fake {path.name} {entry['kind']}: {entry['assertion_failed']}")
@@ -94,11 +176,16 @@ def with_run_id(value, run_id: str):
     return value
 
 
-async def wait_for_path(path: Path, bound: float) -> bool:
-    """Wait until `path` exists; False once `bound` seconds passed."""
+async def wait_until(condition, bound: float) -> bool:
+    """Poll observed state until it holds or the monotonic deadline expires."""
     give_up = time.monotonic() + bound
-    while not path.exists():
-        if time.monotonic() > give_up:
+    while not condition():
+        if time.monotonic() >= give_up:
             return False
         await asyncio.sleep(0.01)
     return True
+
+
+async def wait_for_path(path: Path, bound: float) -> bool:
+    """Wait until `path` exists; False once `bound` seconds passed."""
+    return await wait_until(path.exists, bound)

@@ -7,6 +7,8 @@ pub const APPLICATIONS: &str = "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS";
 /// Drops discovery candidates outside this directory and reports them on
 /// stderr. Also confines writer claims and the fake Windows Codex profile.
 pub const CONFINE: &str = "AGENT_SUBPROCESS_CORE_TEST_CONFINE";
+/// Linux account home for production-layout claim tests, still verified from `/`.
+pub const CLAIM_ACCOUNT_HOME: &str = "AGENT_SUBPROCESS_CORE_TEST_CLAIM_ACCOUNT_HOME";
 /// `<label>:<milliseconds>`: hold the spawn of that invocation after the process exists.
 pub const SPAWN_DELAY: &str = "AGENT_SUBPROCESS_CORE_TEST_SPAWN_DELAY";
 /// `<label>:<milliseconds>[:<text>]`: on POSIX, hold that invocation after
@@ -52,7 +54,7 @@ pub const EXIT_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE";
 pub const DRAIN_GRACE: &str = "AGENT_SUBPROCESS_CORE_TEST_DRAIN_GRACE";
 /// The marker the core prints when a drain under that hook reaches its deadline.
 pub const DRAIN_DEADLINE_MARKER: &str = "test-hook: post-exit drain reached the deadline";
-/// A case directory for parking the writer after the first flushed turn start.
+/// A case directory for parking the writer after flushing `started` or `turn_started`.
 pub const WRITER_GATE: &str = "AGENT_SUBPROCESS_CORE_TEST_WRITER_GATE";
 /// Saturate the legacy output history filter as soon as it is allocated.
 pub const SATURATE_ID_FILTER: &str = "AGENT_SUBPROCESS_CORE_TEST_SATURATE_ID_FILTER";
@@ -60,7 +62,8 @@ pub const SATURATE_ID_FILTER: &str = "AGENT_SUBPROCESS_CORE_TEST_SATURATE_ID_FIL
 pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
 /// The S14 adapter handoff file for an interactive conformance case.
 pub const ADAPTER: &str = "AGENT_SUBPROCESS_CORE_TEST_ADAPTER";
-/// `<label>:<milliseconds>`: shorten a native session control deadline in tests.
+/// `<label>:<milliseconds>[,...]`: override native session control deadlines in tests.
+/// `session-exit` overrides the fallback wait for a failed or reopened session to exit.
 pub const SESSION_CONTROL_TIMEOUT: &str = "AGENT_SUBPROCESS_CORE_TEST_SESSION_CONTROL_TIMEOUT";
 
 /// The marker the core prints on stderr when confinement dropped a candidate.

@@ -1,0 +1,17 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A repeated decoded output_schema name fails at the attributable run boundary.",
+  "operation": "run",
+  "requires": ["output_schema"],
+  "request": {
+    "provider": "claude",
+    "prompt": {"text": "Return the synthetic count."},
+    "output_schema_members": "{\"output_schema\":{},\"\\u006futput_schema\":{}}"
+  },
+  "fake": {"claude": {"version": "2.1.347 (Claude Code)"}},
+  "expect": {
+    "events": {"kinds": ["finished"]},
+    "result": {"status": "failed", "error": {"code": "invalid_request"}, "structured_output_json": null},
+    "observed": {"claude": {"invocations": []}}
+  }
+}

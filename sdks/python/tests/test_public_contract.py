@@ -12,7 +12,6 @@ import json
 import math
 import pickle
 import sys
-import tempfile
 import time
 import unittest
 from contextlib import chdir
@@ -30,8 +29,14 @@ from _scenarios import (
     launches,
     observations,
     with_run_id,
+    workspace_directory,
 )
-from agent_subprocess import Client, ProviderInfo, Prompt, RunRequest, SessionRequest, _client, _core
+from agent_subprocess import (
+    Client, ProviderInfo, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
+    SessionRequest, TaskReport, _client, _core, _protocol_tables, _run_rules,
+)
+
+SPEC = ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),))
 
 MIB = 1_048_576
 BAD_EXECUTABLE = "Use a trusted codex or claude command with an absolute executable path."
@@ -62,11 +67,72 @@ class SessionRequestPickleTest(unittest.TestCase):
         self.assertEqual(pickle.loads(pickle.dumps(request)), request)
 
 
+class RunPickleTest(unittest.TestCase):
+    def test_run_setting_error_preserves_its_constructor_arguments(self):
+        error = RunSettingError("unsupported_setting", "Omit output_schema.")
+        restored = pickle.loads(pickle.dumps(error))
+        self.assertIs(type(restored), RunSettingError)
+        self.assertEqual((restored.code, restored.message, str(restored)),
+                         (error.code, error.message, str(error)))
+
+    def test_pre_schema_state_gets_a_none_default(self):
+        for original, name in (
+            (RunRequest("claude", ".", Prompt.text("Synthetic.")), "output_schema"),
+            (RunRequest("claude", ".", Prompt.text("Synthetic."), output_schema={}), "reports"),
+            (RunResult("r1", "claude", "succeeded", "Ready."), "structured_output"),
+            (RunEvent("r1", "claude", 1, "started"), "report"),
+        ):
+            with self.subTest(name=name):
+                cls = type(original)
+                restored = cls.__new__(cls)
+                restored.__setstate__(original.__getstate__()[:[f.name for f in dataclasses.fields(original)].index(name)])
+                self.assertIsNone(getattr(restored, name))
+                self.assertEqual(restored, original)
+                self.assertEqual(pickle.loads(pickle.dumps(original)), original)
+
+
+class ReportTypesTest(unittest.TestCase):
+    def test_report_types_snapshot_their_input_once(self):
+        fields = {"passed": "boolean"}
+        kinds = [ReportType("checks_finished", fields)]
+        spec = ReportSpec(kinds)
+        fields["count"] = "integer"
+        kinds.append(ReportType("other", {"n": "number"}))
+        self.assertEqual(spec, SPEC)
+        with self.assertRaises(TypeError):
+            spec.reports[0].fields["count"] = "integer"
+
+    def test_report_requests_and_events_pickle_for_worker_processes(self):
+        report = TaskReport("checks_finished", {"passed": True})
+        for original in (
+            RunRequest("claude", ".", Prompt.text("Synthetic."), reports=SPEC),
+            RunEvent("r1", "claude", 1, "report", report=report),
+        ):
+            with self.subTest(kind=type(original).__name__):
+                restored = pickle.loads(pickle.dumps(original))
+                self.assertEqual(restored, original)
+        with self.assertRaises(TypeError):
+            pickle.loads(pickle.dumps(report)).fields["passed"] = False
+
+    def test_equal_reports_hash_equal(self):
+        claims = {TaskReport("done", {"count": 2}), TaskReport("done", {"count": 2}), TaskReport("done", {"count": 3})}
+        self.assertEqual(len(claims), 2)
+        self.assertEqual(hash(SPEC), hash(ReportSpec([ReportType("checks_finished", {"passed": "boolean"})])))
+
+    def test_reprs_hide_report_requests_and_payloads(self):
+        report = TaskReport("checks_finished", {"secret": "synthetic-private"})
+        event = RunEvent("r1", "claude", 1, "report", report=report)
+        request = RunRequest("claude", ".", Prompt.text("Synthetic."), reports=SPEC)
+        for value in (report, event, request):
+            self.assertNotIn("synthetic-private", repr(value))
+            self.assertNotIn("passed", repr(value))
+
+
 class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
     """A temporary workspace and a fake Codex that runs the given steps."""
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.workspace = self.root / "workspace.with spaces"
@@ -98,9 +164,13 @@ class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
 
     async def assert_rejected(self, request):
         """The run fails as invalid_request and the provider is never started."""
-        result = await self.client(READ_PROMPT, *ANSWER).run(request)
-        self.assertEqual(result.status, "failed", request)
-        self.assertEqual(result.error.code, "invalid_request", request)
+        try:
+            result = await self.client(READ_PROMPT, *ANSWER).run(request)
+        except RunSettingError as error:
+            self.assertEqual(error.code, "invalid_request")
+        else:
+            self.assertEqual(result.status, "failed", request)
+            self.assertEqual(result.error.code, "invalid_request", request)
         self.assertEqual(observations(self.root), [], "a provider was launched")
 
     def assert_ran_in(self, directory):
@@ -128,6 +198,35 @@ class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
 
 
 class RunValidationTest(_FakeCodexTest):
+    async def test_malformed_schema_run_selector_is_invalid_request(self):
+        await self.assert_rejected(self.request(permissions=123, output_schema={}))
+
+    async def test_report_specs_the_sdk_cannot_encode_fail_before_any_launch(self):
+        # The core checks names, counts and kinds once a route is eligible.
+        for reports in (
+            {"reports": []},
+            ReportSpec(({"name": "ok", "fields": {"n": "integer"}},)),
+            ReportSpec((ReportType("ok", {1: "integer"}),)),
+            ReportSpec((ReportType("ok", {"n": 1}),)),
+            ReportSpec((ReportType(1, {"n": "integer"}),)),
+        ):
+            with self.subTest(reports=reports), patch.object(_client, "preflight",
+                    lambda req: _run_rules.preflight(req, eligible=lambda *_: True)):
+                await self.assert_rejected(self.request(reports=reports))
+
+    async def test_refused_reports_raise_before_any_launch(self):
+        # Where fresh prompt_only Codex reports have evidence, the refused
+        # route is workspace_read and the remedy names the verified one.
+        verified = ("reports", "codex", _run_rules.host_os(), "prompt_only", "ephemeral") in _protocol_tables.RUN_EVIDENCE
+        request = self.request(reports=SPEC, permissions="workspace_read" if verified else "prompt_only")
+        with self.assertRaises(RunSettingError) as refusal:
+            async with self.client(READ_PROMPT, *ANSWER).start(request):
+                self.fail("preflight yielded a handle")
+        self.assertEqual(refusal.exception.code, "unsupported_setting")
+        self.assertIn("reports", refusal.exception.message)
+        self.assertTrue(refusal.exception.message.endswith("omit output_schema, keep reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds."))
+        self.assertEqual(observations(self.root), [], "a provider was launched")
+
     async def test_invalid_deadlines_fail_before_any_launch(self):
         for deadline in (math.nan, math.inf, -math.inf, True, 0, -1, "1", None):
             with self.subTest(deadline=deadline):
@@ -428,7 +527,7 @@ class SessionBehaviorTest(_FakeCodexTest):
 
 class InventoryTypeTest(unittest.IsolatedAsyncioTestCase):
     async def test_list_providers_returns_provider_info_for_both_providers_in_order(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with workspace_directory() as directory:
             root = Path(directory).resolve()
             signed_in = {
                 "codex": codex_scenario(),
@@ -457,7 +556,7 @@ class InventoryTypeTest(unittest.IsolatedAsyncioTestCase):
 
 class PromptFromFileTest(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 

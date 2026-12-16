@@ -9,10 +9,10 @@ triggers, size limits, API differences and prompt files.
 ## Feature vocabulary
 
 - The [case schema](../protocol/schema/conformance-case.schema.json)
-  allows `session`, `interactive`, `interactive_ephemeral`, the planned
-  `output_schema` and `reports`, and the test-only interactive features
-  below in `requires`. The 0.5.1 core advertises
-  `interactive_permission_modes` in `hello.features`. The case schema
+  allows `session`, `interactive`, `interactive_ephemeral`, `output_schema`,
+  `reports`, `answer_deltas`, and the test-only interactive features
+  below in `requires`. The 0.6.0 core advertises these production features
+  and `interactive_permission_modes` in `hello.features`. The case schema
   excludes it from `requires`.
 - Provider inventory flags never appear in `requires`.
   `interactive_auto_review` and `interactive_full_access` indicate verified
@@ -41,6 +41,35 @@ triggers, size limits, API differences and prompt files.
 - A missing feature defers only the obligations it gates for the case's
   scope and operation: the runner still checks every other member of the
   case and refuses one it cannot exercise.
+
+The `answer_deltas` bit covers a true run selector. Cases that request it
+declare `requires: ["answer_deltas"]`, including clean refusals. False is
+omitted by SDKs and needs no feature. The fake-core transport cases prove
+negotiation without enabling production evidence. Exact error fixtures use
+`expect.result.error.message`; both runners compare the whole string,
+including punctuation. Claude D's fake route uses the existing confined debug
+fixture hook, the producer barrier and calibrated timing observer. The
+production evidence table enables only the verified Claude routes listed
+in the [provider guide](providers.md#answer-deltas). Clean Codex delta
+requests and all Claude report requests remain refused.
+
+Observer calibration uses one locked sequence journal for native forwarding
+and public delivery. It runs with fine clock samples, 15.6 ms ticks and a
+constant tick, so causal ordering never depends on clock resolution.
+Cross-process contention must retain one unique sequence. Clock samples
+remain diagnostic; the run deadline bounds timeliness.
+
+The `reports` bit covers the `report` event and its request field. Cases
+that request it declare `requires: ["reports"]`, including refusals, and
+runners adapt the case's `reports.reports` array to the SDK's public types.
+
+The `output_schema` bit covers the wire vocabulary. Cases that request
+it declare `requires: ["output_schema"]`, including refusals. Use
+`output_schema_json` and `structured_output_json` for exact numeric
+comparisons, and `output_schema_members` for Rust wire cases with repeated
+field names. Inventory checks use explicit overrides in shared cases.
+The confined Rust two-binary test checks run capability and interactive
+fallback on separate installations.
 
 ## Runner constants
 
@@ -283,6 +312,16 @@ Session cases live in `protocol/conformance/cases/session/` (operation
 - The droppable set and every closed wire enumeration come from the
   schemas through `scripts/gen_protocol_tables.py`, which writes each
   SDK's table into its source; a drift test per SDK runs its `check`.
+- The run-mode rules (`x-run-mode-rules` in `run.schema.json`) and the
+  static run evidence (`protocol/run-evidence.json`) go through the same
+  generator into each SDK and into the core (`run_rules/table.rs`). The
+  generator refuses an unknown selector, feature, code or message field,
+  a feature without its label, subject and remedy clauses, a duplicate
+  rule or route (also one repeated under a new id), a fallback rule with
+  any condition besides `unverified`, `min_features` outside the feature
+  count, a singular `{subject}` in a rule that can name several features,
+  and an evidence row without a receipt. Every remedy clause comes from the
+  table, so no evaluator spells a setting.
 - The public queue of a session drops droppable kinds only; the overflow
   is sticky until the next `turn_finished`, then one `notice` with reason
   `stream_truncated` and that `turn_id` follows. With only non-droppable

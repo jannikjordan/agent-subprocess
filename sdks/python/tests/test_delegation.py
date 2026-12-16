@@ -7,7 +7,6 @@ against the core the test binaries resolve.
 
 import importlib.metadata
 import os
-import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -15,7 +14,7 @@ from pathlib import Path
 import agent_subprocess
 from _binaries import DEBUG_CORE_VARIABLE, EXPECT_CORE, fake_cli, real_core
 from _repository import REPOSITORY
-from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake, launches
+from _scenarios import ANSWER, READ_PROMPT, codex_scenario, install_fake, launches, workspace_directory
 from agent_subprocess import Client, Prompt, RunRequest
 
 CLAUDE = {
@@ -52,7 +51,7 @@ class DelegationTest(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("The release smoke must import the installed package.")
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 

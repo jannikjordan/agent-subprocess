@@ -39,11 +39,12 @@ runs without provider credentials or inference.
 | Events | Parse split reads and multiple records in a read. Preserve event order. Handle unknown events and explicitly fail on missing or malformed required terminal data. Assert one terminal outcome for success, failure, cancellation and timeout. |
 | Lifecycle | Cover a missing executable, early exit, deadline and cancellation during startup and streaming. Verify cleanup of owned subprocesses within each supported platform's guarantees. |
 | Permissions | Run in a disposable workspace with synthetic inherited hooks and MCP configuration. Verify denial of writes, reads outside the approved workspace, and agent-initiated network access. Use only fixture files and local test endpoints. Check that restricted profiles suppress inherited capabilities and refuse unsupported hosts or CLIs. |
-| Structured data | When schemas ship, cover valid and invalid final output and malformed or unauthorized progress reports. Keep provider diagnostics out of answer and report payloads. |
+| Structured data | Cover valid and invalid final output and malformed or unauthorized progress reports. Keep provider diagnostics out of answer and report payloads. |
 
 Run opt-in smoke checks with the supported CLIs and an authorized account.
-The recorded live checks ran on macOS. Live verification on Linux and
-Windows is planned. Use synthetic data and select `--model haiku`
+Live checks cover macOS, Linux x64 and Windows 11 for the routes recorded
+in the [provider guide](providers.md). Other platform and route combinations
+remain unverified. Use synthetic data and select `--model haiku`
 explicitly for every live Claude Code test. Run the same small analysis
 task with each provider, including a non-Git workspace, and verify the final
 answer and the advertised events. Repeat permission and cancellation checks
@@ -61,6 +62,12 @@ the installed-package suite with the conformance cases, the example suite
 and `scripts/package.py check-source` on Linux, Windows and macOS 26
 (Apple Silicon). These jobs use fake executables and synthetic account
 responses.
+
+Release checks run the native IPC witness tests serially on macOS before
+the fixture suites. The tests use synthetic messages in the real unified
+log. Both tests must run and pass. To run them from a checkout on macOS,
+use `PYTHONPATH=scripts python3 -B tests/live_native_witnesses.py`.
+
 Pull requests into `main` also build and smoke test the release artifacts.
 On macOS, the release smoke tests also use macOS 26. Older versions from
 11.0 may work without test coverage.
@@ -136,8 +143,27 @@ response omits `environments`. [Provider versions](providers.md#interactive-comp
 
 Codex terminal UI handoff passed in both directions on CLI 0.175.0. The
 0.177.0 check verified handoff via `codex exec resume`. The terminal UI
-rerun was inconclusive. Native Claude Code terminal handoff still needs a
-live check. [0.5.0 release scope](../CHANGELOG.md#050)
+rerun was inconclusive. [0.5.0 release scope](../CHANGELOG.md#050)
+
+### Claude Code terminal handoff
+
+On December 16, 2026, both directions passed on macOS with Claude Code
+2.1.348 and explicit `haiku`, using the Python SDK at revision `1cf9bdb`.
+The canonical workspace had already been trusted in the terminal UI. All
+steps used the same authorized account, workspace and native store, with
+one writer at a time:
+
+1. A persistent Python `ask` chat completed a turn containing a synthetic
+   value, retained its native session ID and closed through `SessionFinished`.
+2. The real terminal UI, launched with `claude --model haiku --resume <id>`,
+   recalled that value in a new answer and stored a second synthetic value.
+   It used the same native session ID without a fork, then exited.
+3. A fresh Python client resumed the same ID, recalled the terminal turn's
+   value, completed its turn and closed.
+
+This proves Python-to-terminal and terminal-to-Python continuation for that
+configuration. It does not establish untrusted-workspace behavior or
+handoff on Linux or Windows.
 
 ## Live checks
 

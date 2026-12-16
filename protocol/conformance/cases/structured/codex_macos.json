@@ -1,0 +1,22 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A verified Codex run returns its final object and removes the private schema file.",
+  "operation": "run",
+  "run_evidence": [{"feature": "output_schema", "provider": "codex", "permissions": "prompt_only", "retention": "ephemeral", "present": true}],
+  "requires": ["output_schema"],
+  "request": {"provider": "codex", "prompt": {"text": "Return the synthetic count."},
+    "output_schema_json": "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"additionalProperties\":false}"},
+  "fake": {"codex": {
+    "account": {"result": {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": true}},
+    "run": {"expect_argv": {"contains": ["--ephemeral"]}, "record_file_arg": "--output-schema", "steps": [
+      {"read_stdin": {"expect": "Return the synthetic count."}},
+      {"emit": {"type": "item.completed", "item": {"id": "final", "type": "agent_message", "phase": "final_answer", "text": "{\"n\":9007199254740993.0}"}}},
+      {"emit": {"type": "turn.completed"}}
+    ]}
+  }},
+  "expect": {
+    "result": {"status": "succeeded", "error": null, "structured_output_json": "{\"n\":9007199254740993}"},
+    "observed": {"codex": {"recorded_file": {"absent_after": true,
+      "json_text": "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"additionalProperties\":false}"}}}
+  }
+}

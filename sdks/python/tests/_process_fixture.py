@@ -5,6 +5,7 @@
 `end_all` ends what a test left behind, reporting every failure.
 """
 
+import errno
 import os
 import select
 import signal
@@ -12,11 +13,14 @@ import subprocess
 import sys
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
+from _repository import RUNNER
+
 # How long a process may take to exit once the test let it go or killed it.
-RELEASE_BOUND = 10.0
+RELEASE_BOUND = RUNNER["close_bound_seconds"]
 
 
 def lock_byte(stream: BinaryIO) -> None:
@@ -31,6 +35,40 @@ def lock_byte(stream: BinaryIO) -> None:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def unlock_byte(stream: BinaryIO) -> None:
+    """Release explicitly so Windows need not wait for handle cleanup at close."""
+    stream.seek(0)
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+@contextmanager
+def locked_byte(stream: BinaryIO, bound: float = RELEASE_BOUND):
+    """Hold the cross-process lock, with bounded acquisition and explicit release."""
+    deadline = time.monotonic() + bound
+    while True:
+        stream.seek(0)
+        try:
+            lock_byte(stream)
+            break
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            if time.monotonic() >= deadline:
+                raise TimeoutError("The fixture lock remained busy.") from None
+            time.sleep(0.001)
+    try:
+        yield stream
+    finally:
+        unlock_byte(stream)
+
+
 def lock_held(path: Path) -> bool:
     """True while another process holds the lock on `path`; a probe that wins lets go at once."""
     try:
@@ -39,11 +77,7 @@ def lock_held(path: Path) -> bool:
                 lock_byte(stream)
             except OSError:
                 return True
-            if os.name == "nt":
-                import msvcrt
-
-                # Windows releases a lock left at close only eventually.
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            unlock_byte(stream)
     except FileNotFoundError:
         return False
     return False

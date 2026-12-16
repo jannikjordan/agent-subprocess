@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 #[path = "../../src/hooks/names.rs"]
 pub mod hooks;
 
+pub mod workspace;
+
 const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
 /// Largest core frame, newline included.
 const MAX_CORE_FRAME: usize = 32 * 1024 * 1024;
@@ -74,7 +76,7 @@ pub fn core_binary() -> PathBuf {
 /// Locate the fake CLI: `AGENT_SUBPROCESS_FAKE_CLI`, or build it with cargo.
 pub fn fake_cli() -> &'static Path {
     static FAKE: OnceLock<PathBuf> = OnceLock::new();
-    FAKE.get_or_init(|| canonical(&fake_cli::executable::fake_cli(&repository().join("core"))))
+    FAKE.get_or_init(|| canonical(fake_cli::executable::fake_cli(&repository().join("core"))))
 }
 
 /// Resolve links and drop the Windows verbatim prefix, as the core does.
@@ -83,32 +85,72 @@ pub fn canonical(path: &Path) -> PathBuf {
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+/// Claim directory under the selected namespace base, including confinement.
+pub fn claim_directory(base: &Path) -> PathBuf {
+    let private = if cfg!(target_os = "linux") {
+        ".agent-subprocess"
+    } else {
+        "agent-subprocess"
+    };
+    base.join(private).join("claims")
+}
+
 /// A fresh private directory, removed on drop.
 pub struct TempDir {
     pub path: PathBuf,
 }
 
 impl TempDir {
+    /// Create one in the first usable base without `.codex` ancestors.
     pub fn new(label: &str) -> Self {
+        let name = Self::unique_name(label);
+        workspace::bases()
+            .find_map(|base| Self::create(&base.join(&name)).ok())
+            .expect("a writable temporary directory without .codex ancestors")
+    }
+
+    /// Create a private temporary directory under a caller-selected safe base.
+    pub fn new_in(base: &Path, label: &str) -> Self {
+        Self::create(&base.join(Self::unique_name(label))).expect("create test directory")
+    }
+
+    fn unique_name(label: &str) -> String {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let path = std::env::temp_dir().join(format!(
+        format!(
             "core-test-{label}-{}-{serial}-{nanos:x}",
             std::process::id()
-        ));
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&path).expect("create test directory");
-        Self {
-            path: canonical(&path),
-        }
+        )
     }
+
+    fn create(path: &Path) -> std::io::Result<Self> {
+        agent_subprocess_core::platform::create_private_directory(path)?;
+        // Own cleanup before canonicalization or any later setup can panic.
+        let mut directory = Self {
+            path: path.to_path_buf(),
+        };
+        directory.path = canonical(&directory.path);
+        Ok(directory)
+    }
+}
+
+#[test]
+fn temporary_directory_is_removed_when_setup_panics() {
+    let parent = TempDir::new("panic-parent");
+    let mut created = PathBuf::new();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let directory = TempDir::new_in(&parent.path, "panic-child");
+        created = directory.path.clone();
+        fs::write(directory.path.join("partial-setup"), []).unwrap();
+        panic!("synthetic setup failure");
+    }));
+    assert!(failure.is_err());
+    assert!(!created.as_os_str().is_empty());
+    assert!(!created.exists());
 }
 
 impl Drop for TempDir {
@@ -160,6 +202,48 @@ pub enum Line {
     Eof,
 }
 
+struct ReceivedLine {
+    parsed: Line,
+    size: usize,
+    finished_bytes: Option<Vec<u8>>,
+}
+
+impl ReceivedLine {
+    fn new(parsed: Line, size: usize) -> Self {
+        Self {
+            parsed,
+            size,
+            finished_bytes: None,
+        }
+    }
+
+    fn parse(bytes: Vec<u8>, capture_finished: bool) -> Self {
+        let parsed = parse_line(&bytes);
+        let size = bytes.len();
+        let capture = capture_finished
+            && matches!(&parsed, Line::Frame(value) if value["type"] == "finished");
+        Self {
+            parsed,
+            size,
+            finished_bytes: capture.then_some(bytes),
+        }
+    }
+}
+
+#[test]
+fn terminal_capture_preserves_raw_payload_tokens() {
+    let bytes = br#"{"type":"finished","result":{"run_id":"exact","provider":"claude","status":"succeeded","text":"","error":null,"structured_output":{"n":0.1234567890123456789012345678901234,"\u006e":1}}}"#;
+    let captured = ReceivedLine::parse(bytes.to_vec(), true);
+    assert!(matches!(captured.parsed, Line::Frame(_)));
+    assert_eq!(captured.size, bytes.len());
+    assert_eq!(captured.finished_bytes.as_deref(), Some(bytes.as_slice()));
+    assert!(
+        ReceivedLine::parse(bytes.to_vec(), false)
+            .finished_bytes
+            .is_none()
+    );
+}
+
 /// Lets a test stall the core's stdout reader.
 #[derive(Clone, Default)]
 pub struct Gate(Arc<(Mutex<bool>, Condvar)>, Arc<OnceLock<Option<usize>>>);
@@ -191,7 +275,7 @@ impl Gate {
 pub struct Core {
     pub child: Child,
     stdin: Option<ChildStdin>,
-    lines: Receiver<(Line, usize)>,
+    lines: Receiver<ReceivedLine>,
     stderr: Arc<Mutex<Vec<u8>>>,
     /// Asks the stdout reader to close its read handle.
     abandon: Arc<AtomicBool>,
@@ -286,17 +370,18 @@ fn parse_line(line: &[u8]) -> Line {
 /// counted as they are read, before any buffering or parsing.
 fn read_lines(
     mut stdout: ChildStdout,
-    sender: &std::sync::mpsc::Sender<(Line, usize)>,
+    sender: &std::sync::mpsc::Sender<ReceivedLine>,
     gate: Option<&Gate>,
     abandon: &AtomicBool,
     cap: Option<Cap>,
+    capture_finished: bool,
 ) {
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 65_536];
     let mut delivered = false;
     let mut lines = 0usize;
     let mut received = 0usize;
-    let send = |line, size| sender.send((line, size));
+    let send = |line, size| sender.send(ReceivedLine::new(line, size));
     loop {
         if delivered && let Some(gate) = gate {
             gate.pass();
@@ -336,7 +421,10 @@ fn read_lines(
                 return;
             }
             lines += 1;
-            if send(parse_line(&line), line.len()).is_err() {
+            if sender
+                .send(ReceivedLine::parse(line, capture_finished))
+                .is_err()
+            {
                 return;
             }
         }
@@ -429,22 +517,45 @@ pub fn write_within<W: Write + Send + 'static>(
 
 impl Core {
     pub fn start(launch: Launch) -> Self {
-        Self::spawn(launch, None)
+        Self::spawn(launch, None, false)
+    }
+
+    /// Keep terminal wire bytes for assertions that need exact JSON.
+    pub fn start_capturing_finished(launch: Launch, capture_finished: bool) -> Self {
+        Self::spawn(launch, None, capture_finished)
+    }
+
+    /// Exercise the reader and writer before a fixture feature is activated.
+    pub fn start_fake(launch: Launch, scenario: &Path, capture_finished: bool) -> Self {
+        static FAKE_CORE: OnceLock<PathBuf> = OnceLock::new();
+        let binary = FAKE_CORE
+            .get_or_init(|| canonical(fake_cli::executable::fake_core(&repository().join("core"))));
+        let mut command = Command::new(binary);
+        command.arg(scenario);
+        Self::spawn_command(command, launch, None, capture_finished)
     }
 
     /// Start a core whose stdout reader stops past `cap` and reports the
     /// excess as an invalid line.
     pub fn start_capped(launch: Launch, cap: Cap) -> Self {
-        Self::spawn(launch, Some(cap))
+        Self::spawn(launch, Some(cap), false)
     }
 
-    fn spawn(launch: Launch, cap: Option<Cap>) -> Self {
+    fn spawn(launch: Launch, cap: Option<Cap>, capture_finished: bool) -> Self {
+        Self::spawn_command(Command::new(core_binary()), launch, cap, capture_finished)
+    }
+
+    fn spawn_command(
+        mut command: Command,
+        launch: Launch,
+        cap: Option<Cap>,
+        capture_finished: bool,
+    ) -> Self {
         // The core counts a request's budget from its hello, so the slow,
         // once-per-process setup (building the fake CLI, compiling the
         // schemas) must not fall between the hello and the request.
         fake_cli();
         message_validator();
-        let mut command = Command::new(core_binary());
         command
             .env_remove("CLAUDE_CONFIG_DIR")
             .envs(launch.env)
@@ -476,8 +587,9 @@ impl Core {
         let gate = launch.gate;
         let abandon = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&abandon);
-        let reader =
-            std::thread::spawn(move || read_lines(stdout, &sender, gate.as_ref(), &flag, cap));
+        let reader = std::thread::spawn(move || {
+            read_lines(stdout, &sender, gate.as_ref(), &flag, cap, capture_finished)
+        });
         Self {
             child,
             stdin,
@@ -495,10 +607,23 @@ impl Core {
 
     /// Include the original wire size, including the newline.
     pub fn next_line_with_size(&self, limit: Duration) -> Option<(Line, usize)> {
+        self.receive(limit).map(|line| (line.parsed, line.size))
+    }
+
+    /// Include the untouched line when this reader captured a terminal frame.
+    pub fn next_line_with_finished_bytes(
+        &self,
+        limit: Duration,
+    ) -> Option<(Line, Option<Vec<u8>>)> {
+        self.receive(limit)
+            .map(|line| (line.parsed, line.finished_bytes))
+    }
+
+    fn receive(&self, limit: Duration) -> Option<ReceivedLine> {
         match self.lines.recv_timeout(limit) {
             Ok(line) => Some(line),
             Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => Some((Line::Eof, 0)),
+            Err(RecvTimeoutError::Disconnected) => Some(ReceivedLine::new(Line::Eof, 0)),
         }
     }
 

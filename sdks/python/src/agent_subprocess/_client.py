@@ -14,8 +14,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from . import _protocol_tables
-from ._core import CoreTransport, InventoryOperation, RunOperation, resolve_core
-from ._models import EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, SessionRequest
+from ._run_rules import preflight
+from ._core import CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
+from ._models import (
+    EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, RunSettingError,
+    SessionRequest, TaskReport,
+)
 from ._session_api import AssistantSession
 from ._wire import Finished, WireError, _deadline
 
@@ -31,10 +35,11 @@ class Session:
         request: RunRequest,
         executable: str | tuple[str, ...] | None,
         *,
-        _core: Path | None = None,
+        _core: CoreLocation | None = None,
     ):
-        # A client passes the core it resolved; a session built alone resolves its own.
-        core = resolve_core() if _core is None else _core
+        preflight(request)
+        # A client passes its captured selection, including the bundled default.
+        core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
         self._queue: asyncio.Queue[RunEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + 2)
@@ -43,7 +48,7 @@ class Session:
         self._overflow = False
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
-        self._result: asyncio.Future[RunResult] = asyncio.get_running_loop().create_future()
+        self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
         self._transport = CoreTransport(
             core,
             RunOperation(self.run_id, request, executable),
@@ -63,18 +68,23 @@ class Session:
                 return
 
     async def wait(self) -> RunResult:
-        """Return the same result whether or not a stream is being consumed."""
-        return await asyncio.shield(self._result)
+        """Return the terminal result shared by every waiter."""
+        finished = await asyncio.shield(self._result)
+        result = finished.result
+        assert isinstance(result, RunResult)
+        return result
 
     async def cancel(self) -> RunResult:
         """Request cancellation of an active run and wait for cleanup."""
         self._transport.cancel()
-        return await self.wait()
+        result = (await asyncio.shield(self._result)).result
+        assert isinstance(result, RunResult)
+        return result
 
     def _on_frame(self, frame: RunEvent | Finished) -> None:
         # The terminal frame is also the transport's result, which `_finish` awaits.
         if isinstance(frame, RunEvent):
-            self._emit(frame.kind, frame.text, frame.activity)
+            self._emit(frame.kind, frame.text, frame.activity, report=frame.report)
 
     def _emit(
         self,
@@ -83,6 +93,7 @@ class Session:
         activity: str | None = None,
         result: RunResult | None = None,
         *,
+        report: TaskReport | None = None,
         required: bool = False,
     ) -> None:
         """Queue an event under the public sequence; past the bound only required ones."""
@@ -91,7 +102,10 @@ class Session:
             return
         self._sequence += 1
         self._queue.put_nowait(
-            RunEvent(self.run_id, self._provider, self._sequence, kind, text, activity, result)
+            RunEvent(
+                self.run_id, self._provider, self._sequence, kind, text, activity, result,
+                report,
+            )
         )
 
     def _publish(self, finished: Finished) -> None:
@@ -101,7 +115,7 @@ class Session:
         if self._overflow or finished.truncated:
             self._emit("activity", activity="stream_truncated", required=True)
         self._emit("finished", result=result, required=True)
-        self._result.set_result(result)
+        self._result.set_result(finished)
 
 
 class Client:
@@ -123,7 +137,7 @@ class Client:
                     "Use a trusted codex or claude command with an absolute executable path."
                 )
             self._executables[provider] = tuple(map(str, argv))
-        self._core = resolve_core()
+        self._core = configured_core()
 
     async def list_providers(
         self, *, include_usage: bool = False, deadline_seconds: float = 15

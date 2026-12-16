@@ -1,6 +1,6 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "Claude advertises no-session-persistence, but a version with unverified retention cannot start an ephemeral session.",
+  "description": "Claude Code below the minimum cannot start an ephemeral session even if its help lists no-session-persistence.",
   "requires": ["interactive", "interactive_ephemeral"],
   "operation": "session",
   "request": {"provider": "claude", "approval_mode": "ask", "session": "ephemeral"},

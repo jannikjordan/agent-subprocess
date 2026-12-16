@@ -11,15 +11,70 @@ for chat.
 | Codex | `0.174.0` | `gpt-6-luna`, `low` | `prompt_only`, `workspace_read` | Completed snapshots |
 | Claude Code | `2.1.339` | `haiku`, `low` | `prompt_only`, `workspace_read` | Text deltas and completed snapshots |
 
+## Feature support
+
+`S` = supported on a live-verified route. `R` = refused with
+`RunSettingError` at run entry. `N` = not live-verified in the evidence
+recorded here, even if the implementation supports it. A cell applies only
+to the limits below and the versions recorded in the linked details.
+
+| Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
+| --- | --- | --- | --- | --- | --- | --- |
+| [Discovery, compatibility and sign-in checks](#compatibility-checks) [1] | S | S | N | N | N | N |
+| [One-shot runs with live events](#provider-compatibility) [2] | S | S | S | S | S | S |
+| [Persistent interactive chat](#interactive-compatibility) | S | S | N | N | N | N |
+| [Run resume by session ID](#codex) [3] | S | S | S | N | S | N |
+| [Interactive resume by session ID](#interactive-compatibility) | S | S | N | N | N | N |
+| [Ephemeral interactive chat](#interactive-compatibility) [4] | S | S | N | N | N | N |
+| [Run answer deltas (`answer_deltas=True`)](#answer-deltas) [5] | S | R | S | R | S | R |
+| [Structured output](#structured-output) [6] | S | S | S | S | S | S |
+| [Task reports](#task-reports) [6] | R | S | R | S | R | S |
+| [SDK to CLI TUI and back](#interactive-compatibility) [7] | S | S | N | N | N | N |
+| [Interactive `ask`, `accept_edits`, `plan`](#interactive-compatibility) | S | S | N | N | N | N |
+| [Interactive `auto_review`](#interactive-compatibility) [8] | S | S | N | N | N | N |
+| [Interactive `full_access`](#interactive-compatibility) [8] | S | S | N | N | N | N |
+
+1. Discovery paths exist on all three platforms. These docs record live
+   discovery and account checks on macOS; Linux and Windows inference
+   receipts do not separately establish every discovery path or inventory check.
+2. Restricted `prompt_only` runs. `workspace_read` is available only on
+   macOS. Events may be complete answer snapshots, without text deltas.
+   Linux live evidence is x64; Windows live evidence is Windows 11. See
+   [schemas](#structured-output), [reports](#task-reports) and
+   [deltas](#answer-deltas) for those workflow checks.
+3. The [Claude adapter](#claude-code) and [Codex adapter](#codex) describe
+   restricted resume. Claude's Linux and Windows resume evidence is in
+   [answer deltas](#answer-deltas). Interactive resume is a separate row.
+4. Claude Code 2.1.346+ or Codex CLI 0.177.4+, stable versions only.
+5. Claude: fresh ephemeral, fresh persistent and resume with `prompt_only`
+   on all three OSes, plus `workspace_read` on macOS. Clean Codex runs
+   provide snapshots and refuse this selector. Interactive Codex chat has
+   its own delta events; the run selector does not govern chat.
+6. Schemas and Codex reports: fresh ephemeral `prompt_only` only. Schema,
+   report and explicit delta selectors cannot be combined. Claude reports
+   do not work and are refused everywhere
+   ([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
+   Check mode eligibility with [feature_status](#static-run-feature-checks).
+7. [Handoff evidence](verification.md#interactive-release-evidence): Claude
+   passed both directions on 2.1.348 with a workspace already trusted in
+   the TUI. Codex passed on 0.175.0; the 0.177.0 TUI rerun was inconclusive.
+   Close one writer before opening the other, using the same account,
+   workspace and native store.
+8. The library adds no isolation. Claude maps these modes to `auto` and
+   `bypassPermissions`. Codex `auto_review` uses its `workspace-write`
+   sandbox; `full_access` disables its sandbox.
+   [Mode evidence](verification.md#interactive-release-evidence)
+
 ## Compatibility checks
 
 Before the account check and the prompt, each operation probes the binary:
 
-- Restricted runs check CLI help. Ephemeral chat also requires an exact
-  verified version. Provider inventory reads `--version` after its other
-  checks, for at most 5 seconds.
-  `ProviderInfo.version` is null when that probe gets no answer in time or the
-  banner is not `codex-cli X.Y.Z` or `X.Y.Z (Claude Code)`.
+- Restricted runs check CLI help. Provider inventory reads `--version`
+  after its other checks, for at most 5 seconds.
+  `ProviderInfo.version` is null when the probe times out or returns an
+  unrecognized banner. Inventory accepts prerelease and build suffixes.
+- Ephemeral chat checks the CLI version before opening a session.
+  [Minimum versions and banner requirements](session-contract.md#interactive-sessions)
 - Every option the operation is about to pass must be declared in the `Options:`
   block of the matching `--help` output. An option that is only mentioned in a
   description does not count. Help is read from stdout, up to 256 KiB.
@@ -45,8 +100,9 @@ responsibility.
 `workspace_read` is available
 on macOS. The `prompt_only` process runner also targets Windows and Linux.
 Use `Prompt.from_file(...)` on either OS to send the contents of a trusted
-task file. Local inference was exercised on macOS. Separate fixture runs
-check the OS-specific startup, pipes and process cleanup.
+task file. Live inference checks cover the
+[verified routes](#structured-output) on macOS, Linux x64 and Windows 11.
+Separate fixture runs check OS-specific startup, pipes and process cleanup.
 
 ## Codex
 
@@ -158,14 +214,15 @@ are planned.
 
 | Provider | CLI version | Live coverage |
 | --- | --- | --- |
-| Claude Code | `2.1.340` | Multiple turns, mode reports, host tool and question replies, interrupt and persistent resume with Haiku. |
+| Claude Code | `2.1.340` | Multiple turns, mode reports, host tool and question replies, interrupt and persistent resume with Haiku. Terminal UI handoff in both directions passed separately on `2.1.348`: [evidence and trust precondition](verification.md#claude-code-terminal-handoff). |
 | Codex | `0.177.0` | App Server startup, command and file approvals, and cold `ask` resume with a same-connection locality check before the first turn. [Live and fake resume evidence](verification.md#interactive-release-evidence) |
 | Claude Code | `2.1.346` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with Haiku. |
 | Codex | `0.177.4` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with `gpt-6-luna` at low effort. |
 
-Version 0.5.1 accepts ephemeral interactive sessions only on the two CLI
-versions in the elevated rows. Elevated modes themselves use the usual
-help and runtime checks. See the [retention contract](session-contract.md#interactive-sessions).
+Ephemeral interactive sessions require a stable CLI version at or above
+the minimum for each provider. Elevated modes use the usual help and
+runtime checks.
+[Retention contract](session-contract.md#interactive-sessions)
 
 Claude maps `auto_review` to `auto` and `full_access` to `bypassPermissions`.
 Codex uses its `auto_review` reviewer with `workspace-write` and uses
@@ -204,7 +261,7 @@ installation.
 | Linux | Native user installs, Linuxbrew, standard npm prefixes and standard system and user binary locations |
 | Windows | Native installer locations, WinGet links and recognized packages, and native payloads under standard npm prefixes |
 
-Version 0.5.1 publishes macOS cores and wheels for Apple Silicon only. On
+From version 0.5.1, macOS cores and wheels cover Apple Silicon only. On
 Intel macOS, the core no longer discovers native Codex binaries from the
 npm package. With a source-built core, use an absolute `executables`
 override to select the binary.
@@ -235,11 +292,117 @@ changes still affect what the provider accepts when a job starts.
 [Codex account status](https://learn.chatgpt.com/docs/app-server#1-check-auth-state)
 [Claude CLI authentication](https://code.claude.com/docs/en/cli-reference)
 
+## Structured output
+
+On December 15, 2026, fresh ephemeral `prompt_only` runs passed on
+Apple Silicon macOS with Claude Code 2.1.347 (`haiku`) and codex-cli
+0.177.4 (`gpt-6-luna`, low effort), and on Linux x64 (Debian 13) with
+Claude Code 2.1.348 (`haiku`) and codex-cli 0.177.4. On December 16,
+2026, the same routes passed on Windows 11 with Claude Code 2.1.348 and
+codex-cli 0.177.4. Other run routes return `unsupported_setting` for
+`output_schema`.
+
+Claude Code print mode accepts an inline `--json-schema` argument. The
+schema can appear in the process list. Use schemas without secrets. The
+core reads the terminal `structured_output` and validates it locally.
+[Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
+
+Codex exec takes `--output-schema` with a private file outside the
+workspace. The core validates the final assistant item's complete object.
+It removes the schema file after process settlement and before the
+terminal result. A forced core exit or refused cleanup can leave private
+residue. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode#create-structured-outputs-with-a-schema)
+
+## Answer deltas
+
+On December 16, 2026, explicit `answer_deltas=True` passed for Claude
+Code with `haiku` on Apple Silicon macOS (Claude Code 2.1.347) for
+`prompt_only` and `workspace_read`, each with a fresh ephemeral run, a
+fresh persistent run and a persistent resume; the `workspace_read` cells
+included a tool turn before the answer. On Linux x64 (Debian 13, Claude
+Code 2.1.348) and Windows 11 (Claude Code 2.1.348) the `prompt_only`
+fresh ephemeral run, fresh persistent run and persistent resume passed.
+`ProviderInfo.feature_status()` reports every other Claude D route
+unavailable. Claude's default native streaming remains enabled. Clean Codex exec supplies complete
+snapshots. Every clean Codex D request is refused before CLI discovery,
+including help and account probes. No clean run uses App Server inference.
+
+A future Claude cell qualifies separately for `prompt_only` on macOS, Linux
+and Windows, or `workspace_read` on macOS, each with a fresh ephemeral run,
+a fresh persistent run and a persistent resume. Use an unpublished candidate
+with only the tested evidence row enabled and the calibrated observer in
+`sdks/python/tests/_report_timing.py`. Require public native text before
+forwarding completion of that same answer message, matching authoritative
+text, timely success and a separate cancel after a delta. Commentary alone,
+snapshots alone or missing causal observations leave the cell off. Equal
+clock samples do not prevent qualification when journal order proves
+delivery. Receipts record observed ordering only. A fixture barrier proves
+the observer independently and does not qualify a live provider.
+[Public contract](session-contract.md#answer-deltas)
+
+## Task reports
+
+On December 15, 2026, fresh ephemeral `prompt_only` Codex runs passed
+on Apple Silicon macOS and Linux x64 (Debian 13) with codex-cli 0.177.4
+(`gpt-6-luna`, low effort), and on December 16, 2026 on Windows 11 with
+the same version. Every other route returns `unsupported_setting` for `reports`
+before any CLI starts. Claude Code task reports do not work and remain
+refused on every route, tracked in
+[#142](https://github.com/jannikjordan/agent-subprocess/issues/142). With
+Claude Code 2.1.347 (`haiku`), the fresh ephemeral run did not emit the
+instructed report line, and the persistent run delivered its report after
+the final answer's completion. These failures do not qualify any Claude
+report route, including resume.
+
+Each cell qualifies on its own with a local candidate build and the
+test-only timing observer (`sdks/python/tests/_report_timing.py`): a
+public report must arrive before the core receives the final answer's
+completion. Codex must also complete an intermediate message with a
+different item ID first. The candidate build carries the cell's row in
+the static evidence table. The debug fixture bypass
+(`AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI`) never counts as live evidence.
+
+The observer and public iterator share one run's sequence journal, protected
+by a cross-process lock. The proxy records completion before forwarding its
+native line. At public delivery call `_report_timing.record_delivery(log)`.
+Pass those observations and `read_completions(log)` to `verdict`. For deltas,
+retain the associated native message ordinal and call `delta_verdict`. Use `precedes` for order
+checks. Diagnostic clock samples can tie, including across processes.
+Deadlines still bound timeliness. Raw timestamp-only evidence or observations
+from different runs give an inconclusive verdict and cannot qualify a cell.
+The legacy `read_log` clock samples remain available for diagnostic displays.
+
+For Claude, the observer associates deltas with the primary `message_start`
+ID and records completion only at `stream_event.event.type=message_stop`.
+An `assistant` record completes one content block. Thinking, text and tool
+blocks can share a message ID, so none of those snapshots ends the message.
+Missing start/stop events cannot qualify that message. Codex still completes
+at `item.completed`. This follows the official
+[streaming message flow](https://code.claude.com/docs/en/agent-sdk/streaming-output#message-flow).
+Checked December 16, 2026 with Claude Code 2.1.347, `claude --version` and
+`claude --help` (`--output-format stream-json`, `--include-partial-messages`).
+
+Claude Code receives the instruction through `--append-system-prompt` and
+keeps `--system-prompt-snapshot off` on persistent launches. Codex exec
+receives it as `--config developer_instructions=...` with strict config,
+only in fresh ephemeral runs. Both instructions can appear in the process
+list. Inventory never lists `reports` for Codex, because no probe can show
+that Codex applies the key without inference.
+
 ## List providers and usage
 
 `await Client().list_providers()` returns one `ProviderInfo` per provider.
 Each entry describes the detected executable, its version, whether the
 CLI is compatible, sign-in status, and the plan when available.
+
+`features` includes `output_schema` and, for Claude, `answer_deltas` when
+the displayed executable has the required help for the verified fresh
+ephemeral `prompt_only` route. Neither provider lists `reports`: Claude has
+no passing route, and Codex inventory cannot establish that its instruction
+key works without inference. Use `feature_status()` for static Codex report
+eligibility, then let launch perform the deferred checks.
+Interactive discovery can select another compatible installation.
+A direct run checks the installation it selects.
 
 ```python
 async def show_providers(client):
@@ -407,3 +570,12 @@ can run the library in a dedicated worker process.
 
 The Corduno reference app has separate runtime evidence for older versions.
 [Corduno provider evidence](https://github.com/getcorduno/documentation/blob/59f041cd0061105c63e58772fa54e1b0d82bbb71/evidence/providers.md)
+
+### Static run feature checks
+
+Use `ProviderInfo.feature_status()` for S/T/D eligibility by permission profile,
+session mode and resume selection. It shares the preflight rules and performs
+no CLI probes. A positive result still defers installation, help, account,
+workspace and runtime checks to launch. Codex reports also defer the
+`developer_instructions` key check. The flat `features` tuple continues to
+report only the inventory's positive capability identifiers.

@@ -76,6 +76,15 @@ fn lines(output: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn raw_json_step_preserves_one_line_and_its_tokens() {
+    let raw = r#"{"n":0.1234567890123456789012345678901234,"\u006e":2}"#;
+    let scenario = Scenario::new(json!({"run":{"steps":[{"emit_raw":raw,"chunk_bytes":3}]}}));
+    let output = scenario.invoke(&["--print"], "");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, format!("{raw}\n").as_bytes());
+}
+
+#[test]
 fn version_probe_prints_the_configured_line() {
     let scenario = Scenario::new(json!({ "version": "codex-cli 0.171.0" }));
     let output = scenario.invoke(&["--version"], "");
@@ -84,6 +93,32 @@ fn version_probe_prints_the_configured_line() {
     let observed = scenario.observations();
     assert_eq!(observed[0]["kind"], "version");
     assert_eq!(observed[0]["argv"], json!(["--version"]));
+}
+
+#[test]
+fn scenarios_cannot_lock_or_replace_the_observation_lock() {
+    for path in [".fake-observations/lock", "observation-alias/lock"] {
+        for (scenario, code) in [
+            // End after hold_lock so a missing guard fails the assertion instead of hanging.
+            (json!({"run":{"steps":[{"hold_lock":path}]}}), 99),
+            (json!({"observe":path,"run":{"steps":[]}}), 2),
+        ] {
+            let scenario = Scenario::new(scenario);
+            let internal = scenario.directory.join(".fake-observations");
+            fs::create_dir(&internal).unwrap();
+            fs::write(internal.join("lock"), b"").unwrap();
+            if path.starts_with("observation-alias") {
+                fake_cli::executable::link_directory(
+                    &scenario.directory.join("observation-alias"),
+                    &internal,
+                );
+            }
+            let output = scenario.invoke(&["exec"], "");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(code), "{path}: {stderr}");
+            assert!(stderr.contains("reserved for observations"), "{stderr}");
+        }
+    }
 }
 
 #[test]

@@ -1,0 +1,24 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "An older core cannot receive an output_schema run frame.",
+  "scope": "transport",
+  "operation": "run",
+  "requires": ["output_schema"],
+  "request": {
+    "provider": "codex",
+    "prompt": {"text": "Return the synthetic count."},
+    "output_schema_json": "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"additionalProperties\":false}"
+  },
+  "core": {"scenario": {"stdin": "on_demand", "steps": [
+    {"emit": {"type": "hello", "protocol": 1, "core_version": "0.5.0", "features": ["other_feature"]}},
+    {"wait_for_file": "release", "timeout_ms": 20000}
+  ]}},
+  "fake": {"codex": {"version": "codex-cli 0.171.0"}},
+  "control": {"touch_after_result": "release"},
+  "expect": {
+    "result": {"status": "failed", "error": {"code": "core_error"}, "text": null},
+    "core": {"stdin": "untouched", "reaped_by_sdk": true},
+    "sdk_first_write": "none",
+    "provider_launched": false
+  }
+}

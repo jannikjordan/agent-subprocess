@@ -6,14 +6,13 @@ import os
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
 
 import agent_subprocess
 from _process_fixture import lock_byte
-from _scenarios import READ_PROMPT, codex_scenario, install_fake
+from _scenarios import READ_PROMPT, codex_scenario, install_fake, workspace_directory
 
 HOST = Path(__file__).with_name("_sigint_host.py")
 # The directory the host must import the package from, as this process did.
@@ -24,7 +23,7 @@ READY_TIMEOUT = 30
 @unittest.skipUnless(os.name == "posix", "terminal Ctrl-C is process-group based on POSIX")
 class HostSigintTest(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         (self.root / "workspace").mkdir()

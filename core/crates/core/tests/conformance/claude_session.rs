@@ -74,6 +74,10 @@ impl Workspace {
         let mut env = vec![
             ("DO_NOT_TRACK".into(), "0".into()),
             (KEY.into(), SECRET.into()),
+            (
+                hooks::SESSION_CONTROL_TIMEOUT.into(),
+                "session-exit:5000".into(),
+            ),
         ];
         if let Some(config) = &self.config {
             env.push(("CLAUDE_CONFIG_DIR".into(), config.to_str().unwrap().into()));
@@ -473,11 +477,15 @@ fn claude_help_gates_inventory_and_launch_and_hidden_flag_rejection_is_safe() {
         assert_eq!(frame["providers"][1]["compatible"], restricted, "{frame}");
         assert_eq!(
             frame["providers"][1]["features"],
-            if interactive {
-                json!(super::INTERACTIVE_FEATURES)
-            } else {
-                Value::Null
-            }
+            super::expected_inventory_features(
+                "claude",
+                restricted,
+                if interactive {
+                    super::INTERACTIVE_FEATURES
+                } else {
+                    &[]
+                },
+            )
         );
         assert!(core.wait_exit(GIVE_UP).unwrap().success());
         if interactive {
@@ -801,6 +809,7 @@ fn claude_interrupt_refuses_pending_approval_and_waits_for_the_turn_result() {
         accepted && ended
     });
     prompt(&mut core, "two", "two");
+    status(&core, "two", true);
     let frame = until(&core, |frame| frame["kind"] == "turn_finished");
     assert_eq!(frame["data"]["outcome"], "completed", "{frame}");
     work.close_after_output(&mut core, false);
@@ -923,7 +932,10 @@ fn claude_gate_uses_s1_evidence_for_inventory_and_session_open() {
     let executable = fake_override(&work.root.path, "claude", &script);
     let entry = inventory(&work, json!(executable));
     assert_eq!(entry["compatible"], true);
-    assert_eq!(entry["features"], Value::Null);
+    assert_eq!(
+        entry["features"],
+        super::expected_inventory_features("claude", true, &[])
+    );
     let before = work.records();
     finish(
         work.open(&script, json!({})),
@@ -949,7 +961,10 @@ fn claude_evidence_off_refuses_elevated_opens_before_probing() {
     let entry = inventory(&work, json!(executable));
     assert_eq!(entry["provider"], "claude");
     assert_eq!(entry["compatible"], true);
-    assert_eq!(entry["features"], json!(["interactive"]));
+    assert_eq!(
+        entry["features"],
+        super::expected_inventory_features("claude", true, &["interactive"])
+    );
     let before = work.records();
     for mode in ["auto_review", "full_access"] {
         let extra = json!({"approval_mode":mode,
@@ -1190,7 +1205,10 @@ fn claude_inventory_and_open_select_the_same_interactive_candidate() {
             .unwrap(),
     );
     let entry = inventory(&work, Value::Null);
-    assert_eq!(entry["features"], json!(super::INTERACTIVE_FEATURES));
+    assert_eq!(
+        entry["features"],
+        super::expected_inventory_features("claude", true, super::INTERACTIVE_FEATURES)
+    );
     assert_eq!(entry["compatible"], true);
     assert_eq!(entry["version"], "2.1.340 (Claude Code)");
     assert_eq!(entry["auth_status"], "signed_in");
@@ -1533,6 +1551,11 @@ fn claude_store_work_leaves_close_and_deadlines_responsive() {
             } else {
                 steps.push(result());
             }
+            // Simulate a descheduled fake after it receives the refusal. Its
+            // completion record is written only after stdin EOF.
+            if live {
+                steps.push(json!({"sleep_ms":400}));
+            }
             let timeout = if deadline { 1 } else { 10 };
             if deadline && live {
                 let control = if stage == "claude-store-attest" {
@@ -1540,7 +1563,10 @@ fn claude_store_work_leaves_close_and_deadlines_responsive() {
                 } else {
                     "session-writer-claim"
                 };
-                work.test_env(hooks::SESSION_CONTROL_TIMEOUT, format!("{control}:500"));
+                work.test_env(
+                    hooks::SESSION_CONTROL_TIMEOUT,
+                    format!("{control}:500,session-exit:5000"),
+                );
             }
             let mut script = work.script(steps, "manual", resume);
             script["session"]["before"] = json!([{"hold_lock":"provider-live"}]);
@@ -2065,7 +2091,10 @@ fn claude_inventory_keeps_interactive_when_restricted_discovery_times_out() {
     let entry = &result["providers"][1];
     assert_eq!(entry["compatible"], false);
     assert_eq!(entry["error"]["code"], "timeout");
-    assert_eq!(entry["features"], json!(super::INTERACTIVE_FEATURES));
+    assert_eq!(
+        entry["features"],
+        super::expected_inventory_features("claude", false, super::INTERACTIVE_FEATURES)
+    );
     assert!(core.wait_exit(GIVE_UP).unwrap().success());
     let probes = observations(&interactive.join("records.jsonl")).unwrap();
     assert_eq!(

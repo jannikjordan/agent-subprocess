@@ -1,0 +1,15 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "A report whose integer field holds a boolean is a frame error: core_error.",
+  "scope": "public",
+  "operation": "run",
+  "requires": ["reports"],
+  "request": {"provider": "claude", "prompt": {"text": "Report the synthetic milestone."}, "reports": {"reports": [{"name": "checks_finished", "fields": {"passed": "boolean", "count": "integer"}}]}},
+  "core": {"scenario": {"stdin": "on_demand", "steps": [
+    {"emit": {"type": "hello", "protocol": 1, "core_version": "0.6.0", "features": ["reports"]}},
+    {"read_stdin": {"lines": 1}},
+    {"emit": {"type": "event", "run_id": "{run_id}", "provider": "claude", "sequence": 1, "kind": "report", "report": {"name": "checks_finished", "fields": {"passed": true, "count": true}}}},
+    {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "claude", "status": "succeeded", "text": "Done.", "error": null}}}
+  ]}},
+  "expect": {"result": {"status": "failed", "error": {"code": "core_error"}, "text": null}, "events": {"kinds": ["finished"]}}
+}

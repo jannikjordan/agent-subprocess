@@ -1,6 +1,9 @@
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal
 
 MAX_PROMPT_BYTES = 1_048_576
@@ -13,8 +16,16 @@ Permission = Literal["prompt_only", "workspace_read"]
 SessionMode = Literal["ephemeral", "persistent"]
 RunStatus = Literal["succeeded", "failed", "timed_out", "cancelled"]
 EventKind = Literal[
-    "started", "activity", "answer_delta", "answer_snapshot", "finished"
+    "started", "activity", "answer_delta", "answer_snapshot", "report", "finished"
 ]
+ReportFieldType = Literal["string", "number", "integer", "boolean"]
+
+
+def _restore_slots(instance: object, state: list[object]) -> None:
+    """Use current defaults for trailing slots missing from an older pickle."""
+    for index, definition in enumerate(fields(instance)):
+        value = state[index] if index < len(state) else definition.default
+        object.__setattr__(instance, definition.name, value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +50,76 @@ class Prompt:
         if len(content) > MAX_PROMPT_BYTES:
             raise ValueError("The prompt exceeds the 1 MiB limit.")
         return cls(content.decode("utf-8"))
+
+
+@dataclass(frozen=True, slots=True)
+class ReportType:
+    """One milestone the provider may report: its name and typed fields.
+
+    The fields mapping is copied once, so the request cannot change after
+    construction. The core checks names, counts and types.
+    """
+
+    name: str
+    fields: Mapping[str, ReportFieldType]
+
+    def __post_init__(self) -> None:
+        _freeze_fields(self)
+
+    def __reduce__(self):
+        return _reduce_fields(self)
+
+    def __hash__(self) -> int:
+        return _hash_fields(self)
+
+
+@dataclass(frozen=True, slots=True)
+class ReportSpec:
+    """The milestone types a run may report, 1 to 16 of them."""
+
+    reports: tuple[ReportType, ...]
+
+    def __post_init__(self) -> None:
+        if isinstance(self.reports, Sequence) and not isinstance(self.reports, str):
+            object.__setattr__(self, "reports", tuple(self.reports))
+
+
+@dataclass(frozen=True, slots=True)
+class TaskReport:
+    """A provisional milestone the model claimed in its answer.
+
+    It is display data, not proof: a model can repeat, omit or invent one.
+    Integral numbers are `int`, fractions `Decimal`.
+    """
+
+    name: str
+    fields: Mapping[str, str | int | Decimal | bool] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        _freeze_fields(self)
+
+    def __reduce__(self):
+        return _reduce_fields(self)
+
+    def __hash__(self) -> int:
+        return _hash_fields(self)
+
+
+def _freeze_fields(item: "ReportType | TaskReport") -> None:
+    """Copy a fields mapping once into a read-only view."""
+    if isinstance(item.fields, Mapping):
+        object.__setattr__(item, "fields", MappingProxyType(dict(item.fields)))
+
+
+def _hash_fields(item: "ReportType | TaskReport") -> int:
+    # Field values are hashable scalars, so equal reports can be deduplicated.
+    return hash((type(item), item.name, frozenset(item.fields.items())))
+
+
+def _reduce_fields(item: "ReportType | TaskReport"):
+    # A mappingproxy cannot be pickled; rebuild from a plain copy instead.
+    fields = dict(item.fields) if isinstance(item.fields, Mapping) else item.fields
+    return type(item), (item.name, fields)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,12 +150,23 @@ class RunRequest(_ModelSelection, _RunInput):
     `native_session_id` names it. `resume_session_id` continues such a
     session and needs `persistent`. Resume only an ID your application
     stored for the same provider, account and workspace.
+    Pass `output_schema` to request a final object validated against a
+    supported JSON Schema, or `reports` to receive typed milestone events.
+    Use `answer_deltas=True` to require verified native live text.
+    An excluded schema, report or delta selection raises `RunSettingError` when the operation
+    starts, before a handle or event exists. Catch around `client.run`,
+    `client.start` context entry or direct `Session` construction.
     """
 
     permissions: Permission = "prompt_only"
     deadline_seconds: float = 120
     session: SessionMode = "ephemeral"
     resume_session_id: str | None = field(default=None, repr=False)
+    output_schema: Mapping[str, object] | None = field(default=None, repr=False)
+    reports: ReportSpec | None = field(default=None, repr=False)
+    answer_deltas: bool = False
+
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -95,12 +187,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     acknowledge_unrestricted: bool = False
     session: SessionMode = "persistent"
 
-    def __setstate__(self, state: list[object]) -> None:
-        """Restore the persistent retention used by requests pickled in 0.5.0."""
-        for request_field, value in zip(fields(self), state):
-            object.__setattr__(self, request_field.name, value)
-        if not hasattr(self, "session"):
-            object.__setattr__(self, "session", "persistent")
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +198,28 @@ class RunError:
     message: str
 
 
+class RunSettingError(ValueError):
+    """A requested run setting is unavailable."""
+
+    def __init__(self, code: str, message: str):
+        """Store the stable code and safe explanation for the selection."""
+        super().__init__(message)
+        self._code = code
+
+    def __reduce__(self):
+        return type(self), (self.code, self.message)
+
+    @property
+    def code(self) -> str:
+        """Return the stable run error code."""
+        return self._code
+
+    @property
+    def message(self) -> str:
+        """Return the safe explanation for the request selection."""
+        return str(self)
+
+
 @dataclass(frozen=True, slots=True)
 class RateLimitWindow:
     """A provider-reported percentage and next reset for one quota window."""
@@ -119,6 +228,18 @@ class RateLimitWindow:
     used_percent: float
     resets_at: datetime | None
     window_minutes: int
+
+
+@dataclass(frozen=True, slots=True)
+class FeatureStatus:
+    """Static eligibility for one run feature, independent of installed CLI checks."""
+
+    name: str
+    available: bool
+    code: str | None = None
+    message: str | None = None
+    minimum_version: str | None = None
+    deferred_checks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,10 +257,42 @@ class ProviderInfo:
     error: RunError | None = None
     features: tuple[str, ...] = ()
 
+    def feature_status(
+        self, *, permissions: Permission = "prompt_only", session: SessionMode = "ephemeral",
+        resume: bool = False, selected: tuple[str, ...] = (),
+    ) -> tuple[FeatureStatus, ...]:
+        """Check schema, report and delta eligibility from packaged rules, without launching a process.
+
+        Each feature is checked together with `selected`. Availability describes
+        this build's static rules, not installation, authentication or runtime
+        success. Those checks remain deferred to the core when the run starts.
+        """
+        from ._run_rules import FEATURES, RunMode, host_os, refusal, selection
+
+        if type(resume) is not bool:
+            raise ValueError("resume must be a boolean.")
+        failed = selection(permissions, session, "00000000-0000-0000-0000-000000000000" if resume else None)
+        if failed:
+            raise ValueError(failed[1])
+        if type(selected) is not tuple or any(type(name) is not str or name not in FEATURES for name in selected):
+            raise ValueError("selected must be a tuple of registered run feature names.")
+        checks = []
+        for name in FEATURES:
+            mode = RunMode(self.provider, host_os(), permissions, "resume" if resume else session, (*selected, name))
+            failed = refusal(mode)
+            message = failed[1] if failed else None
+            deferred = () if failed else ("installation", "capabilities", "account", "workspace", "runtime")
+            if not failed and self.provider == "codex" and name == "reports":
+                deferred += ("developer_instructions",)
+                message = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch."
+            checks.append(FeatureStatus(name, failed is None, failed[0] if failed else None, message,
+                                        deferred_checks=deferred))
+        return tuple(checks)
+
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
-    """The authoritative terminal outcome of a run."""
+    """The terminal outcome, with a structured object after opted-in success."""
 
     run_id: str
     provider: Provider
@@ -149,6 +302,9 @@ class RunResult:
     native_session_id: str | None = field(default=None, repr=False)
     actual_model: str | None = None
     usage: dict[str, int] | None = None
+    structured_output: dict[str, object] | None = field(default=None, repr=False)
+
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,3 +318,6 @@ class RunEvent:
     text: str | None = field(default=None, repr=False)
     activity: str | None = None
     result: RunResult | None = None
+    report: TaskReport | None = field(default=None, repr=False)
+
+    __setstate__ = _restore_slots

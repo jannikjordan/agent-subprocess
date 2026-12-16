@@ -14,11 +14,92 @@ Import the public types from `agent_subprocess`. See the
 | `prompt` | One starting prompt, up to 1 MiB encoded as UTF-8. `Prompt.text(...)` carries text. `Prompt.from_file(...)` loads a regular UTF-8 file using the application's access before starting a provider process. |
 | `session` | `ephemeral` (the default) keeps no provider session. `persistent` lets the CLI store the session so a later run can continue it; see [sessions](#sessions). Any other value is `invalid_request`. |
 | `resume_session_id` | The `native_session_id` of an earlier persistent run to continue. It needs `session="persistent"` and a lowercase canonical UUID, otherwise `invalid_request` before any provider starts. Hidden from `repr`. |
+| `output_schema` | Optional mapping for a validated final object. See [structured output](#structured-output). |
+| `answer_deltas` | Boolean, default `False`. Set `True` to require verified native live text. See [answer deltas](#answer-deltas). |
+| `reports` | Optional `ReportSpec` of `ReportType` milestones. See [task reports](#task-reports). |
 | `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Terminal completion follows cleanup. |
 
 Pass an instruction like `Read task.md and follow its instructions.` as text
 when the provider should open the file itself. The application approves the
 workspace and the requested permission profile independently of prompt text.
+
+## Structured output
+
+Set `RunRequest.output_schema` on a verified route. The SDK snapshots
+the mapping once when preparing the operation. Successful runs return
+`RunResult.structured_output` as a dict. Numbers are Python `int` for
+integral values and `decimal.Decimal` for fractions. Schemas accept finite
+`float` values via their shortest decimal spelling, as well as `int`
+and `Decimal` within the wire limits. Request and result reprs omit both
+payloads. [Schema subset and numeric limits](protocol.md#structured-output)
+
+The result has `structured_output=None` when the run fails or the caller
+omits the schema. A supported request that lacks a conforming final
+object fails with `output_invalid`. A core that lacks the wire feature
+fails with `core_error` before the SDK sends the request.
+
+For schema, report and explicit delta requests, Python checks the selection before creating a handle or
+starting the core. Catch `RunSettingError(ValueError)` around
+`await client.run(request)`, entry to `async with client.start(request)`,
+or direct `Session(request, executable)` construction. Building `RunRequest`
+alone does no work. The exception has read-only `code` and `message`, with
+`str(error) == error.message`. A valid excluded selection uses
+`unsupported_setting`; invalid selector domains and retention pairs use
+`invalid_request`. Messages name the feature, the reason and complete
+replacement settings. A missing evidence cell explicitly names the required
+build and worker, so changing a local flag alone may not enable it.
+
+Preflight reads feature presence before visiting either payload, even when
+a malformed schema or report spec would fail conversion. It checks the
+deadline and selector domains first. It emits no event and leaves no handle
+to clean up. Once a handle exists, discovery, compatibility and runtime
+failures remain failed results with one terminal event. `Session.wait()`
+returns that result. Bare legacy requests retain their existing result path.
+[Provider availability](providers.md#structured-output)
+
+## Task reports
+
+Set `RunRequest.reports=ReportSpec((ReportType("checks_finished",
+{"passed": "boolean"}),))` to receive `report` events whose `report` is a
+`TaskReport(name, fields)`. Field values are `str`, `bool`, `int` for
+integral numbers or `decimal.Decimal` for fractions. The types snapshot
+their input when constructed. Request, event and report reprs omit the
+payloads. Each report is a claim by the model, so display it as
+unverified and never act on it without your own check. Reports drop with
+other live events when a queue overflows; the result stays
+authoritative. Excluded selections raise `RunSettingError` at operation
+entry as described above. Only fresh ephemeral `prompt_only` Codex
+runs on macOS, Linux x64 and Windows 11 are verified.
+Claude Code task reports do not work and remain refused on every route
+([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
+[Provider evidence](providers.md#task-reports) and
+[inventory exception](providers.md#list-providers-and-usage).
+[Wire rules](protocol.md#task-reports)
+
+## Answer deltas
+
+`RunRequest.answer_deltas=True` requests native live answer text on a verified
+route. It does not choose a different transport or generate chunks from a
+completed snapshot. Short answers may arrive in one delta. Set at most one
+of `output_schema`, `reports` and `answer_deltas=True` in a run.
+
+Claude D is verified for the routes listed in
+[provider evidence](providers.md#answer-deltas); other Claude D routes raise
+`RunSettingError` with the unverified route and required build. Clean Codex D
+raises it for both permission profiles and every retention mode: isolated
+exec sends snapshots, and Codex CLI 0.177.4 App Server lacks the isolation
+switches. Its remedy names the future `run_user_cli_answer_deltas`
+capability and workspace consent parameters. Configured runs remain
+unavailable in this API. Do not retry with those parameters automatically.
+[Provider evidence](providers.md#answer-deltas)
+
+`False` preserves default streaming and is omitted on the wire. Claude
+continues to emit native `answer_delta` events by default, including during
+schema or report runs when available. Codex retains its snapshots. A true
+selector needs `answer_deltas` in the core's hello; an eligible request to
+an older core fails with `core_error` before the SDK writes any request.
+The bit describes wire vocabulary and does not establish a provider's live
+support. [Negotiation](protocol.md#versioning)
 
 ## Sessions
 
@@ -66,13 +147,19 @@ effort as you would for a run. Check `ProviderInfo.features` for
 Codex CLI installations. A disabled provider or an older core without
 interactive support returns `unsupported_setting` before CLI launch.
 
-Interactive sessions are persistent by default. In 0.5.1, select
+Interactive sessions are persistent by default. Since 0.5.1, select
 `SessionRequest(session="ephemeral", ...)` to keep the conversation out
 of native session history. An older core without this option refuses the
-request before launching a provider. The core supports ephemeral sessions
-with Claude Code 2.1.346 and Codex CLI 0.177.4 and refuses other CLI
-versions with `unsupported_setting`. An ephemeral request with
-`resume_session_id` or `title` fails with `invalid_request`. During the chat,
+request before launching a provider. Ephemeral sessions require Claude Code
+2.1.346 or newer, or Codex CLI 0.177.4 or newer. The core returns
+`unsupported_setting` if the version is older or the banner is invalid.
+The banner must be exactly `X.Y.Z (Claude Code)` or `codex-cli X.Y.Z`,
+with an optional final LF or CRLF. Each component is a decimal unsigned
+32-bit integer without leading zeros. Suffixes, surrounding whitespace
+and extra lines make the banner invalid.
+
+An ephemeral request with `resume_session_id` or `title` fails with
+`invalid_request`. During the chat,
 `set_title()` and `set_approval_mode()` return a rejected command result
 with `unsupported_operation`. Codex verifies any requested effort before
 accepting a turn in an ephemeral session.
@@ -285,8 +372,9 @@ policy above](#sessions).
 The library allows one writer per provider session ID and store for an OS
 user. It checks for a native Claude writer at resume when `claude agents`
 is available. A native writer started later can still overlap, so close
-one app before opening the other. Native Claude terminal handoff is not
-verified live.
+one app before opening the other. Claude terminal handoff passed in both
+directions with a workspace already trusted in the terminal UI.
+[Verified configuration and steps](verification.md#claude-code-terminal-handoff)
 
 ## Run and cancellation
 
@@ -302,8 +390,7 @@ verified live.
   `executables` mapping selects a trusted absolute path or a tuple with the
   absolute executable path followed by fixed launcher arguments. Choose
   executables in deployment configuration. A directly built
-  `Session(request, executable)` also accepts a relative program, which
-  resolves against the host's working directory when the session is built. Windows uses native `.exe`
+  `Session(request, executable)` also accepts a relative program. Windows uses native `.exe`
   launchers and the default Proactor event loop. Each run checks that the
   CLI declares the options it needs and the subscription sign-in before
   sending the prompt. See
@@ -313,14 +400,32 @@ verified live.
   `session.events()` for one async event iterator, `await session.wait()` for
   the result and `await session.cancel()` to request cancellation. Events
   and `wait()` refer to the same run. A directly built `Session` resolves
-  a relative program against the working directory in effect when its
-  operation is prepared, on the session's first loop step. Leaving the
-  context requests cleanup
+  a relative program against the host's working directory. The SDK captures
+  it with one synchronous `os.getcwd()` call on the session's first loop
+  step, before another loop turn can change it. The owner thread resolves
+  paths, converts request path objects, checks the executable and creates
+  the core process. Leaving the context requests cleanup
   of a still-active run. Expected startup failures yield a session with a
   failed result and a `finished` event. A request the wire cannot carry
   (an invalid deadline, prompt text or run ID, an unknown provider, a
   permission profile that is not text) settles that way before the core
   starts, so no process is launched for it.
+  A request rejection recorded by the owner before the watchdog expires
+  takes priority over expiry.
+- Startup guarantees bounded caller waiting, finite SDK-controlled startup
+  waits and retries, and eventual owner termination once external
+  operations return and the OS permits cleanup. Alongside the working
+  directory snapshot, the event loop makes short synchronous calls to
+  start the owner thread and attach pipes through asyncio. On POSIX,
+  attachment includes inspecting the descriptors and setting them to
+  nonblocking mode. A caller's `__fspath__()` or process creation can occupy
+  the owner thread indefinitely. The owner keeps supervising a child even
+  when cleanup outlasts the watchdog. If a kill is refused and stdin fails
+  to close, a child waiting for EOF can stay alive. The owner retries
+  once if it still owns an open stdin. On Windows, a failed close can leave
+  a child-side pipe descriptor open and prevent EOF. If a paused loop has
+  begun registering a pipe, the owner leaves that handle with the loop
+  until it resumes or closes.
 - A valid `finished` from the core settles the run at once, even while the
   core is still exiting; the SDK reaps it in the background under the
   watchdog below. When the event loop shuts down first (`asyncio.run`
@@ -342,6 +447,14 @@ verified live.
 - Use an application-owned run ID to route events and cancellation. The
   library supplies its own run ID for correlation. The native session ID has
   meaning only to its provider.
+- For Windows probes and one-shot runs, a pending named-pipe read can be
+  awaiting an IOCP completion with data already in flight. After CLI exit and
+  after requesting job termination, the core waits for output EOF, cancellation
+  or the operation deadline. Session preflight probes use the session startup
+  deadline. An idle grace period cannot prove that these pipes have no unread
+  output. A pipe that never completes its read reaches the deadline rather
+  than a grace timeout. Established interactive sessions use separate close
+  and stderr-drain bounds.
 - The core continually drains provider stdout and stderr, and the SDK
   drains the core. A client waiting
   without reading events can still finish. If the queue fills at 128 pending
@@ -373,6 +486,11 @@ verified live.
   refuses the kill, cleanup then stays with the core and is not awaited:
   the SDK closes its pipes to the core, drops the operation's state and
   leaves the process to its owner thread, which outlives the event loop.
+- During startup, cancellation waits for the owner to confirm that no child
+  was created or that it was reaped. If startup exceeds the watchdog, the
+  SDK settles and releases the operation. The owner still kills and reaps
+  any child whose process creation or pipe attachment outlasts the watchdog,
+  even if the loop has stopped.
 
 ## Provider inventory
 
@@ -380,8 +498,24 @@ Use `await client.list_providers(include_usage=False, deadline_seconds=15)` to
 inspect availability without a prompt. The result contains `ProviderInfo`
 entries for both providers, including missing or incompatible CLIs. Inspect
 `auth_status` and `error` to decide what the user should do next. Ask for
-usage explicitly to get `RateLimitWindow` entries where reported. See
+usage explicitly to get `RateLimitWindow` entries where reported. The
+`output_schema` feature describes the selected executable's verified
+fresh ephemeral `prompt_only` run. See
 [provider inventory](providers.md#list-providers-and-usage).
+
+`info.feature_status(permissions="prompt_only", session="ephemeral",
+resume=False, selected=())` returns an immutable tuple of `FeatureStatus`
+records for `output_schema`, `reports` and `answer_deltas`, in that order.
+Each record has `name`, `available`, `code`, `message`, `minimum_version` and
+`deferred_checks`. Each query checks one feature with any `selected` features
+against the same packaged rules as preflight. It starts no process.
+Availability describes static eligibility in this build. Installation,
+capability, account, workspace and runtime checks remain deferred to the core.
+This projection does not use or change the inventory's flat positive
+`features` tuple and cannot authorize a run. Codex reports defer the
+`developer_instructions` check until launch. Interactive discovery and future
+run options are outside this projection.
+
 
 ## Events and results
 
@@ -412,6 +546,20 @@ Expected codes include `cli_missing`, `invalid_request`,
 sessions only, `session_not_found` and `session_busy`. `core_error`
 covers a missing core, a protocol failure, a missed watchdog, or a store
 resolution or writer claim setup failure.
+
+On Linux, claims use `<account-home>/.agent-subprocess/claims` from the OS
+account database, independently of `HOME` and XDG variables. Ancestry from `/`
+must be root/account-owned without group/world write access (including ACL
+masks); claim directories and empty files must be account-owned 0700 and 0600.
+Unsafe paths fail with `core_error` and are never repaired automatically.
+Stop library operations before repairing ownership, modes or symlinks.
+For upgrade or rollback across the old Linux layout used by 0.5.0 and 0.5.1,
+stop every library operation for the account, including fresh interactive
+sessions, and switch all callers together. Empty locks need no transfer;
+provider stores and native IDs remain usable. NFS homes require trusted
+administration and working `flock`; cross-host coordination is not guaranteed.
+[Writer claim guarantees and recovery](protocol.md#session-writer-claims)
+
 Provider
 completion and a usable result are both required for success. Missing or
 malformed terminal output produces a protocol failure when no recognized

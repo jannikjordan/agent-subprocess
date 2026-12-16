@@ -26,6 +26,7 @@ mod claims;
 mod compat;
 pub mod discovery;
 mod evidence;
+mod exact_json;
 mod failure;
 #[cfg(debug_assertions)]
 pub mod hooks;
@@ -37,6 +38,15 @@ pub mod platform;
 mod process;
 mod protocol;
 pub mod providers;
+mod reports;
+mod run_rules;
+#[cfg(test)]
+#[path = "lib/run_schema_tests.rs"]
+mod run_schema_tests;
+#[cfg(test)]
+#[path = "hooks/run_test.rs"]
+mod run_test_hooks;
+mod schema_subset;
 mod session;
 mod time;
 mod user_cli;
@@ -83,7 +93,9 @@ fn start_stdio(
     }))
 }
 
-async fn serve<F: FnOnce()>(
+// Tests inject typed frames and a writer here so they use the same dispatch,
+// stop handling and settlement as stdio.
+pub(crate) async fn serve<F: FnOnce()>(
     start_io: impl FnOnce(
         Arc<Mutex<Option<RunIdentity>>>,
         mpsc::Sender<Inbound>,
@@ -144,6 +156,7 @@ async fn dispatch(
             });
             let deadline = operation::deadline_after(request.deadline_seconds, start);
             let outcome = operation::run(request, writer, &stop, deadline).await;
+            // The run still owns resources the provider may be reading.
             process::settle_orphans().await;
             writer.finish_run(outcome.finish(&stop));
         }
@@ -152,8 +165,16 @@ async fn dispatch(
             process::settle_orphans().await;
             writer.finish_inventory(operation::finish_inventory(entries, &stop));
         }
-        Inbound::InvalidRun { run_id, provider } => {
-            let failure = failure::Failure::new("invalid_request", "The request frame is invalid.");
+        Inbound::InvalidRun {
+            run_id,
+            provider,
+            scoped,
+        } => {
+            let failure = if scoped {
+                failure::Failure::invalid_frame()
+            } else {
+                failure::Failure::new("invalid_request", "The request frame is invalid.")
+            };
             writer.finish_run(protocol::failed_result(&run_id, provider, &failure));
         }
         Inbound::InvalidInventory => writer.finish_inventory(operation::invalid_inventory()),

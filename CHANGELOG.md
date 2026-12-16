@@ -1,5 +1,105 @@
 # Changelog
 
+## 0.6.0
+
+### Upgrade: catch entry errors and coordinate Linux callers
+
+Consuming projects should catch `RunSettingError` at operation entry for
+schema, report and explicit delta requests. Linux upgrades must stop all
+library operations and switch callers together for the new writer-claim
+location. See the entries below for supported routes and migration details.
+
+### Added
+
+- Add `RunRequest.answer_deltas=False` and the `answer_deltas` wire feature.
+  Explicit live deltas work for Claude on macOS (`prompt_only` and
+  `workspace_read`, fresh, persistent and resume), Linux and Windows
+  (`prompt_only`, fresh, persistent and resume); other routes raise
+  `RunSettingError`. Clean Codex exec supplies snapshots, so explicit Codex
+  delta requests are always refused. `ProviderInfo.feature_status()` covers
+  deltas and combinations with schemas or reports. Default Claude streaming keeps its
+  native text deltas.
+- Enable live-verified Linux x64 and Windows 11 routes: structured output
+  for Claude and Codex and task reports for Codex, each fresh ephemeral
+  `prompt_only`.
+
+- Add `ProviderInfo.feature_status()` and immutable `FeatureStatus` records
+  for static schema, report and delta eligibility by run mode.
+  The projection uses the same rules as preflight without starting a process.
+- Refuse excluded schema, report or delta selections with `RunSettingError`
+  at operation entry,
+  before payload conversion, a handle or any core launch. Catch around
+  `client.run`, `client.start` context entry or direct `Session` construction.
+  Runtime refusals remain results returned by `wait()`.
+
+- Add `RunRequest.output_schema` and `RunResult.structured_output` for
+  fresh ephemeral `prompt_only` runs on macOS, verified with Claude Code
+  2.1.347 and codex-cli 0.177.4. Invalid final objects report
+  `output_invalid`. Python raises `RunSettingError` on a refused schema setting.
+- Add `RunRequest.reports` with `ReportSpec` and `ReportType`, and typed
+  `report` events carrying a `TaskReport`, for fresh ephemeral
+  `prompt_only` Codex runs on macOS, verified with codex-cli 0.177.4.
+  Claude Code task reports do not work and remain refused on every route
+  ([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
+  Other report requests raise `RunSettingError` before any CLI starts.
+
+- Verify persistent Claude Code handoff from Python to the native terminal
+  UI and back, keeping the same native session ID without a fork. The
+  workspace must already be trusted in the terminal UI.
+  [Handoff evidence](docs/verification.md#claude-code-terminal-handoff)
+
+- The `analysis_job` and `stream_run` examples now refuse schema-valid
+  results the application did not authorize, show task reports as
+  unverified without acting on them, and use `answer_deltas`,
+  `RunSettingError` and `ProviderInfo.feature_status()`.
+
+### Fixed
+
+- Retry failed Windows job termination while draining pending pipe reads.
+  Contained writers are stopped when termination becomes available again,
+  so completed results and missing-terminal errors need not wait for the
+  operation deadline after a temporary cleanup failure.
+
+- On Windows, keep draining CLI output while an IOCP read completion is pending.
+  A pending read no longer starts the cleanup idle timer and discards buffered
+  help or account status under load. EOF, cancellation or the operation deadline
+  ends the drain. An external writer can therefore delay delivery until the
+  deadline. Probes requiring complete output and runs missing a terminal result
+  report `timeout` instead of an early open-stream `protocol_error`; a terminal
+  result completed in time can still stand.
+
+- Keep valid CLIs in discovery on slow hosts by restarting the post-exit
+  drain grace on output consumption and starting it only after unfinished
+  readers have observed no available output after exit. On Unix, silent external
+  pipe holders still get the bounded open-stream error.
+
+- Move Linux writer claims to `<account-home>/.agent-subprocess/claims` so
+  persistent resume works with untouched 0775 `.local/state` ancestors.
+  The OS account database selects the home, ignoring `HOME` and XDG overrides.
+  Ownership, symlink, ancestry and ACL-mask checks remain enforced, with 0700
+  claim directories and empty 0600 files. Unsafe paths return `core_error`;
+  stop operations before repairing them. Upgrade or rollback from the old
+  layout (0.5.0 and 0.5.1) requires stopping all library operations for the
+  account, including fresh interactive sessions, and switching all callers
+  together. Empty locks need no transfer; native IDs and provider stores are
+  unchanged. NFS homes assume trusted administration and working `flock`,
+  without a cross-host guarantee.
+
+- Reject repeated recognized run fields before selector and mode validation,
+  including a failed numeric decode followed by a valid replacement.
+
+- Preserve run selector errors for out-of-range JSON numbers before any CLI starts.
+
+- Accept newer stable CLI releases for ephemeral interactive sessions.
+  The minimums are Claude Code 2.1.346 and Codex CLI 0.177.4.
+- Keep the Python asyncio loop responsive while the SDK prepares a request,
+  checks the core executable and starts the core process. The process owner
+  cleans up a late launch even after startup exceeds the watchdog.
+- Fix intermittent rejection of interactive follow-up messages sent
+  immediately after `turn_finished`.
+- Give interactive providers the remaining grace period to exit after stdin
+  closes on explicit or idle session close.
+
 ## 0.5.1
 
 ### Release scope
@@ -26,9 +126,9 @@
   (`start --elevated`), `scripts/live-elevated` (with `--dry-run` for fake
   CLIs) and `scripts/live-claude-probe` for Claude Code sandbox diagnostics.
   See each script's `--help` and [verification](docs/verification.md).
-- Allow ephemeral interactive sessions in the Python SDK with
-  `SessionRequest(session="ephemeral")` on Claude Code 2.1.346 and Codex CLI
-  0.177.4.
+- Add ephemeral interactive sessions in the Python SDK with
+  `SessionRequest(session="ephemeral")`. Verified on Claude Code 2.1.346
+  and Codex CLI 0.177.4.
 
 ### Changed
 

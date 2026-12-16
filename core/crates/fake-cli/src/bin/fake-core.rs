@@ -86,7 +86,7 @@ const FLOOD_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_FLOOD_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_HOLD_MS: u64 = 600_000;
 /// Step keys that write to stdout; each is announced by a `write` record.
-const STDOUT_STEPS: [&str; 4] = ["emit", "stdout", "stdout_hex", "flood"];
+const STDOUT_STEPS: [&str; 5] = ["emit", "emit_raw", "stdout", "stdout_hex", "flood"];
 /// Step keys that need the stdin reader to exist.
 const STDIN_STEPS: [&str; 1] = ["read_stdin"];
 fn main() {
@@ -313,7 +313,7 @@ impl Shared {
     fn read_loop(&self) -> Result<(), String> {
         let mut input: Option<File> = None;
         let mut buffer = [0u8; READ_CHUNK];
-        while let Some(limit) = self.begin_read() {
+        while let Some((limit, line)) = self.begin_read() {
             let readiness = (self.stdin.wait)(READ_POLL_MS)
                 .map_err(|error| format!("wait for stdin: {error}"))?;
             if readiness == Readiness::Unsupported {
@@ -330,7 +330,7 @@ impl Shared {
                         (self.stdin.open)().map_err(|error| format!("open stdin: {error}"))?,
                     ),
                 };
-                match input.read(&mut buffer[..limit]) {
+                match self.read_chunk(input, &mut buffer[..limit], line) {
                     Ok(0) => {
                         self.record("eof", Value::Null)?;
                         lock(&self.reader).eof = true;
@@ -360,8 +360,29 @@ impl Shared {
         Ok(())
     }
 
+    /// Batch a line's observations without taking any bytes beyond its LF.
+    /// Poll between bytes so a partial line cannot block shutdown or a checkpoint.
+    fn read_chunk(&self, input: &mut File, buffer: &mut [u8], line: bool) -> io::Result<usize> {
+        if !line {
+            return input.read(buffer);
+        }
+        let mut count = 0;
+        while count < buffer.len() {
+            match input.read(&mut buffer[count..count + 1]) {
+                Ok(0) => break,
+                Ok(_) => count += 1,
+                Err(error) if count == 0 => return Err(error),
+                Err(_) => break,
+            }
+            if buffer[count - 1] == b'\n' || (self.stdin.wait)(0)? != Readiness::Ready {
+                break;
+            }
+        }
+        Ok(count)
+    }
+
     /// Wait for permission to read. `None` when the fake is shutting down.
-    fn begin_read(&self) -> Option<usize> {
+    fn begin_read(&self) -> Option<(usize, bool)> {
         let mut reader = lock(&self.reader);
         loop {
             if reader.closing {
@@ -380,10 +401,10 @@ impl Shared {
                     reader = self.changed.wait(reader).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                Allowance::Lines(_) => 1,
+                Allowance::Lines(_) => READ_CHUNK,
             };
             reader.busy = true;
-            return Some(limit);
+            return Some((limit, matches!(reader.allowance, Allowance::Lines(_))));
         }
     }
 

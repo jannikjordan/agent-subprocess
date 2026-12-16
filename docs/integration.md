@@ -3,8 +3,21 @@
 Run the [offline example](../examples/python/analysis_job/README.md) to see a
 complete request before connecting your own script, local web app or job
 worker. These examples use the [public Python API](session-contract.md).
-Follow the [personal-use scope](../README.md#personal-use) for
+Follow the [personal-use scope](#personal-use) for
 subscription-backed runs.
+
+## Personal use
+
+The subscription-backed integration is for personal, non-commercial
+automation. Sign in to the installed CLI with your own account and use its
+documented interfaces for one-shot runs or interactive chat. Keep customer
+data out of both. The providers' account terms prohibit sharing your
+subscription or credentials, including routing other people's requests
+through your account.
+[Codex CLI docs](https://learn.chatgpt.com/docs/non-interactive-mode) ·
+[Claude Code CLI docs](https://code.claude.com/docs/en/headless) ·
+[OpenAI terms](https://openai.com/policies/eu-terms-of-use/) ·
+[Anthropic terms](https://www.anthropic.com/legal/consumer-terms)
 
 ## Set up the worker
 
@@ -71,6 +84,22 @@ Set `session="persistent"` in `RunRequest` to let the provider save the
 conversation. To continue it, pass the saved `native_session_id` as
 `resume_session_id` on a new persistent request. Follow the
 [resume authorization rules](session-contract.md#sessions).
+
+## Structured results and task reports
+
+Use `RunRequest.output_schema` for a final object validated by the core,
+and check `result.structured_output` after success. Apply application
+validation and authorization before acting on that object. Use
+`RunRequest.reports` for model-reported milestones, which remain unverified
+claims. Claude task reports do not work and are refused on every route;
+Codex supports only the verified fresh ephemeral `prompt_only` routes.
+
+Catch `RunSettingError` around operation entry for schema, report and
+explicit delta requests. Check `ProviderInfo.feature_status()` before
+offering a selection, including feature combinations. See the
+[structured output](session-contract.md#structured-output),
+[task reports](session-contract.md#task-reports) and
+[answer delta](session-contract.md#answer-deltas) contracts for limits.
 
 ## Stream an assistant response
 
@@ -212,10 +241,10 @@ process, expiring outstanding approval IDs and process-scoped grants.
 ### Resume and hand off
 
 Interactive chats are persistent by default. To keep a chat out of native
-session history on Claude Code 2.1.346 or Codex CLI 0.177.4, pass
-`session="ephemeral"` in `SessionRequest`. Choose the approval mode at
-open. Ephemeral chat cannot resume, set a title or change approval modes.
-The app manages its own transcript in either case.
+session history, pass `session="ephemeral"` in `SessionRequest` with a
+[supported CLI version](session-contract.md#interactive-sessions). Choose
+the approval mode at open. Ephemeral chat cannot resume, set a title or
+change approval modes. The app manages its own transcript in either case.
 
 For a persistent chat, save the native UUID from
 `SessionState.native_session_id` alongside the provider, workspace, store
@@ -239,9 +268,22 @@ native ID until cleanup. On `session_busy`, close the other writer
 before retrying. Codex also enforces its native writer lock. Claude's
 check is advisory, so close the app session before opening it in the
 terminal and close the terminal session before reopening it in the app.
+
+Linux writer claims live at `<account-home>/.agent-subprocess/claims`, with
+0700 directories and empty 0600 files. The OS account database selects the home;
+`HOME` and XDG overrides do not move claims. Unsafe ownership, writable home
+ancestry or symlinks cause `core_error`; stop operations before repairing them.
+For upgrade or rollback from the old Linux layout (0.5.0 and 0.5.1), stop all
+library operations for the account, including fresh interactive sessions,
+then switch all callers together. No lock transfer is needed; native IDs and
+provider stores are unchanged. NFS homes require trusted administration and
+working `flock`, with no cross-host guarantee.
+[Claim validation and recovery](protocol.md#session-writer-claims)
+
 Use the native resume command with the ID to hand off a persistent session.
-Codex terminal handoff passed a live check on CLI 0.175.0. Claude Code
-terminal handoff still needs a live check.
+Close the current writer before opening the other app. For Claude, the
+workspace must already be trusted in the terminal UI.
+[Verified handoff configurations](verification.md#interactive-release-evidence)
 [Titles and handoff contract](session-contract.md#closing-titles-and-resume)
 
 ## Run from an existing job queue
@@ -250,8 +292,9 @@ terminal handoff still needs a live check.
   session. Map the job and attempt IDs to the library's run ID. Native IDs
   are optional diagnostic metadata.
 - Deliver events through the app's job stream and store the result after
-  checking its terminal status. For a machine-readable handoff, parse and
-  validate the answer in the app before taking an action.
+  checking its terminal status. For a machine-readable handoff, request
+  `output_schema` on a supported route, then authorize the validated object
+  in the app before taking an action.
 - Route cancellation to the worker that owns the live session.
   Base retry decisions on the error and any side effects of the previous
   attempt. On worker loss, use the queue's reconciliation and retry policy.

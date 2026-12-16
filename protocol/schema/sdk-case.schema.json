@@ -36,10 +36,22 @@
   },
   "allOf": [
     {
+      "if": {"required": ["request"], "properties": {"request": {"required": ["answer_deltas"], "properties": {"answer_deltas": {"const": true}}}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "answer_deltas"}}}}
+    },
+    {
       "if": {"properties": {"operation": {"const": "run"}}},
       "then": {
         "properties": {"request": {"$ref": "#/$defs/run_request"}, "expect": {"$ref": "#/$defs/run_expect"}}
       }
+    },
+    {
+      "if": {"properties": {"operation": {"const": "run"}, "request": {"required": ["output_schema_json"]}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "output_schema"}}}}
+    },
+    {
+      "if": {"properties": {"operation": {"const": "run"}, "request": {"required": ["reports"]}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "reports"}}}}
     },
     {
       "if": {"properties": {"operation": {"const": "list_providers"}}},
@@ -66,6 +78,15 @@
       "if": {"properties": {"scope": {"const": "transport"}}},
       "then": {
         "properties": {"expect": {"not": {"anyOf": [{"required": ["events"]}, {"required": ["truncation"]}]}}}
+      }
+    },
+    {
+      "if": {
+        "required": ["control"],
+        "properties": {"control": {"required": ["deadline_after_file"]}}
+      },
+      "then": {
+        "properties": {"scope": {"const": "transport"}, "core": {"required": ["scenario"]}}
       }
     },
     {
@@ -142,6 +163,7 @@
       "description": "What the runner does besides starting the operation.",
       "type": "object",
       "additionalProperties": false,
+      "not": {"required": ["deadline_after_started", "deadline_after_file"]},
       "properties": {
         "cancel": {
           "description": "The caller cancels at the start, or once the core created this file (relative to the scenario directory).",
@@ -185,6 +207,16 @@
             }
           }
         },
+        "deadline_after_file": {
+          "description": "The transport runner keeps the launch budget until the SDK attaches the core and the runner observes the named file relative to the scenario, then replaces the operation deadline. Mutually exclusive with deadline_after_started.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["file", "seconds"],
+          "properties": {
+            "file": {"type": "string", "minLength": 1},
+            "seconds": {"type": "number", "exclusiveMinimum": 0}
+          }
+        },
         "consume": {"$ref": "conformance-case.schema.json#/$defs/control/properties/consume"},
         "touch_on_sdk_write": {
           "description": "The runner creates a file when it observes the SDK's first write attempt. It is for the case that tests that attempt; delivery of a later frame is observed by fake-core itself (read_stdin lines).",
@@ -210,6 +242,7 @@
     "run_request": {
       "type": "object",
       "additionalProperties": false,
+      "not": {"required": ["output_schema_json", "opt_in"]},
       "required": ["provider", "prompt"],
       "properties": {
         "provider": {"$ref": "conformance-case.schema.json#/$defs/provider"},
@@ -243,6 +276,9 @@
         "deadline_seconds": {"description": "Defaults to 10.", "type": "number", "exclusiveMinimum": 0},
         "session": {"description": "RunRequest.session.", "enum": ["ephemeral", "persistent"]},
         "resume_session_id": {"description": "RunRequest.resume_session_id.", "type": "string"},
+        "output_schema_json": {"$ref": "conformance-case.schema.json#/$defs/output_schema_json"},
+        "answer_deltas": {"$ref": "run.schema.json#/properties/answer_deltas"},
+        "reports": {"$ref": "conformance-case.schema.json#/$defs/run_request/properties/reports"},
         "opt_in": {
           "description": "Opt-in request fields the request counts as carrying, through a test hook of the SDK's transport layer rather than real fields. A name that is no opt-in field stands for a feature of that name, so a case can test the hello.features gate with a synthetic feature. Transport cases only.",
           "type": "array",
@@ -251,7 +287,7 @@
         }
       }
     },
-    "error": {"$ref": "conformance-case.schema.json#/$defs/error_match"},
+    "error": {"$ref": "conformance-case.schema.json#/$defs/run_error_match"},
     "core_expect": {
       "description": "What fake-core recorded.",
       "type": "object",
@@ -282,6 +318,7 @@
         "status": {"$ref": "common.schema.json#/$defs/run_status"},
         "error": {"$ref": "#/$defs/error"},
         "text": {"$ref": "conformance-case.schema.json#/$defs/optional_string"},
+        "structured_output_json": {"$ref": "conformance-case.schema.json#/$defs/structured_output_json"},
         "text_repeat": {
           "description": "The expected text of a succeeded result as a repeated string, for an answer too large to write out. Excludes text.",
           "type": "object",
@@ -413,7 +450,14 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "fields"],
-      "properties": {"type": {"enum": ["run", "list_providers"]}, "fields": {"type": "object"}}
+      "dependentSchemas": {
+        "output_schema_json": {"properties": {"type": {"const": "run"}}}
+      },
+      "properties": {
+        "type": {"enum": ["run", "list_providers"]},
+        "fields": {"type": "object", "not": {"required": ["output_schema"]}},
+        "output_schema_json": {"$ref": "conformance-case.schema.json#/$defs/output_schema_json"}
+      }
     }
   }
 }

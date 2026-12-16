@@ -23,7 +23,7 @@ Losing the test (EOF) kills the launched cores, those still waiting for
 their answer included, and exits the worker at once.
 
 `spec` is a dict: `core` and `fake_core` (paths), `root`, `request`
-(provider, prompt, deadline_seconds), `scenario` (with `{run_id}`
+(a RunRequest), `scenario` (with `{run_id}`
 placeholders), `control` (cancel, consume), `fault` and, optionally,
 `hold_bound` (seconds, default HOLD_BOUND). `fault` is None or one of the
 harness's own regressions: "never_publish", "absorb_cancel" or
@@ -40,9 +40,12 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from functools import partial
+from unittest.mock import patch
 
+from _run_fixture_rules import fixture_preflight
 from _scenarios import wait_for_path, with_run_id, write_scenario
-from agent_subprocess import Client, Prompt, RunRequest, Session, _core
+from agent_subprocess import Client, Session, _core, _client
 
 CORE_OBSERVATIONS = "core.observations.jsonl"
 # How long a cancel case waits for the file the core creates first.
@@ -64,6 +67,8 @@ def serve(commands, reports, spec: dict) -> None:
 async def _serve(commands, reports, spec: dict) -> None:
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
+    launch_released = asyncio.Event()
+    launch_released.set()
     answers: queue.Queue[tuple[str, int]] = queue.Queue()
     hold_bound = spec.get("hold_bound", HOLD_BOUND)
     # Held while a core is spawned and while cores are killed, so a core is
@@ -92,8 +97,8 @@ async def _serve(commands, reports, spec: dict) -> None:
     spawn = _core._spawn_core
 
     def held_spawn(core):
-        # Called by the constructor of `launched[-1]`, which publishes the
-        # core only after this returns, so nothing reaps it meanwhile.
+        # The owner publishes the core only after this returns, so nothing
+        # reaps it while the test is opening its handle.
         process = launched[-1]
         with guard:
             popen, pipes = spawn(core)
@@ -114,11 +119,19 @@ async def _serve(commands, reports, spec: dict) -> None:
         raise RuntimeError(f"the test did not hold core {popen.pid}")
 
     class Launched(_core._CoreProcess):
-        def __init__(self, *args):
+        def start(self):
             self.spawned = None
             with guard:
                 launched.append(self)
-            super().__init__(*args)
+            launch_released.clear()
+            super().start()
+
+        def _prepare_and_spawn(self):
+            try:
+                return super()._prepare_and_spawn()
+            finally:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(launch_released.set)
 
     _core._spawn_core = held_spawn
     _core._CoreProcess = Launched
@@ -137,6 +150,8 @@ async def _serve(commands, reports, spec: dict) -> None:
         except BaseException:
             reports.send(("failed", traceback.format_exc()))
     await stopping
+    # Keep the worker alive until the test finishes taking ownership by PID.
+    await launch_released.wait()
     kill_launched()
     # A context exit awaits again after the first cancel, so cancel until
     # the task ends; one that absorbs every cancel is killed by the test.
@@ -223,21 +238,20 @@ async def _case(spec: dict):
     shutil.copy2(spec["fake_core"], binary)
     os.environ[_core.CORE_PATH_VARIABLE] = spec["core"]
     request = spec["request"]
-    executable = str(Path(spec["root"]) / f"missing-{request['provider']}")
-    client = Client(executables={request["provider"]: executable})
-    run_request = RunRequest(
-        request["provider"],
-        Path(spec["root"]),
-        Prompt.text(request["prompt"]),
-        deadline_seconds=request["deadline_seconds"],
-    )
-    async with client.start(run_request) as session:
-        # The core starts once the loop runs the session's task, so the
-        # scenario can still take the run ID the SDK just chose.
-        scenario = with_run_id(spec["scenario"], session.run_id)
-        write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
-        events = await _consume(session, spec)
-    return session.run_id, events, await session.wait()
+    executable = str(Path(spec["root"]) / f"missing-{request.provider}")
+    client = Client(executables={request.provider: executable})
+    # Fake-core cases test the SDK wire contract independently of live evidence.
+    with patch.object(_client, "preflight", partial(fixture_preflight, fake_core=True)):
+        async with client.start(request) as session:
+            # The core starts once the loop runs the session's task, so the
+            # scenario can still take the run ID the SDK just chose.
+            scenario = with_run_id(spec["scenario"], session.run_id)
+            write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, CORE_OBSERVATIONS)
+            events = await _consume(session, spec)
+    result = await session.wait()
+    if events[-1].result is not result:
+        raise AssertionError("The terminal event and waiter received different results.")
+    return session.run_id, events, result
 
 
 async def _consume(session, spec: dict) -> list:

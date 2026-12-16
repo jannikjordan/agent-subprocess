@@ -23,19 +23,30 @@ import tempfile
 import types
 import unittest
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
 import _binaries
 import _case_outcomes
-from _binaries import EXPECT_CORE, fake_cli, identity_problem, needs_debug_core, real_core
+from _binaries import EXPECT_CORE, fake_cli, fake_core, identity_problem, needs_debug_core, real_core
 from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, missing_features
+from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
+from _run_fixture_rules import HOOK_PREFIX, fixture_preflight
 from _process_fixture import lock_byte
-from _repository import CASES, CORE_FEATURES, RUNNER, SUPPORTED_FEATURES_FILE
-from _scenarios import install_fake, install_sidecar, read_observations
+from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
+from _scenarios import install_fake, install_sidecar, read_observations, scratch_directory, with_run_id, workspace_directory
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
-from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, SessionError, SessionFailure
+from agent_subprocess import (
+    Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
+    SessionError, SessionFailure,
+)
+from agent_subprocess import _client, _wire, _run_rules
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
+
+# The release smoke and this runner must classify the same wire-only cases.
+sys.path.insert(0, str(PACKAGE_SCRIPT.parent))
+from package import evidence_allows, is_rust_only_case  # noqa: E402
 
 DEFAULT_RUN_DEADLINE = RUNNER["run_deadline_seconds"]
 DEFAULT_INVENTORY_DEADLINE = RUNNER["inventory_deadline_seconds"]
@@ -54,7 +65,6 @@ DISCOVERY_ROOTS = tuple(RUNNER["discovery_roots"])
 # fixed system and application directories and drop any candidate outside
 # the case. A release core ignores them, so it runs only the cases that
 # leave nothing to discovery.
-HOOK_PREFIX = "AGENT_SUBPROCESS_CORE_TEST_"
 SYSTEM_BIN_DIRS_HOOK = HOOK_PREFIX + "SYSTEM_BIN_DIRS"
 APPLICATIONS_HOOK = HOOK_PREFIX + "APPLICATIONS"
 CONFINE_HOOK = HOOK_PREFIX + "CONFINE"
@@ -65,7 +75,7 @@ SHELL_RAN = "shell-ran"
 # Operations only the Rust harness runs: no public API can produce them.
 RUST_ONLY = frozenset(RUNNER["rust_only_operations"])
 # Request fields that opt into a feature, passed to RunRequest as given.
-OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports")
+OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports", "answer_deltas")
 OUTCOMES = _case_outcomes.Outcomes("process conformance")
 SESSION_SEAMS = {"x_test_interactive", "x_test_interactive_control"}
 # The Rust driver sends the malformed identifier to the core. The public
@@ -81,12 +91,59 @@ def load_cases() -> list[tuple[str, str, dict]]:
 
 
 def excluded_tags(case: dict) -> list[str]:
-    return [tag for tag in case.get("tags", ()) if not HOST_TAGS[tag]]
+    excluded = [tag for tag in case.get("tags", ()) if not HOST_TAGS[tag]]
+    if not evidence_allows(case, os_name=_run_rules.host_os()):
+        excluded.append("run_evidence")
+    return excluded
 
 
 def opt_in_fields(spec: dict) -> dict:
     """The case request's opt-in fields, as RunRequest keywords."""
-    return {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
+    fields = {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
+    if "reports" in fields:
+        fields["reports"] = report_spec(fields["reports"])
+    return {**fields, **exact_schema_fields(spec)}
+
+
+def report_spec(fixture: dict) -> ReportSpec:
+    """Adapt the case schema's `reports.reports` array to the public types."""
+    return ReportSpec(tuple(ReportType(item["name"], item["fields"]) for item in fixture["reports"]))
+
+
+def exact_schema_fields(spec: dict) -> dict:
+    """Build the public request from an exact JSON fixture."""
+    if "output_schema_json" not in spec:
+        return {}
+    if "output_schema" in spec:
+        raise ValueError("multiple schema fixture forms")
+    value = exact_object(spec["output_schema_json"], _wire.MAX_SCHEMA_BYTES)
+    return {"output_schema": value}
+
+
+def exact_object(text: str, byte_limit: int) -> dict:
+    """Decode an exact object for a fixture field whose wire value is an object."""
+    value = exact_fixture(text, byte_limit)
+    if not isinstance(value, dict):
+        raise ValueError("exact JSON fixture must be an object")
+    return value
+
+
+def exact_fixture(text: str, byte_limit: int):
+    """Decode one complete JSON fixture with the SDK's exact value rules."""
+    field = _wire.Field(lambda _: True, inner=_wire.ExactPayload(byte_limit))
+    try:
+        value, end = _wire._value(text, 0, field)
+        if _wire._skip_space(text, end) == len(text):
+            return value.value()
+    except (_wire._Syntax, ValueError):
+        pass
+    raise ValueError("invalid exact JSON fixture")
+
+
+def exact_vectors() -> dict:
+    """Literal payloads shared with the Rust runner."""
+    path = REPOSITORY / "protocol/conformance/exact-json.json"
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def needs_hooks(case: dict, windows: bool = os.name == "nt") -> bool:
@@ -110,7 +167,7 @@ def exclusion(case: dict) -> str | None:
     a case that needs hooks before its features count, as the Rust harness
     does, so that case stays in the release skip set.
     """
-    if case["operation"] in RUST_ONLY or excluded_tags(case):
+    if is_rust_only_case(case, RUST_ONLY) or excluded_tags(case):
         return HOST_EXCLUDED
     if EXPECT_CORE and needs_hooks(case):
         return RELEASE_SKIPPED
@@ -209,18 +266,55 @@ def discovery_problem(core: Path) -> str | None:
     return identity_problem(core) or canary_problem(core)
 
 
-def json_equal(actual, expected) -> bool:
+def json_equal(actual, expected, *, exact: bool = False) -> bool:
     """JSON equality as the Rust harness checks it: 1 and 1.0 are one number,
     but a boolean is never a number."""
     if isinstance(actual, bool) or isinstance(expected, bool):
         return type(actual) is type(expected) and actual == expected
-    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
-        return actual == expected
+    if isinstance(actual, (int, float, Decimal)) and isinstance(expected, (int, float, Decimal)):
+        return (not exact or isinstance(actual, (int, Decimal))) and actual == expected
     if isinstance(actual, dict) and isinstance(expected, dict):
-        return actual.keys() == expected.keys() and all(json_equal(actual[k], expected[k]) for k in actual)
+        return actual.keys() == expected.keys() and all(
+            json_equal(actual[k], expected[k], exact=exact) for k in actual
+        )
     if isinstance(actual, list) and isinstance(expected, list):
-        return len(actual) == len(expected) and all(map(json_equal, actual, expected))
+        return len(actual) == len(expected) and all(
+            json_equal(a, b, exact=exact) for a, b in zip(actual, expected)
+        )
     return type(actual) is type(expected) and actual == expected
+
+
+FIXTURE_ACCOUNTS = {
+    "codex": {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": True},
+    "claude": {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"},
+}
+
+
+def report_scenario(provider: str, marker: str) -> dict:
+    """A fake run whose first primary message reports before the final answer."""
+    if provider == "codex":
+        def item(item_id, phase, text):
+            return {"emit": {"type": "item.completed", "item": {"id": item_id, "type": "agent_message", "phase": phase, "text": text}}}
+        steps = [item("progress", "commentary", marker + "\nChecking."), item("final", "final_answer", "Done."),
+                 {"emit": {"type": "turn.completed"}}]
+        return {"expect_argv": {"contains": ["--config", "--ephemeral"]}, "steps": steps}
+
+    def stream(event):
+        return {"emit": {"type": "stream_event", "parent_tool_use_id": None, "event": event}}
+    text = marker + "\nDone."
+    steps = [
+        {"emit": {"type": "system", "subtype": "init", "tools": [], "mcp_servers": []}},
+        stream({"type": "message_start", "message": {"id": "primary"}}),
+        stream({"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}),
+        stream({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        # The completed message arrives while its block is open, as in R2a's reconciliation.
+        {"emit": {"type": "assistant", "parent_tool_use_id": None, "uuid": "01234567-89ab-cdef-0123-456789abcdef",
+                  "message": {"id": "primary", "content": [{"type": "text", "text": text}]}}},
+        stream({"type": "content_block_stop", "index": 0}),
+        stream({"type": "message_stop"}),
+        {"emit": {"type": "result", "subtype": "success", "is_error": False, "result": text}},
+    ]
+    return {"expect_argv": {"contains": ["--append-system-prompt", "--no-session-persistence"]}, "steps": steps}
 
 
 def event_view(event) -> dict:
@@ -287,7 +381,7 @@ class _CaseMixin:
     def setUp(self):
         # mkdtemp creates a fresh directory that only this user can open, so
         # scenarios and observations are never shared or predictable.
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 
@@ -313,11 +407,15 @@ class _CaseMixin:
             return
         self.assertIsNotNone(actual, context)
         self.assertEqual(actual["code"], expected["code"], context)
+        if "message" in expected:
+            self.assertEqual(expected["message"], actual["message"], context)
         if "message_contains" in expected:
             self.assertIn(expected["message_contains"], actual["message"], context)
 
     def assert_redacted(self, public, redacted):
-        text = json.dumps(public, ensure_ascii=False)
+        # Decimal fields stay exact in comparisons. Redaction searches their
+        # string spelling alongside the other JSON values.
+        text = json.dumps(public, ensure_ascii=False, default=str)
         for secret in redacted:
             self.assertNotIn(secret, text)
 
@@ -360,6 +458,13 @@ class _CaseMixin:
         for key in ("text", "native_session_id", "actual_model", "usage", "structured_output"):
             if key in expected:
                 self.assert_json(view[key], expected[key], key)
+        if "structured_output_json" in expected:
+            literal = expected["structured_output_json"]
+            payload = None if literal is None else exact_object(literal, _wire.MAX_STRUCTURED_OUTPUT_BYTES)
+            self.assertTrue(
+                json_equal(view["structured_output"], payload, exact=True),
+                "structured_output exact values or number types differ",
+            )
         if repeat := expected.get("text_repeat"):
             self.assertEqual(view["text"], repeat["text"] * repeat["count"], "text_repeat")
 
@@ -373,6 +478,14 @@ class _CaseMixin:
         if "json" in expected:
             self.assertIsNotNone(records[0]["content"], f"{name}: the file was unreadable")
             self.assert_json(json.loads(records[0]["content"]), expected["json"], name)
+        if "json_text" in expected:
+            content = records[0]["content"]
+            self.assertIsNotNone(content, f"{name}: the file was unreadable")
+            self.assert_json(
+                exact_fixture(content, _wire.MAX_SCHEMA_BYTES),
+                exact_fixture(expected["json_text"], _wire.MAX_SCHEMA_BYTES),
+                name,
+            )
         if expected.get("absent_after"):
             # lstat: a dangling link is still an entry. Only "not found"
             # proves absence; any other error propagates.
@@ -397,6 +510,142 @@ class _CaseMixin:
 
 class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
     """Drive the public API with shared process and session scenarios."""
+
+    async def test_exact_run_preserves_wire_and_result(self):
+        for expected in (PAYLOAD, MUTATED):
+            with self.subTest(expected=expected), scratch_directory(self.root) as root:
+                binary = root / ("fake-core.exe" if os.name == "nt" else "fake-core")
+                case = exact_run_case(expected)
+                scenario = with_run_id(case["core"]["scenario"], "fixture-run")
+                install_sidecar(fake_core(), binary, scenario, "core.jsonl")
+                with (
+                    patch.object(self, "root", root),
+                    patch(f"{__name__}.real_core", return_value=binary.resolve()),
+                    patch.object(_client.uuid, "uuid4", return_value=types.SimpleNamespace(hex="fixture-run")),
+                    patch.dict(os.environ, {CORE_PATH_VARIABLE: str(binary)}),
+                ):
+                    if expected == PAYLOAD:
+                        await self.check(case)
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "structured_output exact values"):
+                            await self.check(case)
+                assert_exact_request(self, read_observations(root / "core.jsonl"))
+
+    async def test_exact_run_fixture_is_portable(self):
+        for host in ("linux", "win32"):
+            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+                await self.test_exact_run_preserves_wire_and_result()
+
+    @needs_debug_core
+    async def test_debug_fixture_evidence_is_portable(self):
+        schema = {"type": "object", "properties": {"n": {"type": "integer"}},
+                  "required": ["n"], "additionalProperties": False}
+        for host in ("linux", "win32"):
+            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+                row = ("output_schema", "codex", host, "prompt_only", "ephemeral")
+                without_row = _run_rules._tables.RUN_EVIDENCE - {row}
+                with patch.object(_run_rules._tables, "RUN_EVIDENCE", without_row), self.assertRaises(RunSettingError):
+                    fixture_preflight(RunRequest("codex", self.root, Prompt.text("Synthetic."), output_schema=schema))
+                for provider in PROVIDERS:
+                    await self.structured_case(provider, schema, '{"n":1}', '{"n":1}')
+                await self.test_reports_through_real_core()
+
+    @needs_debug_core
+    async def test_structured_vectors_through_real_core(self):
+        def node(value):
+            if isinstance(value, dict):
+                return {"type": "object", "properties": {k: node(v) for k, v in value.items()},
+                        "required": list(value), "additionalProperties": False}
+            if isinstance(value, list):
+                return {"type": "array", "items": node(value[0]) | {"enum": list(dict.fromkeys(value))}}
+            return {"type": "integer" if int(value) == value else "number", "enum": [value]}
+
+        vectors = exact_vectors()
+        proof = [(v["input"], v[key], v["equal"] if key == "input" else None)
+                 for v in vectors["accept"] for key in ("input", "unequal")]
+        proof += [('{"n":1}', v["input"], None) for v in vectors["reject"]]
+        for provider in PROVIDERS:
+            for source, raw, expected in proof:
+                with self.subTest(provider=provider, raw=raw):
+                    schema = node(exact_object(source, _wire.MAX_SCHEMA_BYTES))
+                    await self.structured_case(provider, schema, raw, expected)
+            await self.structured_case(provider, node({"n": 1}), '{"n":1}', '{"n":1}')
+            await self.structured_case(provider, node({"n": 1}), '{"n":1}', None, disabled=True)
+
+    async def structured_case(self, provider, schema, raw, expected, *, disabled=False):
+        if provider == "codex":
+            account = {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": True}
+            run = {"record_file_arg": "--output-schema", "steps": [
+                {"emit": {"type": "item.completed", "item": {"id": "final", "type": "agent_message", "text": raw}}},
+                {"emit": {"type": "turn.completed"}},
+            ]}
+        else:
+            account = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}
+            run = {"steps": [
+                {"emit": {"type": "system", "subtype": "init", "tools": ["StructuredOutput"], "mcp_servers": []}},
+                {"emit_raw": '{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":' + raw + '}'},
+            ]}
+        run["steps"].insert(0, {"read_stdin": {"expect": "Return the synthetic value."}})
+        literal = _wire._snapshot_exact_object(schema, _wire.MAX_SCHEMA_BYTES).compact().decode()
+        hooks = {HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
+        result = {"status": "succeeded", "error": None, "structured_output_json": expected}
+        observed = {}
+        if expected is None:
+            code = "unsupported_setting" if disabled else "output_invalid"
+            result.update(status="failed", error={"code": code})
+        if disabled:
+            hooks[HOOK_PREFIX + "EVIDENCE_OFF"] = provider + ":output_schema"
+            observed["invocations"] = []
+        elif provider == "codex":
+            observed["recorded_file"] = {"json_text": literal, "absent_after": True}
+        case = {
+            "operation": "run", "requires": ["output_schema"], "setup": {"host_env": hooks},
+            "request": {"provider": provider, "prompt": {"text": "Return the synthetic value."},
+                        "output_schema_json": literal},
+            "fake": {provider: {"account": {"result": account}, "run": run}},
+            "expect": {"result": result, "observed": {provider: observed}},
+        }
+        with tempfile.TemporaryDirectory(dir=self.root) as directory, patch.object(self, "root", Path(directory)):
+            await self.check(case)
+
+    @needs_debug_core
+    async def test_reports_through_real_core(self):
+        """The fixture route carries typed reports end to end and keeps every refusal."""
+        marker = '@@report {"name":"checks_finished","fields":{"passed":true,"count":2}}'
+        report = {"name": "checks_finished", "fields": {"passed": True, "count": 2}}
+        spec = {"reports": [{"name": "checks_finished", "fields": {"passed": "boolean", "count": "integer"}}]}
+        for provider in PROVIDERS:
+            # Claude reports its init as activity before the primary message.
+            head = [{"kind": "started"}, *[{"kind": "activity"}] * (provider == "claude"),
+                    {"kind": "report", "report": report}]
+            with self.subTest(provider=provider):
+                await self.report_case(provider, report_scenario(provider, marker), spec, {
+                    "result": {"status": "succeeded", "error": None, "text": "Done."},
+                    "events": {"head": head},
+                })
+            for problem, request, code in (
+                ("invalid spec", {"reports": [{"name": "bad name", "fields": {"n": "integer"}}]}, "invalid_request"),
+                ("disabled evidence", spec, "unsupported_setting"),
+            ):
+                with self.subTest(provider=provider, problem=problem):
+                    await self.report_case(provider, report_scenario(provider, marker), request, {
+                        "result": {"status": "failed", "error": {"code": code}, "text": None},
+                        "events": {"kinds": ["finished"]},
+                        "observed": {provider: {"invocations": []}},
+                    }, disabled=problem == "disabled evidence")
+
+    async def report_case(self, provider, run, reports, expect, *, disabled=False):
+        hooks = {HOOK_PREFIX + "FIXTURE_CLI": str(fake_cli())}
+        if disabled:
+            hooks[HOOK_PREFIX + "EVIDENCE_OFF"] = provider + ":reports"
+        case = {
+            "operation": "run", "requires": ["reports"], "setup": {"host_env": hooks},
+            "request": {"provider": provider, "prompt": {"text": "Report the synthetic milestone."}, "reports": reports},
+            "fake": {provider: {"account": {"result": FIXTURE_ACCOUNTS[provider]}, "run": run}},
+            "expect": expect,
+        }
+        with tempfile.TemporaryDirectory(dir=self.root) as directory, patch.object(self, "root", Path(directory)):
+            await self.check(case)
 
     async def check(self, case):
         """Run one case with its fixtures; refuse unproven discovery before any launch."""
@@ -580,13 +829,20 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         )
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
-        with self.confined_discovery(setup):
-            events, result = await self.drive(
-                client, request, case.get("control", {}), lambda: self.assert_released(locks)
-            )
+        refused = False
+        with self.confined_discovery(setup), patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core="core" in case)):
+            try:
+                events, result = await self.drive(client, request, case.get("control", {}), lambda: self.assert_released(locks))
+            except RunSettingError as error:
+                refused = True
+                events = []
+                from agent_subprocess import RunError
+                result = RunResult("preflight", request.provider, "failed", error=RunError(error.code, error.message))
+                self.assert_released(locks)
         self.assert_observed(case, workspace)
         self.assertFalse((self.root / SHELL_RAN).exists(), "a batch shim or script ran through a shell")
-        self.assert_events(expect.get("events", {}), events)
+        if not refused:
+            self.assert_events(expect.get("events", {}), events)
         self.assert_result(expect["result"], result)
         self.assert_redacted(
             [[event_view(event) for event in events], result_view(result)],
@@ -631,10 +887,33 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
 class RunnerSelfTest(_CaseMixin, unittest.TestCase):
     """The runner's feature rule and opt-in checks fail on known-wrong expectations."""
 
+    def test_evidence_selects_cases_for_simulated_hosts_and_removed_rows(self):
+        cases = {path: case for _, path, case in load_cases()}
+        verified = cases["reports/codex_persistent_macos"]
+        unverified = cases["reports/codex_persistent"]
+        for host in ("darwin", "linux", "win32"):
+            mode = _run_rules.RunMode("codex", host, "prompt_only", "ephemeral", ("reports",))
+            present = _run_rules.verified("reports", mode)
+            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+                self.assertEqual(bool(excluded_tags(verified)), not present)
+                self.assertEqual(bool(excluded_tags(unverified)), present)
+                self.assertEqual(exclusion(unverified), HOST_EXCLUDED if present else None)
+        rows = json.loads((REPOSITORY / "protocol/run-evidence.json").read_text("utf-8"))["routes"]
+        self.assertTrue(evidence_allows(verified, os_name="linux", rows=rows))
+        without_linux = [row for row in rows if row["os"] != "linux"]
+        self.assertFalse(evidence_allows(verified, os_name="linux", rows=without_linux))
+        self.assertTrue(evidence_allows(unverified, os_name="linux", rows=without_linux))
+        for path, case in cases.items():
+            if case.get("run_evidence"):
+                self.assertFalse(set(case.get("tags", ())) & {"macos_only", "non_macos"}, path)
+                if all(condition["present"] for condition in case["run_evidence"]):
+                    self.assertTrue(evidence_allows(case, os_name="linux"), path)
+
     def test_a_case_is_skipped_exactly_for_unsupported_features(self):
         case = {"operation": "run", "requires": ["reports", "output_schema"]}
-        self.assertEqual(missing_features(case), sorted(case["requires"]))
-        self.assertEqual(exclusion(case), FEATURE_SKIPPED)
+        with patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset({"output_schema"})):
+            self.assertEqual(missing_features(case), ["reports"])
+            self.assertEqual(exclusion(case), FEATURE_SKIPPED)
         with patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset({"reports", "output_schema"})):
             self.assertEqual(missing_features(case), [])
             self.assertIsNone(exclusion(case))
@@ -679,9 +958,13 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         hook = {"operation": "run", "requires": ["reports"], "setup": {"path_executables": {}}}
         seam = {"operation": "session", "requires": ["session", *CORE_FEATURES["debug_only"]]}
         # Both core kinds, whichever this run expects: the release smoke sets EXPECT_CORE.
+        without_reports = _case_outcomes.SUPPORTED_FEATURES - {"reports"}
         for case in (hook, seam):
             for release, reason in ((False, FEATURE_SKIPPED), (True, RELEASE_SKIPPED)):
-                with self.subTest(case=case, release=release), patch(f"{__name__}.EXPECT_CORE", release):
+                with (
+                    self.subTest(case=case, release=release), patch(f"{__name__}.EXPECT_CORE", release),
+                    patch.object(_case_outcomes, "SUPPORTED_FEATURES", without_reports),
+                ):
                     self.assertEqual(exclusion(case), reason)
                     for operation in RUST_ONLY:
                         self.assertEqual(exclusion({**case, "operation": operation}), HOST_EXCLUDED)
@@ -696,6 +979,15 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
         case = {"operation": "run", "requires": ["reports"]}
         with patch(f"{__name__}.EXPECT_CORE", True), patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset()):
             self.assertEqual(exclusion(case), FEATURE_SKIPPED)
+
+    def test_only_the_raw_schema_case_is_excluded_before_feature_checks(self):
+        case = {"operation": "run", "requires": ["output_schema"]}
+        with patch.object(_case_outcomes, "SUPPORTED_FEATURES", frozenset()):
+            self.assertEqual(exclusion({**case, "request": {"output_schema_json": "{}"}}), FEATURE_SKIPPED)
+            self.assertEqual(
+                exclusion({**case, "request": {"output_schema_members": '{"output_schema":{}}'}}),
+                HOST_EXCLUDED,
+            )
 
     def test_a_case_cannot_replace_a_forced_variable(self):
         for host_env, windows in (
@@ -733,9 +1025,57 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
             self.assertEqual(environment["PATH"], "case-path")
         self.assertEqual(confined_environment({}, {}, self.root, "")["PATH"], str(self.root / "elsewhere"))
 
+    def test_error_message_literal_is_compared_exactly(self):
+        self.assert_error({"code": "unsupported_setting", "message": "Synthetic."},
+                          {"code": "unsupported_setting", "message": "Synthetic."}, "fixture")
+        with self.assertRaises(AssertionError):
+            self.assert_error({"code": "unsupported_setting", "message": "Synthetic."},
+                              {"code": "unsupported_setting", "message": "Synthetic"}, "fixture")
+
     def test_opt_in_request_fields_are_projected(self):
         spec = {"provider": "codex", "session": "persistent", "output_schema": {}, "model": "m"}
         self.assertEqual(opt_in_fields(spec), {"session": "persistent", "output_schema": {}})
+
+    def test_exact_fixtures_detect_rounding_and_duplicates(self):
+        vectors = exact_vectors()
+        for vector in vectors["accept"]:
+            with self.subTest(vector=vector["name"]):
+                request = opt_in_fields({"output_schema_json": vector["input"]})
+                result = types.SimpleNamespace(
+                    status="succeeded", error=None, text="", native_session_id=None,
+                    actual_model=None, usage=None, structured_output=request["output_schema"],
+                )
+                self.assert_result(
+                    {"status": "succeeded", "structured_output_json": vector["equal"]}, result,
+                )
+                with self.assertRaises(AssertionError):
+                    self.assert_result(
+                        {"status": "succeeded", "structured_output_json": vector["unequal"]}, result,
+                    )
+        for vector in vectors["reject"]:
+            with self.subTest(vector=vector["name"]), self.assertRaisesRegex(ValueError, "exact JSON"):
+                opt_in_fields({"output_schema_json": vector["input"]})
+        with self.assertRaises(ValueError):
+            exact_schema_fields({"output_schema_json": '{},"executable":["outside"]'})
+
+    def test_exact_recorded_file_comparison_keeps_all_digits(self):
+        vector = next(v for v in exact_vectors()["accept"] if v["name"] == "exact fractional digits")
+        path = self.root / "schema.json"
+        entries = [{"file_arg": {"path": str(path), "content": vector["input"]}}]
+        self.assert_recorded_file("run", entries, {"json_text": vector["equal"], "absent_after": True})
+        with self.assertRaises(AssertionError):
+            self.assert_recorded_file("run", entries, {"json_text": vector["unequal"]})
+
+    def test_exact_result_requires_an_object_or_fixture_null(self):
+        result = types.SimpleNamespace(
+            status="succeeded", error=None, text="", native_session_id=None, actual_model=None, usage=None,
+        )
+        self.assert_result({"status": "succeeded", "structured_output_json": None}, result)
+        with self.assertRaisesRegex(ValueError, "must be an object"):
+            self.assert_result({"status": "succeeded", "structured_output_json": "null"}, result)
+        result.structured_output = {"n": 0.5}
+        with self.assertRaisesRegex(AssertionError, "number types"):
+            self.assert_result({"status": "succeeded", "structured_output_json": '{"n":0.5}'}, result)
 
     def test_json_comparison_keeps_value_types(self):
         self.assertTrue(json_equal({"a": [1, {"b": 2.0}]}, {"a": [1.0, {"b": 2}]}))
@@ -808,7 +1148,7 @@ class DiscoveryProofTest(unittest.IsolatedAsyncioTestCase):
     """Discovery-reaching cases run only under this job's debug core with a confining probe."""
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 
@@ -915,8 +1255,8 @@ def _case_test(name: str, path: str, case: dict):
     test.__doc__ = case["description"]
     # The release smoke records deselected tests by this name.
     test.__name__, test.__qualname__ = name, f"ProcessConformanceTest.{name}"
-    if case["operation"] in RUST_ONLY:
-        return unittest.skip(f"{case['operation']} cases have no public API; the Rust harness runs them")(test)
+    if is_rust_only_case(case, RUST_ONLY):
+        return unittest.skip("this case needs a wire operation the Rust harness runs")(test)
     if skipped := excluded_tags(case):
         return unittest.skip(f"not for this host: {', '.join(skipped)}")(test)
     return needs_debug_core(test) if needs_hooks(case) else test

@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 ANSWER = "18 tickets closed. Wednesday had the highest count with 9."
+SUMMARY = {"action": "display", "summary": ANSWER}
 SESSION = "00000000-0000-4000-8000-000000000001"
 
 
@@ -56,7 +57,12 @@ def codex() -> None:
     emit("thread.started", thread_id=SESSION)
     emit("turn.started")
     emit(
-        "item.completed", item={"id": "item_1", "type": "agent_message", "text": ANSWER}
+        "item.completed",
+        item={
+            "id": "item_1",
+            "type": "agent_message",
+            "text": json.dumps(SUMMARY) if "--output-schema" in sys.argv else ANSWER,
+        },
     )
     emit("turn.completed", usage={"input_tokens": 20, "output_tokens": 12})
 
@@ -68,7 +74,7 @@ def claude() -> None:
         subtype="init",
         session_id=SESSION,
         model="fixture-claude",
-        tools=[],
+        tools=["StructuredOutput"] if "--json-schema" in sys.argv else [],
         mcp_servers=[],
     )
     for chunk in ("18 tickets closed. ", "Wednesday had the highest count with 9."):
@@ -81,7 +87,15 @@ def claude() -> None:
                 "delta": {"type": "text_delta", "text": chunk},
             },
         )
-    emit("result", subtype="success", is_error=False, result=ANSWER, session_id=SESSION)
+    fields = {"structured_output": SUMMARY} if "--json-schema" in sys.argv else {}
+    emit(
+        "result",
+        subtype="success",
+        is_error=False,
+        result=ANSWER,
+        session_id=SESSION,
+        **fields,
+    )
 
 
 def main() -> int:

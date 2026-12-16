@@ -63,6 +63,11 @@ exchange JSON lines over the core's stdin and stdout.
 An SDK that follows this page never sends an invalid frame, so the core
 rows guard against SDK defects and protect the provider processes.
 
+Run frames reject repeated recognized members before selector and mode
+validation. Escaped keys with the same decoded spelling count as repeated.
+Unknown members remain ignored. The Python encoder never emits repeated
+run members.
+
 ## Versioning
 
 - `hello.protocol` carries the protocol major version. This page and the
@@ -85,16 +90,21 @@ rows guard against SDK defects and protect the provider processes.
   the `session_not_found` and `session_busy` codes (`resume_session_id`).
   An SDK treats an unsolicited opt-in value as a frame error. The core
   always sends `hello.features`. Inventory `features` needs no request
-  opt-in. The core omits it when the provider lacks interactive support.
+  opt-in. The core omits it when the entry has no verified features.
   Requests without opt-in fields see the same statuses, codes, events,
   result fields and provider arguments as before.
+- `answer_deltas=true` requires the `answer_deltas` hello bit. SDKs omit false;
+  the core treats an explicit false as absent and rejects non-booleans.
+  This bit adds a run selector, with no new event kind. Default Claude
+  `answer_delta` events remain valid without it. Wire support does not
+  establish a verified provider route. [Delta contract](session-contract.md#answer-deltas)
 - The interactive session is opt-in as a whole (feature `interactive`):
   the `open_session` frame, the commands, `session_event`, the session
   result of `finished`, the codes `turn_active`,
   `session_closing` and `unsupported_operation`, and the error `reason`
   member appear only in a session the SDK opened. The schemas keep them
-  apart: a run or an inventory error uses `error_code` without `reason`,
-  and a session uses `session_error`. See
+  apart. A run uses `run_error_code`, an inventory uses the shared codes
+  except resume errors, and a session uses `session_error`. See
   [interactive sessions](#interactive-sessions).
 - An SDK requires `interactive_permission_modes` in `hello.features` before
   requesting `auto_review` or `full_access`. Without it, the SDK returns
@@ -108,7 +118,8 @@ rows guard against SDK defects and protect the provider processes.
   [Verification](verification.md#interactive-release-evidence)
 - Version 0.5.1 adds `interactive_ephemeral` to `hello.features`. See
   [opening](#opening) for retention checks. The release does not implement
-  `reports` or `output_schema`.
+  `reports` or `output_schema`. Later cores list both; see
+  [structured output](#structured-output) and [task reports](#task-reports).
 
 ## Handshake
 
@@ -142,10 +153,10 @@ operation as `failed` with `core_error`.
 | Direction | Frame | Schema | Content |
 | --- | --- | --- | --- |
 | core to SDK, first | `hello` | [hello](../protocol/schema/hello.schema.json) | `protocol`, `core_version`, `features` |
-| SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id` |
+| SDK to core | `run` | [run](../protocol/schema/run.schema.json) | `run_id`, `provider`, `cwd`, `prompt`, `model`, `effort`, `permissions`, `deadline_seconds`, optional `executable`, opt-in `session`, `resume_session_id`, `output_schema`, `reports` |
 | SDK to core | `list_providers` | [list-providers](../protocol/schema/list-providers.schema.json) | `include_usage`, `deadline_seconds`, optional `executables` per provider |
 | SDK to core | `cancel` | [cancel](../protocol/schema/cancel.schema.json) | No fields |
-| core to SDK | `event` | [event](../protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity` |
+| core to SDK | `event` | [event](../protocol/schema/event.schema.json) | `run_id`, `provider`, `sequence`, `kind`, `text`, `activity`, opt-in `report` |
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | A run `result` and optional `truncated`, or the inventory `providers` |
 
 The frames of an [interactive session](#interactive-sessions) are listed
@@ -200,7 +211,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.5.1","features":["session","interactive","interactive_permission_modes","interactive_ephemeral"]}
+{"type":"hello","protocol":1,"core_version":"0.6.0","features":["session","interactive","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -215,6 +226,74 @@ A cancelled run whose core writer queue overflowed:
 {"type":"cancel"}
 {"type":"finished","result":{"run_id":"6f1c2a9e","provider":"codex","status":"cancelled","text":null,"error":{"code":"cancelled","message":"The run was cancelled."},"native_session_id":null,"actual_model":null,"usage":null},"truncated":true}
 ```
+
+#### Structured output
+
+The SDK may send `output_schema` after a hello that lists that feature.
+Without the bit, the SDK reports `core_error` before its first write.
+The core checks the deadline and selectors first. An invalid selector
+returns `invalid_request`. A valid but unverified route returns
+`unsupported_setting` before schema validation, workspace policy or CLI
+discovery. On an eligible route, the core validates the schema before
+checking the workspace. A compatible CLI must declare the schema option.
+
+The schema root is a closed object. Each object has 1-100 properties,
+lists each property exactly once in `required`, and sets
+`additionalProperties` to false. Arrays have one item schema. Typed
+scalars are `string`, `boolean`, `integer`, `number` and `null`.
+Scalar enums have 1-100 distinct values of the specified type. A non-root
+`anyOf` has 2-8 branches without a direct union branch. Typed nodes allow
+`title` and `description`. Unions allow `description`. Other keywords,
+references and formats are outside the subset. The compact UTF-8 schema
+limit is 16 KiB, with up to 10 schema nodes on a path.
+
+Both schema and output use strict UTF-8 JSON with Unicode scalar strings.
+Duplicate decoded names fail at every level, including repeated schema or
+output fields. Each payload has at most 32 containers along a path and
+65,536 values including the root. Numbers use exact decimal comparison.
+Tokens have up to 64 bytes, explicit exponent magnitude up to 999, up to 34
+significant digits and adjusted exponent from -308 through 18 for nonzero
+values. Values are within the signed 64-bit endpoints. Signed zero
+normalizes to zero, integral decimals satisfy `integer`, and booleans are
+distinct from numbers. Equivalent number spellings count as one enum value.
+
+On opted-in success `result.structured_output` is a validated object of
+up to 1 MiB compact UTF-8 JSON. Validation has a 1,000,000-step budget and
+counts toward the deadline. The field is absent on failure and on
+ordinary runs. An invalid schema gives `invalid_request`. An invalid,
+missing or ambiguous final object after otherwise successful completion
+gives `output_invalid`. Native framing defects retain `protocol_error`.
+A malformed or unsolicited structured result from the core gives
+`core_error`. [Provider handling](providers.md#structured-output)
+
+#### Task reports
+
+The SDK may send `reports` after a hello that lists that feature. It
+declares 1-16 milestone types, each with 1-16 required fields typed
+`string`, `number`, `integer` or `boolean`. Names match
+`[A-Za-z][A-Za-z0-9_]{0,63}`. A run selects at most one of `output_schema`,
+`reports` and `answer_deltas=true`. Any combination is `unsupported_setting`
+before either payload is read. Codex reports need a fresh ephemeral run. Then the core checks
+the route's live evidence and returns `unsupported_setting` with the
+remedy before validating the spec, the workspace or the CLI. On an
+eligible route an invalid spec is `invalid_request`, and a CLI whose
+help lacks the instruction option is `unsupported_setting` naming it.
+Only fresh ephemeral `prompt_only` Codex runs on macOS have live
+evidence; release cores refuse every other reports request before any
+CLI starts.
+
+The core adds one fixed instruction built from the declared names and
+types. The model may then put a line `@@report {"name":...,"fields":{...}}`
+in its primary answer. The core turns each accepted line into a `report`
+event and strips it from answer text and the result. Malformed, quoted,
+undeclared or nested lines stay text. A `report` event carries `report`
+with `name` and exactly the declared `fields`, and `text` and `activity`
+are null. Strings hold at most 1024 UTF-8 bytes and numbers keep their
+exact decimal value. Reports are provisional display data: a model can
+omit, repeat or invent them, and the writer drops them like activity under
+pressure. An SDK rejects a report of an undeclared type, a wrong field type,
+a `report` member on another kind and any report without the opt-in as a
+frame error. [Provider handling](providers.md#task-reports)
 
 #### Session writer claims
 
@@ -237,7 +316,7 @@ resolve to the same store compete for the same claim.
 
 Empty lock files stay in the OS account's claim directory. That directory
 is `Library/Application Support/agent-subprocess/claims` under the account
-home on macOS, `.local/state/agent-subprocess/claims` under the account
+home on macOS, `.agent-subprocess/claims` under the account
 home on Linux, and `agent-subprocess\claims` under the Windows Local AppData
 known folder. The core takes an exclusive, non-blocking OS lock on the
 file. POSIX claim directories and files use modes 0700 and 0600. The core
@@ -251,6 +330,27 @@ an owner-only lock file DACL. The default Windows system directories may
 grant permission to add a subdirectory, which does not permit replacing
 a verified child. A store resolution or writer
 claim setup failure returns `core_error`.
+
+On Linux, the account home comes from the OS user database, ignoring `HOME`
+and XDG overrides. Ancestry is verified from `/`: directories must belong to
+root or the account and must not allow group/world writes, including the
+POSIX ACL mask. Both `.agent-subprocess` and `claims` must be account-owned
+0700 directories; empty lock files must be account-owned 0600 regular files.
+Existing directories are never chmodded. A group-writable home or ancestor
+still fails. For `core_error`, stop library operations, then have the account
+owner or administrator repair ownership, permissions or symlinks. Do not
+remove or replace lock files while any library operation may be active.
+
+Linux upgrade and rollback across this location change require stopping all
+library operations for the account, including fresh interactive sessions,
+and switching all callers together. Versions 0.5.0 and 0.5.1 use the old
+`.local/state/agent-subprocess/claims` location. The core does not inspect,
+copy, rename or delete legacy locks. Empty files need no transfer; provider
+stores and native session IDs are unchanged, so previous sessions can resume.
+Concurrent old and new cores do not coordinate. A rolling upgrade is unsupported.
+NFS homes assume trusted administration and working OS file locking (`flock`);
+there is no cross-host coordination guarantee.
+
 Claims coordinate library processes running as the same OS user. Native
 CLI writers and writers under other OS accounts are outside this lock.
 
@@ -293,7 +393,8 @@ override the core runs discovery on its own trusted environment.
 
 The SDK turns frames into the public session contract:
 
-- Each `event` frame becomes one public event of the same kind.
+- Each `event` frame becomes one public event of the same kind, a
+  `report` event with its typed report.
   `finished` becomes the public `finished` event carrying the result, and
   settles the result at once. The SDK reaps the core process separately
   and never makes the caller wait for its exit.
@@ -301,8 +402,8 @@ The SDK turns frames into the public session contract:
   stay contiguous, whatever either side dropped.
 - The SDK queue holds 128 pending public events. When it first overflows,
   the SDK drops further live updates. The core's own writer queue holds at
-  most 256 frames. When it is full, the core drops further `activity` and
-  `answer_delta` frames, keeps the latest `answer_snapshot` and a reserved
+  most 256 frames. When it is full, the core drops further `activity`,
+  `report` and `answer_delta` frames, keeps the latest `answer_snapshot` and a reserved
   slot for `finished`, and sets `truncated: true` on `finished`. It never
   reports truncation as an event: `stream_truncated` is reserved for the
   SDK, and the event schema rejects it from the core.
@@ -336,7 +437,15 @@ The SDK turns frames into the public session contract:
   exit counts only when the core observed it within the budget. A
   descendant can hold the output streams open after the exit: the core
   reads them until they end, the deadline passes, or the forced stop
-  leaves them open.
+  leaves them open. Each stop round allows 250 ms of reader idle time.
+  The idle window starts once every unfinished reader has been polled
+  after exit and returned Pending (no bytes available to that read call).
+  A reader that has not been polled cannot start the idle clock. Consuming
+  stdout records or stderr bytes restarts the window. The operation deadline
+  and cancellation still bound every phase. Two idle windows leave an
+  open-stream error even when the writer escaped the process group or
+  holds a duplicated handle outside the Windows job. Empty containment
+  does not extend the drain to the deadline.
 - A CLI whose exit the core observes only after the deadline times out.
   After an exit observed in time, a run with a terminal record decoded in
   time keeps that result however the drain ends, even when the drain,
@@ -440,7 +549,7 @@ unchanged.
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.5.1","features":["session","interactive","interactive_permission_modes","interactive_ephemeral"]}
+{"type":"hello","protocol":1,"core_version":"0.6.0","features":["session","interactive","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -485,8 +594,8 @@ The SDK sends `session: "ephemeral"` only when hello advertises
 without writing the request. Omission keeps the persistent default.
 Combining an ephemeral open with `resume_session_id` or `title` returns
 `invalid_request`. An open ephemeral session rejects `set_title` and
-`set_mode` with `unsupported_operation`. The core requires a verified CLI
-version for ephemeral sessions (Claude Code 2.1.346 or Codex CLI 0.177.4).
+`set_mode` with `unsupported_operation`. Ephemeral sessions check the
+[CLI version and banner](session-contract.md#interactive-sessions).
 Claude launch also requires `--no-session-persistence` in the CLI help.
 Codex receives `thread/start.ephemeral: true` and must report an ephemeral
 thread with no on-disk path. If an effort was requested, Codex must report that
@@ -781,9 +890,10 @@ output:
   in the reserved notice slot: `updates_dropped` for droppable frames,
   `events_discarded` for others. While that slot is taken, further counts
   accumulate and go out in the next notice once it is free.
-- A `send` is rejected with `cancelled` and reason `event_backlog_full`
-  while the reserved `turn_finished` slot still holds an unwritten frame,
-  so turns that nobody reads cannot pile up.
+- The core rejects a `send` with `cancelled` and reason
+  `event_backlog_full` while the previous `turn_finished` is still queued.
+  The writer frees that slot when it takes the frame from the queue, before
+  making it visible to a client that can immediately send another turn.
 
 Draining starts at `close`, `cancel`, stdin EOF, a startup or control
 timeout, the provider's exit or a core failure. The core stops forwarding
@@ -792,10 +902,12 @@ every known and newly arriving approval request. The core asks the
 provider to interrupt an active turn. It requests stdin closure after
 the interrupt acknowledgement or halfway through `close_grace_seconds`.
 An idle session requests it immediately. The adapter sends any pending
-refusals before closing stdin and confirms the cutoff. At the end of the
-grace period the core uses the same process-tree cleanup as a run. If a
-provider disconnects during explicit close before confirming the stdin
-cutoff, the session reports `provider_error`.
+refusals before closing stdin and confirms the cutoff. On explicit or idle
+close, the provider has the rest of the grace period to exit after stdin
+closes. Other drain causes give the provider a short exit window after EOF.
+If the provider is still running at the deadline, the core uses the same
+process-tree cleanup as a run. If a provider disconnects during explicit
+close before confirming the stdin cutoff, the session reports `provider_error`.
 
 - Protected frames are never discarded by the core: the `command_result`
   of every command read before draining (the `close` result included),
@@ -893,6 +1005,7 @@ rejected `command_result`.
 | `quota_exceeded` | The provider reported a usage or rate limit. |
 | `provider_error` | The provider reported a failure, or the host could not run or contain the CLI. |
 | `protocol_error` | The provider CLI broke its output contract, including record and answer caps. |
+| `output_invalid` | Opt-in (`output_schema`). The output was missing or invalid, or the run exhausted structured output retries or the local validation step budget. |
 | `timeout` | The deadline ended the run. Status `timed_out`. |
 | `cancelled` | The caller cancelled. Status `cancelled`. |
 | `session_not_found` | Opt-in (`resume_session_id`). The session store is missing, or the CLI found no session with the requested ID. |
@@ -1029,8 +1142,10 @@ control messages up to 1 MiB, one generated string or raw write up to
 records per step. It checks a size before allocating. A step over a limit
 is a failed assertion. Paths a scenario names (`touch`, `wait_for_file`,
 `hold_lock`, `write_pid`, `observe`) must be relative and stay inside the
-scenario's directory, also after resolving symbolic links and junctions;
-anything else fails the step.
+scenario's directory, including after resolving symbolic links and junctions.
+The fake reserves `.fake-observations` for its lock and staging file.
+If a writer is killed mid-record, the next writer reclaims the staging file
+under the lock before appending.
 
 ### Fake core
 
@@ -1325,7 +1440,12 @@ afterwards.
 With `deadline_after_started`, the runner starts a new deadline when it
 receives the fake core's `started` event after the request read. The
 optional `touch_on_deadline` file releases a scenario waiting for the
-SDK to observe the deadline.
+SDK to observe the deadline. A transport case with `core.scenario` can use
+`deadline_after_file` to time a wait before `hello`. The runner keeps the
+normal launch budget until the SDK has attached the core and the runner
+has observed the named file relative to the scenario. It then replaces the
+operation deadline. A case can specify only one of `deadline_after_started`
+and `deadline_after_file`.
 
 The cases cover: `hello` missing, delayed past a cancel, of the wrong type,
 without or with an ill-typed `core_version`, for another protocol, not UTF-8,

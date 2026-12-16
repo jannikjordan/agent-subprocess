@@ -8,6 +8,7 @@ ERROR_CODES = frozenset({"auth_check_failed", "auth_required", "cancelled", "cli
     "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error",
     "quota_exceeded", "session_busy", "session_not_found", "subscription_required", "timeout",
     "unsupported_setting"})
+RUN_ONLY_ERROR_CODES = frozenset({"output_invalid"})
 SESSION_ERROR_CODES = frozenset({"command_limit", "session_closing", "turn_active",
     "unsupported_operation"})
 SDK_ERROR_CODES = frozenset({"consumer_stalled"})
@@ -77,3 +78,40 @@ SESSION_QUEUE_FRAMES = 256
 CONTROL_RESERVE_BYTES = 34603008
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})
+# Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).
+RUN_LABELS = {'provider': {'claude': 'Claude', 'codex': 'Codex'}, 'os': {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}, 'permissions': {'prompt_only': 'prompt_only', 'workspace_read': 'workspace_read'}, 'retention': {'ephemeral': 'fresh ephemeral', 'persistent': 'fresh persistent', 'resume': 'persistent resume'}}
+RUN_SELECTOR_DOMAINS = {'permissions': 'prompt_only or workspace_read', 'session': 'ephemeral or persistent', 'resume_session_id': 'a lowercase UUID', 'answer_deltas': 'a boolean'}
+RUN_VALIDATION_MESSAGES = {'deadline': 'The deadline must be a finite number of seconds above zero.', 'selector': 'Invalid {parameter}. Expected {domain}.', 'retention_pair': 'resume_session_id requires session="persistent". Remove resume_session_id to start fresh.'}
+RUN_FEATURES = ({'keep': 'keep output_schema', 'label': 'structured output (output_schema)', 'name': 'output_schema', 'omit': 'omit output_schema', 'subject': 'structured output (output_schema)', 'future': {}}, {'keep': 'keep reports', 'label': 'task reports (reports)', 'name': 'reports', 'omit': 'omit reports', 'subject': 'task reporting (reports)', 'future': {}}, {'keep': 'answer_deltas=True', 'label': 'live answer deltas (answer_deltas=True)', 'name': 'answer_deltas', 'omit': 'answer_deltas=False', 'subject': 'live answer streaming (answer_deltas=True)', 'future': {'codex': 'Requires a Codex build and worker advertising run_user_cli_answer_deltas for user_cli and fresh ephemeral. Only after approving the workspace and CLI setup, use permissions="user_cli", workspace_trusted=True, session="ephemeral", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True).'}})
+RUN_RULES = (
+    {'id': 'combined', 'provider': (), 'os': (), 'permissions': (), 'retention': (), 'features': (), 'min_features': 2, 'fallback': False, 'code': 'unsupported_setting', 'reason': '{provider} cannot combine {features} in one run.'},
+    {'id': 'codex_answer_deltas', 'provider': ('codex',), 'os': (), 'permissions': (), 'retention': (), 'features': ('answer_deltas',), 'min_features': 0, 'fallback': False, 'code': 'unsupported_setting', 'reason': 'Codex live answer deltas (answer_deltas=True) are unavailable with permissions="{permissions}". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches.'},
+    {'id': 'codex_reports_retention', 'provider': ('codex',), 'os': (), 'permissions': (), 'retention': ('persistent', 'resume'), 'features': ('reports',), 'min_features': 0, 'fallback': False, 'code': 'unsupported_setting', 'reason': 'Codex task reports (reports) require fresh ephemeral exec instructions.'},
+    {'id': 'workspace_read_os', 'provider': (), 'os': ('linux', 'win32'), 'permissions': ('workspace_read',), 'retention': (), 'features': (), 'min_features': 0, 'fallback': False, 'code': 'unsupported_setting', 'reason': '{provider} {features} cannot use permissions="workspace_read" on {os}. Workspace reads require macOS.'},
+    {'id': 'unverified', 'provider': (), 'os': (), 'permissions': (), 'retention': (), 'features': (), 'min_features': 0, 'fallback': True, 'code': 'unsupported_setting', 'reason': '{provider} {subject} is unverified for permissions="{permissions}" with {retention} on {os} in this build.'},
+)
+RUN_REMEDY = {'fallback_permissions': 'prompt_only', 'retention': 'ephemeral', 'settings': ('permissions="{permissions}"', 'workspace_trusted=False', 'session="ephemeral"', 'omit resume_session_id'), 'alternative': 'For {feature}, use {settings}, omit approval_policy, omit approval_timeout_seconds.', 'missing_build': 'Requires a {provider} build and worker advertising {capability} for {permissions} and {retention}.'}
+# (feature, provider, os, permissions, retention) of each verified route.
+RUN_EVIDENCE = frozenset({
+    ('output_schema', 'claude', 'darwin', 'prompt_only', 'ephemeral'),
+    ('output_schema', 'claude', 'linux', 'prompt_only', 'ephemeral'),
+    ('output_schema', 'claude', 'win32', 'prompt_only', 'ephemeral'),
+    ('output_schema', 'codex', 'darwin', 'prompt_only', 'ephemeral'),
+    ('output_schema', 'codex', 'linux', 'prompt_only', 'ephemeral'),
+    ('output_schema', 'codex', 'win32', 'prompt_only', 'ephemeral'),
+    ('reports', 'codex', 'darwin', 'prompt_only', 'ephemeral'),
+    ('reports', 'codex', 'linux', 'prompt_only', 'ephemeral'),
+    ('reports', 'codex', 'win32', 'prompt_only', 'ephemeral'),
+    ('answer_deltas', 'claude', 'darwin', 'prompt_only', 'ephemeral'),
+    ('answer_deltas', 'claude', 'darwin', 'prompt_only', 'persistent'),
+    ('answer_deltas', 'claude', 'darwin', 'prompt_only', 'resume'),
+    ('answer_deltas', 'claude', 'darwin', 'workspace_read', 'ephemeral'),
+    ('answer_deltas', 'claude', 'darwin', 'workspace_read', 'persistent'),
+    ('answer_deltas', 'claude', 'darwin', 'workspace_read', 'resume'),
+    ('answer_deltas', 'claude', 'linux', 'prompt_only', 'ephemeral'),
+    ('answer_deltas', 'claude', 'linux', 'prompt_only', 'persistent'),
+    ('answer_deltas', 'claude', 'linux', 'prompt_only', 'resume'),
+    ('answer_deltas', 'claude', 'win32', 'prompt_only', 'ephemeral'),
+    ('answer_deltas', 'claude', 'win32', 'prompt_only', 'persistent'),
+    ('answer_deltas', 'claude', 'win32', 'prompt_only', 'resume'),
+})

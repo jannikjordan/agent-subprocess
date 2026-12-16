@@ -33,6 +33,24 @@
         ]
       }
     },
+    "run_evidence": {
+      "description": "Run this case only when every condition matches protocol/run-evidence.json for the runner's OS. Use tags for inherent platform limits. A remedy condition describes the alternative route, not the refused request.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["feature", "provider", "permissions", "retention", "present"],
+        "properties": {
+          "feature": {"enum": ["output_schema", "reports", "answer_deltas"]},
+          "provider": {"enum": ["claude", "codex"]},
+          "permissions": {"enum": ["prompt_only", "workspace_read"]},
+          "retention": {"enum": ["ephemeral", "persistent", "resume"]},
+          "present": {"type": "boolean"}
+        }
+      }
+    },
     "requires": {
       "description": "Opt-in features the case needs (docs/protocol.md, Versioning). The Rust harness skips a case whose features its build does not ship (protocol/conformance/core-features.json); an SDK runner skips, and names, a case whose features it does not support yet. A request field that opts in must be covered here.",
       "type": "array",
@@ -85,6 +103,10 @@
     }
   },
   "allOf": [
+    {
+      "if": {"required": ["request"], "properties": {"request": {"required": ["answer_deltas"], "properties": {"answer_deltas": {"const": true}}}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "answer_deltas"}}}}
+    },
     {
       "if": {
         "properties": {
@@ -321,6 +343,14 @@
                 "required": [
                   "output_schema"
                 ]
+              },
+              {
+                "required": [
+                  "output_schema_json"
+                ]
+              },
+              {
+                "required": ["output_schema_members"]
               }
             ]
           }
@@ -592,6 +622,13 @@
     "run_request": {
       "type": "object",
       "additionalProperties": false,
+      "not": {
+        "anyOf": [
+          {"required": ["output_schema", "output_schema_json"]},
+          {"required": ["output_schema", "output_schema_members"]},
+          {"required": ["output_schema_json", "output_schema_members"]}
+        ]
+      },
       "required": [
         "provider",
         "prompt"
@@ -649,6 +686,14 @@
           "description": "Opt-in output_schema: a JSON Schema for the final object.",
           "type": "object"
         },
+        "output_schema_json": {
+          "$ref": "#/$defs/output_schema_json"
+        },
+        "output_schema_members": {
+          "description": "Rust wire runner only. A literal JSON object containing only output_schema members, including repetitions and escaped spellings. The runner inserts those members into its own attributable run frame.",
+          "type": "string",
+          "pattern": "^[^\\r\\n]+$"
+        },
         "session": {
           "description": "Opt-in session.",
           "enum": [
@@ -663,6 +708,7 @@
             "null"
           ]
         },
+        "answer_deltas": {"$ref": "run.schema.json#/properties/answer_deltas"},
         "reports": {
           "description": "Opt-in reports: the report types the run may send.",
           "type": "object",
@@ -751,6 +797,12 @@
       }
     },
     "error_match": {
+      "allOf": [
+        {"$ref": "#/$defs/run_error_match"},
+        {"properties": {"code": {"$ref": "common.schema.json#/$defs/error_code"}}}
+      ]
+    },
+    "run_error_match": {
       "oneOf": [
         {
           "type": "null"
@@ -763,8 +815,9 @@
           ],
           "properties": {
             "code": {
-              "$ref": "common.schema.json#/$defs/error_code"
+              "$ref": "common.schema.json#/$defs/run_error_code"
             },
+            "message": {"type": "string"},
             "message_contains": {
               "type": "string"
             }
@@ -835,9 +888,14 @@
           "type": "object",
           "additionalProperties": false,
           "minProperties": 1,
+          "not": {"required": ["json", "json_text"]},
           "properties": {
             "json": {
               "description": "The file's content, parsed as JSON, equals this value."
+            },
+            "json_text": {
+              "description": "The file's content, compared to this literal JSON as exact typed values.",
+              "type": "string"
             },
             "absent_after": {
               "description": "The recorded path no longer exists when the run has finished.",
@@ -846,6 +904,19 @@
           }
         }
       }
+    },
+    "output_schema_json": {
+      "description": "A literal JSON Schema object. The wire runner inserts the original token text and the SDK runners decode it with exact JSON numbers.",
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^[^\\r\\n]+$"
+    },
+    "structured_output_json": {
+      "description": "The expected structured_output as a literal JSON object, compared as exact typed values. Fixture null requires an absent wire member or None in a public result.",
+      "anyOf": [
+        {"type": "null"},
+        {"type": "string", "pattern": "^[ \\t\\r\\n]*\\{"}
+      ]
     },
     "redacted": {
       "description": "Strings that must not appear in any public event, result or provider entry.",
@@ -898,6 +969,7 @@
         "result": {
           "type": "object",
           "additionalProperties": false,
+          "not": {"required": ["structured_output", "structured_output_json"]},
           "required": [
             "status"
           ],
@@ -906,7 +978,7 @@
               "$ref": "common.schema.json#/$defs/run_status"
             },
             "error": {
-              "$ref": "#/$defs/error_match"
+              "$ref": "#/$defs/run_error_match"
             },
             "text": {
               "$ref": "#/$defs/optional_string"
@@ -926,6 +998,9 @@
                 "object",
                 "null"
               ]
+            },
+            "structured_output_json": {
+              "$ref": "#/$defs/structured_output_json"
             }
           }
         },
@@ -1151,6 +1226,7 @@
         "output_schema",
         "session",
         "reports",
+        "answer_deltas",
         "interactive",
         "interactive_ephemeral",
         "x_test_interactive",

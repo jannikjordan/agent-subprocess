@@ -1,4 +1,4 @@
-//! Executables for the test suites of both crates: the fake CLI itself, and
+//! Executables for the test suites of both crates: the fake binaries, and
 //! files a test writes and then runs right away.
 //!
 //! Linux refuses to run a file that any process holds open for writing
@@ -11,13 +11,40 @@
 //! descriptor, and once the writer has exited nobody does.
 
 use serde_json::Value;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use crate::staging::Staging;
 
 #[cfg(windows)]
 mod junction;
+
+// On macOS, std sets close-on-exec after creating the pipe. A concurrent
+// spawn in that window can inherit an end that a test expects to close.
+#[cfg(target_os = "macos")]
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Launch a fixture without racing another fixture's pipe setup.
+pub fn spawn(command: &mut Command) -> io::Result<Child> {
+    #[cfg(target_os = "macos")]
+    let _launch = SPAWN_LOCK.lock().unwrap();
+    command.spawn()
+}
+
+/// Close the fixture's stdout reader once concurrent launches have finished.
+pub fn close_stdout_reader(stdout: ChildStdout) {
+    // A fork can briefly hold even a close-on-exec end until it execs.
+    #[cfg(target_os = "macos")]
+    let _launch = SPAWN_LOCK.lock().unwrap();
+    drop(stdout);
+}
 
 /// Make a directory alias using a POSIX symlink or an unprivileged Windows junction.
 pub fn link_directory(link: &Path, target: &Path) {
@@ -42,43 +69,7 @@ pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
     let (staging, mut file) = Staging::create(path)?;
     file.write_all(contents)?;
     drop(file);
-    copy(&staging.0, path)
-}
-
-/// A staging file this module created, removed on drop.
-#[cfg(unix)]
-struct Staging(PathBuf);
-
-#[cfg(unix)]
-impl Staging {
-    /// Create a staging file beside `path` under a name no file has yet, so
-    /// an existing file is never truncated or removed.
-    fn create(path: &Path) -> io::Result<(Self, fs::File)> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let base = path.file_name().unwrap_or_default().to_string_lossy();
-        loop {
-            let next = NEXT.fetch_add(1, Ordering::Relaxed);
-            let name = format!("{base}.{}-{next}.staging", std::process::id());
-            let staging = path.with_file_name(name);
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staging)
-            {
-                Ok(file) => return Ok((Self(staging), file)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+    copy(staging.path(), path)
 }
 
 /// Copy the executable `source` to `path`, as [`write`] does.
@@ -107,13 +98,14 @@ pub fn copy(source: &Path, path: &Path) -> io::Result<()> {
 fn copy_while(source: &Path, path: &Path, meanwhile: impl FnOnce()) -> io::Result<()> {
     use std::io::{BufRead, BufReader, Write};
     const SCRIPT: &str = r#"exec 3>"$1" && echo && read -r go && cat "$2" >&3 && chmod 700 "$1""#;
-    let mut writer = Command::new("/bin/sh")
-        .args(["-c", SCRIPT, "sh"])
-        .arg(path)
-        .arg(source)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
+    let mut writer = spawn(
+        Command::new("/bin/sh")
+            .args(["-c", SCRIPT, "sh"])
+            .arg(path)
+            .arg(source)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    )?;
     let mut line = String::new();
     let opened = BufReader::new(writer.stdout.take().expect("the writer's stdout is piped"))
         .read_line(&mut line);
@@ -134,31 +126,203 @@ fn copy_while(source: &Path, path: &Path, meanwhile: impl FnOnce()) -> io::Resul
     opened.and(released)
 }
 
-/// The fake CLI for a test suite: the file `AGENT_SUBPROCESS_FAKE_CLI`
-/// names, else the executable cargo reports after building it with the
-/// locked dependencies in the workspace that holds `directory`.
-pub fn fake_cli(directory: &Path) -> PathBuf {
-    if let Some(path) = std::env::var_os("AGENT_SUBPROCESS_FAKE_CLI") {
-        return PathBuf::from(path);
+struct Fixture {
+    path: PathBuf,
+    _lease: Option<File>,
+}
+
+/// Use the supplied fake CLI or build one private copy for this test process.
+pub fn fake_cli(workspace: &Path) -> &'static Path {
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    &FIXTURE
+        .get_or_init(|| prepare_fixture(workspace, "fake-cli", "AGENT_SUBPROCESS_FAKE_CLI"))
+        .path
+}
+
+/// Use the supplied fake core or build and retain its own private copy.
+pub fn fake_core(workspace: &Path) -> &'static Path {
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    &FIXTURE
+        .get_or_init(|| prepare_fixture(workspace, "fake-core", "AGENT_SUBPROCESS_FAKE_CORE"))
+        .path
+}
+
+fn prepare_fixture(workspace: &Path, binary: &str, override_var: &str) -> Fixture {
+    if let Some(path) = std::env::var_os(override_var) {
+        return Fixture {
+            path: PathBuf::from(path),
+            _lease: None,
+        };
     }
+    let target = std::path::absolute(workspace)
+        .expect("an absolute Cargo workspace")
+        .join("target/rust-fixtures");
+    prepare_built_fixture(
+        &target,
+        binary,
+        || build_fixture(workspace, &target, binary),
+        |path| fs::remove_dir_all(path),
+    )
+}
+
+fn prepare_built_fixture(
+    target: &Path,
+    binary: &str,
+    build: impl FnOnce() -> PathBuf,
+    remove: impl FnMut(&Path) -> io::Result<()>,
+) -> Fixture {
+    let copies = target.join("copies");
+    fs::create_dir_all(&copies).expect("create the fixture build directory");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(target.join("fixture.lock"))
+        .expect("open the fixture build lock");
+    // Cargo republishes its named executable even on fresh builds. Keep other
+    // builders out of this target until we have copied the executable.
+    lock.lock().expect("lock the fixture build");
+    prune_copies(&copies, remove);
+    let built = build();
+    let directory = new_copy_directory(&copies).expect("reserve a fixture copy directory");
+    let lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(directory.join("lease"))
+        .expect("create the fixture lease");
+    lease.lock().expect("lease the private fixture copy");
+
+    // An orphaned copy shell can only open the stage in its own directory.
+    // `copy` waits for the writer to close before a test can run this image.
+    let stage = directory.join("copying");
+    copy(&built, &stage).expect("copy the built fixture");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let path = directory.join(format!("{binary}{suffix}"));
+    fs::rename(stage, &path).expect("publish the retained fixture");
+    Fixture {
+        path,
+        _lease: Some(lease),
+    }
+}
+
+fn new_copy_directory(copies: &Path) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    for serial in 0..100 {
+        let directory = copies.join(format!("{pid}-{stamp}-{serial}"));
+        match builder.create(&directory) {
+            Ok(()) => return Ok(directory),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("no unique fixture copy directory"))
+}
+
+fn prune_copies(copies: &Path, mut remove: impl FnMut(&Path) -> io::Result<()>) {
+    let Ok(entries) = fs::read_dir(copies) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join("lease"))
+        {
+            Ok(lease) if lease.try_lock().is_ok() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => continue,
+        }
+        // A child can outlive the lease and still hold the executable open.
+        // Leave failed removals for the next build so cleanup cannot block setup.
+        let _ = remove(&path);
+    }
+}
+
+fn build_fixture(workspace: &Path, target: &Path, binary: &str) -> PathBuf {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .args(["build", "--locked", "--quiet", "--package", "fake-cli"])
-        .args(["--message-format", "json"])
-        .current_dir(directory)
+        .arg("--target-dir")
+        .arg(target)
+        .args(["--bin", binary, "--message-format", "json"])
+        .current_dir(workspace)
         .stderr(Stdio::inherit())
         .output()
-        .expect("run cargo build for fake-cli");
-    assert!(output.status.success(), "building fake-cli failed");
+        .unwrap_or_else(|error| panic!("run cargo build for {binary}: {error}"));
+    assert!(output.status.success(), "building {binary} failed");
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find_map(|message| {
             let built =
-                message["reason"] == "compiler-artifact" && message["target"]["name"] == "fake-cli";
+                message["reason"] == "compiler-artifact" && message["target"]["name"] == binary;
             built.then(|| message["executable"].as_str().map(PathBuf::from))?
         })
-        .expect("cargo reports the fake-cli executable")
+        .unwrap_or_else(|| panic!("cargo did not report the {binary} executable"))
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_prune_does_not_block_publishing_a_new_fixture() {
+        let target = new_copy_directory(&std::env::temp_dir()).unwrap();
+        let old = target.join("copies/abandoned");
+        fs::create_dir_all(&old).unwrap();
+        fs::File::create(old.join("lease")).unwrap();
+        fs::write(
+            old.join(format!("fake-cli{}", std::env::consts::EXE_SUFFIX)),
+            b"old",
+        )
+        .unwrap();
+        let source = std::env::current_exe().unwrap();
+        let mut attempted = false;
+        let current = prepare_built_fixture(
+            &target,
+            "fake-cli",
+            || source.clone(),
+            |path| {
+                assert_eq!(path, old);
+                attempted = true;
+                Err(io::Error::from_raw_os_error(32)) // Windows ERROR_SHARING_VIOLATION.
+            },
+        );
+        assert!(attempted && old.is_dir());
+
+        let test =
+            "executable::fixture_tests::a_failed_prune_does_not_block_publishing_a_new_fixture";
+        let launched = Command::new(&current.path)
+            .args(["--list", "--exact", test])
+            .output()
+            .unwrap();
+        assert!(launched.status.success());
+        assert!(String::from_utf8_lossy(&launched.stdout).contains(test));
+
+        let next = prepare_built_fixture(
+            &target,
+            "fake-cli",
+            || source,
+            |path| fs::remove_dir_all(path),
+        );
+        assert!(!old.exists());
+        assert!(current.path.is_file());
+        drop((current, next));
+        fs::remove_dir_all(target).unwrap();
+    }
 }
 
 /// The regression for issue #30, made deterministic: a child is forked while

@@ -1,9 +1,11 @@
 # Multi-language architecture plan
 
-Version 0.5.1 ships the Rust core and the Python SDK with explicit resume,
-interactive chat, elevated permission modes and ephemeral chat. The
-[delivery order](#delivery-order) puts bug fixes, Linux and Windows live
-verification and the remaining Python work before the C# and Node.js SDKs.
+Version 0.6.0 adds validated final objects, Codex task reports and explicit
+Claude answer deltas to the Rust core and Python SDK on verified routes.
+Claude task reports remain refused on every route, and clean Codex runs
+provide snapshots. The [provider guide](providers.md) records the route
+limits and live Linux and Windows evidence. The
+[delivery order](#delivery-order) puts C# before Node.js.
 The [vision](../VISION.md) states the goals.
 
 ## Decision
@@ -132,7 +134,8 @@ Rules:
   A mode change in a persistent session reopens the provider between turns
   on the same native session and expires process-scoped grants.
 - **Retention.** Interactive chat is persistent by default. Version 0.5.1
-  also supports ephemeral chat on Claude Code 2.1.346 and Codex CLI 0.177.4.
+  added ephemeral chat. See the
+  [CLI version requirements](session-contract.md#interactive-sessions).
   Ephemeral chats cannot resume, set a title or switch modes.
 - **Attestation.** The core compares what the provider reports with what
   was requested and fails closed on any difference.
@@ -430,17 +433,21 @@ Each phase is one or more PRs into `dev` with independent review.
    support is on only when its checks pass. C# and Node.js inherit these
    features from the core.
 7. **Bug fixes.** Fix known bugs in the released core and Python SDK.
-8. **Linux and Windows verification.** Run live provider checks on both
-   systems and record the results alongside the existing macOS evidence.
-9. **Finish the Python SDK.** Add final JSON Schema output, opt-in live
-   task reports and live Codex text deltas for restricted runs. Verify
-   native Claude Code terminal handoff in a live check.
-10. **C# SDK (planned, 0.6.0).** `Client.RunAsync`, `Client.Start` returning a
+8. **Linux and Windows verification.** Live workflow checks are recorded
+   alongside macOS results in the [provider guide](providers.md). Evidence
+   applies only to the tested routes.
+9. **Python workflow features (0.6.0).** Final JSON Schema output, opt-in
+   Codex task reports and explicit Claude answer deltas on verified routes.
+   Claude task reports remain refused on every route (#142). Clean Codex
+   deltas and configured runs remain deferred. Native Claude Code terminal
+   handoff passed in both directions with a pre-trusted workspace:
+   [evidence](verification.md#claude-code-terminal-handoff).
+10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a
     session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
     `ListProvidersAsync`, an interactive session type and the same inherited
     features. Added to the release pipeline and smoke tests. It comes before
     Node.js because the first interactive consumer is a C# application.
-11. **Node.js SDK (planned, 0.7.0).** `client.run`, `client.start` with an async
+11. **Node.js SDK (planned).** `client.run`, `client.start` with an async
     iterator and `AbortSignal`, `client.listProviders` and an interactive
     session. It inherits the same features from the core. Added to the
     release pipeline and smoke tests.

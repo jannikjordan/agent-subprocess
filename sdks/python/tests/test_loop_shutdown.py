@@ -18,7 +18,6 @@ import os
 import select
 import signal
 import sys
-import tempfile
 import threading
 import time
 import types
@@ -30,7 +29,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from _binaries import fake_core
-from _scenarios import install_sidecar, read_observations
+from _scenarios import install_sidecar, read_observations, workspace_directory
 from agent_subprocess import Client, Prompt, RunRequest, Session, _core
 from test_sdk_conformance import HELLO, READY, with_run_id
 
@@ -58,7 +57,7 @@ class _PidLog(logging.Handler):
 
 class LoopShutdownTest(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.core = self.root / ("fake-core" + (".exe" if os.name == "nt" else ""))
@@ -246,7 +245,8 @@ class LoopShutdownTest(unittest.TestCase):
 
         def slow_kill(process):
             # The exit is reported well after the kill, as a busy host may.
-            asyncio.get_running_loop().call_later(0.3, kill, process)
+            time.sleep(0.3)
+            kill(process)
 
         with (
             patch.object(_core, "_KILL_AT_EXPIRY", True),
@@ -365,21 +365,6 @@ class LoopShutdownTest(unittest.TestCase):
         self.assertIs(events[-1].result, result)
 
 
-class _Operation:
-    """Stands in for the transport a core's owner reports to."""
-
-    def __init__(self):
-        self.exits: list[int | None] = []
-        self.orphaned = 0
-        self.process = None
-
-    def on_exit(self) -> None:
-        self.exits.append(self.process.returncode)
-
-    def on_orphaned(self) -> None:
-        self.orphaned += 1
-
-
 @unittest.skipIf(os.name == "nt", "the exit wait without reaping is POSIX only")
 class CoreProcessTest(unittest.TestCase):
     """The core's owner reaps it exactly once, whatever wait the host offers.
@@ -402,7 +387,7 @@ class CoreProcessTest(unittest.TestCase):
     }
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
@@ -412,37 +397,44 @@ class CoreProcessTest(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def run_owned(self, core: Path, kill: bool) -> _Operation:
+    def transport(self, core: Path, report=lambda *args, **kwargs: None):
+        request = RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=READY_BOUND)
+        operation = _core.RunOperation("run-owner", request)
+        return _core.CoreTransport(core, operation, lambda _: None, trace=types.SimpleNamespace(record=report))
+
+    def run_owned(self, core: Path, kill: bool):
         """Start `core` under its owner on a loop and wait for the exit report."""
-        operation = _Operation()
+        exits = []
 
         async def main():
-            process = operation.process = _core._CoreProcess(core, asyncio.get_running_loop(), operation.on_orphaned)
-            for fd in (0, 1, 2):
-                process.pipe(fd).close()
-                process.unpiped(fd)
-            process.watch(operation.on_exit)
-            if kill:
-                process.kill()
-            for _ in range(int(READY_BOUND / 0.01)):
-                if operation.exits:
-                    break
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(0.3)  # a second report would arrive now
+            spawned = asyncio.Event()
 
-        asyncio.run(main())
-        return operation
+            def report(event, **details):
+                if event == "spawn":
+                    spawned.set()
+                elif event == "exit":
+                    exits.append(details["code"])
+
+            transport = self.transport(core, report)
+            await asyncio.wait_for(spawned.wait(), READY_BOUND)
+            if kill:
+                transport._kill("test")
+            await asyncio.wait_for(transport.closed(), READY_BOUND)
+            return transport._process
+
+        process = asyncio.run(main())
+        process._thread.join(READY_BOUND)
+        self.assertFalse(process._thread.is_alive())
+        return process, exits
 
     def check_every_wait(self, body: str, expected: int, kill: bool = False) -> None:
         for variant, removed in self.VARIANTS.items():
             with self.subTest(wait=variant), removed():
-                operation = self.run_owned(self.script(body), kill)
-                process = operation.process
-                self.assertEqual(operation.exits, [expected], "the exit was not reported once with the core's status")
+                process, exits = self.run_owned(self.script(body), kill)
+                self.assertEqual(exits, [expected], "the exit was not reported once with the core's status")
                 with self.assertRaises(ChildProcessError, msg="the core was left unreaped"):
                     os.waitpid(process.pid, os.WNOHANG)
                 self.assertIsNone(process._popen, "the Popen outlived the reaping")
-                self.assertEqual(operation.orphaned, 0)
 
     def test_an_exiting_core_is_reaped_once_with_its_status(self):
         self.check_every_wait("exit 3", 3)
@@ -459,28 +451,8 @@ class CoreProcessTest(unittest.TestCase):
             return launched
 
         with patch.object(_core, "_spawn_core", slow_spawn):
-            operation = self.run_owned(self.script("exit 4"), kill=False)
-        self.assertEqual(operation.exits, [4])
-        self.assertEqual(operation.orphaned, 0)
-
-    def test_an_abandoned_launch_keeps_its_owner_until_the_loop_closed_the_adopted_pipe(self):
-        def owners() -> list[str]:
-            return [thread.name for thread in threading.enumerate()]
-
-        async def main():
-            loop = asyncio.get_running_loop()
-            process = _core._CoreProcess(self.script("exec sleep 30"), loop, _Operation().on_orphaned)
-            owner = f"agent-subprocess-core-{process.pid}"
-            process.abandon({0})  # the loop adopted stdin and has not closed it yet
-            await asyncio.sleep(0.6)
-            self.assertIsNotNone(process.returncode, "the abandoned core was not killed and reaped")
-            self.assertIn(owner, owners(), "the owner let go before the loop closed stdin")
-            process.pipe(0).close()
-            process.unpiped(0)
-            await asyncio.sleep(0.6)
-            self.assertNotIn(owner, owners(), "the owner never let go")
-
-        asyncio.run(main())
+            _, exits = self.run_owned(self.script("exit 4"), kill=False)
+        self.assertEqual(exits, [4])
 
     def test_a_poll_error_on_the_pidfd_is_no_exit(self):
         for flag in (select.POLLNVAL, select.POLLERR):
@@ -493,31 +465,57 @@ class CoreProcessTest(unittest.TestCase):
 
     def test_a_loop_closed_after_every_pipe_closed_still_releases_the_operation(self):
         loop = asyncio.new_event_loop()
-        operation = _Operation()
-        process = operation.process = _core._CoreProcess(self.script("exec sleep 30"), loop, operation.on_orphaned)
-        for fd in (0, 1, 2):
-            process.pipe(fd).close()
-            process.unpiped(fd)
-        process.watch(operation.on_exit)
-        loop.close()  # every pipe end confirmed closed; the exit report can never run
-        process.kill()
-        owner = f"agent-subprocess-core-{process.pid}"
-        give_up = time.monotonic() + READY_BOUND
-        while operation.orphaned == 0 or any(thread.name == owner for thread in threading.enumerate()):
-            self.assertLess(time.monotonic(), give_up, "the owner returned without releasing the operation")
-            time.sleep(0.01)
-        self.assertEqual((operation.exits, operation.orphaned, process.returncode), ([], 1, -signal.SIGKILL))
+        allow_exit = threading.Event()
+        await_exit = _core._CoreProcess._await_exit
+
+        def held_exit(owner, **options):
+            if not allow_exit.wait(READY_BOUND):
+                raise AssertionError("the loop did not close")
+            await_exit(owner, **options)
+
+        async def main():
+            spawned = asyncio.Event()
+
+            def record(event, **details):
+                if event == "spawn":
+                    spawned.set()
+
+            transport = self.transport(self.script("exec sleep 30"), record)
+            await asyncio.wait_for(spawned.wait(), READY_BOUND)
+            for fd in range(3):
+                transport._close_pipe(fd)
+            while transport._open_pipes:
+                await asyncio.sleep(0)
+            transport._kill("test")
+            return transport
+
+        with patch.object(_core._CoreProcess, "_await_exit", held_exit):
+            try:
+                transport = loop.run_until_complete(asyncio.wait_for(main(), READY_BOUND))
+            finally:
+                loop.close()
+                allow_exit.set()
+            process = transport._process
+            process._thread.join(READY_BOUND)
+        self.assertFalse(process._thread.is_alive())
+        self.assertNotIn(transport._task, _core._LIVE)
+        self.assertIsNone(transport._facts.exited_at)
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        transport._task._log_destroy_pending = False
 
     def test_an_owner_that_cannot_start_spawns_no_core(self):
-        loop = asyncio.new_event_loop()
-        self.addCleanup(loop.close)
-        operation = _Operation()
+        async def main():
+            transport = self.transport(self.script("exit 0"))
+            error = (await asyncio.wait_for(transport.result(), READY_BOUND)).result.error
+            await asyncio.wait_for(transport.closed(), READY_BOUND)
+            self.assertEqual((error.code, error.message), ("core_error", _core._INTERNAL))
+
         with (
             patch.object(_core, "_spawn_core") as spawn,
             patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")),
+            self.assertLogs("agent_subprocess", "ERROR"),
         ):
-            with self.assertRaises(RuntimeError):
-                _core._CoreProcess(self.script("exit 0"), loop, operation.on_orphaned)
+            asyncio.run(main())
         spawn.assert_not_called()
 
 
@@ -530,13 +528,14 @@ class OverlappedSpawnTest(unittest.TestCase):
         import msvcrt
         from asyncio import windows_utils
 
-        pipe, close_handle, open_handle, close_fd = (
-            windows_utils.pipe, _winapi.CloseHandle, msvcrt.open_osfhandle, os.close
+        pipe, pipe_handle, close_handle, open_handle, close_fd = (
+            windows_utils.pipe, windows_utils.PipeHandle, _winapi.CloseHandle, msvcrt.open_osfhandle, os.close
         )
         for failing in ("second pipe", "third pipe", "launch"):
             with self.subTest(failing=failing):
                 made: list[int] = []
                 closed: set[int] = set()
+                wrapped: dict[int, windows_utils.PipeHandle] = {}
                 descriptor_of: dict[int, int] = {}
                 closed_descriptors: set[int] = set()
 
@@ -548,20 +547,25 @@ class OverlappedSpawnTest(unittest.TestCase):
                     return pair
 
                 def closing(handle):
+                    close_handle(handle)
                     closed.add(handle)
-                    return close_handle(handle)
+
+                def wrapping(handle):
+                    wrapped[handle] = pipe_handle(handle)
+                    return wrapped[handle]
 
                 def adopting(handle, flags):
                     descriptor_of[handle] = open_handle(handle, flags)
                     return descriptor_of[handle]
 
                 def closing_descriptor(descriptor):
+                    close_fd(descriptor)
                     closed_descriptors.add(descriptor)
-                    return close_fd(descriptor)
 
                 argv = [str(self.missing())] if failing == "launch" else [sys.executable, "-c", "pass"]
                 with (
                     patch.object(windows_utils, "pipe", counted),
+                    patch.object(windows_utils, "PipeHandle", wrapping),
                     patch.object(_winapi, "CloseHandle", closing),
                     patch.object(msvcrt, "open_osfhandle", adopting),
                     patch.object(os, "close", closing_descriptor),
@@ -569,6 +573,8 @@ class OverlappedSpawnTest(unittest.TestCase):
                     with self.assertRaises(OSError):
                         _core._spawn_overlapped(argv)
                 self.assertTrue(made, "no pipe was made before the failure")
+                # PipeHandle.close uses the CloseHandle bound at import time.
+                closed.update(handle for handle, wrapper in wrapped.items() if wrapper.handle is None)
                 leaked = [
                     handle
                     for handle in made
@@ -577,7 +583,7 @@ class OverlappedSpawnTest(unittest.TestCase):
                 self.assertEqual(leaked, [], "a handle made before the failure stayed open")
 
     def missing(self) -> Path:
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         return Path(temporary.name) / "missing-core.exe"
 

@@ -1,17 +1,20 @@
 """Run direct elevated checks with credential-free provider processes."""
 
+import asyncio
+import errno
 import importlib.machinery
 import importlib.util
 import io
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/live-elevated-direct"
@@ -19,6 +22,9 @@ loader = importlib.machinery.SourceFileLoader("live_elevated_direct_test", str(S
 direct = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 sys.modules[loader.name] = direct
 loader.exec_module(direct)
+
+# Generous because it only bounds how long a row may take to start its fake child.
+STARTUP_SECONDS = 60
 
 
 @unittest.skipIf(os.name == "nt", "The live campaign uses POSIX file locks")
@@ -119,6 +125,22 @@ print('codex-cli 0.177.4')
             direct.check_cli_version((sys.executable, "-c", source), self.base, "codex", evidence,
                                      direct.time.monotonic() + 5)
         self.assertEqual(evidence.version, "unavailable")
+
+    def test_version_probe_cleanup_checks_the_group_after_a_darwin_refusal(self):
+        source = f"import sys; sys.stdout.write(' ' * {direct.MAX_VERSION_BYTES + 1})"
+        for gone, error in ((True, direct.Gate), (False, PermissionError)):
+            refused = PermissionError(errno.EPERM, "signal refused")
+            check = ProcessLookupError(errno.ESRCH, "group gone") if gone else None
+            with (
+                self.subTest(gone=gone),
+                patch.object(direct.sys, "platform", "darwin"),
+                patch.object(direct.os, "killpg", side_effect=[refused, check]) as kill,
+                self.assertRaises(error),
+            ):
+                direct.check_cli_version((sys.executable, "-c", source), self.base, "codex", direct.Evidence(),
+                                         direct.time.monotonic() + 5)
+            pid = kill.call_args_list[0].args[0]
+            self.assertEqual(kill.call_args_list, [call(pid, signal.SIGKILL), call(pid, 0)])
 
     def test_answer_delta_after_the_nonce_prevents_a_pass(self):
         code, line = self.exercise("X-A", "late-answer-delta")
@@ -333,7 +355,42 @@ auto_update = true
         self.assertTrue((target / "sentinel").is_file())
 
     def test_timeout_cancels_the_provider_group(self):
-        code, line = self.exercise("C-F", "timeout", keep=True, seconds=4)
+        # The row budget is a bounded startup allowance. Once the fake child reports ready, a short timer
+        # fires instead, so a slow machine cannot let the row finish and a fast one does not wait it out.
+        real_session = direct.run_session
+
+        async def short_timeout_after_child_ready(workspace, *args):
+            async with asyncio.timeout(None) as limit:
+                async def arm():
+                    while not (workspace / "child.ready").exists():
+                        await asyncio.sleep(0.05)
+                    limit.reschedule(asyncio.get_running_loop().time() + 1)
+
+                watcher = asyncio.create_task(arm())
+                try:
+                    await real_session(workspace, *args)
+                finally:
+                    watcher.cancel()
+
+        def stop_survivor():
+            for workspace in self.base.glob("*/home/Repository/temp/agent-subprocess-live/direct-*"):
+                (workspace / "fixture.stop").touch()
+                # Keep the marker until the child sees it, before TemporaryDirectory removes the scratch.
+                if (workspace / "child.lock").exists():
+                    with (workspace / "child.lock").open() as lock:
+                        deadline = direct.time.monotonic() + 5
+                        while True:
+                            try:
+                                direct.harness.fcntl.flock(lock, direct.harness.fcntl.LOCK_EX | direct.harness.fcntl.LOCK_NB)
+                                break
+                            except BlockingIOError:
+                                if direct.time.monotonic() >= deadline:
+                                    raise
+                                direct.time.sleep(0.05)
+
+        self.addCleanup(stop_survivor)
+        with patch.object(direct, "run_session", short_timeout_after_child_ready):
+            code, line = self.exercise("C-F", "timeout", keep=True, seconds=STARTUP_SECONDS)
         self.assertEqual(code, 1)
         self.assertIn("fail (row timeout)", line)
         workspace, = self.base.glob("*/home/Repository/temp/agent-subprocess-live/direct-*")

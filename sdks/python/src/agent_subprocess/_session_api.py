@@ -2,11 +2,10 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Mapping
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ._core import CoreTransport, SessionOperation
+from ._core import CoreLocation, CoreTransport, SessionOperation
 from ._models import SessionRequest
 from ._session_events import (
     CommandResult,
@@ -29,7 +28,7 @@ class AssistantSession:
     """An interactive session with one ordered event stream and many turns."""
 
     def __init__(
-        self, core: Path, request: SessionRequest, executable: tuple[str, ...] | None,
+        self, core: CoreLocation, request: SessionRequest, executable: tuple[str, ...] | None,
     ):
         self._ref = uuid4().hex
         self._provider = request.provider

@@ -4,25 +4,68 @@ use crate::auth::{Window, account_launch, check_subscription, usage_launches};
 use crate::claims::{Claim, Store};
 use crate::compat::{HelpCache, Installation};
 use crate::discovery;
+#[cfg(test)]
+use crate::evidence::Retention;
+use crate::evidence::{self, RunOptIn, RunRoute};
+use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
+use crate::platform::schema_file::SchemaFile;
 use crate::platform::{self, Platform};
-use crate::process::{Invocation, Reply, Stop, StopReason, check_deadline, command, run_child};
-use crate::protocol::{InventoryFrame, RunFrame, Writer};
-use crate::providers::{
-    Decoder, EventKind, Launch, Permission, Provider, Session, Settings, child_environment,
-    claude_launch, claude_session, codex_app_server, codex_run_launch, config_path, run_launch,
+use crate::process::{
+    Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment, run_child,
 };
+use crate::protocol::{InventoryFrame, RunEvent, RunFrame, RunResult, Writer};
+use crate::providers::{
+    Decoder, EventKind, Launch, Permission, Provider, Session, Settings, claude_launch,
+    claude_session, codex_app_server, codex_run_launch, config_path, run_launch, select_run,
+};
+use crate::reports::{Output as ReportOutput, ReportSpec};
+use crate::schema_subset::{Schema, ValidationBudget, ValidationError};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+#[cfg(test)]
+#[path = "../tests/conformance/run_producer_barrier.rs"]
+mod run_producer_barrier;
+
 const MAX_PROMPT_BYTES: usize = 1_048_576;
-const MAX_ANSWER_BYTES: usize = 4_194_304;
+pub(crate) const MAX_ANSWER_BYTES: usize = 4_194_304;
+
+pub(crate) fn check_answer_bytes(
+    bytes: usize,
+    remaining: usize,
+) -> std::result::Result<(), Failure> {
+    if bytes > remaining {
+        return Err(Failure::protocol(
+            "The CLI exceeded the 4 MiB answer limit.",
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_RUN_DELAY: Duration;
+    pub(crate) static TEST_DISCOVERY_CANDIDATES: Vec<std::path::PathBuf>;
+    static BEFORE_OUTPUT_VALIDATION: std::cell::RefCell<Option<ValidationHook>>;
+    static OBSERVE_SCHEMA_EXIT: Arc<tokio::sync::Notify>;
+    static OBSERVE_VALIDATION: Arc<ValidationObservation>;
+}
+
+#[cfg(test)]
+type ValidationHook = Box<dyn FnOnce(&Stop, Instant) + Send>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct ValidationObservation {
+    calls: std::sync::atomic::AtomicUsize,
+    drain_cut_off: std::sync::atomic::AtomicBool,
+    finished: tokio::sync::Notify,
 }
 
 /// The latest deadline the core schedules, far beyond any real budget.
@@ -96,7 +139,14 @@ async fn select_installation<'a>(
     let mut first_incompatible = None;
     let mut denial = None;
     let mut launch_error = None;
-    for binary in discovery::host_candidates(provider, platform) {
+    let candidates = || discovery::host_candidates(provider, platform);
+    #[cfg(test)]
+    let candidates = || {
+        TEST_DISCOVERY_CANDIDATES
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| candidates())
+    };
+    for binary in candidates() {
         let mut installation = candidate(vec![binary.into_os_string()]);
         match installation.check(launches).await {
             Ok(()) => {}
@@ -165,33 +215,334 @@ fn is_python_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
 }
 
+/// Bind the generated matcher to the core's evidence and fixture predicate.
+fn run_mode_refusal(
+    features: &[&str],
+    provider: Provider,
+    platform: Platform,
+    (permission, session): (Permission, Session<'_>),
+    executable: Option<&[String]>,
+) -> Option<Failure> {
+    let mode = crate::run_rules::RunMode {
+        provider: provider.name(),
+        os: platform.name(),
+        permissions: permission.name(),
+        retention: RunRoute::new(provider, platform, permission, session)
+            .retention
+            .name(),
+        features,
+    };
+    crate::run_rules::refusal(mode, &|feature, target| {
+        let opt_in = RunOptIn::ALL
+            .into_iter()
+            .find(|entry| entry.name() == feature)
+            .unwrap();
+        let permission = match target.permissions {
+            "prompt_only" => Permission::PromptOnly,
+            "workspace_read" => Permission::WorkspaceRead,
+            _ => unreachable!("generated permissions"),
+        };
+        let session = match target.retention {
+            "ephemeral" => Session::Ephemeral,
+            "persistent" => Session::Persistent,
+            "resume" => Session::Resume(""),
+            _ => unreachable!("generated retention"),
+        };
+        evidence::supports_route(
+            opt_in,
+            RunRoute::new(provider, platform, permission, session),
+            executable,
+        )
+    })
+}
+
+/// A compiled run opt-in payload.
+enum OptIn {
+    Schema(Schema),
+    Reports(ReportSpec),
+    AnswerDeltas,
+}
+
+impl OptIn {
+    fn compile(request: &RunFrame) -> std::result::Result<Self, Failure> {
+        if let Some(raw) = &request.output_schema {
+            Schema::compile(raw.get().as_bytes())
+                .map(Self::Schema)
+                .map_err(|_| {
+                    Failure::new(
+                        "invalid_request",
+                        "The output schema is outside the supported subset.",
+                    )
+                })
+        } else if let Some(raw) = &request.reports {
+            ReportSpec::read(raw.get().as_bytes()).map(Self::Reports)
+        } else {
+            Ok(Self::AnswerDeltas)
+        }
+    }
+}
+
 /// State shared by a run's record handler.
 struct RunState<'a> {
     decoder: Decoder,
     answer_bytes: usize,
     writer: &'a Writer,
     claim: Option<Claim>,
+    schema: Option<SchemaRun>,
+    schema_file: Option<SchemaFile>,
+    structured_output: Option<Box<RawValue>>,
+}
+
+struct SchemaRun {
+    schema: Arc<Schema>,
+    saw_record: bool,
+    malformed: Option<Failure>,
+    terminal_at: Option<Instant>,
+    validation: Option<JoinHandle<std::result::Result<Box<RawValue>, Failure>>>,
+}
+
+impl SchemaRun {
+    fn new(schema: Schema) -> Self {
+        Self {
+            schema: Arc::new(schema),
+            saw_record: false,
+            malformed: None,
+            terminal_at: None,
+            validation: None,
+        }
+    }
+
+    fn terminal(&mut self, payload: Option<String>, stop: &Stop, deadline: Instant) {
+        self.terminal_at = Some(Instant::now());
+        if let Some(payload) = payload {
+            let schema = Arc::clone(&self.schema);
+            let stop = stop.clone();
+            #[cfg(test)]
+            let gate = BEFORE_OUTPUT_VALIDATION
+                .try_with(|gate| gate.borrow_mut().take())
+                .ok()
+                .flatten();
+            #[cfg(test)]
+            let observation = OBSERVE_VALIDATION.try_with(Arc::clone).ok();
+            // Stdin dispatch and CLI exit observation share this runtime.
+            self.validation = Some(tokio::task::spawn_blocking(move || {
+                let result = validate_output(
+                    &payload,
+                    &schema,
+                    &stop,
+                    deadline,
+                    #[cfg(test)]
+                    gate,
+                    #[cfg(test)]
+                    observation.as_deref(),
+                );
+                if stop.is_set() {
+                    return Err(Failure::cancelled());
+                }
+                check_deadline(deadline)?;
+                #[cfg(test)]
+                if let Some(observation) = observation {
+                    observation.finished.notify_one();
+                }
+                result
+            }));
+        }
+    }
+
+    async fn validation(
+        &mut self,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> std::result::Result<Box<RawValue>, Failure> {
+        let Some(pending) = self.validation.take() else {
+            return Err(crate::providers::output_invalid());
+        };
+        // A ready worker already checked the clock at completion. Cleanup or
+        // a late poll of its result does not debit the budget a second time.
+        crate::process::before_stop(pending, stop, deadline)
+            .await?
+            .map_err(|_| {
+                Failure::new(
+                    "core_error",
+                    "Structured output validation did not complete.",
+                )
+            })?
+    }
+
+    async fn settle(
+        &mut self,
+        provider: Provider,
+        decoder: &Decoder,
+        exit: crate::process::Exit,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> std::result::Result<Box<RawValue>, Failure> {
+        #[cfg(test)]
+        let _ = OBSERVE_SCHEMA_EXIT.try_with(|observed| observed.notify_one());
+        #[cfg(test)]
+        let _ = OBSERVE_VALIDATION.try_with(|observed| {
+            observed.drain_cut_off.store(
+                matches!(exit.output, crate::process::Output::CutOff),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        });
+        let incomplete = exit.incomplete();
+        if self.terminal_at.is_some_and(|at| at >= deadline)
+            || (self.terminal_at.is_none()
+                && incomplete.as_ref().is_some_and(|f| f.code == "timeout"))
+        {
+            return Err(Failure::timeout());
+        }
+        let validation = self.validation(stop, deadline).await;
+        if let Err(failure) = &validation
+            && failure.code != "output_invalid"
+        {
+            return Err(failure.clone());
+        }
+        if !self.saw_record
+            && incomplete.is_none()
+            && exit.code == 1
+            && provider == Provider::Claude
+            && exit
+                .stderr
+                .starts_with("Error: --json-schema is not a valid JSON Schema")
+        {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Claude rejected output_schema. Use a schema accepted by --json-schema.",
+            ));
+        }
+        let terminal_problem = self.malformed.take().or_else(|| {
+            self.terminal_at
+                .is_none()
+                .then(|| incomplete.unwrap_or_else(missing_terminal))
+        });
+        settle_provider(
+            decoder,
+            &exit,
+            terminal_problem,
+            validation.as_ref().map(|_| ()).map_err(Clone::clone),
+            FailureOrder::Schema,
+        )?;
+        validation
+    }
+}
+
+fn validate_output(
+    payload: &str,
+    schema: &Schema,
+    stop: &Stop,
+    deadline: Instant,
+    #[cfg(test)] gate: Option<ValidationHook>,
+    #[cfg(test)] observation: Option<&ValidationObservation>,
+) -> std::result::Result<Box<RawValue>, Failure> {
+    #[cfg(test)]
+    if let Some(observation) = observation {
+        observation
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let payload =
+        Payload::read_output(payload.as_bytes()).map_err(|_| crate::providers::output_invalid())?;
+    #[cfg(test)]
+    if let Some(gate) = gate {
+        gate(stop, deadline);
+    }
+    schema
+        .validate(&payload.value, &mut ValidationBudget::new(stop, deadline))
+        .map_err(|error| match error {
+            ValidationError::TimedOut => Failure::timeout(),
+            ValidationError::Stopped(_) => Failure::cancelled(),
+            ValidationError::Mismatch | ValidationError::StepLimit => {
+                crate::providers::output_invalid()
+            }
+        })?;
+    RawValue::from_string(payload.into_compact()).map_err(|_| crate::providers::output_invalid())
 }
 
 impl RunState<'_> {
     fn record(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
-        let Some((kind, value)) = self.decoder.decode(record)? else {
-            return Ok(Reply::Nothing);
+        let event = self
+            .decoder
+            .decode_with_report_budget(record, MAX_ANSWER_BYTES - self.answer_bytes)?;
+        self.publish(event, true)?;
+        let record = self.decoder.take_report_record();
+        // The adapter accepted the original native bytes before editing
+        // its report state. Reassembled snapshots add no source bytes.
+        self.answer_bytes += record.original_answer_bytes;
+        self.publish_report_updates(record.events);
+        Ok(Reply::Nothing)
+    }
+
+    fn publish_report_updates(&self, updates: Vec<ReportOutput>) {
+        for update in updates {
+            let event = match update {
+                ReportOutput::Delta(text) => RunEvent::Plain(EventKind::AnswerDelta, Some(text)),
+                ReportOutput::Snapshot(text) => {
+                    RunEvent::Plain(EventKind::AnswerSnapshot, Some(text))
+                }
+                ReportOutput::Report(report) => RunEvent::Report(report),
+            };
+            self.writer.event(event);
+        }
+    }
+
+    fn record_schema(
+        &mut self,
+        record: &[u8],
+        stop: &Stop,
+        deadline: Instant,
+    ) -> std::result::Result<Reply, Failure> {
+        let schema = self.schema.as_mut().expect("schema route");
+        schema.saw_record = true;
+        let terminal = self.decoder.terminal;
+        match self.decoder.decode(record) {
+            Ok(event) => {
+                let visible = schema.malformed.is_none();
+                self.publish(event, visible)?;
+                if !terminal && self.decoder.terminal {
+                    self.schema.as_mut().expect("schema route").terminal(
+                        self.decoder.schema_payload.take(),
+                        stop,
+                        deadline,
+                    );
+                }
+            }
+            Err(error) if error.code == "protocol_error" => {
+                // Drain bounded stderr so a native failure can explain a
+                // malformed result. Permission failures still stop immediately.
+                schema.malformed.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(Reply::Nothing)
+    }
+
+    fn publish(
+        &mut self,
+        event: crate::providers::Decoded,
+        visible: bool,
+    ) -> std::result::Result<(), Failure> {
+        let Some((kind, value)) = event else {
+            return Ok(());
         };
         #[cfg(debug_assertions)]
         if kind == EventKind::Activity && crate::hooks::enabled(crate::hooks::PANIC_ON_ACTIVITY) {
             panic!("test hook: panic during a run");
         }
         if matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta) {
-            self.answer_bytes += value.len();
-            if self.answer_bytes > MAX_ANSWER_BYTES {
-                return Err(Failure::protocol(
-                    "The CLI exceeded the 4 MiB answer limit.",
-                ));
-            }
+            self.charge_answer(value.len())?;
         }
-        self.writer.event(kind, Some(value));
-        Ok(Reply::Nothing)
+        if visible {
+            self.writer.event(RunEvent::Plain(kind, Some(value)));
+        }
+        Ok(())
+    }
+
+    fn charge_answer(&mut self, bytes: usize) -> std::result::Result<(), Failure> {
+        check_answer_bytes(bytes, MAX_ANSWER_BYTES - self.answer_bytes)?;
+        self.answer_bytes += bytes;
+        Ok(())
     }
 }
 
@@ -211,7 +562,43 @@ async fn execute(
             .await
             .map_err(Into::into);
     }
+    if let Some(failure) = &request.selector_failure {
+        return Err(failure.as_ref().clone().into());
+    }
     let platform = check_platform()?;
+    let settings = Settings {
+        provider: request.provider,
+        model: request.selection.model.as_deref(),
+        effort: request.selection.effort.as_deref(),
+        permissions: &request.permissions,
+        persistent: request.persistent,
+        resume_session_id: request.resume_session_id.as_deref(),
+    };
+    let features: Vec<&str> = [
+        (request.output_schema.is_some(), "output_schema"),
+        (request.reports.is_some(), "reports"),
+        (request.answer_deltas, "answer_deltas"),
+    ]
+    .into_iter()
+    .filter_map(|(present, name)| present.then_some(name))
+    .collect();
+    let opt_in = if features.is_empty() {
+        None
+    } else {
+        let selection = select_run(&settings, true)?;
+        if let Some(failure) = run_mode_refusal(
+            &features,
+            request.provider,
+            platform,
+            selection,
+            request.executable.as_deref(),
+        ) {
+            return Err(failure.into());
+        }
+        let compiled = OptIn::compile(request)?;
+        crate::providers::validate_model_effort(settings.model, settings.effort)?;
+        Some((selection, compiled))
+    };
     let cwd = platform::resolve(Path::new(&request.cwd))
         .ok()
         .filter(|path| path.is_dir())
@@ -228,15 +615,29 @@ async fn execute(
         .into());
     }
     check_executable(request.executable.as_deref())?;
-    let settings = Settings {
-        provider: request.provider,
-        model: request.selection.model.as_deref(),
-        effort: request.selection.effort.as_deref(),
-        permissions: &request.permissions,
-        persistent: request.persistent,
-        resume_session_id: request.resume_session_id.as_deref(),
+    let selection = match &opt_in {
+        Some((selection, _)) => *selection,
+        None => select_run(&settings, false)?,
     };
-    let (_, run) = run_launch(&settings, &cwd)?;
+    let (_, session) = selection;
+    let mut run = run_launch(&settings, &cwd, selection)?;
+    let schema_operand = match opt_in {
+        Some((_, OptIn::Schema(schema))) => {
+            state.schema = Some(SchemaRun::new(schema));
+            state.decoder.enable_output_schema();
+            Some(run.add_output_schema(request.provider))
+        }
+        Some((_, OptIn::Reports(spec))) => {
+            run.add_reports(request.provider, &spec);
+            state.decoder.enable_reports(spec);
+            None
+        }
+        Some((_, OptIn::AnswerDeltas)) => {
+            run.add_opt_in_option(request.provider, RunOptIn::AnswerDeltas);
+            None
+        }
+        None => None,
+    };
     let argv = {
         let check = probe_directory(request.provider)?;
         let account = account_launch(request.provider, check.path())?;
@@ -264,16 +665,36 @@ async fn execute(
         .await?;
         installation.argv
     };
-    if let Some(id) = request.resume_session_id.as_deref() {
+    if let Session::Resume(id) = session {
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
-        let store = Store::new(provider, provider.store(&child_environment(), &cwd));
+        let store = Store::new(provider, provider.store(&restricted_environment(), &cwd));
         state.claim = Some(store.claim(id, true, stop, deadline).await?);
     }
     let run_command = command(&argv, run.argv());
+    let run_command = {
+        let mut command = run_command;
+        if let (Some(schema), Some(operand)) = (&state.schema, schema_operand) {
+            let value = match request.provider {
+                Provider::Claude => std::ffi::OsStr::new(schema.schema.compact()),
+                Provider::Codex => state
+                    .schema_file
+                    .insert(SchemaFile::new(&cwd, schema.schema.compact().as_bytes())?)
+                    .path_for_launch()?
+                    .as_os_str(),
+            };
+            operand.bind(&mut command[argv.len()..], value);
+        }
+        command
+    };
     let writer = state.writer;
-    let mut started = || writer.event(EventKind::Started, None);
-    let mut on_record = |record: &[u8]| state.record(record);
+    let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
+    let mut on_record = |record: &[u8]| {
+        if state.schema.is_some() {
+            return state.record_schema(record, stop, deadline);
+        }
+        state.record(record)
+    };
     let invocation = Invocation {
         argv: &run_command,
         cwd: &cwd,
@@ -291,6 +712,14 @@ async fn execute(
     )
     .await?;
     let decoder = &state.decoder;
+    if let Some(schema) = &mut state.schema {
+        state.structured_output = Some(
+            schema
+                .settle(request.provider, decoder, exit, stop, deadline)
+                .await?,
+        );
+        return Ok(());
+    }
     // A terminal result decoded within the budget stands, however the
     // drain after the exit ended; without one, the output missing at the
     // end could have decided the run.
@@ -299,33 +728,80 @@ async fn execute(
     {
         return Err(failure.into());
     }
-    let (code, stderr) = (exit.code, exit.stderr);
-    if let Some(error) = &decoder.error {
-        let error = if error.code == "provider_error" {
-            decoder.recognize(&stderr).unwrap_or_else(|| error.clone())
-        } else {
-            error.clone()
-        };
-        return Err(error.into());
-    }
+    settle_provider(
+        decoder,
+        &exit,
+        None,
+        usable_run_answer(decoder),
+        FailureOrder::Plain,
+    )?;
+    Ok(())
+}
+
+fn usable_run_answer(decoder: &Decoder) -> std::result::Result<(), Failure> {
     let answered = decoder
         .text
         .as_deref()
         .is_some_and(|text| !text.chars().all(is_python_space));
-    if code != 0 || !decoder.terminal || !answered {
-        if let Some(error) = decoder.hint.clone().or_else(|| decoder.recognize(&stderr)) {
-            return Err(error.into());
-        }
-        if code != 0 && decoder.terminal {
-            return Err(Failure::new(
-                "provider_error",
-                "The CLI exited unsuccessfully after its terminal event.",
-            )
-            .into());
-        }
-        return Err(Failure::protocol("The CLI exited without a usable terminal answer.").into());
+    if decoder.terminal && answered {
+        Ok(())
+    } else {
+        Err(missing_terminal())
     }
-    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureOrder {
+    Plain,
+    Schema,
+}
+
+fn settle_provider(
+    decoder: &Decoder,
+    exit: &crate::process::Exit,
+    terminal_problem: Option<Failure>,
+    answer: std::result::Result<(), Failure>,
+    order: FailureOrder,
+) -> std::result::Result<(), Failure> {
+    let native = decoder.error.as_ref();
+    if native.is_none() && exit.code == 0 && terminal_problem.is_none() && answer.is_ok() {
+        return Ok(());
+    }
+    let plain = order == FailureOrder::Plain;
+    if let Some(failure) = native
+        && failure.code != "provider_error"
+        && (plain || failure.code != "output_invalid")
+    {
+        return Err(failure.clone());
+    }
+    // A plain native failure already folded its own hints into the decoder's
+    // decision. A schema defect can still compete with a separate native hint.
+    let hint = if !plain || native.is_none() {
+        decoder.hint.clone()
+    } else {
+        None
+    };
+    if let Some(failure) = hint.or_else(|| decoder.recognize_run_stderr(&exit.stderr)) {
+        return Err(failure);
+    }
+    if let Some(failure) = terminal_problem.or_else(|| native.cloned()) {
+        return Err(failure);
+    }
+    if exit.code != 0 && decoder.terminal {
+        return Err(unsuccessful_exit());
+    }
+    answer
+}
+
+fn missing_terminal() -> Failure {
+    Failure::protocol("The CLI exited without a usable terminal answer.")
+}
+
+fn unsuccessful_exit() -> Failure {
+    Failure::new(
+        "provider_error",
+        "The CLI exited unsuccessfully after its terminal event.",
+    )
 }
 
 /// A run's outcome before the core settles its orphans.
@@ -335,13 +811,16 @@ pub struct RunOutcome {
     error: Option<Failure>,
     decoder: Decoder,
     claim: Option<Claim>,
+    schema_file: Option<SchemaFile>,
+    structured_output: Option<Box<RawValue>>,
 }
 
 impl RunOutcome {
     /// The `finished` result. Call it only after the last process of the
     /// operation is gone: an invalid frame that arrives until then still
     /// turns the result into `invalid_request` (docs/protocol.md).
-    pub fn finish(self, stop: &Stop) -> Value {
+    pub fn finish(self, stop: &Stop) -> RunResult {
+        drop(self.schema_file);
         let release_error = Claim::release(self.claim).err();
         let error = if stop.reason() == Some(StopReason::Invalid) {
             Some(Failure::invalid_frame())
@@ -355,16 +834,17 @@ impl RunOutcome {
             Some(_) => "failed",
         };
         let decoder = self.decoder;
-        json!({
-            "run_id": self.run_id,
-            "provider": self.provider.name(),
-            "status": status,
-            "text": if error.is_none() { decoder.text } else { None },
-            "error": error.as_ref().map(Failure::to_json),
-            "native_session_id": decoder.native_session_id,
-            "actual_model": decoder.actual_model,
-            "usage": decoder.usage,
-        })
+        RunResult {
+            run_id: self.run_id,
+            provider: self.provider.name(),
+            status,
+            text: decoder.text.filter(|_| error.is_none()),
+            error: error.as_ref().map(Failure::to_json),
+            native_session_id: decoder.native_session_id,
+            actual_model: decoder.actual_model,
+            usage: decoder.usage,
+            structured_output: self.structured_output.filter(|_| error.is_none()),
+        }
     }
 }
 
@@ -381,14 +861,32 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         answer_bytes: 0,
         writer,
         claim: None,
+        schema: None,
+        schema_file: None,
+        structured_output: None,
     };
-    let outcome = execute(&request, &mut state, stop, deadline).await;
+    let guarded =
+        request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas;
+    let execution = execute(&request, &mut state, stop, deadline);
+    let outcome = if guarded {
+        crate::process::CHECK_RUN_ARGUMENTS
+            .scope((), execution)
+            .await
+    } else {
+        execution.await
+    };
+    if outcome.is_err() {
+        let pending = state.decoder.interrupt_reports();
+        state.publish_report_updates(pending);
+    }
     RunOutcome {
         run_id: request.run_id,
         provider: request.provider,
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
         claim: state.claim,
+        schema_file: state.schema_file,
+        structured_output: state.structured_output,
     }
 }
 
@@ -398,6 +896,8 @@ pub struct ProviderInfo {
     executable: Option<String>,
     version: Option<String>,
     compatible: bool,
+    /// The run opt-ins requestable on the local fresh prompt_only route.
+    features: Vec<&'static str>,
     interactive: bool,
     auth_status: &'static str,
     plan: Option<String>,
@@ -419,14 +919,17 @@ impl ProviderInfo {
             "usage_status": self.usage_status,
             "error": self.error.as_ref().map(Failure::to_json),
         });
+        let mut features = self.features.clone();
         if self.interactive {
-            let mut features = vec![crate::evidence::INTERACTIVE];
+            features.push(evidence::INTERACTIVE);
             features.extend(
-                crate::evidence::PERMISSION_MODES
+                evidence::PERMISSION_MODES
                     .iter()
                     .map(|&(_, feature)| feature)
-                    .filter(|feature| crate::evidence::supports(self.provider, feature)),
+                    .filter(|feature| evidence::supports(self.provider, feature)),
             );
+        }
+        if !features.is_empty() {
             entry["features"] = json!(features);
         }
         entry
@@ -445,22 +948,45 @@ async fn probe_provider(
     check_executable(executable)?;
     let check = probe_directory(info.provider)?;
     // Compatible means: account status and a prompt_only run can launch.
-    let run = match info.provider {
-        Provider::Codex => codex_run_launch(
-            Permission::PromptOnly,
-            None,
-            None,
-            config_path(check.path())?,
-            Session::Ephemeral,
-        ),
-        Provider::Claude => claude_launch(
-            Permission::PromptOnly,
-            None,
-            None,
-            "text",
-            Session::Ephemeral,
-        ),
+    let base_run = || -> Result<Launch> {
+        Ok(match info.provider {
+            Provider::Codex => codex_run_launch(
+                Permission::PromptOnly,
+                None,
+                None,
+                config_path(check.path())?,
+                Session::Ephemeral,
+            ),
+            Provider::Claude => claude_launch(
+                Permission::PromptOnly,
+                None,
+                None,
+                "text",
+                Session::Ephemeral,
+            ),
+        })
     };
+    let run = base_run()?;
+    let mut opt_in_runs = Vec::new();
+    for opt_in in RunOptIn::ALL {
+        let route = RunRoute::new(
+            info.provider,
+            platform,
+            Permission::PromptOnly,
+            Session::Ephemeral,
+        );
+        // Inventory cannot prove that Codex accepts its report instruction key
+        // without inference, so Codex never lists reports.
+        let probeable = match opt_in {
+            RunOptIn::OutputSchema => true,
+            RunOptIn::Reports | RunOptIn::AnswerDeltas => info.provider == Provider::Claude,
+        };
+        if probeable && evidence::supports_route(opt_in, route, executable) {
+            let mut launch = base_run()?;
+            launch.add_opt_in_option(info.provider, opt_in);
+            opt_in_runs.push((opt_in.name(), launch));
+        }
+    }
     let account = account_launch(info.provider, check.path())?;
     let provider = info.provider;
     let help = HelpCache::default();
@@ -481,6 +1007,17 @@ async fn probe_provider(
                 .first()
                 .map(|path| platform::display_path(path));
             info.compatible = installation.compatible();
+            if info.compatible {
+                for (feature, launch) in &opt_in_runs {
+                    if installation
+                        .missing(&[launch])
+                        .await
+                        .is_ok_and(|problem| problem.is_none())
+                    {
+                        info.features.push(feature);
+                    }
+                }
+            }
             let outcome = account_info(
                 info,
                 &mut installation,
@@ -569,6 +1106,7 @@ async fn provider_info(
         executable: None,
         version: None,
         compatible: false,
+        features: Vec::new(),
         interactive: false,
         auth_status: "unknown",
         plan: None,
@@ -655,6 +1193,252 @@ pub fn invalid_inventory() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn inventory_candidate(root: &Path, slot: &str, version: &str, omit: &[&str]) -> PathBuf {
+        let directory = root.join(slot);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("claude.exe");
+        fake_cli::executable::copy(evidence::schema_fake_cli(), &path).unwrap();
+        std::fs::write(
+            directory.join("claude.exe.scenario.json"),
+            json!({
+                "help": {"omit": omit},
+                "version": version,
+                "account": {"result": {
+                    "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                    "subscriptionType": "pro",
+                }},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn inventory_opt_ins_belong_to_the_base_candidate() {
+        for opt_in in RunOptIn::ALL {
+            inventory_opt_in_belongs_to_the_base_candidate(opt_in).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_keeps_the_base_candidate_when_its_reader_is_slow() {
+        crate::process::TEST_RECORD_PAUSE
+            .scope(
+                std::cell::RefCell::new(vec![Duration::from_millis(750); 2]),
+                inventory_opt_in_belongs_to_the_base_candidate(RunOptIn::OutputSchema),
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn inventory_keeps_candidates_when_the_first_read_is_delayed_after_exit() {
+        crate::process::TEST_FIRST_READ_DELAY
+            .scope(
+                std::cell::RefCell::new(Some(Duration::from_millis(750))),
+                inventory_opt_in_belongs_to_the_base_candidate(RunOptIn::OutputSchema),
+            )
+            .await;
+    }
+
+    async fn inventory_opt_in_belongs_to_the_base_candidate(opt_in: RunOptIn) {
+        let feature = opt_in.name();
+        crate::process::start_test_spawner();
+        let provider = Provider::Claude;
+        let platform = platform::current().unwrap();
+        let a_version = "2.1.350 (Claude Code)";
+        let b_version = "2.1.351 (Claude Code)";
+        let flag = opt_in.flag(provider);
+        let route = RunRoute::new(
+            provider,
+            platform,
+            Permission::PromptOnly,
+            Session::Ephemeral,
+        );
+        // D uses the baseline streaming switch, so its absence excludes the
+        // whole candidate rather than only an optional payload feature.
+        let cases = if opt_in == RunOptIn::AnswerDeltas {
+            [
+                (vec!["--resume"], vec![], true, true, true),
+                (vec!["--resume", flag], vec![], false, false, true),
+                (vec!["--resume", "--safe-mode"], vec![], false, false, true),
+            ]
+        } else {
+            [
+                (vec!["--resume", flag], vec![], true, false, true),
+                (vec!["--resume"], vec![flag], true, true, false),
+                (vec!["--resume", "--safe-mode"], vec![], false, false, true),
+            ]
+        };
+        for (a_options, b_options, a_base, a_schema, b_schema) in cases {
+            let root = platform::TemporaryDirectory::for_test();
+            let a = inventory_candidate(root.path(), "a", a_version, &a_options);
+            let b = inventory_candidate(root.path(), "b", b_version, &b_options);
+            let (_handle, stop) = crate::process::stop_channel();
+            // Each independent operation gets its own request budget.
+            let deadline = || Instant::now() + Duration::from_secs(15);
+            TEST_DISCOVERY_CANDIDATES
+                .scope(
+                    vec![a.clone(), b.clone()],
+                    evidence::TEST_RUN_ROUTES.scope(vec![route], async {
+                        let info = provider_info(provider, None, false, &stop, deadline()).await;
+                        let (base, version, has_schema) = if a_base {
+                            (&a, a_version, a_schema)
+                        } else {
+                            (&b, b_version, b_schema)
+                        };
+                        assert_eq!(
+                            info.executable.as_deref(),
+                            base.to_str(),
+                            "{}",
+                            info.to_json()
+                        );
+                        assert_eq!(info.version.as_deref(), Some(version));
+                        assert!(info.compatible);
+                        assert_eq!(info.features.contains(&feature), has_schema);
+                        assert!(info.interactive, "{}", info.to_json());
+
+                        for (binary, version, base, schema, interactive) in [
+                            (&a, a_version, a_base, a_schema, false),
+                            (&b, b_version, true, b_schema, true),
+                        ] {
+                            let argv = [binary.to_str().unwrap().to_owned()];
+                            let info =
+                                provider_info(provider, Some(&argv), false, &stop, deadline())
+                                    .await;
+                            assert_eq!(info.executable.as_deref(), binary.to_str());
+                            assert_eq!(info.version.as_deref(), Some(version));
+                            assert_eq!(info.compatible, base);
+                            assert_eq!(info.interactive, interactive);
+                            let entry = info.to_json();
+                            assert_eq!(
+                                entry["features"].as_array().is_some_and(|names| {
+                                    names.iter().any(|name| name == feature)
+                                }),
+                                schema
+                            );
+                        }
+
+                        let mut run = claude_launch(
+                            Permission::PromptOnly,
+                            None,
+                            None,
+                            "text",
+                            Session::Ephemeral,
+                        );
+                        run.add_opt_in_option(provider, opt_in);
+                        let account = account_launch(provider, root.path()).unwrap();
+                        let direct = find_installation(
+                            provider,
+                            platform,
+                            None,
+                            &[&account, &run],
+                            root.path(),
+                            &stop,
+                            deadline(),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(direct.compatible());
+                        assert_eq!(
+                            direct.argv[0],
+                            if a_schema {
+                                a.as_os_str()
+                            } else {
+                                b.as_os_str()
+                            }
+                        );
+                    }),
+                )
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn run_rules_use_shared_test_route_evidence_outside_macos() {
+        let argv = vec![evidence::schema_fake_cli().to_str().unwrap().to_owned()];
+        for platform in [Platform::Linux, Platform::Win32] {
+            for provider in Provider::ALL {
+                let selection = (Permission::PromptOnly, Session::Ephemeral);
+                let route = RunRoute::new(provider, platform, selection.0, selection.1);
+                for feature in RunOptIn::ALL {
+                    let features = [feature.name()];
+                    // Fixture evidence can satisfy a missing receipt, not a static exclusion.
+                    let expected = crate::run_rules::refusal(
+                        crate::run_rules::RunMode {
+                            provider: provider.name(),
+                            os: platform.name(),
+                            permissions: selection.0.name(),
+                            retention: route.retention.name(),
+                            features: &features,
+                        },
+                        &|_, _| true,
+                    );
+                    let refusal = |executable| {
+                        run_mode_refusal(&features, provider, platform, selection, executable)
+                    };
+                    let packaged = crate::run_rules::EVIDENCE.contains(&(
+                        feature.name(),
+                        provider.name(),
+                        platform.name(),
+                        selection.0.name(),
+                        route.retention.name(),
+                    ));
+                    assert_eq!(refusal(Some(&argv)).is_none(), packaged);
+                    evidence::TEST_RUN_ROUTES
+                        .scope(vec![], async {
+                            assert!(refusal(Some(&argv)).is_some());
+                        })
+                        .await;
+                    evidence::TEST_RUN_ROUTES
+                        .scope(vec![route], async {
+                            assert!(evidence::supports_route(feature, route, Some(&argv)));
+                            assert_eq!(refusal(Some(&argv)), expected);
+                            assert!(refusal(None).is_some());
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_inventory_never_lists_unprobeable_reports() {
+        crate::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let scenario = root.path().join("codex.json");
+        let help = concat!(
+            include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+            "\n",
+            include_str!("../../../../protocol/conformance/help/codex-app-server.txt"),
+        );
+        let account =
+            json!({"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true});
+        let fixture =
+            json!({"help":{"raw":help},"version":"codex-cli 0.177.4","account":{"result":account}});
+        std::fs::write(&scenario, fixture.to_string()).unwrap();
+        let argv = [
+            evidence::schema_fake_cli().to_str().unwrap().to_owned(),
+            scenario.to_str().unwrap().to_owned(),
+        ];
+        let route = RunRoute::new(
+            Provider::Codex,
+            platform::current().unwrap(),
+            Permission::PromptOnly,
+            Session::Ephemeral,
+        );
+        let (_handle, stop) = crate::process::stop_channel();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let info = evidence::TEST_RUN_ROUTES
+            .scope(vec![route], async {
+                provider_info(Provider::Codex, Some(&argv), false, &stop, deadline).await
+            })
+            .await;
+        assert!(info.compatible, "{:?}", info.error.map(|f| f.message));
+        assert_eq!(info.features, [evidence::OUTPUT_SCHEMA]);
+    }
 
     #[test]
     fn a_denied_candidate_is_not_reported_as_missing() {
@@ -675,6 +1459,2359 @@ mod tests {
         assert_eq!(
             deadline_after(1.5, start),
             start + Duration::from_millis(1500)
+        );
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+    use crate::protocol::{Inbound, ModelSelection, parse_frame, read_line};
+    use std::cell::RefCell;
+    use std::future::{Future, ready};
+    use std::io::{self, BufReader, Read, Write};
+    use tokio::sync::{Notify, mpsc, oneshot};
+
+    const SCHEMA: &str = r#"{"type":"object","properties":{"n":{"type":"number"}},"required":["n"],"additionalProperties":false}"#;
+    const PRECISE: &str = r#"{"n":0.1234567890123456789012345678901234}"#;
+    const RETRIES: &str = "error_max_structured_output_retries";
+    const STARTUP_REJECTION: &str =
+        "Error: --json-schema is not a valid JSON Schema: synthetic diagnostic";
+
+    struct CloseWriter(Writer);
+
+    impl Drop for CloseWriter {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+
+    async fn run_wire<F: Future<Output = ()>>(
+        provider: Provider,
+        schema: Option<&str>,
+        steps: Vec<Value>,
+        budget: Duration,
+        control: impl FnOnce(mpsc::Sender<Inbound>, std::path::PathBuf) -> F,
+    ) -> Vec<u8> {
+        run_wire_with(
+            provider,
+            schema,
+            steps,
+            budget,
+            |sink| sink,
+            |input, root, mut output| async move {
+                let bytes = tokio::task::spawn_blocking(move || {
+                    let mut bytes = Vec::new();
+                    output.read_to_end(&mut bytes).unwrap();
+                    bytes
+                });
+                control(input, root).await;
+                bytes.await.unwrap()
+            },
+        )
+        .await
+    }
+
+    tokio::task_local! {
+        /// The report specification a wire test sends in its run frame.
+        pub(super) static WIRE_REPORTS: Box<RawValue>;
+    }
+
+    pub(super) async fn run_wire_with<W: Write, F: Future<Output = Vec<u8>>>(
+        provider: Provider,
+        schema: Option<&str>,
+        steps: Vec<Value>,
+        budget: Duration,
+        wrap_sink: impl FnOnce(io::PipeWriter) -> W + Send + 'static,
+        control: impl FnOnce(mpsc::Sender<Inbound>, std::path::PathBuf, io::PipeReader) -> F,
+    ) -> Vec<u8> {
+        let platform = platform::current().unwrap();
+        let root = platform::TemporaryDirectory::for_test();
+        let cwd = root.path().join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        let scenario_path = root.path().join("scenario.json");
+        let (help, account) = match provider {
+            Provider::Codex => (
+                concat!(
+                    include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
+                    "\n",
+                    include_str!("../../../../protocol/conformance/help/codex-app-server.txt"),
+                ),
+                json!({"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true}),
+            ),
+            Provider::Claude => (
+                concat!(
+                    include_str!("../../../../protocol/conformance/help/claude.txt"),
+                    "\n",
+                    include_str!("../../../../protocol/conformance/help/claude-auth-status.txt"),
+                ),
+                json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}),
+            ),
+        };
+        let scenario = json!({
+            "help": {"raw": help},
+            "account": {"result": account},
+            "run": {"steps": steps},
+        });
+        std::fs::write(&scenario_path, scenario.to_string()).unwrap();
+        let request = RunFrame {
+            run_id: "schema-wire".to_owned(),
+            provider,
+            cwd: cwd.to_str().unwrap().to_owned(),
+            prompt: "Synthetic request".to_owned(),
+            selection: ModelSelection {
+                model: None,
+                effort: None,
+            },
+            permissions: "prompt_only".to_owned(),
+            deadline_seconds: budget.as_secs_f64(),
+            executable: Some(vec![
+                evidence::schema_fake_cli().to_str().unwrap().to_owned(),
+                scenario_path.to_str().unwrap().to_owned(),
+            ]),
+            persistent: false,
+            resume_session_id: None,
+            selector_failure: None,
+            output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),
+            reports: WIRE_REPORTS.try_with(Clone::clone).ok(),
+            answer_deltas: false,
+        };
+        let (output, sink) = io::pipe().unwrap();
+        crate::process::start_test_spawner();
+        let (opened, input) = oneshot::channel();
+        let serve = crate::serve(|identity, sender, _, _| {
+            let (writer, thread) = Writer::start_sink(identity, || wrap_sink(sink))?;
+            let close = CloseWriter(writer.clone());
+            sender.try_send(Inbound::Run(request)).expect("send run");
+            assert!(opened.send(sender).is_ok());
+            Ok((writer, move || {
+                drop(close);
+                thread.join().unwrap();
+            }))
+        });
+        let routes = vec![RunRoute {
+            provider,
+            platform,
+            permission: Permission::PromptOnly,
+            retention: Retention::Ephemeral,
+        }];
+        let control = async {
+            // Hold stdin open after the controller returns so EOF cannot decide the run.
+            let input = input.await.unwrap();
+            let bytes = control(input.clone(), root.path().to_path_buf(), output).await;
+            (input, bytes)
+        };
+        // The slow probe and filesystem bounds on Windows run under CI too.
+        let (code, (_input, bytes)) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(evidence::TEST_RUN_ROUTES.scope(routes, serve), control)
+        })
+        .await
+        .expect("run or controller stalled");
+        assert_eq!(code, 0);
+        bytes
+    }
+
+    pub(super) fn terminal(wire: &[u8]) -> Value {
+        let body = wire.strip_suffix(b"\n").expect("newline terminated frames");
+        let mut frames = body.split(|byte| *byte == b'\n').map(|line| {
+            assert!(line.len() < crate::protocol::MAX_CORE_FRAME);
+            serde_json::from_slice::<Value>(line).unwrap()
+        });
+        assert_eq!(frames.next().unwrap()["type"], "hello");
+        let mut sequence = 0;
+        while let Some(frame) = frames.next() {
+            if frame["type"] == "finished" {
+                assert!(
+                    frames.next().is_none(),
+                    "multiple terminal or trailing frames"
+                );
+                return frame["result"].clone();
+            }
+            sequence += 1;
+            assert_eq!(frame["sequence"], sequence);
+        }
+        panic!("no terminal frame");
+    }
+
+    fn assert_error(result: &Value, code: &str) {
+        assert_eq!(result["error"]["code"], code, "{result}");
+        assert!(result["text"].is_null());
+        assert!(result.get("structured_output").is_none());
+    }
+
+    pub(super) fn emit(event: Value) -> Value {
+        json!({"emit": event})
+    }
+
+    pub(super) fn codex_item(id: &str, phase: Option<&str>, text: &str) -> Value {
+        let mut event = json!({"type":"item.completed","item":{
+            "type":"agent_message","id":id,"text":text
+        }});
+        if let Some(phase) = phase {
+            event["item"]["phase"] = json!(phase);
+        }
+        event
+    }
+
+    pub(super) async fn wire(
+        provider: Provider,
+        schema: Option<&str>,
+        steps: Vec<Value>,
+    ) -> Vec<u8> {
+        run_wire(provider, schema, steps, Duration::from_secs(18), |_, _| {
+            ready(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn codex_schema_selects_one_completed_authority() {
+        let comment = codex_item("comment", Some("commentary"), PRECISE);
+        let partial = codex_item("partial", Some("partial_answer"), PRECISE);
+        let final_answer = codex_item("final", Some("final_answer"), PRECISE);
+        let first = codex_item("first", None, PRECISE);
+        let other = codex_item("other", None, r#"{"n":4}"#);
+        let cases = [
+            (
+                "phased",
+                vec![comment.clone(), partial.clone(), final_answer.clone()],
+                true,
+            ),
+            (
+                "phased replay",
+                vec![final_answer.clone(), final_answer.clone()],
+                true,
+            ),
+            ("commentary only", vec![comment.clone()], false),
+            (
+                "commentary then invalid final",
+                vec![
+                    comment.clone(),
+                    codex_item("final", Some("final_answer"), "invalid"),
+                ],
+                false,
+            ),
+            ("partial then unphased", vec![partial, first.clone()], false),
+            ("no assistant", vec![], false),
+            ("one unphased", vec![first.clone()], true),
+            ("unphased replay", vec![first.clone(), first.clone()], true),
+            ("two unphased", vec![first.clone(), other.clone()], false),
+            (
+                "two phased finals",
+                vec![
+                    final_answer,
+                    codex_item("other", Some("final_answer"), PRECISE),
+                ],
+                false,
+            ),
+        ];
+        let turn = json!({"type":"turn.completed","thread_id":"thread","turn_id":"turn"});
+        for (case, items, good) in cases {
+            let mut steps = vec![emit(
+                json!({"type":"turn.started","thread_id":"thread","turn_id":"turn"}),
+            )];
+            steps.extend(items.into_iter().map(emit));
+            steps.push(emit(turn.clone()));
+            let wire = wire(Provider::Codex, Some(SCHEMA), steps).await;
+            let result = terminal(&wire);
+            if good {
+                assert_eq!(result["text"], PRECISE, "{case}");
+                assert!(
+                    String::from_utf8_lossy(&wire)
+                        .contains(&format!(r#""structured_output":{PRECISE}"#)),
+                    "{case}"
+                );
+            } else {
+                assert_eq!(
+                    result["error"]["code"], "output_invalid",
+                    "{case}: {result}"
+                );
+                assert!(result.get("structured_output").is_none());
+            }
+        }
+        let baseline = wire(
+            Provider::Codex,
+            None,
+            vec![emit(first), emit(other), emit(turn)],
+        )
+        .await;
+        let result = terminal(&baseline);
+        assert_eq!(result["text"], r#"{"n":4}"#);
+        assert!(result.get("structured_output").is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_schema_remembers_phase_before_item_completion() {
+        for (stage, id) in [("item.started", "unfinished"), ("item.updated", "answer")] {
+            let mut commentary = codex_item(id, Some("commentary"), PRECISE);
+            commentary["type"] = json!(stage);
+            let steps = vec![
+                emit(commentary),
+                emit(codex_item("answer", None, PRECISE)),
+                emit(json!({"type":"turn.completed"})),
+            ];
+            assert_error(
+                &terminal(&wire(Provider::Codex, Some(SCHEMA), steps).await),
+                "output_invalid",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_schema_replay_preserves_reported_phase_presence() {
+        let final_phase = Some("final_answer");
+        for (phase, replay_phase) in [
+            (final_phase, final_phase),
+            (None, None),
+            (final_phase, None),
+            (None, final_phase),
+        ] {
+            let mut start = codex_item("answer", final_phase, PRECISE);
+            start["type"] = json!("item.started");
+            let steps = vec![
+                emit(start),
+                emit(codex_item("answer", phase, PRECISE)),
+                emit(codex_item("answer", replay_phase, PRECISE)),
+                emit(json!({"type":"turn.completed"})),
+            ];
+            let bytes = wire(Provider::Codex, Some(SCHEMA), steps).await;
+            let result = terminal(&bytes);
+            if phase == replay_phase {
+                assert_eq!(result["text"], PRECISE);
+                assert_eq!(
+                    String::from_utf8_lossy(&bytes)
+                        .matches(r#""kind":"answer_snapshot""#)
+                        .count(),
+                    1
+                );
+            } else {
+                assert_error(&result, "protocol_error");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_schema_stops_a_forbidden_tool_with_a_conflicting_id() {
+        let steps = vec![
+            emit(codex_item("reused", None, PRECISE)),
+            emit(json!({"type":"item.started","item":{"type":"command_execution","id":"reused"}})),
+            json!({"wait_for_file":"never-released","timeout_ms":19000}),
+        ];
+        let bytes = run_wire(
+            Provider::Codex,
+            Some(SCHEMA),
+            steps,
+            Duration::from_secs(6),
+            |_, _| ready(()),
+        )
+        .await;
+        assert_error(&terminal(&bytes), "permission_denied");
+    }
+
+    #[tokio::test]
+    async fn codex_schema_requires_a_native_failure_message() {
+        for (error, code) in [
+            (None, "protocol_error"),
+            (Some(Value::Null), "protocol_error"),
+            (Some(json!({"message":null})), "protocol_error"),
+            (Some(json!({"message":9})), "protocol_error"),
+            (
+                Some(json!({"message":"Synthetic failure"})),
+                "provider_error",
+            ),
+            (Some(json!({"message":"please log in"})), "auth_required"),
+        ] {
+            let mut event = json!({"type":"turn.failed"});
+            if let Some(error) = error {
+                event["error"] = error;
+            }
+            let steps = vec![emit(event), json!({"exit":1})];
+            assert_error(
+                &terminal(&wire(Provider::Codex, Some(SCHEMA), steps).await),
+                code,
+            );
+        }
+        let steps = vec![emit(json!({"type":"turn.failed"})), json!({"exit":1})];
+        assert_error(
+            &terminal(&wire(Provider::Codex, None, steps).await),
+            "provider_error",
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_and_schema_settlement_prefer_specific_diagnostics() {
+        let steps = vec![
+            emit(json!({"type":"turn.failed","error":{"message":"Synthetic failure"}})),
+            json!({"stderr":"Please log in"}),
+            json!({"exit":1}),
+        ];
+        for schema in [None, Some(SCHEMA)] {
+            assert_error(
+                &terminal(&wire(Provider::Codex, schema, steps.clone()).await),
+                "auth_required",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_schema_rejects_conflicting_identity_and_terminals() {
+        let item = codex_item("a", Some("final_answer"), PRECISE);
+        let done = json!({"type":"turn.completed","thread_id":"thread","turn_id":"turn"});
+        let events = [
+            vec![codex_item("", None, PRECISE), done.clone()],
+            vec![
+                item.clone(),
+                codex_item("a", Some("commentary"), PRECISE),
+                done.clone(),
+            ],
+            vec![
+                item.clone(),
+                codex_item("a", Some("final_answer"), r#"{"n":2}"#),
+                done.clone(),
+            ],
+            vec![
+                item.clone(),
+                json!({"type":"item.updated","item":{"id":"a","type":"agent_message","text":"late"}}),
+                done.clone(),
+            ],
+            vec![
+                item.clone(),
+                json!({"type":"thread.started","thread_id":"foreign"}),
+                done.clone(),
+            ],
+            vec![
+                json!({"type":"item.completed","item":{"id":"a","type":"agent_message","text":PRECISE,"turn_id":"foreign"}}),
+                done.clone(),
+            ],
+            vec![
+                item.clone(),
+                done.clone(),
+                json!({"type":"turn.failed","error":{"message":"failed"}}),
+            ],
+            vec![json!({"type":"turn.failed","error":false})],
+            vec![item.clone(), done.clone(), codex_item("b", None, PRECISE)],
+            vec![item, json!({"type":"turn.completed","turn_id":"foreign"})],
+        ];
+        for events in events {
+            let mut steps = vec![emit(
+                json!({"type":"turn.started","thread_id":"thread","turn_id":"turn"}),
+            )];
+            steps.extend(events.into_iter().map(emit));
+            assert_error(
+                &terminal(&wire(Provider::Codex, Some(SCHEMA), steps).await),
+                "protocol_error",
+            );
+        }
+    }
+
+    fn claude_init() -> Value {
+        emit(
+            json!({"type":"system","subtype":"init","tools":["StructuredOutput"],"mcp_servers":[]}),
+        )
+    }
+
+    fn claude_output(text: &str, raw: &str) -> Value {
+        let text = json!(text);
+        json!({"stdout": format!(
+            "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":{text}{raw}}}\n"
+        )})
+    }
+
+    #[tokio::test]
+    async fn claude_schema_requires_terminal_object_after_tool_retry() {
+        let tool = |id: &str, n: Value, failed: bool| {
+            [
+                emit(json!({"type":"assistant","message":{"content":[{
+                    "type":"tool_use","id":id,"name":"StructuredOutput","input":{"n":n}
+                }]}})),
+                emit(json!({"type":"user","message":{"content":[{
+                    "type":"tool_result","tool_use_id":id,"is_error":failed,"content":"synthetic tool response"
+                }]}})),
+            ]
+        };
+        let mut steps = vec![claude_init()];
+        steps.extend(tool("first", json!("wrong"), true));
+        steps.extend(tool("retry", json!(5), false));
+        steps.push(claude_output(
+            "",
+            &format!(r#","structured_output":{PRECISE}"#),
+        ));
+        let bytes = wire(Provider::Claude, Some(SCHEMA), steps).await;
+        assert_eq!(terminal(&bytes)["text"], "");
+        assert_eq!(
+            String::from_utf8_lossy(&bytes)
+                .matches(r#""activity":"tool_completed""#)
+                .count(),
+            2
+        );
+        assert!(
+            String::from_utf8_lossy(&bytes).contains(&format!(r#""structured_output":{PRECISE}"#))
+        );
+
+        for (raw, code) in [
+            ("", "output_invalid"),
+            (r#","structured_output":null"#, "output_invalid"),
+            (r#","structured_output":{"n":"wrong"}"#, "output_invalid"),
+            (
+                r#","structured_output":{"n":1,"\u006e":2}"#,
+                "output_invalid",
+            ),
+            (r#","structured_output":{"n":1e309}"#, "output_invalid"),
+            (
+                r#","structured_output":{"n":1},"structured_\u006futput":{"n":2}"#,
+                "protocol_error",
+            ),
+        ] {
+            let mut steps = vec![claude_init()];
+            steps.extend(tool("intermediate", json!(5), false));
+            steps.push(claude_output("ordinary text", raw));
+            assert_error(
+                &terminal(&wire(Provider::Claude, Some(SCHEMA), steps).await),
+                code,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_schema_preserves_terminal_only_api_failures() {
+        for (status, code) in [
+            (401, "auth_required"),
+            (429, "quota_exceeded"),
+            (502, "provider_error"),
+        ] {
+            let steps = vec![emit(json!({
+                "type":"result","subtype":"success","is_error":true,
+                "api_error_status":status,"result":"Synthetic upstream failure","structured_output":{"n":5}
+            }))];
+            let bytes = wire(Provider::Claude, Some(SCHEMA), steps).await;
+            assert_error(&terminal(&bytes), code);
+            assert!(!String::from_utf8_lossy(&bytes).contains("Synthetic upstream failure"));
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_schema_distinguishes_retry_errors_from_validator_text() {
+        let diagnostic = "synthetic validator diagnostic: invalid value for property status 429";
+        for (subtype, errors, code) in [
+            (RETRIES, None, "protocol_error"),
+            (RETRIES, Some(Value::Null), "protocol_error"),
+            (RETRIES, Some(json!(["message", 1])), "protocol_error"),
+            (RETRIES, Some(json!([diagnostic])), "output_invalid"),
+            (
+                RETRIES,
+                Some(json!([diagnostic, "API Error: 401 unauthorized"])),
+                "auth_required",
+            ),
+            (
+                RETRIES,
+                Some(json!([diagnostic, "status 429"])),
+                "quota_exceeded",
+            ),
+            (
+                "error_max_structured_output_retry",
+                Some(json!(["synthetic failure"])),
+                "provider_error",
+            ),
+        ] {
+            let mut event = json!({"type":"result","subtype":subtype,"is_error":true});
+            if let Some(errors) = errors {
+                event["errors"] = errors;
+            }
+            let mut steps = vec![emit(event)];
+            if code == "output_invalid" {
+                steps.push(json!({"stderr":diagnostic}));
+            }
+            steps.push(json!({"exit":1}));
+            let bytes = wire(Provider::Claude, Some(SCHEMA), steps).await;
+            assert_error(&terminal(&bytes), code);
+            let wire = String::from_utf8_lossy(&bytes);
+            assert!(!wire.contains(diagnostic));
+            assert!(!wire.contains("API Error: 401 unauthorized"));
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_schema_non_retry_result_uses_narrow_diagnostics() {
+        let diagnostic = "synthetic validator diagnostic: invalid value";
+        for (field, value) in [
+            ("result", json!(diagnostic)),
+            ("errors", json!([diagnostic])),
+        ] {
+            let mut event =
+                json!({"type":"result","subtype":"error_during_execution","is_error":true});
+            event[field] = value;
+            for (schema, code) in [
+                (Some(SCHEMA), "provider_error"),
+                (None, "unsupported_setting"),
+            ] {
+                let bytes = wire(
+                    Provider::Claude,
+                    schema,
+                    vec![emit(event.clone()), json!({"exit":1})],
+                )
+                .await;
+                assert_error(&terminal(&bytes), code);
+                assert!(!String::from_utf8_lossy(&bytes).contains(diagnostic));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_schema_malformed_retry_uses_narrow_stderr_diagnostics() {
+        let diagnostic = "synthetic validator diagnostic: invalid value";
+        let steps = vec![
+            emit(json!({"type":"result","subtype":RETRIES,"is_error":true,"errors":null})),
+            json!({"stderr":diagnostic}),
+            json!({"exit":1}),
+        ];
+        for (schema, code) in [
+            (Some(SCHEMA), "protocol_error"),
+            (None, "unsupported_setting"),
+        ] {
+            let bytes = wire(Provider::Claude, schema, steps.clone()).await;
+            assert_error(&terminal(&bytes), code);
+            assert!(!String::from_utf8_lossy(&bytes).contains(diagnostic));
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_failure_precedence_uses_only_native_diagnostics() {
+        let retry = || {
+            emit(
+                json!({"type":"result","subtype":RETRIES,"is_error":true,"errors":["synthetic validation failure"]}),
+            )
+        };
+        let invalid = || claude_output("prose", r#","structured_output":{"n":false}"#);
+        let malformed = || emit(json!({"type":"result","subtype":RETRIES,"is_error":false}));
+        let startup = || json!({"stderr": STARTUP_REJECTION});
+        for (steps, code) in [
+            (vec![retry(), json!({"exit":1})], "output_invalid"),
+            (
+                vec![
+                    retry(),
+                    json!({"stderr":"Please log in"}),
+                    json!({"exit":1}),
+                ],
+                "auth_required",
+            ),
+            (
+                vec![
+                    emit(
+                        json!({"type":"result","subtype":RETRIES,"is_error":true,"errors":["status 429"]}),
+                    ),
+                    json!({"exit":1}),
+                ],
+                "quota_exceeded",
+            ),
+            (
+                vec![claude_init(), invalid(), json!({"exit":7})],
+                "provider_error",
+            ),
+            (
+                vec![claude_init(), invalid(), json!({"stderr":"quota exceeded"})],
+                "quota_exceeded",
+            ),
+            (
+                vec![
+                    claude_init(),
+                    invalid(),
+                    emit(
+                        json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}),
+                    ),
+                ],
+                "permission_denied",
+            ),
+            (vec![malformed(), json!({"exit":1})], "protocol_error"),
+            (
+                vec![
+                    malformed(),
+                    json!({"stderr":"Please log in"}),
+                    json!({"exit":1}),
+                ],
+                "auth_required",
+            ),
+            (vec![startup(), json!({"exit":1})], "unsupported_setting"),
+            (vec![startup(), json!({"exit":2})], "protocol_error"),
+            (
+                vec![claude_init(), startup(), json!({"exit":1})],
+                "protocol_error",
+            ),
+            (
+                vec![claude_init(), claude_output(STARTUP_REJECTION, "")],
+                "output_invalid",
+            ),
+        ] {
+            let bytes = wire(Provider::Claude, Some(SCHEMA), steps).await;
+            assert_error(&terminal(&bytes), code);
+            assert!(
+                !String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains("synthetic diagnostic")
+            );
+        }
+        let plain = wire(Provider::Claude, None, vec![retry(), json!({"exit":1})]).await;
+        assert_error(&terminal(&plain), "provider_error");
+    }
+
+    #[tokio::test]
+    async fn schema_precedence_survives_delayed_preflight_reads() {
+        assert_delayed_preflight_reads().await;
+    }
+
+    #[tokio::test]
+    async fn schema_precedence_survives_pending_iocp_completions() {
+        crate::process::TEST_COMPLETION_READ
+            .scope((), assert_delayed_preflight_reads())
+            .await;
+    }
+
+    async fn assert_delayed_preflight_reads() {
+        // Hold the first read until exit, then delay beyond both cleanup grace
+        // windows. Buffered preflight output must still reach the decoder.
+        let mut results = Vec::new();
+        for label in ["help", "account"] {
+            let bytes = crate::process::TEST_DELAYED_READ_LABEL
+                .scope(
+                    label,
+                    crate::process::TEST_FIRST_READ_DELAY.scope(
+                        RefCell::new(Some(Duration::from_millis(750))),
+                        wire(
+                            Provider::Claude,
+                            Some(SCHEMA),
+                            vec![
+                                emit(json!({"type":"result","subtype":RETRIES,"is_error":false})),
+                                json!({"exit":1}),
+                            ],
+                        ),
+                    ),
+                )
+                .await;
+            results.push(terminal(&bytes));
+        }
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result["error"]["code"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["protocol_error", "protocol_error"],
+            "help and account readers: {results:?}",
+        );
+    }
+
+    fn valid_claude() -> Vec<Value> {
+        vec![
+            claude_init(),
+            claude_output("", &format!(r#","structured_output":{PRECISE}"#)),
+        ]
+    }
+
+    struct ValidationGate {
+        hook: RefCell<Option<ValidationHook>>,
+        entered: oneshot::Receiver<(Stop, Instant)>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    fn validation_gate() -> ValidationGate {
+        let (entered, observed) = oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let hook: ValidationHook = Box::new(move |stop, deadline| {
+            assert!(entered.send((stop.clone(), deadline)).is_ok());
+            // A regression that blocks stdin on this runtime must fail
+            // the test instead of holding the runtime indefinitely.
+            hold.recv_timeout(Duration::from_secs(8))
+                .expect("validation barrier");
+        });
+        ValidationGate {
+            hook: RefCell::new(Some(hook)),
+            entered: observed,
+            release,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_crosses_stdin_pipe_while_terminal_validation_is_held() {
+        let ValidationGate {
+            hook,
+            entered,
+            release,
+        } = validation_gate();
+        let bytes = BEFORE_OUTPUT_VALIDATION
+            .scope(
+                hook,
+                run_wire(
+                    Provider::Claude,
+                    Some(SCHEMA),
+                    valid_claude(),
+                    Duration::from_secs(18),
+                    |sender, _| async move {
+                        let (stop, _) = entered.await.unwrap();
+                        let (pipe, mut sdk) = io::pipe().unwrap();
+                        let reader = tokio::task::spawn_blocking(move || {
+                            let line = read_line(&mut BufReader::new(pipe)).unwrap().unwrap();
+                            sender.blocking_send(parse_frame(&line, false)).unwrap();
+                        });
+                        sdk.write_all(b"{\"type\":\"cancel\"}\n").unwrap();
+                        reader.await.unwrap();
+                        stop.wait().await;
+                        assert_eq!(stop.reason(), Some(StopReason::Cancel));
+                        release.send(()).unwrap();
+                    },
+                ),
+            )
+            .await;
+        assert_error(&terminal(&bytes), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn paired_exit_and_validation_must_finish_before_deadline() {
+        let budget = Duration::from_secs(18);
+        let late = |deadline| async move {
+            tokio::time::pause();
+            tokio::time::advance(deadline - Instant::now() + Duration::from_millis(1)).await;
+        };
+        let ValidationGate {
+            hook,
+            entered,
+            release,
+        } = validation_gate();
+        let observed_exit = Arc::new(Notify::new());
+        let bytes = OBSERVE_SCHEMA_EXIT
+            .scope(
+                Arc::clone(&observed_exit),
+                BEFORE_OUTPUT_VALIDATION.scope(
+                    hook,
+                    run_wire(
+                        Provider::Claude,
+                        Some(SCHEMA),
+                        valid_claude(),
+                        budget,
+                        |_, _| async {
+                            let (_, deadline) = entered.await.unwrap();
+                            // This signal follows a successfully observed CLI exit.
+                            observed_exit.notified().await;
+                            late(deadline).await;
+                            release.send(()).unwrap();
+                        },
+                    ),
+                ),
+            )
+            .await;
+        assert_error(&terminal(&bytes), "timeout");
+        tokio::time::resume();
+
+        let observed = Arc::new(ValidationObservation::default());
+        let (entered, deadline) = oneshot::channel();
+        let hook: ValidationHook = Box::new(move |_, deadline| entered.send(deadline).unwrap());
+        let mut steps = valid_claude();
+        steps.push(json!({"wait_for_file":"never-released","timeout_ms":19000}));
+        let bytes = OBSERVE_VALIDATION
+            .scope(
+                Arc::clone(&observed),
+                BEFORE_OUTPUT_VALIDATION.scope(
+                    RefCell::new(Some(hook)),
+                    run_wire(
+                        Provider::Claude,
+                        Some(SCHEMA),
+                        steps,
+                        budget,
+                        |_, _| async {
+                            let deadline = deadline.await.unwrap();
+                            observed.finished.notified().await;
+                            late(deadline).await;
+                            tokio::time::resume();
+                        },
+                    ),
+                ),
+            )
+            .await;
+        assert_error(&terminal(&bytes), "timeout");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn timely_validation_survives_late_provider_drain_once() {
+        let Some(gate) = crate::hooks::exit_gate_directory("run") else {
+            // The debug hook reads the environment. Isolate it from other tests.
+            let gate = platform::TemporaryDirectory::for_test();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "operation::schema_tests::timely_validation_survives_late_provider_drain_once",
+                ])
+                .env(
+                    crate::hooks::EXIT_GATE,
+                    format!("run:{}", gate.path().display()),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let observed = Arc::new(ValidationObservation::default());
+                let (entered, deadline) = oneshot::channel();
+                let hook: ValidationHook =
+                    Box::new(move |_, deadline| entered.send(deadline).unwrap());
+                let mut steps = valid_claude();
+                // The descendant holds stdout open after the main fake exits.
+                steps.insert(0, json!({"spawn":{"steps":[{"sleep_ms":15000}]}}));
+                steps.push(json!({"wait_for_file":"allow-exit","timeout_ms":15000}));
+                let bytes = OBSERVE_VALIDATION
+                    .scope(
+                        Arc::clone(&observed),
+                        BEFORE_OUTPUT_VALIDATION.scope(
+                            RefCell::new(Some(hook)),
+                            run_wire(
+                                Provider::Claude,
+                                Some(SCHEMA),
+                                steps,
+                                Duration::from_secs(5),
+                                |_, fixture| async {
+                                    let deadline = deadline.await.unwrap().into_std();
+                                    observed.finished.notified().await;
+                                    tokio::task::spawn_blocking(move || {
+                                        std::fs::write(fixture.join("allow-exit"), b"").unwrap();
+                                        let marker = gate.join("exited");
+                                        while !marker.exists()
+                                            && std::time::Instant::now() < deadline
+                                        {
+                                            std::thread::sleep(Duration::from_millis(5));
+                                        }
+                                        let exited_before_deadline =
+                                            marker.exists() && std::time::Instant::now() < deadline;
+                                        std::thread::sleep(
+                                            (deadline + Duration::from_millis(20))
+                                                .saturating_duration_since(
+                                                    std::time::Instant::now(),
+                                                ),
+                                        );
+                                        std::fs::write(gate.join("resume"), b"").unwrap();
+                                        assert!(
+                                            exited_before_deadline,
+                                            "provider exit was not observed within budget"
+                                        );
+                                    })
+                                    .await
+                                    .unwrap();
+                                },
+                            ),
+                        ),
+                    )
+                    .await;
+                assert_eq!(terminal(&bytes)["status"], "succeeded");
+                assert_eq!(observed.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+                assert!(
+                    observed
+                        .drain_cut_off
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                );
+            });
+    }
+
+    #[tokio::test]
+    async fn schema_writer_keeps_escaped_prose_and_raw_object_at_native_record_cap() {
+        let schema = r#"{"type":"object","properties":{"n":{"type":"number"},"blob":{"type":"string"}},"required":["n","blob"],"additionalProperties":false}"#;
+        let prose = "\"\\\n\u{1}".repeat(8192);
+        let raw = |size| {
+            format!(
+                r#","structured_output":{{"n":9007199254740993.0,"blob":"{}"}}"#,
+                "x".repeat(size)
+            )
+        };
+        let overhead = claude_output(&prose, &raw(0))["stdout"]
+            .as_str()
+            .unwrap()
+            .len();
+        let blob_bytes = crate::process::MAX_RECORD - overhead;
+        for extra in [0, 1] {
+            let steps = vec![
+                claude_init(),
+                claude_output(&prose, &raw(blob_bytes + extra)),
+            ];
+            let bytes = wire(Provider::Claude, Some(schema), steps).await;
+            let result = terminal(&bytes);
+            if extra == 0 {
+                assert_eq!(result["text"], prose);
+                assert_eq!(
+                    result["structured_output"]["blob"].as_str().unwrap().len(),
+                    blob_bytes
+                );
+                assert!(
+                    String::from_utf8_lossy(&bytes)
+                        .contains(r#""structured_output":{"n":9007199254740993.0,"blob":"#)
+                );
+            } else {
+                assert_error(&result, "protocol_error");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_run_enforces_existing_answer_budget() {
+        let delta = json!({
+            "type":"stream_event","event":{
+                "type":"content_block_delta","delta":{"type":"text_delta","text":"x".repeat(MAX_ANSWER_BYTES / 8)}
+            }
+        });
+        for count in [8, 9] {
+            let steps = vec![
+                claude_init(),
+                json!({"emit":delta,"repeat":count}),
+                claude_output("", &format!(r#","structured_output":{PRECISE}"#)),
+            ];
+            let result = terminal(&wire(Provider::Claude, Some(SCHEMA), steps).await);
+            if count == 8 {
+                assert_eq!(result["status"], "succeeded");
+            } else {
+                assert_error(&result, "protocol_error");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::run_producer_barrier::RunProducerBarrier;
+    use super::schema_tests::{WIRE_REPORTS, codex_item, emit, run_wire_with, terminal, wire};
+    use super::*;
+    use crate::protocol::Inbound;
+    use crate::reports::Output;
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::sync::mpsc as thread_channel;
+
+    const SPEC: &str = r#"{"reports":[{"name":"checked","fields":{"name":"string"}}]}"#;
+    const MARKER: &str = r#"@@report {"name":"checked","fields":{"name":"café"}}"#;
+    const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+    fn report_spec(spec: &str) -> Box<RawValue> {
+        RawValue::from_string(spec.to_owned()).unwrap()
+    }
+
+    fn all_frames(bytes: &[u8]) -> impl Iterator<Item = Value> {
+        bytes
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+    }
+
+    fn read_frame(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> Value {
+        let start = bytes.len();
+        assert_ne!(
+            reader.read_until(b'\n', bytes).unwrap(),
+            0,
+            "core stdout ended"
+        );
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        serde_json::from_slice(&bytes[start..]).unwrap()
+    }
+
+    const PRECISE_NUMBER: &str = "0.1234567890123456789012345678901234";
+
+    async fn report_barrier_wire(release: bool) -> Vec<u8> {
+        const RELEASE_FILE: &str = "allow-completion";
+        const PRECISE_SPEC: &str = r#"{"reports":[{"name":"checked","fields":{"name":"string"}},{"name":"precision","fields":{"number":"number"}}]}"#;
+        let precise_marker =
+            format!(r#"@@report {{"name":"precision","fields":{{"number":{PRECISE_NUMBER}}}}}"#);
+        WIRE_REPORTS
+            .scope(
+                report_spec(PRECISE_SPEC),
+                run_wire_with(
+                    Provider::Codex,
+                    None,
+                    vec![
+                        emit(codex_item(
+                            "first",
+                            Some("commentary"),
+                            &format!("{MARKER}\n{precise_marker}\nWorking"),
+                        )),
+                        json!({"wait_for_file":RELEASE_FILE,"timeout_ms":if release {15000} else {2000}}),
+                        emit(codex_item("second", Some("final_answer"), "Answer")),
+                        emit(json!({"type":"turn.completed"})),
+                    ],
+                    Duration::from_secs(18),
+                    |sink| sink,
+                    move |_, root, output| async move {
+                        tokio::task::spawn_blocking(move || {
+                            let number: Value = serde_json::from_str(PRECISE_NUMBER).unwrap();
+                            let mut barrier = RunProducerBarrier::new(
+                                json!({"kind":"report","report":{
+                                    "name":"precision","fields":{"number":number}
+                                }}),
+                                root.join(RELEASE_FILE),
+                                release,
+                            );
+                            let mut reader = BufReader::new(output);
+                            let mut bytes = Vec::new();
+                            loop {
+                                let frame = read_frame(&mut reader, &mut bytes);
+                                let received = std::time::Instant::now();
+                                if frame["type"] == "finished" {
+                                    barrier.check(received, &frame["result"]).unwrap();
+                                    break;
+                                }
+                                barrier.observe(&frame, received).unwrap();
+                            }
+                            reader.read_to_end(&mut bytes).unwrap();
+                            bytes
+                        })
+                        .await
+                        .unwrap()
+                    },
+                ),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn ordered_exact_reports_cross_stdout_before_fake_completion() {
+        let bytes = report_barrier_wire(true).await;
+        let result = terminal(&bytes);
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_eq!(result["text"], "Answer");
+        let events: Vec<_> = all_frames(&bytes)
+            .filter(|frame| frame["type"] == "event")
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "started",
+                "report",
+                "report",
+                "answer_snapshot",
+                "answer_snapshot"
+            ]
+        );
+        for event in &events[1..3] {
+            assert_eq!(event.get("text"), Some(&Value::Null));
+            assert_eq!(event.get("activity"), Some(&Value::Null));
+        }
+        assert_eq!(events[1]["report"], milestone("café"));
+        assert_eq!(events[2]["report"]["name"], "precision");
+        assert!(String::from_utf8_lossy(&bytes).contains(&format!(r#""number":{PRECISE_NUMBER}"#)));
+        assert_eq!(events[3]["text"], "Working");
+        assert_eq!(events[4]["text"], "Answer");
+        assert!(
+            events
+                .iter()
+                .enumerate()
+                .all(|(index, event)| { [1, 2].contains(&index) == event.get("report").is_some() })
+        );
+    }
+
+    #[tokio::test]
+    async fn held_report_producer_cannot_complete() {
+        let bytes = report_barrier_wire(false).await;
+        assert_eq!(terminal(&bytes)["status"], "failed");
+        assert!(all_frames(&bytes).all(|frame| frame["text"] != "Answer"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_flushes_pending_report_text_without_another_report() {
+        let bytes = WIRE_REPORTS
+            .scope(
+                report_spec(SPEC),
+                run_wire_with(
+                    Provider::Claude,
+                    None,
+                    vec![
+                        emit(init()),
+                        emit(message_start(Some("primary"))),
+                        emit(block_start(0, "text")),
+                        emit(delta(0, &format!("Before\n{MARKER}\n@@rep"))),
+                        json!({"wait_for_file":"never-release","timeout_ms":15000}),
+                    ],
+                    Duration::from_secs(18),
+                    |sink| sink,
+                    |input, _, output| async move {
+                        tokio::task::spawn_blocking(move || {
+                            let mut reader = BufReader::new(output);
+                            let mut bytes = Vec::new();
+                            loop {
+                                let frame = read_frame(&mut reader, &mut bytes);
+                                assert_ne!(frame["type"], "finished", "{frame}");
+                                if frame["kind"] == "report" {
+                                    input.blocking_send(Inbound::Cancel).unwrap();
+                                    break;
+                                }
+                            }
+                            reader.read_to_end(&mut bytes).unwrap();
+                            bytes
+                        })
+                        .await
+                        .unwrap()
+                    },
+                ),
+            )
+            .await;
+        let result = terminal(&bytes);
+        assert_eq!(result["status"], "cancelled", "{result}");
+        let reports = all_frames(&bytes).filter(|frame| frame["kind"] == "report");
+        assert_eq!(reports.count(), 1);
+        let text: String = all_frames(&bytes)
+            .filter(|frame| frame["kind"] == "answer_delta")
+            .map(|frame| frame["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(text, "Before\n@@rep");
+    }
+
+    /// Pause after a flushed frame independently of the reader and run task.
+    struct PausedSink {
+        output: io::PipeWriter,
+        remaining: usize,
+        resume: thread_channel::Receiver<()>,
+    }
+
+    impl Write for PausedSink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.output.write(data)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()?;
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                if self.remaining == 0 {
+                    self.resume
+                        .recv_timeout(Duration::from_secs(30))
+                        .map_err(io::Error::other)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    const EXPECTED_REPORT_QUEUE_CAPACITY: usize = 256;
+
+    async fn report_overflow_wire(later_snapshot: Option<&str>) -> Vec<u8> {
+        let burst: String = (0..EXPECTED_REPORT_QUEUE_CAPACITY + 20)
+            .map(|index| format!("{}\n", MARKER.replace("café", &index.to_string())))
+            .collect();
+        let burst = burst + "Old snapshot";
+        let first_phase = if later_snapshot.is_some() {
+            "commentary"
+        } else {
+            "final_answer"
+        };
+        let mut steps = vec![emit(codex_item("burst", Some(first_phase), &burst))];
+        if let Some(text) = later_snapshot {
+            steps.push(emit(codex_item("last", Some("final_answer"), text)));
+        }
+        steps.push(emit(json!({"type":"turn.completed"})));
+        let (resume, paused) = thread_channel::channel();
+        let (settled, wait_for_settlement) = thread_channel::channel();
+        crate::run_test_hooks::BEFORE_FINISHED
+            .scope(
+                Box::new(move || settled.send(()).unwrap()),
+                WIRE_REPORTS.scope(
+                    report_spec(SPEC),
+                    run_wire_with(
+                        Provider::Codex,
+                        None,
+                        steps,
+                        Duration::from_secs(18),
+                        |output| PausedSink {
+                            output,
+                            remaining: 2,
+                            resume: paused,
+                        },
+                        |_, _, output| async move {
+                            tokio::task::spawn_blocking(move || {
+                                let mut reader = BufReader::new(output);
+                                let mut bytes = Vec::new();
+                                assert_eq!(read_frame(&mut reader, &mut bytes)["type"], "hello");
+                                assert_eq!(read_frame(&mut reader, &mut bytes)["kind"], "started");
+                                wait_for_settlement
+                                    .recv_timeout(Duration::from_secs(25))
+                                    .unwrap();
+                                resume.send(()).unwrap();
+                                reader.read_to_end(&mut bytes).unwrap();
+                                bytes
+                            })
+                            .await
+                            .unwrap()
+                        },
+                    ),
+                ),
+            )
+            .await
+    }
+
+    fn assert_report_overflow(bytes: &[u8], snapshot: &str) {
+        let result = terminal(bytes);
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_eq!(result["text"], snapshot);
+        let frames: Vec<_> = all_frames(bytes).collect();
+        let snapshot_index = 2 + EXPECTED_REPORT_QUEUE_CAPACITY - 1;
+        assert_eq!(frames.len(), snapshot_index + 2);
+        for (index, frame) in frames[2..snapshot_index].iter().enumerate() {
+            assert_eq!(frame["kind"], "report");
+            assert_eq!(frame["report"], milestone(&index.to_string()));
+        }
+        let latest = &frames[snapshot_index];
+        assert_eq!(latest["kind"], "answer_snapshot");
+        assert_eq!(latest["text"], result["text"]);
+        assert_eq!(frames.last().unwrap()["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn report_overflow_keeps_exactly_256_queued_frames_and_one_terminal() {
+        let bytes = report_overflow_wire(Some("Latest snapshot")).await;
+        assert_report_overflow(&bytes, "Latest snapshot");
+    }
+
+    #[tokio::test]
+    async fn dropped_reports_truncate_with_only_one_parked_snapshot() {
+        let bytes = report_overflow_wire(None).await;
+        assert_report_overflow(&bytes, "Old snapshot");
+    }
+
+    #[tokio::test]
+    async fn report_answer_budget_counts_source_and_not_reconciled_snapshots() {
+        let answer = "Answer";
+        let tail = "Tail";
+        let chunk = (MAX_ANSWER_BYTES - answer.len() - tail.len()) / 5;
+        let body = format!("{MARKER}\n{}", "x".repeat(chunk - MARKER.len() - 1));
+        let remainder = MAX_ANSWER_BYTES - 5 * body.len() - answer.len() - tail.len();
+        for extra in [0, 1] {
+            let mut repeat = emit(codex_item("repeat", Some("commentary"), &body));
+            repeat["repeat"] = json!(5);
+            let tail = format!("{tail}{}", "z".repeat(remainder + extra));
+            let bytes = WIRE_REPORTS
+                .scope(
+                    report_spec(SPEC),
+                    wire(
+                        Provider::Codex,
+                        None,
+                        vec![
+                            repeat,
+                            emit(codex_item("final", Some("final_answer"), answer)),
+                            emit(codex_item("tail", Some("partial_answer"), &tail)),
+                            emit(json!({"type":"turn.completed"})),
+                        ],
+                    ),
+                )
+                .await;
+            let result = terminal(&bytes);
+            let snapshots: Vec<_> = all_frames(&bytes)
+                .filter(|frame| frame["kind"] == "answer_snapshot")
+                .map(|frame| frame["text"].as_str().unwrap().len())
+                .collect();
+            if extra == 0 {
+                assert_eq!(result["status"], "succeeded", "{result}");
+                assert_eq!(result["text"], answer);
+                assert_eq!(
+                    snapshots,
+                    [
+                        chunk - MARKER.len() - 1,
+                        answer.len(),
+                        tail.len(),
+                        answer.len()
+                    ]
+                );
+            } else {
+                assert_eq!(result["error"]["code"], "protocol_error");
+                assert!(
+                    result["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("4 MiB")
+                );
+                assert_eq!(snapshots, [chunk - MARKER.len() - 1, answer.len()]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn over_budget_claude_record_preserves_pending_text() {
+        let pending = "@@rep";
+        let prose_bytes = MAX_ANSWER_BYTES - pending.len() - 1;
+        let chunk = "x".repeat(prose_bytes / 5);
+        let mut repeat = emit(delta(0, &chunk));
+        repeat["repeat"] = json!(5);
+        let remainder = "x".repeat(prose_bytes % 5);
+        for rejected in [
+            result("Rejected result"),
+            delta(1, "Rejected mismatched delta"),
+            completed(Some("other"), &["Rejected replacement"]),
+        ] {
+            let bytes = WIRE_REPORTS
+                .scope(
+                    report_spec(SPEC),
+                    wire(
+                        Provider::Claude,
+                        None,
+                        vec![
+                            emit(init()),
+                            emit(message_start(Some("primary"))),
+                            emit(block_start(0, "text")),
+                            repeat.clone(),
+                            emit(delta(0, &format!("{remainder}\n{pending}"))),
+                            emit(rejected),
+                        ],
+                    ),
+                )
+                .await;
+            let result = terminal(&bytes);
+            assert_eq!(result["error"]["code"], "protocol_error");
+            assert_eq!(
+                result["error"]["message"],
+                "The CLI exceeded the 4 MiB answer limit."
+            );
+            let mut deltas = Vec::new();
+            for frame in all_frames(&bytes) {
+                match frame["kind"].as_str() {
+                    Some("answer_delta") => deltas.push(frame["text"].as_str().unwrap().to_owned()),
+                    Some("report" | "answer_snapshot") => panic!("unexpected answer frame"),
+                    _ => {}
+                }
+            }
+            let text = deltas.concat();
+            assert_eq!(text.len(), MAX_ANSWER_BYTES);
+            assert_eq!(deltas.last().map(String::as_str), Some(pending));
+            assert!(text[..prose_bytes].bytes().all(|byte| byte == b'x'));
+            assert_eq!(&text[prose_bytes..], "\n@@rep");
+        }
+    }
+
+    #[derive(Default)]
+    struct Observed {
+        text: String,
+        reports: Vec<Value>,
+        activity: Vec<String>,
+        source_bytes: usize,
+    }
+
+    impl Observed {
+        fn output(&mut self, parts: Vec<Output>) {
+            for part in parts {
+                match part {
+                    Output::Delta(text) => self.text.push_str(&text),
+                    Output::Snapshot(text) => self.text = text,
+                    Output::Report(report) => {
+                        self.reports.push(serde_json::to_value(report).unwrap())
+                    }
+                }
+            }
+        }
+
+        fn read(
+            &mut self,
+            decoder: &mut Decoder,
+            bytes: &[u8],
+        ) -> std::result::Result<Reply, Failure> {
+            if let Some((kind, text)) = decoder.decode(bytes)? {
+                match kind {
+                    EventKind::Activity => self.activity.push(text),
+                    EventKind::AnswerDelta => self.text.push_str(&text),
+                    EventKind::AnswerSnapshot => self.text = text,
+                    EventKind::Started => unreachable!("not a native record"),
+                }
+            }
+            let record = decoder.take_report_record();
+            self.source_bytes += record.original_answer_bytes;
+            self.output(record.events);
+            Ok(Reply::Nothing)
+        }
+
+        fn feed(&mut self, decoder: &mut Decoder, records: impl IntoIterator<Item = Value>) {
+            for record in records {
+                self.read(decoder, record.to_string().as_bytes()).unwrap();
+            }
+        }
+    }
+
+    fn decoder(provider: Provider) -> Decoder {
+        let mut decoder = Decoder::new(provider, Permission::PromptOnly);
+        decoder.enable_reports(ReportSpec::read(SPEC.as_bytes()).unwrap());
+        decoder
+    }
+
+    fn init() -> Value {
+        json!({"type":"system","subtype":"init","tools":[],"mcp_servers":[]})
+    }
+
+    fn stream(event: Value) -> Value {
+        json!({"type":"stream_event","parent_tool_use_id":null,"event":event})
+    }
+
+    fn message_start(id: Option<&str>) -> Value {
+        stream(json!({"type":"message_start","message":{"id":id}}))
+    }
+
+    fn block_start(index: usize, kind: &str) -> Value {
+        stream(json!({"type":"content_block_start","index":index,"content_block":{"type":kind}}))
+    }
+
+    fn delta(index: usize, text: &str) -> Value {
+        stream(
+            json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}),
+        )
+    }
+
+    fn block_end(index: usize) -> Value {
+        stream(json!({"type":"content_block_stop","index":index}))
+    }
+
+    fn assistant(id: Option<&str>, text: &str) -> Value {
+        json!({"type":"assistant","parent_tool_use_id":null,"message":{
+            "id":id,"content":[{"type":"text","text":text}]
+        }})
+    }
+
+    fn completed(id: Option<&str>, blocks: &[&str]) -> Value {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let mut event = assistant(id, "");
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        event["uuid"] = json!(format!("00000000-0000-0000-0000-{sequence:012x}"));
+        let mut content: Vec<_> = blocks
+            .iter()
+            .map(|text| json!({"type":"text","text":text}))
+            .collect();
+        if content.len() == 1 {
+            content.push(json!({"type":"thinking"}));
+        }
+        event["message"]["content"] = json!(content);
+        event
+    }
+
+    fn completion(id: &str, text: &str) -> Value {
+        let mut event = assistant(Some(id), text);
+        event["uuid"] = json!(ID);
+        event
+    }
+
+    fn result(text: &str) -> Value {
+        json!({"type":"result","subtype":"success","is_error":false,"result":text})
+    }
+
+    fn milestone(name: &str) -> Value {
+        json!({"name":"checked","fields":{"name":name}})
+    }
+
+    #[tokio::test]
+    async fn claude_native_byte_chunks_and_authoritative_block_index() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        let body = format!("Préface\n{MARKER}\nFinal prose");
+        let records = [
+            init(),
+            message_start(Some("primary")),
+            block_start(0, "thinking"),
+            delta(0, &format!("{MARKER}\n")),
+            block_end(0),
+            block_start(1, "text"),
+            delta(1, "Préface\n@@rep"),
+            delta(1, MARKER.strip_prefix("@@rep").unwrap()),
+            completion("primary", &body),
+            block_end(1),
+            stream(json!({"type":"message_stop"})),
+            result(&body),
+        ];
+        let steps: Vec<_> = records
+            .iter()
+            .map(|record| json!({"emit":record,"chunk_bytes":1}))
+            .collect();
+        let root = platform::TemporaryDirectory::for_test();
+        let argv = fake_reports_command(root.path(), json!({"run":{"steps":steps}}));
+        crate::process::start_test_spawner();
+        let (_handle, stop) = crate::process::stop_channel();
+        let exit = run_child(
+            Invocation {
+                argv: &argv,
+                cwd: root.path(),
+                input: Vec::new(),
+                interactive: false,
+                blank_records: false,
+                label: "run",
+            },
+            &mut |record: &[u8]| seen.read(&mut decoder, record),
+            &stop,
+            Instant::now() + Duration::from_secs(10),
+            None,
+        )
+        .await
+        .unwrap();
+        settle_provider(
+            &decoder,
+            &exit,
+            None,
+            usable_run_answer(&decoder),
+            FailureOrder::Plain,
+        )
+        .unwrap();
+        assert_eq!(seen.reports, vec![milestone("café")]);
+        assert_eq!(seen.text, "Préface\nFinal prose");
+        assert_eq!(decoder.text.as_deref(), Some(seen.text.as_str()));
+        assert_eq!(seen.source_bytes, body.len() * 3 - "\nFinal prose".len());
+    }
+
+    #[test]
+    fn claude_missing_or_mismatched_identity_can_only_display_text() {
+        for (start, completed, index) in [
+            (Some(message_start(None)), None, 0),
+            (None, Some("late"), 0),
+            (Some(message_start(Some("primary"))), Some("other"), 0),
+            (Some(message_start(Some("primary"))), Some("primary"), 7),
+        ] {
+            let mut decoder = decoder(Provider::Claude);
+            let mut seen = Observed::default();
+            seen.feed(&mut decoder, [init()]);
+            seen.feed(&mut decoder, start);
+            seen.feed(
+                &mut decoder,
+                [
+                    block_start(0, "text"),
+                    delta(index, MARKER),
+                    assistant(completed, MARKER),
+                    block_end(0),
+                ],
+            );
+            assert!(seen.text.contains(MARKER));
+            assert!(seen.reports.is_empty());
+            seen.feed(&mut decoder, [result(MARKER)]);
+            assert_eq!(seen.text, MARKER);
+            assert_eq!(decoder.text.as_deref(), Some(MARKER));
+            assert!(seen.reports.is_empty());
+        }
+    }
+
+    #[test]
+    fn claude_message_boundary_and_interruption_flush_as_prose() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("one")),
+                block_start(0, "text"),
+                delta(0, "@@rep"),
+            ],
+        );
+        assert!(seen.text.is_empty());
+        seen.feed(&mut decoder, [stream(json!({"type":"message_stop"}))]);
+        assert_eq!(seen.text, "@@rep");
+        seen.feed(
+            &mut decoder,
+            [
+                message_start(Some("two")),
+                block_start(0, "text"),
+                delta(0, MARKER.strip_prefix("@@rep").unwrap()),
+                block_end(0),
+                stream(json!({"type":"message_stop"})),
+                message_start(Some("three")),
+                block_start(0, "text"),
+                delta(0, MARKER),
+            ],
+        );
+        assert_eq!(seen.text, MARKER);
+        seen.output(decoder.interrupt_reports());
+        assert_eq!(seen.text, format!("{MARKER}{MARKER}"));
+        assert!(seen.reports.is_empty());
+        assert!(!decoder.terminal);
+        assert!(decoder.text.is_none());
+    }
+
+    #[test]
+    fn claude_confirmed_block_end_and_replacement_use_the_same_occurrence() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        let first = format!("{MARKER}\nOriginal prose");
+        let corrected = format!("Corrected prose\n{MARKER}");
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("primary")),
+                block_start(0, "text"),
+                delta(0, &first),
+                completion("primary", &corrected),
+                block_end(0),
+            ],
+        );
+        assert_eq!(seen.text, "Corrected prose\n");
+        assert_eq!(seen.reports, vec![milestone("café"), milestone("café")]);
+
+        let repeated = format!("{MARKER}\n{MARKER}\nMore");
+        seen.feed(
+            &mut decoder,
+            [block_start(1, "text"), delta(1, MARKER), block_end(1)],
+        );
+        assert_eq!(seen.reports, vec![milestone("café"); 3]);
+        let mut next = completion("primary", &repeated);
+        next["uuid"] = json!("11234567-89ab-cdef-0123-456789abcdef");
+        seen.feed(&mut decoder, [next]);
+        assert_eq!(seen.text, "Corrected prose\nMore");
+        assert_eq!(seen.reports, vec![milestone("café"); 4]);
+    }
+
+    #[test]
+    fn claude_full_snapshot_orders_blocks_by_native_index() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("primary")),
+                block_start(1, "text"),
+                delta(1, MARKER),
+            ],
+        );
+        assert!(seen.text.is_empty());
+        decoder
+            .decode(
+                completed(Some("primary"), &["First", MARKER])
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let events = decoder.take_report_record().events;
+        assert!(
+            matches!(events.as_slice(), [Output::Report(_), Output::Snapshot(text)] if text == "First")
+        );
+        seen.output(events);
+        assert_eq!(seen.reports, vec![milestone("café")]);
+    }
+
+    #[test]
+    fn claude_unresolved_singletons_and_duplicate_ids_preserve_prose() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                assistant(Some("m"), &format!("One\n{MARKER}")),
+                assistant(Some("m"), &format!("Two\n{MARKER}")),
+                completed(None, &["Three ", "Four "]),
+                message_start(None),
+                block_start(0, "text"),
+                delta(0, "Five "),
+                block_end(0),
+                stream(json!({"type":"message_stop"})),
+                assistant(Some("late"), MARKER),
+            ],
+        );
+        assert_eq!(
+            seen.text,
+            format!("One\n{MARKER}Two\n{MARKER}Three Four Five {MARKER}")
+        );
+        assert!(seen.reports.is_empty());
+        decoder = self::decoder(Provider::Claude);
+        seen = Observed::default();
+        seen.feed(&mut decoder, [init()]);
+        let duplicated = |event: Value| {
+            event
+                .to_string()
+                .replace(r#""id":"m""#, r#""id":"m","id":"m""#)
+        };
+        for event in [
+            duplicated(message_start(Some("m"))),
+            block_start(0, "text").to_string(),
+            delta(0, &format!("{MARKER}\n")).to_string(),
+            duplicated(completed(Some("m"), &["Six ", MARKER])),
+        ] {
+            seen.read(&mut decoder, event.as_bytes()).unwrap();
+        }
+        assert!(seen.text.ends_with(&format!("{MARKER}\nSix {MARKER}")));
+        assert!(seen.reports.is_empty());
+    }
+
+    #[test]
+    fn claude_non_tail_replay_publishes_one_snapshot_per_record() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("m")),
+                block_start(0, "text"),
+                delta(0, "Old"),
+                block_end(0),
+                block_start(1, "text"),
+            ],
+        );
+        let chunk = "z".repeat(768 * 1024);
+        let later = chunk.repeat(3);
+        seen.feed(&mut decoder, std::iter::repeat_n(delta(1, &chunk), 3));
+        seen.feed(
+            &mut decoder,
+            [
+                block_end(1),
+                message_start(Some("m")),
+                block_start(0, "text"),
+            ],
+        );
+        seen.feed(&mut decoder, [block_end(0)]);
+        assert_eq!(seen.text, format!("Old{later}"));
+
+        let body: String = (0..1024)
+            .map(|index| format!("Prose\n{}\n", MARKER.replace("café", &index.to_string())))
+            .collect();
+        seen.feed(&mut decoder, [block_start(0, "text"), delta(0, &body)]);
+        assert_eq!(seen.text, format!("Old{later}"));
+        decoder
+            .decode(completion("m", &body).to_string().as_bytes())
+            .unwrap();
+        let mut events = decoder.take_report_record().events;
+        let prose = "Prose\n".repeat(1024);
+        assert!(
+            matches!(events.pop(), Some(Output::Snapshot(text)) if text == format!("{prose}{later}"))
+        );
+        assert_eq!(events.len(), 1024);
+        for (index, event) in events.into_iter().enumerate() {
+            assert!(matches!(event, Output::Report(report)
+                if serde_json::to_value(&report).unwrap() == milestone(&index.to_string())));
+        }
+        seen.feed(&mut decoder, [block_start(0, "text"), delta(0, "@@rep")]);
+        assert!(matches!(decoder.interrupt_reports().as_slice(),
+            [Output::Snapshot(text)] if text == &format!("{prose}@@rep{later}")));
+        assert!(decoder.interrupt_reports().is_empty());
+    }
+
+    #[test]
+    fn claude_replayed_completion_cannot_replace_the_open_block() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        let first = completion("m", &format!("First\n{MARKER}"));
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("m")),
+                block_start(0, "text"),
+                first.clone(),
+                block_end(0),
+                block_start(1, "text"),
+                delta(1, "Second"),
+                first,
+                delta(1, " continues"),
+                block_end(1),
+            ],
+        );
+        assert_eq!(seen.text, "First\nSecond continues");
+        assert_eq!(seen.reports, vec![milestone("café")]);
+    }
+
+    #[test]
+    fn claude_conflicting_snapshot_freezes_before_any_block_claims() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("a")),
+                block_start(0, "text"),
+                delta(0, MARKER),
+                completed(Some("b"), &["Snapshot\n", MARKER]),
+            ],
+        );
+        assert_eq!(seen.text, format!("{MARKER}Snapshot\n{MARKER}"));
+        assert!(seen.reports.is_empty());
+    }
+
+    #[test]
+    fn claude_freeze_survives_a_new_valid_message_and_completion() {
+        for (unknown, raw_text) in [
+            (
+                assistant(Some("a"), "No completion identity"),
+                "No completion identity",
+            ),
+            (json!({"type":"assistant"}), ""),
+        ] {
+            let mut decoder = decoder(Provider::Claude);
+            let mut seen = Observed::default();
+            seen.feed(
+                &mut decoder,
+                [
+                    init(),
+                    message_start(Some("a")),
+                    block_start(0, "text"),
+                    delta(0, &format!("{MARKER}\n")),
+                    block_end(0),
+                    block_start(1, "text"),
+                    delta(1, "@@rep"),
+                    unknown,
+                    block_end(1),
+                    stream(json!({"type":"message_stop"})),
+                    message_start(Some("b")),
+                    block_start(0, "text"),
+                    delta(0, &format!("{MARKER}\n")),
+                    completion("b", &format!("{MARKER}\n")),
+                ],
+            );
+            assert_eq!(seen.text, format!("@@rep{raw_text}{MARKER}\n"));
+            assert_eq!(seen.reports, vec![milestone("café")]);
+        }
+    }
+
+    #[test]
+    fn claude_partial_replay_keeps_the_completed_revision() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                message_start(Some("m")),
+                block_start(0, "text"),
+                completion("m", "Completed"),
+                block_end(0),
+                block_start(0, "text"),
+                delta(0, "@@rep"),
+            ],
+        );
+        assert_eq!(seen.text, "Completed");
+        seen.output(decoder.interrupt_reports());
+        assert_eq!(seen.text, "Completed@@rep");
+        assert!(seen.reports.is_empty());
+    }
+
+    #[test]
+    fn claude_tail_output_and_terminal_flush_follow_parser_order() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [init(), message_start(Some("m")), block_start(0, "text")],
+        );
+        let mut read = |native: Value| {
+            decoder.decode(native.to_string().as_bytes()).unwrap();
+            decoder.take_report_record().events
+        };
+        assert!(
+            matches!(read(delta(0, &format!("Before\n{MARKER}\nAfter\n"))).as_slice(),
+            [Output::Delta(before), Output::Report(_), Output::Delta(after)]
+            if before == "Before\n" && after == "After\n")
+        );
+        assert!(read(delta(0, "@@rep")).is_empty());
+        assert!(matches!(read(result("Final")).as_slice(),
+            [Output::Delta(pending), Output::Snapshot(answer)]
+            if pending == "@@rep" && answer == "Final"));
+    }
+
+    #[test]
+    fn claude_rewritten_aggregate_keeps_the_mid_line_competing_origin() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                completed(Some("one"), &[&format!("{MARKER}\n")]),
+                assistant(None, "Ordinary prose without a newline"),
+                assistant(None, "@@rep"),
+                assistant(None, MARKER.strip_prefix("@@rep").unwrap()),
+            ],
+        );
+        assert_eq!(seen.reports, vec![milestone("café")]);
+        let aggregate = format!("Revised prose\n{MARKER}\n");
+        seen.feed(&mut decoder, [result(&aggregate)]);
+        assert_eq!(seen.text, aggregate);
+        assert_eq!(decoder.text, Some(aggregate));
+        assert_eq!(seen.reports, vec![milestone("café")]);
+    }
+
+    #[test]
+    fn claude_aggregate_reconciles_only_unambiguous_surviving_markers() {
+        let single = completed(Some("one"), &[MARKER]);
+        let ordinary = format!("Different final prose\r\n{MARKER}\r\n");
+        let duplicates = format!("{MARKER}\n{MARKER}");
+        let repeated = format!("{duplicates}\nAnswer");
+        let fenced = format!("```\n{MARKER}\n```\n");
+        let separate_copy = vec![
+            completed(Some("one"), &[&format!("{MARKER}\n")]),
+            assistant(None, MARKER),
+            assistant(None, "Tail"),
+        ];
+        for (history, aggregate, expected, count) in [
+            (
+                vec![single.clone()],
+                ordinary.as_str(),
+                ordinary.as_str(),
+                1,
+            ),
+            (vec![single.clone()], &duplicates, &duplicates, 1),
+            (
+                vec![single.clone(), completed(Some("one"), &["Corrected"])],
+                &ordinary,
+                &ordinary,
+                1,
+            ),
+            (
+                vec![completed(Some("one"), &[&repeated])],
+                &repeated,
+                "Answer",
+                2,
+            ),
+            (separate_copy, &ordinary, &ordinary, 1),
+            (vec![single], &fenced, &fenced, 1),
+            (vec![], &ordinary, &ordinary, 0),
+        ] {
+            let mut decoder = decoder(Provider::Claude);
+            let mut seen = Observed::default();
+            seen.feed(&mut decoder, [init()]);
+            seen.feed(&mut decoder, history);
+            assert_eq!(seen.reports.len(), count);
+            seen.feed(&mut decoder, [result(aggregate)]);
+            assert_eq!(seen.text, expected);
+            assert_eq!(decoder.text.as_deref(), Some(expected));
+            assert_eq!(seen.reports.len(), count);
+        }
+    }
+
+    #[test]
+    fn claude_nested_reasoning_tools_and_diagnostics_do_not_report() {
+        let mut decoder = decoder(Provider::Claude).persistent(false, None);
+        let mut seen = Observed::default();
+        let mut nested = assistant(Some("nested"), MARKER);
+        nested["parent_tool_use_id"] = json!("tool");
+        let mut diagnostic = assistant(Some("failure"), MARKER);
+        diagnostic["error"] = json!("unknown");
+        let mut nested_result = result(MARKER);
+        nested_result["parent_tool_use_id"] = json!("tool");
+        let reasoning = json!({"type":"assistant","message":{"id":"primary","content":[
+            {"type":"thinking","text":MARKER}
+        ]}});
+        let tool_result = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","text":MARKER}
+        ]}});
+        seen.feed(
+            &mut decoder,
+            [
+                init(),
+                nested.clone(),
+                reasoning,
+                tool_result,
+                diagnostic,
+                nested_result,
+            ],
+        );
+        assert!(seen.reports.is_empty());
+        assert!(seen.text.is_empty());
+        assert!(!decoder.terminal);
+        seen.feed(
+            &mut decoder,
+            [
+                message_start(Some("primary")),
+                block_start(0, "thinking"),
+                delta(0, "Hidden"),
+                delta(1, MARKER),
+                block_end(1),
+            ],
+        );
+        assert_eq!(seen.text, MARKER);
+        assert!(seen.reports.is_empty());
+        assert!(seen.activity.contains(&"tool_completed".to_owned()));
+        nested["message"]["content"] = json!([{"type":"tool_use","name":"Bash","text":MARKER}]);
+        let error = decoder.decode(nested.to_string().as_bytes()).err().unwrap();
+        assert_eq!(error.code, "permission_denied");
+    }
+
+    #[test]
+    fn codex_reports_share_completed_item_authority_and_preserve_todos() {
+        let plan =
+            |kind| json!({"type":kind,"item":{"id":"plan","type":"todo_list","text":MARKER}});
+        let earlier = codex_item("earlier", Some("commentary"), MARKER);
+        let final_item = codex_item("final", Some("final_answer"), &format!("{MARKER}\nAnswer"));
+        let tail = codex_item("later", Some("partial_answer"), "Partial prose");
+        for enabled in [false, true] {
+            let mut decoder = if enabled {
+                decoder(Provider::Codex)
+            } else {
+                Decoder::new(Provider::Codex, Permission::PromptOnly)
+            };
+            let mut seen = Observed::default();
+            seen.feed(
+                &mut decoder,
+                [
+                    plan("item.started"),
+                    plan("item.completed"),
+                    earlier.clone(),
+                    earlier.clone(),
+                ],
+            );
+            assert_eq!(seen.activity, ["plan_started", "plan_completed"]);
+            assert_eq!(seen.reports.len(), usize::from(enabled));
+            seen.feed(&mut decoder, [final_item.clone(), final_item.clone()]);
+            assert_eq!(
+                seen.text,
+                if enabled {
+                    "Answer".to_owned()
+                } else {
+                    format!("{MARKER}\nAnswer")
+                }
+            );
+            seen.feed(
+                &mut decoder,
+                [tail.clone(), json!({"type":"turn.completed"})],
+            );
+            assert_eq!(
+                decoder.text.as_deref(),
+                Some(if enabled { "Answer" } else { "Partial prose" })
+            );
+            assert_eq!(decoder.text.as_deref(), Some(seen.text.as_str()));
+            assert_eq!(seen.reports.len(), usize::from(enabled) * 2);
+            assert_eq!(
+                seen.source_bytes,
+                if enabled {
+                    MARKER.len() * 4 + "\nAnswer".len() * 2 + "Partial prose".len()
+                } else {
+                    0
+                },
+            );
+        }
+
+        let mut decoder = decoder(Provider::Codex);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [
+                earlier,
+                codex_item("final", Some("final_answer"), MARKER),
+                json!({"type":"turn.completed"}),
+            ],
+        );
+        assert_eq!(
+            usable_run_answer(&decoder).unwrap_err().code,
+            "protocol_error"
+        );
+    }
+
+    #[test]
+    fn report_only_claude_answer_is_a_protocol_failure() {
+        let mut decoder = decoder(Provider::Claude);
+        let mut seen = Observed::default();
+        seen.feed(
+            &mut decoder,
+            [init(), completed(Some("only"), &[MARKER]), result(MARKER)],
+        );
+        assert!(seen.text.is_empty());
+        assert_eq!(seen.reports, vec![milestone("café")]);
+        assert_eq!(
+            usable_run_answer(&decoder).unwrap_err().code,
+            "protocol_error"
+        );
+    }
+
+    fn fake_reports_command(cwd: &Path, scenario: Value) -> Vec<std::ffi::OsString> {
+        let path = cwd.join("report-scenario.json");
+        std::fs::write(&path, scenario.to_string()).unwrap();
+        vec![
+            evidence::schema_fake_cli().as_os_str().to_owned(),
+            path.into_os_string(),
+        ]
+    }
+
+    fn report_argv(
+        provider: Provider,
+        session: Session<'_>,
+        cwd: &Path,
+        raw: Option<&str>,
+    ) -> std::result::Result<Launch, Failure> {
+        let mut launch = match provider {
+            Provider::Claude => claude_launch(Permission::PromptOnly, None, None, "text", session),
+            Provider::Codex => codex_run_launch(
+                Permission::PromptOnly,
+                None,
+                None,
+                config_path(cwd)?,
+                session,
+            ),
+        };
+        if let Some(raw) = raw {
+            launch.add_reports(provider, &ReportSpec::read(raw.as_bytes())?);
+        }
+        Ok(launch)
+    }
+
+    #[test]
+    fn report_instruction_rebuilds_on_claude_resume_and_is_absent_on_opt_out() {
+        let root = platform::TemporaryDirectory::for_test();
+        let changed = SPEC.replace("checked", "reviewed");
+        for (session, spec, expected) in [
+            (Session::Persistent, Some(SPEC), "checked"),
+            (Session::Resume(ID), Some(changed.as_str()), "reviewed"),
+            (Session::Resume(ID), None, ""),
+        ] {
+            let launch = report_argv(Provider::Claude, session, root.path(), spec).unwrap();
+            let argv: Vec<_> = launch.argv().map(String::as_str).collect();
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--system-prompt-snapshot", "off"])
+            );
+            let instructions: Vec<_> = argv
+                .windows(2)
+                .filter(|pair| pair[0] == "--append-system-prompt")
+                .collect();
+            assert_eq!(instructions.len(), usize::from(spec.is_some()));
+            if let Some(pair) = instructions.first() {
+                assert!(pair[1].contains(&format!(r#""{expected}":{{"name":"string"}}"#)));
+                assert_eq!(pair[1].contains("\"checked\""), expected == "checked");
+                assert!(
+                    launch
+                        .required()
+                        .any(|scope| scope.options.contains(&"--append-system-prompt"))
+                );
+                assert!(!argv.contains(&"--allowedTools"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn report_static_refusals_precede_spec_validation() {
+        let platform = platform::current().unwrap();
+        for session in [Session::Persistent, Session::Resume(ID)] {
+            let selection = (Permission::PromptOnly, session);
+            let error =
+                run_mode_refusal(&["reports"], Provider::Codex, platform, selection, None).unwrap();
+            assert_eq!(error.code, "unsupported_setting");
+            assert!(error.message.contains("fresh ephemeral exec instructions"));
+            assert!(
+                error.message.ends_with("omit output_schema, keep reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds."),
+                "{}",
+                error.message
+            );
+        }
+        for provider in [Provider::Claude, Provider::Codex] {
+            // Combined with a schema, even an invalid spec is a static refusal.
+            let combined = WIRE_REPORTS
+                .scope(
+                    report_spec("{}"),
+                    wire(provider, Some(r#"{"type":"string"}"#), vec![]),
+                )
+                .await;
+            let error = &terminal(&combined)["error"];
+            assert_eq!(error["code"], "unsupported_setting", "{error}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot combine")
+            );
+            let invalid = WIRE_REPORTS
+                .scope(report_spec("{}"), wire(provider, None, vec![]))
+                .await;
+            assert_eq!(terminal(&invalid)["error"]["code"], "invalid_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn report_arguments_use_guarded_native_launch_with_strict_codex_config() {
+        let root = platform::TemporaryDirectory::for_test();
+        let cwd = root.path();
+        let launch = report_argv(Provider::Codex, Session::Ephemeral, cwd, Some(SPEC)).unwrap();
+        let argv: Vec<_> = launch.argv().map(String::as_str).collect();
+        let key = "developer_instructions=";
+        let instruction = argv
+            .windows(2)
+            .filter(|pair| pair[0] == "--config")
+            .find_map(|pair| pair[1].strip_prefix(key))
+            .expect("one encoded instruction");
+        assert_eq!(
+            serde_json::from_str::<String>(instruction).unwrap(),
+            ReportSpec::read(SPEC.as_bytes()).unwrap().instruction()
+        );
+        assert!(argv.contains(&"--strict-config") && argv.contains(&"features.shell_tool=false"));
+        let fixture = json!({"run":{"steps":[{"read_stdin":{"expect":"Synthetic prompt"}}]}});
+        let prefix = fake_reports_command(cwd, fixture);
+        let argv = command(&prefix, launch.argv());
+        crate::process::start_test_spawner();
+        let (_handle, stop) = crate::process::stop_channel();
+        let run = async |argv: &[std::ffi::OsString]| {
+            run_child(
+                Invocation {
+                    argv,
+                    cwd,
+                    input: b"Synthetic prompt".to_vec(),
+                    interactive: false,
+                    blank_records: false,
+                    label: "run",
+                },
+                &mut |_| Ok(Reply::Nothing),
+                &stop,
+                Instant::now() + Duration::from_secs(10),
+                None,
+            )
+            .await
+        };
+        let guarded = async |argv: &[std::ffi::OsString]| {
+            crate::process::CHECK_RUN_ARGUMENTS
+                .scope((), run(argv))
+                .await
+        };
+        assert_eq!(guarded(&argv).await.unwrap().code, 0);
+
+        let padding = "x".repeat(256);
+        let padded = |count| command(&prefix, std::iter::repeat_n(&padding, count));
+        let unchanged = report_argv(Provider::Codex, Session::Ephemeral, cwd, None).unwrap();
+        assert!(!unchanged.argv().any(|arg| arg.starts_with(key)));
+        let fits = |count| {
+            crate::process::Spec {
+                argv: command(&padded(count), unchanged.argv()),
+                cwd: cwd.to_owned(),
+                env: restricted_environment(),
+                label: "run",
+            }
+            .check_argument_size()
+            .is_ok()
+        };
+        let mut low = 0;
+        for bit in (0..15).rev() {
+            let count = low + (1 << bit);
+            if fits(count) {
+                low = count;
+            }
+        }
+        assert!(low > 0 && !fits(low + 1));
+        let near_limit = padded(low);
+        let oversized = command(&near_limit, launch.argv());
+        let refused = guarded(&oversized).await;
+        assert_eq!(
+            refused.err().unwrap().into_failure().code,
+            "invalid_request"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_report_launch_requires_instruction_flag_in_native_help() {
+        let root = platform::TemporaryDirectory::for_test();
+        let cwd = root.path();
+        let baseline = report_argv(Provider::Claude, Session::Ephemeral, cwd, None).unwrap();
+        let opted_in = report_argv(Provider::Claude, Session::Ephemeral, cwd, Some(SPEC)).unwrap();
+        let argv = fake_reports_command(cwd, json!({"help":{"omit":["--append-system-prompt"]}}));
+        crate::process::start_test_spawner();
+        let (_handle, stop) = crate::process::stop_channel();
+        let mut installation = Installation::new(
+            Provider::Claude,
+            argv,
+            cwd,
+            &stop,
+            Instant::now() + Duration::from_secs(10),
+            HelpCache::default(),
+        );
+        assert!(installation.missing(&[&baseline]).await.unwrap().is_none());
+        let problem = installation.missing(&[&opted_in]).await.unwrap().unwrap();
+        assert_eq!(
+            problem,
+            "Claude task reports (reports) requires --append-system-prompt on claude. This CLI does not declare it. Upgrade the CLI or select a compatible installation with Client(executables=...)."
         );
     }
 }

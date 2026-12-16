@@ -834,9 +834,7 @@ fn codex_binds_a_native_default_home_when_it_is_created() {
             await_mode(&core, "ask");
             assert!(work.home.is_dir());
             assert!(
-                work.root
-                    .path
-                    .join("agent-subprocess/claims")
+                super::common::claim_directory(&work.root.path)
                     .read_dir()
                     .unwrap()
                     .next()
@@ -1229,6 +1227,7 @@ fn codex_mode_reopens_the_same_thread_and_gates_the_next_send() {
                 f["kind"] == "turn_finished" && f["data"]["outcome"] == "completed"
             });
             send(&mut core, "after", "After interrupt");
+            result(&core, "after", None);
             read_until(&core, |f| {
                 f["kind"] == "turn_finished" && f["data"]["outcome"] == "completed"
             });
@@ -1287,11 +1286,15 @@ fn codex_inventory_and_open_follow_interactive_evidence() {
         assert_eq!(codex["compatible"], true, "{codex}");
         assert_eq!(
             codex["features"],
-            if disabled {
-                Value::Null
-            } else {
-                json!(super::INTERACTIVE_FEATURES)
-            }
+            super::expected_inventory_features(
+                "codex",
+                true,
+                if disabled {
+                    &[]
+                } else {
+                    super::INTERACTIVE_FEATURES
+                },
+            )
         );
         assert!(core.wait_exit(GIVE_UP).unwrap().success());
         for mode in ["ask", "auto_review", "full_access"] {

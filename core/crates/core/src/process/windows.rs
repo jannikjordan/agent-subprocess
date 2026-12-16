@@ -226,8 +226,13 @@ fn pipe(child_reads: bool) -> io::Result<(NamedPipeServer, Owned)> {
 
 #[cfg(test)]
 pub(crate) fn stdin_pipe_for_test() -> io::Result<(NamedPipeServer, std::fs::File, usize)> {
+    pipe_for_test(true)
+}
+
+#[cfg(test)]
+fn pipe_for_test(child_reads: bool) -> io::Result<(NamedPipeServer, std::fs::File, usize)> {
     use std::os::windows::io::FromRawHandle;
-    let (server, mut client) = pipe(true)?;
+    let (server, mut client) = pipe(child_reads)?;
     let handle = std::mem::replace(&mut client.0, ptr::null_mut());
     // SAFETY: the live client handle is now owned exclusively by the file.
     let client = unsafe { std::fs::File::from_raw_handle(handle) };
@@ -285,6 +290,16 @@ fn command_line(argv: &[OsString]) -> Vec<u16> {
     }
     line.push(0);
     line
+}
+
+pub(super) fn check_argument_size(spec: &Spec) -> Result<()> {
+    // CreateProcessW counts the trailing NUL. The Unicode environment is
+    // a separate parameter with a separate encoding.
+    const COMMAND_LINE_LIMIT: usize = 32_767;
+    if command_line(&spec.argv).len() > COMMAND_LINE_LIMIT {
+        return Err(super::argument_size_failure().into());
+    }
+    Ok(())
 }
 
 fn environment_block(env: &[(OsString, OsString)]) -> Vec<u16> {
@@ -936,8 +951,111 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
-    use super::{descends_from, environment_block, refuses_a_descendant};
+    #[tokio::test]
+    async fn duplicated_external_writer_waits_for_eof_or_deadline() {
+        use crate::process::{
+            GRACE, ObservedRead, Output, ReadProgress, Reply, drain_until_idle, read_records,
+            stop_channel,
+        };
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+        use tokio::time::Instant;
+
+        for release in [false, true] {
+            let (reader, writer, _) = super::pipe_for_test(false).unwrap();
+            // File::try_clone duplicates the native handle in this unrelated process.
+            let mut external_writer = Some(writer.try_clone().unwrap());
+            drop(writer);
+            let progress = ReadProgress::new();
+            progress
+                .draining
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            progress.observed(1, false, true);
+            let (_handle, stop) = stop_channel();
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            let mut records = |_: &[u8]| Ok(Reply::Nothing);
+            let read = read_records(
+                Some(ObservedRead {
+                    inner: reader,
+                    progress: &progress,
+                    index: 0,
+                }),
+                &mut records,
+                None,
+                true,
+                deadline,
+                Some(&progress),
+            );
+            tokio::pin!(read);
+            // Establish a pending native read while the duplicate is still held.
+            poll_fn(|cx| match read.as_mut().poll(cx) {
+                Poll::Pending => Poll::Ready(()),
+                Poll::Ready(result) => panic!("held writer unexpectedly completed: {result:?}"),
+            })
+            .await;
+            if release {
+                drop(external_writer.take());
+                assert!(Instant::now() < deadline);
+            }
+            let output = drain_until_idle(read, &progress, GRACE, &stop, deadline)
+                .await
+                .unwrap();
+            if release {
+                assert_eq!(output, Some(Output::Complete));
+                assert!(Instant::now() < deadline);
+            } else {
+                assert_eq!(output, Some(Output::CutOff));
+                assert!(Instant::now() >= deadline);
+            }
+            drop(external_writer);
+        }
+    }
+
+    use super::{Spec, command_line, descends_from, environment_block, refuses_a_descendant};
     use std::collections::HashMap;
+
+    #[test]
+    fn windows_guard_counts_the_quoted_command_line_in_utf16_including_its_nul() {
+        let mut spec = Spec {
+            argv: [
+                r"C:\Program Files\provider.exe",
+                r"C:\fixed launcher\",
+                "--json-schema",
+                "",
+                "--",
+            ]
+            .map(std::ffi::OsString::from)
+            .into(),
+            cwd: ".".into(),
+            env: vec![("PROBE".into(), "字".repeat(40_000).into())],
+            label: "run",
+        };
+        assert!(environment_block(&spec.env).len() > 32_767);
+
+        let json_prefix = r#"{"type":"object","description":"🧪"#;
+        let json_quotes = r#"\""#.repeat(1000);
+        let prefix = r#""C:\Program Files\provider.exe" "C:\fixed launcher\\" --json-schema "{\"type\":\"object\",\"description\":\"🧪"#;
+        let quotes = r#"\\\""#.repeat(1000);
+        let suffix = r#"\"}" --"#;
+        let fixed = prefix.encode_utf16().count() + quotes.len() + suffix.len() + 1;
+        for (size, fits) in [(32_766, true), (32_767, true), (32_768, false)] {
+            let padding = "x".repeat(size - fixed);
+            spec.argv[3] = format!(r#"{json_prefix}{json_quotes}{padding}"}}"#).into();
+            let expected: Vec<u16> = format!("{prefix}{quotes}{padding}{suffix}\0")
+                .encode_utf16()
+                .collect();
+            assert_eq!(expected.len(), size);
+            assert_eq!(command_line(&spec.argv), expected);
+            if fits {
+                spec.check_argument_size().unwrap();
+            } else {
+                assert_eq!(
+                    spec.check_argument_size().unwrap_err().into_failure(),
+                    super::super::argument_size_failure(),
+                );
+            }
+        }
+    }
 
     /// Values keep every UTF-16 unit, names sort without case, and the
     /// block ends with two NULs.

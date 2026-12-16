@@ -1,12 +1,19 @@
 # Agent Subprocess documentation
 
+The Rust core runs the provider CLIs through language SDKs: Python ships
+today; C# and Node.js are planned.
+
 Start with the [offline example](../examples/python/analysis_job/README.md).
 It loads a file, starts a fake CLI and prints the result. Use it to check
-your Python and core setup before signing in to a provider.
+your Python SDK and core setup before signing in to a provider.
 
 | Task | Guide |
 | --- | --- |
 | Call the library from a script, personal assistant or job worker | [Integration guide](integration.md) |
+| Request a validated final object | [Structured output](session-contract.md#structured-output) |
+| Display model-reported milestones | [Task reports and route limits](session-contract.md#task-reports) |
+| Continue a chat in the native terminal UI | [Handoff contract](session-contract.md#closing-titles-and-resume) |
+| Require native live text | [Answer deltas and current refusals](session-contract.md#answer-deltas) |
 | Look up request fields, events and error codes | [Python session contract](session-contract.md) |
 | Check CLI versions, installation paths or permission modes | [Provider compatibility](providers.md) |
 | Test a change or a consuming project | [Verification](verification.md) |
@@ -20,12 +27,14 @@ your Python and core setup before signing in to a provider.
 ## For integration agents
 
 1. Read the host project's instructions and check the
-   [personal-use scope](../README.md#personal-use).
+   [personal-use scope](integration.md#personal-use).
 2. Pin a reviewed revision and use the public imports from
    `agent_subprocess`. Match the provider executable to the compatibility
    table before writing live checks.
 3. Start with `Client.run()` and the default `prompt_only` profile. Add
    streaming or workspace access only when the host project needs it.
+   Catch `RunSettingError` around schema, report or explicit delta operation entry; check static eligibility
+   with `ProviderInfo.feature_status()`.
    The host chooses the workspace and owns job scheduling and rendering.
 4. For interactive chat, use `Client.open_session()`. Check the provider's
    interactive features and get the user's workspace approval before opening.

@@ -1,0 +1,21 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A verified fresh Codex run turns a declared marker line into a typed report and keeps it out of the answer.",
+  "operation": "run",
+  "run_evidence": [{"feature": "reports", "provider": "codex", "permissions": "prompt_only", "retention": "ephemeral", "present": true}],
+  "requires": ["reports"],
+  "request": {"provider": "codex", "prompt": {"text": "Report the synthetic milestone."}, "reports": {"reports": [{"name": "milestone", "fields": {"step": "string"}}]}},
+  "fake": {"codex": {
+    "account": {"result": {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": true}},
+    "run": {"expect_argv": {"contains": ["--ephemeral"]}, "steps": [
+      {"read_stdin": {"expect": "Report the synthetic milestone."}},
+      {"emit": {"type": "item.completed", "item": {"id": "progress", "type": "agent_message", "text": "Working.\n@@report {\"name\":\"milestone\",\"fields\":{\"step\":\"probe\"}}"}}},
+      {"emit": {"type": "item.completed", "item": {"id": "final", "type": "agent_message", "phase": "final_answer", "text": "Done"}}},
+      {"emit": {"type": "turn.completed"}}
+    ]}
+  }},
+  "expect": {
+    "events": {"kinds": ["started", "report", "answer_snapshot", "answer_snapshot", "finished"], "head": [{"kind": "started"}, {"kind": "report", "report": {"name": "milestone", "fields": {"step": "probe"}}}]},
+    "result": {"status": "succeeded", "error": null, "text": "Done"}
+  }
+}

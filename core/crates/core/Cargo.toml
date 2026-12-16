@@ -1,6 +1,6 @@
 [package]
 name = "agent-subprocess-core"
-version = "0.5.1"
+version = "0.6.0"
 description = "Runs the official Codex and Claude Code CLIs for the Agent Subprocess SDKs over a JSON-lines protocol"
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,9 @@ path = "src/lib.rs"
 [[bin]]
 name = "agent-subprocess-core"
 path = "src/main.rs"
+
+[features]
+schema-fixtures = []
 
 [dependencies]
 serde.workspace = true
