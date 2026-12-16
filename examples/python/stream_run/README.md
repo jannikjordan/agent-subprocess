@@ -65,7 +65,7 @@ running; see the
 
 With the official CLI installed and signed in on a trusted host, `--live`
 sends the prompt to that provider under its existing account. See
-[personal use](../../../README.md#personal-use). Use Haiku for live Claude
+[personal use](../../../docs/integration.md#personal-use). Use Haiku for live Claude
 tests.
 
 ```sh

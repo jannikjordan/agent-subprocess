@@ -11,6 +11,60 @@ for chat.
 | Codex | `0.174.0` | `gpt-6-luna`, `low` | `prompt_only`, `workspace_read` | Completed snapshots |
 | Claude Code | `2.1.339` | `haiku`, `low` | `prompt_only`, `workspace_read` | Text deltas and completed snapshots |
 
+## Feature support
+
+`S` = supported on a live-verified route. `R` = refused with
+`RunSettingError` at run entry. `N` = not live-verified in the evidence
+recorded here, even if the implementation supports it. A cell applies only
+to the limits below and the versions recorded in the linked details.
+
+| Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
+| --- | --- | --- | --- | --- | --- | --- |
+| [Discovery, compatibility and sign-in checks](#compatibility-checks) [1] | S | S | N | N | N | N |
+| [One-shot runs with live events](#provider-compatibility) [2] | S | S | S | S | S | S |
+| [Persistent interactive chat](#interactive-compatibility) | S | S | N | N | N | N |
+| [Run resume by session ID](#codex) [3] | S | S | S | N | S | N |
+| [Interactive resume by session ID](#interactive-compatibility) | S | S | N | N | N | N |
+| [Ephemeral interactive chat](#interactive-compatibility) [4] | S | S | N | N | N | N |
+| [Run answer deltas (`answer_deltas=True`)](#answer-deltas) [5] | S | R | S | R | S | R |
+| [Structured output](#structured-output) [6] | S | S | S | S | S | S |
+| [Task reports](#task-reports) [6] | R | S | R | S | R | S |
+| [SDK to CLI TUI and back](#interactive-compatibility) [7] | S | S | N | N | N | N |
+| [Interactive `ask`, `accept_edits`, `plan`](#interactive-compatibility) | S | S | N | N | N | N |
+| [Interactive `auto_review`](#interactive-compatibility) [8] | S | S | N | N | N | N |
+| [Interactive `full_access`](#interactive-compatibility) [8] | S | S | N | N | N | N |
+
+1. Discovery paths exist on all three platforms. These docs record live
+   discovery and account checks on macOS; Linux and Windows inference
+   receipts do not separately establish every discovery path or inventory check.
+2. Restricted `prompt_only` runs. `workspace_read` is available only on
+   macOS. Events may be complete answer snapshots, without text deltas.
+   Linux live evidence is x64; Windows live evidence is Windows 11. See
+   [schemas](#structured-output), [reports](#task-reports) and
+   [deltas](#answer-deltas) for those workflow checks.
+3. The [Claude adapter](#claude-code) and [Codex adapter](#codex) describe
+   restricted resume. Claude's Linux and Windows resume evidence is in
+   [answer deltas](#answer-deltas). Interactive resume is a separate row.
+4. Claude Code 2.1.346+ or Codex CLI 0.177.4+, stable versions only.
+5. Claude: fresh ephemeral, fresh persistent and resume with `prompt_only`
+   on all three OSes, plus `workspace_read` on macOS. Clean Codex runs
+   provide snapshots and refuse this selector. Interactive Codex chat has
+   its own delta events; the run selector does not govern chat.
+6. Schemas and Codex reports: fresh ephemeral `prompt_only` only. Schema,
+   report and explicit delta selectors cannot be combined. Claude reports
+   do not work and are refused everywhere
+   ([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
+   Check mode eligibility with [feature_status](#static-run-feature-checks).
+7. [Handoff evidence](verification.md#interactive-release-evidence): Claude
+   passed both directions on 2.1.348 with a workspace already trusted in
+   the TUI. Codex passed on 0.175.0; the 0.177.0 TUI rerun was inconclusive.
+   Close one writer before opening the other, using the same account,
+   workspace and native store.
+8. The library adds no isolation. Claude maps these modes to `auto` and
+   `bypassPermissions`. Codex `auto_review` uses its `workspace-write`
+   sandbox; `full_access` disables its sandbox.
+   [Mode evidence](verification.md#interactive-release-evidence)
+
 ## Compatibility checks
 
 Before the account check and the prompt, each operation probes the binary:

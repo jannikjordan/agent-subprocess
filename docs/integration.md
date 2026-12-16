@@ -3,8 +3,21 @@
 Run the [offline example](../examples/python/analysis_job/README.md) to see a
 complete request before connecting your own script, local web app or job
 worker. These examples use the [public Python API](session-contract.md).
-Follow the [personal-use scope](../README.md#personal-use) for
+Follow the [personal-use scope](#personal-use) for
 subscription-backed runs.
+
+## Personal use
+
+The subscription-backed integration is for personal, non-commercial
+automation. Sign in to the installed CLI with your own account and use its
+documented interfaces for one-shot runs or interactive chat. Keep customer
+data out of both. The providers' account terms prohibit sharing your
+subscription or credentials, including routing other people's requests
+through your account.
+[Codex CLI docs](https://learn.chatgpt.com/docs/non-interactive-mode) ·
+[Claude Code CLI docs](https://code.claude.com/docs/en/headless) ·
+[OpenAI terms](https://openai.com/policies/eu-terms-of-use/) ·
+[Anthropic terms](https://www.anthropic.com/legal/consumer-terms)
 
 ## Set up the worker
 

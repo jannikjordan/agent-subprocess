@@ -1,8 +1,11 @@
 # Agent Subprocess documentation
 
+The Rust core runs the provider CLIs through language SDKs: Python ships
+today; C# and Node.js are planned.
+
 Start with the [offline example](../examples/python/analysis_job/README.md).
 It loads a file, starts a fake CLI and prints the result. Use it to check
-your Python and core setup before signing in to a provider.
+your Python SDK and core setup before signing in to a provider.
 
 | Task | Guide |
 | --- | --- |
@@ -24,7 +27,7 @@ your Python and core setup before signing in to a provider.
 ## For integration agents
 
 1. Read the host project's instructions and check the
-   [personal-use scope](../README.md#personal-use).
+   [personal-use scope](integration.md#personal-use).
 2. Pin a reviewed revision and use the public imports from
    `agent_subprocess`. Match the provider executable to the compatibility
    table before writing live checks.
