@@ -53,21 +53,12 @@ async fn each_codex_key_at_each_ordinary_location_refuses_before_child() {
                 .map(|k| (format!("{k} = {{}}"), k))
                 .collect();
             cases.extend([
-                ("features.fast_mode = false".into(), "features.fast_mode"),
-                (
-                    "features.ultrafast_mode = false".into(),
-                    "features.ultrafast_mode",
-                ),
                 (
                     "model_aliases = {synthetic = 'other'}".into(),
                     "model_aliases",
                 ),
                 ("model_alias = 'private'".into(), "model_aliases"),
-                ("model = 'other'".into(), "model"),
-                (
-                    "model_reasoning_effort = 'high'".into(),
-                    "model_reasoning_effort",
-                ),
+                ("model = 1".into(), "model"),
             ]);
             for (data, key) in cases {
                 for managed in [false, true] {
@@ -87,7 +78,6 @@ async fn each_codex_key_at_each_ordinary_location_refuses_before_child() {
                         f.env.clone(),
                         Selection {
                             model: Some("synthetic"),
-                            effort: Some("low"),
                         },
                         deadline(),
                     ) {
@@ -175,7 +165,6 @@ fn codex_duplicate_tables_and_decoded_aliases_are_never_recovered() {
         "model_providers.openai.model_catalog_url='private'",
         "[model_providers.openai]\nmodel_catalog_url='private'",
         "\"\\u006dodel_provider\"='private'",
-        "features.\"fast_mode\"=true",
     ] {
         assert!(settings(text).is_err());
     }
@@ -213,13 +202,8 @@ fn codex_defaults_explicit_choices_profiles_and_redirections() {
     }
     let chosen = Selection {
         model: Some("synthetic"),
-        effort: Some("low"),
     };
-    for (text, key) in [
-        ("model='other'", "model"),
-        ("model_reasoning_effort='high'", "model_reasoning_effort"),
-        ("model=1", "model"),
-    ] {
+    for (text, key) in [("model=1", "model")] {
         assert_eq!(
             codex::settings(text.as_bytes(), Source::User, chosen).unwrap_err(),
             risky(Provider::Codex, Source::User, key)
@@ -299,7 +283,7 @@ fn codex_store_environment_all_sources_and_absence_remain_bound() {
     );
     assert_eq!(
         codex::system_root(Platform::Darwin).unwrap(),
-        Path::new("/etc/codex")
+        Path::new("/private/etc/codex")
     );
     #[cfg(windows)]
     {
@@ -400,14 +384,7 @@ fn multiline_strings_allow_four_and_five_quote_endings() {
 }
 
 fn settings_with_model(text: &str, model: Option<&str>) -> Result<()> {
-    codex::settings(
-        text.as_bytes(),
-        Source::User,
-        Selection {
-            model,
-            effort: None,
-        },
-    )
+    codex::settings(text.as_bytes(), Source::User, Selection { model })
 }
 
 #[test]
@@ -471,7 +448,6 @@ async fn cross_source_alias_case(reverse: bool, explicit: bool) {
         f.env.clone(),
         Selection {
             model: explicit.then_some("canonical"),
-            effort: None,
         },
         deadline(),
     );
@@ -510,5 +486,50 @@ async fn cross_source_alias_user_map_system_selection_refuses_before_child() {
 async fn cross_source_alias_explicit_canonical_selection_passes() {
     for reverse in [false, true] {
         cross_source_alias_case(reverse, true).await;
+    }
+}
+
+#[test]
+fn macscreen_codex_preferences_and_explicit_overrides() {
+    codex::settings(b"model='other'\nmodel_reasoning_effort='high'\nservice_tier='default'\n[features]\nfast_mode=true\nultrafast_mode=false", Source::User, Selection {model:Some("synthetic")}).unwrap();
+    assert!(settings("service_tier=17").is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macscreen_darwin_real_filesystem() {
+    let root = codex::system_root(Platform::Darwin).unwrap();
+    assert_eq!(root, Path::new("/private/etc/codex"));
+    let f = Fixture::new();
+    let mut screen = Screen::new(Provider::Codex, f.env.clone(), deadline());
+    screen.read(&root.join("config.toml")).unwrap();
+    screen.recheck(&f.env).unwrap();
+    discover(&f, &root).unwrap();
+}
+
+#[test]
+fn macscreen_darwin_mapping_negative_fixtures() {
+    let parents = [(true, 0, 0o755), (true, 0, 0o755)];
+    let target = Path::new("private/etc");
+    assert!(codex::darwin_mapping_safe(target, true, 0, &parents));
+    assert!(!codex::darwin_mapping_safe(
+        Path::new("other/etc"),
+        true,
+        0,
+        &parents
+    ));
+    assert!(!codex::darwin_mapping_safe(target, true, 501, &parents));
+    assert!(!codex::darwin_mapping_safe(target, false, 0, &parents));
+    for index in 0..2 {
+        for replacement in [
+            (true, 501, 0o755),
+            (true, 0, 0o775),
+            (true, 0, 0o757),
+            (false, 0, 0o755),
+        ] {
+            let mut changed = parents;
+            changed[index] = replacement;
+            assert!(!codex::darwin_mapping_safe(target, true, 0, &changed));
+        }
     }
 }

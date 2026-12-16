@@ -236,3 +236,19 @@ it without an event iterator. Manual replies while a policy is active are
 rejected. Receipts and approval resolutions remain observable in `events()`;
 queue saturation fails closed. Native rules, hooks and MCP can act without a
 host approval request, so auto-deny provides no isolation for those actions.
+
+## User preferences on configured runs
+
+Configured runs accept ordinary service-tier, effort and display preferences.
+Explicit model and effort requests override ordinary defaults and remain subject
+to effective-selection checks. Claude effort caps that could lower a caller's
+explicit effort refuse before launch. Missing native effort metadata remains
+unknown. Claude disables agent teams and automatic main-model switching with a
+per-run overlay; Codex retains its qualified fast-feature pins. See
+[configuration screening](configuration-screening.md#ordinary-preferences-and-validation)
+for Claude guarantee-field validation and the exact env allowlist.
+
+Native permission rules, hooks, plugins and tool servers can act without a host
+approval card. Ephemeral main-session history does not suppress memory, cache or
+extension side effects. Service-tier preferences can use account credits; this
+profile adds no spending cap. These changes do not qualify any new OS cell.

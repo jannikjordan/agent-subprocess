@@ -775,3 +775,11 @@ Configured one-turn runs for Claude and Codex implement the public wire and manu
 approval API on Linux and Windows, including native deltas and auto-deny.
 macOS awaits a live run; auto-approve remains disabled for both providers. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
+
+### Configured preference screening
+
+The [configuration screening contract](configuration-screening.md#ordinary-preferences-and-validation)
+records Darwin system paths, Claude structural validation, effort-cap refusals,
+run-time team/model-switch overrides and Codex native tier preferences.
+These mappings need installed-version live qualification before enabling an OS
+cell. Offline fixtures do not establish native override effectiveness.

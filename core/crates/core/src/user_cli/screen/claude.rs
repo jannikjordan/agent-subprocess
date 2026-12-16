@@ -15,8 +15,7 @@ feedbackDrafts feedbackSurveyRate processWrapper";
 pub(super) const REDIRECTIONS: &str = "config configDir configFile configPath configRoot
 profile profiles include includes extends
 settingsFile settingsSources policyHelper";
-// Compatible top-level settings from the official reference, checked 2026-12-16.
-// Nested routing and credential paths are screened separately below.
+// Compatible native preferences retain their original nested freedom.
 pub(super) const COMPATIBLE: &str = "$schema advisorModel agent agentPushNotifEnabled allowAllClaudeAiMcps allowClaudeInChromeWithManagedMcp
 allowedChannelPlugins allowedHttpHookUrls allowedMcpServers allowManagedHooksOnly allowManagedMcpServersOnly
 allowManagedPermissionRulesOnly alwaysThinkingEnabled askUserQuestionTimeout appendPlugins attribution
@@ -185,7 +184,7 @@ pub(crate) fn settings(bytes: &[u8], source: Source) -> Result<()> {
         if let Some(value) = object.get(key) {
             let allowed = match key {
                 "fastMode" => value == &Value::Bool(false),
-                "env" => value.as_object().is_some_and(Map::is_empty),
+                "env" => true,
                 _ => false,
             };
             if !allowed {
@@ -203,10 +202,190 @@ pub(crate) fn settings(bytes: &[u8], source: Source) -> Result<()> {
     if object.keys().any(|key| {
         !COMPATIBLE
             .split_ascii_whitespace()
+            .chain(REFUSED.split_ascii_whitespace())
             .any(|known| known == key)
-            && !REFUSED.split_ascii_whitespace().any(|known| known == key)
     }) {
         return Err(risky(Provider::Claude, source, "unverified_setting"));
+    }
+    validate_guarantees(&object, source)?;
+    if let Some(env) = object.get("env").and_then(Value::as_object) {
+        for (key, value) in env {
+            let text = value.as_str().unwrap_or("");
+            let boolean = matches!(
+                text.to_ascii_lowercase().as_str(),
+                "0" | "1" | "true" | "false" | "yes" | "no" | "on" | "off"
+            );
+            let allowed = match key.as_str() {
+                "CLAUDE_CODE_DISABLE_TERMINAL_TITLE" | "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS" => {
+                    boolean
+                }
+                "DO_NOT_TRACK" => matches!(
+                    text.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ),
+                "DISABLE_TELEMETRY"
+                | "DISABLE_ERROR_REPORTING"
+                | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" => !text.is_empty(),
+                _ => false,
+            };
+            if !allowed {
+                let label: String = key
+                    .chars()
+                    .take(128)
+                    .flat_map(char::escape_default)
+                    .collect();
+                return Err(risky(Provider::Claude, source, &format!("env.{label}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate only fields used to enforce or attest the configured-run contract.
+fn validate_guarantees(object: &Map<String, Value>, source: Source) -> Result<()> {
+    let bad = |key| risky(Provider::Claude, source, key);
+    for (key, value) in object {
+        let valid = match key.as_str() {
+            "env" => value
+                .as_object()
+                .is_some_and(|env| env.values().all(Value::is_string)),
+            "model" => value.as_str().is_some_and(|v| !v.is_empty()),
+            "effortLevel" => effort_rank(value, false).is_some(),
+            "maxEffortLevel" => effort_rank(value, true).is_some(),
+            "switchModelsOnFlag" => value.is_boolean(),
+            "permissions" => value.as_object().is_some_and(|v| {
+                v.get("defaultMode").is_none_or(|v| {
+                    v.as_str().is_some_and(|v| {
+                        matches!(
+                            v,
+                            "default"
+                                | "manual"
+                                | "acceptEdits"
+                                | "plan"
+                                | "auto"
+                                | "dontAsk"
+                                | "bypassPermissions"
+                        )
+                    })
+                })
+            }),
+            "modelSettings" => value.as_object().is_some_and(|models| {
+                models.values().all(|v| {
+                    v.as_object().is_some_and(|v| {
+                        v.get("maxEffortLevel")
+                            .is_none_or(|v| effort_rank(v, true).is_some())
+                            && v.get("effortLevel")
+                                .is_none_or(|v| effort_rank(v, false).is_some())
+                    })
+                })
+            }),
+            _ => true,
+        };
+        if !valid {
+            return Err(bad(key));
+        }
+    }
+    Ok(())
+}
+
+fn effort_rank(value: &Value, cap: bool) -> Option<usize> {
+    match value.as_str()? {
+        "low" => Some(0),
+        "medium" => Some(1),
+        "high" => Some(2),
+        "xhigh" => Some(3),
+        "max" if cap => Some(4),
+        _ => None,
+    }
+}
+
+// Native model settings match canonical IDs, aliases, context suffixes and dated
+// snapshots. Distinct known families/versions cannot impose caps on each other.
+fn model_key(model: &str) -> &str {
+    let base = model.strip_suffix("[1m]").unwrap_or(model);
+    if let Some((base, date)) = base
+        .rsplit_once('-')
+        .filter(|_| base.starts_with("claude-"))
+    {
+        if date.len() == 8 && date.bytes().all(|c| c.is_ascii_digit()) {
+            return base;
+        }
+    }
+    base
+}
+fn family(model: &str) -> Option<&str> {
+    if let Some(id) = model.strip_prefix("claude-") {
+        return id.split('-').next();
+    }
+    matches!(model, "sonnet" | "haiku" | "opus" | "fable").then_some(model)
+}
+
+/// Refuse possible explicit-effort downgrades before any native process starts.
+pub(crate) fn effort_caps(
+    object: &Map<String, Value>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    source: Source,
+) -> Result<()> {
+    let Some(wanted) = effort.and_then(|v| effort_rank(&Value::String(v.into()), true)) else {
+        return Ok(());
+    };
+    let too_low = |v: &Value| effort_rank(v, true).is_none_or(|cap| cap < wanted);
+    let global = object.get("maxEffortLevel");
+    let models = object.get("modelSettings").and_then(Value::as_object);
+    let mut exact = Vec::new();
+    let mut ambiguous = Vec::new();
+    for (key, row) in models.into_iter().flatten() {
+        if model.is_some_and(|model| {
+            model.starts_with("claude-")
+                && key.starts_with("claude-")
+                && model_key(model) == model_key(key)
+        }) {
+            exact.push(row);
+        } else {
+            let unrelated = model.is_some_and(|model| match (family(model), family(key)) {
+                (Some(a), Some(b)) if a != b => true,
+                (Some(_), Some(_))
+                    if model.starts_with("claude-") && key.starts_with("claude-") =>
+                {
+                    true
+                }
+                _ => false,
+            });
+            if !unrelated {
+                ambiguous.push(row);
+            }
+        }
+    }
+    // A resolved row replaces this source's global cap. Distinct sources are
+    // still checked independently, so an exemption cannot mask another source.
+    if !exact.is_empty() {
+        for row in exact {
+            let cap = row.get("maxEffortLevel").or(global);
+            if cap.is_some_and(too_low) {
+                return Err(risky(
+                    Provider::Claude,
+                    source,
+                    if row.get("maxEffortLevel").is_some() {
+                        "modelSettings.maxEffortLevel"
+                    } else {
+                        "maxEffortLevel"
+                    },
+                ));
+            }
+        }
+    } else if global.is_some_and(too_low) {
+        return Err(risky(Provider::Claude, source, "maxEffortLevel"));
+    }
+    if ambiguous
+        .iter()
+        .any(|row| row.get("maxEffortLevel").is_some_and(too_low))
+    {
+        return Err(risky(
+            Provider::Claude,
+            source,
+            "modelSettings.maxEffortLevel",
+        ));
     }
     Ok(())
 }
@@ -234,6 +413,8 @@ pub(crate) fn discover(
     roaming: Option<&Path>,
     platform: Platform,
     environment: Environment,
+    model: Option<&str>,
+    effort: Option<&str>,
     deadline: Instant,
 ) -> Result<Screen> {
     let mut screen = Screen::new(Provider::Claude, environment.clone(), deadline);
@@ -271,6 +452,7 @@ pub(crate) fn discover(
     ] {
         if let Some(bytes) = screen.read(&path)? {
             settings(&bytes, source)?;
+            effort_caps(&parse(&bytes)?, model, effort, source)?;
         }
     }
     screen.recheck(&environment)?;

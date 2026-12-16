@@ -118,3 +118,25 @@ fn configured_model_errors_name_both_identifiers() {
         );
     }
 }
+
+#[test]
+fn macscreen_overlay_keeps_main_model_and_team_lifecycle() {
+    let launch = super::configured_overlay(super::launch(
+        "ask",
+        &super::ModelSelection {
+            model: None,
+            effort: None,
+        },
+        None,
+        None,
+        true,
+    ));
+    let index = launch.args.iter().position(|v| v == "--settings").unwrap();
+    let overlay: serde_json::Value = serde_json::from_str(&launch.args[index + 1]).unwrap();
+    assert_eq!(
+        overlay,
+        serde_json::json!({"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"0"},"switchModelsOnFlag":false})
+    );
+    assert!(launch.args.iter().any(|v| v == "--no-session-persistence"));
+    assert!(init_metadata(&serde_json::json!({"tools":["TeamCreate"],"mcp_servers":[]})).is_err());
+}

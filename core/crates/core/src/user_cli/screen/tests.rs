@@ -62,6 +62,8 @@ impl Fixture {
             Some(&self.home.join("roaming")),
             platform,
             self.env.clone(),
+            None,
+            None,
             deadline(),
         )
     }
@@ -203,7 +205,7 @@ async fn every_key_layer_os_and_managed_combination_refuses_before_child() {
                 let argv = fixture.fake();
                 let cases = claude::REFUSED.split_ascii_whitespace().chain(claude::REDIRECTIONS.split_ascii_whitespace()).map(|key| {
                     let data = json!({key: if key == "env" { json!({"FUTURE_PROVIDER_SELECTOR":"synthetic-private"}) } else { json!(true) }}).to_string();
-                    let error = if claude::REDIRECTIONS.split_ascii_whitespace().any(|known| known == key) { failed(Refusal::Federation) } else { denied(source, key) };
+                    let error = if claude::REDIRECTIONS.split_ascii_whitespace().any(|known| known == key) { failed(Refusal::Federation) } else { denied(source, if key == "env" { "env.FUTURE_PROVIDER_SELECTOR" } else {key}) };
                     (data, error)
                 }).chain(nested_cases(source));
                 for (data, expected) in cases {
@@ -278,7 +280,7 @@ fn parser_rejects_duplicate_decoded_keys_and_all_malformed_inputs() {
 #[test]
 fn parser_depth_entry_and_byte_limits_are_bounded() {
     let nested = |n| format!("{{\"hooks\":{}0{}}}", "[".repeat(n), "]".repeat(n));
-    assert!(claude::settings(nested(30).as_bytes(), Source::User).is_ok());
+    assert!(claude::parse(nested(30).as_bytes()).is_ok());
     assert!(claude::settings(nested(33).as_bytes(), Source::User).is_err());
     assert!(
         claude::settings(
@@ -305,6 +307,8 @@ fn federation_presence_is_refused_without_reading_selector_contents_on_every_os(
                     Some(&roaming),
                     platform,
                     fixture.env.clone(),
+                    None,
+                    None,
                     Instant::now() + Duration::from_secs(2),
                 )
                 .err()
@@ -635,3 +639,223 @@ fn git_pointer_paths_preserve_roots_and_canonical_comparisons() {
 
 #[path = "codex_tests.rs"]
 mod codex_tests;
+
+#[test]
+fn macscreen_env_shapes_and_effort_caps() {
+    for (key, values) in [
+        (
+            "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+            vec!["1", "0", "true", "false", "ON", "off"],
+        ),
+        ("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", vec!["yes", "no"]),
+        ("DO_NOT_TRACK", vec!["1", "true", "YES"]),
+        ("DISABLE_TELEMETRY", vec!["1", "false", "anything"]),
+        ("DISABLE_ERROR_REPORTING", vec!["0"]),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", vec!["1"]),
+    ] {
+        for value in values {
+            claude::settings(
+                json!({"env":{key:value}}).to_string().as_bytes(),
+                Source::User,
+            )
+            .unwrap();
+        }
+    }
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "HTTP_PROXY",
+        "PATH",
+        "FUTURE_SETTING",
+        "CLAUDE_CODE_EFFORT_LEVEL",
+    ] {
+        let error = claude::settings(
+            json!({"env":{key:"SENTINEL_PRIVATE"}})
+                .to_string()
+                .as_bytes(),
+            Source::User,
+        )
+        .unwrap_err();
+        assert!(error.message.contains(key));
+        assert!(!error.message.contains("SENTINEL_PRIVATE"));
+    }
+    for value in [
+        json!({"env":{"DO_NOT_TRACK":"false"}}),
+        json!({"env":{"DISABLE_TELEMETRY":""}}),
+        json!({"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":true}}),
+        json!({"modelSettings":{"haiku":{"maxEffortLevel":false}}}),
+    ] {
+        assert!(claude::settings(value.to_string().as_bytes(), Source::User).is_err());
+    }
+    let f = Fixture::new();
+    for value in [
+        json!({"maxEffortLevel":"low"}),
+        json!({"modelSettings":{"haiku":{"maxEffortLevel":"medium"}}}),
+    ] {
+        f.write(f.user(), value.to_string());
+        let error = claude::discover(
+            &f.cwd,
+            &f.home,
+            None,
+            Platform::Darwin,
+            f.env.clone(),
+            None,
+            Some("high"),
+            deadline(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "unsupported_setting");
+        assert!(error.message.contains("maxEffortLevel"));
+        assert!(!f.temp.path().join("observations.jsonl").exists());
+    }
+}
+
+#[test]
+fn macscreen_restores_native_preferences_and_nested_freedom() {
+    let combined = json!({
+        "autoUpdatesChannel":"stable", "cleanupPeriodDays":30, "minimumVersion":"2.1.348",
+        "plansDirectory":"./plans", "teammateMode":"in-process",
+        "extraKnownMarketplaces":{"example-tools":{"source":{"source":"github","repo":"example/tools","ref":"stable"}}},
+        "sandbox":{"enabled":true,"filesystem":{"denyRead":["./private"],"allowWrite":["./generated"],"denyWrite":["./important"]}},
+        "hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo synthetic","if":"test -d .","asyncRewake":true}]}]},
+        "permissions":{"defaultMode":"acceptEdits", "blockReadsOutsideWorkingDirectories":true,
+            "deny":["Bash(ls) x"], "ask":["Bash(ls) x"], "allow":["Bash(ls) x"]},
+        "effortLevel":"high", "model":"haiku", "switchModelsOnFlag":true,
+        "env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"true"}
+    });
+    claude::settings(combined.to_string().as_bytes(), Source::User).unwrap();
+    // Native rule parsing and omission are intentionally outside screening.
+    claude::settings(
+        br#"{"permissions":{"deny":["Bash(ls) x"]}}"#,
+        Source::Project,
+    )
+    .unwrap();
+    for value in [
+        json!({"effortLevel":"max"}),
+        json!({"effortLevel":17}),
+        json!({"model":false}),
+        json!({"switchModelsOnFlag":0}),
+        json!({"permissions":{"defaultMode":false}}),
+        json!({"modelSettings":{"haiku":{"effortLevel":"max"}}}),
+    ] {
+        assert!(claude::settings(value.to_string().as_bytes(), Source::User).is_err());
+    }
+    claude::settings(
+        br#"{"maxEffortLevel":"max","modelSettings":{"haiku":{"maxEffortLevel":"max"}}}"#,
+        Source::User,
+    )
+    .unwrap();
+    // Every old compatible name remains accepted with its previous nested freedom,
+    // except the explicitly validated guarantee fields.
+    for key in claude::COMPATIBLE.split_ascii_whitespace().filter(|key| {
+        ![
+            "model",
+            "modelSettings",
+            "effortLevel",
+            "maxEffortLevel",
+            "permissions",
+            "switchModelsOnFlag",
+        ]
+        .contains(key)
+    }) {
+        claude::settings(
+            json!({key:{"future":{"nested":[]}}}).to_string().as_bytes(),
+            Source::User,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn macscreen_model_specific_caps_and_exemptions() {
+    let check = |value: serde_json::Value, model, okay| {
+        claude::settings(value.to_string().as_bytes(), Source::User).unwrap();
+        assert_eq!(
+            claude::effort_caps(
+                value.as_object().unwrap(),
+                model,
+                Some("high"),
+                Source::User
+            )
+            .is_ok(),
+            okay,
+            "{value}"
+        );
+    };
+    check(
+        json!({"modelSettings":{"claude-haiku-4-5":{"maxEffortLevel":"low"}}}),
+        Some("claude-sonnet-4-6"),
+        true,
+    );
+    check(
+        json!({"modelSettings":{"claude-haiku-4-5":{"maxEffortLevel":"low"}}}),
+        Some("sonnet"),
+        true,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"max"}}}),
+        Some("claude-sonnet-4-6"),
+        true,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"max"}}}),
+        Some("claude-sonnet-4-6-20260101[1m]"),
+        true,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"claude-haiku-4-5":{"maxEffortLevel":"max"}}}),
+        Some("claude-sonnet-4-6"),
+        false,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"max"}}}),
+        Some("sonnet"),
+        false,
+    );
+    check(
+        json!({"modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"low"}}}),
+        Some("sonnet"),
+        false,
+    );
+    check(
+        json!({"modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"low"}}}),
+        None,
+        false,
+    );
+    check(
+        json!({"modelSettings":{"claude-sonnet-4-5":{"maxEffortLevel":"low"}}}),
+        Some("claude-sonnet-4-6"),
+        true,
+    );
+    check(
+        json!({"modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"low"}}}),
+        Some("claude-sonnet-4-6"),
+        false,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"claude-sonnet-4-6":{"effortLevel":"high"}}}),
+        Some("claude-sonnet-4-6"),
+        false,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"sonnet":{"maxEffortLevel":"max"}}}),
+        Some("sonnet"),
+        false,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"custom":{"maxEffortLevel":"max"}}}),
+        Some("custom"),
+        false,
+    );
+    // A user exemption does not exempt a separate project/global source.
+    let project = json!({"maxEffortLevel":"low"});
+    assert!(
+        claude::effort_caps(
+            project.as_object().unwrap(),
+            Some("claude-sonnet-4-6"),
+            Some("high"),
+            Source::Project
+        )
+        .is_err()
+    );
+}
