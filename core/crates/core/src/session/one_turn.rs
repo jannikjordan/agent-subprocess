@@ -73,9 +73,12 @@ pub(crate) async fn selection_scope<T>(
         .await
 }
 
-#[cfg(test)]
 pub(crate) fn fixture_enabled() -> bool {
-    FIXTURE.try_with(|_| ()).is_ok()
+    #[cfg(test)]
+    if FIXTURE.try_with(|_| ()).is_ok() {
+        return true;
+    }
+    false
 }
 pub(crate) fn active() -> bool {
     STATE.try_with(|_| ()).is_ok()
@@ -475,6 +478,7 @@ pub(crate) async fn run(
                 "startup_timeout_seconds":request.deadline_seconds,
                 "approval_timeout_seconds":request.approval_timeout_seconds.unwrap_or(CONTROL_TIMEOUT.as_secs_f64()).min(request.deadline_seconds),
             }).as_object().unwrap().clone();
+            if let Some(policy) = &request.approval_policy { frame.insert("approval_policy".into(), json!(policy)); }
             if let Some(argv) = &request.executable { frame.insert("executable".into(), json!(argv)); }
             if let Some(model) = &request.selection.model { frame.insert("model".into(), json!(model)); }
             if let Some(effort) = &request.selection.effort { frame.insert("effort".into(), json!(effort)); }

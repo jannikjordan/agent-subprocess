@@ -166,7 +166,11 @@ impl OpenSession {
         }
         let approval_policy = approval::check_policy(
             frame.get("approval_policy"),
-            "interactive",
+            if one_turn::active() {
+                "run"
+            } else {
+                "interactive"
+            },
             provider.name(),
             mode,
             if resume.is_some() {
@@ -179,7 +183,7 @@ impl OpenSession {
         )
         .or_else(|failure| {
             if failure.message == crate::run_rules::POLICY_UNAVAILABLE
-                && approval::policy_fixture(&frame)
+                && (approval::policy_fixture(&frame) || one_turn::fixture_enabled())
             {
                 Ok(frame["approval_policy"].as_str().map(str::to_owned))
             } else {

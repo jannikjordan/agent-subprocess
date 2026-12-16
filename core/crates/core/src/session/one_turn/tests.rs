@@ -121,7 +121,7 @@ impl Case {
             let stop = receive.await.unwrap();
             observe(output.clone(), stop, inbound_ready.await.unwrap()).await;
         };
-        tokio::time::timeout(_BUDGET * 2, async {
+        tokio::time::timeout((_BUDGET * 2).max(CONTROL_TIMEOUT * 2), async {
             tokio::join!(serve, observer);
         })
         .await
@@ -585,21 +585,26 @@ async fn configured_malformed_input_is_invalid_request() {
 
 #[tokio::test]
 async fn configured_saturated_control_reserve_fails_closed() {
-    let mut turn: Vec<_> = (0..260).map(|i| card(&format!("card-{i}"))).collect();
-    turn.extend(success());
-    let case = Case::new(turn);
-    let (result, _) = case.run(case.request(), case.fixture()).await;
-    assert_eq!(result["result"]["status"], "failed", "{result}");
-    let report: Value =
-        serde_json::from_slice(&fs::read(case.root.path().join("adapter-observed.json")).unwrap())
-            .unwrap();
-    assert!(
-        report["replies"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|reply| reply["decision"] != "allow")
-    );
+    for policy in [None, Some("auto_approve"), Some("auto_deny")] {
+        let mut turn: Vec<_> = (0..260).map(|i| card(&format!("card-{i}"))).collect();
+        turn.extend(success());
+        let case = Case::new(turn);
+        let mut request = case.request();
+        request.approval_policy = policy.map(str::to_owned);
+        let (result, _) = case.run(request, case.fixture()).await;
+        assert_eq!(result["result"]["status"], "failed", "{result}");
+        let report: Value = serde_json::from_slice(
+            &fs::read(case.root.path().join("adapter-observed.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            report["replies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|reply| reply["decision"] != "allow")
+        );
+    }
 }
 
 #[tokio::test]
@@ -995,6 +1000,109 @@ mod claude_configured {
                         .any(|r| r["received"]["type"] == "user")
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_claude_policy_native_scope_matrix() {
+        for policy in ["auto_approve", "auto_deny"] {
+            for scope in ["single", "question", "incomplete"] {
+                let (case, mut request, fixture) = setup(None, None);
+                request.approval_policy = Some(policy.into());
+                request.approval_timeout_seconds = Some(30.0);
+                let input = if scope == "incomplete" {
+                    Value::Null
+                } else {
+                    json!({"file_path":case.cwd.join("notes.txt"),"content":"Synthetic"})
+                };
+                let tool = if scope == "question" {
+                    "AskUserQuestion"
+                } else {
+                    "Write"
+                };
+                let granted = policy == "auto_approve" && scope == "single";
+                let payload = if granted {
+                    json!({"behavior":"allow","updatedInput":input})
+                } else {
+                    json!({"behavior":"deny","message":"Tool use was denied by the host."})
+                };
+                edit(&case, |v| {
+                    let steps = v["session"]["script"].as_array_mut().unwrap();
+                    steps.splice(4..4, [
+                        json!({"send":{"type":"control_request","request_id":"policy-tool","request":{"subtype":"can_use_tool","tool_name":tool,"input":input,"tool_use_id":"tool-1"}}}),
+                        json!({"expect":{"type":"control_response","response":{"request_id":"policy-tool","subtype":"success","response":payload}},"exact":true}),
+                    ]);
+                });
+                let (result, events) = case
+                    .run_controlled(request, fixture, vec![], |writer, _, inbound| {
+                        policy_reply(writer, inbound, "allow", granted)
+                    })
+                    .await;
+                assert_eq!(result["result"]["status"], "succeeded", "{scope}: {result}");
+                assert_policy_settlement(&events);
+                policy_assertions::native_reply(
+                    &records(&case),
+                    |x| {
+                        x["type"] == "control_response"
+                            && x["response"]["request_id"] == "policy-tool"
+                    },
+                    json!({"type":"control_response","response":{"request_id":"policy-tool","subtype":"success","response":payload}}),
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_claude_policy_changed_native_input_rejects_stale_grant() {
+        for policy in ["auto_approve", "auto_deny"] {
+            let (case, mut request, fixture) = setup(None, None);
+            request.approval_policy = Some(policy.into());
+            let input = json!({"file_path":case.cwd.join("old.txt"),"content":"Synthetic"});
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let tool = |input: Value| json!({"send":{"type":"control_request","request_id":"policy-tool","request":{"subtype":"can_use_tool","tool_name":"Write","input":input,"tool_use_id":"tool-1"}}});
+                steps.splice(4..4, [tool(input), json!({"wait_for_file":"change-input"}), tool(Value::Null),
+                    json!({"expect":{"type":"control_response","response":{"request_id":"policy-tool","subtype":"success","response":{"behavior":"deny","message":"Tool use was denied by the host."}}},"exact":true})]);
+            });
+            let release = case.root.path().join("change-input");
+            let (result, events) = case
+                .run_controlled(request, fixture, vec![], |writer, _, inbound| {
+                    changed_policy_reply(writer, inbound, release, "allow")
+                })
+                .await;
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+            assert_stale_policy(&events);
+            policy_assertions::native_reply(
+                &records(&case),
+                |x| x["type"] == "control_response" && x["response"]["request_id"] == "policy-tool",
+                json!({"type":"control_response","response":{"request_id":"policy-tool","subtype":"success","response":{"behavior":"deny","message":"Tool use was denied by the host."}}}),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_claude_policy_stalled_interruption_uses_virtual_time() {
+        for policy in ["auto_approve", "auto_deny"] {
+            let (case, mut request, fixture) = setup(None, None);
+            request.approval_policy = Some(policy.into());
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                steps.truncate(4);
+                steps.extend([
+                    json!({"touch":"policy-running"}),
+                    json!({"expect":{"type":"control_request","request_id":"interrupt-1","request":{"subtype":"interrupt"}},"exact":true}),
+                    json!({"touch":"policy-interrupted"}), json!({"expect_eof":true}), json!({"touch":"policy-eof"}),
+                ]);
+            });
+            stalled_policy_cancel(&case, request, fixture).await;
+            let records = records(&case);
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|x| x["received"]["request"]["subtype"] == "interrupt")
+                    .count(),
+                1
+            );
         }
     }
 
@@ -1630,3 +1738,187 @@ mod claude_configured {
 }
 
 mod codex;
+
+// Keep the native policy assertions identical to the interactive adapter matrices.
+#[allow(dead_code)]
+#[path = "../../../tests/conformance/policy_assertions.rs"]
+mod policy_assertions;
+
+/// Reply from a separate observer while the production driver owns the native process.
+async fn policy_reply(
+    writer: Writer,
+    inbound: mpsc::Sender<Inbound>,
+    positive: &str,
+    granted: bool,
+) {
+    let card = tokio::time::timeout(_BUDGET, async {
+        loop {
+            if let Some(event) = writer.take_event_for_one_turn_test()
+                && event["kind"] == "approval_request"
+            {
+                break event;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("policy card");
+    policy_assertions::choice(&card, positive, granted);
+    let choice = if granted {
+        positive
+    } else {
+        approval::offered_refusal(&card["data"]).expect("safe refusal")
+    };
+    let reply =
+        json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":choice});
+    inbound
+        .send(Inbound::Command(
+            "policy-reply".into(),
+            reply.as_object().unwrap().clone(),
+        ))
+        .await
+        .unwrap();
+}
+
+fn assert_policy_settlement(events: &[Value]) {
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["kind"] == "approval_resolved")
+            .count(),
+        1,
+        "{events:?}"
+    );
+    let receipts: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "command_result" && e["data"]["command_id"] == "policy-reply")
+        .collect();
+    assert_eq!(receipts.len(), 1, "{events:?}");
+    assert_eq!(receipts[0]["data"]["outcome"], "accepted");
+}
+
+#[tokio::test]
+async fn configured_policy_no_reader_denies_once_and_accept_only_never_grants() {
+    for policy in ["auto_approve", "auto_deny"] {
+        for accept_only in [false, true] {
+            let mut action = card("pending");
+            if accept_only {
+                action["approval"]["decisions"] = json!(["allow"]);
+            }
+            let mut turn = vec![action];
+            turn.extend(success());
+            let case = Case::new(turn);
+            let mut request = case.request();
+            request.approval_policy = Some(policy.into());
+            request.approval_timeout_seconds = Some(30.0);
+            let (result, events) = case.run(request, case.fixture()).await;
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e["kind"] == "approval_request")
+                    .count(),
+                usize::from(!accept_only)
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e["kind"] == "approval_resolved")
+                    .count(),
+                usize::from(!accept_only)
+            );
+            let report: Value = serde_json::from_slice(
+                &fs::read(case.root.path().join("adapter-observed.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(report["replies"].as_array().unwrap().len(), 1);
+            assert_eq!(report["replies"][0]["decision"], "deny");
+        }
+    }
+}
+
+async fn changed_policy_reply(
+    writer: Writer,
+    inbound: mpsc::Sender<Inbound>,
+    release: PathBuf,
+    positive: &str,
+) {
+    async fn next_card(writer: &Writer, old: Option<&Value>) -> Value {
+        tokio::time::timeout(_BUDGET, async {
+            let mut resolved = old.is_none();
+            loop {
+                if let Some(event) = writer.take_event_for_one_turn_test() {
+                    if event["kind"] == "approval_resolved" {
+                        assert_eq!(
+                            event["data"]["request_id"],
+                            old.unwrap()["data"]["request_id"]
+                        );
+                        assert_eq!(event["data"]["reason"], "provider_withdrawn");
+                        assert!(!resolved);
+                        resolved = true;
+                    }
+                    if event["kind"] == "approval_request" {
+                        assert!(resolved);
+                        break event;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replacement policy card")
+    }
+    let old = next_card(&writer, None).await;
+    fs::write(release, "").unwrap();
+    let next = next_card(&writer, Some(&old)).await;
+    assert_ne!(old["data"]["request_id"], next["data"]["request_id"]);
+    for (command, card, choice) in [
+        ("stale-policy", &old, positive),
+        (
+            "policy-reply",
+            &next,
+            approval::offered_refusal(&next["data"]).unwrap(),
+        ),
+    ] {
+        let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":choice});
+        inbound
+            .send(Inbound::Command(
+                command.into(),
+                reply.as_object().unwrap().clone(),
+            ))
+            .await
+            .unwrap();
+    }
+}
+
+fn assert_stale_policy(events: &[Value]) {
+    assert_policy_settlement(events);
+    let stale: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "command_result" && e["data"]["command_id"] == "stale-policy")
+        .collect();
+    assert_eq!(stale.len(), 1, "{events:?}");
+    assert_eq!(stale[0]["data"]["outcome"], "rejected");
+}
+
+async fn stalled_policy_cancel(case: &Case, mut request: RunFrame, fixture: Fixture) {
+    request.deadline_seconds = 120.0;
+    let (result, _) = case
+        .run_controlled(request, fixture, vec![], |_, stop, _| async move {
+            wait_file(&case.root.path().join("policy-running"))
+                .await
+                .unwrap();
+            stop.request(StopReason::Cancel);
+            wait_file(&case.root.path().join("policy-interrupted"))
+                .await
+                .unwrap();
+            // Freeze after the actual native interrupt is observed, then advance only
+            // the production control bound. Subprocess startup stays on the real clock.
+            tokio::time::pause();
+            tokio::time::advance(CONTROL_TIMEOUT).await;
+            tokio::time::resume();
+        })
+        .await;
+    assert_eq!(result["result"]["status"], "cancelled", "{result}");
+    assert!(case.root.path().join("policy-eof").exists());
+}

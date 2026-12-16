@@ -50,6 +50,7 @@ from ._wire import (
     Hello,
     InboundFrames,
     LineReader,
+    MissingCoreFeature,
     WireError,
     encode_list_providers,
     prepare_run,
@@ -1878,7 +1879,7 @@ class CoreTransport:
         if not self._greeted:
             cause = (
                 RunError(error.code, error.message)
-                if isinstance(self._operation, SessionOperation) and error.code == "unsupported_setting"
+                if isinstance(error, MissingCoreFeature) or (isinstance(self._operation, SessionOperation) and error.code == "unsupported_setting")
                 else _HANDSHAKE_FAILED
             )
             self._fail_handshake(cause)

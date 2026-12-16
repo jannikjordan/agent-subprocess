@@ -10,6 +10,11 @@
 
 ### Added
 
+- Connect configured run approval policies to the shared evaluator, native scope
+  checks and receipt dispatcher for both providers. Policy cells remain provisional
+  and disabled pending gate C qualification. Validate approval bounds and preserve
+  manual-route and mixed-version checks when a policy is selected.
+
 - Add the `run_user_cli` wire capability, keyword-only `workspace_trusted`
   acknowledgement, configured discovery and `Session.reply()` using the shared
   manual receipt dispatcher. Claude and Codex reuse their configured adapters.

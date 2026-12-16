@@ -9,6 +9,7 @@ pub(crate) const RECEIPT_BYTES: usize = 2048;
 pub(crate) const RECEIPT_FRAMES: usize = 16385;
 pub(crate) const TITLE_PERMITS: usize = 256;
 pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = &["set_mode", "set_title"];
+pub(crate) const CONFIGURED_POLICY_ROUTE: &str = "Run approval policies require permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_UNAVAILABLE: &str = "Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_CONSENT: &str = "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.";
 pub(crate) const CONFIGURED_SHAPE: &str = "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports, and answer_deltas=False.";

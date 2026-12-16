@@ -1573,3 +1573,148 @@ async fn configured_codex_forwards_a_file_approval_and_writes_the_manual_reply()
     assert_eq!(result["result"]["status"], "succeeded", "{result}");
     codex.assert_no_failed_assertions();
 }
+
+#[tokio::test]
+async fn configured_codex_policy_native_scope_matrix() {
+    for policy in ["auto_approve", "auto_deny"] {
+        for scope in [
+            "single",
+            "network",
+            "permissions",
+            "amendment",
+            "network_amendment",
+            "refusal_only",
+        ] {
+            let codex = Codex::new();
+            let mut native = command_request(&codex.cwd());
+            if scope == "network" {
+                native["send"]["params"]["networkApprovalContext"] =
+                    json!({"host":"example.invalid","protocol":"https"});
+            } else if scope == "permissions" {
+                native["send"]["params"]["additionalPermissions"] = json!({"network":{}});
+            } else if scope == "amendment" {
+                native["send"]["params"]["proposedExecpolicyAmendment"] = json!(["echo"]);
+            } else if scope == "network_amendment" {
+                native["send"]["params"]["proposedNetworkPolicyAmendments"] =
+                    json!([{"host":"example.invalid","action":"allow"}]);
+            } else if scope == "refusal_only" {
+                native["send"]["params"]["availableDecisions"] = json!(["decline"]);
+            }
+            let granted = policy == "auto_approve" && scope == "single";
+            let expected = if granted { "accept" } else { "decline" };
+            let mut traffic = vec![
+                native,
+                json!({"expect":{"id":"srv-1","result":{"decision":expected}},"exact":true}),
+            ];
+            traffic.extend(answer("Answer"));
+            codex.script(codex.turn(traffic));
+            let mut request = codex.request();
+            request.approval_policy = Some(policy.into());
+            request.approval_timeout_seconds = Some(30.0);
+            let (result, events) = codex
+                .case
+                .run_controlled(
+                    request,
+                    codex.case.fixture(),
+                    vec![],
+                    |writer, _, inbound| policy_reply(writer, inbound, "accept", granted),
+                )
+                .await;
+            assert_eq!(result["result"]["status"], "succeeded", "{scope}: {result}");
+            assert_policy_settlement(&events);
+            policy_assertions::native_reply(
+                &codex.records(),
+                |x| x["id"] == "srv-1",
+                json!({"id":"srv-1","result":{"decision":expected}}),
+            );
+            codex.assert_no_failed_assertions();
+        }
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_policy_changed_native_input_rejects_stale_grant() {
+    for policy in ["auto_approve", "auto_deny"] {
+        let codex = Codex::new();
+        let changes = |name| json!([{"path":codex.case.cwd.join(name),"kind":{"type":"add"},"diff":"Synthetic"}]);
+        let mut traffic = vec![
+            notify(
+                "item/started",
+                json!({"threadId":ID,"turnId":TURN,"item":{"id":"file-1","type":"fileChange","changes":changes("old.txt"),"status":"inProgress"}}),
+            ),
+            json!({"send":{"id":"srv-1","method":"item/fileChange/requestApproval","params":{"threadId":ID,"turnId":TURN,"itemId":"file-1","grantRoot":null,"environmentId":"local"}}}),
+            json!({"wait_for_file":"change-input"}),
+            notify(
+                "item/fileChange/patchUpdated",
+                json!({"threadId":ID,"turnId":TURN,"itemId":"file-1","changes":changes("new.txt")}),
+            ),
+            json!({"expect":{"id":"srv-1","result":{"decision":"decline"}},"exact":true}),
+            json!({"wait_for_file":"stale-checked"}),
+        ];
+        traffic.extend(answer("Answer"));
+        codex.script(codex.turn(traffic));
+        let mut request = codex.request();
+        request.approval_policy = Some(policy.into());
+        let base = codex.base.clone();
+        let (result, events) = codex.case.run_controlled(request, codex.case.fixture(), vec![], |writer, _, inbound| async move {
+            tokio::time::timeout(_BUDGET, async {
+                let mut card = None;
+                loop {
+                    if let Some(event) = writer.take_event_for_one_turn_test() {
+                        if event["kind"] == "approval_request" {
+                            card = Some(event);
+                            fs::write(base.join("change-input"), "").unwrap();
+                        } else if event["kind"] == "approval_resolved" {
+                            let card = card.unwrap();
+                            assert_eq!(event["data"]["request_id"], card["data"]["request_id"]);
+                            assert_eq!(event["data"]["reason"], "provider_withdrawn");
+                            let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"accept"});
+                            inbound.send(Inbound::Command("stale-policy".into(), reply.as_object().unwrap().clone())).await.unwrap();
+                            fs::write(base.join("stale-checked"), "").unwrap();
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("changed patch withdrawal");
+        }).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert!(events.iter().all(|e| e["kind"] != "approval_resolved"));
+        let receipts: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "command_result" && e["data"]["command_id"] == "stale-policy")
+            .collect();
+        assert_eq!(receipts.len(), 1, "{events:?}");
+        assert_eq!(receipts[0]["data"]["outcome"], "rejected");
+        policy_assertions::native_reply(
+            &codex.records(),
+            |x| x["id"] == "srv-1",
+            json!({"id":"srv-1","result":{"decision":"decline"}}),
+        );
+        codex.assert_no_failed_assertions();
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_policy_stalled_interruption_uses_virtual_time() {
+    for policy in ["auto_approve", "auto_deny"] {
+        let codex = Codex::new();
+        codex.script(codex.turn(vec![
+            json!({"touch":"policy-running"}),
+            json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},"exact":true}),
+            json!({"touch":"policy-interrupted"}), json!({"expect_eof":true}), json!({"touch":"policy-eof"}),
+        ]));
+        let mut request = codex.request();
+        request.approval_policy = Some(policy.into());
+        stalled_policy_cancel(&codex.case, request, codex.case.fixture()).await;
+        assert_eq!(
+            codex
+                .records()
+                .iter()
+                .filter(|x| x["received"]["method"] == "turn/interrupt")
+                .count(),
+            1
+        );
+        codex.assert_no_failed_assertions();
+    }
+}

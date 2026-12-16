@@ -56,6 +56,7 @@ pub struct RunFrame {
     pub(crate) event_window: Option<Value>,
     pub(crate) workspace_trusted: bool,
     pub(crate) approval_timeout_seconds: Option<f64>,
+    pub(crate) approval_policy: Option<String>,
     pub(crate) selector_failure: Option<Box<Failure>>,
     pub deadline_seconds: f64,
     pub executable: Option<Vec<String>>,
@@ -220,8 +221,28 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
         return Some(invalid("answer_deltas"));
     }
     if let Some(policy) = frame.get("approval_policy") {
-        return crate::session::approval::check_policy(Some(policy), "run", "", "ask", "ephemeral")
-            .err();
+        let provider = frame
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let retention = if frame.contains_key("resume_session_id") {
+            "resume"
+        } else if persistent(frame) == Ok(true) {
+            "persistent"
+        } else {
+            "ephemeral"
+        };
+        if let Err(failure) =
+            crate::session::approval::check_policy(Some(policy), "run", provider, "ask", retention)
+        {
+            return Some(failure);
+        }
+        if frame.get("permissions").and_then(Value::as_str) != Some("user_cli") {
+            return Some(Failure::new(
+                "unsupported_setting",
+                crate::run_rules::CONFIGURED_POLICY_ROUTE,
+            ));
+        }
     }
     if let Some(timeout) = frame.get("approval_timeout_seconds")
         && frame.get("permissions").and_then(Value::as_str) != Some("user_cli")
@@ -290,6 +311,10 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             },
             event_window: frame.get("event_window").cloned(),
             workspace_trusted: frame.get("workspace_trusted") == Some(&Value::Bool(true)),
+            approval_policy: frame
+                .get("approval_policy")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             approval_timeout_seconds: frame
                 .get("approval_timeout_seconds")
                 .and_then(Value::as_f64),

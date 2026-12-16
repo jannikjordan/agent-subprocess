@@ -181,6 +181,8 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
                        mode="ask", retention="resume" if request.resume_session_id else request.session)
         if failed:
             raise RunSettingError(*failed)
+        if request.approval_policy is not None:
+            raise RunSettingError("unsupported_setting", _tables.CONFIGURED_RUN["policy_route"])
         raise RunSettingError("unsupported_setting", "Run approval bounds require a configured manual route. Omit approval_timeout_seconds.")
     if failed is None:
         mode = RunMode(request.provider, host_os() if os is None else os, request.permissions,
@@ -295,6 +297,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                     failed = check(policy, operation="run", provider=info.provider, mode="ask", retention=keep)
                 if failed:
                     return failed
+                if profile != "user_cli":
+                    return "unsupported_setting", _tables.CONFIGURED_RUN["policy_route"]
             mode = RunMode(info.provider, host_os(), profile, keep, opts)
             if opts and (failed := refusal(mode)):
                 return failed
@@ -322,6 +326,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                         return failed
                 if "approval_policy" not in hello:
                     return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
+        if operation == "run" and any(x in names for x in ("auto_approve", "auto_deny")) and "approval_policy" not in hello:
+            return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
         bits = [*(opts if operation == "run" else ("interactive",))]
         if operation == "run" and profile == "user_cli":
             bits.append("run_user_cli")
@@ -400,9 +406,6 @@ def configured_failure(request):
         return error.code, error.message
     if request.workspace_trusted is not True:
         return "invalid_request", _tables.CONFIGURED_RUN["consent"]
-    if request.approval_policy is not None:
-        from ._approval_policy import check
-        return check(request.approval_policy, operation="run", provider=request.provider, mode="ask", retention=request.session)
     if request.approval_timeout_seconds is not None:
         try:
             _deadline(request.approval_timeout_seconds)
@@ -410,6 +413,11 @@ def configured_failure(request):
                 raise ValueError()
         except (WireError, ValueError):
             return "invalid_request", _tables.CONFIGURED_RUN["timeout"]
+    if request.approval_policy is not None:
+        from ._approval_policy import check
+        failed = check(request.approval_policy, operation="run", provider=request.provider, mode="ask", retention=request.session)
+        if failed:
+            return failed
     failed = selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas)
     if failed:
         return failed

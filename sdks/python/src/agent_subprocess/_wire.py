@@ -126,6 +126,10 @@ class WireError(Exception):
         self.message = message
 
 
+class MissingCoreFeature(WireError):
+    """A locally rendered capability remedy safe to preserve at handshake."""
+
+
 def _bad_request(message: str) -> WireError:
     return WireError("invalid_request", message)
 
@@ -1425,6 +1429,8 @@ class InboundFrames:
 
     def _hello(self, frame: dict[str, Any]) -> Hello:
         hello = _decode_hello(frame)
+        if "approval_policy" in self._opt_ins and "approval_policy" not in hello.features:
+            raise MissingCoreFeature("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
         needed = {_OPT_IN_FIELDS.get(name, name) for name in self._opt_ins}
         if not needed <= set(hello.features):
             raise _bad_frame("The core does not support a feature the request uses.")

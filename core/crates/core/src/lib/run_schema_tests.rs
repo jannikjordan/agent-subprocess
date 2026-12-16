@@ -135,6 +135,7 @@ impl Fake {
             event_window: None,
             workspace_trusted: false,
             approval_timeout_seconds: None,
+            approval_policy: None,
             run_id: "schema-test".to_owned(),
             provider: self.provider,
             cwd: self.workspace.to_str().unwrap().to_owned(),
