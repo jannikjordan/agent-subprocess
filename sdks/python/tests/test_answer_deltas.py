@@ -184,6 +184,17 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
 
 
 class EncodingTest(unittest.TestCase):
+    def test_non_boolean_d_uses_the_generated_selector_domain(self):
+        expected = ('invalid_request', 'Invalid answer_deltas. Expected a true or false selector.')
+        with patch.dict(_run_rules._tables.RUN_SELECTOR_DOMAINS, answer_deltas='a true or false selector'):
+            request = RunRequest('claude', '.', Prompt.text('Synthetic.'), answer_deltas=1)
+            with self.assertRaises(RunSettingError) as preflight:
+                _run_rules.preflight(request)
+            with self.assertRaises(_wire.WireError) as encoder:
+                _wire.encode_run('r', request)
+            for error in (preflight.exception, encoder.exception):
+                self.assertEqual((error.code, error.message), expected)
+
     def test_false_keeps_baseline_bytes_and_old_slots_default_to_false(self):
         old = RunRequest('claude', '.', Prompt.text('Synthetic.'))
         self.assertFalse(old.answer_deltas)
@@ -199,7 +210,6 @@ class EncodingTest(unittest.TestCase):
         self.assertEqual(opted, frozenset({'answer_deltas'}))
 
 
-@unittest.skipIf(os.name == 'nt', 'the calibrated observer launcher is a POSIX script')
 class DeliveryTest(unittest.IsolatedAsyncioTestCase):
     @needs_debug_core
     async def test_native_delta_precedes_same_message_completion_and_matches_snapshot(self):

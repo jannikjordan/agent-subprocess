@@ -9,7 +9,10 @@ must fail a report taken from the final Codex item and call a tie
 inconclusive.
 """
 
+import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -63,7 +66,30 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual([messages.completion(item), messages.completion(item)], [2, None])
 
 
-@unittest.skipIf(os.name == "nt", "the observer launcher is a POSIX script")
+class LauncherTest(unittest.TestCase):
+    def test_native_interpreter_launcher_preserves_arguments_and_stdin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "observer with spaces and café"
+            root.mkdir()
+            python = sys.executable
+            child = [python, "-c", (
+                "import json, sys; "
+                "print(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}))"
+            )]
+            windows_python = r"C:\Program Files\Python\python.exe"
+            with patch.object(_report_timing.sys, "executable", windows_python):
+                executable = _report_timing.install(root, child, root / "timing.jsonl")
+            self.assertEqual(executable[0], windows_python)
+            self.assertEqual(len(executable), 2)
+            self.assertEqual(Path(executable[1]).parent, root)
+            args = ["space value", 'double"quote', "trailing\\", "café", r"C:\folder with spaces\file"]
+            # Run the identical entry point with this host's native interpreter.
+            result = subprocess.run([python, *executable[1:], *args], input="Synthetic input.\n",
+                                    capture_output=True, text=True, check=True, timeout=15)
+            self.assertEqual(json.loads(result.stdout), {"argv": args, "stdin": "Synthetic input.\n"})
+            self.assertEqual(result.stderr, "")
+
+
 class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
     @needs_debug_core
     async def test_barrier_released_after_public_delivery_qualifies(self):

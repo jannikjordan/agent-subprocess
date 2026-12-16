@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import _protocol_tables
+from ._run_rules import invalid_selector
 from ._models import (
     Prompt,
     Provider,
@@ -180,7 +181,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     request that uses no feature is the same frame as before."""
     fields: dict[str, Any] = {}
     if type(request.answer_deltas) is not bool:
-        raise _bad_request("Invalid answer_deltas. Expected a boolean.")
+        raise WireError(*invalid_selector("answer_deltas"))
     if request.answer_deltas:
         fields["answer_deltas"] = True
     if request.session != "ephemeral":

@@ -11,8 +11,8 @@ buffered completion, and a tie proves nothing.
 The proxy keeps no raw record. Its log holds only message ordinals and
 times; provider item and message IDs stay in its memory.
 
-Use as a launcher: `install(root, argv)` writes an executable launcher and
-its config and returns the executable override `[launcher, config]`.
+Use as a launcher: `install(root, argv, log)` writes a Python entry point
+and its config and returns the executable override `[python, entry_point]`.
 """
 
 import json
@@ -26,13 +26,18 @@ PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
 
 
 def install(root: Path, argv: list[str], log: Path) -> list[str]:
-    """Write a POSIX launcher that proxies `argv`; return the executable override."""
+    """Write a portable proxy entry point; return its native interpreter override."""
     config = root / "observer.json"
     config.write_text(json.dumps({"argv": argv, "log": str(log)}), "utf-8")
-    launcher = root / "observer"
-    launcher.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(Path(__file__))!r}, run_name='__main__')\n")
-    launcher.chmod(0o700)
-    return [str(launcher), str(config)]
+    launcher = root / "observer.py"
+    # A native interpreter works on Windows and keeps the fixture's two-argument prefix.
+    launcher.write_text(
+        "import runpy, sys\n"
+        f"sys.argv.insert(1, {str(config)!r})\n"
+        f"runpy.run_path({str(Path(__file__))!r}, run_name='__main__')\n",
+        "utf-8",
+    )
+    return [sys.executable, str(launcher)]
 
 
 class Messages:
