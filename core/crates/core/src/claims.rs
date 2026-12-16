@@ -60,6 +60,11 @@ impl Claim {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_NAMESPACE: PathBuf;
+}
+
 /// The store used by an adapter, before the native session ID is known.
 #[derive(Clone)]
 pub(crate) struct Store {
@@ -67,7 +72,7 @@ pub(crate) struct Store {
     path: Option<PathBuf>,
     binding: Arc<OnceLock<Binding>>,
     #[cfg(test)]
-    fixture_namespace: Option<PathBuf>,
+    test_namespace: Option<PathBuf>,
 }
 
 struct Binding {
@@ -82,14 +87,14 @@ impl Store {
             path,
             binding: Arc::new(OnceLock::new()),
             #[cfg(test)]
-            fixture_namespace: None,
+            test_namespace: TEST_NAMESPACE.try_with(Clone::clone).ok(),
         }
     }
 
     /// Keep private adapter fixtures out of the real account's claim namespace.
     #[cfg(test)]
     pub(crate) fn with_fixture_namespace(mut self, root: PathBuf) -> Self {
-        self.fixture_namespace = Some(root);
+        self.test_namespace = Some(root);
         self
     }
 
@@ -223,15 +228,14 @@ impl Store {
             }
         };
         let key = claim_key(self.provider, &binding.identity, id);
-        #[cfg(test)]
-        let file = if let Some(root) = &self.fixture_namespace {
-            open_claim_in(root.clone(), root, &key)
-        } else {
+        let open = || {
+            #[cfg(test)]
+            if let Some(base) = &self.test_namespace {
+                return open_claim_in(base.clone(), base, &key);
+            }
             open_claim(&key)
         };
-        #[cfg(not(test))]
-        let file = open_claim(&key);
-        let file = file.map_err(|_| namespace_error())?;
+        let file = open().map_err(|_| namespace_error())?;
         #[cfg(debug_assertions)]
         crate::hooks::exit_gate("session-claim-file-open");
         lock_claim(file, id, check)

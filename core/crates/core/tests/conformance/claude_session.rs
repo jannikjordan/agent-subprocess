@@ -5,6 +5,8 @@ use super::{
 
 #[path = "claude_session/i2b.rs"]
 mod i2b;
+#[path = "claude_session/policies.rs"]
+mod policies;
 
 const ID: &str = "00000000-0000-4000-8000-000000000c1a";
 const SECRET: &str = "synthetic-secret-value";
