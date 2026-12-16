@@ -11,9 +11,11 @@ import threading
 import time
 import unittest
 from collections.abc import Iterator
-from contextlib import contextmanager, redirect_stdout
+from contextlib import asynccontextmanager, contextmanager, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from agent_subprocess import (
     Client,
@@ -22,6 +24,8 @@ from agent_subprocess import (
     ReportSpec,
     ReportType,
     RunRequest,
+    RunEvent,
+    RunResult,
 )
 from stream import EXAMPLE_DIR, FAKE_PROVIDER, stream
 
@@ -112,40 +116,46 @@ def is_running(pid: int) -> bool:
     return True
 
 
+class AnswerDisplayTest(unittest.TestCase):
+    """Exercise the renderer with deterministic public events, without a core."""
+
+    def test_deltas_accumulate_and_snapshots_replace_even_when_empty(self) -> None:
+        updates = [
+            ("answer_delta", "First"), ("answer_delta", " draft"),
+            ("answer_snapshot", "Replacement"), ("answer_delta", " answer"),
+            ("answer_snapshot", ""), ("answer_delta", "Final"),
+        ]
+        result = RunResult("fixture", "claude", "succeeded", "Final")
+
+        async def events():
+            for sequence, (kind, text) in enumerate(updates, 1):
+                yield RunEvent("fixture", "claude", sequence, kind, text=text)
+
+        session = SimpleNamespace(events=events, wait=AsyncMock(return_value=result))
+
+        @asynccontextmanager
+        async def start(_request):
+            yield session
+
+        output = io.StringIO()
+        request = RunRequest(provider="claude", cwd=EXAMPLE_DIR, prompt=Prompt.text("Synthetic."))
+        with redirect_stdout(output):
+            actual = asyncio.run(stream(SimpleNamespace(start=start), request))
+        self.assertIs(actual, result)
+        self.assertEqual(output.getvalue().splitlines(), [
+            " 1 answer_delta: 'First'", " 2 answer_delta: 'First draft'",
+            " 3 answer_snapshot: 'Replacement'", " 4 answer_delta: 'Replacement answer'",
+            " 5 answer_snapshot: ''", " 6 answer_delta: 'Final'",
+            "status: succeeded", "text: Final",
+        ])
+
+
 class StreamRunTest(unittest.TestCase):
     """These start the core, so they need a platform wheel or the override."""
 
     @classmethod
     def setUpClass(cls) -> None:
         require_core()
-
-    def test_snapshots_replace_the_displayed_answer(self) -> None:
-        """Two native snapshots replace the answer instead of appending to it."""
-        events = [
-            {
-                "kind": "item.completed",
-                "item": {"id": "draft", "type": "agent_message", "text": "Draft."},
-            },
-            {
-                "kind": "item.completed",
-                "item": {
-                    "id": "final",
-                    "type": "agent_message",
-                    "phase": "final_answer",
-                    "text": "Corrected.",
-                },
-            },
-            {"kind": "turn.completed"},
-        ]
-        output, result = self.run_scripted(events)
-        snapshots = [
-            line.split("answer_snapshot: ", 1)[1]
-            for line in output.splitlines()
-            if "answer_snapshot:" in line
-        ]
-        self.assertEqual(snapshots, ["'Draft.'", "'Corrected.'"])
-        self.assertEqual(result.status, "succeeded")
-        self.assertEqual(result.text, "Corrected.")
 
     def test_forged_report_is_displayed_as_unverified_without_action(self) -> None:
         """A valid model claim grants no authority to publish a file."""
