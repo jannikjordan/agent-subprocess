@@ -701,3 +701,16 @@ mod tests {
         assert!(window(LimitKind::Session, Some(&json!(0)), None).is_some());
     }
 }
+
+/// Configured auth and inference must share this exact environment binding.
+#[cfg(test)]
+pub(crate) fn configured_environment(
+    source: &crate::platform::Environment,
+) -> std::result::Result<crate::platform::Environment, Failure> {
+    let mut environment: crate::platform::Environment =
+        crate::user_cli::launch_environment(source, &[])?
+            .into_iter()
+            .collect();
+    environment.remove(std::ffi::OsStr::new("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"));
+    Ok(environment)
+}

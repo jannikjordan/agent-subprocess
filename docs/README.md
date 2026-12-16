@@ -16,6 +16,7 @@ your Python SDK and core setup before signing in to a provider.
 | Require native live text | [Answer deltas and current refusals](session-contract.md#answer-deltas) |
 | Look up request fields, events and error codes | [Python session contract](session-contract.md) |
 | Check CLI versions, installation paths or permission modes | [Provider compatibility](providers.md) |
+| Understand the private configured-run screening checks | [Configuration screening](configuration-screening.md) |
 | Test a change or a consuming project | [Verification](verification.md) |
 | Pin a revision, report a bug or prepare a release | [Versions and issues](versioning.md) |
 | Embed Claude Code or Codex as an interactive chat | [Embedding guide](integration.md#embed-an-interactive-chat) and [offline console example](../examples/python/assistant_sidebar/README.md) |

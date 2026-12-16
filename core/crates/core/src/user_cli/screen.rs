@@ -1,0 +1,506 @@
+//! Bounded ordinary-source screening. Private until configured runs qualify.
+
+pub(crate) mod claude;
+#[path = "../claims/sha256.rs"]
+mod digest;
+#[cfg(test)]
+mod tests;
+
+use crate::{failure::Failure, platform::Environment, providers::Provider};
+use std::{
+    collections::HashSet,
+    ffi::OsStr,
+    fs::{self, File, Metadata, OpenOptions},
+    io::Read,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+use tokio::time::{Duration, Instant};
+
+pub(crate) const MAX_FILE: usize = 1_048_576;
+const MAX_TOTAL: usize = 8 * MAX_FILE;
+const MAX_PATHS: usize = 256;
+const MAX_ANCESTORS: usize = 128;
+pub(crate) const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Source {
+    User,
+    Project,
+    Local,
+    Ancestor,
+    System,
+    Federation,
+}
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Project => "project",
+            Self::Local => "local",
+            Self::Ancestor => "ancestor",
+            Self::System => "system",
+            Self::Federation => "federation",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Refusal {
+    Unsafe,
+    Discovery,
+    Stability,
+    Federation,
+}
+
+/// Produce only closed registry messages, never parser details or file names.
+pub(crate) fn refusal(provider: Provider, reason: Refusal) -> Failure {
+    let name = match provider {
+        Provider::Claude => "Claude",
+        Provider::Codex => "Codex",
+    };
+    let message = match reason {
+        Refusal::Unsafe => {
+            "could not be screened safely. Check that applicable settings are readable, valid, unique-key regular files within the documented limits, or use a clean run."
+        }
+        Refusal::Discovery => {
+            "discovery is ambiguous. Use a canonical workspace and an unambiguous configuration root, or use a clean run."
+        }
+        Refusal::Stability => {
+            "changed during this operation. Keep the workspace and settings stable and start a new operation after reviewing them."
+        }
+        Refusal::Federation => {
+            "uses an unverified profile or configuration source. Use a setup without that source or a clean run."
+        }
+    };
+    Failure::new(
+        "unsupported_setting",
+        format!("{name} user configuration {message}"),
+    )
+}
+
+pub(crate) fn risky(provider: Provider, source: Source, key: &'static str) -> Failure {
+    let name = match provider {
+        Provider::Claude => "Claude",
+        Provider::Codex => "Codex",
+    };
+    Failure::new(
+        "unsupported_setting",
+        format!(
+            "{name} user configuration contains unsupported {key} in {} settings. Remove that setting from this setup or use a clean run; the library will not change your files.",
+            source.name()
+        ),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Identity(Vec<u8>);
+fn identity(file: &File) -> std::io::Result<Identity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(Identity(
+            [meta.dev().to_le_bytes(), meta.ino().to_le_bytes()].concat(),
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+        };
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: FileIdInfo writes FILE_ID_INFO into the live output buffer.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&mut info as *mut FILE_ID_INFO).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Identity(
+            [
+                info.VolumeSerialNumber.to_le_bytes().as_slice(),
+                &info.FileId.Identifier,
+            ]
+            .concat(),
+        ))
+    }
+}
+
+fn alias(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+fn open(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the reparse point itself, including directory handles.
+        options.custom_flags(0x00200000 | 0x02000000);
+    }
+    options.open(path)
+}
+
+// Resolve Git's explicit relative pointers while rejecting aliases along the route.
+fn git_directory(base: &Path, text: &str) -> Option<PathBuf> {
+    if text.is_empty() || text.contains(['\n', '\r']) {
+        return None;
+    }
+    let joined = base.join(text);
+    let mut path = PathBuf::new();
+    for component in joined.components() {
+        path.push(component.as_os_str());
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if alias(&meta) || !meta.is_dir() {
+            return None;
+        }
+    }
+    fs::canonicalize(joined).ok()
+}
+
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    id: Identity,
+    len: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+}
+fn stamp(file: &File) -> std::io::Result<Stamp> {
+    let meta = file.metadata()?;
+    Ok(Stamp {
+        id: identity(file)?,
+        len: meta.len(),
+        modified: meta.modified()?,
+        created: meta.created().ok(),
+    })
+}
+struct Witness {
+    path: PathBuf,
+    handle: Option<File>,
+    stamp: Option<Stamp>,
+    digest: Option<String>,
+    directory: bool,
+}
+
+/// Own all source witnesses and budgets for one operation, reusable by adapters.
+pub(crate) struct Screen {
+    provider: Provider,
+    deadline: Instant,
+    bytes: usize,
+    candidates: HashSet<PathBuf>,
+    witnesses: Vec<Witness>,
+    environment: Environment,
+}
+impl Screen {
+    /// Bind the effective launch environment without reading the real host.
+    pub(crate) fn new(provider: Provider, environment: Environment, deadline: Instant) -> Self {
+        Self {
+            provider,
+            deadline,
+            bytes: 0,
+            candidates: HashSet::new(),
+            witnesses: vec![],
+            environment,
+        }
+    }
+    fn error(&self, reason: Refusal) -> Failure {
+        refusal(self.provider, reason)
+    }
+    pub(crate) fn time(&self) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            Err(Failure::timeout())
+        } else {
+            Ok(())
+        }
+    }
+    /// Require an absolute, resolved directory with no loader aliases.
+    pub(crate) fn directory(&mut self, path: &Path) -> Result<()> {
+        self.time()?;
+        if !path.is_absolute()
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(self.error(Refusal::Discovery));
+        }
+        for parent in path.ancestors().take(MAX_ANCESTORS + 1) {
+            let meta = fs::symlink_metadata(parent).map_err(|_| self.error(Refusal::Discovery))?;
+            if alias(&meta) || !meta.is_dir() {
+                return Err(self.error(Refusal::Discovery));
+            }
+            self.witness(parent, true)?;
+        }
+        Ok(())
+    }
+    fn witness(&mut self, path: &Path, directory: bool) -> Result<()> {
+        if self.witnesses.iter().any(|w| w.path == path) {
+            return Ok(());
+        }
+        if self.witnesses.len() >= 4096
+            || (!directory && self.witnesses.iter().filter(|w| !w.directory).count() >= MAX_PATHS)
+        {
+            return Err(self.error(Refusal::Unsafe));
+        }
+        let (handle, state) = match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if alias(&meta) || (directory && !meta.is_dir()) || (!directory && !meta.is_file())
+                {
+                    return Err(self.error(Refusal::Unsafe));
+                }
+                let file = open(path).map_err(|_| self.error(Refusal::Unsafe))?;
+                let state = stamp(&file).map_err(|_| self.error(Refusal::Unsafe))?;
+                (Some(file), Some(state))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+            Err(_) => return Err(self.error(Refusal::Unsafe)),
+        };
+        self.witnesses.push(Witness {
+            path: path.into(),
+            handle,
+            stamp: state,
+            digest: None,
+            directory,
+        });
+        Ok(())
+    }
+    /// Inspect parents, preserving absent-path witnesses instead of assuming absence.
+    fn parents(&mut self, path: &Path) -> Result<()> {
+        let parents: Vec<_> = path
+            .parent()
+            .ok_or_else(|| self.error(Refusal::Discovery))?
+            .ancestors()
+            .take(MAX_ANCESTORS + 1)
+            .collect();
+        if parents.len() > MAX_ANCESTORS {
+            return Err(self.error(Refusal::Discovery));
+        }
+        for parent in parents.into_iter().rev() {
+            self.witness(parent, true)?;
+        }
+        Ok(())
+    }
+    /// Read one ordinary source at most once, with bounded allocation and stability.
+    pub(crate) fn read(&mut self, path: &Path) -> Result<Option<Vec<u8>>> {
+        self.time()?;
+        if !path.is_absolute()
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(self.error(Refusal::Discovery));
+        }
+        self.parents(path)?;
+        self.witness(path, false)?;
+        let exists = self
+            .witnesses
+            .iter()
+            .find(|w| w.path == path)
+            .unwrap()
+            .handle
+            .is_some();
+        let canonical = if exists {
+            fs::canonicalize(path).map_err(|_| self.error(Refusal::Discovery))?
+        } else {
+            path.to_owned()
+        };
+        if self.candidates.contains(&canonical) {
+            return Ok(None);
+        }
+        if self.candidates.len() >= MAX_PATHS {
+            return Err(self.error(Refusal::Unsafe));
+        }
+        self.candidates.insert(canonical);
+        if !exists {
+            return Ok(None);
+        }
+        let data = self.read_file(path)?;
+        self.bytes += data.len();
+        let digest = digest::hex(data.clone());
+        self.witnesses
+            .iter_mut()
+            .find(|w| w.path == path)
+            .unwrap()
+            .digest = Some(digest);
+        self.recheck(&self.environment)?;
+        Ok(Some(data))
+    }
+    fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+        self.time()?;
+        let mut file = open(path).map_err(|_| self.error(Refusal::Unsafe))?;
+        let meta = file.metadata().map_err(|_| self.error(Refusal::Unsafe))?;
+        if !meta.is_file()
+            || alias(&meta)
+            || meta.len() > MAX_FILE as u64
+            || meta.len() as usize > MAX_TOTAL.saturating_sub(self.bytes)
+        {
+            return Err(self.error(Refusal::Unsafe));
+        }
+        let mut data = Vec::new();
+        file.by_ref()
+            .take((MAX_FILE.min(MAX_TOTAL.saturating_sub(self.bytes)) + 1) as u64)
+            .read_to_end(&mut data)
+            .map_err(|_| self.error(Refusal::Unsafe))?;
+        if data.len() > MAX_FILE
+            || data.len() > MAX_TOTAL.saturating_sub(self.bytes)
+            || std::str::from_utf8(&data).is_err()
+        {
+            return Err(self.error(Refusal::Unsafe));
+        }
+        self.time()?;
+        Ok(data)
+    }
+    /// Check before every spawn, after attestation, before prompt and every watch tick.
+    pub(crate) fn recheck(&self, environment: &Environment) -> Result<()> {
+        self.time()?;
+        if environment != &self.environment {
+            return Err(self.error(Refusal::Stability));
+        }
+        for witness in &self.witnesses {
+            let changed = || self.error(Refusal::Stability);
+            let meta = match fs::symlink_metadata(&witness.path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && witness.handle.is_none() => {
+                    continue;
+                }
+                Ok(meta) if witness.handle.is_some() => meta,
+                _ => return Err(changed()),
+            };
+            if alias(&meta) || meta.is_dir() != witness.directory {
+                return Err(changed());
+            }
+            let file = open(&witness.path).map_err(|_| changed())?;
+            let current = stamp(&file).map_err(|_| changed())?;
+            let previous = witness.stamp.as_ref().unwrap();
+            if current.id != previous.id
+                || stamp(witness.handle.as_ref().unwrap())
+                    .map_err(|_| changed())?
+                    .id
+                    != previous.id
+            {
+                return Err(changed());
+            }
+            if !witness.directory {
+                if &current != previous {
+                    return Err(changed());
+                }
+                if let Some(digest) = &witness.digest {
+                    // Hash every check, including same-size writes with restored timestamps.
+                    let mut data = Vec::new();
+                    file.take((MAX_FILE + 1) as u64)
+                        .read_to_end(&mut data)
+                        .map_err(|_| changed())?;
+                    if data.len() > MAX_FILE || &digest::hex(data) != digest {
+                        return Err(changed());
+                    }
+                }
+            }
+            self.time()?;
+        }
+        Ok(())
+    }
+    /// Wait for observed drift. The lifecycle owner interrupts and cleans up its tree.
+    pub(crate) async fn watch(&self, environment: impl Fn() -> Environment) -> Failure {
+        let mut interval = tokio::time::interval(WATCH_INTERVAL);
+        loop {
+            interval.tick().await;
+            if let Err(failure) = self.recheck(&environment()) {
+                return failure;
+            }
+        }
+    }
+    /// Find a single nearest Git root and its main checkout without invoking Git.
+    pub(crate) fn roots(&mut self, cwd: &Path) -> Result<(PathBuf, PathBuf)> {
+        self.directory(cwd)?;
+        let ancestors: Vec<_> = cwd.ancestors().take(MAX_ANCESTORS + 1).collect();
+        if ancestors.len() > MAX_ANCESTORS {
+            return Err(self.error(Refusal::Discovery));
+        }
+        for root in ancestors {
+            let marker = root.join(".git");
+            self.parents(&marker)?;
+            match fs::symlink_metadata(&marker) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.witness(&marker, false)?;
+                }
+                Ok(meta) if meta.is_dir() && !alias(&meta) => {
+                    self.directory(&marker)?;
+                    return Ok((root.into(), root.into()));
+                }
+                Ok(meta) if meta.is_file() && !alias(&meta) => {
+                    let pointer = self
+                        .read(&marker)?
+                        .ok_or_else(|| self.error(Refusal::Discovery))?;
+                    let text = std::str::from_utf8(&pointer)
+                        .map_err(|_| self.error(Refusal::Discovery))?;
+                    let target = text
+                        .trim()
+                        .strip_prefix("gitdir: ")
+                        .filter(|s| !s.contains(['\n', '\r']))
+                        .ok_or_else(|| self.error(Refusal::Discovery))?;
+                    let gitdir = git_directory(root, target)
+                        .ok_or_else(|| self.error(Refusal::Discovery))?;
+                    self.directory(&gitdir)?;
+                    let common = self
+                        .read(&gitdir.join("commondir"))?
+                        .ok_or_else(|| self.error(Refusal::Discovery))?;
+                    let common = std::str::from_utf8(&common)
+                        .map_err(|_| self.error(Refusal::Discovery))?
+                        .trim();
+                    if common.is_empty() || common.contains(['\n', '\r']) {
+                        return Err(self.error(Refusal::Discovery));
+                    }
+                    let common = git_directory(&gitdir, common)
+                        .ok_or_else(|| self.error(Refusal::Discovery))?;
+                    self.directory(&common)?;
+                    if common.file_name() != Some(OsStr::new(".git")) {
+                        return Err(self.error(Refusal::Discovery));
+                    }
+                    let main = common
+                        .parent()
+                        .ok_or_else(|| self.error(Refusal::Discovery))?;
+                    // Backlink prevents accepting an unrelated worktree's administration directory.
+                    let backlink = self
+                        .read(&gitdir.join("gitdir"))?
+                        .ok_or_else(|| self.error(Refusal::Discovery))?;
+                    let backlink = std::str::from_utf8(&backlink)
+                        .map_err(|_| self.error(Refusal::Discovery))?
+                        .trim();
+                    if fs::canonicalize(gitdir.join(backlink)).ok().as_deref()
+                        != Some(marker.as_path())
+                    {
+                        return Err(self.error(Refusal::Discovery));
+                    }
+                    return Ok((root.into(), main.into()));
+                }
+                _ => return Err(self.error(Refusal::Discovery)),
+            }
+        }
+        Ok((cwd.into(), cwd.into()))
+    }
+}

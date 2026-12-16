@@ -681,3 +681,6 @@ are ignored; malformed known facts fail decoding.
 Configured one-shot runs (`operation="run", permissions="user_cli"`) and
 `auto_approve` / `auto_deny` policies remain unavailable. No configured run,
 policy request field or new hello bit is enabled by these inventory names.
+
+The private [ordinary-source screening fixtures](configuration-screening.md)
+cover Claude settings. They do not qualify or enable configured runs.

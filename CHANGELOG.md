@@ -4,6 +4,9 @@
 
 ### Added
 
+- Add private Claude ordinary-source screening fixtures with bounded JSON,
+  worktree discovery and settings drift checks. Configured runs remain disabled.
+
 - Add opt-in `list_providers(operation="run" | "interactive")` to collect
   candidate facts with extra help or fallback-version probes as needed. Default
   inventory keeps its existing probe sequence. Synchronous feature checks never

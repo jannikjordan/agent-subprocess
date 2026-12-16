@@ -4132,3 +4132,34 @@ mod report_tests {
         );
     }
 }
+
+/// Private preflight seam. Public selectors still refuse every configured run.
+#[cfg(test)]
+pub(crate) async fn screened_fixture<T>(
+    screen: &crate::user_cli::screen::Screen,
+    environment: &crate::platform::Environment,
+    handle: &crate::process::StopHandle,
+    stop: &Stop,
+    launch: impl std::future::Future<Output = std::result::Result<T, Failure>>,
+) -> std::result::Result<T, Failure> {
+    if stop.is_set() {
+        return Err(Failure::cancelled());
+    }
+    screen.recheck(environment)?;
+    tokio::pin!(launch);
+    tokio::select! {
+        biased;
+        failure = screen.watch(|| environment.clone()) => {
+            let stopped = stop.is_set();
+            handle.request(StopReason::Cancel);
+            let _ = launch.await; // The runner confirms tree cleanup before returning the refusal.
+            Err(if stopped { Failure::cancelled() } else { failure })
+        },
+        result = &mut launch => {
+            if stop.is_set() { return Err(Failure::cancelled()); }
+            if result.as_ref().is_err_and(|e| matches!(e.code, "timeout" | "cancelled")) { return result; }
+            screen.recheck(environment)?;
+            result
+        },
+    }
+}
