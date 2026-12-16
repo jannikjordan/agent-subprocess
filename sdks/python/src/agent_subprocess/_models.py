@@ -152,7 +152,8 @@ class RunRequest(_ModelSelection, _RunInput):
     stored for the same provider, account and workspace.
     Pass `output_schema` to request a final object validated against a
     supported JSON Schema, or `reports` to receive typed milestone events.
-    An excluded schema or report selection raises `RunSettingError` when the operation
+    Use `answer_deltas=True` to require verified native live text.
+    An excluded schema, report or delta selection raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
     """
@@ -163,6 +164,7 @@ class RunRequest(_ModelSelection, _RunInput):
     resume_session_id: str | None = field(default=None, repr=False)
     output_schema: Mapping[str, object] | None = field(default=None, repr=False)
     reports: ReportSpec | None = field(default=None, repr=False)
+    answer_deltas: bool = False
 
     __setstate__ = _restore_slots
 
@@ -259,7 +261,7 @@ class ProviderInfo:
         self, *, permissions: Permission = "prompt_only", session: SessionMode = "ephemeral",
         resume: bool = False, selected: tuple[str, ...] = (),
     ) -> tuple[FeatureStatus, ...]:
-        """Check schema and report eligibility from packaged rules, without launching a process.
+        """Check schema, report and delta eligibility from packaged rules, without launching a process.
 
         Each feature is checked together with `selected`. Availability describes
         this build's static rules, not installation, authentication or runtime

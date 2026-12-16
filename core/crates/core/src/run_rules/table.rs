@@ -14,6 +14,7 @@ pub(super) const FEATURES: &[Feature] = &[
         subject: "structured output (output_schema)",
         keep: "keep output_schema",
         omit: "omit output_schema",
+        future: &[],
     },
     Feature {
         name: "reports",
@@ -21,6 +22,15 @@ pub(super) const FEATURES: &[Feature] = &[
         subject: "task reporting (reports)",
         keep: "keep reports",
         omit: "omit reports",
+        future: &[],
+    },
+    Feature {
+        name: "answer_deltas",
+        label: "live answer deltas (answer_deltas=True)",
+        subject: "live answer streaming (answer_deltas=True)",
+        keep: "answer_deltas=True",
+        omit: "answer_deltas=False",
+        future: &[("codex", "Requires a Codex build and worker advertising run_user_cli_answer_deltas for user_cli and fresh ephemeral. Only after approving the workspace and CLI setup, use permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True).")],
     },
 ];
 pub(super) const RULES: &[Rule] = &[
@@ -35,6 +45,18 @@ pub(super) const RULES: &[Rule] = &[
         fallback: false,
         code: "unsupported_setting",
         reason: "{provider} cannot combine {features} in one run.",
+    },
+    // codex_answer_deltas
+    Rule {
+        provider: &["codex"],
+        os: &[],
+        permissions: &[],
+        retention: &[],
+        features: &["answer_deltas"],
+        min_features: 0,
+        fallback: false,
+        code: "unsupported_setting",
+        reason: "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"{permissions}\". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches.",
     },
     // codex_reports_retention
     Rule {
@@ -73,12 +95,12 @@ pub(super) const RULES: &[Rule] = &[
         reason: "{provider} {subject} is unverified for permissions=\"{permissions}\" with {retention} on {os} in this build.",
     },
 ];
-pub(super) const SELECTOR_DOMAINS: &[(&str, &str)] = &[("permissions", "prompt_only or workspace_read"), ("session", "ephemeral or persistent"), ("resume_session_id", "a lowercase UUID")];
+pub(super) const SELECTOR_DOMAINS: &[(&str, &str)] = &[("permissions", "prompt_only or workspace_read"), ("session", "ephemeral or persistent"), ("resume_session_id", "a lowercase UUID"), ("answer_deltas", "a boolean")];
 pub(super) const VALIDATION_MESSAGES: &[(&str, &str)] = &[("deadline", "The deadline must be a finite number of seconds above zero."), ("selector", "Invalid {parameter}. Expected {domain}."), ("retention_pair", "resume_session_id requires session=\"persistent\". Remove resume_session_id to start fresh.")];
 pub(super) const FALLBACK_PERMISSIONS: &str = "prompt_only";
 pub(super) const RETENTION: &str = "ephemeral";
-pub(super) const SETTINGS: &[&str] = &["permissions=\"{permissions}\"", "session=\"ephemeral\"", "omit resume_session_id"];
-pub(super) const ALTERNATIVE: &str = "For {feature}, use {settings}.";
+pub(super) const SETTINGS: &[&str] = &["permissions=\"{permissions}\"", "workspace_trusted=False", "session=\"ephemeral\"", "omit resume_session_id"];
+pub(super) const ALTERNATIVE: &str = "For {feature}, use {settings}, omit approval_policy, omit approval_timeout_seconds.";
 pub(super) const MISSING_BUILD: &str = "Requires a {provider} build and worker advertising {capability} for {permissions} and {retention}.";
 pub(crate) const EVIDENCE: &[Route] = &[
     ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),

@@ -85,7 +85,7 @@ class RunPickleTest(unittest.TestCase):
             with self.subTest(name=name):
                 cls = type(original)
                 restored = cls.__new__(cls)
-                restored.__setstate__(original.__getstate__()[:-1])
+                restored.__setstate__(original.__getstate__()[:[f.name for f in dataclasses.fields(original)].index(name)])
                 self.assertIsNone(getattr(restored, name))
                 self.assertEqual(restored, original)
                 self.assertEqual(pickle.loads(pickle.dumps(original)), original)
@@ -224,7 +224,7 @@ class RunValidationTest(_FakeCodexTest):
                 self.fail("preflight yielded a handle")
         self.assertEqual(refusal.exception.code, "unsupported_setting")
         self.assertIn("reports", refusal.exception.message)
-        self.assertTrue(refusal.exception.message.endswith("omit output_schema, keep reports."))
+        self.assertTrue(refusal.exception.message.endswith("omit output_schema, keep reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds."))
         self.assertEqual(observations(self.root), [], "a provider was launched")
 
     async def test_invalid_deadlines_fail_before_any_launch(self):

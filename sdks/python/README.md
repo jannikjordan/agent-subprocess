@@ -21,13 +21,16 @@ has a quick start, and the
 describes the API behavior.
 
 
-Requests for structured output or task reports can raise `RunSettingError`
+Requests for structured output, task reports or explicit answer deltas can raise `RunSettingError`
 at operation entry, before a handle, event or core process exists. Catch around `await client.run(...)`
 or the `async with client.start(...)` block, rather than only `wait()`.
 The error names the feature, why it is excluded and the settings or build
-that enables it. `ProviderInfo.feature_status(...)` checks static schema and report
+that enables it. `ProviderInfo.feature_status(...)` checks static schema, report and delta
 eligibility for a selected permission and session mode without a subprocess.
 Installation and runtime checks still happen when a run starts.
+`RunRequest.answer_deltas` defaults to `False`. Explicit `True` is currently
+unverified for Claude and unavailable for clean Codex. Default Claude
+streaming is unchanged. [Delta contract](../../docs/session-contract.md#answer-deltas)
 
 Python 3.11 or newer, no Python dependencies. Release wheels cover macOS
 (Apple Silicon), Linux (x64 and arm64), and Windows (x64 and arm64). The

@@ -93,6 +93,11 @@ run members.
   opt-in. The core omits it when the entry has no verified features.
   Requests without opt-in fields see the same statuses, codes, events,
   result fields and provider arguments as before.
+- `answer_deltas=true` requires the `answer_deltas` hello bit. SDKs omit false;
+  the core treats an explicit false as absent and rejects non-booleans.
+  This bit adds a run selector, with no new event kind. Default Claude
+  `answer_delta` events remain valid without it. Wire support does not
+  establish a verified provider route. [Delta contract](session-contract.md#answer-deltas)
 - The interactive session is opt-in as a whole (feature `interactive`):
   the `open_session` frame, the commands, `session_event`, the session
   result of `finished`, the codes `turn_active`,
@@ -266,9 +271,9 @@ A malformed or unsolicited structured result from the core gives
 The SDK may send `reports` after a hello that lists that feature. It
 declares 1-16 milestone types, each with 1-16 required fields typed
 `string`, `number`, `integer` or `boolean`. Names match
-`[A-Za-z][A-Za-z0-9_]{0,63}`. A run carries `output_schema` or `reports`,
-never both: the pair is `unsupported_setting` before either payload is
-read. Codex reports need a fresh ephemeral run. Then the core checks
+`[A-Za-z][A-Za-z0-9_]{0,63}`. A run selects at most one of `output_schema`,
+`reports` and `answer_deltas=true`. Any combination is `unsupported_setting`
+before either payload is read. Codex reports need a fresh ephemeral run. Then the core checks
 the route's live evidence and returns `unsupported_setting` with the
 remedy before validating the spec, the workspace or the CLI. On an
 eligible route an invalid spec is `invalid_request`, and a CLI whose

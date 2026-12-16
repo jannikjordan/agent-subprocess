@@ -75,7 +75,7 @@ SHELL_RAN = "shell-ran"
 # Operations only the Rust harness runs: no public API can produce them.
 RUST_ONLY = frozenset(RUNNER["rust_only_operations"])
 # Request fields that opt into a feature, passed to RunRequest as given.
-OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports")
+OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports", "answer_deltas")
 OUTCOMES = _case_outcomes.Outcomes("process conformance")
 SESSION_SEAMS = {"x_test_interactive", "x_test_interactive_control"}
 # The Rust driver sends the malformed identifier to the core. The public
@@ -404,6 +404,8 @@ class _CaseMixin:
             return
         self.assertIsNotNone(actual, context)
         self.assertEqual(actual["code"], expected["code"], context)
+        if "message" in expected:
+            self.assertEqual(expected["message"], actual["message"], context)
         if "message_contains" in expected:
             self.assertIn(expected["message_contains"], actual["message"], context)
 
@@ -999,6 +1001,13 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
                 self.assertEqual((environment["Path"], environment["home"]), ("host-path", "host-home"))
             self.assertEqual(environment["PATH"], "case-path")
         self.assertEqual(confined_environment({}, {}, self.root, "")["PATH"], str(self.root / "elsewhere"))
+
+    def test_error_message_literal_is_compared_exactly(self):
+        self.assert_error({"code": "unsupported_setting", "message": "Synthetic."},
+                          {"code": "unsupported_setting", "message": "Synthetic."}, "fixture")
+        with self.assertRaises(AssertionError):
+            self.assert_error({"code": "unsupported_setting", "message": "Synthetic."},
+                              {"code": "unsupported_setting", "message": "Synthetic"}, "fixture")
 
     def test_opt_in_request_fields_are_projected(self):
         spec = {"provider": "codex", "session": "persistent", "output_schema": {}, "model": "m"}

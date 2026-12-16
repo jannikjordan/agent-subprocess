@@ -15,6 +15,7 @@ Import the public types from `agent_subprocess`. See the
 | `session` | `ephemeral` (the default) keeps no provider session. `persistent` lets the CLI store the session so a later run can continue it; see [sessions](#sessions). Any other value is `invalid_request`. |
 | `resume_session_id` | The `native_session_id` of an earlier persistent run to continue. It needs `session="persistent"` and a lowercase canonical UUID, otherwise `invalid_request` before any provider starts. Hidden from `repr`. |
 | `output_schema` | Optional mapping for a validated final object. See [structured output](#structured-output). |
+| `answer_deltas` | Boolean, default `False`. Set `True` to require verified native live text. See [answer deltas](#answer-deltas). |
 | `reports` | Optional `ReportSpec` of `ReportType` milestones. See [task reports](#task-reports). |
 | `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Terminal completion follows cleanup. |
 
@@ -37,7 +38,7 @@ omits the schema. A supported request that lacks a conforming final
 object fails with `output_invalid`. A core that lacks the wire feature
 fails with `core_error` before the SDK sends the request.
 
-For schema and report requests, Python checks the selection before creating a handle or
+For schema, report and explicit delta requests, Python checks the selection before creating a handle or
 starting the core. Catch `RunSettingError(ValueError)` around
 `await client.run(request)`, entry to `async with client.start(request)`,
 or direct `Session(request, executable)` construction. Building `RunRequest`
@@ -70,6 +71,30 @@ authoritative. Excluded selections raise `RunSettingError` at operation
 entry as described above. Only fresh ephemeral `prompt_only` Codex
 runs on macOS are verified ([providers](providers.md#task-reports)).
 [Wire rules](protocol.md#task-reports)
+
+## Answer deltas
+
+`RunRequest.answer_deltas=True` requests native live answer text on a verified
+route. It does not choose a different transport or generate chunks from a
+completed snapshot. Short answers may arrive in one delta. Set at most one
+of `output_schema`, `reports` and `answer_deltas=True` in a run.
+
+No explicit D route is verified in this build. Claude D raises
+`RunSettingError` with the unverified route and required build. Clean Codex D
+raises it for both permission profiles and every retention mode: isolated
+exec sends snapshots, and Codex CLI 0.177.4 App Server lacks the isolation
+switches. Its remedy names the future `run_user_cli_answer_deltas`
+capability and workspace consent parameters. Configured runs remain
+unavailable in this API. Do not retry with those parameters automatically.
+[Provider evidence](providers.md#answer-deltas)
+
+`False` preserves default streaming and is omitted on the wire. Claude
+continues to emit native `answer_delta` events by default, including during
+schema or report runs when available. Codex retains its snapshots. A true
+selector needs `answer_deltas` in the core's hello; an eligible request to
+an older core fails with `core_error` before the SDK writes any request.
+The bit describes wire vocabulary and does not establish a provider's live
+support. [Negotiation](protocol.md#versioning)
 
 ## Sessions
 

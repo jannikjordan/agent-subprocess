@@ -86,6 +86,10 @@
   },
   "allOf": [
     {
+      "if": {"required": ["request"], "properties": {"request": {"required": ["answer_deltas"], "properties": {"answer_deltas": {"const": true}}}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "answer_deltas"}}}}
+    },
+    {
       "if": {
         "properties": {
           "operation": {
@@ -686,6 +690,7 @@
             "null"
           ]
         },
+        "answer_deltas": {"$ref": "run.schema.json#/properties/answer_deltas"},
         "reports": {
           "description": "Opt-in reports: the report types the run may send.",
           "type": "object",
@@ -794,6 +799,7 @@
             "code": {
               "$ref": "common.schema.json#/$defs/run_error_code"
             },
+            "message": {"type": "string"},
             "message_contains": {
               "type": "string"
             }
@@ -1202,6 +1208,7 @@
         "output_schema",
         "session",
         "reports",
+        "answer_deltas",
         "interactive",
         "interactive_ephemeral",
         "x_test_interactive",

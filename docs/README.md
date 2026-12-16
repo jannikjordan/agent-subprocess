@@ -7,6 +7,7 @@ your Python and core setup before signing in to a provider.
 | Task | Guide |
 | --- | --- |
 | Call the library from a script, personal assistant or job worker | [Integration guide](integration.md) |
+| Require native live text | [Answer deltas and current refusals](session-contract.md#answer-deltas) |
 | Look up request fields, events and error codes | [Python session contract](session-contract.md) |
 | Check CLI versions, installation paths or permission modes | [Provider compatibility](providers.md) |
 | Test a change or a consuming project | [Verification](verification.md) |
@@ -26,7 +27,7 @@ your Python and core setup before signing in to a provider.
    table before writing live checks.
 3. Start with `Client.run()` and the default `prompt_only` profile. Add
    streaming or workspace access only when the host project needs it.
-   Catch `RunSettingError` around schema or report operation entry; check static eligibility
+   Catch `RunSettingError` around schema, report or explicit delta operation entry; check static eligibility
    with `ProviderInfo.feature_status()`.
    The host chooses the workspace and owns job scheduling and rendering.
 4. For interactive chat, use `Client.open_session()`. Check the provider's

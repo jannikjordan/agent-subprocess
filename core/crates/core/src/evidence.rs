@@ -14,6 +14,7 @@ pub const SESSION: &str = "session";
 pub const INTERACTIVE: &str = "interactive";
 pub(crate) const OUTPUT_SCHEMA: &str = "output_schema";
 pub(crate) const REPORTS: &str = "reports";
+pub(crate) const ANSWER_DELTAS: &str = "answer_deltas";
 const AUTO_REVIEW: &str = "interactive_auto_review";
 const FULL_ACCESS: &str = "interactive_full_access";
 pub(crate) const PERMISSION_MODES: [(&str, &str); 2] =
@@ -150,15 +151,17 @@ impl Retention {
 pub(crate) enum RunOptIn {
     OutputSchema,
     Reports,
+    AnswerDeltas,
 }
 
 impl RunOptIn {
-    pub(crate) const ALL: [Self; 2] = [Self::OutputSchema, Self::Reports];
+    pub(crate) const ALL: [Self; 3] = [Self::OutputSchema, Self::Reports, Self::AnswerDeltas];
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::OutputSchema => OUTPUT_SCHEMA,
             Self::Reports => REPORTS,
+            Self::AnswerDeltas => ANSWER_DELTAS,
         }
     }
 }
@@ -248,6 +251,7 @@ mod tests {
                         let verified = platform == Platform::Darwin
                             && permission == Permission::PromptOnly
                             && session == Session::Ephemeral;
+                        assert!(!supports_route(RunOptIn::AnswerDeltas, route, None));
                         assert_eq!(
                             supports_route(RunOptIn::OutputSchema, route, None),
                             verified
