@@ -1,0 +1,14 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "The encoded D selector and the negotiated bit describe the same request.",
+  "scope": "transport", "operation": "run", "requires": ["answer_deltas"],
+  "request": {"provider": "claude", "prompt": {"text": "Synthetic."}, "answer_deltas": true},
+  "core": {"scenario": {"stdin": "on_demand", "steps": [
+    {"emit": {"type": "hello", "protocol": 1, "core_version": "0.5.1", "features": ["answer_deltas"]}},
+    {"read_stdin": {"lines": 1}}, {"check_frame": true},
+    {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "claude", "status": "succeeded", "text": "Done.", "error": null}}}
+  ]}},
+  "fake": {"claude": {"version": "2.1.347 (Claude Code)"}},
+  "expect": {"result": {"status": "succeeded", "text": "Done.", "error": null},
+    "sdk_frame": {"type": "run", "fields": {"answer_deltas": true}}, "provider_launched": false}
+}

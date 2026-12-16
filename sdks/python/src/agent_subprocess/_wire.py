@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import _protocol_tables
+from ._run_rules import invalid_selector
 from ._models import (
     Prompt,
     Provider,
@@ -74,6 +75,7 @@ _OPT_IN_FIELDS = {
     "session": "session",
     "resume_session_id": "session",
     "reports": "reports",
+    "answer_deltas": "answer_deltas",
 }
 # The exact values each declared report field type accepts (S1a numbers:
 # integral values decode to int, fractions to Decimal; bool is distinct).
@@ -178,6 +180,10 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
     fields: dict[str, Any] = {}
+    if type(request.answer_deltas) is not bool:
+        raise WireError(*invalid_selector("answer_deltas"))
+    if request.answer_deltas:
+        fields["answer_deltas"] = True
     if request.session != "ephemeral":
         if request.session != "persistent":
             raise _bad_request("Choose an ephemeral or persistent session.")

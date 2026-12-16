@@ -27,6 +27,7 @@ pub const FEATURES: &[&str] = &[
     "interactive_ephemeral",
     crate::evidence::OUTPUT_SCHEMA,
     crate::evidence::REPORTS,
+    crate::evidence::ANSWER_DELTAS,
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]
@@ -59,6 +60,7 @@ pub struct RunFrame {
     pub(crate) output_schema: Option<Box<RawValue>>,
     /// The exact report specification, compiled once the route is eligible.
     pub(crate) reports: Option<Box<RawValue>>,
+    pub(crate) answer_deltas: bool,
 }
 
 /// A validated `list_providers` frame.
@@ -185,6 +187,12 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     {
         return Some(invalid("resume_session_id"));
     }
+    if frame
+        .get("answer_deltas")
+        .is_some_and(|value| !value.is_boolean())
+    {
+        return Some(invalid("answer_deltas"));
+    }
     if frame.contains_key("resume_session_id") && persistent(frame) == Ok(false) {
         return Some(crate::run_rules::validation_failure("retention_pair"));
     }
@@ -195,7 +203,11 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
     };
-    let scoped = frame.contains_key("output_schema") || frame.contains_key("reports");
+    let scoped = frame.contains_key("output_schema")
+        || frame.contains_key("reports")
+        || frame
+            .get("answer_deltas")
+            .is_some_and(|value| value != &Value::Bool(false));
     // Keep selector errors attributable until the operation applies stop precedence.
     // Placeholder selector values cannot reach launch when selector_failure is set.
     let parsed = (|| {
@@ -251,6 +263,10 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             },
             output_schema: raw_object(frame, "output_schema")?,
             reports: raw_object(frame, "reports")?,
+            answer_deltas: frame
+                .get("answer_deltas")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     })();
     match parsed {
@@ -563,6 +579,7 @@ const RUN: &[Field] = &[
     payload("resume_session_id"),
     raw_payload("output_schema"),
     raw_payload("reports"),
+    payload("answer_deltas"),
 ];
 /// Reject duplicate recognized keys before decoding can discard an earlier failure.
 fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
@@ -584,7 +601,9 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
     Inbound::InvalidRun {
         run_id,
         provider,
-        scoped: presence.contains_key("output_schema") || presence.contains_key("reports"),
+        scoped: presence.contains_key("output_schema")
+            || presence.contains_key("reports")
+            || presence.contains_key("answer_deltas"),
     }
 }
 

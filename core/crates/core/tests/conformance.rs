@@ -82,7 +82,13 @@ const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// Opt-in request fields, which the harness sends as given.
-const OPT_IN_FIELDS: [&str; 4] = ["output_schema", "session", "resume_session_id", "reports"];
+const OPT_IN_FIELDS: [&str; 5] = [
+    "output_schema",
+    "session",
+    "resume_session_id",
+    "reports",
+    "answer_deltas",
+];
 /// Values a core sends only for a request that carried the opt-in field
 /// named here (docs/protocol.md, Versioning): event kinds, result fields,
 /// error codes.
@@ -350,7 +356,9 @@ impl Event {
 fn opt_ins(request: &Value) -> Vec<&'static str> {
     OPT_IN_FIELDS
         .into_iter()
-        .filter(|field| request.get(*field).is_some())
+        .filter(|field| {
+            request.get(*field).is_some() && (*field != "answer_deltas" || request[*field] == true)
+        })
         .collect()
 }
 
@@ -2380,6 +2388,12 @@ fn check_error(actual: &Value, expected: &Value, context: &str) -> Outcome {
         &expected["code"],
         &format!("{context} error code ({actual})"),
     )?;
+    if let Some(message) = expected["message"].as_str() {
+        ensure!(
+            actual["message"] == message,
+            "wrong error message: {actual}"
+        );
+    }
     if let Some(fragment) = expected["message_contains"].as_str() {
         ensure!(
             actual["message"]
@@ -3579,6 +3593,8 @@ fn unsolicited_opt_in_values_fail_and_solicited_ones_pass() {
     );
     let request = json!({ "provider": "codex", "resume_session_id": "x", "reports": {} });
     assert_eq!(opt_ins(&request), ["resume_session_id", "reports"]);
+    assert!(opt_ins(&json!({"answer_deltas": false})).is_empty());
+    assert_eq!(opt_ins(&json!({"answer_deltas": true})), ["answer_deltas"]);
 }
 
 #[test]
@@ -3868,4 +3884,12 @@ fn opt_in_expectations_fail_when_wrong() {
         check_recorded_file("run", &[absent], &gone).is_err(),
         "an absent option passed"
     );
+}
+
+#[test]
+fn exact_refusal_fixture_detects_punctuation_changes() {
+    let expected = json!({"code": "unsupported_setting", "message": "Synthetic."});
+    assert!(check_error(&expected, &expected, "fixture").is_ok());
+    let changed = json!({"code": "unsupported_setting", "message": "Synthetic"});
+    assert!(check_error(&changed, &expected, "fixture").is_err());
 }

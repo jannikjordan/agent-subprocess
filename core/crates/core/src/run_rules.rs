@@ -29,6 +29,7 @@ struct Feature {
     subject: &'static str,
     keep: &'static str,
     omit: &'static str,
+    future: &'static [(&'static str, &'static str)],
 }
 
 /// One ordered exclusion. An empty selector list matches every value; a
@@ -138,6 +139,13 @@ fn reasons(mode: RunMode<'_>, eligible: Eligible<'_>) -> Vec<(&'static str, Stri
 /// profile if it qualifies, else the fallback profile. Without evidence for
 /// either, the text names the build it needs instead of a local switch.
 fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> String {
+    if let Some((_, text)) = wording(feature)
+        .future
+        .iter()
+        .find(|(provider, _)| *provider == mode.provider)
+    {
+        return (*text).to_owned();
+    }
     let only = [feature];
     let fresh = |permissions| RunMode {
         permissions,
@@ -252,8 +260,8 @@ mod tests {
     }
 
     // Each expected text is written by hand; the SDK tests repeat the same literals.
-    const SCHEMA_FRESH: &str = "For structured output (output_schema), use permissions=\"prompt_only\", session=\"ephemeral\", omit resume_session_id, keep output_schema, omit reports.";
-    const REPORTS_FRESH: &str = "For task reports (reports), use permissions=\"prompt_only\", session=\"ephemeral\", omit resume_session_id, omit output_schema, keep reports.";
+    const SCHEMA_FRESH: &str = "For structured output (output_schema), use permissions=\"prompt_only\", workspace_trusted=False, session=\"ephemeral\", omit resume_session_id, keep output_schema, omit reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds.";
+    const REPORTS_FRESH: &str = "For task reports (reports), use permissions=\"prompt_only\", workspace_trusted=False, session=\"ephemeral\", omit resume_session_id, omit output_schema, keep reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds.";
 
     #[test]
     fn validation_messages_keep_the_public_literals() {
@@ -365,6 +373,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn clean_codex_d_is_static_for_every_profile_retention_and_os() {
+        let remedy = "Requires a Codex build and worker advertising run_user_cli_answer_deltas for user_cli and fresh ephemeral. Only after approving the workspace and CLI setup, use permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True).";
+        for (os, label) in [
+            ("darwin", "macOS"),
+            ("linux", "Linux"),
+            ("win32", "Windows"),
+        ] {
+            for profile in ["prompt_only", "workspace_read"] {
+                for retention in ["ephemeral", "persistent", "resume"] {
+                    let selection = mode("codex", os, profile, retention, &["answer_deltas"]);
+                    let mut expected = format!(
+                        "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"{profile}\". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches. "
+                    );
+                    if profile == "workspace_read" && os != "darwin" {
+                        expected.push_str(&format!("Codex live answer deltas (answer_deltas=True) cannot use permissions=\"workspace_read\" on {label}. Workspace reads require macOS. "));
+                    }
+                    expected.push_str(remedy);
+                    // Even arbitrary test evidence cannot lift an inherent exclusion.
+                    assert_eq!(
+                        check(selection, &|_, _| true),
+                        Some(("unsupported_setting", expected))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_s_plus_d_matches_the_plan_and_unverified_d_stays_off() {
+        let d = "For live answer deltas (answer_deltas=True), use permissions=\"prompt_only\", workspace_trusted=False, session=\"ephemeral\", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds.";
+        let both = mode(
+            "claude",
+            "darwin",
+            "prompt_only",
+            "ephemeral",
+            &["output_schema", "answer_deltas"],
+        );
+        let expected = format!(
+            "Claude cannot combine structured output (output_schema), live answer deltas (answer_deltas=True) in one run. {SCHEMA_FRESH} {d}"
+        );
+        assert_eq!(
+            check(both, &|_, _| true),
+            Some(("unsupported_setting", expected))
+        );
+        let only = mode(
+            "claude",
+            "darwin",
+            "prompt_only",
+            "ephemeral",
+            &["answer_deltas"],
+        );
+        assert_eq!(
+            check(only, &packaged),
+            Some((
+                "unsupported_setting",
+                format!(
+                    "Claude live answer streaming (answer_deltas=True) is unverified for permissions=\"prompt_only\" with fresh ephemeral on macOS in this build. Requires a Claude build and worker advertising answer_deltas for prompt_only and fresh ephemeral. {d}"
+                )
+            ))
+        );
+    }
+
     /// Every selection of the table's domains, with each feature subset.
     fn every_mode(each: &mut dyn FnMut(RunMode<'_>)) {
         let names = |labels: &[(&'static str, &str)]| -> Vec<&'static str> {
@@ -413,8 +484,18 @@ mod tests {
                     .iter()
                     .filter(|sentence| sentence.starts_with("For "))
                     .count();
-                assert_eq!(alternatives, requested.len(), "{message}");
-                for feature in requested {
+                let current: Vec<_> = requested
+                    .iter()
+                    .filter(|feature| {
+                        !wording(feature)
+                            .future
+                            .iter()
+                            .any(|(provider, _)| *provider == selection.provider)
+                    })
+                    .copied()
+                    .collect();
+                assert_eq!(alternatives, current.len(), "{message}");
+                for feature in current {
                     let entry = wording(feature);
                     let opening = format!("For {}, use permissions=\"", entry.label);
                     let index = sentences
@@ -474,7 +555,7 @@ mod tests {
             check(persistent, &read),
             Some((
                 "unsupported_setting",
-                "Codex structured output (output_schema) is unverified for permissions=\"workspace_read\" with fresh persistent on macOS in this build. For structured output (output_schema), use permissions=\"workspace_read\", session=\"ephemeral\", omit resume_session_id, keep output_schema, omit reports.".to_owned()
+                "Codex structured output (output_schema) is unverified for permissions=\"workspace_read\" with fresh persistent on macOS in this build. For structured output (output_schema), use permissions=\"workspace_read\", workspace_trusted=False, session=\"ephemeral\", omit resume_session_id, keep output_schema, omit reports, answer_deltas=False, omit approval_policy, omit approval_timeout_seconds.".to_owned()
             ))
         );
         // An exclusion is static: evidence never lifts it.

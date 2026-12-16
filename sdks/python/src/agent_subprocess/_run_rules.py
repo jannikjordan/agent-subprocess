@@ -84,6 +84,8 @@ def _alternative(feature: str, mode: RunMode, eligible: Eligible) -> str:
     """One fresh ephemeral selection for `feature` alone: the current profile if
     it qualifies, else the fallback profile. Without evidence for either, the
     text names the build it needs instead of a local switch."""
+    if future := _FEATURES[feature]["future"].get(mode.provider):
+        return future
     remedy = _tables.RUN_REMEDY
     target = replace(mode, retention=remedy["retention"], features=(feature,))
     if _reasons(target, eligible):
@@ -122,7 +124,7 @@ def invalid_selector(parameter: str) -> tuple[str, str]:
     )
 
 
-def selection(permissions: object, session: object, resume: object) -> tuple[str, str] | None:
+def selection(permissions: object, session: object, resume: object, answer_deltas: object = False) -> tuple[str, str] | None:
     """Validate selectors in protocol order without looking at the payload."""
     if type(permissions) is not str or permissions not in _tables.RUN_LABELS["permissions"]:
         return invalid_selector("permissions")
@@ -132,6 +134,8 @@ def selection(permissions: object, session: object, resume: object) -> tuple[str
         r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", resume
     )):
         return invalid_selector("resume_session_id")
+    if type(answer_deltas) is not bool:
+        return invalid_selector("answer_deltas")
     if resume is not None and session != "persistent":
         return "invalid_request", _tables.RUN_VALIDATION_MESSAGES["retention_pair"]
     return None
@@ -143,12 +147,14 @@ def host_os() -> str:
 
 
 def preflight(request, *, eligible: Eligible = verified, os: str | None = None) -> None:
-    """Refuse excluded S/T requests before allocating an operation or reading specs."""
+    """Refuse excluded S/T/D requests before allocating an operation or reading specs."""
     from ._models import RunSettingError
     from ._wire import WireError, _deadline, _provider, _working_directory
 
-    features = tuple(name for name in FEATURES if getattr(request, name) is not None)
-    if not features:
+    features = tuple(name for name in FEATURES if (
+        request.answer_deltas is True if name == "answer_deltas" else getattr(request, name) is not None
+    ))
+    if not features and request.answer_deltas is False:
         return
     try:
         _provider(request.provider)
@@ -156,7 +162,7 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
         _deadline(request.deadline_seconds)
     except WireError as error:
         raise RunSettingError(error.code, error.message) from None
-    failed = selection(request.permissions, request.session, request.resume_session_id)
+    failed = selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas)
     if failed is None:
         mode = RunMode(request.provider, host_os() if os is None else os, request.permissions,
                        "resume" if request.resume_session_id is not None else request.session, features)

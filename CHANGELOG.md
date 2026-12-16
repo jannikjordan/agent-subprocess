@@ -4,6 +4,12 @@
 
 ### Added
 
+- Add `RunRequest.answer_deltas=False` and the `answer_deltas` wire feature.
+  Explicit live deltas currently raise `RunSettingError` for both providers:
+  Claude D has no live qualification yet; clean Codex exec supplies snapshots.
+  `ProviderInfo.feature_status()` includes D and combinations with schemas or reports.
+  Default Claude streaming keeps its native text deltas.
+
 - Add `ProviderInfo.feature_status()` and immutable `FeatureStatus` records
   for static structured-output and task-report eligibility by run mode.
   The projection uses the same rules as preflight without starting a process.
@@ -23,6 +29,18 @@
   `RunSettingError` before any CLI starts.
 
 ### Fixed
+
+- Move Linux writer claims to `<account-home>/.agent-subprocess/claims` so
+  persistent resume works with untouched 0775 `.local/state` ancestors.
+  The OS account database selects the home, ignoring `HOME` and XDG overrides.
+  Ownership, symlink, ancestry and ACL-mask checks remain enforced, with 0700
+  claim directories and empty 0600 files. Unsafe paths return `core_error`;
+  stop operations before repairing them. Upgrade or rollback from the old
+  layout (0.5.0 and 0.5.1) requires stopping all library operations for the
+  account, including fresh interactive sessions, and switching all callers
+  together. Empty locks need no transfer; native IDs and provider stores are
+  unchanged. NFS homes assume trusted administration and working `flock`,
+  without a cross-host guarantee.
 
 - Reject repeated recognized run fields before selector and mode validation,
   including a failed numeric decode followed by a valid replacement.

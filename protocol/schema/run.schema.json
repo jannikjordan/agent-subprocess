@@ -3,7 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/run.schema.json",
   "title": "run",
   "description": "SDK to core. Starts one provider run. The core validates the values and answers invalid settings with a failed result.",
-  "$comment": "x-run-mode-rules is the one ordered table of run-mode exclusions. Each SDK and the core evaluate it before any CLI launch; scripts/gen_protocol_tables.py generates their copies. Every matching rule contributes its reason in table order, a fallback rule only when no earlier rule matched. Per feature, label names it in a list, subject names it as the singular subject of a reason that names one feature, and keep and omit spell its remedy clauses. Static eligibility per route comes from protocol/run-evidence.json.",
+  "$comment": "x-run-mode-rules is the one ordered table of run-mode exclusions. Each SDK and the core evaluate it before any CLI launch; scripts/gen_protocol_tables.py generates their copies. Every matching rule contributes its reason in table order, a fallback rule only when no earlier rule matched. Per feature, label names it in a list, subject names it as the singular subject of a reason that names one feature, and keep and omit spell its remedy clauses. A future alternative names a build for a profile outside the current vocabulary; it never enables a route. Static eligibility per route comes from protocol/run-evidence.json.",
   "x-run-mode-rules": {
     "labels": {
       "provider": {"claude": "Claude", "codex": "Codex"},
@@ -15,11 +15,16 @@
       {"name": "output_schema", "label": "structured output (output_schema)", "subject": "structured output (output_schema)",
        "keep": "keep output_schema", "omit": "omit output_schema"},
       {"name": "reports", "label": "task reports (reports)", "subject": "task reporting (reports)",
-       "keep": "keep reports", "omit": "omit reports"}
+       "keep": "keep reports", "omit": "omit reports"},
+      {"name": "answer_deltas", "label": "live answer deltas (answer_deltas=True)", "subject": "live answer streaming (answer_deltas=True)",
+       "keep": "answer_deltas=True", "omit": "answer_deltas=False",
+       "future": {"codex": "Requires a Codex build and worker advertising run_user_cli_answer_deltas for user_cli and fresh ephemeral. Only after approving the workspace and CLI setup, use permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True)."}}
     ],
     "rules": [
       {"id": "combined", "when": {"min_features": 2}, "code": "unsupported_setting",
        "reason": "{provider} cannot combine {features} in one run."},
+      {"id": "codex_answer_deltas", "when": {"provider": ["codex"], "features": ["answer_deltas"]}, "code": "unsupported_setting",
+       "reason": "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"{permissions}\". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches."},
       {"id": "codex_reports_retention", "when": {"provider": ["codex"], "features": ["reports"], "retention": ["persistent", "resume"]}, "code": "unsupported_setting",
        "reason": "Codex task reports (reports) require fresh ephemeral exec instructions."},
       {"id": "workspace_read_os", "when": {"permissions": ["workspace_read"], "os": ["linux", "win32"]}, "code": "unsupported_setting",
@@ -35,13 +40,14 @@
     "selector_domains": {
       "permissions": "prompt_only or workspace_read",
       "session": "ephemeral or persistent",
-      "resume_session_id": "a lowercase UUID"
+      "resume_session_id": "a lowercase UUID",
+      "answer_deltas": "a boolean"
     },
     "remedy": {
       "fallback_permissions": "prompt_only",
       "retention": "ephemeral",
-      "settings": ["permissions=\"{permissions}\"", "session=\"ephemeral\"", "omit resume_session_id"],
-      "alternative": "For {feature}, use {settings}.",
+      "settings": ["permissions=\"{permissions}\"", "workspace_trusted=False", "session=\"ephemeral\"", "omit resume_session_id"],
+      "alternative": "For {feature}, use {settings}, omit approval_policy, omit approval_timeout_seconds.",
       "missing_build": "Requires a {provider} build and worker advertising {capability} for {permissions} and {retention}."
     }
   },
@@ -103,8 +109,13 @@
       "description": "Opt-in feature output_schema. A closed object schema in the common subset, limited to 16 KiB of compact UTF-8 JSON.",
       "type": "object"
     },
+    "answer_deltas": {
+      "description": "Opt-in feature answer_deltas. True requires verified native live answer deltas, independently of default streaming. False is omitted by SDKs.",
+      "type": "boolean",
+      "default": false
+    },
     "reports": {
-      "description": "Opt-in feature reports. 1 to 16 milestone types, each with 1 to 16 required fields. Names match ^[A-Za-z][A-Za-z0-9_]{0,63}$. A run carries output_schema or reports, not both.",
+      "description": "Opt-in feature reports. 1 to 16 milestone types, each with 1 to 16 required fields. Names match ^[A-Za-z][A-Za-z0-9_]{0,63}$. A run selects at most one of output_schema, reports and answer_deltas=True.",
       "type": "object",
       "additionalProperties": false,
       "required": ["reports"],

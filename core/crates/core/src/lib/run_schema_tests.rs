@@ -160,6 +160,7 @@ impl Fake {
             selector_failure: None,
             output_schema: schema.map(|text| RawValue::from_string(text.to_owned()).unwrap()),
             reports: None,
+            answer_deltas: false,
         }
     }
 

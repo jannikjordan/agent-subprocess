@@ -255,6 +255,27 @@ It removes the schema file after process settlement and before the
 terminal result. A forced core exit or refused cleanup can leave private
 residue. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode#create-structured-outputs-with-a-schema)
 
+## Answer deltas
+
+Explicit `answer_deltas=True` has no passing live evidence rows yet, including
+Claude. `ProviderInfo.feature_status()` reports it unavailable. Claude's
+default native streaming remains enabled. Clean Codex exec supplies complete
+snapshots. Every clean Codex D request is refused before CLI discovery,
+including help and account probes. No clean run uses App Server inference.
+
+A future Claude cell qualifies separately for `prompt_only` on macOS, Linux
+and Windows, or `workspace_read` on macOS, each with a fresh ephemeral run,
+a fresh persistent run and a persistent resume. Use an unpublished candidate
+with only the tested evidence row enabled and the calibrated observer in
+`sdks/python/tests/_report_timing.py`. Require public native text before
+forwarding completion of that same answer message, matching authoritative
+text, timely success and a separate cancel after a delta. Commentary alone,
+snapshots alone or missing causal observations leave the cell off. Equal
+clock samples do not prevent qualification when journal order proves
+delivery. Receipts record observed ordering only. A fixture barrier proves
+the observer independently and does not qualify a live provider.
+[Public contract](session-contract.md#answer-deltas)
+
 ## Task reports
 
 On December 15, 2026, fresh ephemeral `prompt_only` Codex runs passed
@@ -273,6 +294,16 @@ completion. Codex must also complete an intermediate message with a
 different item ID first. The candidate build carries the cell's row in
 the static evidence table. The debug fixture bypass
 (`AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI`) never counts as live evidence.
+
+The observer and public iterator share one run's sequence journal, protected
+by a cross-process lock. The proxy records completion before forwarding its
+native line. At public delivery call `_report_timing.record_delivery(log)`.
+Pass those observations and `read_completions(log)` to `verdict`. For deltas,
+retain the associated native message ordinal and call `delta_verdict`. Use `precedes` for order
+checks. Diagnostic clock samples can tie, including across processes.
+Deadlines still bound timeliness. Raw timestamp-only evidence or observations
+from different runs give an inconclusive verdict and cannot qualify a cell.
+The legacy `read_log` clock samples remain available for diagnostic displays.
 
 Claude Code receives the instruction through `--append-system-prompt` and
 keeps `--system-prompt-snapshot off` on persistent launches. Codex exec
@@ -462,7 +493,7 @@ The Corduno reference app has separate runtime evidence for older versions.
 
 ### Static run feature checks
 
-Use `ProviderInfo.feature_status()` for S/T eligibility by permission profile,
+Use `ProviderInfo.feature_status()` for S/T/D eligibility by permission profile,
 session mode and resume selection. It shares the preflight rules and performs
 no CLI probes. A positive result still defers installation, help, account,
 workspace and runtime checks to launch. Codex reports also defer the

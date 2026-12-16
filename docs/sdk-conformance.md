@@ -10,7 +10,7 @@ triggers, size limits, API differences and prompt files.
 
 - The [case schema](../protocol/schema/conformance-case.schema.json)
   allows `session`, `interactive`, `interactive_ephemeral`, `output_schema`,
-  `reports`, and the test-only interactive features
+  `reports`, `answer_deltas`, and the test-only interactive features
   below in `requires`. The 0.5.1 core advertises
   `interactive_permission_modes` in `hello.features`. The case schema
   excludes it from `requires`.
@@ -41,6 +41,21 @@ triggers, size limits, API differences and prompt files.
 - A missing feature defers only the obligations it gates for the case's
   scope and operation: the runner still checks every other member of the
   case and refuses one it cannot exercise.
+
+The `answer_deltas` bit covers a true run selector. Cases that request it
+declare `requires: ["answer_deltas"]`, including clean refusals. False is
+omitted by SDKs and needs no feature. The fake-core transport cases prove
+negotiation without enabling production evidence. Exact error fixtures use
+`expect.result.error.message`; both runners compare the whole string,
+including punctuation. Claude D's fake route uses the existing confined debug
+fixture hook, the producer barrier and calibrated timing observer. The
+production evidence table has no D rows.
+
+Observer calibration uses one locked sequence journal for native forwarding
+and public delivery. It runs with fine clock samples, 15.6 ms ticks and a
+constant tick, so causal ordering never depends on clock resolution.
+Cross-process contention must retain one unique sequence. Clock samples
+remain diagnostic; the run deadline bounds timeliness.
 
 The `reports` bit covers the `report` event and its request field. Cases
 that request it declare `requires: ["reports"]`, including refusals, and

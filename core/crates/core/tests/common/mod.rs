@@ -85,33 +85,72 @@ pub fn canonical(path: &Path) -> PathBuf {
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+/// Claim directory under the selected namespace base, including confinement.
+pub fn claim_directory(base: &Path) -> PathBuf {
+    let private = if cfg!(target_os = "linux") {
+        ".agent-subprocess"
+    } else {
+        "agent-subprocess"
+    };
+    base.join(private).join("claims")
+}
+
 /// A fresh private directory, removed on drop.
 pub struct TempDir {
     pub path: PathBuf,
 }
 
 impl TempDir {
+    /// Create one in the first usable base without `.codex` ancestors.
     pub fn new(label: &str) -> Self {
+        let name = Self::unique_name(label);
+        workspace::bases()
+            .find_map(|base| Self::create(&base.join(&name)).ok())
+            .expect("a writable temporary directory without .codex ancestors")
+    }
+
+    /// Create a private temporary directory under a caller-selected safe base.
+    pub fn new_in(base: &Path, label: &str) -> Self {
+        Self::create(&base.join(Self::unique_name(label))).expect("create test directory")
+    }
+
+    fn unique_name(label: &str) -> String {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let name = format!(
+        format!(
             "core-test-{label}-{}-{serial}-{nanos:x}",
             std::process::id()
-        );
-        let path = workspace::bases()
-            .find_map(|base| {
-                let path = base.join(&name);
-                agent_subprocess_core::platform::create_private_directory(&path)
-                    .ok()
-                    .map(|()| canonical(&path))
-            })
-            .expect("a writable temporary directory without .codex ancestors");
-        Self { path }
+        )
     }
+
+    fn create(path: &Path) -> std::io::Result<Self> {
+        agent_subprocess_core::platform::create_private_directory(path)?;
+        // Own cleanup before canonicalization or any later setup can panic.
+        let mut directory = Self {
+            path: path.to_path_buf(),
+        };
+        directory.path = canonical(&directory.path);
+        Ok(directory)
+    }
+}
+
+#[test]
+fn temporary_directory_is_removed_when_setup_panics() {
+    let parent = TempDir::new("panic-parent");
+    let mut created = PathBuf::new();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let directory = TempDir::new_in(&parent.path, "panic-child");
+        created = directory.path.clone();
+        fs::write(directory.path.join("partial-setup"), []).unwrap();
+        panic!("synthetic setup failure");
+    }));
+    assert!(failure.is_err());
+    assert!(!created.as_os_str().is_empty());
+    assert!(!created.exists());
 }
 
 impl Drop for TempDir {

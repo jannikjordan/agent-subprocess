@@ -93,6 +93,11 @@ run members.
   opt-in. The core omits it when the entry has no verified features.
   Requests without opt-in fields see the same statuses, codes, events,
   result fields and provider arguments as before.
+- `answer_deltas=true` requires the `answer_deltas` hello bit. SDKs omit false;
+  the core treats an explicit false as absent and rejects non-booleans.
+  This bit adds a run selector, with no new event kind. Default Claude
+  `answer_delta` events remain valid without it. Wire support does not
+  establish a verified provider route. [Delta contract](session-contract.md#answer-deltas)
 - The interactive session is opt-in as a whole (feature `interactive`):
   the `open_session` frame, the commands, `session_event`, the session
   result of `finished`, the codes `turn_active`,
@@ -266,9 +271,9 @@ A malformed or unsolicited structured result from the core gives
 The SDK may send `reports` after a hello that lists that feature. It
 declares 1-16 milestone types, each with 1-16 required fields typed
 `string`, `number`, `integer` or `boolean`. Names match
-`[A-Za-z][A-Za-z0-9_]{0,63}`. A run carries `output_schema` or `reports`,
-never both: the pair is `unsupported_setting` before either payload is
-read. Codex reports need a fresh ephemeral run. Then the core checks
+`[A-Za-z][A-Za-z0-9_]{0,63}`. A run selects at most one of `output_schema`,
+`reports` and `answer_deltas=true`. Any combination is `unsupported_setting`
+before either payload is read. Codex reports need a fresh ephemeral run. Then the core checks
 the route's live evidence and returns `unsupported_setting` with the
 remedy before validating the spec, the workspace or the CLI. On an
 eligible route an invalid spec is `invalid_request`, and a CLI whose
@@ -311,7 +316,7 @@ resolve to the same store compete for the same claim.
 
 Empty lock files stay in the OS account's claim directory. That directory
 is `Library/Application Support/agent-subprocess/claims` under the account
-home on macOS, `.local/state/agent-subprocess/claims` under the account
+home on macOS, `.agent-subprocess/claims` under the account
 home on Linux, and `agent-subprocess\claims` under the Windows Local AppData
 known folder. The core takes an exclusive, non-blocking OS lock on the
 file. POSIX claim directories and files use modes 0700 and 0600. The core
@@ -325,6 +330,27 @@ an owner-only lock file DACL. The default Windows system directories may
 grant permission to add a subdirectory, which does not permit replacing
 a verified child. A store resolution or writer
 claim setup failure returns `core_error`.
+
+On Linux, the account home comes from the OS user database, ignoring `HOME`
+and XDG overrides. Ancestry is verified from `/`: directories must belong to
+root or the account and must not allow group/world writes, including the
+POSIX ACL mask. Both `.agent-subprocess` and `claims` must be account-owned
+0700 directories; empty lock files must be account-owned 0600 regular files.
+Existing directories are never chmodded. A group-writable home or ancestor
+still fails. For `core_error`, stop library operations, then have the account
+owner or administrator repair ownership, permissions or symlinks. Do not
+remove or replace lock files while any library operation may be active.
+
+Linux upgrade and rollback across this location change require stopping all
+library operations for the account, including fresh interactive sessions,
+and switching all callers together. Versions 0.5.0 and 0.5.1 use the old
+`.local/state/agent-subprocess/claims` location. The core does not inspect,
+copy, rename or delete legacy locks. Empty files need no transfer; provider
+stores and native session IDs are unchanged, so previous sessions can resume.
+Concurrent old and new cores do not coordinate. A rolling upgrade is unsupported.
+NFS homes assume trusted administration and working OS file locking (`flock`);
+there is no cross-host coordination guarantee.
+
 Claims coordinate library processes running as the same OS user. Native
 CLI writers and writers under other OS accounts are outside this lock.
 
