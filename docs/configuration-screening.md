@@ -80,11 +80,11 @@ is enough, including false or empty values. Nonempty `profile`/`profiles`, inclu
 and alternate loader selectors refuse without following them or enumerating home.
 Model and effort defaults are allowed when compatible with the caller's explicit
 selection; conflicting or non-string values refuse. Unused model aliases are
-allowed when an explicit or ordinary default model selects a different name.
-Aliases affecting that selected name refuse because native model/tier resolution
-is unqualified. Nonempty alias maps without an
-effective model, and malformed alias maps, also refuse. Errors use fixed key labels
-and remedies, never the source text or parser diagnostic.
+allowed only when the caller explicitly selects a model absent from every alias
+map. Source-local defaults cannot establish this because another layer can replace
+them. Aliases affecting the caller's selection, nonempty maps without an explicit
+caller model, and malformed maps refuse because model/tier resolution is unqualified.
+Errors use fixed key labels and remedies, never the source text or parser diagnostic.
 
 The Rust `toml` parser uses only `std` and `parse`, without serde. Before parsing,
 a bounded lexical pass charges tokens and punctuation against 16,384 entries and

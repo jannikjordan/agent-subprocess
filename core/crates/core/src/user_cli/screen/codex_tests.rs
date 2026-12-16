@@ -414,7 +414,6 @@ fn settings_with_model(text: &str, model: Option<&str>) -> Result<()> {
 fn aliases_allow_unused_entries() {
     settings_with_model("model_aliases={unused='other'}", Some("synthetic")).unwrap();
     settings_with_model("model_alias={unused={model='other'}}", Some("synthetic")).unwrap();
-    settings_with_model("model='synthetic'\nmodel_aliases={unused='other'}", None).unwrap();
 }
 
 #[test]
@@ -422,6 +421,7 @@ fn aliases_refuse_unresolved_selection() {
     for (text, model) in [
         ("model_aliases={synthetic={}}", Some("synthetic")),
         ("model_aliases={unused='other'}", None),
+        ("model='synthetic'\nmodel_aliases={unused='other'}", None),
     ] {
         assert_eq!(
             settings_with_model(text, model).unwrap_err(),
@@ -440,5 +440,75 @@ fn aliases_refuse_conflicting_selection() {
             settings_with_model(text, model).unwrap_err(),
             risky(Provider::Codex, Source::User, "model_aliases")
         );
+    }
+}
+
+async fn cross_source_alias_case(reverse: bool, explicit: bool) {
+    let f = Fixture::new();
+    let system = f.home.join("system");
+    let paths = [
+        system.join("config.toml"),
+        f.home.join(".codex/config.toml"),
+    ];
+    let alias_layer = usize::from(reverse);
+    f.write(
+        &paths[alias_layer],
+        "model='canonical'\nmodel_aliases={selected='other'}",
+    );
+    f.write(
+        &paths[1 - alias_layer],
+        if explicit {
+            "model='canonical'"
+        } else {
+            "model='selected'"
+        },
+    );
+    let argv = f.fake();
+    let result = codex::discover(
+        &f.cwd,
+        &f.home,
+        &system,
+        f.env.clone(),
+        Selection {
+            model: explicit.then_some("canonical"),
+            effort: None,
+        },
+        deadline(),
+    );
+    if explicit {
+        f.run(&argv, &result.unwrap()).await.unwrap();
+        assert!(f.temp.path().join("observations.jsonl").exists());
+    } else {
+        let error = match result {
+            Err(error) => error,
+            Ok(screen) => {
+                f.run(&argv, &screen).await.unwrap();
+                panic!("cross-source alias admitted");
+            }
+        };
+        let source = if reverse {
+            Source::User
+        } else {
+            Source::System
+        };
+        assert_eq!(error, risky(Provider::Codex, source, "model_aliases"));
+        assert!(!f.temp.path().join("observations.jsonl").exists());
+    }
+}
+
+#[tokio::test]
+async fn cross_source_alias_system_map_user_selection_refuses_before_child() {
+    cross_source_alias_case(false, false).await;
+}
+
+#[tokio::test]
+async fn cross_source_alias_user_map_system_selection_refuses_before_child() {
+    cross_source_alias_case(true, false).await;
+}
+
+#[tokio::test]
+async fn cross_source_alias_explicit_canonical_selection_passes() {
+    for reverse in [false, true] {
+        cross_source_alias_case(reverse, true).await;
     }
 }

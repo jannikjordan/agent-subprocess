@@ -261,11 +261,9 @@ pub(crate) fn settings(bytes: &[u8], source: Source, selection: Selection<'_>) -
             }
         }
     }
-    // Unused aliases cannot change an explicit canonical selection. Without a
-    // selected model, or when that model has an alias, native resolution is unqualified.
-    let selected = selection
-        .model
-        .or_else(|| get(table, "model").and_then(DeValue::as_str));
+    // A source-local default can be replaced by another layer. Only an explicit
+    // caller selection can establish that every screened alias map leaves it unused.
+    let selected = selection.model;
     for key in ["model_aliases", "model_alias"] {
         if let Some(value) = get(table, key) {
             let affects_selection = match value.as_table() {
