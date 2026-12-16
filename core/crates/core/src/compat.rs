@@ -190,7 +190,23 @@ pub(crate) fn ephemeral_minimum(provider: Provider) -> String {
 
 /// Report only parsed stable versions; other banners stay private.
 fn ephemeral_version_failure(provider: Provider, output: &[u8]) -> Option<Failure> {
-    let minimum = minimum_ephemeral_version(provider);
+    version_failure(
+        provider,
+        output,
+        minimum_ephemeral_version(provider),
+        "ephemeral interactive session",
+    )
+}
+
+/// The first Codex release whose configured App Server launch was qualified.
+pub(crate) const CODEX_CONFIGURED_MINIMUM: [u32; 3] = [0, 178, 0];
+
+fn version_failure(
+    provider: Provider,
+    output: &[u8],
+    minimum: [u32; 3],
+    feature: &str,
+) -> Option<Failure> {
     if !meets_ephemeral_minimum(provider, output, minimum) {
         let [major, minor, patch] = minimum;
         let label = match provider {
@@ -209,7 +225,7 @@ fn ephemeral_version_failure(provider: Provider, output: &[u8]) -> Option<Failur
         return Some(Failure::new(
             "unsupported_setting",
             format!(
-                "{label} ephemeral interactive session requires {label} CLI {major}.{minor}.{patch} or newer. {version_status} Upgrade the CLI or select a compatible installation with Client(executables=...)."
+                "{label} {feature} requires {label} CLI {major}.{minor}.{patch} or newer. {version_status} Upgrade the CLI or select a compatible installation with Client(executables=...)."
             ),
         ));
     }
@@ -373,6 +389,16 @@ impl<'a> Installation<'a> {
     pub(crate) async fn require_ephemeral_session_version(&self) -> Result<()> {
         let output = self.probe_version().await?;
         if let Some(failure) = ephemeral_version_failure(self.provider, &output) {
+            return Err(failure.into());
+        }
+        Ok(())
+    }
+
+    /// Require a stable installed version at or above a qualified floor.
+    #[cfg(test)]
+    pub(crate) async fn require_version(&self, minimum: [u32; 3], feature: &str) -> Result<()> {
+        let output = self.probe_version().await?;
+        if let Some(failure) = version_failure(self.provider, &output, minimum, feature) {
             return Err(failure.into());
         }
         Ok(())

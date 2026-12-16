@@ -1,5 +1,5 @@
 use super::{
-    AttestationRefusal, PermissionMode, SETTINGS_UPDATED, ThreadSettings, approvals,
+    AttestationRefusal, PermissionMode, SETTINGS_UPDATED, ThreadSettings, answer, approvals,
     attest_requirements, events, launch, matches_cwd, reviews, rpc, trust,
 };
 use crate::claims::Store;
@@ -27,6 +27,8 @@ pub(super) struct AppServer {
     argv: Vec<OsString>,
     environment: Vec<(OsString, OsString)>,
     store: Store,
+    /// A configured one-turn run: ordinary sources, existing trust and stricter attestation.
+    configured: bool,
 }
 
 pub(crate) async fn prepare(
@@ -34,7 +36,29 @@ pub(crate) async fn prepare(
     stop: &Stop,
     startup: Instant,
 ) -> std::result::Result<impl Adapter + use<>, Failure> {
-    let launch = launch();
+    prepare_with(request, stop, startup, launch(), false).await
+}
+
+/// Prepare the configured route after ordinary-source screening.
+#[cfg(test)]
+pub(crate) async fn prepare_configured(
+    request: &OpenSession,
+    stop: &Stop,
+    startup: Instant,
+) -> std::result::Result<impl Adapter + use<>, Failure> {
+    if !request.ephemeral || request.resume.is_some() || request.trust_workspace {
+        return Err(Failure::invalid_frame());
+    }
+    prepare_with(request, stop, startup, super::configured_launch(), true).await
+}
+
+async fn prepare_with(
+    request: &OpenSession,
+    stop: &Stop,
+    startup: Instant,
+    launch: crate::providers::Launch,
+    configured: bool,
+) -> std::result::Result<AppServer, Failure> {
     let platform = check_platform()?;
     let executable = request.executable.as_deref();
     check_executable(executable)?;
@@ -55,6 +79,13 @@ pub(crate) async fn prepare(
     if request.ephemeral {
         installation
             .require_ephemeral_session_version()
+            .await
+            .map_err(Error::into_failure)?;
+    }
+    #[cfg(test)]
+    if configured {
+        installation
+            .require_version(crate::compat::CODEX_CONFIGURED_MINIMUM, CONFIGURED_FEATURE)
             .await
             .map_err(Error::into_failure)?;
     }
@@ -83,8 +114,11 @@ pub(crate) async fn prepare(
         argv: process::command(&installation.argv, launch.argv()),
         environment,
         store,
+        configured,
     })
 }
+
+const CONFIGURED_FEATURE: &str = "user configuration (permissions=\"user_cli\")";
 
 struct NativeSession {
     cwd: PathBuf,
@@ -95,6 +129,9 @@ struct NativeSession {
     resume: Option<String>,
     title: Option<String>,
     ephemeral: bool,
+    /// Screened ordinary sources, rechecked immediately before the App Server spawn.
+    #[cfg(test)]
+    screen: Option<Arc<crate::user_cli::screen::Screen>>,
 }
 
 enum Next {
@@ -130,6 +167,12 @@ impl Adapter for AppServer {
             resume: request.resume.clone(),
             title: request.title.clone(),
             ephemeral: request.ephemeral,
+            // The transport task leaves the operation's task-local scope.
+            #[cfg(test)]
+            screen: self
+                .configured
+                .then(crate::session::one_turn::screened)
+                .flatten(),
         };
         transport::worker(
             events,
@@ -168,6 +211,12 @@ impl AppServer {
             env.retain(|(key, _)| key != "CODEX_HOME");
             if let Some(home) = self.store.bound_path() {
                 env.push(("CODEX_HOME".into(), super::config_path(home)?.into()));
+            }
+            #[cfg(test)]
+            if let Some(screen) = &request.screen {
+                screen
+                    .check_async(self.environment.iter().cloned().collect())
+                    .await?;
             }
             let spec = Spec {
                 argv: self.argv.clone(),
@@ -242,6 +291,7 @@ struct Connection<'a> {
     rename: Option<Rename>,
     command_scope_visible: bool,
     expired_probe: Option<RequestId>,
+    configured: bool,
 }
 
 struct Rename {
@@ -259,8 +309,12 @@ impl<'a> Connection<'a> {
         events: &'a Arc<ProviderEvents>,
         startup: Instant,
     ) -> Result<Self> {
-        let mode = PermissionMode::parse(&request.mode)?;
-        let settings = ThreadSettings::new(&request.cwd, mode, request.resume.as_deref())?;
+        let settings = if server.configured {
+            ThreadSettings::configured(&request.cwd)?
+        } else {
+            let mode = PermissionMode::parse(&request.mode)?;
+            ThreadSettings::new(&request.cwd, mode, request.resume.as_deref())?
+        };
         let reader = rpc::Reader::new(BufReader::new(stdout));
         let writer = rpc::Writer::new(stdin);
         let mut unsupported = Vec::new();
@@ -296,9 +350,22 @@ impl<'a> Connection<'a> {
             rename: None,
             command_scope_visible: false,
             expired_probe: None,
+            configured: server.configured,
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
+        }
+        if server.configured {
+            // Same-process proof: this connection, not the scratch probe, opens the thread.
+            let account = connection
+                .call(
+                    "account/read",
+                    json!({"refreshToken": false}),
+                    startup,
+                    None,
+                )
+                .await?;
+            crate::auth::codex_account_plan(account.as_object().ok_or_else(unexpected_response)?)?;
         }
         Self::verify_store(
             &connection.home,
@@ -312,6 +379,13 @@ impl<'a> Connection<'a> {
             .await?;
         attest_requirements(&requirements).map_err(AttestationRefusal::failure)?;
         let command_requirements_allow = command_requirements_allow(&requirements);
+        if server.configured && !command_requirements_allow {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Codex requirements enable approval scopes that configured runs cannot verify.",
+            )
+            .into());
+        }
         let sqlite_home = connection.check_trust(request, server, startup).await?;
         let launch_home = server
             .store
@@ -398,6 +472,17 @@ impl<'a> Connection<'a> {
         if effective.model.as_deref().is_none_or(str::is_empty) {
             return Err(Failure::protocol("Codex returned an invalid effective model.").into());
         }
+        if server.configured
+            && request.selection.model.is_some()
+            && request.selection.model != effective.model
+        {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Codex reported a different effective model.",
+            )
+            .with_reason("model_mismatch")
+            .into());
+        }
         if request.ephemeral
             && request.selection.effort.is_some()
             && request.selection.effort != effective.effort
@@ -421,6 +506,16 @@ impl<'a> Connection<'a> {
         connection.title = string_value(&opened["thread"]["name"]);
         let experimental = connection.probe_experimental_transport(startup).await?;
         connection.command_scope_visible = command_requirements_allow && experimental;
+        if server.configured && !experimental {
+            let [major, minor, patch] = crate::compat::CODEX_CONFIGURED_MINIMUM;
+            return Err(Failure::new(
+                "unsupported_setting",
+                format!(
+                    "Codex {CONFIGURED_FEATURE} requires experimentalApi on app-server. Use a compatible Codex CLI {major}.{minor}.{patch} or newer.",
+                ),
+            )
+            .into());
+        }
         if request.resume.is_some() || environments.is_null() {
             connection
                 .attest_loaded_thread(&request.cwd, startup)
@@ -505,8 +600,12 @@ impl<'a> Connection<'a> {
         })
         .await?;
         decision.authorize(request.trust_workspace).map_err(|_| {
-            Failure::new("unsupported_setting", "Codex workspace trust is required.")
-                .with_reason("workspace_untrusted")
+            let message = if self.configured {
+                "Codex user configuration requires an already trusted workspace. Review workspace trust in Codex before requesting permissions=\"user_cli\"."
+            } else {
+                "Codex workspace trust is required."
+            };
+            Failure::new("unsupported_setting", message).with_reason("workspace_untrusted")
         })?;
         Ok(sqlite_home)
     }
@@ -735,10 +834,14 @@ impl<'a> Connection<'a> {
                             }
                         };
                         if send {
-                            let (start, revoked) = self.writer.turn_start(json!({
+                            let mut params = json!({
                                 "threadId": self.thread,
                                 "input": [{"type":"text", "text":text}],
-                            }), Arc::clone(self.events), id).map_err(write_failure)?;
+                            });
+                            if self.configured {
+                                params["serviceTier"] = Value::Null;
+                            }
+                            let (start, revoked) = self.writer.turn_start(params, Arc::clone(self.events), id).map_err(write_failure)?;
                             turn = Some(Turn {
                                 id, start: Some(start), start_by: Some(Instant::now() + CONTROL_TIMEOUT),
                                 revoked: Some(revoked),
@@ -963,19 +1066,28 @@ impl<'a> Connection<'a> {
         method: &str,
         params: Value,
     ) -> Result<()> {
+        if self.configured
+            && turn.answer.is_none()
+            && let Some(native) = turn.native.as_deref()
+        {
+            turn.answer = Some(answer::Answer::new(&self.thread, native, false)?);
+        }
         if method == "turn/completed" {
-            if turn.native.as_deref() == Some(turn_id(&params)?) && !turn.ended() {
-                turn.outcome = Some(match params["turn"]["status"].as_str() {
-                    Some("completed") => "completed",
-                    Some("interrupted") => "interrupted",
-                    Some("failed") => "failed",
-                    _ => {
-                        return Err(
-                            Failure::protocol("Codex returned an invalid turn outcome.").into()
-                        );
-                    }
-                });
+            if turn.native.as_deref() != Some(turn_id(&params)?) {
+                return Ok(());
+            }
+            let outcome = turn_outcome(&params)?;
+            if !turn.ended() {
+                turn.outcome = Some(outcome);
                 self.events.stop_grants(turn.id);
+                if let Some(answer) = turn.answer.as_ref().filter(|_| outcome == "completed") {
+                    answer.complete(turn.id, self.events).await?;
+                }
+            } else if self.configured && turn.outcome != Some(outcome) {
+                // An interrupted turn stays live until acknowledged; its outcome is fixed.
+                return Err(
+                    Failure::protocol("Codex reported conflicting turn completions.").into(),
+                );
             }
         } else if !self.drifted() && turn.matches(&params) && !turn.ended() {
             if self.settings.mode == PermissionMode::AutoReview
@@ -987,6 +1099,13 @@ impl<'a> Connection<'a> {
                 {
                     self.events.send(event).await?;
                 }
+                return Ok(());
+            }
+            if let Some(answer) = turn.answer.as_mut()
+                && answer
+                    .notification(turn.id, method, &params, self.events)
+                    .await?
+            {
                 return Ok(());
             }
             self.patch_notification(turn, method, &params).await?;
@@ -1034,8 +1153,11 @@ impl<'a> Connection<'a> {
                 .await?;
             return Ok(());
         }
-        let Some(kind) = kind else {
-            return self.refuse_request(&id, method, None, Some(turn)).await;
+        let Some(kind) = kind.filter(|kind| {
+            // Configured runs forward only command and file approvals.
+            !self.configured || matches!(kind, Kind::Command | Kind::File)
+        }) else {
+            return self.refuse_request(&id, method, kind, Some(turn)).await;
         };
         if kind == Kind::Command && params.get("kind").is_some_and(|kind| kind != "command") {
             self.writer
@@ -1184,6 +1306,7 @@ struct Turn {
     patches: approvals::Patches,
     events: events::TurnEvents,
     reviews: reviews::Reviews,
+    answer: Option<answer::Answer>,
     early: Vec<Message>,
     early_bytes: usize,
 }
@@ -1248,6 +1371,15 @@ fn turn_id(value: &Value) -> Result<&str> {
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 128)
         .ok_or_else(|| Failure::protocol("Codex returned an invalid turn ID.").into())
+}
+
+fn turn_outcome(params: &Value) -> Result<&'static str> {
+    match params["turn"]["status"].as_str() {
+        Some("completed") => Ok("completed"),
+        Some("interrupted") => Ok("interrupted"),
+        Some("failed") => Ok("failed"),
+        _ => Err(Failure::protocol("Codex returned an invalid turn outcome.").into()),
+    }
 }
 
 fn string_value(value: &Value) -> Value {

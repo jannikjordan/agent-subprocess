@@ -691,8 +691,28 @@ cover Claude settings. They do not qualify or enable configured runs.
 
 The U1 one-turn lifecycle is available only through typed Rust test fixtures.
 It reuses the session driver for approvals, interruption and drain, screens
-Claude settings before adapter preparation, and checks configuration stability
-until cleanup completes. Codex remains refused at the screening seam pending
-S1-X. No provider, feature bit or evidence cell is enabled by these fixtures.
-Provider startup and account attestation still belong to the configured adapter
-work, followed by separate public activation and qualification.
+Claude and Codex settings before adapter preparation, and checks configuration
+stability until cleanup completes. No provider, feature bit or evidence cell is
+enabled by these fixtures. Claude startup and account attestation still belong to
+its configured adapter work, followed by separate public activation and
+qualification for each provider.
+
+The Codex configured adapter is reachable only through these fixtures. It requires
+Codex CLI 0.178.0 or newer and launches `app-server --listen stdio://
+--strict-config` with the stage-A qualified `-c` pins (routing, telemetry, remote
+control, model discovery, fast modes and both permission-request features off),
+without `--profile`. Screening is rechecked immediately before the App Server
+starts. On one connection it requires the experimental API, a subscription
+account from `account/read`, requirements that leave approval scopes visible,
+existing native trust (read before and after the thread opens) and the shared
+store and SQLite containment. The guarded `thread/start` omits cwd and asks for
+an ephemeral read-only thread with on-request user review and a cleared service
+tier. The reply must report the canonical cwd and roots, exactly `readOnly` with
+`networkAccess=false`, no permission profile, provider `openai`, no service tier,
+the requested model and effort, well-formed instruction sources, an ephemeral
+thread with a null path and one local environment. Any failure ends the run
+before the prompt. The single turn forwards only command and file approvals with
+turn-only choices; questions, permission requests, elicitations and unknown
+requests are refused natively. The answer is the one final assistant item of the
+acknowledged turn under the same rule as exec, published once after a successful
+`turn/completed`. Native deltas stay off for ordinary configured runs.

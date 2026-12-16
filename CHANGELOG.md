@@ -11,6 +11,11 @@
 - Implement automatic one-use approval replies with independent SDK and core
   action checks, native scope filtering and a frozen-policy check at native write.
   Policy receipts use the existing bounded dispatcher without requiring an iterator.
+- Add the private Codex configured App Server adapter behind the one-turn test
+  fixtures: screened startup with a 0.178.0 floor, same-connection account,
+  requirement and trust checks, strict thread attestation before the prompt,
+  command and file approvals only, and the shared final-item rule. Configured
+  runs remain disabled.
 - Add private Codex ordinary-source screening fixtures with bounded TOML,
   cross-platform source discovery and shared stability checks. Configured runs
   remain disabled.

@@ -488,3 +488,18 @@ session tests cover approval receipt ordering, expiry, stale grants and blocked
 writes. Provider adapters must repeat their own startup and control scripts
 before qualification. Full stage-B checks through a long-lived Python client,
 provider startup attestations and stage-C account checks remain pending.
+
+The Codex configured adapter runs through the same fixtures with the scripted
+App Server in `session/one_turn/tests/codex.rs`. Expected argv, RPC requests and
+refusal messages are written as literals. Cases cover screening before any CLI
+invocation, the recheck before the App Server spawn, the version floor and
+`--strict-config` declaration, each startup attestation field (mutated, omitted,
+null or duplicated) with zero turns, account and requirements refusals, the
+experimental API requirement, undecided, untrusted and changed trust, early
+settings drift, the final-item rule (commentary, replays, two unphased answers,
+corrections, other turns and threads), turn outcomes and a missing completion,
+refused questions, permission requests, elicitations and unknown or early
+requests, a forwarded command approval with a manual reply, denial of a pending
+approval at turn end, drift interruption and store release for a following run.
+`providers/codex_app_server/answer.rs` unit tests cover the delta projection a
+later configured answer-delta activation would use.
