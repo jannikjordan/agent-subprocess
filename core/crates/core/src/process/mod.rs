@@ -867,9 +867,21 @@ async fn drain_after_exit(
     for force in [false, true] {
         tree.stop(force).await;
         progress.mark();
-        if let Some(output) =
-            drain_until_idle(pipes.as_mut(), progress, grace, stop, deadline).await?
-        {
+        let drain = drain_until_idle(pipes.as_mut(), progress, grace, stop, deadline);
+        let output = if !progress.pending_is_empty {
+            drain_with_stop_retries(drain, async {
+                loop {
+                    tokio::time::sleep(GRACE).await;
+                    // A failed termination must not leave a contained writer alive
+                    // for the whole deadline. Confirmation also runs the blind-job sweep.
+                    let _ = tree.kill_and_confirm().await;
+                }
+            })
+            .await?
+        } else {
+            drain.await?
+        };
+        if let Some(output) = output {
             #[cfg(debug_assertions)]
             if output == Output::CutOff && test_grace.is_some() {
                 eprintln!("{}", hooks::DRAIN_DEADLINE_MARKER);
@@ -883,6 +895,18 @@ async fn drain_after_exit(
     } else {
         Output::LeftOpen
     })
+}
+
+/// Retry tree cleanup without mistaking a pending completion for an empty pipe.
+async fn drain_with_stop_retries<T>(
+    drain: impl Future<Output = Result<T>>,
+    retries: impl Future<Output = std::convert::Infallible>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        result = drain => result,
+        never = retries => match never {},
+    }
 }
 
 /// Give quiet inherited pipes a bounded idle window without dropping buffered output.
@@ -1156,6 +1180,55 @@ mod tests {
                 assert_eq!(Instant::now(), deadline);
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_stop_is_retried_while_completion_reads_wait_for_eof() {
+        use super::{
+            GRACE, ObservedRead, Output, ReadProgress, drain_until_idle, drain_with_stop_retries,
+            read_records,
+        };
+        let (writer, reader) = tokio::io::duplex(16);
+        let mut writer = Some(writer);
+        let progress = ReadProgress::with_pending_is_empty(false);
+        progress
+            .draining
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        progress.observed(1, false, true);
+        let (_handle, stop) = stop_channel();
+        let start = Instant::now();
+        let mut records = |_: &[u8]| Ok(Reply::Nothing);
+        let read = read_records(
+            Some(ObservedRead {
+                inner: reader,
+                progress: &progress,
+                index: 0,
+            }),
+            &mut records,
+            None,
+            true,
+            start + GRACE * 8,
+            Some(&progress),
+        );
+        tokio::pin!(read);
+        let mut attempts = 0;
+        let result = drain_with_stop_retries(
+            drain_until_idle(read, &progress, GRACE, &stop, start + GRACE * 8),
+            async {
+                loop {
+                    tokio::time::sleep(GRACE).await;
+                    attempts += 1;
+                    if attempts == 3 {
+                        drop(writer.take());
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Some(Output::Complete));
+        assert_eq!(attempts, 3);
+        assert_eq!(Instant::now() - start, GRACE * 3);
     }
 
     #[tokio::test(start_paused = true)]
