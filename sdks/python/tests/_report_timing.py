@@ -101,6 +101,9 @@ class Messages:
     def completion(self, record: dict) -> int | None:
         """The ordinal this record completes for the first time, if any."""
         ordinal = None
+        method, params = record.get("method"), record.get("params") or {}
+        if method == "item/completed" and (params.get("item") or {}).get("type") == "agentMessage":
+            ordinal = self._ordinal("app:" + str((params.get("threadId"), params.get("turnId"), params["item"].get("id"))))
         kind = record.get("type")
         if kind == "item.completed" and (record.get("item") or {}).get("type") == "agent_message":
             ordinal = self._ordinal("codex:" + str(record["item"].get("id")))
@@ -122,6 +125,10 @@ class Messages:
 
     def delta(self, record: dict) -> int | None:
         """The primary message ordinal of a native text delta, when associated."""
+        params = record.get("params") or {}
+        if record.get("method") == "item/agentMessage/delta" and isinstance(params.get("delta"), str) and params["delta"]:
+            ordinal = self._ordinal("app:" + str((params.get("threadId"), params.get("turnId"), params.get("itemId"))))
+            return ordinal if ordinal not in self._completed else None
         event = record.get("event") or {}
         if (record.get("type") == "stream_event" and record.get("parent_tool_use_id") is None
                 and event.get("type") == "content_block_delta"

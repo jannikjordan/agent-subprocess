@@ -14,6 +14,8 @@ _PROTECTED = {"command_result", "turn_finished"}
 
 def _droppable(event: _Event) -> bool:
     kind = event["kind"]
+    if event.get("type") == "event":
+        return False
     return (kind, None) in DROPPABLE or (kind, event["data"].get("status")) in DROPPABLE
 
 

@@ -27,6 +27,7 @@ tokio::task_local! {
 
 struct State {
     provider: Provider,
+    answer_deltas: bool,
     prompt: Option<String>,
     #[cfg(test)]
     deadline: Instant,
@@ -44,6 +45,7 @@ impl State {
     fn new(provider: Provider, prompt: Option<String>, _deadline: Instant) -> Self {
         Self {
             provider,
+            answer_deltas: false,
             prompt,
             #[cfg(test)]
             deadline: _deadline,
@@ -76,6 +78,12 @@ pub(crate) async fn selection_scope<T>(
 #[cfg(test)]
 pub(crate) fn fixture_enabled() -> bool {
     FIXTURE.try_with(|_| ()).is_ok()
+}
+/// The immutable configured run selector, independent of chat's native stream.
+pub(crate) fn answer_deltas() -> bool {
+    STATE
+        .try_with(|state| state.borrow().answer_deltas)
+        .unwrap_or(false)
 }
 pub(crate) fn active() -> bool {
     STATE.try_with(|_| ()).is_ok()
@@ -160,13 +168,18 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
                     return false;
                 }
                 state.bytes += text.len();
-                // U1 does not qualify native deltas. Snapshots remain ordinary text.
+                // Snapshots are authoritative; forward only native deltas explicitly requested.
                 if kind == "answer_snapshot" {
                     state.text = text.to_owned();
                     writer.event(RunEvent::Plain(
                         EventKind::AnswerSnapshot,
                         Some(text.to_owned()),
                     ));
+                } else if state.answer_deltas {
+                    return writer.session_event(json!({
+                        "type":"event", "run_id":frame["session_ref"], "provider":frame["provider"],
+                        "kind":"answer_delta", "text":text,
+                    }), SessionCapacity::Event);
                 }
             }
             Some("turn_finished") => {
@@ -464,6 +477,7 @@ pub(crate) async fn run(
             let screen = Arc::new(screen);
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
+                state.answer_deltas = request.answer_deltas;
                 state.environment = environment.clone();
                 state.screen = Some(screen.clone());
                 state.policy = policy.map(|model| crate::providers::claude_session::configured::Policy::new(model, screen.clone(), &environment));

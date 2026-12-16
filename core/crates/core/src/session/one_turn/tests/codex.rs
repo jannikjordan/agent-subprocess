@@ -1573,3 +1573,22 @@ async fn configured_codex_forwards_a_file_approval_and_writes_the_manual_reply()
     assert_eq!(result["result"]["status"], "succeeded", "{result}");
     codex.assert_no_failed_assertions();
 }
+
+pub(super) fn delta_case() -> (Case, RunFrame, Fixture) {
+    let codex = Codex::new();
+    let traffic = vec![
+        message("item/started", "m1", Some("final_answer"), ""),
+        notify(
+            "item/agentMessage/delta",
+            json!({"threadId":ID,"turnId":TURN,"itemId":"m1","delta":"Answer"}),
+        ),
+        json!({"wait_for_file":"delta-release","timeout_ms":15000}),
+        json!({"touch":"delta-completed"}),
+        message("item/completed", "m1", Some("final_answer"), "Answer"),
+        completed("completed"),
+    ];
+    codex.script(codex.turn(traffic));
+    let request = codex.request();
+    let fixture = codex.case.fixture();
+    (codex.case, request, fixture)
+}

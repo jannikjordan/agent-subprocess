@@ -16,9 +16,10 @@ remain the account owner's choice. API-key authentication and other inference
 providers are refused. Provider rate limits remain classified failures; native
 retries are bounded by cancellation and the run deadline.
 
-Only ordinary text is supported on this configured route. Persistent runs,
-resume, output schemas, reports and explicit answer deltas are refused before
-provider launch. Approval policies remain separately disabled. No request is
+Ordinary snapshots and explicit native answer deltas have independent
+qualification. Set `answer_deltas=True` only when the configured delta cell for
+that provider and OS is verified. Persistent runs, resume, output schemas and
+reports are refused before provider launch. Approval policies remain separately disabled. No request is
 replayed using a weaker profile or a different provider.
 
 ## Manual approvals
@@ -41,8 +42,9 @@ pending reply waiters and ends with one terminal run result.
 
 ## Compatibility and refusals
 
-The hello bit is `run_user_cli`. It is independent of `interactive` and
-`approval_policy`. Current SDKs refuse a core missing a required bit with
+Ordinary configured runs require the `run_user_cli` hello bit. Configured
+`answer_deltas=True` requires both `run_user_cli` and `answer_deltas`; neither
+`interactive` nor `approval_policy` is required. Current SDKs refuse a core missing a required bit with
 `core_error` before writing the request. Upgrade the SDK and bundled core
 together. Earlier SDKs sending bare `permissions="user_cli"` are refused with
 `invalid_request`, including when no schema, reports or deltas were requested.
@@ -64,6 +66,10 @@ a configured failure never borrows a chat candidate's evidence.
 
 `protocol/run-evidence.json` holds the qualification cells. Enabling one requires
 both `status="PASS"` and `enabled=true`, followed by regenerating protocol tables.
+A configured `answer_deltas` row also requires an enabled `run_user_cli` row for
+the same provider and OS. All six configured delta cells remain PROVISIONAL and
+disabled until their own native timing and gate C checks pass. An ordinary
+snapshot qualification does not qualify deltas.
 Synthetic evidence in tests does not qualify a real account or host. See
 [provider verification](providers.md) and [the session contract](session-contract.md).
 
@@ -92,9 +98,30 @@ outside the repository and no account or live provider is used.
 Configured runs use the bounded control reader for replies and immediate startup
 cancellation. Streamed run events retain the same run identity through either
 launch route. Protected control traffic has its own queue allowance and preserves
-all 128 ordinary event slots. Excluded schemas, reports and deltas use the shared
+all 128 ordinary event slots. Excluded schemas, reports and unqualified deltas use the shared
 feature-specific refusal rules, including required build names and exact remedies.
 Workspace consent is checked before feature payloads are read.
 
 Raw-wire callers keep stdin open through the terminal result. Closing it during
 startup signals cancellation, just as an explicit cancel frame does.
+
+## Native delta qualification
+
+Configured deltas forward native text only. They never split a completed
+snapshot into chunks. The final result comes from the authoritative snapshot;
+ordinary configured snapshots remain usable when delta qualification fails.
+
+The fake native adapter checks hold an answer item open until the core's public
+wire delivers its delta, then release that item's completion. Both providers
+must agree with the snapshot, finish successfully within the deadline, and
+cancel separately after a delta. Python tests check public iteration, the four
+hello-bit combinations, and credit return. Configured delta events share the
+bounded event-credit lane with approvals. The consumer returns credit when it
+iterates them. A full lane fails closed rather than inventing or merging text.
+
+Real qualification reuses the causal observer in
+`sdks/python/tests/_report_timing.py`. Its journal orders public delivery against
+native receipt of the same answer item's completion on one monotonic clock.
+Clock samples alone, tied observations, commentary alone and a snapshot arriving
+after completion do not prove native streaming. Gate C must repeat the public
+Python timing and cancel checks on each candidate before enabling its cell.

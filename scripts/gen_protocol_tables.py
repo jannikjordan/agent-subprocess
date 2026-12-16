@@ -291,7 +291,7 @@ def run_mode() -> dict:
     for route in json.loads(RUN_EVIDENCE.read_text()).get("configured_routes", []):
         key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
         if (set(route) != {"feature", *ROUTE_KEYS, "receipt", "enabled", "status"}
-            or route["feature"] != "run_user_cli" or route["permissions"] != "user_cli"
+            or route["feature"] not in ("run_user_cli", "answer_deltas") or route["permissions"] != "user_cli"
             or route["retention"] != "ephemeral" or route["provider"] not in domains["provider"]
             or route["os"] not in domains["os"] or type(route["enabled"]) is not bool
             or route["status"] not in ("PROVISIONAL", "PASS") or not route["receipt"].strip()
@@ -300,6 +300,11 @@ def run_mode() -> dict:
         configured_keys.add(key)
         if route["enabled"]:
             keys.add(key)
+    for feature, provider, os_name, permissions, retention in keys:
+        if permissions == "user_cli" and feature == "answer_deltas" and (
+            "run_user_cli", provider, os_name, permissions, retention
+        ) not in keys:
+            raise ValueError("Configured deltas require the ordinary configured route")
     domains["permissions"].append("user_cli") if "user_cli" not in domains["permissions"] else None
     order = {name: {value: index for index, value in enumerate(domains[name])} for name in ROUTE_KEYS}
     order["feature"] = {name: index for index, name in enumerate((*features, "run_user_cli"))}

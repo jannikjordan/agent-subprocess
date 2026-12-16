@@ -24,20 +24,24 @@ from test_run_preflight import Poison
 from test_run_rules import SCHEMA_FRESH, REPORTS_FRESH
 
 DELTA = (
-    "Codex live answer deltas (answer_deltas=True) require clean permissions in this build. Configured runs support ordinary text only. "
-    'Codex live answer deltas (answer_deltas=True) are unavailable with permissions="user_cli". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches. '
-    'Requires a Codex build and worker advertising run_user_cli_answer_deltas for user_cli and fresh ephemeral. Only after approving the workspace and CLI setup, use permissions="user_cli", workspace_trusted=True, session="ephemeral", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True).'
-)
+    'Codex live answer streaming (answer_deltas=True) is unverified for permissions="user_cli" with fresh ephemeral on '
+    'macOS in this build. '
+    'Requires a Codex build and worker advertising run_user_cli_answer_deltas for user_cli and fresh ephemeral. '
+    'Only after approving the workspace and CLI setup, use permissions="user_cli", workspace_trusted=True, '
+    'session="ephemeral", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, '
+    'omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True).'
+).replace('macOS', {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}[_run_rules.host_os()])
+
 CONSENT = "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting."
 CASES = (
     (
         "output_schema",
-        "Codex structured output (output_schema) require clean permissions in this build. Configured runs support ordinary text only. "
+        "Codex structured output (output_schema) require clean permissions in this build. Configured runs support ordinary text and separately verified native answer deltas. "
         + SCHEMA_FRESH,
     ),
     (
         "reports",
-        "Codex task reports (reports) require clean permissions in this build. Configured runs support ordinary text only. "
+        "Codex task reports (reports) require clean permissions in this build. Configured runs support ordinary text and separately verified native answer deltas. "
         + REPORTS_FRESH,
     ),
     ("answer_deltas", DELTA),

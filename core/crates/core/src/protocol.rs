@@ -1202,7 +1202,8 @@ impl Queue {
 }
 
 fn droppable(frame: &Value) -> bool {
-    droppable_kind(frame["kind"].as_str().unwrap_or_default(), &frame["data"])
+    frame["type"] != "event"
+        && droppable_kind(frame["kind"].as_str().unwrap_or_default(), &frame["data"])
 }
 
 pub(crate) fn droppable_kind(kind: &str, data: &Value) -> bool {
@@ -1487,7 +1488,9 @@ impl Writer {
             };
             match capacity {
                 SessionCapacity::Event if queue.session_events == WRITER_QUEUE => {
-                    queue.count(&frame, droppable(&frame));
+                    if frame["type"] != "event" {
+                        queue.count(&frame, droppable(&frame));
+                    }
                     delivered = droppable(&frame);
                     return;
                 }

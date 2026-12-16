@@ -29,6 +29,7 @@ pub(super) struct AppServer {
     store: Store,
     /// A configured one-turn run: ordinary sources, existing trust and stricter attestation.
     configured: bool,
+    answer_deltas: bool,
 }
 
 pub(crate) async fn prepare(
@@ -119,6 +120,7 @@ async fn prepare_with(
         environment,
         store,
         configured,
+        answer_deltas: configured && crate::session::one_turn::answer_deltas(),
     })
 }
 
@@ -313,6 +315,7 @@ struct Connection<'a> {
     command_scope_visible: bool,
     expired_probe: Option<RequestId>,
     configured: bool,
+    answer_deltas: bool,
     /// The subscription plan this connection proved; later account reports must match it.
     account_plan: Option<String>,
 }
@@ -374,6 +377,7 @@ impl<'a> Connection<'a> {
             command_scope_visible: false,
             expired_probe: None,
             configured: server.configured,
+            answer_deltas: server.answer_deltas,
             account_plan: None,
         };
         for method in unsupported {
@@ -1133,7 +1137,11 @@ impl<'a> Connection<'a> {
             && turn.answer.is_none()
             && let Some(native) = turn.native.as_deref()
         {
-            turn.answer = Some(answer::Answer::new(&self.thread, native, false)?);
+            turn.answer = Some(answer::Answer::new(
+                &self.thread,
+                native,
+                self.answer_deltas,
+            )?);
         }
         if self.configured && turn.ended() {
             return turn.ended_notification(method, &params, self.events).await;

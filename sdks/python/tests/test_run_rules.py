@@ -139,7 +139,7 @@ class EvaluatorTest(unittest.TestCase):
         """Replay each rendered alternative as a request: it passes unless it names a build,
         and it names a build only when the fallback profile fails too."""
         wording = {feature["name"]: feature for feature in _protocol_tables.RUN_FEATURES}
-        pattern = re.compile(r'(Requires a [^.]+\. )?For [^,]+, use permissions="(\w+)", workspace_trusted=False, session="ephemeral", '
+        pattern = re.compile(r'(Requires a [^.]+\. )?For [^,]+, use permissions="(\w+)", workspace_trusted=(False|True), session="ephemeral", '
                              r"omit resume_session_id, (.+?)\.(?= |$)")
         for eligible in (None, lambda *_: True, lambda *_: False,
                          lambda feature, mode: mode.provider == "codex" and verified(feature, mode)):
@@ -152,8 +152,12 @@ class EvaluatorTest(unittest.TestCase):
                     current = tuple(feature for feature in mode.requested() if mode.provider not in wording[feature]["future"])
                     self.assertEqual(len(alternatives), len(current))
                     for feature in set(mode.requested()) - set(current):
-                        self.assertIn(wording[feature]["future"][mode.provider], found[1])
-                    for (build, permissions, clauses), feature in zip(alternatives, current):
+                        future = wording[feature]["future"][mode.provider]
+                        configured = RunMode(mode.provider, mode.os, "user_cli", "ephemeral", (feature,))
+                        qualified = (refusal(configured) if eligible is None else refusal(configured, eligible)) is None
+                        self.assertIn(future.split(". ", 1)[1] if qualified else future, found[1])
+                        self.assertEqual(future in found[1], not qualified)
+                    for (build, permissions, trusted, clauses), feature in zip(alternatives, current):
                         kept = tuple(name for name in FEATURES if wording[name]["keep"] in clauses)
                         self.assertEqual(kept, (feature,))
                         omitted = tuple(name for name in FEATURES if wording[name]["omit"] in clauses)
@@ -164,12 +168,17 @@ class EvaluatorTest(unittest.TestCase):
                         sample = {"type": "object", "properties": {"ok": {"type": "boolean"}},
                                   "required": ["ok"], "additionalProperties": False} if feature == "output_schema" else True if feature == "answer_deltas" else ReportSpec((ReportType("done", {"ok": "boolean"}),))
                         request = RunRequest(replay.provider, ".", Prompt.text("Synthetic."),
-                                             permissions=replay.permissions, **{feature: sample})
+                                             permissions=replay.permissions, workspace_trusted=trusted == "True", **{feature: sample})
                         if build:
                             with self.assertRaises(RunSettingError):
                                 preflight(request, os=replay.os, eligible=verified if eligible is None else eligible)
                         else:
-                            preflight(request, os=replay.os, eligible=verified if eligible is None else eligible)
+                            rows = _protocol_tables.RUN_EVIDENCE
+                            if permissions == "user_cli":
+                                rows = rows | {(name, replay.provider, replay.os, permissions, "ephemeral")
+                                               for name in (feature, "run_user_cli")}
+                            with patch.object(_protocol_tables, "RUN_EVIDENCE", rows), patch("agent_subprocess._run_rules.host_os", return_value=replay.os):
+                                preflight(request, os=replay.os, eligible=verified if eligible is None else eligible)
                         if build:
                             fallback = RunMode(mode.provider, mode.os, "prompt_only", "ephemeral", kept)
                             again = refusal(fallback) if eligible is None else refusal(fallback, eligible)

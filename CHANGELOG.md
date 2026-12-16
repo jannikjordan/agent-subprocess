@@ -4,6 +4,12 @@
 
 ### Added
 
+- Implement opt-in native answer deltas for configured Claude and Codex runs,
+  with independent provider/OS qualification, both required hello bits, bounded
+  event credit and snapshot-based final results. All six delta cells remain
+  PROVISIONAL and disabled pending native timing and gate C checks. Ordinary
+  configured snapshot eligibility remains independent.
+
 - Add the `run_user_cli` wire capability, keyword-only `workspace_trusted`
   acknowledgement, configured discovery and `Session.reply()` using the shared
   manual receipt dispatcher. Claude and Codex reuse their configured adapters.

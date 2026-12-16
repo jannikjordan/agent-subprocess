@@ -98,7 +98,8 @@ class Session:
             self._credited_queue.commands_done()
             self._receipts.commands_done(SessionFailure(frame["error_code"], "The run has ended.") if frame["error_code"] else SessionFailure("session_closing", "The run has ended."))
             return
-        event = public_event(frame)
+        event = (RunEvent(self.run_id, self._provider, frame["sequence"], "answer_delta", frame["data"]["text"])
+                 if frame["type"] == "event" else public_event(frame))
         if isinstance(event, CommandResult):
             self._receipts.consume(event)
         if self._credited_queue is not None:

@@ -94,9 +94,11 @@ Claude D is verified for the routes listed in
 `RunSettingError` with the unverified route and required build. Clean Codex D
 raises it for both permission profiles and every retention mode: isolated
 exec sends snapshots, and Codex CLI 0.177.4 App Server lacks the isolation
-switches. Its remedy names the future `run_user_cli_answer_deltas`
-capability and workspace consent parameters. Configured ordinary-text runs have a separate qualification gate; configured
-deltas remain unavailable. Do not retry with those parameters automatically.
+switches. On an unqualified host its remedy names the required
+`run_user_cli_answer_deltas` build and workspace consent parameters. On a host
+with verified configured deltas the remedy keeps the consent parameters and
+omits that build prerequisite. Configured ordinary text and native deltas have
+separate qualification cells; all packaged configured cells remain disabled. Do not retry with those parameters automatically.
 [Provider evidence](providers.md#answer-deltas)
 
 `False` preserves default streaming and is omitted on the wire. Claude
