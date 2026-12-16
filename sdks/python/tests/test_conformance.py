@@ -855,6 +855,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         with self.confined_discovery(case.get("setup", {})):
             providers = await Client(executables=self.executables(case)).list_providers(
                 include_usage=request.get("include_usage", False),
+                operation=request.get("operation"),
                 deadline_seconds=request.get("deadline_seconds", DEFAULT_INVENTORY_DEADLINE),
             )
         self.assert_observed(case, None)

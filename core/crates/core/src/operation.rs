@@ -933,26 +933,8 @@ impl ProviderInfo {
         if !features.is_empty() {
             entry["features"] = json!(features);
         }
-        entry["feature_checks"] = self.feature_checks.clone().unwrap_or_else(|| {
-            json!({
-                "run": {
-                    "source": "base", "version": self.version, "compatible": self.compatible,
-                    "problem": null, "capabilities": {},
-                    "evidence": evidence::inventory_routes(self.provider),
-                    "session": evidence::supports(self.provider, evidence::SESSION),
-                    "deferred": ["account", "workspace", "runtime", "credentials"],
-                }
-            })
-        });
-        if entry["feature_checks"].get("interactive").is_none() {
-            entry["feature_checks"]["interactive"] = json!({
-                "source": "base", "version": self.version, "compatible": false,
-                "problem": "Select a compatible interactive CLI with Client(executables=...).",
-                "minimum_version": crate::compat::ephemeral_minimum(self.provider),
-                "ephemeral_error": null,
-                "evidence": evidence::inventory_interactive(self.provider),
-                "deferred": ["account", "workspace_trust", "runtime", "rpc", "credentials"],
-            });
+        if let Some(checks) = &self.feature_checks {
+            entry["feature_checks"] = checks.clone();
         }
         entry
     }
@@ -962,6 +944,7 @@ async fn probe_provider(
     info: &mut ProviderInfo,
     executable: Option<&[String]>,
     include_usage: bool,
+    operation: Option<&str>,
     stop: &Stop,
     deadline: Instant,
 ) -> Result<()> {
@@ -1041,25 +1024,8 @@ async fn probe_provider(
             )
             .await;
             info.version = installation.read_version().await?;
-            let mut capabilities = serde_json::Map::new();
-            for (feature, launch) in &opt_in_runs {
-                capabilities.insert(
-                    (*feature).to_owned(),
-                    json!(installation.missing(&[launch]).await?),
-                );
-            }
-            for (name, session) in [
-                ("persistent", Session::Persistent),
-                ("resume", Session::Resume("inventory")),
-            ] {
-                capabilities.insert(
-                    name.to_owned(),
-                    json!(
-                        installation
-                            .missing(&[&base_run(Permission::PromptOnly, session)?])
-                            .await?
-                    ),
-                );
+            if operation != Some("run") {
+                return outcome;
             }
             let mut route_checks = serde_json::Map::new();
             for permission in [Permission::PromptOnly, Permission::WorkspaceRead] {
@@ -1085,13 +1051,9 @@ async fn probe_provider(
                     }
                 }
             }
-            // Reports use a launch-time config key, not a help-declared option.
-            if provider == Provider::Codex {
-                capabilities.insert("reports".to_owned(), Value::Null);
-            }
             info.feature_checks = Some(json!({"run": {
                 "source": "base", "version": info.version, "compatible": info.compatible,
-                "problem": installation.problem, "capabilities": capabilities,
+                "problem": installation.problem, "capabilities": {},
                 "route_checks": route_checks,
                 "evidence": evidence::inventory_routes(provider),
                 "session": evidence::supports(provider, evidence::SESSION),
@@ -1111,7 +1073,7 @@ async fn probe_provider(
                 }
                 _ => return None,
             };
-            let mut candidate = select_installation(
+            let candidate = select_installation(
                 provider,
                 platform,
                 executable,
@@ -1122,7 +1084,13 @@ async fn probe_provider(
             )
             .await
             .ok()?;
-            let (version, ephemeral_error) = candidate.session_version_facts().await.ok()?;
+            Some(candidate)
+        },
+    );
+    if let Some(mut candidate) = interactive {
+        info.interactive = candidate.compatible();
+        if operation == Some("interactive") {
+            let (version, ephemeral_error) = candidate.session_version_facts().await?;
             let ephemeral_error = ephemeral_error.map(|failure| failure.to_json());
             let mut route_checks = serde_json::Map::new();
             for retention in ["ephemeral", "persistent", "resume"] {
@@ -1134,29 +1102,23 @@ async fn probe_provider(
                 };
                 route_checks.insert(
                     format!("user_cli/{retention}"),
-                    json!(candidate.missing(&[&launch]).await.ok()?),
+                    json!(candidate.missing(&[&launch]).await?),
                 );
             }
-            Some((
-                candidate.argv.clone(),
-                json!({
-                    "source": "base", "version": version, "compatible": candidate.compatible(),
-                    "problem": candidate.problem.take(),
-                    "minimum_version": crate::compat::ephemeral_minimum(provider),
-                    "route_checks": route_checks,
-                    "ephemeral_error": ephemeral_error,
-                    "evidence": evidence::inventory_interactive(provider),
-                    "deferred": ["account", "workspace_trust", "runtime", "rpc", "credentials"],
-                }),
-            ))
-        },
-    );
-    if let Some((argv, mut facts)) = interactive {
-        info.interactive = facts["compatible"] == true;
-        let same = argv.first().map(|path| platform::display_path(path)) == info.executable;
-        facts["source"] = json!(if same { "base" } else { "fallback" });
-        if let Some(checks) = &mut info.feature_checks {
-            checks["interactive"] = facts;
+            let same = candidate
+                .argv
+                .first()
+                .map(|path| platform::display_path(path))
+                == info.executable;
+            info.feature_checks.get_or_insert_with(|| json!({}))["interactive"] = json!({
+                "source": if same { "base" } else { "fallback" },
+                "version": version, "compatible": candidate.compatible(),
+                "problem": candidate.problem.take(),
+                "minimum_version": crate::compat::ephemeral_minimum(provider),
+                "route_checks": route_checks, "ephemeral_error": ephemeral_error,
+                "evidence": evidence::inventory_interactive(provider),
+                "deferred": ["account", "workspace_trust", "runtime", "rpc", "credentials"],
+            });
         }
     }
     outcome
@@ -1197,10 +1159,11 @@ async fn account_info(
     Ok(())
 }
 
-async fn provider_info(
+async fn provider_info_for(
     provider: Provider,
     executable: Option<&[String]>,
     include_usage: bool,
+    operation: Option<&str>,
     stop: &Stop,
     deadline: Instant,
 ) -> ProviderInfo {
@@ -1222,7 +1185,16 @@ async fn provider_info(
         },
         error: None,
     };
-    match probe_provider(&mut info, executable, include_usage, stop, deadline).await {
+    match probe_provider(
+        &mut info,
+        executable,
+        include_usage,
+        operation,
+        stop,
+        deadline,
+    )
+    .await
+    {
         Ok(()) => {}
         Err(Error::Fail(failure)) => {
             info.auth_status = match failure.code {
@@ -1234,6 +1206,25 @@ async fn provider_info(
         }
         Err(Error::Os(error)) => info.error = Some(os_failure(&error)),
     }
+    if let Some(operation) = operation {
+        if info.feature_checks.is_none() {
+            let mut facts = json!({
+                "source": "base", "version": info.version, "compatible": false,
+                "problem": info.error.as_ref().map(|error| error.message.clone()),
+                "route_checks": {}, "deferred": [],
+            });
+            if operation == "run" {
+                facts["capabilities"] = json!({});
+                facts["session"] = json!(evidence::supports(provider, evidence::SESSION));
+                facts["evidence"] = json!(evidence::inventory_routes(provider));
+            } else {
+                facts["minimum_version"] = json!(crate::compat::ephemeral_minimum(provider));
+                facts["ephemeral_error"] = Value::Null;
+                facts["evidence"] = json!(evidence::inventory_interactive(provider));
+            }
+            info.feature_checks = Some(json!({operation: facts}));
+        }
+    }
     info
 }
 
@@ -1241,17 +1232,19 @@ async fn provider_info(
 pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> Vec<ProviderInfo> {
     let deadline = deadline_after(request.deadline_seconds, start);
     let (codex, claude) = tokio::join!(
-        provider_info(
+        provider_info_for(
             Provider::Codex,
             request.codex.as_deref(),
             request.include_usage,
+            request.operation.as_deref(),
             stop,
             deadline
         ),
-        provider_info(
+        provider_info_for(
             Provider::Claude,
             request.claude.as_deref(),
             request.include_usage,
+            request.operation.as_deref(),
             stop,
             deadline
         ),
@@ -1298,6 +1291,24 @@ pub fn invalid_inventory() -> Vec<Value> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    async fn provider_info(
+        provider: Provider,
+        executable: Option<&[String]>,
+        include_usage: bool,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> ProviderInfo {
+        provider_info_for(
+            provider,
+            executable,
+            include_usage,
+            Some("run"),
+            stop,
+            deadline,
+        )
+        .await
+    }
 
     fn inventory_candidate(root: &Path, slot: &str, version: &str, omit: &[&str]) -> PathBuf {
         let directory = root.join(slot);
@@ -1403,7 +1414,9 @@ mod tests {
                         assert!(info.compatible);
                         assert_eq!(info.features.contains(&feature), has_schema);
                         assert!(info.interactive, "{}", info.to_json());
-                        let checks = &info.to_json()["feature_checks"];
+                        let run_json = info.to_json();
+                        let chat = provider_info_for(provider, None, false, Some("interactive"), &stop, deadline()).await.to_json();
+                        let checks = json!({"run": run_json["feature_checks"]["run"], "interactive": chat["feature_checks"]["interactive"]});
                         assert_eq!(checks["run"]["source"], "base");
                         assert_eq!(checks["run"]["version"], version);
                         assert_eq!(checks["interactive"]["version"], b_version);
@@ -1478,10 +1491,11 @@ mod tests {
         let (_handle, stop) = crate::process::stop_channel();
         TEST_DISCOVERY_CANDIDATES
             .scope(vec![a.clone(), b], async {
-                let info = provider_info(
+                let info = provider_info_for(
                     Provider::Claude,
                     None,
                     false,
+                    Some("interactive"),
                     &stop,
                     Instant::now() + Duration::from_secs(15),
                 )
@@ -1568,44 +1582,16 @@ mod tests {
         let root = platform::TemporaryDirectory::for_test();
         let (_handle, stop) = crate::process::stop_channel();
         let floor = [9, 0, 10];
-        for (a_version, b_version, omit, enabled, expected) in [
-            (
-                "9.0.9 (Claude Code)",
-                "9.0.10 (Claude Code)",
-                false,
-                true,
-                Some(1),
-            ),
-            (
-                "9.0.9 (Claude Code)",
-                "9.1.0 (Claude Code)",
-                false,
-                true,
-                Some(1),
-            ),
-            (
-                "9.0.10 (Claude Code)",
-                "9.0.11 (Claude Code)",
-                false,
-                true,
-                Some(0),
-            ),
+        #[rustfmt::skip]
+        let cases = [
+            ("9.0.9 (Claude Code)", "9.0.10 (Claude Code)", false, true, Some(1)),
+            ("9.0.9 (Claude Code)", "9.1.0 (Claude Code)", false, true, Some(1)),
+            ("9.0.10 (Claude Code)", "9.0.11 (Claude Code)", false, true, Some(0)),
             ("9.0.9 (Claude Code)", "unknown", false, true, None),
-            (
-                "9.0.9 (Claude Code)",
-                "9.0.10 (Claude Code)",
-                true,
-                true,
-                None,
-            ),
-            (
-                "9.0.9 (Claude Code)",
-                "9.0.10 (Claude Code)",
-                false,
-                false,
-                None,
-            ),
-        ] {
+            ("9.0.9 (Claude Code)", "9.0.10 (Claude Code)", true, true, None),
+            ("9.0.9 (Claude Code)", "9.0.10 (Claude Code)", false, false, None),
+        ];
+        for (a_version, b_version, omit, enabled, expected) in cases {
             let a = inventory_candidate(root.path(), "a", a_version, &[]);
             let b = inventory_candidate(
                 root.path(),

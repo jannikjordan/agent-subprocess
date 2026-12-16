@@ -229,7 +229,10 @@ type HelpProbe = Arc<OnceCell<Option<Help>>>;
 
 /// Scoped to one operation. Searches reuse successful help probes by argv and scope.
 #[derive(Clone, Default)]
-pub(crate) struct HelpCache(Arc<Mutex<HashMap<HelpKey, HelpProbe>>>);
+pub(crate) struct HelpCache(
+    Arc<Mutex<HashMap<HelpKey, HelpProbe>>>,
+    Arc<Mutex<HashMap<Vec<OsString>, Arc<OnceCell<Vec<u8>>>>>>,
+);
 
 impl HelpCache {
     fn probe(&self, argv: &[OsString], scope: &[String]) -> HelpProbe {
@@ -339,6 +342,21 @@ impl<'a> Installation<'a> {
     }
 
     async fn probe_version(&self) -> Result<Vec<u8>> {
+        let probe = Arc::clone(
+            self.help
+                .1
+                .lock()
+                .unwrap()
+                .entry(self.argv.clone())
+                .or_default(),
+        );
+        probe
+            .get_or_try_init(|| self.read_version_output())
+            .await
+            .cloned()
+    }
+
+    async fn read_version_output(&self) -> Result<Vec<u8>> {
         let args = ["--version".to_owned()];
         let deadline = self.deadline.min(Instant::now() + VERSION_TIME);
         let probe = self.capture(&args, MAX_VERSION_BYTES, deadline).await;

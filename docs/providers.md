@@ -582,19 +582,26 @@ report only the inventory's positive capability identifiers.
 
 ### Operation-aware feature checks
 
-Pass `operation="run"` or `operation="interactive"` to check the installation
-recorded by this inventory and the capabilities of the worker that answered it:
-
 ```python
-codex, claude = await client.list_providers()
+codex, claude = await client.list_providers(operation="run")
 options = codex.feature_status(operation="run", permissions="prompt_only")
-chat_options = codex.feature_status(operation="interactive", approval_mode="ask")
+chat_codex, chat_claude = await client.list_providers(operation="interactive")
+chat_options = chat_codex.feature_status(operation="interactive", approval_mode="ask")
 for option in options:
     if not option.available:
         print(option.name, option.code, option.message)
 ```
 
-Omitting `operation` preserves the static S/T/D checks described above. Explicit
+Default `list_providers()` keeps the existing probe sequence and results. Pass
+`operation="run"` or `operation="interactive"` to collect facts for that operation.
+This opt-in can launch extra help probes, or a version probe for a distinct chat
+fallback. Replies are cached per inventory and candidate: one version reply and
+one help reply per needed surface. No inference runs.
+
+`feature_status()` stays synchronous and never starts a process. An explicit
+query for an unprobed operation returns unavailable, explains that the surface
+was not probed, and names `list_providers(operation=...)` as the remedy.
+Omitting `operation` from `feature_status()` preserves the static S/T/D checks described above. Explicit
 queries return immutable records in stable order for text, permission profiles,
 S/T/D, retention, approvals, timeout and interactive controls and modes. Use
 `selected=("output_schema",)` to check each option together with that selection.
@@ -612,19 +619,16 @@ does not grant trust or authorize execution. Codex reports remain absent from
 the flat `features` tuple because their instruction key is checked at launch;
 an eligible report record lists `developer_instructions` as deferred.
 
-The base executable, version and account fields describe the run candidate.
-A chat fallback uses its own version, help and evidence without changing those
-base fields. Inventory performs no inference. Direct execution selects its own
-candidate and rechecks it. There is no fallback from an explicit executable.
+Base fields describe the run candidate. A chat fallback uses its own facts.
+Execution rechecks its selected candidate. Explicit executables never fall back.
 
 Missing worker bits return `core_error`, for example: `Codex reports needs a
 worker advertising reports. Upgrade the SDK and bundled core together.` Missing
 installations return `cli_missing` with installation guidance. An ephemeral chat
 check can expose `minimum_version="0.177.4"` for Codex or `"2.1.346"` for Claude;
 its refusal names the detected stable version or says it could not be verified.
-Older cores without candidate facts return an upgrade remedy for explicit
-queries. Their ordinary inventory and the static projection still work.
-Unknown optional facts are ignored; malformed known facts fail decoding.
+Older cores keep ordinary inventory and static checks. Unknown optional facts
+are ignored; malformed known facts fail decoding.
 
 Configured one-shot runs (`operation="run", permissions="user_cli"`) and
 `auto_approve` / `auto_deny` policies remain unavailable. No configured run,

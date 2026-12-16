@@ -286,6 +286,7 @@ def encode_list_providers(
     include_usage: bool,
     deadline_seconds: float,
     executables: Mapping[Provider, object] | None = None,
+    operation: str | None = None,
 ) -> bytes:
     """Encode the `list_providers` frame, with its trailing newline."""
     if not isinstance(include_usage, bool):
@@ -295,6 +296,10 @@ def encode_list_providers(
         "include_usage": include_usage,
         "deadline_seconds": _deadline(deadline_seconds),
     }
+    if operation is not None:
+        if operation not in ("run", "interactive"):
+            raise _bad_request("operation must be run or interactive.")
+        frame["operation"] = operation
     if executables is not None and not isinstance(executables, Mapping):
         raise _bad_request("The executable overrides must map providers to paths.")
     if executables:

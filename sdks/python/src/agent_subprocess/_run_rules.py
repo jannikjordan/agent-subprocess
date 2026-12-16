@@ -294,7 +294,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             if bit not in hello:
                 return "core_error", f"{label} {names[-1]} needs a worker advertising {bit}. Upgrade the SDK and bundled core together."
         if not facts:
-            return "core_error", f"{label} {names[-1]} needs a worker advertising feature_checks. Upgrade the SDK and bundled core together."
+            return "unsupported_setting", f'{label} {operation} surface was not probed. Call list_providers(operation="{operation}") and query the returned inventory.' 
         if operation == "run":
             for opt in opts:
                 if (opt, profile, keep) not in facts["evidence"]:

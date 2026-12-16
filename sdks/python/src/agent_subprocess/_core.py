@@ -223,13 +223,14 @@ class InventoryOperation:
     include_usage: bool
     deadline_seconds: float
     executables: Mapping | None = None
+    operation: str | None = None
 
     @property
     def budget(self) -> object:
         return self.deadline_seconds
 
     def frame(self, seconds: float) -> bytes:
-        return encode_list_providers(self.include_usage, seconds, self.executables)
+        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation)
 
     def inbound(self) -> InboundFrames:
         return InboundFrames()

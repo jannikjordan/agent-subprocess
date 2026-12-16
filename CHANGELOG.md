@@ -4,6 +4,10 @@
 
 ### Added
 
+- Add opt-in `list_providers(operation="run" | "interactive")` to collect
+  candidate facts with extra help or fallback-version probes as needed. Default
+  inventory keeps its existing probe sequence. Synchronous feature checks never
+  launch processes and explain how to request an unprobed surface.
 - Add explicit `operation="run"` and `operation="interactive"` selectors to
   `ProviderInfo.feature_status()`. These checks use the returned inventory
   candidate and worker capabilities, with version remedies and deferred

@@ -110,11 +110,11 @@ class OperationDiscoveryTest(unittest.TestCase):
 
     def test_old_core_and_old_pickles_have_safe_defaults(self):
         a = ProviderInfo('codex')
-        self.assertEqual(statuses(a)['text'].code, 'core_error')
+        self.assertEqual(statuses(a)['text'].code, 'unsupported_setting')
         del a  # An older pickle has no newly appended slots.
         a = object.__new__(ProviderInfo)
         a.__setstate__(['codex'])
-        self.assertEqual(statuses(a)['text'].code, 'core_error')
+        self.assertEqual(statuses(a)['text'].code, 'unsupported_setting')
 
     def test_known_bad_facts_refuse_and_unknown_additions_are_ignored(self):
         raw = info('codex', feature_checks={'run': {'source': 'other'}})
@@ -199,6 +199,26 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(statuses(a[0])['reports'].available, (a[0], statuses(a[0])['reports']))
             self.assertEqual(a[1]._hello_features, BITS)
 
+    async def test_default_inventory_keeps_surfaces_unprobed(self):
+        from _binaries import real_core
+        from _scenarios import install_fake, codex_scenario, workspace_directory, launches
+        real_core()
+        with workspace_directory() as directory:
+            root = Path(directory).resolve()
+            client = Client(executables={
+                'codex': install_fake(root, 'codex', codex_scenario()),
+                'claude': install_fake(root, 'claude', {'version': '2.1.350 (Claude Code)'}),
+            })
+            codex, _ = await client.list_providers()
+            before = launches(root, 'codex')
+            for operation in ('run', 'interactive'):
+                status = {x.name: x for x in codex.feature_status(operation=operation)}['text']
+                self.assertFalse(status.available)
+                self.assertIn('surface was not probed', status.message)
+                self.assertIn(f'list_providers(operation="{operation}")', status.message)
+            self.assertEqual(launches(root, 'codex'), before)
+            self.assertEqual([x['kind'] for x in before], ['help', 'help', 'account', 'version'])
+
     async def test_real_inventory_decodes_candidate_facts_without_inference(self):
         from _binaries import real_core
         from _scenarios import install_fake, codex_scenario, workspace_directory, launches
@@ -209,7 +229,7 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
                 'codex': install_fake(root, 'codex', codex_scenario()),
                 'claude': install_fake(root, 'claude', {'version': '2.1.350 (Claude Code)'}),
             })
-            codex, claude = await client.list_providers()
+            codex, claude = await client.list_providers(operation='run')
             self.assertTrue(statuses(codex)['reports'].available, codex.error)
             self.assertEqual(len(codex.feature_status()), 3)
             self.assertNotIn('reports', codex.features)
@@ -234,7 +254,7 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
                 'codex': install_fake(root, 'codex', codex_scenario()),
                 'claude': install_fake(root, 'claude', {'version': '2.1.350 (Claude Code)', 'help': {'omit': [switch]}}),
             })
-            _, claude = await client.list_providers()
+            _, claude = await client.list_providers(operation='run' if switch == '--allowedTools' else 'interactive')
             if switch == '--allowedTools':
                 if sys.platform != 'darwin':
                     return

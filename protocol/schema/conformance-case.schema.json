@@ -1023,6 +1023,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "operation": {"type": "string", "pattern": "^(run|interactive)$"},
         "include_usage": {
           "type": "boolean"
         },
