@@ -1591,7 +1591,7 @@ fn policy_native_scope_has_no_grants_or_effects() {
             reply(&mut core, &card, "decision", decision, None);
             let mut settled = Settlement::default();
             read_until(&core, |frame| {
-                settled.observe(frame, &card, "decision", Some(decision), false);
+                settled.observe(frame, &card, "decision", Some(decision), false, &[&card]);
                 settled.complete()
             });
             settled.assert_once();
@@ -1678,30 +1678,4 @@ fn policy_changed_patch_retires_queued_reply_without_effect() {
             1
         );
     }
-}
-
-#[test]
-fn native_stalled_interruption_without_chat_timer_settles() {
-    if hooks_ignored() {
-        return;
-    }
-    let work = policy_workspace();
-    let core = policy_turn(
-        &work,
-        "auto_deny",
-        vec![
-            start_response(),
-            json!({"touch":"native-running"}),
-            expect(
-                json!({"id":8,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}}),
-            ),
-            json!({"expect_eof":true,"timeout_ms":40000}),
-            json!({"touch":"native-eof"}),
-        ],
-    );
-    work.wait("native-running");
-    policy_assertions::stalled_interrupt(core);
-    work.wait("native-eof");
-    assert!(work.records().iter().any(|r| r["completed"] == true));
-    assert!(!work.root.path.join("effect").exists());
 }

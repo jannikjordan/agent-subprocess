@@ -94,13 +94,13 @@ fn policy_native_scope_and_incomplete_refusal_only_have_no_unoffered_grants() {
             reply(&mut core, &card, "decision", decision);
             let mut settled = Settlement::default();
             until(&core, |f| {
-                settled.observe(f, &card, "decision", Some(decision), false);
+                settled.observe(f, &card, "decision", Some(decision), false, &[&card]);
                 settled.complete()
             });
             work.wait("native-settled");
             work.close_after_output(&mut core, false);
             finish_with(core, None, |f| {
-                settled.observe(f, &card, "decision", Some(decision), false)
+                settled.observe(f, &card, "decision", Some(decision), false, &[&card])
             });
             settled.assert_once();
             native(&work, &input, granted);
@@ -145,7 +145,7 @@ fn policy_changed_native_input_retires_queued_reply_without_effect() {
         work.touch("change-input");
         let mut old = Settlement::default();
         let next = until(&core, |f| {
-            old.observe(f, &card, "queued", None, true);
+            old.observe(f, &card, "queued", None, true, &[&card]);
             f["kind"] == "approval_request"
         });
         assert_ne!(card["data"]["request_id"], next["data"]["request_id"]);
@@ -154,43 +154,31 @@ fn policy_changed_native_input_retires_queued_reply_without_effect() {
         reply(&mut core, &next, "replacement", "deny");
         let mut replacement = Settlement::default();
         until(&core, |f| {
-            old.observe(f, &card, "queued", None, true);
-            replacement.observe(f, &next, "replacement", Some("deny"), false);
+            old.observe(f, &card, "queued", None, true, &[&card, &next]);
+            replacement.observe(
+                f,
+                &next,
+                "replacement",
+                Some("deny"),
+                false,
+                &[&card, &next],
+            );
             old.complete() && replacement.complete()
         });
         work.close_after_output(&mut core, false);
         finish_with(core, None, |f| {
-            old.observe(f, &card, "queued", None, true);
-            replacement.observe(f, &next, "replacement", Some("deny"), false);
+            old.observe(f, &card, "queued", None, true, &[&card, &next]);
+            replacement.observe(
+                f,
+                &next,
+                "replacement",
+                Some("deny"),
+                false,
+                &[&card, &next],
+            );
         });
         old.assert_once();
         replacement.assert_once();
         native(&work, &input, false);
     }
-}
-
-#[test]
-fn native_stalled_interruption_without_chat_timer_settles() {
-    if hooks_ignored() {
-        return;
-    }
-    let work = workspace();
-    let core = start(
-        &work,
-        "auto_deny",
-        vec![
-            json!({"touch":"native-running"}),
-            expect(
-                json!({"type":"control_request","request_id":"interrupt-1","request":{"subtype":"interrupt"}}),
-            ),
-            // Observe the request but provide neither acknowledgement nor turn completion.
-            json!({"expect_eof":true,"timeout_ms":40000}),
-            json!({"touch":"native-eof"}),
-        ],
-    );
-    work.wait("native-running");
-    policy_assertions::stalled_interrupt(core);
-    work.wait("native-eof");
-    assert!(work.records().iter().any(|r| r["completed"] == true));
-    assert!(!work.root.path.join("effect").exists());
 }

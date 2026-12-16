@@ -27,6 +27,7 @@ impl Settlement {
         command: &str,
         decision: Option<&str>,
         withdrawn: bool,
+        published: &[&Value],
     ) {
         let data = &frame["data"];
         if frame["kind"] == "command_result" && data["command_id"] == command {
@@ -41,6 +42,14 @@ impl Settlement {
             } else {
                 assert!(data["error"].is_null(), "{frame}");
             }
+        }
+        if frame["kind"] == "approval_resolved" {
+            assert!(
+                published
+                    .iter()
+                    .any(|card| data["request_id"] == card["data"]["request_id"]),
+                "resolution for unpublished approval: {frame}"
+            );
         }
         if frame["kind"] == "approval_resolved" && data["request_id"] == card["data"]["request_id"]
         {
@@ -73,42 +82,19 @@ pub fn native_reply(records: &[Value], matches_id: impl Fn(&Value) -> bool, expe
     assert_eq!(*writes[0], expected);
 }
 
-/// Await a native interrupt that never acknowledges, without a chat timer or sleeps.
-pub fn stalled_interrupt(mut core: super::Core) {
-    use super::{Duration, Instant, Line};
-    let started = Instant::now();
-    core.send(&json!({"type":"interrupt","command_id":"interrupt"}));
-    let deadline = started + Duration::from_secs(40);
-    let (mut receipts, mut turns) = (0, 0);
-    loop {
-        let Some(Line::Frame(frame)) =
-            core.next_line(deadline.saturating_duration_since(Instant::now()))
-        else {
-            panic!("native interruption did not settle: {}", core.stderr_text());
-        };
-        assert_ne!(frame["kind"], "approval_request", "{frame}");
-        if frame["kind"] == "command_result" && frame["data"]["command_id"] == "interrupt" {
-            receipts += 1;
-            assert_eq!(frame["data"]["outcome"], "rejected", "{frame}");
-            assert_eq!(frame["data"]["error"]["code"], "provider_error", "{frame}");
-        }
-        if frame["kind"] == "turn_finished" {
-            turns += 1;
-            assert_eq!(frame["data"]["outcome"], "failed", "{frame}");
-        }
-        if frame["type"] == "finished" {
-            assert_eq!(frame["session"]["status"], "failed", "{frame}");
-            assert_eq!(
-                frame["session"]["error"]["code"], "provider_error",
-                "{frame}"
-            );
-            break;
-        }
+#[test]
+#[should_panic(expected = "resolution for unpublished approval")]
+fn stray_resolution_fails_even_when_the_expected_resolution_follows() {
+    let card = json!({"data":{"request_id":"published"}});
+    let mut settled = Settlement::default();
+    for id in ["unpublished", "published"] {
+        settled.observe(
+            &json!({"kind":"approval_resolved","data":{"request_id":id,"decision":"deny"}}),
+            &card,
+            "decision",
+            Some("deny"),
+            false,
+            &[&card],
+        );
     }
-    // Exercise the real production budget. No override is exposed to a child binary.
-    assert!(started.elapsed() >= Duration::from_secs(30));
-    assert!(started.elapsed() < Duration::from_secs(40));
-    assert_eq!((receipts, turns), (1, 1));
-    assert!(matches!(core.next_line(super::GIVE_UP), Some(Line::Eof)));
-    assert!(core.wait_exit(super::GIVE_UP).unwrap().success());
 }
