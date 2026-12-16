@@ -726,21 +726,3 @@ pub(crate) fn configured_environment(
     environment.remove(std::ffi::OsStr::new("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"));
     Ok(environment)
 }
-
-/// Verify redacted configured same-process evidence without exposing account identifiers.
-#[cfg(test)]
-pub(crate) fn configured_claude_identity(data: &Value) -> Result<()> {
-    if !data.is_object() || data["authMethod"].is_null() || data["apiProvider"].is_null() {
-        return Err(unverified().into());
-    }
-    if data["authMethod"] != "claude.ai" || data["apiProvider"] != "firstParty" {
-        return Err(subscription_required().into());
-    }
-    if !data["subscriptionType"]
-        .as_str()
-        .is_some_and(|p| plan_supported(p, &CLAUDE_PLANS))
-    {
-        return Err(unverified().into());
-    }
-    Ok(())
-}

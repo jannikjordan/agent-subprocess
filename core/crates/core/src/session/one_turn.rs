@@ -28,6 +28,7 @@ struct State {
     deadline: Instant,
     screen: Option<Arc<Screen>>,
     text: String,
+    model: Option<String>,
     bytes: usize,
     completed: bool,
     failure: Option<Failure>,
@@ -79,6 +80,9 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         match frame["kind"].as_str() {
+            Some("session") => {
+                state.model = frame["data"]["model"].as_str().map(str::to_owned);
+            }
             Some("turn_started") => writer.event(RunEvent::Plain(EventKind::Started, None)),
             Some(kind @ ("answer_snapshot" | "answer_delta")) => {
                 let Some(text) = frame["data"]["text"].as_str() else {
@@ -338,6 +342,7 @@ pub(crate) async fn run(
         deadline,
         screen: None,
         text: String::new(),
+        model: None,
         bytes: 0,
         completed: false,
         failure: None,
@@ -365,7 +370,7 @@ pub(crate) async fn run(
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.screen = Some(screen.clone());
-                state.policy = policy.map(|(model, effort)| crate::providers::claude_session::configured::Policy::new(model, effort, screen.clone(), &environment));
+                state.policy = policy.map(|model| crate::providers::claude_session::configured::Policy::new(model, screen.clone(), &environment));
             });
             let id = RunIdentity { run_id: request.run_id.clone(), provider: request.provider };
             let mut frame = json!({
@@ -412,7 +417,7 @@ pub(crate) async fn run(
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
                 text: failure.is_none().then(|| std::mem::take(&mut state.text)),
                 error: failure.map(|f| f.to_json()), native_session_id: None,
-                actual_model: None, usage: None, structured_output: None,
+                actual_model: state.model.take(), usage: None, structured_output: None,
             }
         })
     }).await;

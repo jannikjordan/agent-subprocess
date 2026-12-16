@@ -198,6 +198,12 @@ pub(crate) async fn prepare(
         Provider::Claude,
         Provider::Claude.store(&request.environment, cwd),
     );
+    #[cfg(test)]
+    let store = if crate::session::one_turn::claude_policy().is_some() {
+        store.with_fixture_namespace(PathBuf::from(&request.cwd))
+    } else {
+        store
+    };
     let resume = request.resume.is_some();
     let bind = process::bounded_fs(
         hook_label!("claude-store-bind"),
@@ -418,7 +424,20 @@ impl Claude {
                 label: hook_label!("session"),
             };
             let initialized = AtomicBool::new(false);
-            match process::with_session_child_diagnostics(
+            #[cfg(test)]
+            if settings.configured.is_some() {
+                process::with_one_turn_child(spec, stop, startup, |stdin, stdout| {
+                    Connection::new(&settings, events, &self.store, pinned, stdin, stdout).exchange(
+                        controls,
+                        startup,
+                        &initialized,
+                    )
+                })
+                .await?;
+                events.close_input(|| {}).await?;
+                return Ok(());
+            }
+            let outcome = process::with_session_child_diagnostics(
                 spec,
                 stop,
                 startup,
@@ -447,8 +466,8 @@ impl Claude {
                         .map_or(error, Error::from)
                 },
             )
-            .await?
-            {
+            .await;
+            match outcome? {
                 Next::Close => {
                     events.close_input(|| {}).await?;
                     return Ok(());
@@ -683,6 +702,8 @@ impl<'a> Connection<'a> {
 
     async fn initialize(&mut self, startup: Instant) -> Result<()> {
         self.send(codec::control("initialize", "initialize"))?;
+        #[cfg(test)]
+        let mut acknowledged = false;
         loop {
             let frame = self.read().await?;
             match frame["type"].as_str() {
@@ -708,12 +729,17 @@ impl<'a> Connection<'a> {
                     if self.settings.requires_initialize_mode() || mode.is_some() {
                         check_mode(&self.settings.mode, mode.unwrap_or(&Value::Null))?;
                     }
-                    #[cfg(test)]
-                    if let Some(policy) = &self.settings.configured {
-                        policy
-                            .initialize(&Value::Object(body.clone()), &self.settings.selection)?;
-                    }
                     self.rename_builtin = body.get("commands").is_some_and(codec::supports_rename);
+                    #[cfg(test)]
+                    if self.settings.configured.is_some() {
+                        if acknowledged {
+                            return Err(codec::invalid().into());
+                        }
+                        acknowledged = true;
+                        if self.native_id.is_none() {
+                            continue;
+                        }
+                    }
                     return Ok(());
                 }
                 Some("control_request") => self.approval(frame, false).await?,
@@ -721,7 +747,11 @@ impl<'a> Connection<'a> {
                     self.observe_commands(&frame)
                 }
                 Some("system") if frame["subtype"] == "init" => {
-                    self.observe_init(&frame, startup)?
+                    self.observe_init(&frame, startup)?;
+                    #[cfg(test)]
+                    if self.settings.configured.is_some() && acknowledged {
+                        return Ok(());
+                    }
                 }
                 Some("system") if frame["subtype"] == "status" => {
                     self.observe_status(&frame)?;
@@ -979,6 +1009,13 @@ impl<'a> Connection<'a> {
     }
 
     async fn receive(&mut self, frame: Value, closing: bool) -> Result<()> {
+        #[cfg(test)]
+        if self.settings.configured.is_some()
+            && frame["type"] == "result"
+            && !frame["parent_tool_use_id"].is_null()
+        {
+            return Ok(());
+        }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "commands_changed" => {
                 self.observe_commands(&frame)
@@ -1043,6 +1080,19 @@ impl<'a> Connection<'a> {
                     .is_some_and(|id| frame["session_id"] != id)
                 {
                     return Err(codec::invalid().into());
+                }
+                #[cfg(test)]
+                if self.settings.configured.is_some() && frame["is_error"] == true {
+                    let failure = frame["errors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .chain(frame["result"].as_str())
+                        .find_map(recognized_error);
+                    if let Some(failure) = failure {
+                        return Err(failure.into());
+                    }
                 }
                 let outcome = match (frame["subtype"].as_str(), frame["is_error"].as_bool()) {
                     (Some("success"), Some(false))
@@ -1272,8 +1322,26 @@ impl<'a> Connection<'a> {
         #[cfg(test)]
         if let Some(policy) = &self.settings.configured {
             policy.model(&frame["model"], &self.settings.selection)?;
-            crate::auth::configured_claude_identity(&frame["account"])?;
-            if !frame["tools"].is_array() || !frame["mcp_servers"].is_array() {
+            if frame["apiKeySource"] != "none" {
+                return Err(Failure::new("subscription_required", "Claude configured runs require subscription authentication without an API key.").into());
+            }
+            if self
+                .model
+                .as_deref()
+                .is_some_and(|model| frame["model"] != model)
+            {
+                return Err(selection_mismatch().into());
+            }
+            if !frame["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(super::is_token))
+            }) || !frame["mcp_servers"].as_array().is_some_and(|servers| {
+                servers.iter().all(|v| {
+                    v["name"].as_str().is_some_and(super::is_token)
+                        && v["status"].as_str().is_some_and(super::is_token)
+                })
+            }) {
                 return Err(codec::invalid().into());
             }
         }
