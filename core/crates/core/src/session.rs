@@ -378,6 +378,8 @@ impl WriterClaim {
 }
 
 pub(crate) struct ProviderEvents {
+    #[cfg(test)]
+    test_hold: Option<Arc<transport::ApprovalHold>>,
     claim: Arc<WriterClaim>,
     events: mpsc::Sender<ProviderEvent>,
     gate: Arc<Mutex<ProviderState>>,
@@ -392,6 +394,7 @@ impl ProviderEvents {
     pub(crate) fn for_test() -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
         let provider = Self {
+            test_hold: None,
             claim: Arc::new(WriterClaim::new(Store::new(Provider::Claude, None), None)),
             events,
             gate: Arc::new(Mutex::new(ProviderState::default())),
@@ -1069,6 +1072,8 @@ async fn run_open(
             let mut transport = adapter.start(
                 &request,
                 ProviderEvents {
+                    #[cfg(test)]
+                    test_hold: transport::TEST_APPROVAL_HOLD.try_with(Clone::clone).ok(),
                     claim: Arc::clone(&claim),
                     events: events_tx,
                     gate: gate.clone(),
@@ -2663,6 +2668,7 @@ mod tests {
             ..ProviderState::default()
         }));
         let provider = ProviderEvents {
+            test_hold: None,
             claim: Arc::new(WriterClaim::new(Store::new(id.provider, None), None)),
             events,
             gate: gate.clone(),

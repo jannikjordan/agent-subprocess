@@ -204,3 +204,52 @@ class ConfiguredPolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('approval_policy', result.error.message)
                     self.assertEqual(writes, [])
                     self.assertFalse(any(row['event'] == 'read' and row['hex'] for row in read_observations(root / 'observed.jsonl')))
+
+    async def test_multiple_pending_eof_capacity_and_blocked_writes_settle(self):
+        from agent_subprocess import RunResult, RunError
+        from agent_subprocess._wire import Finished
+        for provider in ('claude', 'codex'):
+            for choice in ('auto_approve', 'auto_deny'):
+                for credited in (False, True):
+                    for shutdown in ('eof', 'capacity', 'blocked_write'):
+                        with self.subTest(provider=provider, choice=choice, credited=credited, shutdown=shutdown):
+                            session = self.session(provider, choice, credited)
+                            transport = session._transport
+                            transport.delay = True
+                            count = 4
+                            blocked = asyncio.Event()
+                            async def writable():
+                                blocked.set()
+                                await asyncio.Future()
+                            if shutdown == 'blocked_write':
+                                transport.session_writable = writable
+                            async with asyncio.timeout(_BUDGET):
+                                for i in range(count):
+                                    data = card('tool' if provider == 'claude' else 'command', request_id=f'pending-{i}')
+                                    await session._on_control(control(provider, i + 1, 'approval_request', **data), 100)
+                                if shutdown == 'blocked_write':
+                                    await blocked.wait()
+                                else:
+                                    await transport.ready.wait()
+                                    self.assertEqual(len(transport.frames), count)
+                                tasks = tuple(session._policy_tasks)
+                                self.assertEqual(len(tasks), count)
+                                if shutdown == 'capacity':
+                                    # Exhaust protected control storage while consumption stays paused.
+                                    with self.assertRaises(WireError) as caught:
+                                        for i in range(tables.SESSION_QUEUE_FRAMES + 1):
+                                            data = card(request_id=f'overflow-{i}')
+                                            await session._on_control(control(provider, count + i + 1, 'approval_request', **data), 100)
+                                    self.assertEqual(caught.exception.code, 'consumer_stalled')
+                                    tasks = tuple(session._policy_tasks)
+                                frames = list(transport.frames)
+                                session._publish(Finished(RunResult(session.run_id, provider, 'failed',
+                                    error=RunError('core_error', 'Synthetic EOF without receipts.'))))
+                                await asyncio.gather(*tasks, return_exceptions=True)
+                                self.assertFalse(session._receipts)
+                                self.assertFalse(session._policy_tasks)
+                                self.assertFalse(session._approvals)
+                                self.assertEqual(transport.frames, frames)
+                                with self.assertRaises(SessionError):
+                                    await session._reply('pending-0', 'deny')
+                                self.assertEqual(transport.frames, frames)
