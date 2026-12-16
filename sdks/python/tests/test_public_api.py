@@ -10,6 +10,7 @@ import inspect
 import json
 import re
 import typing
+from types import UnionType
 import unittest
 from pathlib import Path
 
@@ -31,11 +32,33 @@ def public_names(text: str) -> str:
 
 
 def annotation(value) -> str:
+    """Use one spelling for equivalent typing and native unions across Python versions."""
+    if typing.get_origin(value) in (typing.Union, UnionType):
+        return " | ".join(annotation(item) for item in typing.get_args(value))
+    if value is type(None):
+        return "None"
     return public_names(inspect.formatannotation(value))
 
 
+class RenderedAnnotation:
+    """Give inspect the canonical annotation without turning it into a quoted forward reference."""
+
+    def __init__(self, value):
+        self.text = annotation(value)
+
+    def __repr__(self):
+        return self.text
+
+
 def signature(target) -> str:
-    return public_names(str(inspect.signature(target)))
+    original = inspect.signature(target)
+    def canonical(value):
+        return value if value is inspect.Signature.empty else RenderedAnnotation(value)
+    stable = original.replace(
+        parameters=[item.replace(annotation=canonical(item.annotation)) for item in original.parameters.values()],
+        return_annotation=canonical(original.return_annotation),
+    )
+    return public_names(str(stable))
 
 
 def describe_callable(function) -> dict:
@@ -144,6 +167,15 @@ class PublicApiTest(unittest.TestCase):
             "review these members, then run make_api_snapshot.py",
         )
         self.assertEqual(SNAPSHOT.read_text("utf-8"), render(snapshot()))
+
+    def test_union_spellings_preserve_types_and_argument_order(self):
+        choice = typing.Literal["run", "interactive"]
+        self.assertEqual(annotation(typing.Optional[choice]), "Literal['run', 'interactive'] | None")
+        self.assertEqual(annotation(typing.Union[choice, str]), "Literal['run', 'interactive'] | str")
+        self.assertNotEqual(annotation(typing.Union[choice, str]), annotation(typing.Union[str, choice]))
+        def optional(value: typing.Optional[choice]):
+            pass
+        self.assertEqual(signature(optional), "(value: Literal['run', 'interactive'] | None)")
 
     def test_differences_are_reported_by_kind(self):
         reviewed = {"all": ["A", "B", "C"], "members": {"A": 1, "B": 2, "C": 3}}

@@ -145,6 +145,31 @@ impl Retention {
     }
 }
 
+/// The interactive cells enabled on this worker, independent of installation.
+pub(crate) fn inventory_interactive(provider: Provider) -> Vec<&'static str> {
+    [INTERACTIVE]
+        .into_iter()
+        .chain(PERMISSION_MODES.iter().map(|(_, feature)| *feature))
+        .filter(|feature| supports(provider, feature))
+        .collect()
+}
+
+/// Content-free worker evidence for operation-aware inventory, including revocations.
+pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
+    let Some(platform) = crate::platform::current() else {
+        return Vec::new();
+    };
+    run_rules::EVIDENCE
+        .iter()
+        .filter(|row| {
+            row.1 == provider.name()
+                && row.2 == platform.name()
+                && !hooks::evidence_off(provider.name(), row.0)
+        })
+        .map(|row| vec![row.0, row.3, row.4])
+        .collect()
+}
+
 /// A run opt-in a request may carry. Each feature's name, evidence rows and
 /// CLI option (`flag`, in providers) are mapped once, exhaustively.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -246,6 +246,13 @@ fn help(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
     }
     let field = |name: &str| spec.and_then(|spec| spec.get(name));
     let mut scope: Vec<&str> = args[..args.len() - 1].iter().map(String::as_str).collect();
+    if scope.len() > 1
+        && let Some(before) = field("nested_before")
+    {
+        if let Some(code) = run_before(context, json!({"before": before}).as_object().unwrap())? {
+            return Ok(code);
+        }
+    }
     if field("parent_for_nested") == Some(&Value::Bool(true)) && scope.len() > 1 {
         // Like a CLI that ignores an unknown word after a subcommand.
         scope.pop();

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- Add opt-in `list_providers(operation="run" | "interactive")` to collect
+  candidate facts with extra help or fallback-version probes as needed. Default
+  inventory keeps its existing probe sequence. Synchronous feature checks never
+  launch processes and explain how to request an unprobed surface.
+- Add explicit `operation="run"` and `operation="interactive"` selectors to
+  `ProviderInfo.feature_status()`. These checks use the returned inventory
+  candidate and worker capabilities, with version remedies and deferred
+  launch checks. Chat queries default to persistent sessions and exclude
+  mode/title changes for ephemeral sessions. Calls without `operation` keep the static S/T/D behavior.
+  Configured one-shot runs and automatic approval policies remain unavailable.
+
 ### Fixed
 
 - Recheck interactive approval decisions and exact permission scope at the

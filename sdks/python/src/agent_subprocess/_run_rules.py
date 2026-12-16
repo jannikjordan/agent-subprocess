@@ -169,3 +169,179 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
         failed = refusal(mode, eligible)
     if failed:
         raise RunSettingError(*failed)
+
+
+def freeze_facts(raw: dict) -> tuple:
+    """Decode only known inventory facts into immutable key/value tuples."""
+    if "feature_checks" not in raw:
+        return ()
+    checks = raw["feature_checks"]
+    if type(checks) is not dict:
+        raise ValueError()
+    result = []
+    for operation in ("run", "interactive"):
+        if operation not in checks:
+            continue
+        facts = checks[operation]
+        if type(facts) is not dict:
+            raise ValueError()
+        required = ("source", "version", "compatible", "problem", "evidence", "deferred")
+        if any(key not in facts for key in required):
+            raise ValueError()
+        if facts["source"] not in ("base", "fallback") or type(facts["compatible"]) is not bool:
+            raise ValueError()
+        for key in ("version", "problem", "minimum_version"):
+            if facts.get(key) is not None and type(facts[key]) is not str:
+                raise ValueError()
+        for key in ("evidence", "deferred"):
+            if type(facts[key]) is not list:
+                raise ValueError()
+        if any(type(x) is not str for x in facts["deferred"]):
+            raise ValueError()
+        parsed = {key: facts[key] for key in required if key not in ("evidence", "deferred")}
+        parsed["deferred"] = tuple(facts["deferred"])
+        if operation == "run":
+            if facts["source"] != "base" or facts["version"] != raw["version"] or facts["compatible"] != raw["compatible"]:
+                raise ValueError()
+            rows = facts["evidence"]
+            if any(type(row) is not list or len(row) != 3 or any(type(x) is not str for x in row) for row in rows):
+                raise ValueError()
+            caps = facts.get("capabilities")
+            if type(caps) is not dict or type(facts.get("session")) is not bool:
+                raise ValueError()
+            if any(value is not None and type(value) is not str for key, value in caps.items() if key in (*FEATURES, "persistent", "resume")):
+                raise ValueError()
+            parsed.update(evidence=tuple(map(tuple, rows)), session=facts["session"],
+                          capabilities=tuple((key, value) for key, value in caps.items() if key in (*FEATURES, "persistent", "resume")))
+        else:
+            if any(key not in facts for key in ("minimum_version", "ephemeral_error")):
+                raise ValueError()
+            if type(facts["minimum_version"]) is not str or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", facts["minimum_version"]):
+                raise ValueError()
+            if any(type(x) is not str for x in facts["evidence"]):
+                raise ValueError()
+            if facts["source"] == "base" and facts["version"] != raw["version"]:
+                raise ValueError()
+            error = facts.get("ephemeral_error")
+            if error is not None and (type(error) is not dict or error.get("code") != "unsupported_setting" or type(error.get("message")) is not str):
+                raise ValueError()
+            parsed.update(evidence=tuple(facts["evidence"]), minimum_version=facts.get("minimum_version"),
+                          ephemeral_error=None if error is None else (error["code"], error["message"]))
+        routes = facts.get("route_checks", {})
+        if type(routes) is not dict or any(type(key) is not str or (value is not None and type(value) is not str) for key, value in routes.items()):
+            raise ValueError()
+        parsed["route_checks"] = tuple(routes.items())
+        error = facts.get("probe_error")
+        if error is not None:
+            if type(error) is not dict or error.get("code") not in _tables.ERROR_CODES or type(error.get("message")) is not str:
+                raise ValueError()
+            parsed["probe_error"] = (error["code"], error["message"])
+        result.append((operation, tuple(parsed.items())))
+    return tuple(result)
+
+
+def operation_status(info, operation, permissions, session, resume, selected, approval_mode):
+    """Project one inventory's facts, without probing or authorizing a launch."""
+    from ._models import FeatureStatus
+
+    registry = _tables.DISCOVERY_FEATURES
+    if operation not in ("run", "interactive"):
+        raise ValueError("operation must be run or interactive.")
+    session = ("persistent" if operation == "interactive" else "ephemeral") if session is None else session
+    if type(resume) is not bool or session not in ("ephemeral", "persistent") or (resume and session != "persistent"):
+        raise ValueError("Invalid session or resume selector.")
+    if permissions not in ("prompt_only", "workspace_read", "user_cli"):
+        raise ValueError("Invalid permissions selector.")
+    if approval_mode not in _tables.APPROVAL_MODES:
+        raise ValueError("Invalid approval_mode selector.")
+    if type(selected) is not tuple or any(type(x) is not str or x not in registry for x in selected):
+        raise ValueError("selected must be a tuple of registered feature names.")
+    # The legacy default argument is translated to chat's own default only here.
+    if operation == "interactive" and permissions == "prompt_only":
+        permissions = "user_cli"
+    facts = dict(dict(getattr(info, "_feature_checks", ())).get(operation, ()))
+    hello = getattr(info, "_hello_features", ())
+    label = _label("provider", info.provider)
+    retention = "resume" if resume else session
+
+    def evaluate(names):
+        profile = "user_cli" if permissions == "user_cli" or "user_cli" in names else "workspace_read" if "workspace_read" in names else permissions
+        keep = "resume" if "resume" in names else "persistent" if "persistent" in names else retention
+        opts = tuple(x for x in FEATURES if x in names)
+        if operation == "run":
+            if profile == "user_cli":
+                return "unsupported_setting", 'Configured runs are unavailable in this build. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True.'
+            mode = RunMode(info.provider, host_os(), profile, keep, opts)
+            if opts and (failed := refusal(mode)):
+                return failed
+            if profile == "workspace_read" and host_os() != "darwin":
+                return "unsupported_setting", 'workspace_read requires a verified macOS worker. Use permissions="prompt_only".'
+            if any(x in names for x in ("approval_forwarding", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage")):
+                return "unsupported_setting", "This feature is unavailable for run. Use operation=\"interactive\" for chat features."
+        else:
+            if profile != "user_cli":
+                return "unsupported_setting", 'Interactive sessions require permissions="user_cli" and workspace_trusted=True.'
+            if keep == "ephemeral" and any(name in _tables.PERSISTENT_SESSION_COMMANDS for name in names):
+                return "unsupported_setting", 'This control requires session="persistent". Use session="persistent" to change the mode or title.'
+            if opts or "workspace_read" in names:
+                return "unsupported_setting", "Run-only features are unavailable for interactive sessions. Use operation=\"run\"."
+            if any(x in names for x in ("auto_approve", "auto_deny")):
+                return "unsupported_setting", "Approval policies are unavailable in this build. Omit approval_policy and handle approvals with events() and reply()."
+        bits = [*(opts if operation == "run" else ("interactive",))]
+        if keep != "ephemeral":
+            bits.append("session" if operation == "run" else "interactive")
+        if operation == "interactive" and keep == "ephemeral":
+            bits.append("interactive_ephemeral")
+        modes = tuple(x for x in ("auto_review", "full_access") if x in names or approval_mode == x)
+        if modes and operation == "interactive":
+            bits.append("interactive_permission_modes")
+        for bit in bits:
+            if bit not in hello:
+                return "core_error", f"{label} {names[-1]} needs a worker advertising {bit}. Upgrade the SDK and bundled core together."
+        if not facts:
+            if getattr(info, "_requested_operation", None) == operation:
+                return "core_error", f"{label} {operation} needs a worker advertising feature_checks. Upgrade the SDK and bundled core together."
+            return "unsupported_setting", f'{label} {operation} surface was not probed. Call list_providers(operation="{operation}") and query the returned inventory.' 
+        if facts.get("probe_error"):
+            return facts["probe_error"]
+        if operation == "run":
+            for opt in opts:
+                if (opt, profile, keep) not in facts["evidence"]:
+                    return "unsupported_setting", f"Use a worker with verified {opt} for {label} {profile} and {keep}."
+            if keep != "ephemeral" and not facts["session"]:
+                return "unsupported_setting", "Use a worker with verified session support."
+        elif "interactive" not in facts["evidence"] or any(f"interactive_{mode}" not in facts["evidence"] for mode in modes):
+            return "unsupported_setting", "Use a worker with verified interactive mode support."
+        if info.executable is None:
+            return "cli_missing", f"Install {label} CLI or select it with Client(executables=...)."
+        if operation == "interactive" and not facts["compatible"]:
+            return "unsupported_setting", facts["problem"] or f"Select a compatible {label} CLI with Client(executables=...)."
+        routes = dict(facts.get("route_checks", ()))
+        key = f"{profile}/{keep}"
+        if key not in routes:
+            return "core_error", f"{label} {names[-1]} needs a worker advertising feature_checks. Upgrade the SDK and bundled core together."
+        if routes[key] is not None:
+            return "unsupported_setting", routes[key]
+        if operation == "run":
+            for opt in opts:
+                opt_key = f"{key}/{opt}"
+                if opt_key not in routes:
+                    return "core_error", f"{label} {names[-1]} needs a worker advertising feature_checks. Upgrade the SDK and bundled core together."
+                if routes[opt_key] is not None:
+                    return "unsupported_setting", routes[opt_key]
+        elif keep == "ephemeral" and facts.get("ephemeral_error"):
+            return facts["ephemeral_error"]
+        return None
+
+    checks = []
+    for name in registry:
+        failed = evaluate((*selected, name))
+        deferred = () if failed else tuple(facts["deferred"])
+        message = failed[1] if failed else None
+        if not failed and operation == "run" and info.provider == "codex" and "reports" in (*selected, name):
+            deferred += ("developer_instructions",)
+            message = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch."
+        checks.append(FeatureStatus(name, failed is None, failed[0] if failed else None, message,
+                                    facts.get("minimum_version") if operation == "interactive" and retention == "ephemeral" else None,
+                                    deferred))
+    return tuple(checks)

@@ -286,6 +286,7 @@ def encode_list_providers(
     include_usage: bool,
     deadline_seconds: float,
     executables: Mapping[Provider, object] | None = None,
+    operation: str | None = None,
 ) -> bytes:
     """Encode the `list_providers` frame, with its trailing newline."""
     if not isinstance(include_usage, bool):
@@ -295,6 +296,10 @@ def encode_list_providers(
         "include_usage": include_usage,
         "deadline_seconds": _deadline(deadline_seconds),
     }
+    if operation is not None:
+        if operation not in ("run", "interactive"):
+            raise _bad_request("operation must be run or interactive.")
+        frame["operation"] = operation
     if executables is not None and not isinstance(executables, Mapping):
         raise _bad_request("The executable overrides must map providers to paths.")
     if executables:
@@ -1112,6 +1117,7 @@ _PROVIDER_INFO = {
     "usage_status": Field(_one_of(*_USAGE_STATUSES)),
     "error": _INVENTORY_ERROR,
     "features": _FEATURE_LIST,
+    "feature_checks": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
 }
 _HELLO = {
     "protocol": Field(_is_protocol_token),
@@ -1290,11 +1296,22 @@ def _rate_limit(raw: dict[str, Any]) -> RateLimitWindow:
     )
 
 
+def _feature_checks(raw: dict) -> tuple:
+    """Validate known candidate facts and freeze them without retaining extensions."""
+    from ._run_rules import freeze_facts
+    if isinstance(raw.get("feature_checks"), _ExactPayload):
+        raw = {**raw, "feature_checks": raw["feature_checks"].value()}
+    try:
+        return freeze_facts(raw)
+    except (ValueError, TypeError, KeyError):
+        raise _bad_frame("The core reported invalid feature checks.") from None
+
+
 def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
     if raw["provider"] != provider:
         raise _bad_frame("The core must report codex and claude, in that order.")
     executable = raw["executable"]
-    return ProviderInfo(
+    result = ProviderInfo(
         provider=provider,
         executable=None if executable is None else Path(executable),
         version=raw["version"],
@@ -1306,6 +1323,9 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         error=_run_error(raw["error"]),
         features=tuple(raw.get("features", ())),
     )
+
+    object.__setattr__(result, "_feature_checks", _feature_checks(raw))
+    return result
 
 
 def _inventory(entries: list[dict[str, Any]]) -> tuple[ProviderInfo, ...]:

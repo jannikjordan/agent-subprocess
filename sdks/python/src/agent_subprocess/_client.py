@@ -12,6 +12,7 @@ import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from . import _protocol_tables
 from ._run_rules import preflight
@@ -140,16 +141,19 @@ class Client:
         self._core = configured_core()
 
     async def list_providers(
-        self, *, include_usage: bool = False, deadline_seconds: float = 15
+        self, *, include_usage: bool = False, deadline_seconds: float = 15,
+        operation: Literal["run", "interactive"] | None = None
     ) -> tuple[ProviderInfo, ProviderInfo]:
-        """Read installation and account snapshots for Codex and Claude without inference."""
+        """Read provider snapshots without inference; operation opts into extra capability probes."""
+        if operation is not None and operation not in ("run", "interactive"):
+            raise ValueError("operation must be run or interactive.")
         if type(include_usage) is not bool:
             raise ValueError("include_usage must be a boolean.")
         try:
             _deadline(deadline_seconds)
         except WireError as error:
             raise ValueError(error.message) from None
-        operation = InventoryOperation(include_usage, deadline_seconds, self._executables)
+        operation = InventoryOperation(include_usage, deadline_seconds, self._executables, operation)
         transport = CoreTransport(self._core, operation, lambda frame: None)
         try:
             finished = await transport.result()
