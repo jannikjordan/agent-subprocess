@@ -226,6 +226,9 @@ impl AppServer {
             };
             let context = &mut request;
             let controls = &mut *controls;
+            // A configured close has one deadline for stdout EOF, exit and settlement.
+            let close_by = std::sync::OnceLock::new();
+            let close_by = &close_by;
             let exchange = |stdin, stdout| async move {
                 let opened = Connection::open(stdin, stdout, context, self, events, startup);
                 let connection = tokio::select! {
@@ -248,11 +251,13 @@ impl AppServer {
                         mode_changes_after,
                     ))
                     .await?;
-                connection.drive(controls, &self.store).await
+                connection.drive(controls, &self.store, close_by).await
             };
             let session =
                 process::with_session_child(spec, stop, startup, exchange, |next| match next {
-                    Next::Close if self.configured => Some(one_turn_close(events)),
+                    Next::Close if self.configured => {
+                        Some(*close_by.get_or_init(|| one_turn_close(events)))
+                    }
                     Next::Close => events.graceful_close_deadline(),
                     Next::Reopen { .. } => None,
                 });
@@ -745,37 +750,10 @@ impl<'a> Connection<'a> {
         }
     }
 
-    /// Configured runs keep the account `account/read` proved. Any other account
-    /// report fails closed, through the same path as settings drift.
-    fn observe_account(&self, message: &Message) -> std::result::Result<(), Failure> {
-        let (Some(plan), Message::Notification { method, params }) = (&self.account_plan, message)
-        else {
-            return Ok(());
-        };
-        let params = params.as_ref().unwrap_or(&Value::Null);
-        match method.as_str() {
-            "account/updated"
-                if params["authMode"] == "chatgpt"
-                    && params["planType"]
-                        .as_str()
-                        .is_some_and(|reported| reported.eq_ignore_ascii_case(plan)) =>
-            {
-                Ok(())
-            }
-            "account/updated" if params["authMode"].is_null() => Err(Failure::new(
-                "auth_required",
-                "Codex signed out during this run. Sign in using the provider CLI and retry.",
-            )),
-            "account/updated" | "account/login/completed" => Err(Failure::new(
-                "subscription_required",
-                "Codex reported a different account during this run.",
-            )),
-            _ => Ok(()),
-        }
-    }
-
     fn observe_settings(&mut self, message: &Message) -> std::result::Result<(), Failure> {
-        self.observe_account(message)?;
+        if let Some(plan) = &self.account_plan {
+            account_drift(plan, message)?;
+        }
         let expected = self.settings.resume_id.as_deref().unwrap_or(&self.thread);
         if let Message::Notification {
             method,
@@ -809,6 +787,7 @@ impl<'a> Connection<'a> {
         mut self,
         controls: &mut mpsc::Receiver<Control>,
         store: &Store,
+        close_by: &std::sync::OnceLock<Instant>,
     ) -> Result<Next> {
         let mut turn: Option<Turn> = None;
         // A configured turn keeps its authority after it ends, through stdout EOF.
@@ -824,10 +803,14 @@ impl<'a> Connection<'a> {
                     if self.configured {
                         // The worker already consumed this close, so a late failure is
                         // reported here and the connection still closes normally.
-                        let until = one_turn_close(self.events);
+                        let until = *close_by.get_or_init(|| one_turn_close(self.events));
                         let late = drain(
                             &mut self.reader,
-                            &self.thread,
+                            Late {
+                                thread: &self.thread,
+                                settings: &self.settings,
+                                plan: self.account_plan.as_deref(),
+                            },
                             ended.as_mut(),
                             self.events,
                             until,
@@ -1507,36 +1490,86 @@ fn one_turn_close(events: &ProviderEvents) -> Instant {
         .map_or(budget, |until| until.min(budget))
 }
 
-/// Read stdout after a configured run closed stdin, until EOF or the close budget.
-/// Late reports must agree with the ended turn; a request can no longer be refused.
+/// Configured runs keep the account `account/read` proved. Any other account
+/// report fails closed, through the same path as settings drift.
+fn account_drift(plan: &str, message: &Message) -> std::result::Result<(), Failure> {
+    let Message::Notification { method, params } = message else {
+        return Ok(());
+    };
+    let params = params.as_ref().unwrap_or(&Value::Null);
+    match method.as_str() {
+        "account/updated"
+            if params["authMode"] == "chatgpt"
+                && params["planType"]
+                    .as_str()
+                    .is_some_and(|reported| reported.eq_ignore_ascii_case(plan)) =>
+        {
+            Ok(())
+        }
+        "account/updated" if params["authMode"].is_null() => Err(Failure::new(
+            "auth_required",
+            "Codex signed out during this run. Sign in using the provider CLI and retry.",
+        )),
+        "account/updated" | "account/login/completed" => Err(Failure::new(
+            "subscription_required",
+            "Codex reported a different account during this run.",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The connection checks a configured drain still applies after stdin closed.
+struct Late<'a> {
+    thread: &'a str,
+    settings: &'a ThreadSettings,
+    plan: Option<&'a str>,
+}
+
+/// Read stdout after a configured run closed stdin, through EOF before the close
+/// deadline. Account and settings reports keep their live checks; other reports
+/// must agree with the ended turn; a request can no longer be refused.
 async fn drain(
     reader: &mut rpc::Reader<BufReader<ChildOutput>>,
-    thread: &str,
+    late: Late<'_>,
     mut ended: Option<&mut Turn>,
     events: &ProviderEvents,
     until: Instant,
 ) -> Result<()> {
     loop {
         let Ok(frame) = timeout_at(until, reader.next()).await else {
-            // Exit and settlement enforcement judges a child that keeps stdout open.
+            // Unvalidated output, even an unfinished frame, cannot end in success.
+            return Err(Failure::protocol(
+                "Codex App Server output did not end within the close budget.",
+            )
+            .into());
+        };
+        let message =
+            frame.map_err(|error| exchange_failure("drain", ExchangeError::Read(error)))?;
+        let Some(message) = message else {
             return Ok(());
         };
-        match frame.map_err(|error| exchange_failure("drain", ExchangeError::Read(error)))? {
-            None => return Ok(()),
-            Some(Message::Request { .. }) => {
+        if let Some(plan) = late.plan {
+            account_drift(plan, &message)?;
+        }
+        match message {
+            Message::Request { .. } => {
                 return Err(
                     Failure::protocol("Codex sent a request after its input closed.").into(),
                 );
             }
-            Some(Message::Notification {
+            Message::Notification {
                 method,
                 params: Some(params),
-            }) if params["threadId"] == thread => {
-                if let Some(turn) = ended.as_deref_mut() {
+            } if params["threadId"] == late.thread => {
+                if method == SETTINGS_UPDATED {
+                    late.settings
+                        .attest_update(&params["threadSettings"])
+                        .map_err(AttestationRefusal::failure)?;
+                } else if let Some(turn) = ended.as_deref_mut() {
                     turn.ended_notification(&method, &params, events).await?;
                 }
             }
-            Some(_) => {}
+            _ => {}
         }
     }
 }

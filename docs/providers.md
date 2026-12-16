@@ -719,7 +719,9 @@ requests, elicitations and unknown requests are refused natively. The answer is
 the one final assistant item of the acknowledged turn under the same rule as
 exec, published once after a successful `turn/completed`. The ended turn keeps
 that authority until stdout ends: another outcome or a changed or new assistant
-item fails the run, and a request after stdin closed fails it too. A failed turn
+item fails the run, and a request after stdin closed fails it too. Account and
+settings reports keep their checks after stdin closes. Stdout must end within
+the one close deadline that also bounds the exit and settlement check. A failed turn
 is classified from `codexErrorInfo`, a final `error` notification (retried ones
 are ignored) or its message, so limits report `quota_exceeded` without provider
 text. The run also needs a zero exit and settled descendants within the one-turn

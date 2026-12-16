@@ -508,16 +508,19 @@ refusal messages are written as literals. Cases cover:
   overtakes the start response;
 - after a successful completion, a conflicting outcome or a changed or new
   assistant item fails while identical replays pass, both before and after stdin
-  closes; a request after stdin closes fails, and requests while an interrupted
-  turn awaits its acknowledgement are refused natively;
+  closes; after stdin closes, a request, sign-out, another account, invalid
+  settings, a delayed end and an unfinished frame each fail even when the child
+  then exits with zero, while unchanged reports pass; requests while an
+  interrupted turn awaits its acknowledgement are refused natively;
 - refused questions, permission requests, elicitations and unknown or early
   requests; command and file approvals forwarded with a manual reply; denial of a
   pending approval at turn end; drift interruption;
 - limits classified from `codexErrorInfo` (named kinds and HTTP 429), a final
   `error` notification, the message text and a rejected `turn/start`, retried
   limits that still answer, and private provider text;
-- a nonzero exit, a stalled exit and a lingering descendant after a valid answer,
-  each failing and each followed by a successful run on the same store.
+- after a valid answer, a nonzero exit, a stall with stdout open or closed and a
+  lingering descendant holding stdout, each failing and each followed by a
+  successful run on the same store.
 
 Policy (A2) replies are not exercised through these fixtures.
 `providers/codex_app_server/answer.rs` unit tests cover the delta projection a

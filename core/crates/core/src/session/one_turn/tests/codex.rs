@@ -987,6 +987,8 @@ fn account_updated(auth: Value, plan: Value) -> Value {
 #[tokio::test]
 async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_answer() {
     let unsettled = "The CLI did not exit and settle within the close budget.";
+    // Open stdout fails at the shared close deadline before settlement is judged.
+    let open = "Codex App Server output did not end within the close budget.";
     let cases = [
         (
             "nonzero exit",
@@ -994,17 +996,25 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
             "The CLI exited unsuccessfully after its answer.",
         ),
         (
-            "stalled exit",
+            "stalled with open stdout",
             vec![json!({"wait_for_file":"never-released"})],
+            open,
+        ),
+        (
+            "stalled after closing stdout",
+            vec![
+                json!({"close_stdout":true}),
+                json!({"wait_for_file":"never-released"}),
+            ],
             unsettled,
         ),
         (
-            "lingering child",
+            "lingering child holding stdout",
             vec![
                 json!({"spawn":{"steps":[{"wait_for_file":"never-released"}]}}),
                 json!({"exit":0}),
             ],
-            unsettled,
+            open,
         ),
     ];
     for (name, tail, message) in cases {
@@ -1192,30 +1202,84 @@ async fn configured_codex_rejects_contradicting_reports_after_a_successful_compl
 /// the ended turn, and a request can no longer be refused, so both fail the run.
 #[tokio::test]
 async fn configured_codex_validates_stdout_after_closing_input() {
+    // Each case has its own workspace; "CWD" is replaced per case.
+    let cwd = "CWD";
+    let settings = |policy: &str| {
+        notify(
+            "thread/settings/updated",
+            json!({"threadId":ID,"threadSettings":{
+                "cwd":cwd,"approvalPolicy":policy,"approvalsReviewer":"user","activePermissionProfile":null,
+                "sandboxPolicy":{"type":"readOnly","networkAccess":false},
+                "environments":[{"environmentId":"local","cwd":cwd,"runtimeWorkspaceRoots":[cwd]}],
+            }}),
+        )
+    };
     let request = json!({"send":{"id":"late","method":"item/tool/requestUserInput",
         "params":{"threadId":ID,"turnId":TURN,"itemId":"q1","questions":[]}}});
-    for (name, late, message) in [
+    let unfinished = "Codex App Server output did not end within the close budget.";
+    // The child is slower than the one close budget, then exits with zero.
+    let slow = json!({"sleep_ms":400});
+    let cases = [
         (
             "conflicting outcome",
-            completed("failed"),
+            vec![completed("failed")],
             Some("Codex reported conflicting turn completions."),
         ),
         (
             "changed item",
-            message("item/completed", "m1", Some("final_answer"), "Other"),
+            vec![message(
+                "item/completed",
+                "m1",
+                Some("final_answer"),
+                "Other",
+            )],
             Some("Codex changed a completed assistant item."),
         ),
         (
             "late request",
-            request,
+            vec![request],
             Some("Codex sent a request after its input closed."),
         ),
-        ("identical replay", completed("completed"), None),
-    ] {
+        (
+            "sign-out",
+            vec![account_updated(Value::Null, Value::Null)],
+            Some("Codex signed out during this run. Sign in using the provider CLI and retry."),
+        ),
+        (
+            "other account",
+            vec![account_updated(json!("chatgpt"), json!("free"))],
+            Some("Codex reported a different account during this run."),
+        ),
+        (
+            "invalid settings",
+            vec![settings("never")],
+            Some("Codex returned a different approval policy."),
+        ),
+        ("delayed end", vec![slow.clone()], Some(unfinished)),
+        (
+            "unfinished frame",
+            vec![json!({"stdout":"{\"method\":"}), slow],
+            Some(unfinished),
+        ),
+        (
+            "unchanged reports",
+            vec![
+                completed("completed"),
+                settings("on-request"),
+                account_updated(json!("chatgpt"), json!("plus")),
+            ],
+            None,
+        ),
+    ];
+    for (name, late, message) in cases {
         let codex = Codex::new();
         let mut steps = codex.turn(answer("Final"));
-        // The script reaches these frames only after it saw stdin close.
-        steps.extend([late, json!({"exit":0})]);
+        // The script reaches these steps only after it saw stdin close.
+        let late = Value::Array(late)
+            .to_string()
+            .replace("\"CWD\"", &json!(codex.cwd()).to_string());
+        steps.extend(serde_json::from_str::<Vec<Value>>(&late).unwrap());
+        steps.push(json!({"exit":0}));
         codex.script(steps);
         let (result, _) = codex.run().await;
         match message {
