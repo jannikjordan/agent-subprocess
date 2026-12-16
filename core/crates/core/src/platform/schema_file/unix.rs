@@ -63,11 +63,25 @@ pub(super) fn verify_linux_filesystem(magic: impl Into<i128>, access: Access) ->
         i128::from(libc::XFS_SUPER_MAGIC),
         i128::from(libc::TMPFS_MAGIC),
     ];
-    // OverlayFS enforces DAC on overlay inodes. Keep storage on a verified
-    // native filesystem so schema identity does not depend on overlay copy-up.
-    let overlay_ancestor =
-        access == Access::Ancestor && magic == i128::from(libc::OVERLAYFS_SUPER_MAGIC);
-    (supported.contains(&magic) || overlay_ancestor)
+    verify_linux_storage(
+        supported.contains(&magic),
+        magic == i128::from(libc::OVERLAYFS_SUPER_MAGIC),
+        access,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn verify_linux_storage(native: bool, overlay: bool, access: Access) -> io::Result<()> {
+    // Ancestor DAC checks protect traversal. Storage additionally needs stable
+    // device/inode identity for launch binding and identity-checked cleanup.
+    // See docs/providers.md#linux-schema-file-storage for the OverlayFS analysis.
+    if overlay && access != Access::Ancestor {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            super::OverlayStorageRefused,
+        ));
+    }
+    (native || overlay && access == Access::Ancestor)
         .then_some(())
         .ok_or_else(refused)
 }
@@ -89,25 +103,34 @@ pub(super) fn verify(
     _profile_container: bool,
 ) -> io::Result<()> {
     let info = file.metadata()?;
-    let owner = info.uid();
-    let mode = info.mode() & 0o7777;
+    verify_permissions(namespace.0, info.uid(), info.mode() & 0o7777, kind, access)?;
+    #[cfg(target_os = "macos")]
+    crate::claims::check_schema_acl(file)?;
+    Ok(())
+}
+
+pub(super) fn verify_permissions(
+    user: u32,
+    owner: u32,
+    mode: u32,
+    kind: Kind,
+    access: Access,
+) -> io::Result<()> {
     // The local Linux filesystems above expose the POSIX access ACL mask in
     // the group mode bits. In a sticky directory, the directory owner can
     // replace children, so that owner must also be trusted.
-    let trusted = owner == 0 || owner == namespace.0;
+    let trusted = owner == 0 || owner == user;
     let sticky = trusted && mode & 0o1000 != 0;
-    let private = owner == namespace.0 && mode == 0o700;
+    let private = owner == user && mode == 0o700;
     let allowed = match (kind, access) {
         (Kind::Directory, Access::Ancestor) => sticky || trusted && mode & 0o022 == 0,
         (Kind::Directory, Access::Base) => sticky || private,
         (Kind::Directory, Access::Private) => private,
-        (Kind::File, _) => owner == namespace.0 && mode == 0o600,
+        (Kind::File, _) => owner == user && mode == 0o600,
     };
     if !allowed {
         return Err(refused());
     }
-    #[cfg(target_os = "macos")]
-    crate::claims::check_schema_acl(file)?;
     Ok(())
 }
 

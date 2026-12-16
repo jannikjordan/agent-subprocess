@@ -8,6 +8,10 @@
   native write boundary. Bound native refusal writes even when chat has no
   approval timer, and prevent further grants after a refusal write fails.
   Existing manual approval choices remain unchanged.
+- Explain refused OverlayFS temporary storage in Codex structured-output
+  errors when no safe schema-file base is available. The error advises
+  mounting a tmpfs for `TMPDIR` or selecting a native volume. OverlayFS
+  storage remains refused; verified native storage fallbacks still work.
 
 ## 0.6.0
 

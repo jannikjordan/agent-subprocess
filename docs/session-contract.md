@@ -57,6 +57,12 @@ failures remain failed results with one terminal event. `Session.wait()`
 returns that result. Bare legacy requests retain their existing result path.
 [Provider availability](providers.md#structured-output)
 
+On Linux, Codex also needs a private schema-file base outside the workspace
+on ext4, btrfs, xfs or tmpfs. If temporary storage is on OverlayFS and no
+safe fallback works, `wait()` returns `provider_error` with the cause and
+fix: mount a tmpfs for `TMPDIR` or set `TMPDIR` to a native volume.
+[Storage permissions and identity checks](providers.md#linux-schema-file-storage)
+
 ## Task reports
 
 Set `RunRequest.reports=ReportSpec((ReportType("checks_finished",
