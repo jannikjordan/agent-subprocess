@@ -159,8 +159,8 @@ A core-owned Claude `--settings` overlay disables agent teams and automatic
 main-model switching for this operation. Init team tools refuse. This preserves
 main-run lifecycle and model checks without changing the user's settings files.
 Fully enabled agent teams require separate qualification. Ordinary permissions,
-hooks and native memory remain loaded. The overlay's effectiveness still needs
-live qualification on the installed CLI. [Settings precedence](https://code.claude.com/docs/en/settings),
+hooks and native memory remain loaded. On Claude Code 2.1.348, the configured run received the overlay
+(agent teams off, model switching off) and exposed no team tools. [Settings precedence](https://code.claude.com/docs/en/settings),
 [agent teams](https://code.claude.com/docs/en/agent-teams).
 
 Codex accepts string `service_tier` preferences. Both thread/start and turn/start

@@ -92,6 +92,20 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
     assert_entry_failure = _preflight_tests.EntryTest.assert_entry_failure
     wire = _preflight_tests.WireTest.wire
 
+    async def test_process_conformance_delta_remedy_matches_all_worker_oses(self):
+        path = Path(__file__).resolve().parents[3] / 'protocol/conformance/cases/errors/codex_answer_deltas.json'
+        case = json.loads(path.read_text())
+        self.assertNotIn('tags', case)
+        wire = case['request']
+        request = RunRequest(wire['provider'], '.', Prompt.text(wire['prompt']['text']),
+                             answer_deltas=wire['answer_deltas'])
+        for host in ('darwin', 'linux', 'win32'):
+            with self.subTest(host=host), patch.object(_run_rules, 'host_os', return_value=host):
+                with self.assertRaises(RunSettingError) as caught:
+                    _run_rules.preflight(request)
+                self.assertEqual({'code': caught.exception.code, 'message': caught.exception.message},
+                                 case['expect']['result']['error'])
+
     async def test_every_clean_d_selection_and_overlap_on_three_entry_paths(self):
         for os_name in ('darwin', 'linux', 'win32'):
             for fields, message in cases(os_name):
