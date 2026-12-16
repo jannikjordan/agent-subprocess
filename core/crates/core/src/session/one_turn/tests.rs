@@ -14,8 +14,8 @@ impl Case {
         let base = fs::canonicalize(root.path()).unwrap();
         let cwd = base.join("workspace");
         let home = base.join("home");
-        fs::create_dir_all(&cwd).unwrap();
-        fs::create_dir_all(&home).unwrap();
+        crate::platform::create_private_directory(&cwd).unwrap();
+        crate::platform::create_private_directory(&home).unwrap();
         fs::write(base.join("native.json"), json!({"observe":"native-observed.jsonl", "run":{"steps":[{"read_stdin":{"expect":"Synthetic\n\"escaped\""}}]}}).to_string()).unwrap();
         let adapter = base.join("adapter.json");
         fs::write(
@@ -787,7 +787,7 @@ mod claude_configured {
     const ID: &str = "00000000-0000-4000-8000-000000000c1a";
     fn setup(caller: Option<&str>, managed: Option<Value>) -> (Case, RunFrame, Fixture) {
         let case = Case::new(vec![]);
-        fs::create_dir(case.home.join(".claude")).unwrap();
+        crate::platform::create_private_directory(&case.home.join(".claude")).unwrap();
         let mut fixture = case.fixture();
         fixture.adapter = PathBuf::new();
         let policy = case.home.join("managed-settings.json");
@@ -855,6 +855,28 @@ mod claude_configured {
             let (case, request, fixture) = setup(caller, Some(json!({"model":"managed-model"})));
             let (result, _) = case.run(request, fixture).await;
             assert_eq!(result["result"]["status"], "succeeded", "{result}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for directory in [&case.home, &case.cwd] {
+                    assert_eq!(
+                        fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+                        0o700
+                    );
+                }
+                for lock in fs::read_dir(case.cwd.join(if cfg!(target_os = "linux") {
+                    ".agent-subprocess/claims"
+                } else {
+                    "agent-subprocess/claims"
+                }))
+                .unwrap()
+                {
+                    assert_eq!(
+                        lock.unwrap().metadata().unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                }
+            }
             let records = records(&case);
             let runs: Vec<_> = records
                 .iter()

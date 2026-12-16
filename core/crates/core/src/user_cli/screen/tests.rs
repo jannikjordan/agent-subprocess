@@ -364,11 +364,16 @@ fn nonregular_files_aliases_unknown_roots_and_limits_refuse() {
     let deep = (0..129).fold(fixture.cwd.clone(), |p, _| p.join("d"));
     assert!(screen.roots(&deep).is_err());
     let mut screen = Screen::new(Provider::Codex, Environment::new(), deadline());
+    // Simulate earlier reads so repeated witness checks exercise the exact aggregate
+    // boundary with small files, independent of disk throughput under parallel load.
+    const CHUNK: usize = 1024;
+    screen.bytes = MAX_TOTAL - 8 * CHUNK;
     for index in 0..8 {
         let p = fixture.cwd.join(format!("size-{index}"));
-        fixture.write(&p, vec![b' '; MAX_FILE]);
+        fixture.write(&p, vec![b' '; CHUNK]);
         screen.read(&p).unwrap();
     }
+    assert_eq!(screen.bytes, MAX_TOTAL);
     fixture.write(fixture.cwd.join("excess"), b"x");
     assert!(screen.read(&fixture.cwd.join("excess")).is_err());
 }

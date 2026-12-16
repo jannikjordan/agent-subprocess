@@ -90,6 +90,7 @@ class PolicyTest(unittest.TestCase):
                             request = RunRequest(provider, ".", Prompt.text("test"), permissions=profile,
                                 session="persistent" if retention == "resume" else retention,
                                 resume_session_id="00000000-0000-0000-0000-000000000001" if retention == "resume" else None,
+                                workspace_trusted=profile == "user_cli",
                                 approval_policy=status.name, output_schema={} if "output_schema" in selected else None,
                                 answer_deltas="answer_deltas" in selected)
                             with self.assertRaises(RunSettingError) as caught:

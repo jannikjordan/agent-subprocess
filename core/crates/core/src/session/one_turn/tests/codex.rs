@@ -50,7 +50,7 @@ impl Codex {
     fn new() -> Self {
         let case = Case::new(success());
         let base = fs::canonicalize(case.root.path()).unwrap();
-        fs::create_dir_all(case.home.join(".codex")).unwrap();
+        crate::platform::create_private_directory(&case.home.join(".codex")).unwrap();
         Self { case, base }
     }
 

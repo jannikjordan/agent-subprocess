@@ -66,3 +66,25 @@ a configured failure never borrows a chat candidate's evidence.
 both `status="PASS"` and `enabled=true`, followed by regenerating protocol tables.
 Synthetic evidence in tests does not qualify a real account or host. See
 [provider verification](providers.md) and [the session contract](session-contract.md).
+
+## Reproducing mixed-version checks
+
+`sdks/python/tests/test_configured_versions.py` accepts external frozen artifacts:
+
+- `AGENT_SUBPROCESS_FROZEN_060_SDK`: the `sdks/python/src` directory extracted
+  from v0.6.0, with its adjacent `pyproject.toml`.
+- `AGENT_SUBPROCESS_PRIOR_CORE`: the native core binary built from v0.6.0.
+- `AGENT_SUBPROCESS_CORE_PATH`: the candidate core binary under test.
+
+Run `PYTHONPATH=sdks/python/src:sdks/python/tests python3 -m unittest test_configured_versions -v`. The fixture helpers use the local fake
+CLI and fake core; `AGENT_SUBPROCESS_FAKE_CLI` and `AGENT_SUBPROCESS_FAKE_CORE`
+can name prebuilt binaries. Artifact-dependent tests skip with the missing
+variable's name when unset. A supplied invalid path fails. The raw-wire and
+scripted missing-bit checks run independently of frozen artifacts.
+
+The checks run the frozen SDK in a separate interpreter against the candidate,
+including clean execution, inventory and missing-consent refusals for both
+providers. They also check current Python against the actual prior core and
+scripted missing capabilities. Refusals require zero provider launches;
+missing-capability handshakes must leave core stdin untouched. Artifacts remain
+outside the repository and no account or live provider is used.
