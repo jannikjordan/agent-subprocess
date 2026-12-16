@@ -205,7 +205,9 @@ impl Turn {
             if let Some(failure) = assistant_error(&frame["error"]) {
                 return Err(failure.into());
             }
-            if frame["message"]["model"].as_str() != model {
+            if frame["message"]["model"] != "<synthetic>"
+                && frame["message"]["model"].as_str() != model
+            {
                 return Err(selection_mismatch().into());
             }
         }

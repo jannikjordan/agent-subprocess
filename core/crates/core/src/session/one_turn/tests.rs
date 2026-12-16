@@ -1352,4 +1352,44 @@ mod claude_configured {
             }
         }
     }
+    #[tokio::test]
+    async fn uc_review_synthetic_diagnostics_do_not_publish_or_hide_errors() {
+        for (model, error, code) in [
+            ("<synthetic>", None, None),
+            ("<synthetic>", Some("rate_limit"), Some("quota_exceeded")),
+            (
+                "<synthetic>",
+                Some("authentication_failed"),
+                Some("auth_required"),
+            ),
+            ("<synthetic-extra>", None, Some("unsupported_setting")),
+        ] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let mut diagnostic = steps[4].clone();
+                diagnostic["send"]["message"]["model"] = json!(model);
+                diagnostic["send"]["message"]["content"][0]["text"] = json!("Diagnostic text");
+                if let Some(error) = error {
+                    diagnostic["send"]["error"] = json!(error);
+                }
+                steps.insert(4, diagnostic);
+            });
+            let (result, events) = case.run(request, fixture).await;
+            let snapshots: Vec<_> = events
+                .iter()
+                .filter(|e| e["kind"] == "answer_snapshot")
+                .map(|e| e["text"].clone())
+                .collect();
+            if let Some(code) = code {
+                assert_eq!(result["result"]["status"], "failed", "{result}");
+                assert_eq!(result["result"]["error"]["code"], code, "{result}");
+                assert!(snapshots.is_empty());
+            } else {
+                assert_eq!(result["result"]["status"], "succeeded", "{result}");
+                assert_eq!(result["result"]["text"], "Answer");
+                assert_eq!(snapshots, vec![json!("Answer")]);
+            }
+        }
+    }
 }
