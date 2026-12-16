@@ -133,3 +133,111 @@ impl Policy {
         Ok(())
     }
 }
+
+/// Retain the single turn's authority through EOF, after the session driver ends the turn.
+#[derive(Default)]
+pub(super) struct Turn {
+    pub prompt: Option<String>,
+    pub terminal: Option<Value>,
+    pub failure: Option<Failure>,
+}
+
+/// Structured assistant errors outrank later prose or a nominal successful result.
+pub(super) fn assistant_error(value: &Value) -> Option<Failure> {
+    if value.is_null() {
+        return None;
+    }
+    let (code, message) = match value.as_str() {
+        Some("rate_limit" | "billing_error") => (
+            "quota_exceeded",
+            "The provider reported a usage or rate limit.",
+        ),
+        Some("authentication_failed") => {
+            ("auth_required", "Sign in with claude auth login and retry.")
+        }
+        Some("oauth_org_not_allowed" | "cloud_credential_error") => (
+            "subscription_required",
+            "Sign in to the provider CLI with a supported subscription.",
+        ),
+        _ => ("provider_error", "Claude reported an assistant error."),
+    };
+    Some(Failure::new(code, message))
+}
+
+impl Turn {
+    /// Check authority before dispatch, including records received after turn completion.
+    pub fn observe(
+        &mut self,
+        frame: &Value,
+        native: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<bool> {
+        if !matches!(frame["type"].as_str(), Some("assistant" | "result")) {
+            return Ok(false);
+        }
+        if !frame["parent_tool_use_id"].is_null() || !frame["agent_id"].is_null() {
+            return Ok(true);
+        }
+        if frame["type"] == "result" {
+            if frame["session_id"].as_str() != native
+                || self
+                    .prompt
+                    .as_deref()
+                    .is_none_or(|id| codec::prompt_match(frame, id) == Some(false))
+            {
+                return Err(codec::invalid().into());
+            }
+            if let Some(previous) = &self.terminal {
+                if previous == frame {
+                    return Ok(true);
+                }
+                return Err(
+                    Failure::protocol("Claude reported contradictory terminal results.").into(),
+                );
+            }
+            self.terminal = Some(frame.clone());
+        } else if frame["session_id"].as_str() == native
+            && self
+                .prompt
+                .as_deref()
+                .is_some_and(|id| codec::prompt_match(frame, id) != Some(false))
+        {
+            if let Some(failure) = assistant_error(&frame["error"]) {
+                return Err(failure.into());
+            }
+            if frame["message"]["model"].as_str() != model {
+                return Err(selection_mismatch().into());
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Check bounded shutdown output after stdin closes, before accepting the child exit.
+pub(super) async fn drain(
+    reader: &mut transport::Reader<BufReader<ChildOutput>, Value>,
+    state: &mut Turn,
+    native: Option<&str>,
+    model: Option<&str>,
+    deadline: Instant,
+) -> Result<()> {
+    let mut bytes = 0;
+    let mut frames = 0;
+    let drained = timeout_at(deadline, async {
+        while let Some(frame) = reader.next().await.map_err(read_failure)? {
+            bytes += frame.to_string().len();
+            frames += 1;
+            if frames > CONTROL_QUEUE || bytes > 4 * 1024 * 1024 {
+                return Err(codec::invalid().into());
+            }
+            state.observe(&frame, native, model)?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err(Failure::timeout().into()));
+    if let Some(failure) = &state.failure {
+        return Err(failure.clone().into());
+    }
+    drained
+}

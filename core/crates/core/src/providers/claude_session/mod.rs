@@ -566,6 +566,8 @@ fn verify_child_store(store: &Store, pinned: bool) -> std::result::Result<(), Fa
 struct Connection<'a> {
     #[cfg(test)]
     deferred: Vec<Value>,
+    #[cfg(test)]
+    configured_turn: configured::Turn,
     settings: &'a Settings,
     events: &'a Arc<ProviderEvents>,
     store: &'a Store,
@@ -622,6 +624,8 @@ impl<'a> Connection<'a> {
         Self {
             #[cfg(test)]
             deferred: Vec::new(),
+            #[cfg(test)]
+            configured_turn: configured::Turn::default(),
             settings,
             events,
             store,
@@ -797,6 +801,19 @@ impl<'a> Connection<'a> {
         loop {
             if closing && self.events.close_input(|| {}).await? {
                 self.writer.finish().await?;
+                #[cfg(test)]
+                if self.settings.configured.is_some() {
+                    configured::drain(
+                        &mut self.reader,
+                        &mut self.configured_turn,
+                        self.native_id.as_deref(),
+                        self.model.as_deref(),
+                        self.events
+                            .graceful_close_deadline()
+                            .unwrap_or_else(|| Instant::now() + CONTROL_TIMEOUT),
+                    )
+                    .await?;
+                }
                 return Ok(Next::Close);
             }
             let attest_by = self.attest_by;
@@ -919,6 +936,10 @@ impl<'a> Connection<'a> {
         if self.events.send_if_active(Some(id), || {
             self.send(codec::user(text, self.native_id.as_deref(), &prompt_id))
         })? {
+            #[cfg(test)]
+            if self.settings.configured.is_some() {
+                self.configured_turn.prompt = Some(prompt_id.clone());
+            }
             self.output.start_turn();
             self.turn = Some(Turn {
                 id,
@@ -932,6 +953,16 @@ impl<'a> Connection<'a> {
     }
 
     async fn fail(&mut self, error: Error) -> Result<()> {
+        #[cfg(test)]
+        let error = if self.settings.configured.is_some() {
+            let first = self
+                .configured_turn
+                .failure
+                .get_or_insert_with(|| error.into_failure());
+            Error::from(first.clone())
+        } else {
+            error
+        };
         self.events.stop_grants(u64::MAX);
         self.failed = true;
         self.verification = None;
@@ -1011,8 +1042,11 @@ impl<'a> Connection<'a> {
     async fn receive(&mut self, frame: Value, closing: bool) -> Result<()> {
         #[cfg(test)]
         if self.settings.configured.is_some()
-            && frame["type"] == "result"
-            && !frame["parent_tool_use_id"].is_null()
+            && self.configured_turn.observe(
+                &frame,
+                self.native_id.as_deref(),
+                self.model.as_deref(),
+            )?
         {
             return Ok(());
         }

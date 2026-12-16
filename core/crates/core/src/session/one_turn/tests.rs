@@ -1060,7 +1060,7 @@ mod claude_configured {
                         steps[5]["send"]["is_error"] = json!(true);
                         steps[5]["send"]["errors"] = json!(["status 429"]);
                         steps.insert(5, json!({"send":{"type":"assistant","session_id":ID,"uuid":"tool-frame",
-                            "message":{"content":[{"type":"tool_use","id":"inert-loop","name":"Read","input":{"file_path":"synthetic.txt"}}]}}}));
+                            "message":{"model":"managed-model","content":[{"type":"tool_use","id":"inert-loop","name":"Read","input":{"file_path":"synthetic.txt"}}]}}}));
                         steps.insert(6, json!({"send":{"type":"user","session_id":ID,"uuid":"tool-result",
                             "message":{"content":[{"type":"tool_result","tool_use_id":"inert-loop","content":"Synthetic"}]}}}));
                     }
@@ -1214,6 +1214,142 @@ mod claude_configured {
                     .count(),
                 if startup { 0 } else { 1 }
             );
+        }
+    }
+    #[tokio::test]
+    async fn uc_review_assistant_errors_latch_before_publication() {
+        for (error, code) in [
+            ("rate_limit", "quota_exceeded"),
+            ("authentication_failed", "auth_required"),
+        ] {
+            for terminal_error in [false, true] {
+                let (case, request, fixture) = setup(None, None);
+                edit(&case, |v| {
+                    let steps = v["session"]["script"].as_array_mut().unwrap();
+                    let mut failure = steps[4].clone();
+                    failure["send"]["error"] = json!(error);
+                    failure["send"]["message"]["content"][0]["text"] = json!("Error payload");
+                    steps.insert(4, failure);
+                    if terminal_error {
+                        steps[6]["send"]["is_error"] = json!(true);
+                        steps[6]["send"]["errors"] = json!(["Unrecognized terminal prose"]);
+                    }
+                });
+                let (result, events) = case.run(request, fixture).await;
+                assert_eq!(result["result"]["error"]["code"], code, "{result}");
+                assert!(events.iter().all(|e| e["kind"] != "answer_snapshot"));
+                assert!(result["result"]["text"].is_null());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn uc_review_primary_model_drift_rejects_text_but_nested_is_separate() {
+        for nested in [false, true] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let mut drift = steps[4].clone();
+                drift["send"]["message"]["model"] = json!("other");
+                drift["send"]["message"]["content"][0]["text"] = json!("Wrong model");
+                if nested {
+                    drift["send"]["agent_id"] = json!("nested-agent");
+                }
+                steps.insert(4, drift);
+            });
+            let (result, events) = case.run(request, fixture).await;
+            assert_eq!(
+                result["result"]["status"],
+                if nested { "succeeded" } else { "failed" },
+                "{result}"
+            );
+            if !nested {
+                assert_eq!(result["result"]["error"]["code"], "unsupported_setting");
+            }
+            assert!(events.iter().all(|e| e["text"] != "Wrong model"));
+        }
+    }
+
+    #[tokio::test]
+    async fn uc_review_shutdown_checks_conflicts_and_identical_replays() {
+        for delivery in ["steps", "batch", "after_eof"] {
+            for kind in ["replay", "different_uuid", "same_uuid", "same_uuid_text"] {
+                let (case, request, fixture) = setup(None, None);
+                edit(&case, |v| {
+                    let steps = v["session"]["script"].as_array_mut().unwrap();
+                    let first = steps.pop().unwrap()["send"].clone();
+                    let mut second = first.clone();
+                    if kind == "same_uuid_text" {
+                        second["result"] = json!("Changed content");
+                    } else if kind != "replay" {
+                        second["is_error"] = json!(true);
+                        second["subtype"] = json!("error_during_execution");
+                        if kind == "different_uuid" {
+                            second["uuid"] = json!("second-result");
+                        }
+                    }
+                    if delivery == "batch" {
+                        steps.push(json!({"stdout":format!("{}\n{}\n", first, second)}));
+                    } else {
+                        steps.push(json!({"send":first}));
+                        if delivery == "after_eof" {
+                            steps.push(json!({"expect_eof":true}));
+                        }
+                        steps.push(json!({"send":second}));
+                    }
+                });
+                let (result, _) = case.run(request, fixture).await;
+                assert_eq!(
+                    result["result"]["status"],
+                    if kind == "replay" {
+                        "succeeded"
+                    } else {
+                        "failed"
+                    },
+                    "{delivery}/{kind}: {result}"
+                );
+                if kind != "replay" {
+                    assert_eq!(
+                        result["result"]["error"]["code"], "protocol_error",
+                        "{result}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn uc_review_shutdown_is_bounded_by_bytes_frames_and_deadline() {
+        for kind in ["frames", "bytes", "deadline"] {
+            let (case, mut request, fixture) = setup(None, None);
+            if kind == "deadline" {
+                request.deadline_seconds = 2.0;
+            }
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                steps.push(json!({"expect_eof":true}));
+                if kind == "deadline" {
+                    steps.push(json!({"wait_for_file":"never-released"}));
+                } else {
+                    let frame = if kind == "bytes" {
+                        json!({"type":"system","text":"x".repeat(900 * 1024)})
+                    } else {
+                        json!({"type":"system","subtype":"notice"})
+                    };
+                    let count = if kind == "bytes" { 5 } else { 260 };
+                    steps.push(json!({"stdout":format!("{}\n",frame),"repeat":count}));
+                }
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_ne!(result["result"]["status"], "succeeded", "{kind}: {result}");
+            if kind == "deadline" {
+                assert_eq!(result["result"]["status"], "timed_out");
+            } else {
+                assert_eq!(
+                    result["result"]["error"]["code"], "protocol_error",
+                    "{kind}: {result}"
+                );
+            }
         }
     }
 }
