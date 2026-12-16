@@ -41,6 +41,11 @@
 
 ### Fixed
 
+- On Windows, keep draining CLI output while an IOCP read completion is pending.
+  A pending read no longer starts the cleanup idle timer and discards buffered
+  help or account status under load. EOF, cancellation or the operation deadline
+  ends the drain.
+
 - Keep valid CLIs in discovery on slow hosts by restarting the post-exit
   drain grace on output consumption and starting it only after unfinished
   readers have observed no available output after exit. Silent external
