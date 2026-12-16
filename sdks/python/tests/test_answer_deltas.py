@@ -6,7 +6,6 @@ import json
 import os
 import pickle
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -224,7 +223,13 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         await self.observe(explicit=False, cancel=False)
 
     async def observe(self, *, explicit, cancel):
-        """Hold completion until public iteration receives the native text delta."""
+        """Repeat delivery with fine, 15.6 ms and constant diagnostic clock samples."""
+        for quantum in (1, 15_600_000, 10**30):
+            with self.subTest(quantum=quantum):
+                await self.observe_clock(explicit=explicit, cancel=cancel, quantum=quantum)
+
+    async def observe_clock(self, *, explicit, cancel, quantum):
+        """Hold completion until public iteration records causal delivery."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             workspace = root / 'workspace'
@@ -247,7 +252,7 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
             # Both preflight and the debug core require the explicit confined fake route.
             argv = list(install_fake(root, 'claude', {'account': {'result': FIXTURE_ACCOUNTS['claude']}, 'run': run}))
             log = root / 'observer.jsonl'
-            executable = _report_timing.install(root, argv, log)
+            executable = _report_timing.install(root, argv, log, clock_quantum_ns=quantum)
             hooks = {CORE_PATH_VARIABLE: str(real_core()), HOOK_PREFIX + 'FIXTURE_CLI': executable[0], CONFINE_HOOK: str(root)}
             request = RunRequest('claude', workspace, Prompt.text('Synthetic.'), deadline_seconds=20, answer_deltas=explicit)
             delivered, events = [], []
@@ -257,13 +262,15 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
                         events.append(event)
                         if event.kind == 'answer_delta':
                             self.assertEqual(event.text, text)
-                            at = time.monotonic_ns()
                             native = _report_timing.read_deltas(log)
                             self.assertEqual(len(native), len(delivered) + 1)
                             message, forwarded_at = native[-1]
-                            self.assertLess(forwarded_at, at, 'the shared clock went backwards')
+                            at = _report_timing.record_delivery(log, message)
+                            self.assertTrue(_report_timing.precedes(forwarded_at, at))
                             delivered.append((message, at))
-                            self.assertEqual(_report_timing.read_log(log), [], 'completion crossed the barrier too early')
+                            if quantum == 10**30:
+                                self.assertEqual((forwarded_at.timestamp_ns, at.timestamp_ns), (0, 0))
+                            self.assertEqual(_report_timing.read_completions(log), [], 'completion crossed the barrier too early')
                             if cancel:
                                 await handle.cancel()
                             else:
@@ -275,8 +282,11 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
             self.assertIs(events[-1].result, result)
             if cancel:
                 self.assertEqual(result.status, 'cancelled')
-                self.assertEqual(_report_timing.read_log(log), [])
+                self.assertEqual(_report_timing.read_completions(log), [])
             else:
                 self.assertEqual((result.status, result.text), ('succeeded', text), result.error)
                 self.assertEqual([event.text for event in events if event.kind == 'answer_snapshot'], [text])
-                self.assertEqual(_report_timing.delta_verdict(_report_timing.read_log(log), delivered), _report_timing.PASS)
+                completions = _report_timing.read_completions(log)
+                if quantum == 10**30:
+                    self.assertEqual({stamp.timestamp_ns for _, stamp in completions}, {0})
+                self.assertEqual(_report_timing.delta_verdict(completions, delivered), _report_timing.PASS)

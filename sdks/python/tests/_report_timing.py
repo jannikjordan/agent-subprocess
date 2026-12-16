@@ -1,18 +1,15 @@
-"""Local timing observer for report and delta qualification (R2c.2).
+"""Local causal observer for report and delta qualification.
 
-A proxy sits between the core and a provider CLI and samples the host's
-monotonic clock right before it forwards the first completion record of
-each primary answer message, and each associated native delta. The test
-samples the same clock when public iteration yields a report or delta. A
-report qualifies only if it was delivered before the proxy forwarded the final message's completion, so before the
-core could receive it. Receipt times cannot show when a provider emitted a
-buffered completion, and a tie proves nothing.
+The proxy and public iterator append to one run's journal under a shared
+cross-process lock. Each record gets a unique sequence number. Completion
+is recorded before forwarding its native line; delivery is recorded after
+public iteration yields. Delivery ordered before completion therefore
+proves it preceded core receipt, even when both clock samples are equal.
+Times describe receipt only, not when a provider emitted buffered output.
 
-The proxy keeps no raw record. Its log holds only message ordinals and
-times; provider item and message IDs stay in its memory.
-
-Use as a launcher: `install(root, argv, log)` writes a Python entry point
-and its config and returns the executable override `[python, entry_point]`.
+The journal holds local message ordinals, order and diagnostic times, never
+raw records or provider IDs. Call `record_delivery(log)` at public delivery;
+raw timestamps lack causal evidence and produce an inconclusive verdict.
 """
 
 import json
@@ -20,24 +17,74 @@ import os
 import subprocess
 import sys
 import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+
+from _process_fixture import locked_byte
 
 PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
 
 
-def install(root: Path, argv: list[str], log: Path) -> list[str]:
-    """Write a portable proxy entry point; return its native interpreter override."""
+@dataclass(frozen=True, slots=True)
+class Observation:
+    """One observation ordered within a run; time is diagnostic only."""
+
+    run: str
+    order: int
+    timestamp_ns: int
+
+
+def install(root: Path, argv: list[str], log: Path, *, clock_quantum_ns: int = 1) -> list[str]:
+    """Install the portable proxy; optional clock quantization calibrates tests."""
+    if type(clock_quantum_ns) is not int or clock_quantum_ns < 1:
+        raise ValueError("The observer clock quantum must be a positive integer.")
+    # Exclusive creation prevents evidence from different runs sharing a journal.
+    log.touch(exist_ok=False)
+    with _order_path(log).open("x", encoding="utf-8") as state:
+        json.dump({"run": uuid.uuid4().hex, "order": 0, "quantum": clock_quantum_ns}, state)
     config = root / "observer.json"
     config.write_text(json.dumps({"argv": argv, "log": str(log)}), "utf-8")
     launcher = root / "observer.py"
-    # A native interpreter works on Windows and keeps the fixture's two-argument prefix.
     launcher.write_text(
         "import runpy, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
         f"sys.argv.insert(1, {str(config)!r})\n"
         f"runpy.run_path({str(Path(__file__))!r}, run_name='__main__')\n",
         "utf-8",
     )
     return [sys.executable, str(launcher)]
+
+
+def _order_path(log: Path) -> Path:
+    return log.with_name(log.name + ".order")
+
+
+@contextmanager
+def _journal(log: Path):
+    with _order_path(log).open("r+b", buffering=0) as state, locked_byte(state, bound=5):
+        yield state
+
+
+def _record(log: Path, kind: str, message: int | None) -> Observation:
+    with _journal(log) as stream:
+        state = json.loads(stream.read())
+        state["order"] += 1
+        at = time.monotonic_ns() // state["quantum"] * state["quantum"]
+        observation = Observation(state["run"], state["order"], at)
+        stream.seek(0)
+        stream.write(json.dumps(state).encode("utf-8"))
+        stream.truncate()
+        with log.open("a", encoding="utf-8") as journal:
+            journal.write(json.dumps({"kind": kind, "message": message, "run": observation.run,
+                                      "order": observation.order, "t": at}) + "\n")
+        return observation
+
+
+def record_delivery(log: Path, message: int | None = None) -> Observation:
+    """Record public delivery before releasing a barrier or cancelling the run."""
+    return _record(log, "delivery", message)
 
 
 class Messages:
@@ -84,75 +131,89 @@ class Messages:
 
 
 def proxy(config_path: str, args: list[str]) -> int:
-    """Run the provider, forward its output and log completion times."""
+    """Forward native output only after its causal observation is committed."""
     config = json.loads(Path(config_path).read_text("utf-8"))
+    log = Path(config["log"])
     messages = Messages()
     child = subprocess.Popen([*config["argv"], *args], stdout=subprocess.PIPE)
     out = sys.stdout.buffer
-    with open(config["log"], "a", encoding="utf-8") as log:
-        for line in child.stdout:
-            try:
-                record = json.loads(line)
-            except ValueError:
-                record = None
-            ordinal = messages.completion(record) if isinstance(record, dict) else None
-            native_delta = messages.delta(record) if isinstance(record, dict) else None
-            for kind, message in (("completion", ordinal), ("delta", native_delta)):
-                if message is not None:
-                    log.write(json.dumps({"kind": kind, "message": message, "t": time.monotonic_ns()}) + "\n")
-                    log.flush()
-            out.write(line)
-            out.flush()
+    for line in child.stdout:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            record = None
+        completion = messages.completion(record) if isinstance(record, dict) else None
+        delta = messages.delta(record) if isinstance(record, dict) else None
+        for kind, message in (("completion", completion), ("delta", delta)):
+            if message is not None:
+                _record(log, kind, message)
+        out.write(line)
+        out.flush()
     return child.wait()
 
 
 def read_log(log: Path) -> list[tuple[int, int]]:
-    """The (message ordinal, forward time) pairs, in forwarding order."""
+    """Keep clock samples readable by existing live probes, for diagnostics only."""
+    return [(message, stamp.timestamp_ns) for message, stamp in read_completions(log)]
+
+
+def read_completions(log: Path) -> list[tuple[int, Observation]]:
+    """The primary completion ordinals and their causal observations."""
     return _read_log(log, "completion")
 
 
-def read_deltas(log: Path) -> list[tuple[int, int]]:
-    """The associated (message ordinal, native delta forward time) pairs."""
+def read_deltas(log: Path) -> list[tuple[int, Observation]]:
+    """The associated native delta ordinals and their causal observations."""
     return _read_log(log, "delta")
 
 
-def _read_log(log: Path, kind: str) -> list[tuple[int, int]]:
+def _read_log(log: Path, kind: str) -> list[tuple[int, Observation]]:
     if not log.exists():
         return []
-    entries = [json.loads(line) for line in log.read_text("utf-8").splitlines()]
-    return [(entry["message"], entry["t"]) for entry in entries if entry.get("kind", "completion") == kind]
+    with _journal(log):
+        entries = [json.loads(line) for line in log.read_text("utf-8").splitlines()]
+    return [(entry["message"], Observation(entry["run"], entry["order"], entry["t"]))
+            for entry in entries if entry["kind"] == kind]
 
 
-def verdict(provider: str, completions: list[tuple[int, int]], reports: list[int]) -> str:
-    """Qualify one run: a public report before the final message's completion.
+def _same_run(observations) -> bool:
+    return (all(isinstance(item, Observation) and item.order > 0 for item in observations)
+            and len({item.run for item in observations}) == 1)
 
-    Codex must also complete an intermediate message distinct from its final
-    one, so a report taken from the final item never qualifies.
-    """
+
+def precedes(first: Observation, second: Observation) -> bool:
+    """Whether two observations prove strict order in the same run."""
+    return _same_run((first, second)) and first.order < second.order
+
+
+def verdict(provider: str, completions: list[tuple[int, Observation]], reports: list[Observation]) -> str:
+    """Qualify causal report delivery before final completion, never from time alone."""
     if not completions or not reports:
         return FAIL
-    final, final_at = completions[-1]
+    if not _same_run([stamp for _, stamp in completions] + reports):
+        return INCONCLUSIVE
+    final, completed = completions[-1]
     if provider == "codex" and len({message for message, _ in completions}) < 2:
         return FAIL
-    first = min(reports)
-    if first == final_at:
-        return INCONCLUSIVE
-    return PASS if first < final_at else FAIL
+    for report in reports:
+        if precedes(report, completed) and (provider != "codex" or any(
+            message != final and precedes(stamp, report) for message, stamp in completions
+        )):
+            return PASS
+    return INCONCLUSIVE if any(report.order == completed.order for report in reports) else FAIL
 
 
-def delta_verdict(completions: list[tuple[int, int]], deltas: list[tuple[int, int]]) -> str:
-    """Qualify public native text against the final answer message's completion.
-
-    The caller separately checks authoritative text parity and terminal success.
-    Message ordinals are local observer data and never enter the public protocol.
-    """
-    if not completions:
+def delta_verdict(completions: list[tuple[int, Observation]], deltas: list[tuple[int, Observation]]) -> str:
+    """Qualify final-message native text; the caller checks snapshot parity and success."""
+    if not completions or not deltas:
         return FAIL
-    final, completed_at = completions[-1]
-    comparisons = [at - completed_at for message, at in deltas if message == final]
-    if any(difference < 0 for difference in comparisons):
+    if not _same_run([stamp for _, stamp in completions] + [stamp for _, stamp in deltas]):
+        return INCONCLUSIVE
+    final, completed = completions[-1]
+    matching = [stamp for message, stamp in deltas if message == final]
+    if any(precedes(stamp, completed) for stamp in matching):
         return PASS
-    return INCONCLUSIVE if 0 in comparisons else FAIL
+    return INCONCLUSIVE if any(stamp.order == completed.order for stamp in matching) else FAIL
 
 
 if __name__ == "__main__":

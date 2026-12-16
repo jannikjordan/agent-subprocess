@@ -269,10 +269,11 @@ a fresh persistent run and a persistent resume. Use an unpublished candidate
 with only the tested evidence row enabled and the calibrated observer in
 `sdks/python/tests/_report_timing.py`. Require public native text before
 forwarding completion of that same answer message, matching authoritative
-text, timely success and a separate cancel after a delta. A tie, commentary
-alone or snapshots alone leaves the cell off. Receipts record observed
-ordering only. A fixture barrier proves the observer independently and does
-not qualify a live provider.
+text, timely success and a separate cancel after a delta. Commentary alone,
+snapshots alone or missing causal observations leave the cell off. Equal
+clock samples do not prevent qualification when journal order proves
+delivery. Receipts record observed ordering only. A fixture barrier proves
+the observer independently and does not qualify a live provider.
 [Public contract](session-contract.md#answer-deltas)
 
 ## Task reports
@@ -293,6 +294,16 @@ completion. Codex must also complete an intermediate message with a
 different item ID first. The candidate build carries the cell's row in
 the static evidence table. The debug fixture bypass
 (`AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI`) never counts as live evidence.
+
+The observer and public iterator share one run's sequence journal, protected
+by a cross-process lock. The proxy records completion before forwarding its
+native line. At public delivery call `_report_timing.record_delivery(log)`.
+Pass those observations and `read_completions(log)` to `verdict`. For deltas,
+retain the associated native message ordinal and call `delta_verdict`. Use `precedes` for order
+checks. Diagnostic clock samples can tie, including across processes.
+Deadlines still bound timeliness. Raw timestamp-only evidence or observations
+from different runs give an inconclusive verdict and cannot qualify a cell.
+The legacy `read_log` clock samples remain available for diagnostic displays.
 
 Claude Code receives the instruction through `--append-system-prompt` and
 keeps `--system-prompt-snapshot off` on persistent launches. Codex exec

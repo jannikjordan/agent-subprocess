@@ -1,12 +1,8 @@
-"""Self-test and calibration of the local report timing observer (R2c.2).
+"""Calibrate causal observation with producer barriers and coarse diagnostic clocks.
 
-A fake provider holds its final answer behind a barrier that the test
-releases only after public iteration delivered the report. The observer
-must then see report delivery < final forward on one shared monotonic
-clock, and for Codex also intermediate forward < report delivery, so both
-directions are checked. The same observer
-must fail a report taken from the final Codex item and call a tie
-inconclusive.
+Native forwarding and public delivery share a cross-process sequence. The
+same tests run with normal samples, 15.6 ms ticks and one constant tick.
+Reports from the final Codex item still fail qualification.
 """
 
 import json
@@ -14,13 +10,14 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 import _report_timing
 from _binaries import fake_cli, needs_debug_core, real_core
+from _process_fixture import eventually
 from _scenarios import install_fake
 from agent_subprocess import Client, Prompt, RunRequest, _client
 from agent_subprocess._core import CORE_PATH_VARIABLE
@@ -32,21 +29,33 @@ RELEASE = "release"
 
 
 class VerdictTest(unittest.TestCase):
-    def test_orders_ties_and_missing_reports(self):
-        completions = [(1, 100), (2, 200)]
-        self.assertEqual(_report_timing.verdict("claude", completions, [150]), _report_timing.PASS)
-        self.assertEqual(_report_timing.verdict("claude", completions, [200]), _report_timing.INCONCLUSIVE)
-        self.assertEqual(_report_timing.verdict("claude", completions, [250]), _report_timing.FAIL)
-        self.assertEqual(_report_timing.verdict("claude", completions, []), _report_timing.FAIL)
-        self.assertEqual(_report_timing.verdict("codex", [(1, 200)], [150]), _report_timing.FAIL)
+    def test_causal_orders_and_missing_reports_with_equal_clock_samples(self):
+        stamp = lambda order: _report_timing.Observation("run", order, 0)
+        completions = [(1, stamp(1)), (2, stamp(3))]
+        for provider in ("claude", "codex"):
+            self.assertEqual(_report_timing.verdict(provider, completions, [stamp(2)]), _report_timing.PASS)
+            self.assertEqual(_report_timing.verdict(provider, completions, [stamp(3)]), _report_timing.INCONCLUSIVE)
+            self.assertEqual(_report_timing.verdict(provider, completions, [stamp(4)]), _report_timing.FAIL)
+            self.assertEqual(_report_timing.verdict(provider, completions, []), _report_timing.FAIL)
+        self.assertEqual(_report_timing.verdict("codex", [(1, stamp(3))], [stamp(2)]), _report_timing.FAIL)
+        self.assertEqual(_report_timing.verdict("codex", completions, [stamp(1)]), _report_timing.FAIL)
 
-    def test_delta_verdict_requires_the_same_message_and_strict_order(self):
-        self.assertEqual(_report_timing.delta_verdict([(1, 200)], [(1, 100)]), _report_timing.PASS)
-        self.assertEqual(_report_timing.delta_verdict([(1, 200)], [(1, 200)]), _report_timing.INCONCLUSIVE)
-        self.assertEqual(_report_timing.delta_verdict([(1, 200)], [(1, 300)]), _report_timing.FAIL)
-        self.assertEqual(_report_timing.delta_verdict([(2, 200)], [(1, 100)]), _report_timing.FAIL)
-        self.assertEqual(_report_timing.delta_verdict([], [(1, 100)]), _report_timing.FAIL)
-        self.assertEqual(_report_timing.delta_verdict([(1, 200), (2, 300)], [(1, 100)]), _report_timing.FAIL)
+    def test_delta_verdict_requires_the_final_message_and_causal_order(self):
+        stamp = lambda order: _report_timing.Observation("run", order, 0)
+        self.assertEqual(_report_timing.delta_verdict([(1, stamp(2))], [(1, stamp(1))]), _report_timing.PASS)
+        self.assertEqual(_report_timing.delta_verdict([(1, stamp(2))], [(1, stamp(2))]), _report_timing.INCONCLUSIVE)
+        self.assertEqual(_report_timing.delta_verdict([(1, stamp(2))], [(1, stamp(3))]), _report_timing.FAIL)
+        self.assertEqual(_report_timing.delta_verdict([(2, stamp(2))], [(1, stamp(1))]), _report_timing.FAIL)
+        self.assertEqual(_report_timing.delta_verdict([], [(1, stamp(1))]), _report_timing.FAIL)
+        self.assertEqual(_report_timing.delta_verdict([(1, stamp(2)), (2, stamp(3))], [(1, stamp(1))]), _report_timing.FAIL)
+
+    def test_unrelated_runs_and_legacy_timestamps_cannot_qualify(self):
+        completed = [(1, _report_timing.Observation("one", 3, 100))]
+        unrelated = _report_timing.Observation("two", 2, 0)
+        self.assertEqual(_report_timing.verdict("claude", completed, [unrelated]), _report_timing.INCONCLUSIVE)
+        self.assertEqual(_report_timing.delta_verdict(completed, [(1, unrelated)]), _report_timing.INCONCLUSIVE)
+        self.assertEqual(_report_timing.verdict("claude", [(1, 200)], [100]), _report_timing.INCONCLUSIVE)
+        self.assertEqual(_report_timing.delta_verdict([(1, 200)], [(1, 100)]), _report_timing.INCONCLUSIVE)
 
     def test_messages_count_each_first_completion_once(self):
         messages = _report_timing.Messages()
@@ -90,24 +99,53 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(result.stderr, "")
 
 
+class JournalTest(unittest.TestCase):
+    def test_multiple_processes_share_one_order_with_constant_clock_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            log = root / "order.jsonl"
+            _report_timing.install(root, [sys.executable], log, clock_quantum_ns=10**30)
+            script = (f"import sys; sys.path.insert(0, {str(Path(_report_timing.__file__).parent)!r}); "
+                      "from pathlib import Path; import _report_timing; from _process_fixture import eventually; "
+                      "Path(sys.argv[2]).touch(); assert eventually(Path(sys.argv[3]).exists, 10); "
+                      "[_report_timing.record_delivery(Path(sys.argv[1])) for _ in range(32)]")
+            ready = [root / f"ready-{index}" for index in range(2)]
+            start = root / "start"
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                children = [pool.submit(subprocess.run, [sys.executable, "-c", script, str(log), str(path), str(start)],
+                                        capture_output=True, check=True, timeout=15) for path in ready]
+                self.assertTrue(eventually(lambda: all(path.exists() for path in ready), 10))
+                start.touch()
+                for _ in range(32):
+                    _report_timing.record_delivery(log)
+                for child in children:
+                    self.assertEqual(child.result().stdout, b"")
+            entries = [json.loads(line) for line in log.read_text("utf-8").splitlines()]
+            self.assertEqual([entry["order"] for entry in entries], list(range(1, 97)))
+            self.assertEqual(len({entry["run"] for entry in entries}), 1)
+            self.assertEqual({entry["t"] for entry in entries}, {0})
+
+
 class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
     @needs_debug_core
     async def test_barrier_released_after_public_delivery_qualifies(self):
         for provider in ("claude", "codex"):
-            with self.subTest(provider=provider):
-                completions, reports = await self.observe(provider, final_only=False)
-                if provider == "codex":
-                    # The reverse direction: the core reads the report's item only after the proxy forwarded it.
-                    self.assertLess(completions[0][1], reports[0], "the shared clock went backwards")
-                self.assertEqual(_report_timing.verdict(provider, completions, reports), _report_timing.PASS)
+            for quantum in (1, 15_600_000, 10**30):
+                with self.subTest(provider=provider, quantum=quantum):
+                    completions, reports = await self.observe(provider, final_only=False, quantum=quantum)
+                    if provider == "codex":
+                        self.assertTrue(_report_timing.precedes(completions[0][1], reports[0]))
+                    self.assertEqual(_report_timing.verdict(provider, completions, reports), _report_timing.PASS)
 
     @needs_debug_core
     async def test_report_from_the_final_codex_item_fails(self):
-        completions, reports = await self.observe("codex", final_only=True)
-        self.assertEqual(len(reports), 1)
-        self.assertEqual(_report_timing.verdict("codex", completions, reports), _report_timing.FAIL)
+        for quantum in (1, 15_600_000, 10**30):
+            with self.subTest(quantum=quantum):
+                completions, reports = await self.observe("codex", final_only=True, quantum=quantum)
+                self.assertEqual(len(reports), 1)
+                self.assertEqual(_report_timing.verdict("codex", completions, reports), _report_timing.FAIL)
 
-    async def observe(self, provider: str, *, final_only: bool):
+    async def observe(self, provider: str, *, final_only: bool, quantum: int):
         """Run the fixture route through the observer; return its log and report times."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -125,7 +163,7 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
                              {"wait_for_file": RELEASE, "timeout_ms": 15000})
             argv = list(install_fake(root, provider, {"account": {"result": FIXTURE_ACCOUNTS[provider]}, "run": run}))
             log = root / "observer.jsonl"
-            executable = _report_timing.install(root, argv, log)
+            executable = _report_timing.install(root, argv, log, clock_quantum_ns=quantum)
             hooks = {CORE_PATH_VARIABLE: str(real_core()), HOOK_PREFIX + "FIXTURE_CLI": executable[0],
                      CONFINE_HOOK: str(root)}
             request = RunRequest(provider, workspace, Prompt.text("Report the synthetic milestone."),
@@ -135,9 +173,17 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
                 async with Client(executables={provider: tuple(executable)}).start(request) as session:
                     async for event in session.events():
                         if event.kind == "report":
-                            reports.append(time.monotonic_ns())
+                            reports.append(_report_timing.record_delivery(log))
                             (root / RELEASE).touch()
                     result = await session.wait()
             self.assertEqual((result.status, result.text), ("succeeded", "Done."), result.error)
             self.assertNotIn(str(fake_cli()), log.read_text("utf-8"))
-            return _report_timing.read_log(log), reports
+            completions = _report_timing.read_completions(log)
+            diagnostics = _report_timing.read_log(log)
+            self.assertEqual(diagnostics, [(message, stamp.timestamp_ns) for message, stamp in completions])
+            self.assertEqual(_report_timing.verdict(provider, diagnostics, [stamp.timestamp_ns for stamp in reports]),
+                             _report_timing.INCONCLUSIVE)
+            if quantum == 10**30:
+                self.assertEqual({stamp.timestamp_ns for _, stamp in completions} |
+                                 {stamp.timestamp_ns for stamp in reports}, {0})
+            return completions, reports

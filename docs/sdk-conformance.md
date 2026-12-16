@@ -51,6 +51,12 @@ including punctuation. Claude D's fake route uses the existing confined debug
 fixture hook, the producer barrier and calibrated timing observer. The
 production evidence table has no D rows.
 
+Observer calibration uses one locked sequence journal for native forwarding
+and public delivery. It runs with fine clock samples, 15.6 ms ticks and a
+constant tick, so causal ordering never depends on clock resolution.
+Cross-process contention must retain one unique sequence. Clock samples
+remain diagnostic; the run deadline bounds timeliness.
+
 The `reports` bit covers the `report` event and its request field. Cases
 that request it declare `requires: ["reports"]`, including refusals, and
 runners adapt the case's `reports.reports` array to the SDK's public types.
