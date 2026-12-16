@@ -54,6 +54,7 @@
             "pattern": "^-"
           }
         },
+        "nested_before": {"description": "Steps before nested help only.", "$ref": "#/$defs/steps"},
         "parent_for_nested": {
           "description": "Answer a nested subcommand's help (exec resume) with its parent's help, as a CLI that ignores an unknown word does.",
           "type": "boolean"

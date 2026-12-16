@@ -239,6 +239,13 @@
             "default": "()",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "_requested_operation",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }

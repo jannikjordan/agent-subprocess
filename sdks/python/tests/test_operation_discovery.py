@@ -169,7 +169,7 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
         from _scenarios import install_sidecar
         with tempfile.TemporaryDirectory() as directory:
             binaries = []
-            for i, bits in enumerate((BITS, tuple(x for x in BITS if x != 'reports'))):
+            for i, bits in enumerate((BITS, tuple(x for x in BITS if x != 'reports'), BITS)):
                 root = Path(directory, str(i))
                 root.mkdir()
                 binary = root / ('fake-core.exe' if os.name == 'nt' else 'fake-core')
@@ -178,6 +178,8 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
                 run = dict(facts['run'])
                 run.update(capabilities=dict(run['capabilities']), route_checks=dict(run['route_checks']), evidence=list(map(list, run['evidence'])), deferred=list(run['deferred']))
                 raw['feature_checks'] = {'run': run}
+                if i == 2:
+                    raw.pop('feature_checks')
                 steps = [
                     {'emit': {'type': 'hello', 'protocol': 1, 'core_version': '0.6.0', 'features': bits}},
                     {'read_stdin': {'lines': 1}}, {'sleep_ms': 100 if i == 0 else 10},
@@ -191,13 +193,15 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
                 transports.append(value)
                 return value
             with patch.object(_client, 'CoreTransport', transport):
-                a, b = await asyncio.gather(Client().list_providers(), Client().list_providers())
+                a, b, old = await asyncio.gather(*(Client().list_providers(operation='run') for _ in range(3)))
             for owner in transports:
                 await owner.closed()
             self.assertTrue(statuses(a[0])['reports'].available, (a[0], statuses(a[0])['reports']))
             self.assertEqual(statuses(b[0])['reports'].code, 'core_error')
             self.assertTrue(statuses(a[0])['reports'].available, (a[0], statuses(a[0])['reports']))
             self.assertEqual(a[1]._hello_features, BITS)
+            self.assertIn('Upgrade the SDK and bundled core together.', statuses(old[0])['text'].message)
+            self.assertNotIn('Call list_providers', statuses(old[0])['text'].message)
 
     async def test_default_inventory_keeps_surfaces_unprobed(self):
         from _binaries import real_core
@@ -266,3 +270,49 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(status.available)
             self.assertEqual(status.code, 'unsupported_setting')
             self.assertIn(switch + ' on claude', status.message)
+
+    async def test_extra_probe_failures_keep_base_inventory_decodable(self):
+        import os
+        from _binaries import fake_cli, real_core
+        from _scenarios import codex_scenario, install_sidecar, install_fake, workspace_directory
+        real_core()
+        for failure in ('slow_help', 'timeout', 'cli_missing'):
+            if failure == 'cli_missing' and os.name == 'nt':
+                continue  # Running executables cannot be removed on Windows.
+            with workspace_directory() as directory:
+                root = Path(directory).resolve()
+                binary = root / ('codex.exe' if os.name == 'nt' else 'codex')
+                scenario = codex_scenario()
+                if failure != 'cli_missing':
+                    scenario['help'] = {'nested_before': [{'sleep_ms': 2500 if failure == 'slow_help' else 60000}]}
+                else:
+                    scenario['account']['before'] = [{'remove_executable': True}]
+                install_sidecar(fake_cli(), binary, scenario, 'codex.observations.jsonl')
+                client = Client(executables={'codex': binary, 'claude': install_fake(root, 'claude', {})})
+                codex, _ = await client.list_providers(operation='run', deadline_seconds=6)
+                self.assertTrue(codex.compatible)
+                self.assertEqual(codex.auth_status, 'signed_in')
+                self.assertIsNone(codex.error)
+                check = statuses(codex)['text']
+                if failure == 'slow_help':
+                    self.assertTrue(check.available, check)
+                    continue
+                self.assertFalse(check.available)
+                self.assertEqual(check.code, failure)
+                self.assertNotIn('invalid feature checks', check.message)
+
+    async def test_base_account_failure_is_unchanged_by_operation_opt_in(self):
+        from _binaries import real_core
+        from _scenarios import codex_scenario, install_fake, workspace_directory
+        real_core()
+        with workspace_directory() as directory:
+            root = Path(directory).resolve()
+            scenario = codex_scenario()
+            scenario['account']['result'] = {'account': None, 'requiresOpenaiAuth': True}
+            client = Client(executables={'codex': install_fake(root, 'codex', scenario),
+                                         'claude': install_fake(root, 'claude', {})})
+            plain, _ = await client.list_providers()
+            explicit, _ = await client.list_providers(operation='run')
+            self.assertEqual(explicit, plain)
+            self.assertEqual(explicit.auth_status, 'signed_out')
+            self.assertEqual(explicit.error.code, 'auth_required')

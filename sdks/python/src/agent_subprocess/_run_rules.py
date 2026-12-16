@@ -231,6 +231,11 @@ def freeze_facts(raw: dict) -> tuple:
         if type(routes) is not dict or any(type(key) is not str or (value is not None and type(value) is not str) for key, value in routes.items()):
             raise ValueError()
         parsed["route_checks"] = tuple(routes.items())
+        error = facts.get("probe_error")
+        if error is not None:
+            if type(error) is not dict or error.get("code") not in _tables.ERROR_CODES or type(error.get("message")) is not str:
+                raise ValueError()
+            parsed["probe_error"] = (error["code"], error["message"])
         result.append((operation, tuple(parsed.items())))
     return tuple(result)
 
@@ -294,7 +299,11 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             if bit not in hello:
                 return "core_error", f"{label} {names[-1]} needs a worker advertising {bit}. Upgrade the SDK and bundled core together."
         if not facts:
+            if getattr(info, "_requested_operation", None) == operation:
+                return "core_error", f"{label} {operation} needs a worker advertising feature_checks. Upgrade the SDK and bundled core together."
             return "unsupported_setting", f'{label} {operation} surface was not probed. Call list_providers(operation="{operation}") and query the returned inventory.' 
+        if facts.get("probe_error"):
+            return facts["probe_error"]
         if operation == "run":
             for opt in opts:
                 if (opt, profile, keep) not in facts["evidence"]:

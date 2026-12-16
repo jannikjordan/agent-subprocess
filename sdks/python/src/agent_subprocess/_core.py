@@ -1795,6 +1795,7 @@ class CoreTransport:
         if isinstance(self._operation, InventoryOperation):
             for entry in frame.result:
                 object.__setattr__(entry, "_hello_features", self._inventory_hello)
+                object.__setattr__(entry, "_requested_operation", self._operation.operation)
         self._facts.finished = frame
         self._evaluate()
         if self._settled.done() and self._settled.result() is frame:

@@ -397,6 +397,7 @@
         "compatible": {"type": "boolean"},
         "problem": {"$ref": "#/$defs/optional_string"},
         "deferred": {"type": "array", "items": {"type": "string"}},
+        "probe_error": {"$ref": "#/$defs/optional_error"},
         "route_checks": {"type": "object", "additionalProperties": {"$ref": "#/$defs/optional_string"}}
       }
     },

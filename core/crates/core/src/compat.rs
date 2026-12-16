@@ -326,6 +326,12 @@ impl<'a> Installation<'a> {
         }))
     }
 
+    /// Reserve both cleanup grace periods plus one grace period for the reply.
+    pub(crate) fn limit_discovery_budget(&mut self) {
+        let reserve = crate::process::GRACE * 3;
+        self.deadline = self.deadline.checked_sub(reserve).unwrap_or(self.deadline);
+    }
+
     /// The version metadata, or None when the probe does not deliver it.
     pub async fn read_version(&self) -> Result<Option<String>> {
         let output = self.probe_version().await?;

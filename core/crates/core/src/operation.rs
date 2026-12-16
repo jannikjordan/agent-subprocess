@@ -940,6 +940,18 @@ impl ProviderInfo {
     }
 }
 
+/// Keep optional probe failures separate from the already collected base facts.
+fn optional_facts(mut facts: Value, checked: Result<Value>) -> Value {
+    match checked {
+        Ok(extra) => facts
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone()),
+        Err(error) => facts["probe_error"] = error.into_failure().to_json(),
+    }
+    facts
+}
+
 async fn probe_provider(
     info: &mut ProviderInfo,
     executable: Option<&[String]>,
@@ -1027,38 +1039,42 @@ async fn probe_provider(
             if operation != Some("run") {
                 return outcome;
             }
-            let mut route_checks = serde_json::Map::new();
-            for permission in [Permission::PromptOnly, Permission::WorkspaceRead] {
-                for (retention, session) in [
-                    ("ephemeral", Session::Ephemeral),
-                    ("persistent", Session::Persistent),
-                    ("resume", Session::Resume("inventory")),
-                ] {
-                    let launch = base_run(permission, session)?;
-                    route_checks.insert(
-                        format!("{}/{retention}", permission.name()),
-                        json!(installation.missing(&[&account, &launch]).await?),
-                    );
-                    for opt_in in RunOptIn::ALL {
-                        let mut launch = base_run(permission, session)?;
-                        if !(provider == Provider::Codex && opt_in == RunOptIn::Reports) {
-                            launch.add_opt_in_option(provider, opt_in);
-                        }
+            installation.limit_discovery_budget();
+            let optional = async {
+                let mut route_checks = serde_json::Map::new();
+                for permission in [Permission::PromptOnly, Permission::WorkspaceRead] {
+                    for (retention, session) in [
+                        ("ephemeral", Session::Ephemeral),
+                        ("persistent", Session::Persistent),
+                        ("resume", Session::Resume("inventory")),
+                    ] {
+                        let launch = base_run(permission, session)?;
                         route_checks.insert(
-                            format!("{}/{retention}/{}", permission.name(), opt_in.name()),
+                            format!("{}/{retention}", permission.name()),
                             json!(installation.missing(&[&account, &launch]).await?),
                         );
+                        for opt_in in RunOptIn::ALL {
+                            let mut launch = base_run(permission, session)?;
+                            if !(provider == Provider::Codex && opt_in == RunOptIn::Reports) {
+                                launch.add_opt_in_option(provider, opt_in);
+                            }
+                            route_checks.insert(
+                                format!("{}/{retention}/{}", permission.name(), opt_in.name()),
+                                json!(installation.missing(&[&account, &launch]).await?),
+                            );
+                        }
                     }
                 }
+                Ok(json!({"route_checks": route_checks}))
             }
-            info.feature_checks = Some(json!({"run": {
+            .await;
+            info.feature_checks = Some(json!({"run": optional_facts(json!({
                 "source": "base", "version": info.version, "compatible": info.compatible,
                 "problem": installation.problem, "capabilities": {},
-                "route_checks": route_checks,
                 "evidence": evidence::inventory_routes(provider),
                 "session": evidence::supports(provider, evidence::SESSION),
                 "deferred": ["account", "workspace", "runtime", "credentials"],
-            }}));
+            }), optional)}));
             outcome
         },
         async {
@@ -1090,6 +1106,22 @@ async fn probe_provider(
     if let Some(mut candidate) = interactive {
         info.interactive = candidate.compatible();
         if operation == Some("interactive") {
+            candidate.limit_discovery_budget();
+            let same = candidate
+                .argv
+                .first()
+                .map(|path| platform::display_path(path))
+                == info.executable;
+            let facts = json!({
+                "source": if same { "base" } else { "fallback" },
+                "version": if same { info.version.clone() } else { None }, "compatible": candidate.compatible(),
+                "problem": candidate.problem.clone(),
+                "minimum_version": crate::compat::ephemeral_minimum(provider),
+                "ephemeral_error": null,
+                "evidence": evidence::inventory_interactive(provider),
+                "deferred": ["account", "workspace_trust", "runtime", "rpc", "credentials"],
+            });
+            let optional = async {
             let (version, ephemeral_error) = candidate.session_version_facts().await?;
             let ephemeral_error = ephemeral_error.map(|failure| failure.to_json());
             let mut route_checks = serde_json::Map::new();
@@ -1105,20 +1137,10 @@ async fn probe_provider(
                     json!(candidate.missing(&[&launch]).await?),
                 );
             }
-            let same = candidate
-                .argv
-                .first()
-                .map(|path| platform::display_path(path))
-                == info.executable;
-            info.feature_checks.get_or_insert_with(|| json!({}))["interactive"] = json!({
-                "source": if same { "base" } else { "fallback" },
-                "version": version, "compatible": candidate.compatible(),
-                "problem": candidate.problem.take(),
-                "minimum_version": crate::compat::ephemeral_minimum(provider),
-                "route_checks": route_checks, "ephemeral_error": ephemeral_error,
-                "evidence": evidence::inventory_interactive(provider),
-                "deferred": ["account", "workspace_trust", "runtime", "rpc", "credentials"],
-            });
+                Ok(json!({"version": version, "ephemeral_error": ephemeral_error, "route_checks": route_checks}))
+            }.await;
+            info.feature_checks.get_or_insert_with(|| json!({}))["interactive"] =
+                optional_facts(facts, optional);
         }
     }
     outcome
@@ -1209,7 +1231,7 @@ async fn provider_info_for(
     if let Some(operation) = operation {
         if info.feature_checks.is_none() {
             let mut facts = json!({
-                "source": "base", "version": info.version, "compatible": false,
+                "source": "base", "version": info.version, "compatible": info.compatible,
                 "problem": info.error.as_ref().map(|error| error.message.clone()),
                 "route_checks": {}, "deferred": [],
             });
