@@ -163,6 +163,7 @@ ROUTE_KEYS = ("provider", "os", "permissions", "retention")
 RULE_CONDITIONS = {*ROUTE_KEYS, "features", "min_features", "unverified"}
 REASON_FIELDS = {"provider", "features", "subject", "os", "permissions", "retention"}
 FEATURE_KEYS = {"name", "label", "subject", "keep", "omit"}
+VALIDATION_FIELDS = {"deadline": set(), "selector": {"parameter", "domain"}, "retention_pair": set()}
 REMEDY_FIELDS = {
     "alternative": {"feature", "settings"},
     "missing_build": {"provider", "capability", "permissions", "retention"},
@@ -246,6 +247,21 @@ def run_mode() -> dict:
         or set().union(*map(placeholders, settings)) != {"permissions"}
     ):
         raise ValueError("run-mode remedy uses an unknown profile or message field")
+    expected_session = 'session="persistent"' if remedy["retention"] in {"persistent", "resume"} else 'session="ephemeral"'
+    if [clause for clause in settings if clause.startswith("session=")] != [expected_session] or (
+        (remedy["retention"] == "resume") != ("keep resume_session_id" in settings)
+    ):
+        raise ValueError("run-mode remedy settings contradict retention")
+    validation = table["validation_messages"]
+    if not isinstance(validation, dict) or set(validation) != set(VALIDATION_FIELDS) or any(
+        not isinstance(validation[name], str) or not validation[name].strip()
+        or placeholders(validation[name]) != fields for name, fields in VALIDATION_FIELDS.items()
+    ):
+        raise ValueError("run-mode validation messages are incomplete or use unknown fields")
+    validation = {name: validation[name] for name in VALIDATION_FIELDS}
+    selectors = table["selector_domains"]
+    if set(selectors) != {"permissions", "session", "resume_session_id"} or not all(isinstance(value, str) and value for value in selectors.values()):
+        raise ValueError("run-mode selector domains are incomplete")
     routes = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["routes"]
     keys = set()
     for route in routes:
@@ -277,6 +293,8 @@ def run_mode() -> dict:
     ]
     return {
         "labels": labels,
+        "selectors": selectors,
+        "validation_messages": validation,
         "features": [{key: feature[key] for key in sorted(FEATURE_KEYS)} for feature in table["features"]],
         "rules": rules,
         "remedy": {**remedy, "settings": tuple(settings)},
@@ -321,6 +339,8 @@ def render_python(data: dict) -> str:
     run = data["RUN_MODE"]
     lines.append("# Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).")
     lines.append(f"RUN_LABELS = {run['labels']!r}")
+    lines.append(f"RUN_SELECTOR_DOMAINS = {run['selectors']!r}")
+    lines.append(f"RUN_VALIDATION_MESSAGES = {run['validation_messages']!r}")
     lines.append(f"RUN_FEATURES = {tuple(run['features'])!r}")
     lines.append("RUN_RULES = (")
     lines.extend(f"    {rule!r}," for rule in run["rules"])
@@ -378,6 +398,8 @@ def render_rust(data: dict) -> str:
             "    },",
         ])
     lines.append("];")
+    lines.append("pub(super) const SELECTOR_DOMAINS: &[(&str, &str)] = &[" + ", ".join(f"({rust_str(key)}, {rust_str(value)})" for key, value in run["selectors"].items()) + "];")
+    lines.append("pub(super) const VALIDATION_MESSAGES: &[(&str, &str)] = &[" + ", ".join(f"({rust_str(key)}, {rust_str(value)})" for key, value in run["validation_messages"].items()) + "];")
     for name, value in run["remedy"].items():
         if isinstance(value, tuple):
             lines.append(f"pub(super) const {name.upper()}: &[&str] = {rust_strs(value)};")

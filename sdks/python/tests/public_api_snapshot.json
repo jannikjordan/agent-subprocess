@@ -7,6 +7,7 @@
     "Prompt",
     "Provider",
     "ProviderInfo",
+    "FeatureStatus",
     "RateLimitKind",
     "RateLimitWindow",
     "ReportSpec",
@@ -143,7 +144,13 @@
     "ProviderInfo": {
       "kind": "class",
       "doc": "The installed CLI and a privacy-safe snapshot of its account status.",
-      "methods": {},
+      "methods": {
+        "feature_status": {
+          "kind": "function",
+          "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume: bool = False, selected: tuple[str, ...] = ()) -> tuple[agent_subprocess.FeatureStatus, ...]",
+          "doc": "Check schema and report eligibility from packaged rules, without launching a process.\n\nEach feature is checked together with `selected`. Availability describes\nthis build's static rules, not installation, authentication or runtime\nsuccess. Those checks remain deferred to the core when the run starts."
+        }
+      },
       "dataclass": {
         "frozen": true,
         "slots": true,
@@ -214,6 +221,60 @@
           },
           {
             "name": "features",
+            "type": "tuple[str, ...]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "FeatureStatus": {
+      "kind": "class",
+      "doc": "Static eligibility for one run feature, independent of installed CLI checks.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(name: str, available: bool, code: str | None = None, message: str | None = None, minimum_version: str | None = None, deferred_checks: tuple[str, ...] = ()) -> None",
+        "fields": [
+          {
+            "name": "name",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "available",
+            "type": "bool",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "code",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "message",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "minimum_version",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "deferred_checks",
             "type": "tuple[str, ...]",
             "default": "()",
             "default_factory": false,
@@ -410,7 +471,7 @@
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.",
+      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nAn excluded schema or report selection raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
       "methods": {},
       "dataclass": {
         "frozen": true,
@@ -583,13 +644,13 @@
         },
         "message": {
           "kind": "property",
-          "doc": "Return the same explanation used by the run error.",
+          "doc": "Return the safe explanation for the request selection.",
           "signature": "(self) -> str"
         },
         "__init__": {
           "kind": "function",
           "signature": "(self, code: str, message: str)",
-          "doc": "Store the code and safe explanation supplied by the core."
+          "doc": "Store the stable code and safe explanation for the selection."
         }
       }
     },
@@ -619,7 +680,7 @@
         "wait": {
           "kind": "coroutine",
           "signature": "(self) -> agent_subprocess.RunResult",
-          "doc": "Return the terminal result, or raise on a refused schema or reports setting."
+          "doc": "Return the terminal result shared by every waiter."
         }
       }
     },

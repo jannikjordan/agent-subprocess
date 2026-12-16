@@ -26,6 +26,8 @@ your Python and core setup before signing in to a provider.
    table before writing live checks.
 3. Start with `Client.run()` and the default `prompt_only` profile. Add
    streaming or workspace access only when the host project needs it.
+   Catch `RunSettingError` around schema or report operation entry; check static eligibility
+   with `ProviderInfo.feature_status()`.
    The host chooses the workspace and owns job scheduling and rendering.
 4. For interactive chat, use `Client.open_session()`. Check the provider's
    interactive features and get the user's workspace approval before opening.

@@ -1,4 +1,4 @@
-"""The run-mode rule table and its evaluator, before any request path uses them."""
+"""The shared run-mode rule table, generator and evaluator."""
 
 import importlib.util
 import itertools
@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 from _repository import REPOSITORY
 
-from agent_subprocess import _protocol_tables
+from agent_subprocess import _protocol_tables, Prompt, ReportSpec, ReportType, RunRequest, RunSettingError
+from agent_subprocess._run_rules import preflight, verified
 from agent_subprocess._run_rules import FEATURES, RunMode, refusal
 
 SPEC = importlib.util.spec_from_file_location("gen_protocol_tables", REPOSITORY / "scripts" / "gen_protocol_tables.py")
@@ -116,7 +117,8 @@ class EvaluatorTest(unittest.TestCase):
         wording = {feature["name"]: feature for feature in _protocol_tables.RUN_FEATURES}
         pattern = re.compile(r'(Requires a [^.]+\. )?For [^,]+, use permissions="(\w+)", session="ephemeral", '
                              r"omit resume_session_id, (.+?)\.(?= |$)")
-        for eligible in (None, lambda *_: True):
+        for eligible in (None, lambda *_: True, lambda *_: False,
+                         lambda feature, mode: mode.provider == "codex" and verified(feature, mode)):
             for mode in every_mode():
                 with self.subTest(mode=mode, all_eligible=eligible is not None):
                     found = refusal(mode) if eligible is None else refusal(mode, eligible)
@@ -132,6 +134,15 @@ class EvaluatorTest(unittest.TestCase):
                         replay = RunMode(mode.provider, mode.os, permissions, "ephemeral", kept)
                         again = refusal(replay) if eligible is None else refusal(replay, eligible)
                         self.assertEqual(again is not None, bool(build))
+                        sample = {"type": "object", "properties": {"ok": {"type": "boolean"}},
+                                  "required": ["ok"], "additionalProperties": False} if feature == "output_schema" else ReportSpec((ReportType("done", {"ok": "boolean"}),))
+                        request = RunRequest(replay.provider, ".", Prompt.text("Synthetic."),
+                                             permissions=replay.permissions, **{feature: sample})
+                        if build:
+                            with self.assertRaises(RunSettingError):
+                                preflight(request, os=replay.os, eligible=verified if eligible is None else eligible)
+                        else:
+                            preflight(request, os=replay.os, eligible=verified if eligible is None else eligible)
                         if build:
                             fallback = RunMode(mode.provider, mode.os, "prompt_only", "ephemeral", kept)
                             again = refusal(fallback) if eligible is None else refusal(fallback, eligible)
@@ -193,6 +204,13 @@ class GeneratorTest(unittest.TestCase):
             "feature without a subject": lambda table: table["features"][1].pop("subject"),
             "foreign remedy clause": lambda table: table["features"][1].update(omit="omit output_schema"),
             "settings field": lambda table: table["remedy"]["settings"].append("{retention}"),
+            "conflicting session clauses": lambda table: table["remedy"]["settings"].append('session="persistent"'),
+            "contradictory retention clause": lambda table: table["remedy"].update(retention="persistent"),
+            "resume contradiction": lambda table: table["remedy"].update(retention="resume"),
+            "missing validation message": lambda table: table["validation_messages"].pop("deadline"),
+            "unknown validation field": lambda table: table["validation_messages"].update(selector="Invalid {parameter}: {raw}."),
+            "empty validation message": lambda table: table["validation_messages"].update(deadline=" "),
+            "missing selector domain": lambda table: table["selector_domains"].pop("session"),
             "remedy retention": lambda table: table["remedy"].update(retention="forever"),
         }
         for name, edit in cases.items():
@@ -220,11 +238,38 @@ class GeneratorTest(unittest.TestCase):
             ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
         ])
 
+    def test_validation_templates_are_generated_and_consumed(self):
+        from agent_subprocess import _wire
+        from agent_subprocess._run_rules import invalid_selector, selection
+        messages = {
+            "deadline": "A positive finite deadline is required.",
+            "selector": "{parameter} has domain {domain}.",
+            "retention_pair": "A persistent session is required for resume.",
+        }
+        data = generator.tables()
+        data["RUN_MODE"] = self.generate(edit_schema=lambda table: table.update(validation_messages=messages))
+        namespace = {}
+        exec(generator.render_python(data), namespace)
+        self.assertEqual(namespace["RUN_VALIDATION_MESSAGES"], messages)
+        rust = generator.render_rust(data)
+        for message in messages.values():
+            self.assertIn(json.dumps(message), rust)
+        with patch.object(_protocol_tables, "RUN_VALIDATION_MESSAGES", messages, create=True):
+            self.assertEqual(invalid_selector("permissions"), ("invalid_request", "permissions has domain prompt_only or workspace_read."))
+            self.assertEqual(selection("prompt_only", "ephemeral", "00000000-0000-0000-0000-000000000000"),
+                             ("invalid_request", "A persistent session is required for resume."))
+            with self.assertRaises(_wire.WireError) as caught:
+                _wire._deadline(False)
+            self.assertEqual((caught.exception.code, caught.exception.message),
+                             ("invalid_request", "A positive finite deadline is required."))
+
     def test_both_languages_carry_the_same_rules(self):
         rust = generator.render_rust(generator.tables())
         for rule in _protocol_tables.RUN_RULES:
             self.assertIn(f"// {rule['id']}\n", rust)
             self.assertIn(json.dumps(rule["reason"]), rust)
+        for message in _protocol_tables.RUN_VALIDATION_MESSAGES.values():
+            self.assertIn(json.dumps(message), rust)
         for route in _protocol_tables.RUN_EVIDENCE:
             self.assertIn("(" + ", ".join(json.dumps(value) for value in route) + ")", rust)
 

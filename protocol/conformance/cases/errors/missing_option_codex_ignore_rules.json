@@ -44,7 +44,7 @@
       "status": "failed",
       "error": {
         "code": "unsupported_setting",
-        "message_contains": "The CLI lacks required options: --ignore-rules."
+        "message_contains": "Codex requested operation requires --ignore-rules on codex exec. This CLI does not declare it. Upgrade the CLI or select a compatible installation with Client(executables=...)."
       },
       "text": null
     },

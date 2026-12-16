@@ -33,7 +33,7 @@ from _scenarios import (
 )
 from agent_subprocess import (
     Client, ProviderInfo, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
-    SessionRequest, TaskReport, _client, _core,
+    SessionRequest, TaskReport, _client, _core, _run_rules,
 )
 
 SPEC = ReportSpec((ReportType("checks_finished", {"passed": "boolean"}),))
@@ -164,9 +164,13 @@ class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
 
     async def assert_rejected(self, request):
         """The run fails as invalid_request and the provider is never started."""
-        result = await self.client(READ_PROMPT, *ANSWER).run(request)
-        self.assertEqual(result.status, "failed", request)
-        self.assertEqual(result.error.code, "invalid_request", request)
+        try:
+            result = await self.client(READ_PROMPT, *ANSWER).run(request)
+        except RunSettingError as error:
+            self.assertEqual(error.code, "invalid_request")
+        else:
+            self.assertEqual(result.status, "failed", request)
+            self.assertEqual(result.error.code, "invalid_request", request)
         self.assertEqual(observations(self.root), [], "a provider was launched")
 
     def assert_ran_in(self, directory):
@@ -206,7 +210,8 @@ class RunValidationTest(_FakeCodexTest):
             ReportSpec((ReportType("ok", {"n": 1}),)),
             ReportSpec((ReportType(1, {"n": "integer"}),)),
         ):
-            with self.subTest(reports=reports):
+            with self.subTest(reports=reports), patch.object(_client, "preflight",
+                    lambda req: _run_rules.preflight(req, eligible=lambda *_: True)):
                 await self.assert_rejected(self.request(reports=reports))
 
     async def test_refused_reports_raise_before_any_launch(self):
@@ -214,13 +219,12 @@ class RunValidationTest(_FakeCodexTest):
         # there the refused route is workspace_read and the remedy names it.
         verified = sys.platform == "darwin"
         request = self.request(reports=SPEC, permissions="workspace_read" if verified else "prompt_only")
-        async with self.client(READ_PROMPT, *ANSWER).start(request) as session:
-            with self.assertRaises(RunSettingError) as refusal:
-                await session.wait()
+        with self.assertRaises(RunSettingError) as refusal:
+            async with self.client(READ_PROMPT, *ANSWER).start(request):
+                self.fail("preflight yielded a handle")
         self.assertEqual(refusal.exception.code, "unsupported_setting")
-        self.assertIn("reports is unavailable", refusal.exception.message)
-        remedy = "omit resume_session_id." if verified else "Omit reports."
-        self.assertTrue(refusal.exception.message.endswith(remedy), refusal.exception.message)
+        self.assertIn("reports", refusal.exception.message)
+        self.assertTrue(refusal.exception.message.endswith("omit output_schema, keep reports."))
         self.assertEqual(observations(self.root), [], "a provider was launched")
 
     async def test_invalid_deadlines_fail_before_any_launch(self):
