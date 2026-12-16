@@ -5,7 +5,7 @@ use crate::platform::Platform;
 use toml::de::{DeTable, DeValue};
 
 pub(super) const REFUSED: &str = "model_provider model_providers openai_base_url chatgpt_base_url
-model_catalog_json cli_auth_credentials_store forced_login_method service_tier analytics feedback otel";
+model_catalog_json cli_auth_credentials_store forced_login_method analytics feedback otel";
 pub(super) const REDIRECTIONS: &str =
     "include includes extends config config_file config_path config_root
 config_dir config_files settings_file settings_sources";
@@ -13,7 +13,6 @@ config_dir config_files settings_file settings_sources";
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Selection<'a> {
     pub(crate) model: Option<&'a str>,
-    pub(crate) effort: Option<&'a str>,
 }
 
 fn unsafe_file() -> Failure {
@@ -239,26 +238,15 @@ pub(crate) fn settings(bytes: &[u8], source: Source, selection: Selection<'_>) -
     }
     if let Some(features) = get(table, "features") {
         let features = features.as_table().ok_or_else(unsafe_file)?;
-        for (key, label) in [
-            ("fast_mode", "features.fast_mode"),
-            ("ultrafast_mode", "features.ultrafast_mode"),
-        ] {
-            if get(features, key).is_some() {
-                return Err(risky(Provider::Codex, source, label));
+        for key in ["fast_mode", "ultrafast_mode"] {
+            if get(features, key).is_some_and(|v| v.as_bool().is_none()) {
+                return Err(unsafe_file());
             }
         }
     }
-    for (key, chosen) in [
-        ("model", selection.model),
-        ("model_reasoning_effort", selection.effort),
-    ] {
-        if let Some(value) = get(table, key) {
-            if value
-                .as_str()
-                .is_none_or(|v| chosen.is_some_and(|c| c != v))
-            {
-                return Err(risky(Provider::Codex, source, key));
-            }
+    for key in ["model", "model_reasoning_effort", "service_tier"] {
+        if get(table, key).is_some_and(|v| v.as_str().is_none()) {
+            return Err(risky(Provider::Codex, source, key));
         }
     }
     // A source-local default can be replaced by another layer. Only an explicit
@@ -281,6 +269,11 @@ pub(crate) fn settings(bytes: &[u8], source: Source, selection: Selection<'_>) -
 
 /// Resolve system ordinary config independently of spoofable environment variables.
 pub(crate) fn system_root(platform: Platform) -> Result<PathBuf> {
+    if platform == Platform::Darwin {
+        #[cfg(target_os = "macos")]
+        validate_darwin_root()?;
+        return Ok(PathBuf::from("/private/etc/codex"));
+    }
     if platform != Platform::Win32 {
         return Ok(PathBuf::from("/etc/codex"));
     }
@@ -294,6 +287,31 @@ pub(crate) fn system_root(platform: Platform) -> Result<PathBuf> {
     {
         Err(refusal(Provider::Codex, Refusal::Discovery))
     }
+}
+
+/// Verify only the fixed OS alias, never resolve user-selected symlinks.
+#[cfg(target_os = "macos")]
+fn validate_darwin_root() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let bad = || refusal(Provider::Codex, Refusal::Discovery);
+    let link = fs::symlink_metadata("/etc").map_err(|_| bad())?;
+    if !link.file_type().is_symlink()
+        || link.uid() != 0
+        || fs::read_link("/etc").map_err(|_| bad())? != Path::new("private/etc")
+    {
+        return Err(bad());
+    }
+    for path in ["/private", "/private/etc"] {
+        let meta = fs::symlink_metadata(path).map_err(|_| bad())?;
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || meta.uid() != 0
+            || meta.mode() & 0o022 != 0
+        {
+            return Err(bad());
+        }
+    }
+    Ok(())
 }
 
 /// Bind all ordinary sources and effective store to this operation's environment.

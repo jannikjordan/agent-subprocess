@@ -66,6 +66,18 @@ pub(super) fn init_metadata(frame: &Value) -> Result<()> {
             return Err(codec::invalid_field("system/init.mcp_servers[].status").into());
         }
     }
+    if frame["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| matches!(v.as_str(), Some("TeamCreate" | "TeamDelete")))
+    {
+        return Err(Failure::new(
+            "unsupported_setting",
+            "Claude configured runs require agent teams to be disabled.",
+        )
+        .into());
+    }
     // Plugins, slash commands, agents and skills are unused metadata. Unknown
     // fields are ignored, with their total size bounded by the native frame reader.
     Ok(())
@@ -132,6 +144,11 @@ impl Policy {
             if let Some(bytes) = screen.read(&path).map_err(source_failure)? {
                 let object =
                     crate::user_cli::screen::claude::parse(&bytes).map_err(source_failure)?;
+                crate::user_cli::screen::claude::effort_caps(
+                    &object,
+                    selection.effort.as_deref(),
+                    crate::user_cli::screen::Source::System,
+                )?;
                 if let Some(value) = object.get("model") {
                     model = Some(
                         value

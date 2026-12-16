@@ -62,6 +62,7 @@ impl Fixture {
             Some(&self.home.join("roaming")),
             platform,
             self.env.clone(),
+            None,
             deadline(),
         )
     }
@@ -203,7 +204,7 @@ async fn every_key_layer_os_and_managed_combination_refuses_before_child() {
                 let argv = fixture.fake();
                 let cases = claude::REFUSED.split_ascii_whitespace().chain(claude::REDIRECTIONS.split_ascii_whitespace()).map(|key| {
                     let data = json!({key: if key == "env" { json!({"FUTURE_PROVIDER_SELECTOR":"synthetic-private"}) } else { json!(true) }}).to_string();
-                    let error = if claude::REDIRECTIONS.split_ascii_whitespace().any(|known| known == key) { failed(Refusal::Federation) } else { denied(source, key) };
+                    let error = if claude::REDIRECTIONS.split_ascii_whitespace().any(|known| known == key) { failed(Refusal::Federation) } else { denied(source, if key == "env" { "env.FUTURE_PROVIDER_SELECTOR" } else {key}) };
                     (data, error)
                 }).chain(nested_cases(source));
                 for (data, expected) in cases {
@@ -278,7 +279,7 @@ fn parser_rejects_duplicate_decoded_keys_and_all_malformed_inputs() {
 #[test]
 fn parser_depth_entry_and_byte_limits_are_bounded() {
     let nested = |n| format!("{{\"hooks\":{}0{}}}", "[".repeat(n), "]".repeat(n));
-    assert!(claude::settings(nested(30).as_bytes(), Source::User).is_ok());
+    assert!(claude::parse(nested(30).as_bytes()).is_ok());
     assert!(claude::settings(nested(33).as_bytes(), Source::User).is_err());
     assert!(
         claude::settings(
@@ -305,6 +306,7 @@ fn federation_presence_is_refused_without_reading_selector_contents_on_every_os(
                     Some(&roaming),
                     platform,
                     fixture.env.clone(),
+                    None,
                     Instant::now() + Duration::from_secs(2),
                 )
                 .err()
@@ -635,3 +637,88 @@ fn git_pointer_paths_preserve_roots_and_canonical_comparisons() {
 
 #[path = "codex_tests.rs"]
 mod codex_tests;
+
+#[test]
+fn macscreen_env_shapes_and_effort_caps() {
+    for (key, values) in [
+        (
+            "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+            vec!["1", "0", "true", "false", "ON", "off"],
+        ),
+        ("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", vec!["yes", "no"]),
+        ("DO_NOT_TRACK", vec!["1", "true", "YES"]),
+        ("DISABLE_TELEMETRY", vec!["1", "false", "anything"]),
+        ("DISABLE_ERROR_REPORTING", vec!["0"]),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", vec!["1"]),
+    ] {
+        for value in values {
+            claude::settings(
+                json!({"env":{key:value}}).to_string().as_bytes(),
+                Source::User,
+            )
+            .unwrap();
+        }
+    }
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "HTTP_PROXY",
+        "PATH",
+        "FUTURE_SETTING",
+        "CLAUDE_CODE_EFFORT_LEVEL",
+    ] {
+        let error = claude::settings(
+            json!({"env":{key:"SENTINEL_PRIVATE"}})
+                .to_string()
+                .as_bytes(),
+            Source::User,
+        )
+        .unwrap_err();
+        assert!(error.message.contains(key));
+        assert!(!error.message.contains("SENTINEL_PRIVATE"));
+    }
+    for value in [
+        json!({"env":{"DO_NOT_TRACK":"false"}}),
+        json!({"env":{"DISABLE_TELEMETRY":""}}),
+        json!({"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":true}}),
+        json!({"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"1"}, "hooks":{"SessionStart":[{"hooks":[{"type":"command","command":17}]}]}, "model":"haiku"}),
+        json!({"permissions":{"allow":"Bash(*)"}}),
+        json!({"statusLine":{"command":17}}),
+        json!({"autoMemoryEnabled":"true"}),
+        json!({"modelSettings":{"haiku":{"maxEffortLevel":false}}}),
+    ] {
+        assert!(claude::settings(value.to_string().as_bytes(), Source::User).is_err());
+    }
+    let f = Fixture::new();
+    for value in [
+        json!({"maxEffortLevel":"low"}),
+        json!({"modelSettings":{"haiku":{"maxEffortLevel":"medium"}}}),
+    ] {
+        f.write(f.user(), value.to_string());
+        let error = claude::discover(
+            &f.cwd,
+            &f.home,
+            None,
+            Platform::Darwin,
+            f.env.clone(),
+            Some("high"),
+            deadline(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "unsupported_setting");
+        assert!(error.message.contains("maxEffortLevel"));
+        assert!(!f.temp.path().join("observations.jsonl").exists());
+    }
+}
+
+#[test]
+fn macscreen_every_accepted_key_has_a_checked_shape() {
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("claude_shapes.json")).unwrap();
+    for key in schema["properties"].as_object().unwrap().keys() {
+        assert!(
+            claude::settings(json!({key:null}).to_string().as_bytes(), Source::User).is_err(),
+            "{key}"
+        );
+    }
+}

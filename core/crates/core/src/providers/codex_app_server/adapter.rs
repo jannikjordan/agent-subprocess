@@ -891,13 +891,10 @@ impl<'a> Connection<'a> {
                             }
                         };
                         if send {
-                            let mut params = json!({
+                            let params = json!({
                                 "threadId": self.thread,
                                 "input": [{"type":"text", "text":text}],
                             });
-                            if self.configured {
-                                params["serviceTier"] = Value::Null;
-                            }
                             let (start, revoked) = self.writer.turn_start(params, Arc::clone(self.events), id).map_err(write_failure)?;
                             turn = Some(Turn {
                                 id, start: Some(start), start_by: Some(Instant::now() + CONTROL_TIMEOUT),

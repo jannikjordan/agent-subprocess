@@ -155,19 +155,19 @@ impl Codex {
             "thread":{"id":ID,"cwd":cwd,"ephemeral":true,"path":null,"modelProvider":"openai",
                 "environments":[{"environmentId":"local","cwd":cwd,"runtimeWorkspaceRoots":[cwd]}]},
             "cwd":cwd,"model":MODEL,"reasoningEffort":EFFORT,"modelProvider":"openai",
-            "serviceTier":null,"instructionSources":["/synthetic/AGENTS.md"],
+            "serviceTier":"priority","instructionSources":["/synthetic/AGENTS.md"],
             "runtimeWorkspaceRoots":[cwd],"activePermissionProfile":null,
             "approvalPolicy":"on-request","approvalsReviewer":"user",
             "sandbox":{"type":"readOnly","networkAccess":false},
         })
     }
 
-    /// The guarded start request: no explicit cwd, read-only, user review, cleared tier.
+    /// The guarded start request: no explicit cwd, read-only, user review, inherited tier.
     fn thread_start(&self, opened: Value) -> Vec<Value> {
         vec![
             json!({"expect":{"id":5,"method":"thread/start","params":{
                 "approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":"read-only",
-                "runtimeWorkspaceRoots":[self.cwd()],"ephemeral":true,"serviceTier":null,
+                "runtimeWorkspaceRoots":[self.cwd()],"ephemeral":true,
                 "model":MODEL,"config":{"model_reasoning_effort":EFFORT},
             }},"exact":true}),
             json!({"send":{"id":5,"result":opened}}),
@@ -194,7 +194,7 @@ impl Codex {
         let mut steps = self.ready(self.opened());
         steps.extend([
             json!({"expect":{"id":8,"method":"turn/start","params":{
-                "threadId":ID,"input":[{"type":"text","text":PROMPT}],"serviceTier":null,
+                "threadId":ID,"input":[{"type":"text","text":PROMPT}],
             }},"exact":true}),
             json!({"send":{"id":8,"result":{"turn":{"id":TURN}}}}),
         ]);
@@ -442,7 +442,7 @@ async fn configured_codex_startup_attestation_failures_send_zero_turns() {
         ("/model", json!("other-model")),
         ("/reasoningEffort", json!("high")),
         ("/modelProvider", json!("other")),
-        ("/serviceTier", json!("priority")),
+        ("/serviceTier", json!(17)),
         ("/instructionSources", json!([17])),
         ("/runtimeWorkspaceRoots", json!([elsewhere])),
         ("/activePermissionProfile", json!({"id":"x"})),
@@ -491,12 +491,14 @@ async fn configured_codex_startup_attestation_failures_send_zero_turns() {
             Some(wrong.clone()),
             true,
         ));
-        cases.push((
-            format!("{pointer} null"),
-            *pointer,
-            Some(Value::Null),
-            false,
-        ));
+        if *pointer != "/serviceTier" {
+            cases.push((
+                format!("{pointer} null"),
+                *pointer,
+                Some(Value::Null),
+                false,
+            ));
+        }
     }
     for (pointer, wrong) in shapes {
         cases.push((

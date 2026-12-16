@@ -83,7 +83,7 @@ pub(crate) fn refusal(provider: Provider, reason: Refusal) -> Failure {
     )
 }
 
-pub(crate) fn risky(provider: Provider, source: Source, key: &'static str) -> Failure {
+pub(crate) fn risky(provider: Provider, source: Source, key: &str) -> Failure {
     let name = match provider {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",

@@ -210,3 +210,23 @@ async fn writer_verification_barrier_bounds_all_non_control_frames() {
     );
     assert!(take_tools(&mut received).is_empty());
 }
+
+#[tokio::test]
+async fn macscreen_omitted_native_effort_is_not_attested() {
+    let mut settings = settings();
+    settings.selection.effort = Some("high".into());
+    let store = Store::new(Provider::Claude, None);
+    let (events, _) = ProviderEvents::for_test();
+    let (input, _peer) = input_pipe();
+    let mut connection = Connection::new(
+        &settings,
+        &events,
+        &store,
+        false,
+        input,
+        Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+    );
+    connection.observe_effort(&Value::Null).unwrap();
+    assert_eq!(connection.effort, None);
+    assert!(connection.observe_effort(&json!("low")).is_err());
+}

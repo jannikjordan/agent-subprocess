@@ -288,10 +288,6 @@ impl ThreadSettings {
         if let Some(effort) = effort {
             params["config"]["model_reasoning_effort"] = json!(effort);
         }
-        if self.configured {
-            // X5: clear any tier override; ordinary tier keys were screened.
-            params["serviceTier"] = Value::Null;
-        }
         if sandbox == Sandbox::WorkspaceWrite {
             // Override the single setting so Codex preserves other restrictions.
             params["config"]["sandbox_workspace_write.exclude_tmpdir_env_var"] = json!(true);
@@ -325,14 +321,18 @@ impl ThreadSettings {
         Ok(())
     }
 
-    /// Fields only a configured start must report: the subscription provider, no
-    /// unrequested tier and well-formed instruction sources. Sources stay private.
+    /// Verify the subscription provider, native tier shape and instruction sources.
+    /// Preferences do not change the provider/account route. Sources stay private.
     fn attest_configured(result: &Value) -> Result<(), AttestationRefusal> {
         // Codex 0.178.0 always serializes both providers.
         if result["modelProvider"] != "openai" || result["thread"]["modelProvider"] != "openai" {
             return Err(AttestationRefusal::ModelProvider);
         }
-        if result.get("serviceTier") != Some(&Value::Null) {
+        if !result.get("serviceTier").is_some_and(|v| {
+            v.is_null()
+                || v.as_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() <= 128 && super::is_token(s))
+        }) {
             return Err(AttestationRefusal::ServiceTier);
         }
         let sources = result["instructionSources"].as_array();

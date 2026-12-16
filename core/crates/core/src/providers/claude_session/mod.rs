@@ -81,7 +81,7 @@ pub(crate) fn requirements_for(ephemeral: bool, title: bool) -> Launch {
 
 /// Required flags for one configured turn, without unrelated chat controls.
 pub(crate) fn configured_requirements() -> Launch {
-    launch(
+    configured_overlay(launch(
         "ask",
         &ModelSelection {
             model: Some(String::new()),
@@ -90,7 +90,20 @@ pub(crate) fn configured_requirements() -> Launch {
         None,
         None,
         true,
-    )
+    ))
+}
+
+/// Keep configured-run lifecycle and main-model selection independent of preferences.
+fn configured_overlay(mut launch: Launch) -> Launch {
+    launch.args.extend([
+        "--settings".to_owned(),
+        serde_json::json!({
+            "env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"0"},
+            "switchModelsOnFlag":false
+        })
+        .to_string(),
+    ]);
+    launch
 }
 
 fn launch(
@@ -406,7 +419,7 @@ impl Claude {
                 settings.selection.clone()
             };
 
-            let launch = launch(
+            let mut launch = launch(
                 &settings.mode,
                 &selection,
                 settings.resume.as_deref(),
@@ -416,6 +429,9 @@ impl Claude {
                     .filter(|_| settings.generation == 1),
                 settings.ephemeral,
             );
+            if settings.configured.is_some() {
+                launch = configured_overlay(launch);
+            }
             let mut argv = process::command(&self.executable, launch.argv());
             // S1 C2 established stdio routing for this hidden option.
             argv.extend(["--permission-prompt-tool", "stdio"].map(OsString::from));
@@ -639,7 +655,11 @@ impl<'a> Connection<'a> {
             prompt_ids: PromptIds::default(),
             result_ids: HashSet::new(),
             rename_notice_ids: HashSet::new(),
-            effort: settings.selection.effort.clone(),
+            effort: if settings.configured.is_some() {
+                None
+            } else {
+                settings.selection.effort.clone()
+            },
             turn: None,
             output: events::Events::default(),
             held: HashMap::new(),

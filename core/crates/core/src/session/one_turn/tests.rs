@@ -1054,6 +1054,31 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn macscreen_explicit_effort_above_caps_refuses_with_native_effort_omitted() {
+        for settings in [
+            json!({"maxEffortLevel":"low"}),
+            json!({"modelSettings":{"haiku":{"maxEffortLevel":"medium"}}}),
+        ] {
+            let (case, mut request, fixture) = setup(None, None);
+            request.selection.effort = Some("high".into());
+            fs::write(
+                case.home.join(".claude/settings.json"),
+                settings.to_string(),
+            )
+            .unwrap();
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(result["result"]["error"]["code"], "unsupported_setting");
+            assert!(
+                result["result"]["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("maxEffortLevel")
+            );
+            assert!(records(&case).is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn uc_early_init_remains_supported() {
         let (case, request, fixture) = setup(None, None);
         edit(&case, |v| {
@@ -1336,6 +1361,10 @@ mod claude_configured {
                     .any(|a| a == "--model" || a == "--safe-mode" || a == "--restricted")
             );
             assert!(argv.iter().any(|a| a == "--no-session-persistence"));
+            let overlay = argv.iter().position(|v| v == "--settings").unwrap();
+            let value: Value = serde_json::from_str(argv[overlay + 1].as_str().unwrap()).unwrap();
+            assert_eq!(value["env"]["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"], "0");
+            assert_eq!(value["switchModelsOnFlag"], false);
             for record in records.iter().filter(|r| r.get("argv").is_some()) {
                 assert_eq!(
                     record["env"]["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"],
