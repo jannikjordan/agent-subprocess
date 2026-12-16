@@ -141,6 +141,9 @@ account source, workspace and writer checks pass, the core withholds all answer
 deltas, snapshots, tool cards and results. A mismatch interrupts the native turn
 and returns the existing typed failure. The startup/control deadline bounds the
 wait. A CLI that emits init before the prompt remains supported.
+Tool-use frames and native user frames carrying tool results wait in the same
+bounded queue, preserving their order. Only system and control traffic bypass
+verification. Queue exhaustion fails closed.
 
 The C16 file-managed model guard still omits `--model` for an authoritative
 managed selection and refuses a conflicting caller selection before launch.

@@ -1030,15 +1030,15 @@ impl<'a> Connection<'a> {
     }
 
     async fn receive(&mut self, frame: Value, closing: bool) -> Result<()> {
-        // Init follows the first prompt on current CLIs. Keep all answer frames
-        // private until account, model, workspace and writer checks have passed.
+        // Only startup and control traffic may bypass verification. Keep every
+        // other frame in native order, including user frames with tool results.
         if self.settings.configured.is_some()
             && !self.failed
             && !closing
             && (!self.attested || self.verification.is_some())
-            && matches!(
+            && !matches!(
                 frame["type"].as_str(),
-                Some("assistant" | "stream_event" | "result")
+                Some("system" | "control_request" | "control_response" | "control_cancel_request")
             )
         {
             if self.deferred.len() >= CONTROL_QUEUE {
@@ -1610,3 +1610,6 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
         ]
     );
 }
+
+#[cfg(test)]
+mod verification_tests;
