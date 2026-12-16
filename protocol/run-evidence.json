@@ -36,5 +36,19 @@
     {"feature": "answer_deltas", "provider": "codex", "os": "darwin", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending native delta timing and real-account gate C qualification"},
     {"feature": "answer_deltas", "provider": "codex", "os": "linux", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending native delta timing and real-account gate C qualification"},
     {"feature": "answer_deltas", "provider": "codex", "os": "win32", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending native delta timing and real-account gate C qualification"}
+  ],
+  "policy_routes": [
+    {"feature": "approval_policy", "operation": "run", "provider": "claude", "os": "darwin", "mode": "ask", "retention": "ephemeral", "policy": "auto_approve", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
+    {"feature": "approval_policy", "operation": "run", "provider": "claude", "os": "darwin", "mode": "ask", "retention": "ephemeral", "policy": "auto_deny", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
+    {"feature": "approval_policy", "operation": "run", "provider": "claude", "os": "linux", "mode": "ask", "retention": "ephemeral", "policy": "auto_approve", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
+    {"feature": "approval_policy", "operation": "run", "provider": "claude", "os": "linux", "mode": "ask", "retention": "ephemeral", "policy": "auto_deny", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
+    {"feature": "approval_policy", "operation": "run", "provider": "claude", "os": "win32", "mode": "ask", "retention": "ephemeral", "policy": "auto_approve", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
+    {"feature": "approval_policy", "operation": "run", "provider": "claude", "os": "win32", "mode": "ask", "retention": "ephemeral", "policy": "auto_deny", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
+    {"feature": "approval_policy", "operation": "run", "provider": "codex", "os": "darwin", "mode": "ask", "retention": "ephemeral", "policy": "auto_approve", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
+    {"feature": "approval_policy", "operation": "run", "provider": "codex", "os": "darwin", "mode": "ask", "retention": "ephemeral", "policy": "auto_deny", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
+    {"feature": "approval_policy", "operation": "run", "provider": "codex", "os": "linux", "mode": "ask", "retention": "ephemeral", "policy": "auto_approve", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
+    {"feature": "approval_policy", "operation": "run", "provider": "codex", "os": "linux", "mode": "ask", "retention": "ephemeral", "policy": "auto_deny", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
+    {"feature": "approval_policy", "operation": "run", "provider": "codex", "os": "win32", "mode": "ask", "retention": "ephemeral", "policy": "auto_approve", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
+    {"feature": "approval_policy", "operation": "run", "provider": "codex", "os": "win32", "mode": "ask", "retention": "ephemeral", "policy": "auto_deny", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"}
   ]
 }

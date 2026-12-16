@@ -22,6 +22,11 @@
 
 ### Added
 
+- Connect configured run approval policies to the shared evaluator, native scope
+  checks and receipt dispatcher for both providers. Policy cells remain provisional
+  and disabled pending gate C qualification. Validate approval bounds and preserve
+  manual-route and mixed-version checks when a policy is selected.
+
 - Implement opt-in native answer deltas for configured Claude and Codex runs,
   with independent provider/OS qualification, both required hello bits, bounded
   event credit and snapshot-based final results. All six delta cells remain

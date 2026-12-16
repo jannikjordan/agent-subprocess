@@ -2053,6 +2053,7 @@ mod schema_tests {
             event_window: None,
             workspace_trusted: false,
             approval_timeout_seconds: None,
+            approval_policy: None,
             run_id: "schema-wire".to_owned(),
             provider,
             cwd: cwd.to_str().unwrap().to_owned(),

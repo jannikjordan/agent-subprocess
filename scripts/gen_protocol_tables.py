@@ -400,18 +400,30 @@ def policy_evidence() -> tuple:
                ("ask", "accept_edits", "plan"), ("ephemeral", "persistent", "resume"),
                tuple(load("run")["x-approval-policy"]["values"]))
     rows = []
-    for row in json.loads(RUN_EVIDENCE.read_text())["routes"]:
+    evidence = json.loads(RUN_EVIDENCE.read_text())
+    seen = set()
+    for row in [*evidence["routes"], *evidence.get("policy_routes", [])]:
         if row["feature"] != "approval_policy":
             continue
-        if (set(row) != {"feature", "receipt", *keys}
+        provisional = "enabled" in row or "status" in row
+        if (set(row) != {"feature", "receipt", *keys, *(("enabled", "status") if provisional else ())}
             or not isinstance(row["receipt"], str) or not row["receipt"].strip()
             or any(row[key] not in domain for key, domain in zip(keys, domains))):
             raise ValueError("Invalid approval policy evidence row")
         value = tuple(row[key] for key in keys)
-        if value in rows:
+        if value in seen:
             raise ValueError("Duplicate approval policy evidence row")
+        seen.add(value)
+        if provisional:
+            if (type(row["enabled"]) is not bool or row["status"] not in ("PROVISIONAL", "PASS")
+                or (row["enabled"] and row["status"] != "PASS")):
+                raise ValueError("Invalid policy qualification status")
+            if not row["enabled"]:
+                continue
         if row["operation"] == "run":
-            raise ValueError("Run policy evidence requires a configured manual route (U3)")
+            manual = ("run_user_cli", row["provider"], row["os"], "user_cli", "ephemeral")
+            if row["mode"] != "ask" or row["retention"] != "ephemeral" or manual not in run_mode()["evidence"]:
+                raise ValueError("Run policy evidence requires a configured manual route (U3)")
         rows.append(value)
     return tuple(sorted(rows))
 

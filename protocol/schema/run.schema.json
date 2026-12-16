@@ -5,6 +5,7 @@
   "description": "SDK to core. Starts one provider run. The core validates the values and answers invalid settings with a failed result.",
   "$comment": "x-run-mode-rules is the one ordered table of run-mode exclusions. Each SDK and the core evaluate it before any CLI launch; scripts/gen_protocol_tables.py generates their copies. Every matching rule contributes its reason in table order, a fallback rule only when no earlier rule matched. Per feature, label names it in a list, subject names it as the singular subject of a reason that names one feature, and keep and omit spell its remedy clauses. A future alternative names a build for a profile outside the current vocabulary; it never enables a route. Static eligibility per route comes from protocol/run-evidence.json.",
   "x-configured-run": {
+    "policy_route": "Run approval policies require permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".",
   "unavailable": "Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".",
   "consent": "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.",
   "shape": "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.",

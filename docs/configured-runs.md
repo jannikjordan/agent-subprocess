@@ -175,3 +175,50 @@ trust remedy in its message. Run errors carry code and message; session-only
 `RunResult.actual_model` reports the observed model. This API has no separate
 account, route or service-tier result fields. Account and route checks are
 internal launch/turn checks; qualification receipts record what is observable.
+
+## Optional approval policies
+
+Configured runs accept `approval_policy="auto_approve"` or
+`approval_policy="auto_deny"` and a positive finite
+`approval_timeout_seconds` of at most ten years. Omit the policy for manual
+cards. The default approval bound is 30 seconds, capped by the run deadline;
+an explicit approval bound is also capped by that deadline. No reply means deny.
+
+Policy qualification is separate from the manual route. All twelve configured
+policy cells (two providers, three operating systems, two policies) are
+`PROVISIONAL` and disabled in `protocol/run-evidence.json`. Gate C must qualify
+both the manual route and the selected policy cell before either can launch.
+Setting a policy does not bypass workspace consent, the ephemeral-only route,
+or refusals for schemas, reports and unqualified delta routes.
+
+On a qualified worker, select the policy explicitly:
+
+```python
+request = RunRequest(
+    "codex", workspace, Prompt.text("Inspect the workspace"),
+    permissions="user_cli", workspace_trusted=True, session="ephemeral",
+    approval_policy="auto_deny", approval_timeout_seconds=30,
+)
+```
+
+This example currently raises `RunSettingError` before transport allocation.
+The refusal says to omit `approval_policy` and handle approvals with `events()`
+and `reply()`. The manual route still needs its own qualification. A worker
+missing the `approval_policy` hello bit returns `core_error` with the remedy
+`Upgrade the SDK and bundled core together.` The manual `run_user_cli` bit and
+credit support cannot substitute for the policy bit. Omitting the policy keeps
+manual runs independent of that bit.
+
+Automatic decisions use the same evaluator and native scope checks as chat.
+Auto-approve can execute arbitrary code. It accepts only complete one-use
+local actions with an offered refusal. Network requests, additional permissions,
+lasting grants, changed input, questions and plan exits are refused. Auto-deny
+chooses an offered refusal. An accept-only request receives native denial or
+bounded interruption, never an automatic grant. Elevated modes remain rejected
+for configured runs.
+
+The SDK submits each decision through the shared receipt dispatcher and settles
+it without an event iterator. Manual replies while a policy is active are
+rejected. Receipts and approval resolutions remain observable in `events()`;
+queue saturation fails closed. Native rules, hooks and MCP can act without a
+host approval request, so auto-deny provides no isolation for those actions.

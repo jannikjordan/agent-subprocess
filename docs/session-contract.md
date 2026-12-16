@@ -312,7 +312,8 @@ or `"auto_deny"`. Omission preserves manual chat behavior. Every policy cell is
 currently unavailable: requesting either value raises `SessionError` at chat open
 or `RunSettingError` at run entry, before a transport or provider starts.
 `approval_timeout_seconds=None` is also present on run requests, with positive
-finite overrides reserved for configured manual runs. Those routes remain disabled.
+finite overrides for configured runs, with or without a policy. Configured
+routes and their separate policy cells remain disabled pending qualification.
 The `approval_policy` hello bit declares vocabulary, not qualification or permission.
 
 Qualification is separate for each operation, provider, OS, approval mode,
@@ -352,6 +353,13 @@ then `cancel`. Without an offered safe refusal, the core uses native denial or
 interrupts the exact turn under the existing control timeout, even without a
 chat approval timer. A missing or rejected SDK policy reply cancels the exchange.
 Pending IDs are invalidated when their action changes or the turn stops.
+
+Configured ephemeral runs use the same policy evaluator and native scope checks.
+Their `ask` policy cells require separate qualification for each provider, OS and
+policy value, plus a qualified manual route. The SDK consumes policy receipts
+without an iterator and rejects competing manual run replies. See
+[configured run policies](configured-runs.md#optional-approval-policies) for
+request settings, bounds and mixed-version refusals.
 
 ### Turns and approvals
 

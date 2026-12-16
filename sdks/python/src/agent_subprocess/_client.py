@@ -60,6 +60,9 @@ class Session:
         self._control_bytes = 0
         self._control_sizes: dict[int, int] = {}
         self._configured = request.permissions == "user_cli"
+        self._policy = request.approval_policy
+        self._policy_tasks: set[asyncio.Task] = set()
+        self._approvals: set[str] = set()
         self._credited_queue = None
         self._sequence = 0
         self._consumer = False
@@ -86,6 +89,11 @@ class Session:
     async def reply(self, request_id: str, decision: str, message: str | None = None,
                     answers: Mapping[str, str] | None = None, next_mode: str | None = None) -> CommandResult:
         """Reply to a pending configured run approval and await its receipt."""
+        if self._policy is not None:
+            raise SessionError(SessionFailure("invalid_request", "Manual replies are unavailable while approval_policy is active."))
+        return await self._reply(request_id, decision, message, answers, next_mode)
+
+    async def _reply(self, request_id, decision, message=None, answers=None, next_mode=None):
         if not self._configured or self._result.done():
             raise SessionError(SessionFailure("session_closing", "The run is closing or has closed."))
         command_id = uuid.uuid4().hex
@@ -105,16 +113,32 @@ class Session:
         if frame["type"] == "commands_done":
             assert self._credited_queue is not None
             self._credited_queue.commands_done()
+            for task in self._policy_tasks:
+                task.cancel()
             self._receipts.commands_done(SessionFailure(frame["error_code"], "The run has ended.") if frame["error_code"] else SessionFailure("session_closing", "The run has ended."))
             return
         event = _public_run_control(frame)
+        if frame["kind"] == "approval_request":
+            request_id = frame["data"]["request_id"]
+            if request_id in self._approvals:
+                raise WireError("protocol_error", "Duplicate run approval request.")
+            self._approvals.add(request_id)
+            if len(self._approvals) > SESSION_QUEUE_FRAMES or len(self._policy_tasks) >= SESSION_QUEUE_FRAMES:
+                raise WireError("consumer_stalled", "The run approval reserve is exhausted.")
+            if self._policy is not None and not self._receipts._barrier:
+                task = asyncio.create_task(self._apply_policy(frame["data"]))
+                self._policy_tasks.add(task)
+                task.add_done_callback(self._policy_tasks.discard)
+        elif frame["kind"] == "approval_resolved":
+            self._approvals.discard(frame["data"]["request_id"])
         if isinstance(event, CommandResult):
             self._receipts.consume(event)
         if self._credited_queue is not None:
             self._sequence += 1
             frame = {**frame, "_run_sequence": self._sequence}
             await offer_session_event(self._transport, self._credited_queue, self._receipts, frame, size,
-                awaiting_result=bool(self._receipts), settled_result=isinstance(event, CommandResult))
+                awaiting_result=self._policy is not None or bool(self._receipts) or bool(self._approvals),
+                settled_result=isinstance(event, CommandResult) or frame["kind"] == "approval_resolved")
             self._available.set()
             return
         elif len(self._control_sizes) >= SESSION_QUEUE_FRAMES or self._control_bytes + size > CONTROL_RESERVE_BYTES:
@@ -125,6 +149,18 @@ class Session:
         self._control_bytes += size
         self._queue.put_nowait(event)
         self._available.set()
+
+    async def _apply_policy(self, data: dict) -> None:
+        from ._approval_policy import decision
+        choice = decision(self._policy, data)
+        try:
+            if choice is not None:
+                result = await self._reply(data["request_id"], choice)
+                if result.outcome != "rejected":
+                    return
+            self._transport.cancel()
+        except SessionError:
+            self._transport.cancel()
 
     async def events(self) -> AsyncIterator[RunEvent | SessionEvent]:
         """Read queued events, through the single terminal event."""
@@ -214,6 +250,9 @@ class Session:
         self._emit("finished", result=result, required=True)
         if self._receipts is not None:
             self._receipts.finish(SessionFailure("session_closing", "The run is closing or has closed."))
+        self._approvals.clear()
+        for task in self._policy_tasks:
+            task.cancel()
         self._result.set_result(finished)
 
 
