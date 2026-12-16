@@ -1338,6 +1338,17 @@ mod tests {
                 let route = RunRoute::new(provider, platform, selection.0, selection.1);
                 for feature in RunOptIn::ALL {
                     let features = [feature.name()];
+                    // Fixture evidence can satisfy a missing receipt, not a static exclusion.
+                    let expected = crate::run_rules::refusal(
+                        crate::run_rules::RunMode {
+                            provider: provider.name(),
+                            os: platform.name(),
+                            permissions: selection.0.name(),
+                            retention: route.retention.name(),
+                            features: &features,
+                        },
+                        &|_, _| true,
+                    );
                     let refusal = |executable| {
                         run_mode_refusal(&features, provider, platform, selection, executable)
                     };
@@ -1345,7 +1356,7 @@ mod tests {
                     evidence::TEST_RUN_ROUTES
                         .scope(vec![route], async {
                             assert!(evidence::supports_route(feature, route, Some(&argv)));
-                            assert!(refusal(Some(&argv)).is_none());
+                            assert_eq!(refusal(Some(&argv)), expected);
                             assert!(refusal(None).is_some());
                         })
                         .await;
