@@ -11,6 +11,9 @@
 - Implement automatic one-use approval replies with independent SDK and core
   action checks, native scope filtering and a frozen-policy check at native write.
   Policy receipts use the existing bounded dispatcher without requiring an iterator.
+- Add private Codex ordinary-source screening fixtures with bounded TOML,
+  cross-platform source discovery and shared stability checks. Configured runs
+  remain disabled.
 - Add private Claude ordinary-source screening fixtures with bounded JSON,
   worktree discovery and settings drift checks. Configured runs remain disabled.
 
