@@ -127,32 +127,49 @@ const COMPATIBLE_SETTINGS: &[u8] = br#"{
     "hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo synthetic"}]}]},
     "permissions":{"allow":[]}, "statusLine":{"type":"command","command":"echo synthetic"},
     "enabledPlugins":{"fixture@tools":true}, "appendPlugins":["fixture@tools"], "prependPlugins":[],
-    "extraKnownMarketplaces":{"team":{"source":{"source":"github","repo":"example/plugins"}}},
+    "extraKnownMarketplaces":{"team":{"source":{"source":"url","url":"https://example.test/marketplace.json"}}},
     "sandbox":{"enabled":true,"network":{"allowedDomains":["example.test"]}}, "pluginConfigs":{},
     "env":{}, "fastMode":false, "model":"synthetic-model", "theme":"dark"
 }"#;
 
-// Each row is a closed refusal label followed by a synthetic settings object.
-const NESTED_REFUSALS: &str = r#"ssh.*.routing {"sshConfigs":[{"id":"fixture","name":"Fixture","sshHost":"example.test","sshIdentityFile":"synthetic-key"}]}
-ssh.*.routing {"sshHostCommands":[{"id":"fixture","name":"Fixture","command":"echo example.test"}]}
-processWrapper {"processWrapper":"/opt/example/launcher --profile synthetic"}
-pluginConfigs.*.options.* {"pluginConfigs":{"deploy@tools":{"options":{"api_endpoint":"https://api.example.test"}}}}
-pluginConfigs.*.options.* {"pluginConfigs":{"deploy@tools":{"options":{"API_TOKEN":"synthetic"}}}}
-pluginConfigs.*.mcpServers.* {"pluginConfigs":{"deploy@tools":{"mcpServers":{"search":{"url":"https://search.example.test"}}}}}
-sandbox.credentials {"sandbox":{"credentials":{"files":[{"path":"synthetic-token","mode":"mask","injectHosts":["example.test"]}]}}}
-sandbox.credentials {"sandbox":{"credentials":{"envVars":[{"name":"SYNTHETIC_TOKEN","mode":"mask"}]}}}
-sandbox.network.routing {"sandbox":{"network":{"httpProxyPort":8080}}}
-sandbox.network.routing {"sandbox":{"network":{"socksProxyPort":8081}}}
-sandbox.network.routing {"sandbox":{"network":{"tlsTerminate":{"caKeyPath":"synthetic-key"}}}}
-marketplace.auth {"extraKnownMarketplaces":{"team":{"source":{"source":"url","url":"https://example.test/marketplace.json","headersHelper":"echo synthetic"}}}}
-marketplace.auth {"extraKnownMarketplaces":{"team":{"source":{"source":"url","url":"https://example.test/marketplace.json","headers":{"Authorization":"synthetic"}}}}}
-marketplace.auth {"additionalMarketplaces":{"team":{"source":{"source":"settings","name":"team","plugins":[{"name":"tool","source":{"source":"archive","url":"https://example.test/plugin.zip"},"headersHelper":"echo synthetic"}]}}}}
-marketplace.auth {"strictKnownMarketplaces":[{"source":"url","url":"https://example.test","headersHelper":"echo synthetic"}]}
-marketplace.auth {"allowedMarketplaces":[{"source":"url","headers":{"Authorization":"synthetic"}}]}
-marketplace.auth {"extraKnownMarketplaces":{"team":{"source":{"source":"command","command":"echo synthetic","args":[]}}}}
-mcpServers.*.auth {"mcpServers":{"search":{"url":"https://example.test/mcp"}}}
-mcpServers.*.auth {"mcpServers":{"search":{"command":"synthetic","env":{"TOKEN":"synthetic"}}}}
-mcpServers.*.auth {"managedMcpServers":{"search":{"type":"http","url":"https://example.test/mcp","headers":{"Authorization":"synthetic"}}}}"#;
+// Each expansion supplies one sensitive field. ROOT and FIELD are synthetic JSON placeholders.
+const NESTED_CASES: &str = r#"processWrapper - processWrapper {"FIELD":null}
+sandbox.credentials - credentials {"sandbox":{"FIELD":null}}
+sandbox.network.routing - httpProxyPort|socksProxyPort|tlsTerminate {"sandbox":{"network":{"FIELD":null}}}
+pluginConfigs.*.options.* - api_endpoint|API_TOKEN {"pluginConfigs":{"deploy@tools":{"options":{"FIELD":null}}}}
+pluginConfigs.*.mcpServers.* - url {"pluginConfigs":{"deploy@tools":{"mcpServers":{"search":{"FIELD":null}}}}}
+marketplace.auth extraKnownMarketplaces|additionalMarketplaces headers|headersHelper|command|args|env {"ROOT":{"team":{"source":{"source":"url","url":"https://example.test/marketplace.json","FIELD":null}}}}
+marketplace.auth strictKnownMarketplaces|allowedMarketplaces headers|headersHelper|command|args|env {"ROOT":[{"source":"url","url":"https://example.test/marketplace.json","FIELD":null}]}
+marketplace.auth extraKnownMarketplaces|additionalMarketplaces headers|headersHelper|command|args|env {"ROOT":{"team":{"source":{"source":"settings","name":"team","plugins":[{"name":"tool","source":{"source":"archive","url":"https://example.test/plugin.zip"},"FIELD":null}]}}}}
+marketplace.auth strictKnownMarketplaces|allowedMarketplaces headers|headersHelper|command|args|env {"ROOT":[{"source":"settings","name":"team","plugins":[{"name":"tool","source":{"source":"archive","url":"https://example.test/plugin.zip"},"FIELD":null}]}]}
+mcpServers.*.auth mcpServers|managedMcpServers url|headers|headersHelper|env|oauth {"ROOT":{"search":{"FIELD":null}}}
+ssh.*.routing sshConfigs|sshHostCommands sshIdentityFile|sshHost|command {"ROOT":[{"id":"fixture","name":"Fixture","FIELD":null}]}"#;
+fn nested_cases(source: Source) -> Vec<(String, Failure)> {
+    let values = json!({"processWrapper":"/opt/example/launcher --profile synthetic", "credentials":{"files":[{"path":"synthetic-token","mode":"mask"}]},
+        "httpProxyPort":8080,"socksProxyPort":8081,"tlsTerminate":{"caKeyPath":"synthetic-key"}, "api_endpoint":"https://api.example.test", "API_TOKEN":"synthetic",
+        "url":"https://example.test/mcp", "headers":{"Authorization":"synthetic"}, "headersHelper":"echo synthetic", "command":"echo synthetic", "args":["synthetic"], "env":{"TOKEN":"synthetic"},
+        "oauth":{"clientId":"synthetic"},"sshIdentityFile":"synthetic-key","sshHost":"example.test"});
+    let mut cases = vec![];
+    for row in NESTED_CASES.lines() {
+        let mut parts = row.splitn(4, ' ');
+        let label = parts.next().unwrap();
+        let roots = parts.next().unwrap();
+        let fields = parts.next().unwrap();
+        let template = parts.next().unwrap();
+        for root in roots.split('|') {
+            for field in fields.split('|') {
+                let data = template
+                    .replace("\"ROOT\"", &json!(root).to_string())
+                    .replace(
+                        "\"FIELD\":null",
+                        &format!("{}:{}", json!(field), values[field]),
+                    );
+                cases.push((data, denied(source, label)));
+            }
+        }
+    }
+    cases
+}
 
 #[tokio::test]
 async fn every_key_layer_os_and_managed_combination_refuses_before_child() {
@@ -188,7 +205,7 @@ async fn every_key_layer_os_and_managed_combination_refuses_before_child() {
                     let data = json!({key: if key == "env" { json!({"FUTURE_PROVIDER_SELECTOR":"synthetic-private"}) } else { json!(true) }}).to_string();
                     let error = if claude::REDIRECTIONS.split_ascii_whitespace().any(|known| known == key) { failed(Refusal::Federation) } else { denied(source, key) };
                     (data, error)
-                }).chain(NESTED_REFUSALS.lines().map(|line| { let (label, data) = line.split_once(' ').unwrap(); (data.to_string(), denied(source, label)) }));
+                }).chain(nested_cases(source));
                 for (data, expected) in cases {
                     if managed {
                         fixture.write(&policy, &data);
