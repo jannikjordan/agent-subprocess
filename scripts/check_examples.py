@@ -93,6 +93,13 @@ def main() -> int:
         shutil.copytree(REPOSITORY / EXAMPLES, examples, ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(REPOSITORY / FAKE_HELP, root / FAKE_HELP)
         environment = dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TMP", "TEMP"), str(root))
+        # Tests launch examples from scratch workspaces. Keep a checkout SDK
+        # importable when the caller supplied a relative PYTHONPATH.
+        if "PYTHONPATH" in os.environ:
+            environment["PYTHONPATH"] = os.pathsep.join(
+                str(Path(part or os.curdir).resolve())
+                for part in os.environ["PYTHONPATH"].split(os.pathsep)
+            )
         environment.update(CODEX_HOME=str(root / ".codex"), CLAUDE_CONFIG_DIR=str(root / ".claude"))
         with patch.dict(os.environ, environment):
             try:

@@ -988,14 +988,29 @@ pub(crate) async fn run(
     id: RunIdentity,
     frame: Option<Map<String, Value>>,
     writer: &Writer,
+    frames: mpsc::Receiver<Inbound>,
+    close: watch::Receiver<Option<String>>,
+    stop: &Stop,
+    start: Instant,
+) {
+    let request = frame
+        .ok_or_else(invalid)
+        .and_then(|frame| OpenSession::parse(id.provider, frame));
+    run_open(id, request, writer, frames, close, stop, start).await;
+}
+
+// Keep typed tests on the same adapter preparation, driver and cleanup path as stdio.
+async fn run_open(
+    id: RunIdentity,
+    request: Result<OpenSession>,
+    writer: &Writer,
     mut frames: mpsc::Receiver<Inbound>,
     mut close: watch::Receiver<Option<String>>,
     stop: &Stop,
     start: Instant,
 ) {
     let prepared = async {
-        let request = OpenSession::parse(id.provider, frame.ok_or_else(invalid)?)?;
-        let request = one_turn::bind_environment(request);
+        let request = one_turn::bind_environment(request?);
         let startup = deadline_after(request.startup, start);
         let (adapter, claim, modes) = {
             let (cancel, prep_stop) = crate::process::stop_channel();
@@ -3886,3 +3901,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(all(test, debug_assertions))]
+#[path = "session/native_policy_tests.rs"]
+mod native_policy_tests;

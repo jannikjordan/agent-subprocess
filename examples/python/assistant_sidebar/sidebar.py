@@ -19,6 +19,9 @@ from agent_subprocess import (
     Client,
     CommandResult,
     PlanUpdate,
+    Prompt,
+    RunRequest,
+    RunSettingError,
     SessionError,
     SessionEvent,
     SessionFinished,
@@ -31,6 +34,11 @@ from agent_subprocess import (
 
 FAKE_PROVIDER = Path(__file__).with_name("fake_app_server.py").resolve()
 
+EXAMPLE_DIR = Path(__file__).resolve().parent
+sys.path.append(str(EXAMPLE_DIR.parent))
+from _configured import configured_run  # noqa: E402
+from _test_support import ConfiguredDemo  # noqa: E402
+
 
 class ArgumentParser(argparse.ArgumentParser):
     """Put the example summary above its usage."""
@@ -42,7 +50,14 @@ class ArgumentParser(argparse.ArgumentParser):
 def parse_args() -> argparse.Namespace:
     """Require an explicit workspace and trust acknowledgement for live chat."""
     parser = ArgumentParser(prog="python sidebar.py")
-    chat = parser.add_subparsers(dest="action", required=True).add_parser("chat")
+    actions = parser.add_subparsers(dest="action", required=True)
+    chat = actions.add_parser("chat")
+    run = actions.add_parser("run", help="One configured turn with approval cards")
+    run.add_argument("--prompt", default="Suggest a synthetic notes update.")
+    run.add_argument("--live", action="store_true", help="Use the installed Codex CLI")
+    run.add_argument("--cwd", type=Path)
+    run.add_argument("--workspace-trusted", action="store_true")
+    run.add_argument("--handle-approvals", action="store_true", help="Ask for an action decision; otherwise deny")
     chat.add_argument("--resume", metavar="ID", help="Resume a native session UUID")
     chat.add_argument("--title", help="Set the native title when opening")
     chat.add_argument("--live", action="store_true", help="Use the installed Codex CLI")
@@ -95,10 +110,15 @@ class Stdin:
                 value = ""
             try:
                 self.loop.call_soon_threadsafe(
-                    line.set_result, value.rstrip("\r\n") if value else None
+                    self._deliver, line, value.rstrip("\r\n") if value else None
                 )
             except RuntimeError:
                 return  # The session ended while readline was blocked.
+
+    @staticmethod
+    def _deliver(line, value) -> None:
+        if not line.done():
+            line.set_result(value)
 
 
 def accepted(receipt: CommandResult) -> bool:
@@ -285,10 +305,46 @@ def run(args: argparse.Namespace, cwd: Path, client: Client) -> int:
     return asyncio.run(chat(client, request))
 
 
+async def run_once(args) -> int:
+    """Show configured-run cards, reply receipts and the final answer."""
+    request = RunRequest(
+        "codex", args.cwd.resolve() if args.cwd else EXAMPLE_DIR,
+        Prompt.text(args.prompt), permissions="user_cli", workspace_trusted=True,
+        deadline_seconds=60,
+    )
+    client = Client() if args.live else ConfiguredDemo(request)
+    stdin = Stdin() if args.handle_approvals else None
+
+    async def decide(card):
+        positive = next((d for d in ("allow", "accept") if d in card.decisions), None)
+        if positive is None:
+            return None
+        value = await stdin.prompt(f"Type {positive} for this action only, or Enter to deny. ")
+        return positive if value == positive else None
+
+    def render(event):
+        if event.kind in {"answer_delta", "answer_snapshot"}:
+            show(f"[Answer] {event.text}")
+
+    try:
+        result = await configured_run(
+            client, request, render, show, decide if stdin else None,
+            simulated=not args.live,
+        )
+        code = f" ({result.error.code})" if result.error else ""
+        show(f"[Run] {result.status}{code}")
+        return 0 if result.status == "succeeded" else 1
+    finally:
+        if stdin:
+            stdin.close()
+
+
 def main() -> int:
     """Use a fake provider unless live mode was explicitly selected."""
     args = parse_args()
     try:
+        if args.action == "run":
+            return asyncio.run(run_once(args))
         if args.live:
             return run(args, args.cwd.resolve(), Client())
         with TemporaryDirectory() as temporary:
@@ -303,6 +359,9 @@ def main() -> int:
     except KeyboardInterrupt:
         show("\n[Session] interrupted")
         return 130
+    except RunSettingError as error:
+        show(f"[Run] {error.code}: {error.message}")
+        return 1
     except SessionError as error:
         show(f"[Session] {error.code}")
         return 1

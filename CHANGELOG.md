@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Reject invalid configured event windows before provider launch using the shared
+  validator. Release terminal control backpressure on cancellation through the
+  shared counted drain, without retaining discarded controls in the public queue.
+
 ### Added
 
 - Implement opt-in native answer deltas for configured Claude and Codex runs,

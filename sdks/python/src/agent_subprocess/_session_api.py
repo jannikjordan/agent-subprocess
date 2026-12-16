@@ -155,6 +155,15 @@ class _ReceiptDispatcher:
             self._writer.cancel()
 
 
+async def offer_session_event(transport, queue, receipts, frame, size, *, awaiting_result=False, settled_result=False):
+    """Share cancellation-aware admission and counted terminal draining."""
+    def offer():
+        if transport.session_cancelled or (receipts.stopped and not receipts._barrier):
+            queue.begin_cancel()
+        return queue.offer(frame, size, awaiting_result=awaiting_result, settled_result=settled_result)
+    await transport.session_offer(offer)
+
+
 class AssistantSession:
     """An interactive session with one ordered event stream and many turns."""
 
@@ -368,19 +377,11 @@ class AssistantSession:
             assert isinstance(result, CommandResult)
             self._receipts.consume(result)
 
-        def offer() -> bool:
-            if self._transport.session_cancelled or (self._receipts.stopped and not self._receipts._barrier):
-                self._queue.begin_cancel()
-            if self._queue.offer(
-                frame, size, awaiting_result=self._policy is not None or bool(self._receipts) or bool(self._approvals),
-                settled_result=settled or kind == "approval_resolved",
-            ):
-                self._available.set()
-                return True
-            return False
-
         try:
-            await self._transport.session_offer(offer)
+            await offer_session_event(self._transport, self._queue, self._receipts, frame, size,
+                awaiting_result=self._policy is not None or bool(self._receipts) or bool(self._approvals),
+                settled_result=settled or kind == "approval_resolved")
+            self._available.set()
         except WireError as error:
             self._fail_pending(SessionFailure(error.code, error.message))
             raise

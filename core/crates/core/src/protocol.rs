@@ -781,6 +781,21 @@ pub fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, ()> {
     Ok(Some(line))
 }
 
+/// Validate the same negotiated bounds for activation and request admission.
+pub(crate) fn validate_event_window(window: &Value) -> Result<(usize, usize), ()> {
+    let frames = window
+        .get("frames")
+        .and_then(Value::as_u64)
+        .filter(|n| (1..=EVENT_WINDOW_FRAMES as u64).contains(n))
+        .ok_or(())?;
+    let bytes = window
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .filter(|n| (MAX_CORE_FRAME as u64..=EVENT_WINDOW_BYTES as u64).contains(n))
+        .ok_or(())?;
+    Ok((frames as usize, bytes as usize))
+}
+
 /// Read SDK frames on a dedicated thread and forward them in order.
 ///
 /// After the first invalid frame or EOF the reader stops: later bytes have
@@ -814,7 +829,7 @@ pub(crate) fn read_frames(
     let mut configured = false;
     let mut overflow = false;
     loop {
-        let frame = match read_line(input) {
+        let mut frame = match read_line(input) {
             Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
             Ok(Some(line)) => parse_frame(&line, first),
             Ok(None) => Inbound::Eof,
@@ -832,7 +847,13 @@ pub(crate) fn read_frames(
             };
             if let Some((id, Some(window))) = selection {
                 let request = json!({"event_window":window});
-                let _ = writer.configure_event_window(id, request.as_object().unwrap());
+                if writer
+                    .configure_event_window(id, request.as_object().unwrap())
+                    .is_err()
+                    && let Inbound::Run(request) = &mut frame
+                {
+                    request.selector_failure = Some(Box::new(Failure::invalid_frame()));
+                }
             }
         }
         if session {
@@ -1256,22 +1277,13 @@ impl Writer {
         let Some(window) = request.get("event_window") else {
             return Ok(());
         };
-        let frames = window
-            .get("frames")
-            .and_then(Value::as_u64)
-            .filter(|n| (1..=EVENT_WINDOW_FRAMES as u64).contains(n))
-            .ok_or(())?;
-        let bytes = window
-            .get("bytes")
-            .and_then(Value::as_u64)
-            .filter(|n| (MAX_CORE_FRAME as u64..=EVENT_WINDOW_BYTES as u64).contains(n))
-            .ok_or(())?;
+        let (frames, bytes) = validate_event_window(window)?;
         self.with_queue(|queue| {
             if queue.credit.is_none() {
                 queue.credit = Some(EventCredit {
                     session_ref: id.to_owned(),
-                    frames: frames as usize,
-                    bytes: bytes as usize,
+                    frames,
+                    bytes,
                     used: 0,
                     ledger: VecDeque::new(),
                     draining: false,
