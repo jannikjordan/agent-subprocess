@@ -182,6 +182,7 @@ fn claude_startup_attestation_failure_flushes_refusals_before_eof() {
     for rejected_report in [&response["send"], &drift] {
         for close_stdout in [false, true] {
             let work = Workspace::new();
+            eprintln!("startup refusal: report={rejected_report}, close_stdout={close_stdout}");
             let mut steps = steps.clone();
             steps.push(json!({"stdout":format!("{approval}\n{rejected_report}\n")}));
             if close_stdout {
@@ -194,6 +195,11 @@ fn claude_startup_attestation_failure_flushes_refusals_before_eof() {
                 assert_ne!(frame["kind"], "session", "{frame}");
                 assert_ne!(frame["kind"], "turn_started", "{frame}");
             });
+            eprintln!(
+                "startup refusal observations: {}",
+                fs::read_to_string(work.root.path.join("claude.observations.jsonl"))
+                    .unwrap_or_default()
+            );
             let records = work.records();
             assert!(
                 records.iter().any(|entry| entry["completed"] == true),

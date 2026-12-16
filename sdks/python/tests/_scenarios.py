@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -40,6 +41,29 @@ def install_sidecar(fake: Path, binary: Path, scenario: dict, observe: str) -> N
     """Copy the fake to `binary`, where it reads the sidecar scenario next to it."""
     shutil.copy2(fake, binary)
     write_scenario(binary.with_name(binary.name + ".scenario.json"), scenario, observe)
+
+
+def workspace_directory(**kwargs) -> tempfile.TemporaryDirectory:
+    """Create a private workspace with no host .codex in its ancestry."""
+    candidates = [tempfile.gettempdir()]
+    if os.name != "nt":
+        candidates.append("/tmp")
+    elif system := os.environ.get("SystemRoot"):
+        candidates.append(str(Path(system) / "Temp"))
+    for candidate in dict.fromkeys(candidates):
+        try:
+            base = Path(candidate).resolve(strict=True)
+            for ancestor in (base, *base.parents):
+                try:
+                    (ancestor / ".codex").lstat()
+                except FileNotFoundError:
+                    continue
+                break
+            else:
+                return tempfile.TemporaryDirectory(dir=base, **kwargs)
+        except OSError:
+            continue
+    raise OSError("No writable temporary directory without .codex ancestors.")
 
 
 @contextmanager

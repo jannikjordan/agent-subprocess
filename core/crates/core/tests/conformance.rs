@@ -611,21 +611,7 @@ impl Case<'_> {
                 home.join(".codex").into_os_string().into_string().unwrap(),
             ));
         }
-        let mut env = confined_env(&self.root.path, self.path_directories(), &host_env);
-        let runs_a_workspace = matches!(self.case["operation"].as_str(), Some("run" | "frames"));
-        if cfg!(windows) && runs_a_workspace && self.setup().get("path_executables").is_none() {
-            // Codex must recognize the real home boundary: with the home confined too, a real
-            // `.codex` above the temp directory would count as project configuration. A case that
-            // lays out PATH executables keeps the confined home: the real one would put its own
-            // candidates in discovery's way, which `check_confined` rejects.
-            if let Some(real) = std::env::var_os("USERPROFILE") {
-                let real = real.into_string().unwrap();
-                env.iter_mut()
-                    .filter(|(key, _)| key == "USERPROFILE")
-                    .for_each(|(_, value)| *value = real.clone());
-            }
-        }
-        env
+        confined_env(&self.root.path, self.path_directories(), &host_env)
     }
 
     fn start_core(&self) -> Core {
@@ -3019,6 +3005,16 @@ fn sdk_cases_are_never_wire_cases() {
             "{name} is read from outside the cases area"
         );
     }
+}
+
+#[test]
+fn workspace_roots_reject_codex_ancestors_with_a_confined_home() {
+    let root = TempDir::new("config-free");
+    let cwd = root.path.join("nested/workspace");
+    fs::create_dir_all(&cwd).unwrap();
+    assert!(common::workspace::config_free(&cwd));
+    fs::write(root.path.join(".codex"), "synthetic").unwrap();
+    assert!(!common::workspace::config_free(&cwd));
 }
 
 /// The raw driver's hold really stops draining: while it lasts, a core

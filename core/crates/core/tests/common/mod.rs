@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 #[path = "../../src/hooks/names.rs"]
 pub mod hooks;
 
+pub mod workspace;
+
 const SCHEMA_BASE: &str = "https://agent-subprocess.invalid/protocol/v1/";
 /// Largest core frame, newline included.
 const MAX_CORE_FRAME: usize = 32 * 1024 * 1024;
@@ -96,18 +98,34 @@ impl TempDir {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let name = format!(
             "core-test-{label}-{}-{serial}-{nanos:x}",
             std::process::id()
-        ));
+        );
+        let path = std::env::temp_dir().join(&name);
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&path).expect("create test directory");
-        Self {
+        let mut directory = Self {
             path: canonical(&path),
+        };
+        if !workspace::config_free(&directory.path) {
+            // A same-volume move preserves the original temporary directory's ACL.
+            // Recreating it under a system temp directory can inherit broader grants.
+            directory.path = workspace::bases()
+                .find_map(|base| {
+                    let target = base.join(&name);
+                    fs::rename(&directory.path, &target)
+                        .ok()
+                        .map(|()| canonical(&target))
+                })
+                .expect(
+                    "a writable temporary directory without .codex ancestors on the same volume",
+                );
         }
+        directory
     }
 }
 

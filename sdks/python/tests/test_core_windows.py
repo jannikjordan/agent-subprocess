@@ -9,7 +9,6 @@ both must be released soon after the SDK kills the core at expiry.
 
 import asyncio
 import os
-import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -17,7 +16,7 @@ from unittest.mock import patch
 
 from _binaries import debug_core, needs_debug_core
 from _process_fixture import lock_held
-from _scenarios import READ_PROMPT, codex_scenario, install_fake
+from _scenarios import READ_PROMPT, codex_scenario, install_fake, workspace_directory
 from agent_subprocess import Prompt, RunRequest, _core
 
 CLEANUP_FAULT = "AGENT_SUBPROCESS_CORE_TEST_CLEANUP_FAULT"
@@ -58,7 +57,7 @@ class Trace:
 @unittest.skipUnless(os.name == "nt", "only Windows kills the core at watchdog expiry")
 class WatchdogKillTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        temporary = workspace_directory(ignore_cleanup_errors=True)
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         (self.root / "workspace").mkdir()

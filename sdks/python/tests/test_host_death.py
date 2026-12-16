@@ -21,7 +21,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -35,7 +34,7 @@ from _process_fixture import (
     eventually,
     lock_held,
 )
-from _scenarios import READ_PROMPT, codex_scenario, install_fake, launches
+from _scenarios import READ_PROMPT, codex_scenario, install_fake, launches, workspace_directory
 from test_host_signals import HOST, IMPORT_ROOT, READY_TIMEOUT
 
 LOCKS = ("leader.lock", "grandchild.lock")
@@ -49,7 +48,7 @@ CORE_PID_FILE = "CORE_PID_FILE"
 class HostDeathTest(unittest.TestCase):
     def setUp(self):
         real_core()  # the host resolves it through the exported override
-        temporary = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        temporary = workspace_directory(ignore_cleanup_errors=True)
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         (self.root / "workspace").mkdir()

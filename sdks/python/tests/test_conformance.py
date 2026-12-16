@@ -35,7 +35,7 @@ from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run
 from _run_fixture_rules import HOOK_PREFIX, fixture_preflight
 from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
-from _scenarios import install_fake, install_sidecar, read_observations, scratch_directory, with_run_id
+from _scenarios import install_fake, install_sidecar, read_observations, scratch_directory, with_run_id, workspace_directory
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
 from agent_subprocess import (
     Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
@@ -378,7 +378,7 @@ class _CaseMixin:
     def setUp(self):
         # mkdtemp creates a fresh directory that only this user can open, so
         # scenarios and observations are never shared or predictable.
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 
@@ -664,7 +664,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         return executables
 
     @contextmanager
-    def confined_discovery(self, setup, real_home=False):
+    def confined_discovery(self, setup):
         """Confine the core's executable discovery to the case directory.
 
         The core inherits this environment: discovery roots and PATH point
@@ -675,12 +675,6 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         the same cases and asserts that report is absent.
         """
         environment = confined_environment(dict(os.environ), setup, self.root, self.path_directories(setup))
-        # Codex must recognize the real home boundary for fake workspaces under this checkout. The core reads
-        # USERPROFILE on Windows: left confined, a real `.codex` above the temp dir would count as project config.
-        # Sessions and inventories keep the confined home: they may read its stores.
-        if real_home and (os.name == "nt" or HOOK_PREFIX + "FIXTURE_CLI" in environment):
-            home = "USERPROFILE" if os.name == "nt" else "HOME"
-            environment[home] = os.environ.get(home, "")
         with patch.dict(os.environ, environment, clear=True):
             # The SDK resolves its core from this environment: it must be the proven one.
             started = resolve_core().resolve()
@@ -829,7 +823,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
         refused = False
-        with self.confined_discovery(setup, real_home=True), patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core="core" in case)):
+        with self.confined_discovery(setup), patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core="core" in case)):
             try:
                 events, result = await self.drive(client, request, case.get("control", {}), lambda: self.assert_released(locks))
             except RunSettingError as error:
@@ -1118,7 +1112,7 @@ class DiscoveryProofTest(unittest.IsolatedAsyncioTestCase):
     """Discovery-reaching cases run only under this job's debug core with a confining probe."""
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 

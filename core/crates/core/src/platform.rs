@@ -517,7 +517,17 @@ fn create_unique_directory<T>(
     Err(io::Error::other("no unique probe directory"))
 }
 
+#[cfg(test)]
+#[path = "../tests/common/workspace.rs"]
+mod test_workspace;
+
 impl TemporaryDirectory {
+    /// A test workspace with confined discovery and no host config ancestors.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::new_in(test_workspace::bases(), true).expect("configuration-free test workspace")
+    }
+
     /// Create one in the first usable temporary base.
     pub fn new() -> io::Result<Self> {
         Self::new_in(temp_bases(), false)
