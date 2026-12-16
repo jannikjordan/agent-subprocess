@@ -47,7 +47,7 @@ In the script, `Prompt.from_file()` loads the task and `Client.run()` waits
 for the answer. The `executables` argument points the client to the
 [fixture](fake_provider.py). For a live personal script, use `Client()`
 with an installed, signed-in CLI and update the provider in your request.
-See [personal use](../../../README.md#personal-use).
+See [personal use](../../../docs/integration.md#personal-use).
 
 ## Try another provider or stream updates
 

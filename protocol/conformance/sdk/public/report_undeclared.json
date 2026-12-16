@@ -6,7 +6,7 @@
   "requires": ["reports"],
   "request": {"provider": "claude", "prompt": {"text": "Report the synthetic milestone."}, "reports": {"reports": [{"name": "checks_finished", "fields": {"passed": "boolean", "count": "integer"}}]}},
   "core": {"scenario": {"stdin": "on_demand", "steps": [
-    {"emit": {"type": "hello", "protocol": 1, "core_version": "0.5.1", "features": ["reports"]}},
+    {"emit": {"type": "hello", "protocol": 1, "core_version": "0.6.0", "features": ["reports"]}},
     {"read_stdin": {"lines": 1}},
     {"emit": {"type": "event", "run_id": "{run_id}", "provider": "claude", "sequence": 1, "kind": "report", "report": {"name": "other", "fields": {"passed": true, "count": 2}}}},
     {"emit": {"type": "finished", "result": {"run_id": "{run_id}", "provider": "claude", "status": "succeeded", "text": "Done.", "error": null}}}

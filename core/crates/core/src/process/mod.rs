@@ -193,6 +193,10 @@ tokio::task_local! {
     pub(crate) static TEST_RECORD_PAUSE: std::cell::RefCell<Vec<Duration>>;
     #[cfg(test)]
     pub(crate) static TEST_FIRST_READ_DELAY: std::cell::RefCell<Option<Duration>>;
+    #[cfg(test)]
+    pub(crate) static TEST_DELAYED_READ_LABEL: &'static str;
+    #[cfg(test)]
+    pub(crate) static TEST_COMPLETION_READ: ();
 }
 
 #[cfg(unix)]
@@ -577,6 +581,7 @@ struct ReadProgress {
     state: Mutex<ReadState>,
     changed: Notify,
     draining: std::sync::atomic::AtomicBool,
+    pending_is_empty: bool,
 }
 
 struct ReadState {
@@ -587,7 +592,15 @@ struct ReadState {
 
 impl ReadProgress {
     fn new() -> Self {
+        let pending_is_empty = !cfg!(windows);
+        #[cfg(test)]
+        let pending_is_empty = pending_is_empty && TEST_COMPLETION_READ.try_with(|_| ()).is_err();
+        Self::with_pending_is_empty(pending_is_empty)
+    }
+
+    fn with_pending_is_empty(pending_is_empty: bool) -> Self {
         Self {
+            pending_is_empty,
             state: Mutex::new(ReadState {
                 last: Instant::now(),
                 empty: [None; 2],
@@ -617,6 +630,11 @@ impl ReadProgress {
     fn observed(&self, index: usize, pending: bool, ended: bool) {
         let mut state = self.state.lock().unwrap();
         if pending {
+            // IOCP Pending can mean data is in flight, not that the pipe is empty.
+            // Windows must drain to EOF, cancellation or the operation deadline.
+            if !self.pending_is_empty {
+                return;
+            }
             if !self.draining.load(std::sync::atomic::Ordering::Relaxed)
                 || state.empty[index].is_some()
             {
@@ -660,6 +678,29 @@ impl<R: AsyncRead + Unpin> AsyncRead for ObservedRead<'_, R> {
     }
 }
 
+/// Model a completed kernel read whose completion packet has not been delivered.
+#[cfg(test)]
+struct CompletionRead<R> {
+    inner: R,
+    delay: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+#[cfg(test)]
+impl<R: AsyncRead + Unpin> AsyncRead for CompletionRead<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(delay) = &mut this.delay {
+            std::task::ready!(delay.as_mut().poll(cx));
+            this.delay = None;
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
 /// Exchange records with the CLI until it exits and its streams end.
 ///
 /// The deadline bounds the CLI and the output that can decide its result.
@@ -697,7 +738,12 @@ async fn interact(
                 async {
                     #[cfg(test)]
                     let first_read_delay = TEST_FIRST_READ_DELAY
-                        .try_with(|delay| delay.borrow_mut().take())
+                        .try_with(|delay| {
+                            let selected = TEST_DELAYED_READ_LABEL
+                                .try_with(|label| *label == invocation.label)
+                                .unwrap_or(true);
+                            selected.then(|| delay.borrow_mut().take()).flatten()
+                        })
                         .ok()
                         .flatten();
                     #[cfg(test)]
@@ -707,9 +753,18 @@ async fn interact(
                         }
                     }
                     #[cfg(test)]
-                    if let Some(delay) = first_read_delay {
+                    let completion_read = TEST_COMPLETION_READ.try_with(|_| ()).is_ok();
+                    #[cfg(test)]
+                    if !completion_read && let Some(delay) = first_read_delay {
                         tokio::time::sleep(delay).await;
                     }
+                    #[cfg(test)]
+                    let stdout = stdout.map(|inner| CompletionRead {
+                        inner,
+                        delay: first_read_delay
+                            .filter(|_| completion_read)
+                            .map(|delay| Box::pin(tokio::time::sleep(delay))),
+                    });
                     read_records(
                         stdout.map(|inner| ObservedRead {
                             inner,
@@ -795,6 +850,8 @@ async fn interact(
 /// consuming stdout records or stderr bytes restarts that idle window. The
 /// window starts only once every unfinished reader has observed Pending
 /// after exit; an unpolled reader is bounded by the deadline and stop instead.
+/// On Windows, Pending can be an undelivered IOCP completion. It never starts
+/// an idle window: EOF, cancellation or the operation deadline ends the drain.
 async fn drain_after_exit(
     tree: &mut sys::Tree,
     mut pipes: Pin<&mut impl Future<Output = Result<bool>>>,
@@ -810,9 +867,21 @@ async fn drain_after_exit(
     for force in [false, true] {
         tree.stop(force).await;
         progress.mark();
-        if let Some(output) =
-            drain_until_idle(pipes.as_mut(), progress, grace, stop, deadline).await?
-        {
+        let drain = drain_until_idle(pipes.as_mut(), progress, grace, stop, deadline);
+        let output = if !progress.pending_is_empty {
+            drain_with_stop_retries(drain, async {
+                loop {
+                    tokio::time::sleep(GRACE).await;
+                    // A failed termination must not leave a contained writer alive
+                    // for the whole deadline. Confirmation also runs the blind-job sweep.
+                    let _ = tree.kill_and_confirm().await;
+                }
+            })
+            .await?
+        } else {
+            drain.await?
+        };
+        if let Some(output) = output {
             #[cfg(debug_assertions)]
             if output == Output::CutOff && test_grace.is_some() {
                 eprintln!("{}", hooks::DRAIN_DEADLINE_MARKER);
@@ -826,6 +895,18 @@ async fn drain_after_exit(
     } else {
         Output::LeftOpen
     })
+}
+
+/// Retry tree cleanup without mistaking a pending completion for an empty pipe.
+async fn drain_with_stop_retries<T>(
+    drain: impl Future<Output = Result<T>>,
+    retries: impl Future<Output = std::convert::Infallible>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        result = drain => result,
+        never = retries => match never {},
+    }
 }
 
 /// Give quiet inherited pipes a bounded idle window without dropping buffered output.
@@ -1102,12 +1183,98 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn failed_stop_is_retried_while_completion_reads_wait_for_eof() {
+        use super::{
+            GRACE, ObservedRead, Output, ReadProgress, drain_until_idle, drain_with_stop_retries,
+            read_records,
+        };
+        let (writer, reader) = tokio::io::duplex(16);
+        let mut writer = Some(writer);
+        let progress = ReadProgress::with_pending_is_empty(false);
+        progress
+            .draining
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        progress.observed(1, false, true);
+        let (_handle, stop) = stop_channel();
+        let start = Instant::now();
+        let mut records = |_: &[u8]| Ok(Reply::Nothing);
+        let read = read_records(
+            Some(ObservedRead {
+                inner: reader,
+                progress: &progress,
+                index: 0,
+            }),
+            &mut records,
+            None,
+            true,
+            start + GRACE * 8,
+            Some(&progress),
+        );
+        tokio::pin!(read);
+        let mut attempts = 0;
+        let result = drain_with_stop_retries(
+            drain_until_idle(read, &progress, GRACE, &stop, start + GRACE * 8),
+            async {
+                loop {
+                    tokio::time::sleep(GRACE).await;
+                    attempts += 1;
+                    if attempts == 3 {
+                        drop(writer.take());
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Some(Output::Complete));
+        assert_eq!(attempts, 3);
+        assert_eq!(Instant::now() - start, GRACE * 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completion_pending_keeps_deadline_and_cancellation_responsive() {
+        use super::{Output, ReadProgress, StopReason, drain_until_idle};
+        for cancel in [false, true] {
+            let progress = ReadProgress::with_pending_is_empty(false);
+            progress
+                .draining
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            progress.observed(0, true, false);
+            progress.observed(1, true, false);
+            let (handle, stop) = stop_channel();
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(1);
+            let held = std::future::pending::<crate::failure::Result<bool>>();
+            tokio::pin!(held);
+            let control = async {
+                tokio::time::sleep(super::GRACE * 3).await;
+                if cancel {
+                    handle.request(StopReason::Cancel);
+                }
+            };
+            let (result, ()) = tokio::join!(
+                drain_until_idle(held, &progress, super::GRACE, &stop, deadline),
+                control,
+            );
+            if cancel {
+                assert!(
+                    matches!(result, Err(crate::failure::Error::Fail(f)) if f.code == "cancelled")
+                );
+                assert_eq!(Instant::now() - start, super::GRACE * 3);
+            } else {
+                assert_eq!(result.unwrap(), Some(Output::CutOff));
+                assert_eq!(Instant::now(), deadline);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn inherited_pipe_idle_progress_and_deadline_bounds() {
         use super::{Output, ReadProgress, drain_until_idle};
         use std::future::pending;
         // Both graceful and forced-stop rounds use this same drain.
         for _round in [false, true] {
-            let progress = ReadProgress::new();
+            let progress = ReadProgress::with_pending_is_empty(true);
             progress
                 .draining
                 .store(true, std::sync::atomic::Ordering::Relaxed);

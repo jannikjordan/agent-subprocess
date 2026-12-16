@@ -1,14 +1,13 @@
 # Agent Subprocess
 
-A library for running Codex and Claude Code from an existing application or
-script written in Python, Node.js or C#. A caller selects the provider,
-model, effort, permissions and working directory, then gives the CLI a
-starting prompt. The caller can wait for a result or follow the run as it
-happens. The library uses the official, installed provider CLIs on the
-worker host. One core, written once in Rust, does the work for every
-language. Each SDK is a thin, idiomatic layer over that core, so all
-languages behave the same and a provider change is made in one place.
-Python is the first SDK. C# and Node.js are planned, in that order.
+A Rust core for running Codex and Claude Code from an existing application
+or script through language SDKs. Python ships today; C# and Node.js are
+planned, in that order. A caller selects the provider, model, effort,
+permissions and working directory, then gives the CLI a starting prompt.
+The caller can wait for a result or follow the run as it happens. The core
+uses the official, installed provider CLIs on the worker host and does the
+work for every language. Each SDK is a thin, idiomatic layer over that core,
+so all languages behave the same and a provider change is made in one place.
 
 ## Who uses it
 
@@ -79,7 +78,7 @@ credentials with the official CLI. Make account or billing-mode changes
 explicit caller decisions. A local CLI still sends prompts and any selected
 context to its configured provider. The subscription-backed integration is
 for personal automation under your own account. See the
-[personal use note](README.md#personal-use) for the provider terms.
+[personal use note](docs/integration.md#personal-use) for the provider terms.
 
 Default to the access needed for the prompt mode. Deny unattended approval
 requests and reject permission policies the adapter cannot enforce before
@@ -131,9 +130,13 @@ belong to the consuming orchestrator.
 3. **Assistant and workflow features.** Version 0.5.0 added explicit resume
    and interactive sessions to the core and Python SDK. Version 0.5.1 added
    the elevated modes and ephemeral chat. Provider support for interactive
-   sessions is on only when its checks pass. Final JSON Schema output,
-   opt-in live task reports and live Codex text deltas for restricted runs
-   are still planned.
+   sessions is on only when its checks pass. Version 0.6.0 adds final JSON
+   Schema output, opt-in Codex task reports and explicit Claude answer deltas
+   on [verified routes](docs/providers.md#structured-output). Claude task
+   reports do not work and remain refused on every route (#142). Clean Codex
+   deltas and configured runs remain deferred. Persistent Claude terminal
+   handoff passed in both directions with a pre-trusted workspace:
+   [evidence](docs/verification.md#claude-code-terminal-handoff).
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
 4. **More languages.** Add the C# SDK, then the Node.js SDK. The first
