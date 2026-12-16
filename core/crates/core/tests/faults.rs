@@ -684,6 +684,28 @@ fn a_stream_left_open_without_a_result_is_a_protocol_error() {
     assert_exits_cleanly(&mut core);
 }
 
+/// A quiet descendant in the contained tree is killed, then its pipes reach EOF.
+#[test]
+fn a_silent_contained_descendant_does_not_wait_for_the_deadline() {
+    let harness = Harness::new("drain-contained-quiet");
+    let scenario = exiting_with_held_stdout(
+        answer(),
+        vec![json!({"ignore_sigterm":true}), json!({"sleep_ms":60000})],
+        false,
+    );
+    let start = Instant::now();
+    let mut core = harness.launch(&[], None);
+    core.send(&harness.run_frame(&scenario, "Answer.", 60.0));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert_eq!(frame["result"]["status"], "succeeded", "{frame}");
+    assert!(
+        start.elapsed() < PATIENCE,
+        "quiet descendant waited for the 60 second deadline"
+    );
+    assert!(harness.path("grandchild.started").exists());
+    assert_exits_cleanly(&mut core);
+}
+
 /// A live inherited pipe may restart the idle grace, but cannot extend the budget.
 #[test]
 fn a_slowly_writing_descendant_cannot_extend_the_drain_deadline() {

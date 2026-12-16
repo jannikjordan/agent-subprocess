@@ -1233,6 +1233,16 @@ mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn inventory_keeps_candidates_when_the_first_read_is_delayed_after_exit() {
+        crate::process::TEST_FIRST_READ_DELAY
+            .scope(
+                std::cell::RefCell::new(Some(Duration::from_millis(750))),
+                inventory_opt_in_belongs_to_the_base_candidate(RunOptIn::OutputSchema),
+            )
+            .await;
+    }
+
     async fn inventory_opt_in_belongs_to_the_base_candidate(opt_in: RunOptIn) {
         let feature = opt_in.name();
         crate::process::start_test_spawner();
@@ -1267,12 +1277,13 @@ mod tests {
             let a = inventory_candidate(root.path(), "a", a_version, &a_options);
             let b = inventory_candidate(root.path(), "b", b_version, &b_options);
             let (_handle, stop) = crate::process::stop_channel();
-            let deadline = Instant::now() + Duration::from_secs(15);
+            // Each independent operation gets its own request budget.
+            let deadline = || Instant::now() + Duration::from_secs(15);
             TEST_DISCOVERY_CANDIDATES
                 .scope(
                     vec![a.clone(), b.clone()],
                     evidence::TEST_RUN_ROUTES.scope(vec![route], async {
-                        let info = provider_info(provider, None, false, &stop, deadline).await;
+                        let info = provider_info(provider, None, false, &stop, deadline()).await;
                         let (base, version, has_schema) = if a_base {
                             (&a, a_version, a_schema)
                         } else {
@@ -1295,7 +1306,8 @@ mod tests {
                         ] {
                             let argv = [binary.to_str().unwrap().to_owned()];
                             let info =
-                                provider_info(provider, Some(&argv), false, &stop, deadline).await;
+                                provider_info(provider, Some(&argv), false, &stop, deadline())
+                                    .await;
                             assert_eq!(info.executable.as_deref(), binary.to_str());
                             assert_eq!(info.version.as_deref(), Some(version));
                             assert_eq!(info.compatible, base);
@@ -1325,7 +1337,7 @@ mod tests {
                             &[&account, &run],
                             root.path(),
                             &stop,
-                            deadline,
+                            deadline(),
                         )
                         .await
                         .unwrap();

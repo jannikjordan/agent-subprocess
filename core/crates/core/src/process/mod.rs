@@ -191,6 +191,8 @@ tokio::task_local! {
     pub(crate) static TEST_CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
     #[cfg(test)]
     pub(crate) static TEST_RECORD_PAUSE: std::cell::RefCell<Vec<Duration>>;
+    #[cfg(test)]
+    pub(crate) static TEST_FIRST_READ_DELAY: std::cell::RefCell<Option<Duration>>;
 }
 
 #[cfg(unix)]
@@ -631,10 +633,19 @@ async fn interact(
                 },
                 async {
                     #[cfg(test)]
-                    if TEST_RECORD_PAUSE.try_with(|_| ()).is_ok() {
+                    let first_read_delay = TEST_FIRST_READ_DELAY
+                        .try_with(|delay| delay.borrow_mut().take())
+                        .ok()
+                        .flatten();
+                    #[cfg(test)]
+                    if TEST_RECORD_PAUSE.try_with(|_| ()).is_ok() || first_read_delay.is_some() {
                         while !progress.draining.load(std::sync::atomic::Ordering::Relaxed) {
                             tokio::task::yield_now().await;
                         }
+                    }
+                    #[cfg(test)]
+                    if let Some(delay) = first_read_delay {
+                        tokio::time::sleep(delay).await;
                     }
                     read_records(
                         stdout,
@@ -704,7 +715,9 @@ async fn interact(
 ///
 /// The readers stop accepting output at the deadline, which also ends the
 /// drain. Each stop round allows one grace period without reader progress;
-/// consuming stdout records or stderr bytes restarts that idle window.
+/// consuming stdout records or stderr bytes restarts that idle window. After
+/// confirmed forced termination, wait for queued reads and EOF up to the
+/// operation deadline instead of confusing delayed completion with a writer.
 async fn drain_after_exit(
     tree: &mut sys::Tree,
     mut pipes: Pin<&mut impl Future<Output = Result<bool>>>,
@@ -731,12 +744,31 @@ async fn drain_after_exit(
             return Ok(output);
         }
     }
+    // A successful stop only requests termination. Confirm it after both
+    // idle windows before confusing queued pipe completion with a writer.
+    if tree.kill_and_confirm().await {
+        return drain_to_eof(pipes, stop, deadline).await;
+    }
     // A grace period that ran out with the deadline ends at the deadline.
     Ok(if check_deadline(deadline).is_err() {
         Output::CutOff
     } else {
         Output::LeftOpen
     })
+}
+
+/// Once the contained tree is gone, its writers cannot keep a pipe open.
+async fn drain_to_eof(
+    mut pipes: Pin<&mut impl Future<Output = Result<bool>>>,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Output> {
+    tokio::select! {
+        biased;
+        drained = &mut pipes => Ok(if drained? { Output::CutOff } else { Output::Complete }),
+        () = stop.wait() => Err(Failure::cancelled().into()),
+        () = sleep_until(deadline) => Ok(Output::CutOff),
+    }
 }
 
 /// Give quiet inherited pipes a bounded idle window without dropping buffered output.
@@ -976,6 +1008,30 @@ mod tests {
     use std::ffi::OsString;
     use std::time::Duration;
     use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_tree_drain_is_still_bounded_by_deadline_and_stop() {
+        use super::{Output, StopReason, drain_to_eof};
+        for cancel in [false, true] {
+            let (handle, stop) = stop_channel();
+            if cancel {
+                handle.request(StopReason::Cancel);
+            }
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let held = std::future::pending::<crate::failure::Result<bool>>();
+            tokio::pin!(held);
+            let result = drain_to_eof(held, &stop, deadline).await;
+            if cancel {
+                assert!(
+                    matches!(result, Err(crate::failure::Error::Fail(f)) if f.code == "cancelled")
+                );
+                assert!(Instant::now() < deadline);
+            } else {
+                assert_eq!(result.unwrap(), Output::CutOff);
+                assert_eq!(Instant::now(), deadline);
+            }
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn inherited_pipe_idle_progress_and_deadline_bounds() {
