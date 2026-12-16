@@ -156,7 +156,7 @@ def tables() -> dict:
         entry["properties"]["provider"]["const"] for entry in inventory["prefixItems"]
     )
     runner = json.loads(RUNNER.read_text(encoding="utf-8"))
-    for name in ("session_queue_frames", "control_reserve_bytes"):
+    for name in ("session_queue_frames", "control_reserve_bytes", "event_window_frames", "event_window_bytes", "receipt_bytes", "receipt_frames", "title_permits"):
         result[name.upper()] = runner[name]
     result["RUN_MODE"] = run_mode()
     return result
@@ -432,6 +432,8 @@ def render_rust(data: dict) -> str:
         "use super::{Feature, Rule, Route};",
         "",
     ]
+    for name in ("EVENT_WINDOW_FRAMES", "EVENT_WINDOW_BYTES", "RECEIPT_BYTES", "RECEIPT_FRAMES", "TITLE_PERMITS"):
+        lines.append(f"pub(crate) const {name}: usize = {data[name]};")
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
     for name, message in load("run")["x-configured-run"].items():
         lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")

@@ -1227,6 +1227,7 @@
         "run_user_cli",
         "session",
         "interactive",
+        "interactive_event_credit",
         "interactive_permission_modes",
         "interactive_ephemeral",
         "output_schema",

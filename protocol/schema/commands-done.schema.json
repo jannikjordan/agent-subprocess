@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/commands-done.schema.json",
+  "title": "commands-done",
+  "type": "object",
+  "required": [
+    "type",
+    "session_ref",
+    "provider",
+    "last_sequence",
+    "ordinary_count",
+    "close_id",
+    "status",
+    "error_code"
+  ],
+  "properties": {
+    "type": {
+      "const": "commands_done"
+    },
+    "session_ref": {
+      "$ref": "common.schema.json#/$defs/wire_id"
+    },
+    "provider": {
+      "$ref": "common.schema.json#/$defs/provider"
+    },
+    "last_sequence": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "ordinary_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 16385
+    },
+    "close_id": {
+      "anyOf": [
+        {
+          "$ref": "common.schema.json#/$defs/wire_id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "status": {
+      "$ref": "common.schema.json#/$defs/session_status"
+    },
+    "error_code": {
+      "anyOf": [
+        {
+          "$ref": "common.schema.json#/$defs/session_error_code"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "description": "Negotiated terminal command barrier. Counts require unsigned integer tokens. Null error exactly for closed. No sequence.",
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "closed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "error_code": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "error_code": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}

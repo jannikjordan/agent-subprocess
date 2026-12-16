@@ -3037,6 +3037,21 @@ impl<'a> RunLaunch<'a> {
             )
             .map(|(permission, session)| Self::Restricted(permission, session));
         }
+        if request.event_window.as_ref().is_some_and(|window| {
+            window
+                .get("frames")
+                .and_then(serde_json::Value::as_u64)
+                .is_none_or(|n| n == 0 || n > crate::run_rules::EVENT_WINDOW_FRAMES as u64)
+                || window
+                    .get("bytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_none_or(|n| {
+                        n < crate::protocol::MAX_CORE_FRAME as u64
+                            || n > crate::run_rules::EVENT_WINDOW_BYTES as u64
+                    })
+        }) {
+            return Err(crate::failure::Failure::invalid_frame());
+        }
         if !consent {
             return Err(crate::failure::Failure::invalid_frame());
         }

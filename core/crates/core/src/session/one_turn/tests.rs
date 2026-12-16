@@ -160,6 +160,7 @@ async fn wire_run(
     let provider = request.provider;
     let frame = json!({"type":"run","run_id":request.run_id,"provider":provider.name(),"cwd":request.cwd,
         "prompt":request.prompt,"permissions":"user_cli","workspace_trusted":true,"deadline_seconds":10,
+        "event_window":{"frames":1,"bytes":33554432},
         "model":request.selection.model,"effort":request.selection.effort,"executable":request.executable});
     let marker = case.root.path().join("wire-startup");
     let serve = Box::pin(crate::evidence::TEST_CONFIGURED_ROUTES.scope(
@@ -168,8 +169,15 @@ async fn wire_run(
             fixture,
             crate::serve(move |identity, sender, close, stop| {
                 let (writer, thread) = Writer::start_sink(identity, move || sink)?;
+                let reader_writer = writer.clone();
                 std::thread::spawn(move || {
-                    crate::protocol::read_frames(&mut BufReader::new(input), sender, close, stop)
+                    crate::protocol::read_frames(
+                        &mut BufReader::new(input),
+                        sender,
+                        close,
+                        stop,
+                        reader_writer,
+                    )
                 });
                 Ok((writer, move || thread.join().unwrap()))
             }),
@@ -185,7 +193,19 @@ async fn wire_run(
             }
             writeln!(send, "{{\"type\":\"cancel\"}}").unwrap();
         }
+        let mut barrier = false;
         while let Some(frame) = receive.recv().await {
+            if frame["type"] == "commands_done" {
+                barrier = true;
+            }
+            if !barrier
+                && matches!(
+                    frame["kind"].as_str(),
+                    Some("approval_request" | "approval_resolved")
+                )
+            {
+                writeln!(send, "{}", json!({"type":"event_credit","session_ref":"configured","through":frame["sequence"]})).unwrap();
+            }
             if frame["kind"] == "approval_request" {
                 let decisions = frame["data"]["decisions"].as_array().unwrap();
                 let decision = decisions
@@ -200,6 +220,7 @@ async fn wire_run(
                 break;
             }
         }
+        assert!(barrier, "negotiated run must seal commands");
         frames
     };
     let (code, frames) = tokio::time::timeout(_BUDGET * 3, async { tokio::join!(serve, observer) })

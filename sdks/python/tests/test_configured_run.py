@@ -105,12 +105,18 @@ class ConfiguredSelectionTest(unittest.TestCase):
 
 class ConfiguredPublicRunTest(unittest.IsolatedAsyncioTestCase):
     async def test_reply_inside_iteration_requires_only_manual_wire_bit(self):
+        await self.reply_case(False)
+
+    async def test_configured_credit_reply_and_barrier(self):
+        await self.reply_case(True)
+
+    async def reply_case(self, credited):
         for provider in ('claude', 'codex'):
             with self.subTest(provider=provider), workspace_directory() as directory:
                 root = Path(directory).resolve()
                 binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
                 steps = [
-                    {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli'])},
+                    {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', *(['interactive_event_credit'] if credited else [])])},
                     {'read_stdin': {'lines': 1}},
                     {'emit': control(provider, 1, 'approval_request', request_id='a1', kind='tool', decisions=['allow', 'deny'], preview_complete=True, action={'tool': 'Write', 'input': {}, 'paths': []})},
                     {'read_stdin': {'lines': 1}},
@@ -119,6 +125,9 @@ class ConfiguredPublicRunTest(unittest.IsolatedAsyncioTestCase):
                     {'emit': dict(type='event', run_id=RUN, provider=provider, sequence=4, kind='answer_snapshot', text='Answer')},
                     {'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider, status='succeeded', text='Answer', error=None))},
                 ]
+                if credited:
+                    steps[3]['read_stdin']['lines'] = 2
+                    steps.insert(6, {'emit': dict(type='commands_done', session_ref=RUN, provider=provider, last_sequence=3, ordinary_count=1, close_id=None, status='closed', error_code=None)})
                 install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
                 evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
                 ids = iter([RUN, 'reply'])

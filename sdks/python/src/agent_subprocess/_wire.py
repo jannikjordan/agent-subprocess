@@ -778,6 +778,8 @@ class Field:
     inner: Inner | None = None
     content_limit: int | None = None
     counts_as_content: bool = False
+    unique: bool = False
+    unsigned: bool = False
     strict_descendants_only: bool = False
 
 
@@ -847,7 +849,10 @@ def _value(
         return builder.value, end
     if field.strict_descendants_only or text.startswith(("{", "["), pos):
         return _OPAQUE, _skip_value(text, pos)
-    return _scalar_value(text, pos)
+    value, end = _scalar_value(text, pos)
+    if field.unsigned and re.fullmatch(r"(?:0|[1-9][0-9]*)", text[pos:end]) is None:
+        raise _Syntax
+    return value, end
 
 
 def _expect(text: str, pos: int, *tokens: str) -> tuple[str, int]:
@@ -879,7 +884,7 @@ def _store(
     """Decode a known member into `members`, or skip an unknown one."""
     if field is None:
         return _skip_value(text, _skip_space(text, pos))
-    if isinstance(field.inner, ExactPayload) and key in members:
+    if (field.unique or isinstance(field.inner, ExactPayload)) and key in members:
         raise _Syntax
     _check_text(key)
     members[key], pos = _value(text, pos, field, budget)
@@ -1382,19 +1387,31 @@ class InboundFrames:
         self._tables = _TABLES[self._operation]
         if "workspace_trusted" in opt_ins:
             from ._session_wire import SessionFrames, _TABLES as session_tables
-            self._tables = {**self._tables, "session_event": session_tables["session_event"]}
+            self._tables = {**self._tables, "session_event": session_tables["session_event"], "commands_done": session_tables["commands_done"]}
             self._controls = SessionFrames(*self._run, ephemeral=True)
             self._controls._greeted = True
+
+    def select_credit(self, enabled: bool) -> None:
+        """Use the shared command ledger for configured run controls."""
+        assert self._controls is not None
+        self._controls.select_credit(enabled)
+
+    def command_sent(self, command_id: str, closing: bool) -> None:
+        """Record configured reply transmission before it reaches stdin."""
+        assert self._controls is not None
+        self._controls.command_sent(command_id, closing)
 
     def accept(self, line: bytes | bytearray) -> Hello | RunEvent | Finished | dict[str, Any]:
         frame = parse_frame(line, tables=self._tables)
         kind = frame["type"]
-        if kind == "session_event":
+        if kind in ("session_event", "commands_done"):
             if not self._greeted or self._finished or "workspace_trusted" not in self._opt_ins:
                 raise _bad_frame("The core sent an unsolicited run control frame.")
             assert self._controls is not None
             self._controls._sequence = self._last_sequence
             control = self._controls.accept(line)
+            if kind == "commands_done":
+                return control
             if control["kind"] not in ("approval_request", "approval_resolved", "command_result"):
                 raise _bad_frame("The core sent an unsupported run control frame.")
             self._last_sequence = self._controls._sequence
@@ -1466,6 +1483,12 @@ class InboundFrames:
     def _finish(self, frame: dict[str, Any]) -> Finished:
         if self._run is not None:
             result = frame["result"]
+            if self._controls is not None and self._controls.credited:
+                barrier = self._controls.barrier
+                status = "closed" if result["status"] == "succeeded" else result["status"]
+                code = result["error"]["code"] if result["error"] else None
+                if barrier is None or barrier["status"] != status or barrier["error_code"] != code:
+                    raise _bad_frame("The terminal outcome does not match the command barrier.")
             for name in result.keys() & _OPT_IN_RESULT_FIELDS.keys():
                 self._solicited(_OPT_IN_RESULT_FIELDS[name])
             self._solicited_error(result["error"])

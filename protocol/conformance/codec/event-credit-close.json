@@ -1,0 +1,61 @@
+{
+  "$schema": "../../schema/codec-vectors.schema.json",
+  "description": "Mandatory negotiated event credit terminal and receipt validation for every SDK on Windows, macOS and Linux. sent_commands records actual stdin transmission order before inputs are decoded.",
+  "context": {
+    "operation": "session",
+    "session_ref": "s1",
+    "provider": "claude",
+    "event_credit": true,
+    "sent_commands": [
+      {
+        "command_id": "close1",
+        "closing": true
+      }
+    ]
+  },
+  "vectors": [
+    {
+      "name": "successful explicit close has an accepted receipt",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"close1\",\"outcome\":\"accepted\",\"error\":null}}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":1,\"ordinary_count\":0,\"close_id\":\"close1\",\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":null}}",
+          "expect": {
+            "accept": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "rejected explicit close cannot claim successful close",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"close1\",\"outcome\":\"rejected\",\"error\":{\"code\":\"invalid_request\",\"message\":\"Synthetic.\"}}}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":1,\"ordinary_count\":0,\"close_id\":\"close1\",\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    }
+  ]
+}

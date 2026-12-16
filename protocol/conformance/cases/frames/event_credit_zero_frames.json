@@ -1,0 +1,36 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Invalid event windows fail before provider launch.",
+  "operation": "frames",
+  "requires": [
+    "interactive_event_credit"
+  ],
+  "request": {
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "codex",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask",
+        "event_window": {
+          "frames": 0,
+          "bytes": 33554432
+        }
+      }
+    ]
+  },
+  "expect": {
+    "finished": {
+      "type": "finished",
+      "session": {
+        "status": "failed",
+        "error": {
+          "code": "invalid_request"
+        }
+      }
+    }
+  }
+}

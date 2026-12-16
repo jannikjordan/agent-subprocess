@@ -132,6 +132,7 @@ impl Fake {
 
     fn request(&self, schema: Option<&str>, permission: Permission) -> RunFrame {
         RunFrame {
+            event_window: None,
             workspace_trusted: false,
             approval_timeout_seconds: None,
             run_id: "schema-test".to_owned(),

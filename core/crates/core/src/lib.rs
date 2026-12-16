@@ -86,7 +86,7 @@ fn start_stdio(
 ) -> io::Result<(Writer, impl FnOnce())> {
     let (writer, output) = Writer::start(identity)?;
     process::start_spawner(tokio::runtime::Handle::current())?;
-    protocol::spawn_reader(sender, close, stop)?;
+    protocol::spawn_reader(sender, close, stop, writer.clone())?;
     // A stalled reader keeps the core here until the SDK watchdog closes its pipe.
     Ok((writer, move || {
         let _ = output.join();
@@ -132,7 +132,13 @@ async fn dispatch(
     // The SDK debits the time it spent before writing the request.
     let start = Instant::now();
     let first = match first {
-        Inbound::OpenSession(id, request) => {
+        Inbound::OpenSession(id, mut request) => {
+            if request
+                .as_ref()
+                .is_some_and(|request| writer.configure_event_window(&id.run_id, request).is_err())
+            {
+                request = None;
+            }
             session::run(id, request, writer, frames, close, &stop, start).await;
             return 0;
         }

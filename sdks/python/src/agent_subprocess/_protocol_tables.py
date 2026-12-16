@@ -76,6 +76,11 @@ ERROR_REASONS_BY_CODE = {
 INVENTORY_PROVIDERS = ("codex", "claude",)
 SESSION_QUEUE_FRAMES = 256
 CONTROL_RESERVE_BYTES = 34603008
+EVENT_WINDOW_FRAMES = 512
+EVENT_WINDOW_BYTES = 34603008
+RECEIPT_BYTES = 2048
+RECEIPT_FRAMES = 16385
+TITLE_PERMITS = 256
 CONFIGURED_RUN = {'unavailable': 'Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'consent': 'Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.', 'shape': 'Configured runs require session="ephemeral", omit resume_session_id, output_schema and reports, and answer_deltas=False.', 'timeout': 'Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.'}
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})

@@ -77,6 +77,7 @@
     "deadline_seconds"
   ],
   "properties": {
+    "event_window": {"$ref": "open-session.schema.json#/properties/event_window"},
     "workspace_trusted": {"type": "boolean", "description": "Required true for user_cli. Acknowledges workspace and CLI setup."},
     "approval_policy": {"type": "string", "enum": ["auto_approve", "auto_deny"]},
     "approval_timeout_seconds": {"type": "number", "exclusiveMinimum": 0},

@@ -274,7 +274,7 @@ class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                 session._fail_pending(_CLOSING)
 
 class PolicyCoreQueueTest(unittest.IsolatedAsyncioTestCase):
-    async def test_real_core_policy_with_paused_reader_and_exhausted_reserve(self):
+    async def test_legacy_core_policy_with_paused_reader_and_exhausted_reserve(self):
         import os
         from functools import partial
         from agent_subprocess._core import CoreTransport
@@ -284,6 +284,8 @@ class PolicyCoreQueueTest(unittest.IsolatedAsyncioTestCase):
         from _scenarios import wait_for_path
         from agent_subprocess import Client, _session_api
         from agent_subprocess._session_queue import SessionQueue
+        from _session_cases import legacy_event_stream
+        self.enterContext(legacy_event_stream())
         for choice in ("auto_approve", "auto_deny"):
             for overflow in (False, True):
                 owner = CloseWithoutConsumerTest()

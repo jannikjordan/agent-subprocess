@@ -24,6 +24,7 @@ from ._models import (
 from ._session_api import AssistantSession, _ReceiptDispatcher
 from ._session_events import CommandResult, SessionError, SessionFailure, SessionEvent, public_event
 from ._session_wire import encode_command
+from ._session_queue import CreditedSessionQueue
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
 from ._wire import Finished, WireError, _deadline
 
@@ -46,10 +47,11 @@ class Session:
         core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
-        self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + SESSION_QUEUE_FRAMES + 2)
+        self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2)
         self._control_bytes = 0
         self._control_sizes: dict[int, int] = {}
         self._configured = request.permissions == "user_cli"
+        self._credited_queue = None
         self._sequence = 0
         self._consumer = False
         self._overflow = False
@@ -63,10 +65,14 @@ class Session:
             RunOperation(self.run_id, request, executable),
             self._on_frame,
             on_settled=self._publish,
-            **({"session_sink": self._on_control} if self._configured else {}),
+            **({"session_sink": self._on_control, "session_negotiate": self._negotiate} if self._configured else {}),
         )
         if self._configured:
             self._receipts = _ReceiptDispatcher(self._transport)
+
+    def _negotiate(self, credited: bool) -> None:
+        if credited:
+            self._credited_queue = CreditedSessionQueue(self.run_id, self._provider)
 
     async def reply(self, request_id: str, decision: str, message: str | None = None,
                     answers: Mapping[str, str] | None = None, next_mode: str | None = None) -> CommandResult:
@@ -87,10 +93,17 @@ class Session:
 
     async def _on_control(self, frame: dict, size: int) -> None:
         assert self._receipts is not None
+        if frame["type"] == "commands_done":
+            assert self._credited_queue is not None
+            self._credited_queue.commands_done()
+            self._receipts.commands_done(SessionFailure(frame["error_code"], "The run has ended.") if frame["error_code"] else SessionFailure("session_closing", "The run has ended."))
+            return
         event = public_event(frame)
         if isinstance(event, CommandResult):
             self._receipts.consume(event)
-        if len(self._control_sizes) >= SESSION_QUEUE_FRAMES or self._control_bytes + size > CONTROL_RESERVE_BYTES:
+        if self._credited_queue is not None:
+            await self._transport.session_offer(lambda: self._credited_queue.offer(frame, size))
+        elif len(self._control_sizes) >= SESSION_QUEUE_FRAMES or self._control_bytes + size > CONTROL_RESERVE_BYTES:
             raise WireError("consumer_stalled", "The run approval reserve is exhausted.")
         self._sequence += 1
         from dataclasses import replace
@@ -111,6 +124,12 @@ class Session:
                 self._ordinary -= 1
             else:
                 self._control_bytes -= size
+                if self._credited_queue is not None:
+                    self._credited_queue.pop()
+                    if self._credited_queue.consumed is not None:
+                        through, self._credited_queue.consumed = self._credited_queue.consumed, None
+                        self._receipts.acknowledge(self.run_id, through)
+            self._transport.session_progress()
             yield event
             if event.kind == "finished":
                 return

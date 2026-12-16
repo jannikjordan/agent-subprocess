@@ -373,43 +373,40 @@ Python waits asynchronously for command admission, then registers each command
 before scheduling its write. A bounded dispatcher serializes writes and consumes
 receipts before putting them in `events()`. Admission waits are cancellable;
 close or terminal loss settles callers still waiting for admission.
-Awaiting `reply()` inside iteration works while the intervening lossless events
-fit the queue and reserve. Commands also settle without an event iterator.
-Cancelling a command's waiter leaves the submitted command in flight; it does
-not withdraw a decision. EOF or terminal loss settles every outstanding waiter
-and clears pending cards.
+With a core advertising `interactive_event_credit`, Python negotiates an event
+window before opening the session. Awaiting `reply()` inside iteration can then
+settle even when lossless events fill the window. Receipts have their own bounded
+storage and are decoded continuously. Cancellation of a command waiter leaves
+its submitted command and public result in flight.
 
-Pending commands and unresolved approval cards keep control processing active.
-Ordinary deltas still truncate with `stream_truncated` accounting when the
-ordinary queue fills; they do not consume the control reserve. Lossless frames
-use bounded read-ahead space so the reader can reach cards, receipts and
-resolutions behind them. Their arrival order is preserved. Before treating
-exhausted capacity as a stalled consumer, the reader waits for consumption or
-a resumed receipt waiter. Progress restarts the existing 30-second transport
-watchdog bound. Cancellation continues draining through the transport lifecycle.
-If the bound passes without progress and capacity remains exhausted, the SDK
-closes command input and reports `consumer_stalled`. A receipt already consumed can
-still return its core outcome before that terminal failure. Always check the
-terminal result and clear displayed cards on terminal loss. Ordinary streaming
-backpressure and the existing chat approval timeout remain unchanged.
+The negotiated FIFO holds at most 512 events and 34,603,008 encoded bytes,
+including each line feed. Every non-droppable event except a command receipt
+uses credit. Consuming an event returns its credit. Optional deltas and tool
+updates use unused capacity and may be evicted with one `stream_truncated`
+notice after the affected turn ends. Snapshots remain distinct finished
+messages and are never coalesced. Up to 16,385 public command receipts, each
+at most 2,048 encoded bytes, have independent storage. Public iteration merges
+receipts and events in wire sequence order.
 
-There is a hard limit when an iterator awaits a reply and more lossless events
-arrive before its receipt than the ordinary queue and control reserve can hold.
-Both lanes are bounded by 256 frames, and the reserve also has a byte cap.
-Interactive snapshots represent separate finished messages and are never
-coalesced or silently dropped. Completed tool calls and other non-droppable
-events also retain their lossless contract. At this limit the reader cannot
-reach the receipt until consumption resumes. After 30 seconds without progress,
-the session fails with `consumer_stalled`, settles outstanding command and
-admission waiters, and drains under the existing cleanup watchdog. Version
-0.6.0 also failed with `consumer_stalled` in this case, without the progress grace.
+The core sends a `commands_done` barrier after cleanup and every admitted
+command's receipt. Python then settles unadmitted command waiters and stops
+submitting decisions. Remaining lossless events drain in order before the
+terminal result, with bounded reader backpressure. An abandoned consumer can
+still fail with `consumer_stalled` after 30 seconds without progress. Explicit
+close and cancellation use counted draining and report discarded events.
+Provider failures, withdrawn approvals and the core's event backlog bound
+still apply. Always check command outcomes and the terminal result, and clear
+pending approval cards on terminal loss. Automatic policies fail closed if
+credit pressure persists for 30 seconds; they never grant an action to free
+capacity.
 
-For potentially large lossless bursts, keep consuming events concurrently with
-the reply. For example, schedule `asyncio.create_task(session.reply(...))`,
-continue iterating, and inspect its `CommandResult` from a separate task. Do not
-await that task inside the iterator. This lets consumption free queue capacity
-while the reader reaches the receipt. Always handle reply failures and the
-terminal result.
+Without feature advertisement or an event window, both peers use the legacy
+path and send no extension frames. The legacy SDK queue and control reserve
+are each bounded by 256 frames, and the reserve also has a byte cap. If an
+iterator awaits a reply behind a larger lossless burst, the reader cannot
+reach the receipt. After 30 seconds without progress it reports
+`consumer_stalled`. With an older peer, consume events concurrently with the
+reply, then inspect its result from a separate task.
 
 Show the exact `ApprovalRequest.action` and the offered `decisions`.
 Send the user's choice through `reply` with that request's ID only while

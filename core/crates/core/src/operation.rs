@@ -2042,6 +2042,7 @@ mod schema_tests {
         });
         std::fs::write(&scenario_path, scenario.to_string()).unwrap();
         let request = RunFrame {
+            event_window: None,
             workspace_trusted: false,
             approval_timeout_seconds: None,
             run_id: "schema-wire".to_owned(),

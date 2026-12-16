@@ -1,1 +1,1 @@
-["session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "output_schema", "reports", "answer_deltas", "approval_policy", "run_user_cli"]
+["session", "interactive", "interactive_permission_modes", "interactive_ephemeral", "output_schema", "reports", "answer_deltas", "approval_policy", "run_user_cli", "interactive_event_credit"]
