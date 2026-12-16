@@ -5,11 +5,15 @@ import asyncio
 import sys
 from pathlib import Path
 
-from agent_subprocess import Client, Prompt, RunEvent, RunRequest, RunResult, RunSettingError
+from agent_subprocess import Client, Prompt, RunEvent, RunRequest, RunResult, RunSettingError, SessionError
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
 # The offline example shares the fake CLI of the ticket-count example.
 FAKE_PROVIDER = EXAMPLE_DIR.parent / "analysis_job" / "fake_provider.py"
+sys.path.append(str(EXAMPLE_DIR.parent))
+from _configured import configured_run  # noqa: E402
+from _test_support import ConfiguredDemo  # noqa: E402
+
 PROMPT = """Synthetic closed tickets per day:
 Monday,3
 Tuesday,6
@@ -37,7 +41,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--live", action="store_true", help="Use the installed provider CLI and its login"
     )
-    return parser.parse_args()
+    parser.add_argument("--configured", action="store_true", help="Opt in to the user CLI setup")
+    parser.add_argument("--cwd", type=Path, help="Workspace for a live configured run")
+    parser.add_argument("--workspace-trusted", action="store_true", help="Consent to workspace and CLI setup")
+    args = parser.parse_args()
+    if args.configured and args.live and (args.cwd is None or not args.workspace_trusted):
+        parser.error("--configured --live requires --cwd and --workspace-trusted")
+    if (args.cwd is not None or args.workspace_trusted) and not (args.configured and args.live):
+        parser.error("--cwd and --workspace-trusted require --configured --live")
+    return args
 
 
 def describe_event(event: RunEvent, answer: str | None = None) -> str:
@@ -112,17 +124,32 @@ def main() -> int:
         executables = {args.provider: (sys.executable, str(FAKE_PROVIDER), args.provider)}
     request = RunRequest(
         provider=args.provider,
-        cwd=EXAMPLE_DIR,
+        cwd=args.cwd.resolve() if args.cwd else EXAMPLE_DIR,
         prompt=Prompt.text(args.prompt),
         model=args.model,
         deadline_seconds=60,
         answer_deltas=args.answer_deltas,
+        permissions="user_cli" if args.configured else "prompt_only",
+        workspace_trusted=args.configured and (not args.live or args.workspace_trusted),
     )
 
     try:
-        result = asyncio.run(stream(Client(executables=executables), request))
+        client = Client(executables=executables)
+        if args.configured:
+            if not args.live:
+                client = ConfiguredDemo(request)
+            result = asyncio.run(configured_run(
+                client, request, lambda event: show(describe_event(event)), show,
+                simulated=not args.live,
+            ))
+            show(describe_result(result))
+        else:
+            result = asyncio.run(stream(client, request))
     except RunSettingError as error:
         show(f"error: {error.code}: {error.message}")
+        return 1
+    except SessionError as error:
+        show(f"error: {error.code}")
         return 1
     except KeyboardInterrupt:
         return 130

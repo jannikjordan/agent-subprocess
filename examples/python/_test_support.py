@@ -31,3 +31,72 @@ def scripted_provider(directory, events):
         encoding="utf-8",
     )
     return script
+
+
+class ConfiguredDemo:
+    """In-memory UI fixture, separate from SDK qualification and provider tests."""
+
+    def __init__(self, request):
+        self.request = request
+        self.decision = None
+        self.cancelled = False
+        self.receipt = None
+
+    async def list_providers(self, **kwargs):
+        """Show actual static eligibility, including disabled configured cells."""
+        from agent_subprocess import ProviderInfo
+        return (ProviderInfo(self.request.provider),)
+
+    def start(self, request):
+        """Supply the public-shaped fake handle without patching SDK gates."""
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def opened():
+            yield self
+        return opened()
+
+    async def reply(self, request_id, decision):
+        """Record one offered decision and return its synthetic receipt."""
+        from agent_subprocess import CommandResult
+        assert request_id == "demo-approval" and decision in {"allow", "deny"}
+        self.decision = decision
+        self.receipt = CommandResult(
+            **self.metadata(3), command_id="demo-reply", outcome="accepted", error=None,
+        )
+        return self.receipt
+
+    def metadata(self, sequence):
+        """Use one stable run identity for every control event."""
+        return dict(session_ref="demo-run", provider=self.request.provider,
+                    sequence=sequence, turn_id="demo-turn")
+
+    async def events(self):
+        """Yield the synthetic action card, resolution, receipt and terminal event."""
+        from agent_subprocess import ApprovalRequest, ApprovalResolved, RunEvent
+        yield ApprovalRequest(
+            **self.metadata(1), request_id="demo-approval", approval_kind="tool",
+            decisions=("allow", "deny"), preview_complete=True,
+            action={"tool": "Write", "input": {"file_path": "notes.txt", "content": "Synthetic notes"}},
+        )
+        assert self.decision is not None or self.cancelled, "The example left a card unanswered."
+        if self.receipt is not None:
+            yield ApprovalResolved(
+                **self.metadata(2), request_id="demo-approval", reason="answered", decision=self.decision,
+            )
+            yield self.receipt
+        result = await self.wait()
+        yield RunEvent("demo-run", self.request.provider, 4, "answer_snapshot", text=result.text)
+        yield RunEvent("demo-run", self.request.provider, 5, "finished", result=result)
+
+    async def cancel(self):
+        """Settle the fixture when the example cannot safely answer."""
+        self.cancelled = True
+        return await self.wait()
+
+    async def wait(self):
+        """Return a deterministic result without writing the previewed file."""
+        from agent_subprocess import RunResult
+        return RunResult("demo-run", self.request.provider,
+                         "cancelled" if self.cancelled else "succeeded",
+                         f"Synthetic action decision: {self.decision}. No files changed.")

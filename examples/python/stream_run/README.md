@@ -115,3 +115,37 @@ eligibility of that selection. Availability does not establish installation,
 authentication or runtime success. See the [session
 contract](../../../docs/session-contract.md) for report limits and excluded
 feature combinations.
+
+## Try configured runs
+
+```sh
+python examples/python/stream_run/stream.py --configured
+```
+
+This prints the public `ProviderInfo.feature_status()` checks, then uses a
+labelled in-memory fixture to show a card, `run.reply()`, its receipt and the
+same receipt on the event stream. No CLI starts and no file is written.
+Configured provider/OS cells are disabled in this build. The fixture lets you
+try the display without changing those gates; it does not verify the SDK's
+configured transport or any provider behavior.
+
+This console has no approval handler, so it replies with the offered refusal.
+The shared flow also refuses missing, late and unrecognized handler answers.
+The sidebar example shows how to attach an input handler.
+
+To request your own CLI setup, explicitly select live mode and acknowledge
+an existing workspace and its configuration:
+
+```sh
+python examples/python/stream_run/stream.py --configured --live --model haiku --cwd /path/to/workspace --workspace-trusted
+```
+
+The feature checks print the reason and enabling settings when a selection
+is unavailable, including `--answer-deltas`. Eligibility never grants workspace
+consent. An unavailable live selection exits without starting the run and
+without retrying under another permission profile. Inventory can probe the
+installed CLI; it does not perform inference.
+
+See [configured runs](../../../docs/configured-runs.md) for the trust boundary,
+qualification, manual approvals and typed errors. The example uses ordinary
+text with ephemeral retention and leaves automatic approval policies unset.
