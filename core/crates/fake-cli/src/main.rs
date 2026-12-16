@@ -19,13 +19,14 @@ use fake_cli::scenario::{self, Observer};
 use fake_cli::session;
 use fake_cli::stdio::{self, Stream};
 use fake_cli::steps::{
-    ASSERTION_EXIT, StepResult, common_step, count, repeated, status, write_bytes, write_json,
+    ASSERTION_EXIT, GRANDCHILD_FLAG, StepResult, common_step, count, repeated, spawn_grandchild,
+    status, write_bytes, write_json,
 };
 use serde_json::{Map, Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
+use std::process;
 use std::thread;
 use std::time::Duration;
 
@@ -55,7 +56,6 @@ const HELP: [(&[&str], &str); 5] = [
 /// Exit code when the scenario has no answer for this invocation.
 const UNCONFIGURED_EXIT: i32 = 3;
 const USAGE: &str = "fake-cli <scenario.json> [provider arguments...]";
-const GRANDCHILD_FLAG: &str = "--fake-cli-grandchild";
 
 // Limits keep a mistaken scenario from exhausting memory. Each stays well
 // above the deliberate overflow fixtures (1.2 MB records, 4 MiB+ answers).
@@ -796,20 +796,6 @@ fn hold_lock(path: &Path) -> Result<(), String> {
     // The lock must last as long as this process, so its handle is never closed.
     std::mem::forget(file);
     Ok(())
-}
-
-/// Start a copy of this binary that shares stdout and stderr, as a CLI's helper would.
-fn spawn_grandchild(base: &Path, steps: &Value) -> Result<(), String> {
-    let executable =
-        std::env::current_exe().map_err(|error| format!("locate fake-cli: {error}"))?;
-    Command::new(executable)
-        .arg(GRANDCHILD_FLAG)
-        .arg(base)
-        .arg(steps.to_string())
-        .stdin(Stdio::null())
-        .spawn()
-        .map(drop)
-        .map_err(|error| format!("spawn grandchild: {error}"))
 }
 
 #[cfg(unix)]

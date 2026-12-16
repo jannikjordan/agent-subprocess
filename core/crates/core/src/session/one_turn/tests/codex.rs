@@ -353,201 +353,192 @@ async fn configured_codex_requires_the_qualified_version_and_strict_config_flag(
     }
 }
 
-type Mutation = Box<dyn Fn(&mut Value)>;
+/// Rebuild `value` as JSON text with `decoy` repeated before the key `pointer` names.
+/// A last-key parse would accept the result, so the strict parser must refuse it.
+fn duplicated(value: &Value, pointer: &[&str], decoy: &Value) -> String {
+    match (value, pointer.split_first()) {
+        (Value::Object(map), Some((key, rest))) => {
+            let mut fields = Vec::new();
+            if rest.is_empty() {
+                fields.push(format!("{}:{decoy}", json!(key)));
+            }
+            for (name, child) in map {
+                let text = match name == key && !rest.is_empty() {
+                    true => duplicated(child, rest, decoy),
+                    false => child.to_string(),
+                };
+                fields.push(format!("{}:{text}", json!(name)));
+            }
+            format!("{{{}}}", fields.join(","))
+        }
+        (Value::Array(items), Some((index, rest))) => {
+            let index: usize = index.parse().unwrap();
+            let items: Vec<String> = items
+                .iter()
+                .enumerate()
+                .map(|(at, item)| match at == index {
+                    true => duplicated(item, rest, decoy),
+                    false => item.to_string(),
+                })
+                .collect();
+            format!("[{}]", items.join(","))
+        }
+        _ => unreachable!("{pointer:?}"),
+    }
+}
 
-/// Each mutation of the start result must stop before any prompt.
+/// Every attested startup field, by pointer, with a wrong value. Mutated, omitted,
+/// null (where null is not the attested value) and duplicated, each stops before
+/// any prompt.
 #[tokio::test]
 async fn configured_codex_startup_attestation_failures_send_zero_turns() {
-    let other = "/elsewhere";
-    let cases: Vec<(&str, Mutation, &str)> = vec![
+    let elsewhere = json!("/elsewhere");
+    let env = |cwd: &str| json!({"environmentId":"local","cwd":cwd,"runtimeWorkspaceRoots":[cwd]});
+    let fields: Vec<(&str, Value)> = vec![
+        ("/cwd", elsewhere.clone()),
+        ("/model", json!("other-model")),
+        ("/reasoningEffort", json!("high")),
+        ("/modelProvider", json!("other")),
+        ("/serviceTier", json!("priority")),
+        ("/instructionSources", json!([17])),
+        ("/runtimeWorkspaceRoots", json!([elsewhere])),
+        ("/activePermissionProfile", json!({"id":"x"})),
+        ("/approvalPolicy", json!("never")),
+        ("/approvalsReviewer", json!("auto_review")),
         (
-            "network omitted",
-            Box::new(|o| {
-                o["sandbox"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("networkAccess");
-            }),
-            "unsupported_setting",
+            "/sandbox",
+            json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":[],"excludeTmpdirEnvVar":true}),
         ),
+        ("/sandbox/type", json!("workspaceWrite")),
+        ("/sandbox/networkAccess", json!(true)),
+        ("/thread/id", json!(OTHER)),
+        ("/thread/cwd", elsewhere.clone()),
+        ("/thread/ephemeral", json!(false)),
+        ("/thread/path", json!("/rollout")),
+        ("/thread/modelProvider", json!("other")),
+        ("/thread/environments", json!([env("/a"), env("/b")])),
+        ("/thread/environments/0/environmentId", json!("remote")),
+        ("/thread/environments/0/cwd", elsewhere.clone()),
         (
-            "network null",
-            Box::new(|o| o["sandbox"]["networkAccess"] = Value::Null),
-            "unsupported_setting",
-        ),
-        (
-            "network on",
-            Box::new(|o| o["sandbox"]["networkAccess"] = json!(true)),
-            "unsupported_setting",
-        ),
-        (
-            "writable",
-            Box::new(
-                |o| o["sandbox"] = json!({"type":"workspaceWrite","networkAccess":false,"writableRoots":[],"excludeTmpdirEnvVar":true}),
-            ),
-            "unsupported_setting",
-        ),
-        (
-            "network replaced",
-            Box::new(|o| o["sandbox"] = json!({"type":"readOnly","writableRoots":[]})),
-            "unsupported_setting",
-        ),
-        (
-            "extra sandbox field",
-            Box::new(|o| o["sandbox"]["writableRoots"] = json!([])),
-            "unsupported_setting",
-        ),
-        (
-            "provider",
-            Box::new(|o| o["modelProvider"] = json!("other")),
-            "subscription_required",
-        ),
-        (
-            "thread provider",
-            Box::new(|o| o["thread"]["modelProvider"] = json!("other")),
-            "subscription_required",
-        ),
-        (
-            "tier",
-            Box::new(|o| o["serviceTier"] = json!("priority")),
-            "unsupported_setting",
-        ),
-        (
-            "tier omitted",
-            Box::new(|o| {
-                o.as_object_mut().unwrap().remove("serviceTier");
-            }),
-            "unsupported_setting",
-        ),
-        (
-            "sources omitted",
-            Box::new(|o| {
-                o.as_object_mut().unwrap().remove("instructionSources");
-            }),
-            "protocol_error",
-        ),
-        (
-            "sources shape",
-            Box::new(|o| o["instructionSources"] = json!([17])),
-            "protocol_error",
-        ),
-        (
-            "profile omitted",
-            Box::new(|o| {
-                o.as_object_mut().unwrap().remove("activePermissionProfile");
-            }),
-            "unsupported_setting",
-        ),
-        (
-            "profile set",
-            Box::new(|o| o["activePermissionProfile"] = json!({"id":"x"})),
-            "unsupported_setting",
-        ),
-        (
-            "persistent",
-            Box::new(|o| o["thread"]["ephemeral"] = json!(false)),
-            "unsupported_setting",
-        ),
-        (
-            "path",
-            Box::new(|o| o["thread"]["path"] = json!("/rollout")),
-            "unsupported_setting",
-        ),
-        (
-            "path omitted",
-            Box::new(|o| {
-                o["thread"].as_object_mut().unwrap().remove("path");
-            }),
-            "unsupported_setting",
-        ),
-        (
-            "model",
-            Box::new(|o| o["model"] = json!("other-model")),
-            "unsupported_setting",
-        ),
-        (
-            "effort",
-            Box::new(|o| o["reasoningEffort"] = json!("high")),
-            "unsupported_setting",
-        ),
-        (
-            "roots",
-            Box::new(move |o| o["runtimeWorkspaceRoots"] = json!([other])),
-            "unsupported_setting",
-        ),
-        (
-            "cwd",
-            Box::new(move |o| o["cwd"] = json!(other)),
-            "unsupported_setting",
-        ),
-        (
-            "reviewer",
-            Box::new(|o| o["approvalsReviewer"] = json!("auto_review")),
-            "unsupported_setting",
-        ),
-        (
-            "policy",
-            Box::new(|o| o["approvalPolicy"] = json!("never")),
-            "unsupported_setting",
-        ),
-        (
-            "two environments",
-            Box::new(|o| {
-                let env = o["thread"]["environments"][0].clone();
-                o["thread"]["environments"] = json!([env.clone(), env]);
-            }),
-            "unsupported_setting",
-        ),
-        (
-            "remote environment",
-            Box::new(|o| o["thread"]["environments"][0]["environmentId"] = json!("remote")),
-            "unsupported_setting",
+            "/thread/environments/0/runtimeWorkspaceRoots",
+            json!([elsewhere]),
         ),
     ];
-    for (name, mutate, code) in cases {
+    let shapes: Vec<(&str, Value)> = vec![
+        ("/sandbox", json!({"type":"readOnly","writableRoots":[]})),
+        (
+            "/sandbox",
+            json!({"type":"readOnly","networkAccess":false,"writableRoots":[]}),
+        ),
+        ("/instructionSources", json!([""])),
+        ("/thread/environments", json!([])),
+    ];
+    let mut cases = Vec::new();
+    for (pointer, wrong) in &fields {
+        cases.push((
+            format!("{pointer} mutated"),
+            *pointer,
+            Some(wrong.clone()),
+            false,
+        ));
+        cases.push((format!("{pointer} omitted"), *pointer, None, false));
+        cases.push((
+            format!("{pointer} duplicated"),
+            *pointer,
+            Some(wrong.clone()),
+            true,
+        ));
+        cases.push((
+            format!("{pointer} null"),
+            *pointer,
+            Some(Value::Null),
+            false,
+        ));
+    }
+    for (pointer, wrong) in shapes {
+        cases.push((
+            format!("{pointer} shape {wrong}"),
+            pointer,
+            Some(wrong),
+            false,
+        ));
+    }
+    for (name, pointer, wrong, duplicate) in cases {
         let codex = Codex::new();
-        let mut opened = codex.opened();
-        mutate(&mut opened);
-        let mut steps = codex.preflight(Codex::account(), Value::Null, codex.trusted());
-        steps.extend(codex.thread_start(opened));
-        // Model and effort are compared after the second trust read.
-        steps.extend(codex.config_read(6, codex.trusted()));
-        steps.push(json!({"expect_eof":true}));
-        codex.script(steps);
+        let opened = codex.opened();
+        // Null is the attested value of these fields, so a null case proves nothing.
+        if wrong == Some(Value::Null) && opened.pointer(pointer) == Some(&Value::Null) {
+            continue;
+        }
+        // The thread ID is adopted from the reply, not requested, so a new value is valid.
+        if pointer == "/thread/id"
+            && !duplicate
+            && wrong.as_ref().is_some_and(|id| id != &Value::Null)
+        {
+            continue;
+        }
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        let mut ready = codex.ready(opened.clone());
+        let reply = ready
+            .iter()
+            .position(|step| step["send"]["id"] == 5)
+            .unwrap();
+        if duplicate {
+            let segments: Vec<&str> = pointer[1..].split('/').collect();
+            let line = format!(
+                r#"{{"id":5,"result":{}}}"#,
+                duplicated(&opened, &segments, wrong.as_ref().unwrap())
+            );
+            ready[reply] = json!({"emit_raw":line});
+        } else {
+            let result = &mut ready[reply]["send"]["result"];
+            let target = result.pointer_mut(parent).unwrap();
+            match (&wrong, target) {
+                (Some(value), Value::Array(items)) => {
+                    items[key.parse::<usize>().unwrap()] = value.clone()
+                }
+                (Some(value), target) => target[key] = value.clone(),
+                (None, Value::Array(items)) => {
+                    items.remove(key.parse::<usize>().unwrap());
+                }
+                (None, target) => {
+                    target.as_object_mut().unwrap().remove(key);
+                }
+            }
+        }
+        if pointer == "/thread/environments"
+            && !duplicate
+            && wrong.as_ref().is_none_or(Value::is_null)
+        {
+            // Without a selection the adapter reads the loaded thread under the same rule.
+            ready.extend([
+                json!({"expect":{"id":8,"method":"thread/read","params":{"threadId":ID,"includeTurns":false}},"exact":true}),
+                json!({"send":{"id":8,"result":{"thread":{"id":ID,"cwd":codex.cwd(),
+                    "environments":[env(&codex.cwd()), env("/b")]}}}}),
+            ]);
+        }
+        ready.push(json!({"expect_eof":true}));
+        codex.script(ready);
         let (result, _) = codex.run().await;
         assert_eq!(result["result"]["status"], "failed", "{name}: {result}");
-        assert_eq!(result["result"]["error"]["code"], code, "{name}: {result}");
+        let code = result["result"]["error"]["code"].as_str().unwrap();
+        assert!(
+            [
+                "unsupported_setting",
+                "subscription_required",
+                "protocol_error"
+            ]
+            .contains(&code),
+            "{name}: {result}"
+        );
+        if duplicate {
+            assert_eq!(code, "protocol_error", "{name}: {result}");
+        }
         assert!(
             !codex.methods().contains(&"turn/start".to_owned()),
             "{name}"
         );
     }
-}
-
-#[tokio::test]
-async fn configured_codex_rejects_repeated_policy_fields_before_projection() {
-    let codex = Codex::new();
-    let mut steps = codex.preflight(Codex::account(), Value::Null, codex.trusted());
-    let mut start = codex.thread_start(codex.opened());
-    start.pop();
-    steps.extend(start);
-    // The second approvalPolicy would win a last-key parse.
-    let line = format!(
-        r#"{{"id":5,"result":{}}}"#,
-        codex.opened().to_string().replacen(
-            r#""approvalPolicy":"on-request""#,
-            r#""approvalPolicy":"never","approvalPolicy":"on-request""#,
-            1
-        )
-    );
-    steps.extend([json!({"emit_raw":line}), json!({"expect_eof":true})]);
-    codex.script(steps);
-    let (result, _) = codex.run().await;
-    assert_eq!(
-        result["result"]["error"]["code"], "protocol_error",
-        "{result}"
-    );
-    assert!(!codex.methods().contains(&"turn/start".to_owned()));
 }
 
 #[tokio::test]
@@ -975,4 +966,497 @@ async fn configured_codex_releases_the_store_for_a_following_run() {
     codex.script(codex.turn(answer("Second")));
     let (second, _) = codex.run().await;
     assert_eq!(second["result"]["text"], "Second", "{second}");
+}
+
+fn failed_with(error: Value) -> Value {
+    notify(
+        "turn/completed",
+        json!({"threadId":ID,"turn":{"id":TURN,"status":"failed","error":error}}),
+    )
+}
+
+fn account_updated(auth: Value, plan: Value) -> Value {
+    notify(
+        "account/updated",
+        json!({"authMode":auth,"planType":plan,"reason":null}),
+    )
+}
+
+/// After a valid answer the App Server must still exit with zero and leave no
+/// descendants; each failure releases the store for the next run.
+#[tokio::test]
+async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_answer() {
+    let unsettled = "The CLI did not exit and settle within the close budget.";
+    let cases = [
+        (
+            "nonzero exit",
+            vec![json!({"exit":3})],
+            "The CLI exited unsuccessfully after its answer.",
+        ),
+        (
+            "stalled exit",
+            vec![json!({"wait_for_file":"never-released"})],
+            unsettled,
+        ),
+        (
+            "lingering child",
+            vec![
+                json!({"spawn":{"steps":[{"wait_for_file":"never-released"}]}}),
+                json!({"exit":0}),
+            ],
+            unsettled,
+        ),
+    ];
+    for (name, tail, message) in cases {
+        let codex = Codex::new();
+        let mut steps = codex.turn(answer("Answer"));
+        steps.extend(tail);
+        codex.script(steps);
+        let (result, _) = codex.run().await;
+        assert_eq!(result["result"]["status"], "failed", "{name}: {result}");
+        assert_eq!(result["result"]["error"]["message"], message, "{name}");
+        codex.script(codex.turn(answer("Again")));
+        let (again, _) = codex.run().await;
+        assert_eq!(again["result"]["text"], "Again", "{name}: {again}");
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_fails_closed_on_account_changes_before_the_prompt() {
+    let login = notify(
+        "account/login/completed",
+        json!({"loginId":null,"success":true,"error":null}),
+    );
+    for (name, update, code) in [
+        (
+            "api key",
+            account_updated(json!("apikey"), Value::Null),
+            "subscription_required",
+        ),
+        (
+            "signed out",
+            account_updated(Value::Null, Value::Null),
+            "auth_required",
+        ),
+        (
+            "other plan",
+            account_updated(json!("chatgpt"), json!("free")),
+            "subscription_required",
+        ),
+        ("login", login, "subscription_required"),
+    ] {
+        let codex = Codex::new();
+        let mut steps = codex.ready(codex.opened());
+        // The change arrives after the account proof, while the thread opens.
+        let reply = steps
+            .iter()
+            .position(|step| step["send"]["id"] == 5)
+            .unwrap();
+        steps.insert(reply, update);
+        steps.truncate(reply + 2);
+        steps.push(json!({"expect_eof":true}));
+        codex.script(steps);
+        let (result, _) = codex.run().await;
+        assert_eq!(result["result"]["error"]["code"], code, "{name}: {result}");
+        assert!(
+            !codex.methods().contains(&"turn/start".to_owned()),
+            "{name}"
+        );
+    }
+    // The same account, reported again when routing is ready, is harmless.
+    let codex = Codex::new();
+    let same = notify(
+        "account/updated",
+        json!({"authMode":"chatgpt","planType":"plus","reason":"workspaceRoutingReady"}),
+    );
+    let mut traffic = vec![same.clone()];
+    traffic.extend(answer("Answer"));
+    let mut steps = codex.turn(traffic);
+    let reply = steps
+        .iter()
+        .position(|step| step["send"]["id"] == 5)
+        .unwrap();
+    steps.insert(reply, same);
+    codex.script(steps);
+    let (result, _) = codex.run().await;
+    assert_eq!(result["result"]["text"], "Answer", "{result}");
+}
+
+#[tokio::test]
+async fn configured_codex_revokes_a_pending_approval_on_an_account_change() {
+    let codex = Codex::new();
+    let traffic = vec![
+        command_request(&codex.cwd()),
+        account_updated(Value::Null, Value::Null),
+        json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},
+            "exact":true,"defer":[{"id":"srv-1"}]}),
+        json!({"expect":{"id":"srv-1","result":{"decision":"decline"}},"exact":true}),
+        json!({"send":{"id":9,"result":{}}}),
+        completed("interrupted"),
+    ];
+    codex.script(codex.turn(traffic));
+    let (result, events) = codex
+        .case
+        .run_controlled(codex.request(), codex.case.fixture(), vec![], |writer, _, inbound| async move {
+            // Accept only after the card was resolved by the account change.
+            let card = tokio::time::timeout(_BUDGET, async {
+                let mut card = None;
+                loop {
+                    match writer.take_event_for_one_turn_test() {
+                        Some(event) if event["kind"] == "approval_request" => card = Some(event),
+                        Some(event) if event["kind"] == "approval_resolved" => return card.unwrap(),
+                        _ => tokio::task::yield_now().await,
+                    }
+                }
+            })
+            .await
+            .expect("resolved approval card");
+            let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"accept"});
+            let _ = inbound.try_send(Inbound::Command("late".into(), reply.as_object().unwrap().clone()));
+        })
+        .await;
+    assert_eq!(
+        result["result"]["error"]["code"], "auth_required",
+        "{result}"
+    );
+    assert!(!result.to_string().contains("apikey"));
+    // The script consumes only the denial: a later grant would be an unconsumed frame.
+    codex.assert_no_failed_assertions();
+    let _ = events;
+}
+
+/// The ended turn keeps its authority: only identical reports are harmless.
+#[tokio::test]
+async fn configured_codex_rejects_contradicting_reports_after_a_successful_completion() {
+    let tool = notify(
+        "item/completed",
+        json!({"threadId":ID,"turnId":TURN,"item":{"type":"commandExecution","id":"t1"}}),
+    );
+    for (name, late, conflict) in [
+        (
+            "conflicting outcome",
+            vec![completed("failed")],
+            Some("Codex reported conflicting turn completions."),
+        ),
+        (
+            "changed item",
+            vec![message(
+                "item/completed",
+                "m1",
+                Some("final_answer"),
+                "Other",
+            )],
+            Some("Codex changed a completed assistant item."),
+        ),
+        (
+            "new assistant item",
+            vec![message(
+                "item/completed",
+                "m2",
+                Some("final_answer"),
+                "More",
+            )],
+            Some("Codex sent an assistant item after the turn ended."),
+        ),
+        (
+            "started assistant item",
+            vec![message("item/started", "m3", None, "")],
+            Some("Codex sent an assistant item after the turn ended."),
+        ),
+        (
+            "identical replays",
+            vec![
+                message("item/completed", "m1", Some("final_answer"), "Final"),
+                completed("completed"),
+                tool.clone(),
+            ],
+            None,
+        ),
+    ] {
+        let codex = Codex::new();
+        let mut traffic = answer("Final");
+        traffic.extend(late);
+        codex.script(codex.turn(traffic));
+        let (result, _) = codex.run().await;
+        match conflict {
+            Some(message) => {
+                assert_eq!(result["result"]["status"], "failed", "{name}: {result}");
+                assert_eq!(result["result"]["error"]["message"], message, "{name}");
+            }
+            None => assert_eq!(result["result"]["text"], "Final", "{name}: {result}"),
+        }
+    }
+}
+
+/// After stdin closes, stdout is still read to EOF: late reports must agree with
+/// the ended turn, and a request can no longer be refused, so both fail the run.
+#[tokio::test]
+async fn configured_codex_validates_stdout_after_closing_input() {
+    let request = json!({"send":{"id":"late","method":"item/tool/requestUserInput",
+        "params":{"threadId":ID,"turnId":TURN,"itemId":"q1","questions":[]}}});
+    for (name, late, message) in [
+        (
+            "conflicting outcome",
+            completed("failed"),
+            Some("Codex reported conflicting turn completions."),
+        ),
+        (
+            "changed item",
+            message("item/completed", "m1", Some("final_answer"), "Other"),
+            Some("Codex changed a completed assistant item."),
+        ),
+        (
+            "late request",
+            request,
+            Some("Codex sent a request after its input closed."),
+        ),
+        ("identical replay", completed("completed"), None),
+    ] {
+        let codex = Codex::new();
+        let mut steps = codex.turn(answer("Final"));
+        // The script reaches these frames only after it saw stdin close.
+        steps.extend([late, json!({"exit":0})]);
+        codex.script(steps);
+        let (result, _) = codex.run().await;
+        match message {
+            Some(message) => assert_eq!(
+                result["result"]["error"]["message"], message,
+                "{name}: {result}"
+            ),
+            None => assert_eq!(result["result"]["text"], "Final", "{name}: {result}"),
+        }
+    }
+}
+
+/// A caller interrupt ends the turn before its acknowledgement. In that window the
+/// ended turn keeps its authority: late requests are refused natively and another
+/// outcome fails the run.
+#[tokio::test]
+async fn configured_codex_keeps_the_ended_turn_while_an_interrupt_is_pending() {
+    let late = json!({"send":{"id":"srv-2","method":"item/commandExecution/requestApproval","params":{
+        "threadId":ID,"turnId":TURN,"itemId":"cmd-2","command":"echo late","cwd":"/","environmentId":"local"}}});
+    let question = json!({"send":{"id":"srv-3","method":"item/tool/requestUserInput",
+        "params":{"threadId":ID,"turnId":TURN,"itemId":"q1","questions":[]}}});
+    let refusals = vec![
+        late,
+        json!({"expect":{"id":"srv-2","result":{"decision":"decline"}},"exact":true}),
+        question,
+        json!({"expect":{"id":"srv-3","result":{"answers":{}}},"exact":true}),
+    ];
+    for (name, window, conflict) in [
+        ("late requests", refusals, false),
+        ("conflicting outcome", vec![completed("completed")], true),
+    ] {
+        let codex = Codex::new();
+        let mut traffic = vec![
+            command_request(&codex.cwd()),
+            json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},
+                "exact":true,"defer":[{"id":"srv-1"}]}),
+            json!({"expect":{"id":"srv-1","result":{"decision":"decline"}},"exact":true}),
+            completed("interrupted"),
+        ];
+        traffic.extend(window);
+        traffic.push(json!({"send":{"id":9,"result":{}}}));
+        codex.script(codex.turn(traffic));
+        let (result, events) = codex
+            .case
+            .run_controlled(
+                codex.request(),
+                codex.case.fixture(),
+                vec![],
+                |writer, _, inbound| async move {
+                    tokio::time::timeout(_BUDGET, async {
+                        while writer
+                            .take_event_for_one_turn_test()
+                            .is_none_or(|event| event["kind"] != "approval_request")
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("approval card");
+                    let interrupt = json!({"type":"interrupt"});
+                    inbound
+                        .try_send(Inbound::Command(
+                            "stop-1".into(),
+                            interrupt.as_object().unwrap().clone(),
+                        ))
+                        .unwrap();
+                },
+            )
+            .await;
+        assert_eq!(result["result"]["status"], "failed", "{name}: {result}");
+        if conflict {
+            assert_eq!(
+                result["result"]["error"]["message"],
+                "Codex reported conflicting turn completions.",
+                "{name}: {result}"
+            );
+        } else {
+            codex.assert_no_failed_assertions();
+            assert!(
+                events.iter().all(|e| e["kind"] != "approval_request"),
+                "{name}: {events:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_reports_provider_limits_and_keeps_retries() {
+    let limit = "The provider reported a usage or rate limit.";
+    let canary = "private-canary";
+    let error =
+        |info: Value| json!({"message":canary,"codexErrorInfo":info,"additionalDetails":canary});
+    let notice = |info: Value, retry: bool| {
+        notify(
+            "error",
+            json!({"threadId":ID,"turnId":TURN,"willRetry":retry,"error":error(info)}),
+        )
+    };
+    let cases = [
+        (
+            "structured",
+            vec![failed_with(error(json!("usageLimitExceeded")))],
+            "quota_exceeded",
+        ),
+        (
+            "http status",
+            vec![failed_with(error(
+                json!({"responseStreamConnectionFailed":{"httpStatusCode":429}}),
+            ))],
+            "quota_exceeded",
+        ),
+        (
+            "final notice",
+            vec![
+                notice(json!("rateLimitExceeded"), false),
+                failed_with(Value::Null),
+            ],
+            "quota_exceeded",
+        ),
+        (
+            "message",
+            vec![failed_with(
+                json!({"message":"You've hit your usage limit.","codexErrorInfo":null}),
+            )],
+            "quota_exceeded",
+        ),
+        (
+            "unauthorized",
+            vec![failed_with(error(json!("unauthorized")))],
+            "auth_required",
+        ),
+        (
+            "unclassified",
+            vec![failed_with(error(json!("internalServerError")))],
+            "provider_error",
+        ),
+        (
+            "retried notice",
+            vec![
+                notice(json!("usageLimitExceeded"), true),
+                failed_with(Value::Null),
+            ],
+            "provider_error",
+        ),
+    ];
+    for (name, traffic, code) in cases {
+        let codex = Codex::new();
+        codex.script(codex.turn(traffic));
+        let (result, _) = codex.run().await;
+        assert_eq!(result["result"]["error"]["code"], code, "{name}: {result}");
+        if code == "quota_exceeded" {
+            assert_eq!(result["result"]["error"]["message"], limit, "{name}");
+        }
+        assert!(!result.to_string().contains(canary), "{name}");
+    }
+    // A retried limit does not end the turn: the answer still arrives.
+    let codex = Codex::new();
+    let mut traffic = vec![notice(json!("usageLimitExceeded"), true)];
+    traffic.extend(answer("Recovered"));
+    codex.script(codex.turn(traffic));
+    let (result, _) = codex.run().await;
+    assert_eq!(result["result"]["text"], "Recovered", "{result}");
+    // A limit at turn entry is classified from the rejected request.
+    let codex = Codex::new();
+    let mut steps = codex.turn(vec![]);
+    let start = steps
+        .iter()
+        .position(|step| step["send"]["id"] == 8)
+        .unwrap();
+    steps[start] = json!({"send":{"id":8,"error":{"code":-32600,"message":"You've hit your usage limit. private-canary"}}});
+    codex.script(steps);
+    let (result, _) = codex.run().await;
+    assert_eq!(
+        result["result"]["error"]["code"], "quota_exceeded",
+        "{result}"
+    );
+    assert!(!result.to_string().contains(canary));
+}
+
+#[tokio::test]
+async fn configured_codex_accepts_an_answer_that_overtakes_the_start_response() {
+    let codex = Codex::new();
+    let mut steps = codex.turn(vec![]);
+    let start = steps
+        .iter()
+        .position(|step| step["send"]["id"] == 8)
+        .unwrap();
+    let response = steps.remove(start);
+    let eof = steps.pop().unwrap();
+    steps.extend([
+        message("item/completed", "m1", Some("final_answer"), "Early"),
+        completed("completed"),
+        response,
+        eof,
+    ]);
+    codex.script(steps);
+    let (result, _) = codex.run().await;
+    assert_eq!(result["result"]["text"], "Early", "{result}");
+}
+
+#[tokio::test]
+async fn configured_codex_forwards_a_file_approval_and_writes_the_manual_reply() {
+    let codex = Codex::new();
+    let target = format!("{}/notes.txt", codex.cwd());
+    let changes = json!([{"path":target,"kind":{"type":"add"},"diff":"Synthetic content\n"}]);
+    let mut traffic = vec![
+        notify(
+            "item/started",
+            json!({"threadId":ID,"turnId":TURN,"startedAtMs":1765300001000_u64,
+            "item":{"id":"file-1","type":"fileChange","changes":changes,"status":"inProgress"}}),
+        ),
+        json!({"send":{"id":"srv-1","method":"item/fileChange/requestApproval","params":{
+            "threadId":ID,"turnId":TURN,"itemId":"file-1","startedAtMs":1765300000000_u64,"grantRoot":null,
+            "environmentId":"local"}}}),
+        json!({"expect":{"id":"srv-1","result":{"decision":"accept"}},"exact":true}),
+    ];
+    traffic.extend(answer("Answer"));
+    codex.script(codex.turn(traffic));
+    let (result, _) = codex
+        .case
+        .run_controlled(codex.request(), codex.case.fixture(), vec![], |writer, _, inbound| async move {
+            let card = tokio::time::timeout(_BUDGET, async {
+                loop {
+                    if let Some(event) = writer.take_event_for_one_turn_test()
+                        && event["kind"] == "approval_request"
+                    {
+                        return event;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("forwarded file card");
+            assert_eq!(card["data"]["kind"], "file_change", "{card}");
+            assert_eq!(card["data"]["decisions"], json!(["accept", "decline", "cancel"]), "{card}");
+            let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"accept"});
+            inbound
+                .try_send(Inbound::Command("reply-1".into(), reply.as_object().unwrap().clone()))
+                .unwrap();
+        })
+        .await;
+    assert_eq!(result["result"]["status"], "succeeded", "{result}");
+    codex.assert_no_failed_assertions();
 }

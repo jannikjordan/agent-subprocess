@@ -491,15 +491,34 @@ provider startup attestations and stage-C account checks remain pending.
 
 The Codex configured adapter runs through the same fixtures with the scripted
 App Server in `session/one_turn/tests/codex.rs`. Expected argv, RPC requests and
-refusal messages are written as literals. Cases cover screening before any CLI
-invocation, the recheck before the App Server spawn, the version floor and
-`--strict-config` declaration, each startup attestation field (mutated, omitted,
-null or duplicated) with zero turns, account and requirements refusals, the
-experimental API requirement, undecided, untrusted and changed trust, early
-settings drift, the final-item rule (commentary, replays, two unphased answers,
-corrections, other turns and threads), turn outcomes and a missing completion,
-refused questions, permission requests, elicitations and unknown or early
-requests, a forwarded command approval with a manual reply, denial of a pending
-approval at turn end, drift interruption and store release for a following run.
+refusal messages are written as literals. Cases cover:
+
+- screening before any CLI invocation and its recheck before the App Server spawn;
+- the version floor and the `--strict-config` declaration;
+- the `thread/start` reply: 22 attested fields by JSON pointer, each mutated,
+  omitted, duplicated with a decoy a last-key parser would accept, and null where
+  null is not the attested value, plus extra and missing sandbox fields and the
+  `thread/read` fallback, all with zero turns (the adopted thread ID may change);
+- account, requirements and experimental API refusals; undecided, untrusted and
+  changed trust; early settings drift;
+- account changes after the proof (other mode, other plan, sign-out, a completed
+  login) before the prompt, and sign-out during a pending approval, which is
+  denied with no later grant;
+- the final-item rule, turn outcomes, a missing completion and an answer that
+  overtakes the start response;
+- after a successful completion, a conflicting outcome or a changed or new
+  assistant item fails while identical replays pass, both before and after stdin
+  closes; a request after stdin closes fails, and requests while an interrupted
+  turn awaits its acknowledgement are refused natively;
+- refused questions, permission requests, elicitations and unknown or early
+  requests; command and file approvals forwarded with a manual reply; denial of a
+  pending approval at turn end; drift interruption;
+- limits classified from `codexErrorInfo` (named kinds and HTTP 429), a final
+  `error` notification, the message text and a rejected `turn/start`, retried
+  limits that still answer, and private provider text;
+- a nonzero exit, a stalled exit and a lingering descendant after a valid answer,
+  each failing and each followed by a successful run on the same store.
+
+Policy (A2) replies are not exercised through these fixtures.
 `providers/codex_app_server/answer.rs` unit tests cover the delta projection a
 later configured answer-delta activation would use.

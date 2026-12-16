@@ -250,12 +250,28 @@ impl AppServer {
                     .await?;
                 connection.drive(controls, &self.store).await
             };
-            match process::with_session_child(spec, stop, startup, exchange, |next| match next {
-                Next::Close => events.graceful_close_deadline(),
-                Next::Reopen { .. } => None,
-            })
-            .await?
-            {
+            let session =
+                process::with_session_child(spec, stop, startup, exchange, |next| match next {
+                    Next::Close if self.configured => Some(one_turn_close(events)),
+                    Next::Close => events.graceful_close_deadline(),
+                    Next::Reopen { .. } => None,
+                });
+            // A configured answer also needs a zero exit and settled descendants. The
+            // worker already consumed the close, so a failed verdict is reported here.
+            #[cfg(test)]
+            let session = async {
+                if !self.configured {
+                    return session.await;
+                }
+                let (next, verdict) = process::one_turn_exit(stop, session).await?;
+                if let Err(error) = verdict {
+                    events
+                        .send(ProviderEvent::Failed(error.into_failure()))
+                        .await?;
+                }
+                Ok(next)
+            };
+            match session.await? {
                 Next::Close => {
                     events.close_input(|| {}).await?;
                     return Ok(());
@@ -292,6 +308,8 @@ struct Connection<'a> {
     command_scope_visible: bool,
     expired_probe: Option<RequestId>,
     configured: bool,
+    /// The subscription plan this connection proved; later account reports must match it.
+    account_plan: Option<String>,
 }
 
 struct Rename {
@@ -351,6 +369,7 @@ impl<'a> Connection<'a> {
             command_scope_visible: false,
             expired_probe: None,
             configured: server.configured,
+            account_plan: None,
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
@@ -365,7 +384,9 @@ impl<'a> Connection<'a> {
                     None,
                 )
                 .await?;
-            crate::auth::codex_account_plan(account.as_object().ok_or_else(unexpected_response)?)?;
+            connection.account_plan = Some(crate::auth::codex_account_plan(
+                account.as_object().ok_or_else(unexpected_response)?,
+            )?);
         }
         Self::verify_store(
             &connection.home,
@@ -724,7 +745,37 @@ impl<'a> Connection<'a> {
         }
     }
 
+    /// Configured runs keep the account `account/read` proved. Any other account
+    /// report fails closed, through the same path as settings drift.
+    fn observe_account(&self, message: &Message) -> std::result::Result<(), Failure> {
+        let (Some(plan), Message::Notification { method, params }) = (&self.account_plan, message)
+        else {
+            return Ok(());
+        };
+        let params = params.as_ref().unwrap_or(&Value::Null);
+        match method.as_str() {
+            "account/updated"
+                if params["authMode"] == "chatgpt"
+                    && params["planType"]
+                        .as_str()
+                        .is_some_and(|reported| reported.eq_ignore_ascii_case(plan)) =>
+            {
+                Ok(())
+            }
+            "account/updated" if params["authMode"].is_null() => Err(Failure::new(
+                "auth_required",
+                "Codex signed out during this run. Sign in using the provider CLI and retry.",
+            )),
+            "account/updated" | "account/login/completed" => Err(Failure::new(
+                "subscription_required",
+                "Codex reported a different account during this run.",
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn observe_settings(&mut self, message: &Message) -> std::result::Result<(), Failure> {
+        self.observe_account(message)?;
         let expected = self.settings.resume_id.as_deref().unwrap_or(&self.thread);
         if let Message::Notification {
             method,
@@ -760,6 +811,8 @@ impl<'a> Connection<'a> {
         store: &Store,
     ) -> Result<Next> {
         let mut turn: Option<Turn> = None;
+        // A configured turn keeps its authority after it ends, through stdout EOF.
+        let mut ended: Option<Turn> = None;
         let mut closing = false;
         let mut approval_changes = self.events.approval_changes();
         #[cfg(debug_assertions)]
@@ -768,6 +821,23 @@ impl<'a> Connection<'a> {
             if closing {
                 if self.events.close_input(|| {}).await? {
                     self.writer.finish().await.map_err(write_failure)?;
+                    if self.configured {
+                        // The worker already consumed this close, so a late failure is
+                        // reported here and the connection still closes normally.
+                        let until = one_turn_close(self.events);
+                        let late = drain(
+                            &mut self.reader,
+                            &self.thread,
+                            ended.as_mut(),
+                            self.events,
+                            until,
+                        );
+                        if let Err(error) = late.await {
+                            self.events
+                                .send(ProviderEvent::Failed(error.into_failure()))
+                                .await?;
+                        }
+                    }
                     return Ok(Next::Close);
                 }
                 #[cfg(debug_assertions)]
@@ -871,7 +941,7 @@ impl<'a> Connection<'a> {
                     _ => return Err(unexpected_control().into()),
                 },
                 incoming = self.receive("session") => {
-                    self.handle(incoming?, turn.as_mut()).await?;
+                    self.handle(incoming?, turn.as_mut().or(ended.as_mut())).await?;
                 },
             }
             if let Some(active) = turn.as_mut() {
@@ -892,8 +962,18 @@ impl<'a> Connection<'a> {
                     }
                 }
                 if let Some(event) = active.finished() {
-                    turn = None;
+                    let failure = active
+                        .failure
+                        .take()
+                        .filter(|_| active.outcome == Some("failed"));
+                    let done = turn.take();
+                    if self.configured {
+                        ended = done;
+                    }
                     self.events.send(event).await?;
+                    if let Some(failure) = failure {
+                        self.events.send(ProviderEvent::Failed(failure)).await?;
+                    }
                 }
             }
         }
@@ -1072,22 +1152,38 @@ impl<'a> Connection<'a> {
         {
             turn.answer = Some(answer::Answer::new(&self.thread, native, false)?);
         }
+        if self.configured && turn.ended() {
+            return turn.ended_notification(method, &params, self.events).await;
+        }
         if method == "turn/completed" {
             if turn.native.as_deref() != Some(turn_id(&params)?) {
                 return Ok(());
             }
             let outcome = turn_outcome(&params)?;
-            if !turn.ended() {
-                turn.outcome = Some(outcome);
-                self.events.stop_grants(turn.id);
-                if let Some(answer) = turn.answer.as_ref().filter(|_| outcome == "completed") {
-                    answer.complete(turn.id, self.events).await?;
-                }
-            } else if self.configured && turn.outcome != Some(outcome) {
-                // An interrupted turn stays live until acknowledged; its outcome is fixed.
-                return Err(
-                    Failure::protocol("Codex reported conflicting turn completions.").into(),
+            // Interactive turns keep their first outcome while an interrupt is pending.
+            if turn.ended() {
+                return Ok(());
+            }
+            turn.outcome = Some(outcome);
+            self.events.stop_grants(turn.id);
+            if let Some(answer) = turn.answer.as_ref().filter(|_| outcome == "completed") {
+                answer.complete(turn.id, self.events).await?;
+            }
+            // One-turn results carry only failures the adapter reports, so a configured
+            // failed outcome is classified here and reported after the bare outcome.
+            if self.configured && outcome == "failed" {
+                turn.failure = Some(
+                    turn_failure(&params["turn"]["error"])
+                        .or_else(|| turn.failure.take())
+                        .unwrap_or_else(|| {
+                            Failure::new("provider_error", "Codex reported a failed turn.")
+                        }),
                 );
+            }
+        } else if self.configured && method == "error" {
+            // A retried error does not end the turn; a final one explains the failure.
+            if turn.matches(&params) && params["willRetry"] == false {
+                turn.failure = turn_failure(&params["error"]).or(turn.failure.take());
             }
         } else if !self.drifted() && turn.matches(&params) && !turn.ended() {
             if self.settings.mode == PermissionMode::AutoReview
@@ -1103,7 +1199,7 @@ impl<'a> Connection<'a> {
             }
             if let Some(answer) = turn.answer.as_mut()
                 && answer
-                    .notification(turn.id, method, &params, self.events)
+                    .notification(turn.id, method, &params, self.events, false)
                     .await?
             {
                 return Ok(());
@@ -1307,6 +1403,9 @@ struct Turn {
     events: events::TurnEvents,
     reviews: reviews::Reviews,
     answer: Option<answer::Answer>,
+    /// A configured turn's classified failure: from a final `error` notification,
+    /// then from the failed outcome itself.
+    failure: Option<Failure>,
     early: Vec<Message>,
     early_bytes: usize,
 }
@@ -1358,6 +1457,32 @@ impl Turn {
         Ok(())
     }
 
+    /// After a configured turn ends, only identical reports are harmless: another
+    /// outcome, a changed completed item or a new assistant item fails the run.
+    async fn ended_notification(
+        &mut self,
+        method: &str,
+        params: &Value,
+        events: &ProviderEvents,
+    ) -> Result<()> {
+        if method == "turn/completed" {
+            if self.native.as_deref() == Some(turn_id(params)?)
+                && self.outcome != Some(turn_outcome(params)?)
+            {
+                return Err(
+                    Failure::protocol("Codex reported conflicting turn completions.").into(),
+                );
+            }
+        } else if self.matches(params)
+            && let Some(answer) = self.answer.as_mut()
+        {
+            answer
+                .notification(self.id, method, params, events, true)
+                .await?;
+        }
+        Ok(())
+    }
+
     fn finished(&self) -> Option<ProviderEvent> {
         if self.interrupt && !self.interrupt_ack {
             return None;
@@ -1371,6 +1496,78 @@ fn turn_id(value: &Value) -> Result<&str> {
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 128)
         .ok_or_else(|| Failure::protocol("Codex returned an invalid turn ID.").into())
+}
+
+/// Configured runs settle within the one-turn close budget, so the exit and
+/// settlement verdict lands before the session's own drain deadline.
+fn one_turn_close(events: &ProviderEvents) -> Instant {
+    let budget = Instant::now() + process::GRACE;
+    events
+        .graceful_close_deadline()
+        .map_or(budget, |until| until.min(budget))
+}
+
+/// Read stdout after a configured run closed stdin, until EOF or the close budget.
+/// Late reports must agree with the ended turn; a request can no longer be refused.
+async fn drain(
+    reader: &mut rpc::Reader<BufReader<ChildOutput>>,
+    thread: &str,
+    mut ended: Option<&mut Turn>,
+    events: &ProviderEvents,
+    until: Instant,
+) -> Result<()> {
+    loop {
+        let Ok(frame) = timeout_at(until, reader.next()).await else {
+            // Exit and settlement enforcement judges a child that keeps stdout open.
+            return Ok(());
+        };
+        match frame.map_err(|error| exchange_failure("drain", ExchangeError::Read(error)))? {
+            None => return Ok(()),
+            Some(Message::Request { .. }) => {
+                return Err(
+                    Failure::protocol("Codex sent a request after its input closed.").into(),
+                );
+            }
+            Some(Message::Notification {
+                method,
+                params: Some(params),
+            }) if params["threadId"] == thread => {
+                if let Some(turn) = ended.as_deref_mut() {
+                    turn.ended_notification(&method, &params, events).await?;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+/// Classify a native turn error by its structured kind, then by its message.
+/// Only fixed public messages leave; the provider's text stays private.
+fn turn_failure(error: &Value) -> Option<Failure> {
+    let info = &error["codexErrorInfo"];
+    let status = info
+        .as_object()
+        .and_then(|kinds| kinds.values().next())
+        .and_then(|kind| kind["httpStatusCode"].as_u64());
+    let phrase = match (info.as_str(), status) {
+        (
+            Some(
+                "usageLimitExceeded"
+                | "rateLimitExceeded"
+                | "apiKeySpendLimitExceeded"
+                | "projectSpendLimitExceeded"
+                | "organizationSpendLimitExceeded"
+                | "gatewaySpendLimitExceeded",
+            ),
+            _,
+        )
+        | (_, Some(429)) => Some("usage limit"),
+        (Some("unauthorized"), _) | (_, Some(401)) => Some("unauthorized"),
+        _ => None,
+    };
+    phrase
+        .or_else(|| error["message"].as_str())
+        .and_then(super::super::recognized_error)
 }
 
 fn turn_outcome(params: &Value) -> Result<&'static str> {

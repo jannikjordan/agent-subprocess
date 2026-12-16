@@ -711,8 +711,16 @@ tier. The reply must report the canonical cwd and roots, exactly `readOnly` with
 `networkAccess=false`, no permission profile, provider `openai`, no service tier,
 the requested model and effort, well-formed instruction sources, an ephemeral
 thread with a null path and one local environment. Any failure ends the run
-before the prompt. The single turn forwards only command and file approvals with
-turn-only choices; questions, permission requests, elicitations and unknown
-requests are refused natively. The answer is the one final assistant item of the
-acknowledged turn under the same rule as exec, published once after a successful
-`turn/completed`. Native deltas stay off for ordinary configured runs.
+before the prompt. An `account/updated` report other than the proven mode and
+plan, or a completed login, fails the run like settings drift: pending approvals
+are denied and an active turn is interrupted. The single turn forwards only
+command and file approvals with turn-only choices; questions, permission
+requests, elicitations and unknown requests are refused natively. The answer is
+the one final assistant item of the acknowledged turn under the same rule as
+exec, published once after a successful `turn/completed`. The ended turn keeps
+that authority until stdout ends: another outcome or a changed or new assistant
+item fails the run, and a request after stdin closed fails it too. A failed turn
+is classified from `codexErrorInfo`, a final `error` notification (retried ones
+are ignored) or its message, so limits report `quota_exceeded` without provider
+text. The run also needs a zero exit and settled descendants within the one-turn
+close budget. Native deltas stay off for ordinary configured runs.

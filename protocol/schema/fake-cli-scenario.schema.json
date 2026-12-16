@@ -376,6 +376,22 @@
         }
       }
     },
+    "step_spawn": {
+      "description": "Start a grandchild that shares stdout and stderr and runs these steps.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["spawn"],
+      "properties": {
+        "spawn": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["steps"],
+          "properties": {
+            "steps": {"$ref": "#/$defs/steps"}
+          }
+        }
+      }
+    },
     "step_close_stdout": {
       "description": "Close stdout while the process keeps running.",
       "type": "object",
@@ -642,26 +658,7 @@
           }
         },
         {
-          "description": "Start a grandchild that shares stdout and stderr and runs these steps.",
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "spawn"
-          ],
-          "properties": {
-            "spawn": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "steps"
-              ],
-              "properties": {
-                "steps": {
-                  "$ref": "#/$defs/steps"
-                }
-              }
-            }
-          }
+          "$ref": "#/$defs/step_spawn"
         },
         {
           "$ref": "#/$defs/step_exit"
@@ -769,6 +766,9 @@
         },
         {
           "$ref": "#/$defs/step_wait_for_file"
+        },
+        {
+          "$ref": "#/$defs/step_spawn"
         },
         {
           "$ref": "#/$defs/step_exit"

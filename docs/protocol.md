@@ -1100,8 +1100,9 @@ with one engine. Its required `script` consumes stdin frames in wire order:
 with `exact`), and fails the run on anything else except frames a `defer`
 pattern names, which stay queued for later steps (Claude queues a user frame
 sent during a turn). `capture` keeps values by JSON pointer, `send` writes a
-frame, `expect_eof` waits for stdin to close, and `stop_reading` stops
-reading so the writer's pipe fills. Frames may use `$var`, `$concat` and
+frame, `expect_eof` waits for stdin to close, `stop_reading` stops
+reading so the writer's pipe fills, and `spawn` starts a grandchild that
+shares the output pipes, as in run steps. Frames may use `$var`, `$concat` and
 `$template`, the frame shapes recorded from Claude Code 2.1.340 and
 codex-cli 0.175.0 in `core/crates/fake-cli/src/templates.json`, adjusted by
 a JSON merge patch. After the script the fake waits `eof_timeout_ms` for

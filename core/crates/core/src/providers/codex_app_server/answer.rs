@@ -32,6 +32,7 @@ impl Answer {
         method: &str,
         params: &Value,
         events: &ProviderEvents,
+        terminal: bool,
     ) -> Result<bool> {
         match method {
             "item/agentMessage/delta" => {
@@ -53,7 +54,7 @@ impl Answer {
                 Ok(true)
             }
             "item/started" | "item/completed" => {
-                let replay = self.items.observe(method, params, false)?;
+                let replay = self.items.observe(method, params, terminal)?;
                 let assistant = params["item"]["type"] == "agentMessage";
                 if assistant && method == "item/completed" && !replay {
                     self.bytes += params["item"]["text"].as_str().map_or(0, str::len);
@@ -117,7 +118,7 @@ mod tests {
         let mut answer = Answer::new("t", "u", true).unwrap();
         for (method, params) in frames {
             answer
-                .notification(1, &method, &params, &events)
+                .notification(1, &method, &params, &events, false)
                 .await
                 .unwrap();
         }
@@ -196,7 +197,7 @@ mod tests {
         ] {
             assert!(
                 answer
-                    .notification(1, &method, &params, &events)
+                    .notification(1, &method, &params, &events, false)
                     .await
                     .unwrap()
             );
@@ -211,7 +212,7 @@ mod tests {
         let (method, params) = item("item/completed", "tool", "commandExecution", None, "");
         assert!(
             !answer
-                .notification(1, &method, &params, &events)
+                .notification(1, &method, &params, &events, false)
                 .await
                 .unwrap()
         );
@@ -219,21 +220,21 @@ mod tests {
         let (method, first) = item("item/completed", "a", "agentMessage", None, &large);
         assert!(
             answer
-                .notification(1, &method, &first, &events)
+                .notification(1, &method, &first, &events, false)
                 .await
                 .is_ok()
         );
         // An identical replay is not charged twice.
         assert!(
             answer
-                .notification(1, &method, &first, &events)
+                .notification(1, &method, &first, &events, false)
                 .await
                 .is_ok()
         );
         let (method, second) = item("item/completed", "b", "agentMessage", None, &large);
         assert!(
             answer
-                .notification(1, &method, &second, &events)
+                .notification(1, &method, &second, &events, false)
                 .await
                 .is_err()
         );

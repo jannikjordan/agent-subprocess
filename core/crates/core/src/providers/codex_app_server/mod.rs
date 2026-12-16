@@ -331,11 +331,8 @@ impl ThreadSettings {
     /// Fields only a configured start must report: the subscription provider, no
     /// unrequested tier and well-formed instruction sources. Sources stay private.
     fn attest_configured(result: &Value) -> Result<(), AttestationRefusal> {
-        if result["modelProvider"] != "openai"
-            || result["thread"]
-                .get("modelProvider")
-                .is_some_and(|provider| provider != "openai")
-        {
+        // Codex 0.178.0 always serializes both providers.
+        if result["modelProvider"] != "openai" || result["thread"]["modelProvider"] != "openai" {
             return Err(AttestationRefusal::ModelProvider);
         }
         if result.get("serviceTier") != Some(&Value::Null) {
