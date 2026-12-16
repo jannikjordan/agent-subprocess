@@ -30,6 +30,12 @@
     },
     {
       "$ref": "session-event.schema.json"
+    },
+    {
+      "$ref": "event-credit.schema.json"
+    },
+    {
+      "$ref": "commands-done.schema.json"
     }
   ]
 }

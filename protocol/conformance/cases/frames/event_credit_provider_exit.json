@@ -1,0 +1,113 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A negotiated core exhausts credit, preserves snapshots and protected turn completion on provider exit, writes the command barrier, then drains without another stdin frame.",
+  "operation": "frames",
+  "requires": [
+    "x_test_interactive",
+    "x_test_interactive_control",
+    "interactive_event_credit"
+  ],
+  "request": {
+    "hold_reading": true,
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "codex",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask",
+        "event_window": {
+          "frames": 1,
+          "bytes": 33554432
+        }
+      },
+      {
+        "type": "send",
+        "command_id": "work",
+        "text": "Synthetic task."
+      },
+      {
+        "wait_for_file": {
+          "path": "admitted-commands.json"
+        }
+      },
+      {
+        "release_reading": true
+      }
+    ]
+  },
+  "adapter": {
+    "start": [
+      {
+        "report": {}
+      }
+    ],
+    "turns": [
+      [
+        {
+          "snapshots": {
+            "count": 12,
+            "text_bytes": 262144
+          }
+        },
+        {
+          "event": {
+            "kind": "answer_snapshot",
+            "data": {
+              "text": "Final synthetic answer."
+            }
+          }
+        },
+        {
+          "finish": "completed"
+        },
+        {
+          "exit": {}
+        }
+      ]
+    ]
+  },
+  "expect": {
+    "commands": {
+      "work": {
+        "outcome": "accepted"
+      }
+    },
+    "counts": {
+      "answer_snapshot": 13,
+      "turn_finished": 1
+    },
+    "frames": [
+      {
+        "type": "commands_done",
+        "ordinary_count": 1,
+        "close_id": null,
+        "status": "failed",
+        "error_code": "provider_error"
+      },
+      {
+        "kind": "answer_snapshot",
+        "data": {
+          "text": "Final synthetic answer."
+        }
+      },
+      {
+        "kind": "turn_finished",
+        "data": {
+          "outcome": "completed"
+        }
+      }
+    ],
+    "finished": {
+      "type": "finished",
+      "session": {
+        "status": "failed",
+        "error": {
+          "code": "provider_error"
+        }
+      }
+    }
+  }
+}

@@ -76,6 +76,11 @@ ERROR_REASONS_BY_CODE = {
 INVENTORY_PROVIDERS = ("codex", "claude",)
 SESSION_QUEUE_FRAMES = 256
 CONTROL_RESERVE_BYTES = 34603008
+EVENT_WINDOW_FRAMES = 512
+EVENT_WINDOW_BYTES = 34603008
+RECEIPT_BYTES = 2048
+RECEIPT_FRAMES = 16385
+TITLE_PERMITS = 256
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})
 PERSISTENT_SESSION_COMMANDS = ('set_mode', 'set_title')
