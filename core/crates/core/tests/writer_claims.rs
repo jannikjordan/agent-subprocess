@@ -30,7 +30,11 @@ impl Fixture {
 
     fn dir(&self, name: &str) -> PathBuf {
         let path = self.0.path.join(name);
-        fs::create_dir_all(&path).unwrap();
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path).unwrap();
         path
     }
 
@@ -426,29 +430,11 @@ fn a_missing_store_never_creates_a_claim_or_store() {
 fn linux_production_layout_resumes_with_shared_legacy_state() {
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("CLAIM_LAYOUT_CHILD").is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "linux_production_layout_resumes_with_shared_legacy_state",
-                    "--nocapture",
-                ])
-                .env("CLAIM_LAYOUT_CHILD", "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !production_layout_child("linux_production_layout_resumes_with_shared_legacy_state") {
             return;
         }
-        // SAFETY: this test is alone in its subprocess.
-        unsafe { libc::umask(0o002) };
         let fixture = production_fixture();
         let home = fixture.dir("account");
-        chmod(&home, 0o755);
         let local = fixture.dir("account/.local");
         let state = fixture.dir("account/.local/state");
         for path in [&local, &state] {
@@ -517,14 +503,48 @@ fn linux_production_layout_resumes_with_shared_legacy_state() {
 }
 
 #[cfg(target_os = "linux")]
+fn production_layout_child(test_name: &str) -> bool {
+    if std::env::var("CLAIM_LAYOUT_CHILD").as_deref() == Ok(test_name) {
+        // SAFETY: --exact selects only this test in its subprocess.
+        unsafe { libc::umask(0o002) };
+        assert_eq!(mode(&std::env::current_dir().unwrap()), 0o775);
+        assert!(std::env::var_os("HOME").is_none());
+        return true;
+    }
+    let checkout = TempDir::new("writable-checkout");
+    chmod(&checkout.path, 0o775);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env("CLAIM_LAYOUT_CHILD", test_name)
+        .env("AGENT_SUBPROCESS_FAKE_CLI", common::fake_cli())
+        // Reuse the production account-home lookup without a HOME override.
+        .env_remove("HOME")
+        .current_dir(&checkout.path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+#[cfg(target_os = "linux")]
 fn production_fixture() -> Fixture {
     use std::os::unix::fs::DirBuilderExt;
+    assert!(std::env::var_os("HOME").is_none());
     let temporary = TempDir::new("production-claim");
-    // Unlike /tmp, the checkout's ancestry must meet production trust checks.
-    let path = common::canonical(&std::env::current_dir().unwrap())
-        .join(temporary.path.file_name().unwrap());
+    // Shared temporary directories and checkouts need not have safe ancestry.
+    let home = agent_subprocess_core::platform::home_directory().unwrap();
+    let path = home.join(temporary.path.file_name().unwrap());
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-    Fixture(TempDir { path })
+    let fixture = Fixture(TempDir { path });
+    chmod(&fixture.0.path, 0o700);
+    chmod(&fixture.dir("account"), 0o755);
+    assert!(!fixture.0.path.starts_with(std::env::current_dir().unwrap()));
+    fixture
 }
 
 #[cfg(target_os = "linux")]
@@ -567,6 +587,11 @@ fn assert_no_provider_run(fixture: &Fixture, label: &str) {
     ignore = "requires Linux account layout and ownership"
 )]
 fn linux_production_layout_refuses_unsafe_entries_before_launch() {
+    #[cfg(target_os = "linux")]
+    if !production_layout_child("linux_production_layout_refuses_unsafe_entries_before_launch") {
+        return;
+    }
+
     #[cfg(target_os = "linux")]
     for entry in [
         "home",
