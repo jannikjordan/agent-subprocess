@@ -1480,12 +1480,12 @@ either operation. A missing bit gives `core_error` without a request write.
 The bit grants no route eligibility. Qualified policy evidence is keyed by
 operation, provider, OS, mode, retention and policy value in
 `protocol/run-evidence.json`; configured `auto_deny` is enabled for both providers
-on Linux and Windows. macOS awaits a live run; all auto-approve and interactive
+on macOS, Linux and Windows. All auto-approve and interactive
 policy cells remain disabled. See [policy qualification](configured-runs.md#optional-approval-policies).
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
-approval API on Linux and Windows, including native deltas and auto-deny.
-macOS awaits a live run; auto-approve remains disabled for both providers. See
+approval API on macOS, Linux and Windows, including native deltas and auto-deny.
+Auto-approve remains disabled for both providers. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
 
 ## Negotiated interactive event credit

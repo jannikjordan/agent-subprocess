@@ -19,7 +19,7 @@ pub(crate) const POLICY_ELEVATED: &str = "Approval policies require ask, accept_
 pub(crate) const POLICY_UNAVAILABLE: &str = "Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply().";
 pub(crate) const POLICY_VALUES: &[&str] = &["auto_approve", "auto_deny"];
 pub(crate) const POLICY_MODES: &[&str] = &["ask", "accept_edits", "plan"];
-pub(crate) const POLICY_EVIDENCE: &[(&str, &str, &str, &str, &str, &str)] = &[("run", "claude", "linux", "ask", "ephemeral", "auto_deny"), ("run", "claude", "win32", "ask", "ephemeral", "auto_deny"), ("run", "codex", "linux", "ask", "ephemeral", "auto_deny"), ("run", "codex", "win32", "ask", "ephemeral", "auto_deny")];
+pub(crate) const POLICY_EVIDENCE: &[(&str, &str, &str, &str, &str, &str)] = &[("run", "claude", "darwin", "ask", "ephemeral", "auto_deny"), ("run", "claude", "linux", "ask", "ephemeral", "auto_deny"), ("run", "claude", "win32", "ask", "ephemeral", "auto_deny"), ("run", "codex", "darwin", "ask", "ephemeral", "auto_deny"), ("run", "codex", "linux", "ask", "ephemeral", "auto_deny"), ("run", "codex", "win32", "ask", "ephemeral", "auto_deny")];
 pub(super) const PROVIDER_LABELS: &[(&str, &str)] = &[("claude", "Claude"), ("codex", "Codex")];
 pub(super) const OS_LABELS: &[(&str, &str)] = &[("darwin", "macOS"), ("linux", "Linux"), ("win32", "Windows")];
 pub(super) const PERMISSIONS_LABELS: &[(&str, &str)] = &[("prompt_only", "prompt_only"), ("workspace_read", "workspace_read"), ("user_cli", "user_cli")];
@@ -147,6 +147,7 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("answer_deltas", "claude", "darwin", "workspace_read", "ephemeral"),
     ("answer_deltas", "claude", "darwin", "workspace_read", "persistent"),
     ("answer_deltas", "claude", "darwin", "workspace_read", "resume"),
+    ("answer_deltas", "claude", "darwin", "user_cli", "ephemeral"),
     ("answer_deltas", "claude", "linux", "prompt_only", "ephemeral"),
     ("answer_deltas", "claude", "linux", "prompt_only", "persistent"),
     ("answer_deltas", "claude", "linux", "prompt_only", "resume"),
@@ -155,10 +156,13 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("answer_deltas", "claude", "win32", "prompt_only", "persistent"),
     ("answer_deltas", "claude", "win32", "prompt_only", "resume"),
     ("answer_deltas", "claude", "win32", "user_cli", "ephemeral"),
+    ("answer_deltas", "codex", "darwin", "user_cli", "ephemeral"),
     ("answer_deltas", "codex", "linux", "user_cli", "ephemeral"),
     ("answer_deltas", "codex", "win32", "user_cli", "ephemeral"),
+    ("run_user_cli", "claude", "darwin", "user_cli", "ephemeral"),
     ("run_user_cli", "claude", "linux", "user_cli", "ephemeral"),
     ("run_user_cli", "claude", "win32", "user_cli", "ephemeral"),
+    ("run_user_cli", "codex", "darwin", "user_cli", "ephemeral"),
     ("run_user_cli", "codex", "linux", "user_cli", "ephemeral"),
     ("run_user_cli", "codex", "win32", "user_cli", "ephemeral"),
 ];

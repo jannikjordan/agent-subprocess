@@ -90,7 +90,7 @@ class ConfiguredPolicyTest(unittest.TestCase):
                          {(p, o, c) for p in ('claude', 'codex') for o in ('darwin', 'linux', 'win32')
                           for c in ('auto_approve', 'auto_deny')})
         for row in rows:
-            enabled = row['os'] != 'darwin' and row['policy'] == 'auto_deny'
+            enabled = row['policy'] == 'auto_deny'
             self.assertEqual((row['status'], row['enabled']), ('PASS', True) if enabled else ('PROVISIONAL', False))
             if row['policy'] == 'auto_approve':
                 self.assertIn('#173' if row['provider'] == 'codex' else '#174', row['receipt'])

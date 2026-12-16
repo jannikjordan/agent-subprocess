@@ -364,8 +364,7 @@ Without the variable, the test tries `/tmp` and skips if it is not OverlayFS.
 ## Answer deltas
 
 Configured Claude and Codex native deltas are implemented through the shared
-one-turn driver. Their Linux and Windows rows are live-qualified and enabled;
-macOS rows remain PROVISIONAL and disabled pending a live run.
+one-turn driver. Their macOS, Linux and Windows rows are live-qualified and enabled.
 They require separate timing and gate C qualification in addition to the ordinary
 configured route. No new permission mode or isolation claim is introduced.
 See [configured runs](configured-runs.md#native-delta-qualification).
@@ -686,8 +685,8 @@ Older cores keep ordinary inventory and static checks. Unknown optional facts
 are ignored; malformed known facts fail decoding.
 
 Configured one-shot runs (`operation="run", permissions="user_cli"`), native deltas
-and `auto_deny` are enabled for both providers on Linux and Windows. macOS awaits
-a live run. `auto_approve` remains disabled for both providers, and interactive
+and `auto_deny` are enabled for both providers on macOS, Linux and Windows.
+`auto_approve` remains disabled for both providers, and interactive
 policy cells remain disabled. See [policy qualification and reasons](configured-runs.md#optional-approval-policies).
 The `approval_policy` hello bit declares vocabulary only.
 A cell needs its own operation, provider, OS, mode, retention and policy receipt;
@@ -705,7 +704,7 @@ for each provider.
 
 ### Private Claude configured adapter
 
-Configured one-shot runs are enabled on Linux and Windows. The private adapter tests
+Configured one-shot runs are enabled on macOS, Linux and Windows. The private adapter tests
 use auth status for subscription and first-party account checks, followed by a
 correlated initialize response before sending the prompt. Claude emits
 `system/init` after the first user frame. The core withholds answer deltas,
@@ -772,8 +771,8 @@ text. The run also needs a zero exit and settled descendants within the one-turn
 close budget. Native deltas stay off for ordinary configured runs.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
-approval API on Linux and Windows, including native deltas and auto-deny.
-macOS awaits a live run; auto-approve remains disabled for both providers. See
+approval API on macOS, Linux and Windows, including native deltas and auto-deny.
+Auto-approve remains disabled for both providers. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
 
 ### Configured preference screening

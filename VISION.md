@@ -135,7 +135,7 @@ belong to the consuming orchestrator.
    on [verified routes](docs/providers.md#structured-output). Claude task
    reports do not work and remain refused on every route (#142). Clean Codex
    deltas remain deferred. Configured ordinary runs, deltas and auto-deny are
-   enabled for both providers on Linux and Windows. macOS awaits a live run;
+   enabled for both providers on macOS, Linux and Windows;
    auto-approve remains disabled. Persistent Claude terminal
    handoff passed in both directions with a pre-trusted workspace:
    [evidence](docs/verification.md#claude-code-terminal-handoff).

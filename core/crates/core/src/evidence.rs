@@ -278,7 +278,7 @@ mod tests {
     fn configured_live_evidence_matches_qualified_platforms() {
         for provider in Provider::ALL {
             for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
-                let enabled = platform != Platform::Darwin;
+                let enabled = true;
                 assert_eq!(configured(provider, platform), enabled);
                 assert_eq!(configured_deltas(provider, platform), enabled);
                 for policy in ["auto_deny", "auto_approve"] {

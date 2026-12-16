@@ -3,10 +3,18 @@
 The library implements configured runs for Claude and Codex through the same
 `Client.start()` and `Client.run()` entry points as clean runs. Live-qualified
 ordinary runs, native deltas and `auto_deny` are enabled for Claude and Codex on
-Linux and Windows. macOS (`darwin`) remains PROVISIONAL and disabled pending a
-live run. A wire feature advertises implemented vocabulary, not permission
+macOS, Linux and Windows. A wire feature advertises implemented vocabulary,
+not permission
 to launch an unqualified route. Check the returned provider's
 `feature_status(operation="run", permissions="user_cli")` before offering it.
+
+The enabled cells cover ordinary ephemeral configured runs, native answer deltas
+and `auto_deny`:
+
+| Provider | macOS (`darwin`) | Linux | Windows (`win32`) | `auto_approve` |
+| --- | --- | --- | --- | --- |
+| Claude | Enabled | Enabled | Enabled | Disabled ([#174](https://github.com/jannikjordan/agent-subprocess/issues/174)) |
+| Codex | Enabled | Enabled | Enabled | Disabled ([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)) |
 
 Request `permissions="user_cli"`, `workspace_trusted=True` and
 `session="ephemeral"` only after acknowledging the workspace and its CLI setup.
@@ -21,7 +29,13 @@ Ordinary snapshots and explicit native answer deltas have independent
 qualification. Set `answer_deltas=True` only when the configured delta cell for
 that provider and OS is verified. Persistent runs, resume, output schemas and
 reports are refused before provider launch. Only the separately qualified
-`auto_deny` policy is enabled on Linux and Windows. No request is replayed using a weaker profile or a different provider.
+`auto_deny` policy is enabled on macOS, Linux and Windows. No request is replayed
+using a weaker profile or a different provider.
+
+Codex configured runs require a workspace the CLI already trusts.
+`workspace_trusted=True` acknowledges the workspace in the application; it does
+not establish native CLI trust. The library writes no trust entry. Review trust
+in Codex before starting the run. [Issue #175](https://github.com/jannikjordan/agent-subprocess/issues/175).
 
 ## Manual approvals
 
@@ -68,10 +82,8 @@ a configured failure never borrows a chat candidate's evidence.
 `protocol/run-evidence.json` holds the qualification cells. Enabling one requires
 both `status="PASS"` and `enabled=true`, followed by regenerating protocol tables.
 A configured `answer_deltas` row also requires an enabled `run_user_cli` row for
-the same provider and OS. The four Linux and Windows configured delta cells passed
-native timing and gate C checks; both macOS delta cells remain PROVISIONAL and
-disabled. An ordinary
-snapshot qualification does not qualify deltas.
+the same provider and OS. All six configured delta cells passed native timing
+and gate C checks. An ordinary snapshot qualification does not qualify deltas.
 Synthetic evidence in tests does not qualify a real account or host. See
 [provider verification](providers.md) and [the session contract](session-contract.md).
 
@@ -187,15 +199,14 @@ cards. The default approval bound is 30 seconds, capped by the run deadline;
 an explicit approval bound is also capped by that deadline. No reply means deny.
 
 Policy qualification is separate from the manual route. Both providers enable
-`auto_deny` on Linux and Windows. macOS manual, delta and policy cells await a
-live run. The tested CLIs were Claude Code 2.1.348 and codex-cli 0.178.0 on
-2026-12-16. `protocol/run-evidence.json` is the qualification source.
+`auto_deny` on macOS, Linux and Windows. The tested CLIs were Claude Code 2.1.348
+and codex-cli 0.178.0 on 2026-12-16. `protocol/run-evidence.json` is the qualification source.
 
 `auto_approve` ships disabled on every OS for both providers:
 
-- Codex native patch requests carry no environment, and shell requests carry
-  policy amendment proposals. They fail the automatic scope check, so a positive
-  grant was not qualified. [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173).
+- Codex: observed, never granted. Patch requests carry no environment
+  ([source](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server/src/bespoke_event_handling.rs#L654-L669));
+  the shell trigger is unconfirmed. [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173).
 - Claude approval requests carry no network marker. Network tools were granted
   during qualification, so the promised network refusal was not established.
   [Issue #174](https://github.com/jannikjordan/agent-subprocess/issues/174).
@@ -213,7 +224,7 @@ request = RunRequest(
 )
 ```
 
-This example is accepted on qualified Linux and Windows workers. A disabled
+This example is accepted on qualified macOS, Linux and Windows workers. A disabled
 policy cell raises `RunSettingError` (`unsupported_setting`) before transport allocation.
 The refusal says to omit `approval_policy` and handle approvals with `events()`
 and `reply()`. The manual route still needs its own qualification. A worker

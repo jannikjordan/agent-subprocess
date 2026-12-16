@@ -34,7 +34,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
         rows = json.loads((root / 'protocol/run-evidence.json').read_text())['configured_routes']
         self.assertEqual(len(rows), 12)
         for row in rows:
-            enabled = row['os'] in ('linux', 'win32')
+            enabled = True
             self.assertEqual((row['status'], row['enabled']), ('PASS', True) if enabled else ('PROVISIONAL', False))
             key = tuple(row[k] for k in ('feature', 'provider', 'os', 'permissions', 'retention'))
             self.assertEqual(key in _protocol_tables.RUN_EVIDENCE, enabled)
@@ -43,7 +43,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
                 for provider in ('claude', 'codex'):
                     for settings in ({}, dict(answer_deltas=True), dict(approval_policy='auto_deny'), dict(approval_policy='auto_approve')):
                         request = self.request(provider, **settings)
-                        enabled = system != 'darwin' and settings.get('approval_policy') != 'auto_approve'
+                        enabled = settings.get('approval_policy') != 'auto_approve'
                         if enabled:
                             _run_rules.preflight(request)
                         else:

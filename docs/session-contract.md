@@ -98,7 +98,7 @@ switches. On an unqualified host its remedy names the required
 `run_user_cli_answer_deltas` build and workspace consent parameters. On a host
 with verified configured deltas the remedy keeps the consent parameters and
 omits that build prerequisite. Configured ordinary text and native deltas have
-separate qualification cells; Linux and Windows are enabled, while macOS awaits a live run. Do not retry with those parameters automatically.
+separate qualification cells, enabled on macOS, Linux and Windows. Do not retry with those parameters automatically.
 [Provider evidence](providers.md#answer-deltas)
 
 `False` preserves default streaming and is omitted on the wire. Claude
@@ -309,9 +309,10 @@ with `unsupported_setting`.
 
 Both request types accept keyword-only `approval_policy=None`, `"auto_approve"`
 or `"auto_deny"`. Omission preserves manual chat behavior. Configured ephemeral
-runs enable `auto_deny` for Claude and Codex on Linux and Windows. macOS awaits a
-live run. Interactive policy cells remain disabled. `auto_approve` is disabled on
-every OS: Codex requests have unverified environment/amendment scope
+runs enable `auto_deny` for Claude and Codex on macOS, Linux and Windows.
+Interactive policy cells remain disabled. `auto_approve` is disabled on
+every OS: Codex auto-grants were never observed; patch requests omit environment,
+while the shell trigger remains unconfirmed
 ([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)); Claude requests
 lack the network marker needed to refuse network tools
 ([#174](https://github.com/jannikjordan/agent-subprocess/issues/174)).
@@ -695,11 +696,11 @@ Raw observations can contain prompts, paths or account information. Keep raw
 stderr and provider event payloads out of default diagnostics. Use synthetic
 fixtures for parser examples and tests.
 
-Configured one-shot runs are enabled on Linux and Windows. Their private
+Configured one-shot runs are enabled on macOS, Linux and Windows. Their private
 [screening fixtures](configuration-screening.md) do not change clean or
 interactive request validation, launch behavior or error handling.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
-approval API on Linux and Windows, including native deltas and auto-deny.
-macOS awaits a live run; auto-approve remains disabled for both providers. See
+approval API on macOS, Linux and Windows, including native deltas and auto-deny.
+Auto-approve remains disabled for both providers. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

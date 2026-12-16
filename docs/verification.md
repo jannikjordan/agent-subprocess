@@ -485,9 +485,9 @@ The fixture injects trusted roots and a scripted adapter through task-local
 Rust state. It has no wire switch or environment activation. The existing
 protocol tests cover the 8 MiB inbound and 32 MiB outbound frame limits. Shared
 session tests cover approval receipt ordering, expiry, stale grants and blocked
-writes. Provider adapters must repeat their own startup and control scripts
-before qualification. Full stage-B checks through a long-lived Python client,
-provider startup attestations and stage-C account checks remain pending.
+writes. Provider-specific startup and control checks complement these lifecycle
+fixtures. The fixtures do not establish real-account behavior; live qualification
+is recorded below.
 
 ### Private Claude configured adapter checks
 
@@ -505,8 +505,8 @@ one terminal result through the existing U1 harness. A fixture-local claim
 namespace keeps these checks independent of the worker account's claim store.
 
 Configured ordinary, delta and auto-deny routes for both providers passed live
-gate C on Linux and Windows on 2026-12-16 (Claude Code 2.1.348, codex-cli 0.178.0).
-macOS awaits a live run. Auto-approve remains disabled; see
+gate C on macOS, Linux and Windows on 2026-12-16 (Claude Code 2.1.348, codex-cli 0.178.0).
+Auto-approve remains disabled; see
 [policy qualification](configured-runs.md#optional-approval-policies). The managed-source
 limitations are recorded in [the provider guide](providers.md#private-claude-configured-adapter).
 
@@ -550,6 +550,6 @@ Policy (A2) replies are not exercised through these fixtures.
 later configured answer-delta activation would use.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
-approval API on Linux and Windows, including native deltas and auto-deny.
-macOS awaits a live run; auto-approve remains disabled for both providers. See
+approval API on macOS, Linux and Windows, including native deltas and auto-deny.
+Auto-approve remains disabled for both providers. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

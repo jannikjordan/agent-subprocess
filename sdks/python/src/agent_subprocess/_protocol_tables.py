@@ -87,7 +87,7 @@ DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("appro
 PERSISTENT_SESSION_COMMANDS = ('set_mode', 'set_title')
 DISCOVERY_FEATURES = ('text', 'workspace_read', 'user_cli', 'output_schema', 'reports', 'answer_deltas', 'persistent', 'resume', 'approval_forwarding', 'timeout', 'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan', 'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage')
 APPROVAL_POLICY = {'values': ['auto_approve', 'auto_deny'], 'modes': ['ask', 'accept_edits', 'plan'], 'invalid': 'Invalid approval_policy. Expected auto_approve or auto_deny.', 'elevated': 'Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.', 'unavailable': 'Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply().'}
-POLICY_EVIDENCE = (('run', 'claude', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'win32', 'ask', 'ephemeral', 'auto_deny'))
+POLICY_EVIDENCE = (('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'win32', 'ask', 'ephemeral', 'auto_deny'))
 # Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).
 RUN_LABELS = {'provider': {'claude': 'Claude', 'codex': 'Codex'}, 'os': {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}, 'permissions': {'prompt_only': 'prompt_only', 'workspace_read': 'workspace_read', 'user_cli': 'user_cli'}, 'retention': {'ephemeral': 'fresh ephemeral', 'persistent': 'fresh persistent', 'resume': 'persistent resume'}}
 RUN_SELECTOR_DOMAINS = {'permissions': 'prompt_only, workspace_read or user_cli', 'session': 'ephemeral or persistent', 'resume_session_id': 'a lowercase UUID', 'answer_deltas': 'a boolean'}
@@ -119,6 +119,7 @@ RUN_EVIDENCE = frozenset({
     ('answer_deltas', 'claude', 'darwin', 'workspace_read', 'ephemeral'),
     ('answer_deltas', 'claude', 'darwin', 'workspace_read', 'persistent'),
     ('answer_deltas', 'claude', 'darwin', 'workspace_read', 'resume'),
+    ('answer_deltas', 'claude', 'darwin', 'user_cli', 'ephemeral'),
     ('answer_deltas', 'claude', 'linux', 'prompt_only', 'ephemeral'),
     ('answer_deltas', 'claude', 'linux', 'prompt_only', 'persistent'),
     ('answer_deltas', 'claude', 'linux', 'prompt_only', 'resume'),
@@ -127,10 +128,13 @@ RUN_EVIDENCE = frozenset({
     ('answer_deltas', 'claude', 'win32', 'prompt_only', 'persistent'),
     ('answer_deltas', 'claude', 'win32', 'prompt_only', 'resume'),
     ('answer_deltas', 'claude', 'win32', 'user_cli', 'ephemeral'),
+    ('answer_deltas', 'codex', 'darwin', 'user_cli', 'ephemeral'),
     ('answer_deltas', 'codex', 'linux', 'user_cli', 'ephemeral'),
     ('answer_deltas', 'codex', 'win32', 'user_cli', 'ephemeral'),
+    ('run_user_cli', 'claude', 'darwin', 'user_cli', 'ephemeral'),
     ('run_user_cli', 'claude', 'linux', 'user_cli', 'ephemeral'),
     ('run_user_cli', 'claude', 'win32', 'user_cli', 'ephemeral'),
+    ('run_user_cli', 'codex', 'darwin', 'user_cli', 'ephemeral'),
     ('run_user_cli', 'codex', 'linux', 'user_cli', 'ephemeral'),
     ('run_user_cli', 'codex', 'win32', 'user_cli', 'ephemeral'),
 })

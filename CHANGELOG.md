@@ -32,26 +32,26 @@
 ### Added
 
 - Enable live-qualified configured ordinary runs, native deltas and `auto_deny`
-  for Claude Code 2.1.348 and codex-cli 0.178.0 on Linux and Windows. macOS
-  awaits a live run. Keep `auto_approve` disabled: Codex environment/amendment
-  scope is unqualified (#173), and Claude network tools were granted (#174).
+  for Claude Code 2.1.348 and codex-cli 0.178.0 on macOS, Linux and Windows.
+  Keep `auto_approve` disabled: Codex auto-grants were not qualified (#173),
+  and Claude network tools were granted (#174).
 
 - Connect configured run approval policies to the shared evaluator, native scope
   checks and receipt dispatcher for both providers. Configured auto-deny is enabled
-  on Linux and Windows; other policy cells remain provisional and disabled.
+  on macOS, Linux and Windows; other policy cells remain provisional and disabled.
   Validate approval bounds and preserve manual-route and mixed-version checks when a policy is selected.
 
 - Implement opt-in native answer deltas for configured Claude and Codex runs,
   with independent provider/OS qualification, both required hello bits, bounded
-  event credit and snapshot-based final results. Linux and Windows delta cells
-  are live-qualified; macOS remains PROVISIONAL and disabled. Ordinary
+  event credit and snapshot-based final results. All six configured delta cells
+  are live-qualified. Ordinary
   configured snapshot eligibility remains independent.
 
 - Add the `run_user_cli` wire capability, keyword-only `workspace_trusted`
   acknowledgement, configured discovery and `Session.reply()` using the shared
   manual receipt dispatcher. Claude and Codex reuse their configured adapters.
-  Linux and Windows ordinary, delta and auto-deny cells are live-qualified;
-  macOS awaits a live run. Clean runs remain the default.
+  macOS, Linux and Windows ordinary, delta and auto-deny cells are live-qualified.
+  Clean runs remain the default.
 
 - Add keyword-only `approval_policy` to both requests and
   `approval_timeout_seconds` to run requests. The policy vocabulary is negotiated
@@ -81,8 +81,8 @@
   candidate and worker capabilities, with version remedies and deferred
   launch checks. Chat queries default to persistent sessions and exclude
   mode/title changes for ephemeral sessions. Calls without `operation` keep the static S/T/D behavior.
-  Configured one-shot runs and auto-deny are enabled on Linux and Windows;
-  macOS awaits a live run, and auto-approve remains disabled.
+  Configured one-shot runs and auto-deny are enabled on macOS, Linux and Windows;
+  auto-approve remains disabled.
 
 ### Fixed
 

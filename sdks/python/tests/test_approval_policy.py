@@ -93,9 +93,16 @@ class PolicyTest(unittest.TestCase):
                                 workspace_trusted=profile == "user_cli",
                                 approval_policy=status.name, output_schema={} if "output_schema" in selected else None,
                                 answer_deltas="answer_deltas" in selected)
-                            with self.assertRaises(RunSettingError) as caught:
+                            try:
                                 _run_rules.preflight(request)
-                            self.assertEqual((status.code, status.message), (caught.exception.code, caught.exception.message))
+                            except RunSettingError as error:
+                                self.assertEqual((status.code, status.message), (error.code, error.message))
+                            else:
+                                # Preflight passes, but this unprobed ProviderInfo
+                                # has no hello proving the core's policy support.
+                                self.assertFalse(status.available)
+                                self.assertEqual((status.code, status.message), (
+                                    "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."))
 
     def test_run_bound_rejects_nonfinite_boolean_and_oversized_values(self):
         for value in (False, 0, -1, float("nan"), float("inf"), 10 ** 400):
