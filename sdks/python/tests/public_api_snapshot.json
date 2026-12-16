@@ -497,7 +497,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -580,6 +580,20 @@
             "name": "answer_deltas",
             "type": "bool",
             "default": "False",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "approval_policy",
+            "type": "Literal['auto_approve', 'auto_deny'] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "approval_timeout_seconds",
+            "type": "float | None",
+            "default": "None",
             "default_factory": false,
             "repr": true
           }
@@ -1582,7 +1596,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool, permissions: Literal['user_cli'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent') -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool, permissions: Literal['user_cli'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -1700,6 +1714,13 @@
             "name": "session",
             "type": "Literal['ephemeral', 'persistent']",
             "default": "'persistent'",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "approval_policy",
+            "type": "Literal['auto_approve', 'auto_deny'] | None",
+            "default": "None",
             "default_factory": false,
             "repr": true
           }

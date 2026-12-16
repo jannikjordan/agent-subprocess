@@ -60,6 +60,17 @@ fn schemas_are_valid_2020_12() {
 }
 
 #[test]
+fn case_features_match_the_hello_manifest() {
+    let root = repository();
+    let manifest = read_json(&root.join("protocol/conformance/core-features.json"));
+    let schema = read_json(&root.join("protocol/schema/conformance-case.schema.json"));
+    assert_eq!(
+        schema["$defs"]["feature"]["enum"], manifest["debug"],
+        "Run python scripts/gen_protocol_tables.py write after changing hello features"
+    );
+}
+
+#[test]
 fn conformance_cases_match_the_schema() {
     let registry = registry();
     let validator = validator(&registry, "conformance-case.schema.json");

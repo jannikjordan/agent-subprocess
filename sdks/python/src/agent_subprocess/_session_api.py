@@ -133,6 +133,13 @@ class AssistantSession:
     def __init__(
         self, core: CoreLocation, request: SessionRequest, executable: tuple[str, ...] | None,
     ):
+        from ._approval_policy import check
+        failed = check(request.approval_policy, operation="interactive", provider=request.provider,
+                       mode=request.approval_mode, retention="resume" if request.resume_session_id else request.session)
+        if failed:
+            raise SessionError(SessionFailure(*failed))
+        self._policy = request.approval_policy
+        self._policy_tasks: set[asyncio.Task] = set()
         self._ref = uuid4().hex
         self._provider = request.provider
         self._features: tuple[str, ...] = ()
@@ -145,7 +152,7 @@ class AssistantSession:
         self._transport = CoreTransport(
             core, SessionOperation(self._ref, request, executable), lambda frame: None,
             on_settled=self._settle, session_sink=self._on_frame,
-            session_can_read=lambda: self._queue.can_read(awaiting_result=bool(self._receipts) or bool(self._approvals)),
+            session_can_read=lambda: self._queue.can_read(awaiting_result=self._policy is not None or bool(self._receipts) or bool(self._approvals)),
         )
         self._receipts = _ReceiptDispatcher(self._transport)
 
@@ -188,6 +195,8 @@ class AssistantSession:
         answers: Mapping[str, str] | None = None, next_mode: str | None = None,
     ) -> CommandResult:
         """Reply to the core-issued ID of a pending human approval."""
+        if self._policy is not None:
+            raise SessionError(SessionFailure("invalid_request", "Manual replies are unavailable while approval_policy is active."))
         return await self._command("approval_reply", request_id=request_id, decision=decision, **{
             key: value for key, value in {
                 "message": message,
@@ -296,6 +305,12 @@ class AssistantSession:
             self._approvals.add(frame["data"]["request_id"])
             if len(self._approvals) > SESSION_QUEUE_FRAMES:
                 raise WireError("consumer_stalled", "The session approval reserve is exhausted.")
+            if self._policy is not None:
+                if len(self._policy_tasks) >= SESSION_QUEUE_FRAMES:
+                    raise WireError("consumer_stalled", "The session policy reserve is exhausted.")
+                task = asyncio.create_task(self._apply_policy(frame["data"]))
+                self._policy_tasks.add(task)
+                task.add_done_callback(self._policy_tasks.discard)
         elif kind == "approval_resolved":
             self._approvals.discard(frame["data"]["request_id"])
         settled = kind == "command_result"
@@ -308,7 +323,7 @@ class AssistantSession:
             if self._transport.session_cancelled or self._receipts.stopped:
                 self._queue.begin_cancel()
             if self._queue.offer(
-                frame, size, awaiting_result=bool(self._receipts) or bool(self._approvals),
+                frame, size, awaiting_result=self._policy is not None or bool(self._receipts) or bool(self._approvals),
                 settled_result=settled or kind == "approval_resolved",
             ):
                 self._available.set()
@@ -321,8 +336,24 @@ class AssistantSession:
             self._fail_pending(SessionFailure(error.code, error.message))
             raise
 
+    async def _apply_policy(self, data: dict) -> None:
+        from ._approval_policy import decision
+        choice = decision(self._policy, data)
+        try:
+            if choice is not None:
+                result = await self._command("approval_reply", request_id=data["request_id"], decision=choice)
+                if result.outcome != "rejected":
+                    return
+            result = await self.interrupt()
+            if result.outcome == "rejected":
+                self._transport.cancel()
+        except SessionError:
+            self._transport.cancel()
+
     def _fail_pending(self, failure: SessionFailure) -> None:
         self._receipts.finish(failure)
+        for task in self._policy_tasks:
+            task.cancel()
 
     def _settle(self, finished: Finished) -> None:
         result = finished.result

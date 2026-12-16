@@ -680,7 +680,11 @@ are ignored; malformed known facts fail decoding.
 
 Configured one-shot runs (`operation="run", permissions="user_cli"`) and
 `auto_approve` / `auto_deny` policies remain unavailable. No configured run,
-policy request field or new hello bit is enabled by these inventory names.
+policy qualification is implied by these inventory names. The `approval_policy`
+hello bit declares policy vocabulary only. Policy fields exist on both Python
+requests, but every policy cell is currently unqualified and refused before launch.
+A cell needs its own operation, provider, OS, mode, retention and policy receipt;
+chat evidence cannot qualify a run. Run policies also need a configured manual route.
 
 The private [ordinary-source screening fixtures](configuration-screening.md)
 cover Claude settings. They do not qualify or enable configured runs.

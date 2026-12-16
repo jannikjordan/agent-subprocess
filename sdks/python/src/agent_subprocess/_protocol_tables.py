@@ -80,6 +80,8 @@ CONTROL_RESERVE_BYTES = 34603008
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})
 PERSISTENT_SESSION_COMMANDS = ('set_mode', 'set_title')
 DISCOVERY_FEATURES = ('text', 'workspace_read', 'user_cli', 'output_schema', 'reports', 'answer_deltas', 'persistent', 'resume', 'approval_forwarding', 'timeout', 'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan', 'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage')
+APPROVAL_POLICY = {'values': ['auto_approve', 'auto_deny'], 'modes': ['ask', 'accept_edits', 'plan'], 'invalid': 'Invalid approval_policy. Expected auto_approve or auto_deny.', 'elevated': 'Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.', 'unavailable': 'Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply().'}
+POLICY_EVIDENCE = ()
 # Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).
 RUN_LABELS = {'provider': {'claude': 'Claude', 'codex': 'Codex'}, 'os': {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}, 'permissions': {'prompt_only': 'prompt_only', 'workspace_read': 'workspace_read'}, 'retention': {'ephemeral': 'fresh ephemeral', 'persistent': 'fresh persistent', 'resume': 'persistent resume'}}
 RUN_SELECTOR_DOMAINS = {'permissions': 'prompt_only or workspace_read', 'session': 'ephemeral or persistent', 'resume_session_id': 'a lowercase UUID', 'answer_deltas': 'a boolean'}
