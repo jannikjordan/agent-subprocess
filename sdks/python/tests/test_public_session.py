@@ -886,3 +886,58 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
                 for call in calls:
                     call.cancel()
                 await asyncio.gather(*calls, return_exceptions=True)
+
+
+    async def test_lossless_backlog_before_reply_receipt_fails_bounded_without_grant(self):
+        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=1)))
+        self.enterContext(patch.object(
+            _session_api, "CoreTransport", partial(_core.CoreTransport, watchdog_seconds=1.0),
+        ))
+        script = Script()
+        script.steps.append(_READ)
+        script.event("approval_request", "t1", request_id="manual", kind="command",
+                     decisions=["accept", "decline"], preview_complete=True,
+                     action={"command": "synthetic", "cwd": "/synthetic"})
+        script.steps.extend([_READ, _READ])
+        for i in range(3):
+            script.event("answer_snapshot", "t1", text=f"lossless message {i}")
+        script.result("reply")
+        script.result("interrupt")
+        script.event("approval_resolved", "t1", request_id="manual", reason="answered", decision="decline")
+        script.finish()
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "reply", "interrupt")
+            calls = []
+            completions = [0, 0]
+            events = []
+            try:
+                async for event in session.events():
+                    events.append(event)
+                    if event.kind == "approval_request":
+                        calls = [asyncio.create_task(session.reply(event.request_id, "decline")),
+                                 asyncio.create_task(session.interrupt())]
+                        for i, call in enumerate(calls):
+                            def completed(task, index=i):
+                                completions[index] += 1
+                            call.add_done_callback(completed)
+                        # Deliberately pause consumption before three lossless messages.
+                        with self.assertRaises(SessionError) as error:
+                            await calls[0]
+                        self.assertEqual(error.exception.code, "consumer_stalled")
+                results = await asyncio.gather(*calls, return_exceptions=True)
+                self.assertTrue(all(isinstance(result, SessionError) and result.code == "consumer_stalled"
+                                    for result in results))
+                self.assertEqual(completions, [1, 1])
+                self.assertEqual(events[-1].result.error.code, "consumer_stalled")
+                self.assertFalse(any(event.kind == "command_result" for event in events))
+                writes = await self.writes(session)
+                self.assertEqual([frame["type"] for frame in writes], [
+                    "open_session", "approval_reply", "interrupt",
+                ])
+                self.assertEqual([frame["decision"] for frame in writes if frame["type"] == "approval_reply"],
+                                 ["decline"])
+                self.assertIsNotNone(session._transport._facts.exited_at)
+            finally:
+                for call in calls:
+                    call.cancel()
+                await asyncio.gather(*calls, return_exceptions=True)
