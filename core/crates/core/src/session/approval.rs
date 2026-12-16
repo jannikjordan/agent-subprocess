@@ -39,7 +39,6 @@ pub(crate) struct Reply {
 pub(crate) struct Dispatch {
     pub reply: Reply,
     pub reason: &'static str,
-    pub refusal: &'static str,
     pub deadline: Option<tokio::time::Instant>,
 }
 
@@ -289,71 +288,120 @@ pub(super) fn rejected(reason: &'static str) -> Failure {
 
 impl Pending {
     pub fn validate_reply(&self, frame: &Map<String, Value>) -> Result<Reply> {
-        let preview = &self.request.preview;
-        let decision = identifier(frame.get("decision").ok_or_else(invalid)?)?;
-        if !policy(&preview["kind"]).1.contains(&decision) {
-            return Err(rejected("wrong_kind"));
+        validate_reply(&self.request.key, &self.request.preview, frame)
+    }
+}
+
+/// The immutable decision scope retained until a native write settles.
+pub(crate) struct Live {
+    pub key: Key,
+    preview: Value,
+}
+
+impl Live {
+    /// Capture the native scope before a reply enters the control queue.
+    pub fn new(request: &Request) -> Self {
+        let mut copy = Request {
+            key: request.key.clone(),
+            preview: request.preview.clone(),
+            credit: None,
+        };
+        if copy.normalize().is_err() {
+            copy.discard_action();
         }
-        if !preview["decisions"]
-            .as_array()
-            .is_some_and(|values| values.iter().any(|value| value == decision))
+        Self {
+            key: copy.key,
+            preview: copy.preview,
+        }
+    }
+
+    /// Choose the adapter's native denial independently of offered grants.
+    pub fn refusal(&self) -> &'static str {
+        policy(&self.preview["kind"]).0
+    }
+
+    /// Apply the same decision validation at submission and native dispatch.
+    pub fn accepts(&self, reply: &Reply) -> bool {
+        let mut frame = reply.fields.clone();
+        frame.insert("decision".into(), Value::String(reply.decision.clone()));
+        validate_reply(&self.key, &self.preview, &frame).is_ok_and(|validated| {
+            validated.decision == reply.decision && validated.fields == reply.fields
+        })
+    }
+}
+
+fn validate_reply(key: &Key, preview: &Value, frame: &Map<String, Value>) -> Result<Reply> {
+    let decision = identifier(frame.get("decision").ok_or_else(invalid)?)?;
+    if !policy(&preview["kind"]).1.contains(&decision) {
+        return Err(rejected("wrong_kind"));
+    }
+    if !preview["decisions"]
+        .as_array()
+        .is_some_and(|values| values.iter().any(|value| value == decision))
+    {
+        return Err(rejected("decision_not_offered"));
+    }
+    let permitted = match decision {
+        "deny" | "decline" => Some("message"),
+        "answer" => Some("answers"),
+        "accept" if preview["kind"] == "plan_exit" => Some("next_mode"),
+        _ => None,
+    };
+    for field in ["message", "answers", "next_mode"] {
+        if permitted != Some(field) && frame.contains_key(field) {
+            return Err(rejected("field_not_allowed"));
+        }
+    }
+    match permitted {
+        Some("next_mode")
+            if !preview["action"]["next_modes"]
+                .as_array()
+                .is_some_and(|modes| {
+                    frame
+                        .get("next_mode")
+                        .is_some_and(|mode| modes.contains(mode))
+                }) =>
         {
             return Err(rejected("decision_not_offered"));
         }
-        let permitted = match decision {
-            "deny" | "decline" => Some("message"),
-            "answer" => Some("answers"),
-            "accept" if preview["kind"] == "plan_exit" => Some("next_mode"),
-            _ => None,
-        };
-        for field in ["message", "answers", "next_mode"] {
-            if permitted != Some(field) && frame.contains_key(field) {
+        Some("message")
+            if frame
+                .get("message")
+                .is_some_and(|message| !message.is_string()) =>
+        {
+            return Err(invalid());
+        }
+        Some("answers") => {
+            let answers = frame
+                .get("answers")
+                .and_then(Value::as_object)
+                .ok_or_else(invalid)?;
+            let ids = question_ids(&preview["action"]["questions"]).ok_or_else(invalid)?;
+            if answers.len() != ids.len()
+                || answers
+                    .iter()
+                    .any(|(id, answer)| !ids.contains(id.as_str()) || !answer.is_string())
+            {
                 return Err(rejected("field_not_allowed"));
             }
         }
-        match permitted {
-            Some("next_mode")
-                if !preview["action"]["next_modes"]
-                    .as_array()
-                    .is_some_and(|modes| {
-                        frame
-                            .get("next_mode")
-                            .is_some_and(|mode| modes.contains(mode))
-                    }) =>
-            {
-                return Err(rejected("decision_not_offered"));
-            }
-            Some("message")
-                if frame
-                    .get("message")
-                    .is_some_and(|message| !message.is_string()) =>
-            {
-                return Err(invalid());
-            }
-            Some("answers") => {
-                let answers = frame
-                    .get("answers")
-                    .and_then(Value::as_object)
-                    .ok_or_else(invalid)?;
-                let ids = question_ids(&preview["action"]["questions"]).ok_or_else(invalid)?;
-                if answers.len() != ids.len()
-                    || answers
-                        .iter()
-                        .any(|(id, answer)| !ids.contains(id.as_str()) || !answer.is_string())
-                {
-                    return Err(rejected("field_not_allowed"));
-                }
-            }
-            _ => {}
-        }
-        let field = if decision == "grant" {
-            // Only dispatch a copy of the exact scope the app approved.
-            Some(("permissions", &preview["action"]["permissions"]))
-        } else {
-            permitted.and_then(|key| frame.get(key).map(|value| (key, value)))
-        };
-        Ok(self.request.reply(decision, field))
+        _ => {}
     }
+    let field = if decision == "grant" {
+        // Only dispatch a copy of the exact scope the app approved.
+        Some(("permissions", &preview["action"]["permissions"]))
+    } else {
+        permitted.and_then(|key| frame.get(key).map(|value| (key, value)))
+    };
+    Ok(Reply {
+        key: key.clone(),
+        decision: decision.to_owned(),
+        fields: field
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.clone()))
+            .collect(),
+        credit: None,
+    })
 }
 
 impl Reply {

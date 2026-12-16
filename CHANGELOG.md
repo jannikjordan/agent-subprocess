@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Recheck interactive approval decisions and exact permission scope at the
+  native write boundary. Bound native refusal writes even when chat has no
+  approval timer, and prevent further grants after a refusal write fails.
+  Existing manual approval choices remain unchanged.
+
 ## 0.6.0
 
 ### Upgrade: catch entry errors and coordinate Linux callers
