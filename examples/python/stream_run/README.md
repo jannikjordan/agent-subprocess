@@ -78,6 +78,12 @@ python examples/python/stream_run/stream.py --live --model haiku
 
 ## Test
 
+Run `python scripts/check_examples.py --verbose` for the full example suite.
+The runner resolves the schema validator through the SDK fixture helper,
+using `AGENT_SUBPROCESS_FAKE_CORE` or building the fixtures offline with Rust.
+For the standalone commands below, set `AGENT_SUBPROCESS_FAKE_CORE` to the
+built `fake-core` binary first. Missing schema validation fails the suite.
+
 ```sh
 python -m unittest discover -s examples/python/stream_run
 ```
