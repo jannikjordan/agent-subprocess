@@ -215,6 +215,12 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         await self.observe(explicit=True, cancel=False)
 
     @needs_debug_core
+    async def test_multiblock_messages_keep_final_message_deltas(self):
+        for shape in ('thinking_first', 'split_text'):
+            with self.subTest(shape=shape):
+                await self.observe(explicit=True, cancel=False, shape=shape)
+
+    @needs_debug_core
     async def test_cancel_after_native_delta(self):
         await self.observe(explicit=True, cancel=True)
 
@@ -222,13 +228,13 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_default_claude_streaming_keeps_its_native_deltas(self):
         await self.observe(explicit=False, cancel=False)
 
-    async def observe(self, *, explicit, cancel):
+    async def observe(self, *, explicit, cancel, shape='plain'):
         """Repeat delivery with fine, 15.6 ms and constant diagnostic clock samples."""
         for quantum in (1, 15_600_000, 10**30):
             with self.subTest(quantum=quantum):
-                await self.observe_clock(explicit=explicit, cancel=cancel, quantum=quantum)
+                await self.observe_clock(explicit=explicit, cancel=cancel, quantum=quantum, shape=shape)
 
-    async def observe_clock(self, *, explicit, cancel, quantum):
+    async def observe_clock(self, *, explicit, cancel, quantum, shape):
         """Hold completion until public iteration records causal delivery."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -236,17 +242,29 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
             workspace.mkdir()
             stream = lambda event: {'emit': {'type': 'stream_event', 'parent_tool_use_id': None, 'event': event}}
             text = 'Synthetic answer.'
+            def assistant(identity, block):
+                return {'emit': {'type': 'assistant', 'parent_tool_use_id': None,
+                                 'message': {'id': identity, 'content': [block]}}}
+
             steps = [
                 {'emit': {'type': 'system', 'subtype': 'init', 'tools': [], 'mcp_servers': []}},
                 stream({'type': 'message_start', 'message': {'id': 'primary'}}),
-                stream({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text'}}),
-                stream({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': text}}),
-                {'wait_for_file': 'release', 'timeout_ms': 15000},
-                {'emit': {'type': 'assistant', 'parent_tool_use_id': None,
-                          'message': {'id': 'primary', 'content': [{'type': 'text', 'text': text}]}}},
-                stream({'type': 'content_block_stop', 'index': 0}), stream({'type': 'message_stop'}),
-                {'emit': {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': text}},
             ]
+            thinking = shape == 'thinking_first'
+            if thinking:
+                steps += [stream({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'thinking'}}),
+                          assistant('primary', {'type': 'thinking', 'thinking': 'Synthetic.'}),
+                          stream({'type': 'content_block_stop', 'index': 0})]
+            chunks = ['Synthetic ', 'answer.'] if shape == 'split_text' else [text]
+            for number, chunk in enumerate(chunks):
+                index = number + int(thinking)
+                steps += [stream({'type': 'content_block_start', 'index': index, 'content_block': {'type': 'text'}}),
+                          stream({'type': 'content_block_delta', 'index': index, 'delta': {'type': 'text_delta', 'text': chunk}}),
+                          {'wait_for_file': f'release-{number}', 'timeout_ms': 15000},
+                          assistant('primary', {'type': 'text', 'text': chunk}),
+                          stream({'type': 'content_block_stop', 'index': index})]
+            steps += [stream({'type': 'message_stop'}),
+                      {'emit': {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': text}}]
             run = {'expect_argv': {'contains': ['--include-partial-messages'],
                                   'absent': ['--json-schema', '--append-system-prompt']}, 'steps': steps}
             # Both preflight and the debug core require the explicit confined fake route.
@@ -261,7 +279,7 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
                     async for event in handle.events():
                         events.append(event)
                         if event.kind == 'answer_delta':
-                            self.assertEqual(event.text, text)
+                            self.assertEqual(event.text, chunks[len(delivered)])
                             native = _report_timing.read_deltas(log)
                             self.assertEqual(len(native), len(delivered) + 1)
                             message, forwarded_at = native[-1]
@@ -274,10 +292,11 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
                             if cancel:
                                 await handle.cancel()
                             else:
-                                (root / 'release').touch()
+                                (root / f'release-{len(delivered) - 1}').touch()
                     result = await handle.wait()
                     self.assertIs(result, await handle.wait())
-            self.assertEqual(len(delivered), 1)
+            self.assertEqual(len(delivered), len(chunks))
+            self.assertEqual(''.join(event.text for event in events if event.kind == 'answer_delta'), text)
             self.assertEqual([event.sequence for event in events], list(range(1, len(events) + 1)))
             self.assertIs(events[-1].result, result)
             if cancel:
@@ -287,6 +306,8 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((result.status, result.text), ('succeeded', text), result.error)
                 self.assertEqual([event.text for event in events if event.kind == 'answer_snapshot'], [text])
                 completions = _report_timing.read_completions(log)
+                self.assertEqual([message for message, _ in completions], [1])
+                self.assertEqual({message for message, _ in delivered}, {completions[-1][0]})
                 if quantum == 10**30:
                     self.assertEqual({stamp.timestamp_ns for _, stamp in completions}, {0})
                 self.assertEqual(_report_timing.delta_verdict(completions, delivered), _report_timing.PASS)

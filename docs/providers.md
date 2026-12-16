@@ -305,6 +305,16 @@ Deadlines still bound timeliness. Raw timestamp-only evidence or observations
 from different runs give an inconclusive verdict and cannot qualify a cell.
 The legacy `read_log` clock samples remain available for diagnostic displays.
 
+For Claude, the observer associates deltas with the primary `message_start`
+ID and records completion only at `stream_event.event.type=message_stop`.
+An `assistant` record completes one content block. Thinking, text and tool
+blocks can share a message ID, so none of those snapshots ends the message.
+Missing start/stop events cannot qualify that message. Codex still completes
+at `item.completed`. This follows the official
+[streaming message flow](https://code.claude.com/docs/en/agent-sdk/streaming-output#message-flow).
+Checked December 16, 2026 with Claude Code 2.1.347, `claude --version` and
+`claude --help` (`--output-format stream-json`, `--include-partial-messages`).
+
 Claude Code receives the instruction through `--append-system-prompt` and
 keeps `--system-prompt-snapshot off` on persistent launches. Codex exec
 receives it as `--config developer_instructions=...` with strict config,
