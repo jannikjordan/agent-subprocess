@@ -506,3 +506,30 @@ fn macscreen_darwin_real_filesystem() {
     screen.recheck(&f.env).unwrap();
     discover(&f, &root).unwrap();
 }
+
+#[test]
+fn macscreen_darwin_mapping_negative_fixtures() {
+    let parents = [(true, 0, 0o755), (true, 0, 0o755)];
+    let target = Path::new("private/etc");
+    assert!(codex::darwin_mapping_safe(target, true, 0, &parents));
+    assert!(!codex::darwin_mapping_safe(
+        Path::new("other/etc"),
+        true,
+        0,
+        &parents
+    ));
+    assert!(!codex::darwin_mapping_safe(target, true, 501, &parents));
+    assert!(!codex::darwin_mapping_safe(target, false, 0, &parents));
+    for index in 0..2 {
+        for replacement in [
+            (true, 501, 0o755),
+            (true, 0, 0o775),
+            (true, 0, 0o757),
+            (false, 0, 0o755),
+        ] {
+            let mut changed = parents;
+            changed[index] = replacement;
+            assert!(!codex::darwin_mapping_safe(target, true, 0, &changed));
+        }
+    }
+}

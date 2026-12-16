@@ -232,7 +232,7 @@ explicit effort refuse before launch. Missing native effort metadata remains
 unknown. Claude disables agent teams and automatic main-model switching with a
 per-run overlay; Codex retains its qualified fast-feature pins. See
 [configuration screening](configuration-screening.md#ordinary-preferences-and-validation)
-for the supported Claude shapes and exact env allowlist.
+for Claude guarantee-field validation and the exact env allowlist.
 
 Native permission rules, hooks, plugins and tool servers can act without a host
 approval card. Ephemeral main-session history does not suppress memory, cache or

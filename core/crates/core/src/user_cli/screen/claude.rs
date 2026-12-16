@@ -15,6 +15,38 @@ feedbackDrafts feedbackSurveyRate processWrapper";
 pub(super) const REDIRECTIONS: &str = "config configDir configFile configPath configRoot
 profile profiles include includes extends
 settingsFile settingsSources policyHelper";
+// Compatible native preferences retain their original nested freedom.
+pub(super) const COMPATIBLE: &str = "$schema advisorModel agent agentPushNotifEnabled allowAllClaudeAiMcps allowClaudeInChromeWithManagedMcp
+allowedChannelPlugins allowedHttpHookUrls allowedMcpServers allowManagedHooksOnly allowManagedMcpServersOnly
+allowManagedPermissionRulesOnly alwaysThinkingEnabled askUserQuestionTimeout appendPlugins attribution
+autoCompactEnabled autoCompactWindow autoConnectIde autoContinueAtUsageLimit autoInstallIdeExtension
+autoMemoryDirectory autoMemoryEnabled autoMode autoScrollEnabled autoUpdatesChannel availableModels
+availableModelsMatch awaySummaryEnabled axScreenReader bashEditDiffEnabled bashOutputMaxChars blockedMarketplaces
+browserExternalPageTools channelsEnabled claudeInChromeDefaultEnabled claudeMd claudeMdExcludes cleanupPeriodDays
+companyAnnouncements copyFullResponse copyOnSelect crossSessionInbound defaultShell defaultToAgentsView
+deniedMcpServers deniedModels desktopMcpServersListScope desktopSessionCleanupPeriodDays dialogExpiry diffTool
+disableAgentView disableAllHooks disableArtifact disableAutoMode disableBrowserExternalNavigation disableBundledSkills
+disableClaudeAiConnectors disableCommandPluginSources disableDeepLinkRegistration disableDesktopLocalSessions
+disableDirectMcpSkills disabledMcpjsonServers disableMobileSimulatorTools disableRemoteControl disableRemotePreviewScripts
+disableSideloadFlags disableSkillShellExecution disableWindowsBashCommandSplit disableWorkflows editorMode effortLevel
+emojiCompletionEnabled enableAllProjectMcpServers enableArtifact enabledMcpjsonServers enabledPlugins enableWorkflows
+enforceAvailableModels externalEditorContext extraKnownMarketplaces fallbackModel fastModePerSessionOptIn
+fileCheckpointingEnabled fileSuggestion footerLinksRegexes forceRemoteSettingsRefresh hooks httpHookAllowedEnvVars
+idleCompaction includeCoAuthoredBy includeGitInstructions inputNeededNotifEnabled isolatePeerMachines keybindingFlavor
+language leftArrowOpensAgents managedMcpServers managedSourcesBehavior maxEffortLevel maxProseWidth minimumVersion
+model modelPicker modelPricing modelSettings outputStyle parentSettingsBehavior permissionExplainerEnabled permissions
+plansDirectory pluginConfigs pluginSuggestionMarketplaces pluginTrustMessage precomputeCompactionEnabled
+preferredNotifChannel prefersReducedMotion prependPlugins promptCacheTtl promptSuggestionEnabled
+prStatusFooterEnabled prUrlTemplate remote remoteControlAtStartup requiredMaximumVersion requiredMinimumVersion
+respectGitignore respondToBashCommands sandbox showClearContextOnPlanAccept showThinkingSummaries showTurnDuration
+skillListingBudgetFraction skillListingMaxDescChars skillOverrides skipAutoPermissionPrompt skipDangerousModePermissionPrompt
+skipWebFetchPreflight spellcheck spinnerTipsEnabled spinnerTipsOverride spinnerVerbs sshConfigs sshHostAllowlist
+sshHostCommands statusLine strictKnownMarketplaces strictPluginOnlyCustomization subagentPromptCacheTtl switchModelsOnFlag
+syncClaudeAiPlugins syncClaudeAiSkills syntaxHighlightingDisabled taskOutputMaxChars teammateDefaultModel teammateMode
+terminalProgressBarEnabled terminalTitleFromRename theme timeFormat timeZone tui ultracode useAutoModeDuringPlan
+verbose viewMode vimInsertModeRemaps voice voiceEnabled wheelScrollAccelerationEnabled workflowKeywordTriggerEnabled
+workflowSizeGuideline worktree wslInheritsWindowsSettings mcpServers gitInstructions additionalMarketplaces allowedMarketplaces";
+
 // Slash paths: * matches one map key/array element; ** matches any depth; | joins alternatives.
 const NESTED: &str = "sandbox/credentials sandbox.credentials
 sandbox/network/httpProxyPort|socksProxyPort|tlsTerminate sandbox.network.routing
@@ -167,7 +199,15 @@ pub(crate) fn settings(bytes: &[u8], source: Source) -> Result<()> {
             return Err(risky(Provider::Claude, source, label));
         }
     }
-    validate_shapes(&value, source)?;
+    if object.keys().any(|key| {
+        !COMPATIBLE
+            .split_ascii_whitespace()
+            .chain(REFUSED.split_ascii_whitespace())
+            .any(|known| known == key)
+    }) {
+        return Err(risky(Provider::Claude, source, "unverified_setting"));
+    }
+    validate_guarantees(&object, source)?;
     if let Some(env) = object.get("env").and_then(Value::as_object) {
         for (key, value) in env {
             let text = value.as_str().unwrap_or("");
@@ -201,113 +241,145 @@ pub(crate) fn settings(bytes: &[u8], source: Source) -> Result<()> {
     Ok(())
 }
 
-/// Validate only supported shapes, since print mode can skip invalid settings.
-fn validate_shapes(value: &Value, source: Source) -> Result<()> {
-    static SHAPES: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    let schema = SHAPES.get_or_init(|| {
-        serde_json::from_str(include_str!("claude_shapes.json")).expect("static shapes")
-    });
-    for (key, value) in value.as_object().unwrap() {
-        let Some(shape) = schema["properties"].get(key) else {
-            return Err(risky(Provider::Claude, source, "unverified_setting"));
+/// Validate only fields used to enforce or attest the configured-run contract.
+fn validate_guarantees(object: &Map<String, Value>, source: Source) -> Result<()> {
+    let bad = |key| risky(Provider::Claude, source, key);
+    for (key, value) in object {
+        let valid = match key.as_str() {
+            "env" => value
+                .as_object()
+                .is_some_and(|env| env.values().all(Value::is_string)),
+            "model" => value.as_str().is_some_and(|v| !v.is_empty()),
+            "effortLevel" => effort_rank(value, false).is_some(),
+            "maxEffortLevel" => effort_rank(value, true).is_some(),
+            "switchModelsOnFlag" => value.is_boolean(),
+            "permissions" => value.as_object().is_some_and(|v| {
+                v.get("defaultMode").is_none_or(|v| {
+                    v.as_str().is_some_and(|v| {
+                        matches!(
+                            v,
+                            "default"
+                                | "manual"
+                                | "acceptEdits"
+                                | "plan"
+                                | "auto"
+                                | "dontAsk"
+                                | "bypassPermissions"
+                        )
+                    })
+                })
+            }),
+            "modelSettings" => value.as_object().is_some_and(|models| {
+                models.values().all(|v| {
+                    v.as_object().is_some_and(|v| {
+                        v.get("maxEffortLevel")
+                            .is_none_or(|v| effort_rank(v, true).is_some())
+                            && v.get("effortLevel")
+                                .is_none_or(|v| effort_rank(v, false).is_some())
+                    })
+                })
+            }),
+            _ => true,
         };
-        if !matches_shape(value, shape) {
-            return Err(risky(Provider::Claude, source, key));
+        if !valid {
+            return Err(bad(key));
         }
     }
     Ok(())
 }
 
-fn matches_shape(v: &Value, s: &Value) -> bool {
-    if let Some(alternatives) = s["anyOf"].as_array() {
-        return alternatives.iter().any(|s| matches_shape(v, s));
+fn effort_rank(value: &Value, cap: bool) -> Option<usize> {
+    match value.as_str()? {
+        "low" => Some(0),
+        "medium" => Some(1),
+        "high" => Some(2),
+        "xhigh" => Some(3),
+        "max" if cap => Some(4),
+        _ => None,
     }
-    if s["minimum"]
-        .as_u64()
-        .is_some_and(|minimum| v.as_u64().is_none_or(|n| n < minimum))
+}
+
+// Native model settings match canonical IDs, aliases, context suffixes and dated
+// snapshots. Distinct known families/versions cannot impose caps on each other.
+fn model_key(model: &str) -> &str {
+    let base = model.strip_suffix("[1m]").unwrap_or(model);
+    if let Some((base, date)) = base
+        .rsplit_once('-')
+        .filter(|_| base.starts_with("claude-"))
     {
-        return false;
-    }
-    if let Some(e) = s["enum"].as_array() {
-        return e.contains(v);
-    }
-    let typed = |t: &str| match t {
-        "string" => v.is_string(),
-        "boolean" => v.is_boolean(),
-        "integer" => v.as_u64().is_some(),
-        "object" => v.is_object(),
-        "array" => v.is_array(),
-        _ => false,
-    };
-    if let Some(t) = s["type"].as_str() {
-        if !typed(t) {
-            return false;
+        if date.len() == 8 && date.bytes().all(|c| c.is_ascii_digit()) {
+            return base;
         }
     }
-    if let Some(types) = s["type"].as_array() {
-        if !types.iter().any(|t| typed(t.as_str().unwrap())) {
-            return false;
-        }
+    base
+}
+fn family(model: &str) -> Option<&str> {
+    if let Some(id) = model.strip_prefix("claude-") {
+        return id.split('-').next();
     }
-    if let Some(items) = v.as_array() {
-        return items.iter().all(|v| matches_shape(v, &s["items"]));
-    }
-    if let Some(map) = v.as_object() {
-        if s["properties"].get("type").is_some() {
-            let required = match v["type"].as_str() {
-                Some("command") => Some("command"),
-                Some("http") => Some("url"),
-                Some("prompt" | "agent") => Some("prompt"),
-                _ => None,
-            };
-            if required.is_some_and(|key| !map.contains_key(key)) {
-                return false;
-            }
-        }
-        if s["required"]
-            .as_array()
-            .is_some_and(|keys| keys.iter().any(|k| !map.contains_key(k.as_str().unwrap())))
-        {
-            return false;
-        }
-        return map.iter().all(|(k, v)| {
-            s["properties"]
-                .get(k)
-                .or_else(|| s.get("additionalProperties").filter(|a| a.is_object()))
-                .is_some_and(|shape| matches_shape(v, shape))
-        });
-    }
-    true
+    matches!(model, "sonnet" | "haiku" | "opus" | "fable").then_some(model)
 }
 
 /// Refuse possible explicit-effort downgrades before any native process starts.
 pub(crate) fn effort_caps(
     object: &Map<String, Value>,
+    model: Option<&str>,
     effort: Option<&str>,
     source: Source,
 ) -> Result<()> {
-    let rank = |s: &str| {
-        ["low", "medium", "high", "xhigh", "max"]
-            .iter()
-            .position(|v| *v == s)
-    };
-    let Some(wanted) = effort.and_then(rank) else {
+    let Some(wanted) = effort.and_then(|v| effort_rank(&Value::String(v.into()), true)) else {
         return Ok(());
     };
-    let too_low = |v: &Value| v.as_str().and_then(rank).is_none_or(|cap| cap < wanted);
-    if object.get("maxEffortLevel").is_some_and(too_low) {
+    let too_low = |v: &Value| effort_rank(v, true).is_none_or(|cap| cap < wanted);
+    let global = object.get("maxEffortLevel");
+    let models = object.get("modelSettings").and_then(Value::as_object);
+    let mut exact = Vec::new();
+    let mut ambiguous = Vec::new();
+    for (key, row) in models.into_iter().flatten() {
+        if model.is_some_and(|model| {
+            model.starts_with("claude-")
+                && key.starts_with("claude-")
+                && model_key(model) == model_key(key)
+        }) {
+            exact.push(row);
+        } else {
+            let unrelated = model.is_some_and(|model| match (family(model), family(key)) {
+                (Some(a), Some(b)) if a != b => true,
+                (Some(_), Some(_))
+                    if model.starts_with("claude-") && key.starts_with("claude-") =>
+                {
+                    true
+                }
+                _ => false,
+            });
+            if !unrelated {
+                ambiguous.push(row);
+            }
+        }
+    }
+    // A resolved row replaces this source's global cap. Distinct sources are
+    // still checked independently, so an exemption cannot mask another source.
+    if !exact.is_empty() {
+        for row in exact {
+            let cap = row.get("maxEffortLevel").or(global);
+            if cap.is_some_and(too_low) {
+                return Err(risky(
+                    Provider::Claude,
+                    source,
+                    if row.get("maxEffortLevel").is_some() {
+                        "modelSettings.maxEffortLevel"
+                    } else {
+                        "maxEffortLevel"
+                    },
+                ));
+            }
+        }
+    } else if global.is_some_and(too_low) {
         return Err(risky(Provider::Claude, source, "maxEffortLevel"));
     }
-    // Native alias matching is broader than literal IDs. Conservatively check all
-    // per-model caps rather than guessing which alias the CLI will resolve.
-    if object
-        .get("modelSettings")
-        .and_then(Value::as_object)
-        .is_some_and(|models| {
-            models
-                .values()
-                .any(|v| v.get("maxEffortLevel").is_some_and(too_low))
-        })
+    if ambiguous
+        .iter()
+        .any(|row| row.get("maxEffortLevel").is_some_and(too_low))
     {
         return Err(risky(
             Provider::Claude,
@@ -341,6 +413,7 @@ pub(crate) fn discover(
     roaming: Option<&Path>,
     platform: Platform,
     environment: Environment,
+    model: Option<&str>,
     effort: Option<&str>,
     deadline: Instant,
 ) -> Result<Screen> {
@@ -379,7 +452,7 @@ pub(crate) fn discover(
     ] {
         if let Some(bytes) = screen.read(&path)? {
             settings(&bytes, source)?;
-            effort_caps(&parse(&bytes)?, effort, source)?;
+            effort_caps(&parse(&bytes)?, model, effort, source)?;
         }
     }
     screen.recheck(&environment)?;

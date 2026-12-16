@@ -295,23 +295,37 @@ fn validate_darwin_root() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let bad = || refusal(Provider::Codex, Refusal::Discovery);
     let link = fs::symlink_metadata("/etc").map_err(|_| bad())?;
-    if !link.file_type().is_symlink()
-        || link.uid() != 0
-        || fs::read_link("/etc").map_err(|_| bad())? != Path::new("private/etc")
-    {
-        return Err(bad());
-    }
+    let target = fs::read_link("/etc").map_err(|_| bad())?;
+    let mut parents = Vec::new();
     for path in ["/private", "/private/etc"] {
         let meta = fs::symlink_metadata(path).map_err(|_| bad())?;
-        if !meta.is_dir()
-            || meta.file_type().is_symlink()
-            || meta.uid() != 0
-            || meta.mode() & 0o022 != 0
-        {
-            return Err(bad());
-        }
+        parents.push((
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            meta.uid(),
+            meta.mode(),
+        ));
+    }
+    if !darwin_mapping_safe(&target, link.file_type().is_symlink(), link.uid(), &parents) {
+        return Err(bad());
     }
     Ok(())
+}
+
+/// Check the fixed OS layout from inspected metadata, also usable by fixtures.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn darwin_mapping_safe(
+    target: &Path,
+    symlink: bool,
+    owner: u32,
+    parents: &[(bool, u32, u32)],
+) -> bool {
+    target == Path::new("private/etc")
+        && symlink
+        && owner == 0
+        && parents.len() == 2
+        && parents
+            .iter()
+            .all(|(directory, owner, mode)| *directory && *owner == 0 && mode & 0o022 == 0)
 }
 
 /// Bind all ordinary sources and effective store to this operation's environment.

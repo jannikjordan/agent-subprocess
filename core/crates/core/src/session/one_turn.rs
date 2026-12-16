@@ -422,6 +422,7 @@ fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::platf
                 roaming.as_deref(),
                 crate::operation::check_platform()?,
                 environment.clone(),
+                request.selection.model.as_deref(),
                 request.selection.effort.as_deref(),
                 deadline,
             )?,

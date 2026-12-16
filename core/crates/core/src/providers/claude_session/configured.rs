@@ -146,6 +146,7 @@ impl Policy {
                     crate::user_cli::screen::claude::parse(&bytes).map_err(source_failure)?;
                 crate::user_cli::screen::claude::effort_caps(
                     &object,
+                    selection.model.as_deref(),
                     selection.effort.as_deref(),
                     crate::user_cli::screen::Source::System,
                 )?;

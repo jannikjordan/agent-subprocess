@@ -63,6 +63,7 @@ impl Fixture {
             platform,
             self.env.clone(),
             None,
+            None,
             deadline(),
         )
     }
@@ -306,6 +307,7 @@ fn federation_presence_is_refused_without_reading_selector_contents_on_every_os(
                     Some(&roaming),
                     platform,
                     fixture.env.clone(),
+                    None,
                     None,
                     Instant::now() + Duration::from_secs(2),
                 )
@@ -680,10 +682,6 @@ fn macscreen_env_shapes_and_effort_caps() {
         json!({"env":{"DO_NOT_TRACK":"false"}}),
         json!({"env":{"DISABLE_TELEMETRY":""}}),
         json!({"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":true}}),
-        json!({"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"1"}, "hooks":{"SessionStart":[{"hooks":[{"type":"command","command":17}]}]}, "model":"haiku"}),
-        json!({"permissions":{"allow":"Bash(*)"}}),
-        json!({"statusLine":{"command":17}}),
-        json!({"autoMemoryEnabled":"true"}),
         json!({"modelSettings":{"haiku":{"maxEffortLevel":false}}}),
     ] {
         assert!(claude::settings(value.to_string().as_bytes(), Source::User).is_err());
@@ -700,6 +698,7 @@ fn macscreen_env_shapes_and_effort_caps() {
             None,
             Platform::Darwin,
             f.env.clone(),
+            None,
             Some("high"),
             deadline(),
         )
@@ -712,13 +711,151 @@ fn macscreen_env_shapes_and_effort_caps() {
 }
 
 #[test]
-fn macscreen_every_accepted_key_has_a_checked_shape() {
-    let schema: serde_json::Value =
-        serde_json::from_str(include_str!("claude_shapes.json")).unwrap();
-    for key in schema["properties"].as_object().unwrap().keys() {
-        assert!(
-            claude::settings(json!({key:null}).to_string().as_bytes(), Source::User).is_err(),
-            "{key}"
-        );
+fn macscreen_restores_native_preferences_and_nested_freedom() {
+    let combined = json!({
+        "autoUpdatesChannel":"stable", "cleanupPeriodDays":30, "minimumVersion":"2.1.348",
+        "plansDirectory":"./plans", "teammateMode":"in-process",
+        "extraKnownMarketplaces":{"example-tools":{"source":{"source":"github","repo":"example/tools","ref":"stable"}}},
+        "sandbox":{"enabled":true,"filesystem":{"denyRead":["./private"],"allowWrite":["./generated"],"denyWrite":["./important"]}},
+        "hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"echo synthetic","if":"test -d .","asyncRewake":true}]}]},
+        "permissions":{"defaultMode":"acceptEdits", "blockReadsOutsideWorkingDirectories":true,
+            "deny":["Bash(ls) x"], "ask":["Bash(ls) x"], "allow":["Bash(ls) x"]},
+        "effortLevel":"high", "model":"haiku", "switchModelsOnFlag":true,
+        "env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"true"}
+    });
+    claude::settings(combined.to_string().as_bytes(), Source::User).unwrap();
+    // Native rule parsing and omission are intentionally outside screening.
+    claude::settings(
+        br#"{"permissions":{"deny":["Bash(ls) x"]}}"#,
+        Source::Project,
+    )
+    .unwrap();
+    for value in [
+        json!({"effortLevel":"max"}),
+        json!({"effortLevel":17}),
+        json!({"model":false}),
+        json!({"switchModelsOnFlag":0}),
+        json!({"permissions":{"defaultMode":false}}),
+        json!({"modelSettings":{"haiku":{"effortLevel":"max"}}}),
+    ] {
+        assert!(claude::settings(value.to_string().as_bytes(), Source::User).is_err());
     }
+    claude::settings(
+        br#"{"maxEffortLevel":"max","modelSettings":{"haiku":{"maxEffortLevel":"max"}}}"#,
+        Source::User,
+    )
+    .unwrap();
+    // Every old compatible name remains accepted with its previous nested freedom,
+    // except the explicitly validated guarantee fields.
+    for key in claude::COMPATIBLE.split_ascii_whitespace().filter(|key| {
+        ![
+            "model",
+            "modelSettings",
+            "effortLevel",
+            "maxEffortLevel",
+            "permissions",
+            "switchModelsOnFlag",
+        ]
+        .contains(key)
+    }) {
+        claude::settings(
+            json!({key:{"future":{"nested":[]}}}).to_string().as_bytes(),
+            Source::User,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn macscreen_model_specific_caps_and_exemptions() {
+    let check = |value: serde_json::Value, model, okay| {
+        claude::settings(value.to_string().as_bytes(), Source::User).unwrap();
+        assert_eq!(
+            claude::effort_caps(
+                value.as_object().unwrap(),
+                model,
+                Some("high"),
+                Source::User
+            )
+            .is_ok(),
+            okay,
+            "{value}"
+        );
+    };
+    check(
+        json!({"modelSettings":{"claude-haiku-4-5":{"maxEffortLevel":"low"}}}),
+        Some("claude-sonnet-4-6"),
+        true,
+    );
+    check(
+        json!({"modelSettings":{"claude-haiku-4-5":{"maxEffortLevel":"low"}}}),
+        Some("sonnet"),
+        true,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"max"}}}),
+        Some("claude-sonnet-4-6"),
+        true,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"max"}}}),
+        Some("claude-sonnet-4-6-20260101[1m]"),
+        true,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"claude-haiku-4-5":{"maxEffortLevel":"max"}}}),
+        Some("claude-sonnet-4-6"),
+        false,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"max"}}}),
+        Some("sonnet"),
+        false,
+    );
+    check(
+        json!({"modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"low"}}}),
+        Some("sonnet"),
+        false,
+    );
+    check(
+        json!({"modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"low"}}}),
+        None,
+        false,
+    );
+    check(
+        json!({"modelSettings":{"claude-sonnet-4-5":{"maxEffortLevel":"low"}}}),
+        Some("claude-sonnet-4-6"),
+        true,
+    );
+    check(
+        json!({"modelSettings":{"claude-sonnet-4-6":{"maxEffortLevel":"low"}}}),
+        Some("claude-sonnet-4-6"),
+        false,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"claude-sonnet-4-6":{"effortLevel":"high"}}}),
+        Some("claude-sonnet-4-6"),
+        false,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"sonnet":{"maxEffortLevel":"max"}}}),
+        Some("sonnet"),
+        false,
+    );
+    check(
+        json!({"maxEffortLevel":"low","modelSettings":{"custom":{"maxEffortLevel":"max"}}}),
+        Some("custom"),
+        false,
+    );
+    // A user exemption does not exempt a separate project/global source.
+    let project = json!({"maxEffortLevel":"low"});
+    assert!(
+        claude::effort_caps(
+            project.as_object().unwrap(),
+            Some("claude-sonnet-4-6"),
+            Some("high"),
+            Source::Project
+        )
+        .is_err()
+    );
 }

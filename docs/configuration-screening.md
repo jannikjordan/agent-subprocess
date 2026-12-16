@@ -109,22 +109,33 @@ OS `/etc -> private/etc` mapping. User roots, child directories and files retain
 all existing alias refusals. The macOS CI test reads the real system source path,
 including its absent state, without creating system files.
 
-Claude ordinary settings must match the supported type/shape subset in
-`core/crates/core/src/user_cli/screen/claude_shapes.json`. This replaces the broad
-name-only compatibility registry. Unsupported keys or nested members refuse;
-print mode's ability to skip malformed entries is never used as validation.
-The subset covers ordinary model/effort, permission rules, hooks, status lines,
-attribution, memory and common display preferences. Hook events and arbitrary
-model-map names are structurally checked strings, not a promise the installed
-CLI uses each name. A valid preference may be ignored on a noninteractive
-surface or an installed version lacking that preference. Missing native effort
-is accepted as unknown, never reported as an attested requested value.
+Claude retains the compatible-name registry and its ordinary nested freedom.
+Strict validation is limited to settings used by the library's guarantees:
+`env`, `model`, top-level and per-model `effortLevel`/`maxEffortLevel`,
+`permissions.defaultMode`, `switchModelsOnFlag` and the existing routing/auth
+refusals. `effortLevel` accepts `low`, `medium`, `high` and `xhigh`;
+`max` is accepted only for caps, where it means no cap.
 
-An explicit Claude effort above an ordinary global or per-model cap refuses
-before launch, naming `maxEffortLevel` or `modelSettings.maxEffortLevel`.
-Per-model caps are checked conservatively across aliases, including unused
-entries, since screening cannot reproduce every native alias rule. Managed file
-caps are checked too. A missing native effort field cannot excuse a cap conflict.
+Native permission rules are trusted as part of the opted-in CLI setup. The
+library does not parse or screen `permissions.allow`, `ask` or `deny` rule syntax.
+Claude skips malformed native rules, including malformed deny rules, as its
+normal noninteractive behavior. Such a skipped rule does not provide a
+restriction. Native rule omission is not a library guarantee. Hooks, UI settings,
+marketplaces and sandbox filesystem preferences keep their native interpretation
+and validation, including native omissions of malformed entries. See
+[noninteractive settings behavior](https://code.claude.com/docs/en/settings#broken-settings-in-a--p-run).
+Missing native effort remains unknown, never an attested requested value.
+
+An explicit Claude effort above an applicable ordinary cap refuses before launch,
+naming `maxEffortLevel` or `modelSettings.maxEffortLevel`. A resolved per-model
+cap replaces that source's global cap, including a `max` exemption. Caps for a
+known distinct model family or version are ignored. Alias resolution is
+conservative only when the selected model or matching version is ambiguous.
+Canonical IDs, dated snapshots and the documented `[1m]` suffix are matched;
+a bare family alias cannot prove which version-specific exemption applies.
+Each source is checked independently, so an exemption in one source cannot
+mask another source's cap. Managed file caps are checked too. A missing native
+effort field cannot excuse a demonstrated cap conflict.
 
 Claude `env` accepts only string values for these exact names:
 

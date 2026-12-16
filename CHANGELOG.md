@@ -7,9 +7,10 @@
 - Screen Codex's Darwin system configuration through the fixed OS path while
   retaining user-path symlink refusals. Accept ordinary model, effort and tier
   preferences without clearing the tier on either native request.
-- Validate supported Claude ordinary setting shapes before launch, allow safe
-  environment preferences, disable teams and model switching for configured runs,
-  and refuse effort caps that could downgrade an explicit caller selection.
+- Validate Claude guarantee fields before launch, retain native preferences and
+  permission-rule handling, allow safe environment preferences, disable teams and
+  model switching for configured runs, and refuse applicable effort caps that could
+  downgrade an explicit caller selection.
   Keep omitted native effort metadata unknown.
 
 - Accept Claude model aliases against their canonical init model family in
