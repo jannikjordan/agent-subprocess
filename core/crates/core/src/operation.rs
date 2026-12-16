@@ -1330,6 +1330,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_rules_use_shared_test_route_evidence_outside_macos() {
+        let argv = vec![evidence::schema_fake_cli().to_str().unwrap().to_owned()];
+        for platform in [Platform::Linux, Platform::Win32] {
+            for provider in Provider::ALL {
+                let selection = (Permission::PromptOnly, Session::Ephemeral);
+                let route = RunRoute::new(provider, platform, selection.0, selection.1);
+                for feature in RunOptIn::ALL {
+                    let features = [feature.name()];
+                    let refusal = |executable| {
+                        run_mode_refusal(&features, provider, platform, selection, executable)
+                    };
+                    assert!(refusal(Some(&argv)).is_some());
+                    evidence::TEST_RUN_ROUTES
+                        .scope(vec![route], async {
+                            assert!(evidence::supports_route(feature, route, Some(&argv)));
+                            assert!(refusal(Some(&argv)).is_none());
+                            assert!(refusal(None).is_some());
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn codex_inventory_never_lists_unprobeable_reports() {
         crate::process::start_test_spawner();
         let root = platform::TemporaryDirectory::new_unicode().unwrap();
