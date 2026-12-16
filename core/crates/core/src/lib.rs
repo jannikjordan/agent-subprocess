@@ -165,8 +165,16 @@ async fn dispatch(
             process::settle_orphans().await;
             writer.finish_inventory(operation::finish_inventory(entries, &stop));
         }
-        Inbound::InvalidRun { run_id, provider } => {
-            let failure = failure::Failure::new("invalid_request", "The request frame is invalid.");
+        Inbound::InvalidRun {
+            run_id,
+            provider,
+            scoped,
+        } => {
+            let failure = if scoped {
+                failure::Failure::invalid_frame()
+            } else {
+                failure::Failure::new("invalid_request", "The request frame is invalid.")
+            };
             writer.finish_run(protocol::failed_result(&run_id, provider, &failure));
         }
         Inbound::InvalidInventory => writer.finish_inventory(operation::invalid_inventory()),

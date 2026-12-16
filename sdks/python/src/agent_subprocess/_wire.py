@@ -136,9 +136,7 @@ def _deadline(seconds: object) -> float:
     # The range test comes first and also rejects NaN and infinities; it
     # compares exactly, so an oversized int never reaches a float conversion.
     if type(seconds) not in (int, float) or not 0 < seconds <= sys.float_info.max:  # type: ignore[operator]
-        raise _bad_request(
-            "The deadline must be a finite number of seconds above zero."
-        )
+        raise _bad_request(_protocol_tables.RUN_VALIDATION_MESSAGES["deadline"])
     return seconds  # type: ignore[return-value]
 
 

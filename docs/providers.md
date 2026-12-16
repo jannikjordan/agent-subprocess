@@ -459,3 +459,12 @@ can run the library in a dedicated worker process.
 
 The Corduno reference app has separate runtime evidence for older versions.
 [Corduno provider evidence](https://github.com/getcorduno/documentation/blob/59f041cd0061105c63e58772fa54e1b0d82bbb71/evidence/providers.md)
+
+### Static run feature checks
+
+Use `ProviderInfo.feature_status()` for S/T eligibility by permission profile,
+session mode and resume selection. It shares the preflight rules and performs
+no CLI probes. A positive result still defers installation, help, account,
+workspace and runtime checks to launch. Codex reports also defer the
+`developer_instructions` key check. The flat `features` tuple continues to
+report only the inventory's positive capability identifiers.

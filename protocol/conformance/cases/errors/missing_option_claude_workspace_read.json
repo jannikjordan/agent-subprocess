@@ -47,7 +47,7 @@
       "status": "failed",
       "error": {
         "code": "unsupported_setting",
-        "message_contains": "The CLI lacks required options: --allowedTools."
+        "message_contains": "Claude requested operation requires --allowedTools on claude. This CLI does not declare it. Upgrade the CLI or select a compatible installation with Client(executables=...)."
       },
       "text": null
     },

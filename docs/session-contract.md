@@ -37,11 +37,24 @@ omits the schema. A supported request that lacks a conforming final
 object fails with `output_invalid`. A core that lacks the wire feature
 fails with `core_error` before the SDK sends the request.
 
-For schema requests, `Client.run()` and `Session.wait()` raise
-`RunSettingError` on an `unsupported_setting` refusal. The exception has
-`code` and `message`. An unverified route is refused before any provider
-CLI starts. A streaming caller can inspect the same refusal in the
-terminal event. [Provider availability](providers.md#structured-output)
+For schema and report requests, Python checks the selection before creating a handle or
+starting the core. Catch `RunSettingError(ValueError)` around
+`await client.run(request)`, entry to `async with client.start(request)`,
+or direct `Session(request, executable)` construction. Building `RunRequest`
+alone does no work. The exception has read-only `code` and `message`, with
+`str(error) == error.message`. A valid excluded selection uses
+`unsupported_setting`; invalid selector domains and retention pairs use
+`invalid_request`. Messages name the feature, the reason and complete
+replacement settings. A missing evidence cell explicitly names the required
+build and worker, so changing a local flag alone may not enable it.
+
+Preflight reads feature presence before visiting either payload, even when
+a malformed schema or report spec would fail conversion. It checks the
+deadline and selector domains first. It emits no event and leaves no handle
+to clean up. Once a handle exists, discovery, compatibility and runtime
+failures remain failed results with one terminal event. `Session.wait()`
+returns that result. Bare legacy requests retain their existing result path.
+[Provider availability](providers.md#structured-output)
 
 ## Task reports
 
@@ -53,9 +66,8 @@ their input when constructed. Request, event and report reprs omit the
 payloads. Each report is a claim by the model, so display it as
 unverified and never act on it without your own check. Reports drop with
 other live events when a queue overflows; the result stays
-authoritative. `Client.run()` and `Session.wait()` raise
-`RunSettingError` on an `unsupported_setting` refusal, which every route
-without live evidence returns. Only fresh ephemeral `prompt_only` Codex
+authoritative. Excluded selections raise `RunSettingError` at operation
+entry as described above. Only fresh ephemeral `prompt_only` Codex
 runs on macOS are verified ([providers](providers.md#task-reports)).
 [Wire rules](protocol.md#task-reports)
 
@@ -451,6 +463,20 @@ usage explicitly to get `RateLimitWindow` entries where reported. The
 `output_schema` feature describes the selected executable's verified
 fresh ephemeral `prompt_only` run. See
 [provider inventory](providers.md#list-providers-and-usage).
+
+`info.feature_status(permissions="prompt_only", session="ephemeral",
+resume=False, selected=())` returns an immutable tuple of `FeatureStatus`
+records for `output_schema` and `reports`, in that order. Each record has
+`name`, `available`, `code`, `message`, `minimum_version` and
+`deferred_checks`. Each query checks one feature with any `selected` features
+against the same packaged rules as preflight. It starts no process.
+Availability describes static eligibility in this build. Installation,
+capability, account, workspace and runtime checks remain deferred to the core.
+This projection does not use or change the inventory's flat positive
+`features` tuple and cannot authorize a run. Codex reports defer the
+`developer_instructions` check until launch. Interactive discovery and future
+run options are outside this projection.
+
 
 ## Events and results
 

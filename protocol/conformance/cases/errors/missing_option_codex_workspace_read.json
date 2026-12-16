@@ -48,7 +48,7 @@
       "status": "failed",
       "error": {
         "code": "unsupported_setting",
-        "message_contains": "The CLI lacks required options: --strict-config."
+        "message_contains": "Codex requested operation requires --strict-config on codex exec. This CLI does not declare it. Upgrade the CLI or select a compatible installation with Client(executables=...)."
       },
       "text": null
     },

@@ -178,6 +178,34 @@ fn minimum_ephemeral_version(provider: Provider) -> [u32; 3] {
     }
 }
 
+/// Report only parsed stable versions; other banners stay private.
+fn ephemeral_version_failure(provider: Provider, output: &[u8]) -> Option<Failure> {
+    let minimum = minimum_ephemeral_version(provider);
+    if !meets_ephemeral_minimum(provider, output, minimum) {
+        let [major, minor, patch] = minimum;
+        let label = match provider {
+            Provider::Claude => "Claude",
+            Provider::Codex => "Codex",
+        };
+        let version_status = std::str::from_utf8(output.trim_ascii())
+            .ok()
+            .and_then(|line| parse_cli_version(provider, line))
+            .filter(|version| !version.has_suffix && !version.has_leading_zero)
+            .map(|version| {
+                let [a, b, c] = version.numbers;
+                format!("Detected {a}.{b}.{c}.")
+            })
+            .unwrap_or_else(|| "The installed version could not be verified.".to_owned());
+        return Some(Failure::new(
+            "unsupported_setting",
+            format!(
+                "{label} ephemeral interactive session requires {label} CLI {major}.{minor}.{patch} or newer. {version_status} Upgrade the CLI or select a compatible installation with Client(executables=...)."
+            ),
+        ));
+    }
+    None
+}
+
 /// Metadata never fails an operation; only a requested stop is passed on.
 fn metadata<T>(probe: Result<Option<T>>, stopped: bool) -> Result<Option<T>> {
     match probe {
@@ -251,6 +279,11 @@ impl<'a> Installation<'a> {
     /// Describe why a launch is unsupported, or return None.
     pub async fn missing(&mut self, launches: &[&Launch]) -> Result<Option<String>> {
         let mut absent = BTreeSet::new();
+        let feature = launches
+            .iter()
+            .find_map(|launch| launch.run_feature)
+            .map(|feature| crate::run_rules::feature_label(feature.name()))
+            .unwrap_or("requested operation");
         for required in launches.iter().flat_map(|launch| launch.required()) {
             let scope = required.scope;
             let probe = self.help.probe(&self.argv, scope);
@@ -267,12 +300,16 @@ impl<'a> Installation<'a> {
                 required
                     .options
                     .into_iter()
-                    .filter(|&option| !help.options.contains(option)),
+                    .filter(|&option| !help.options.contains(option))
+                    .map(|option| (option.to_owned(), scope.join(" "), feature)),
             );
         }
         Ok((!absent.is_empty()).then(|| {
-            let names: Vec<&str> = absent.into_iter().collect();
-            format!("The CLI lacks required options: {}.", names.join(", "))
+            let provider = match self.provider { Provider::Claude => "Claude", Provider::Codex => "Codex" };
+            absent.into_iter().map(|(option, scope, feature)| {
+                let command = format!("{}{}", self.provider.name(), if scope.is_empty() { String::new() } else { format!(" {scope}") });
+                format!("{provider} {feature} requires {option} on {command}. This CLI does not declare it. Upgrade the CLI or select a compatible installation with Client(executables=...).")
+            }).collect::<Vec<_>>().join(" ")
         }))
     }
 
@@ -291,17 +328,9 @@ impl<'a> Installation<'a> {
 
     /// Require a stable CLI release at or above the verified minimum.
     pub(crate) async fn require_ephemeral_session_version(&self) -> Result<()> {
-        let minimum = minimum_ephemeral_version(self.provider);
         let output = self.probe_version().await?;
-        if !meets_ephemeral_minimum(self.provider, &output, minimum) {
-            let [major, minor, patch] = minimum;
-            return Err(Failure::new(
-                "unsupported_setting",
-                format!(
-                    "Ephemeral interactive sessions require a plain CLI version banner for {major}.{minor}.{patch} or newer."
-                ),
-            )
-            .into());
+        if let Some(failure) = ephemeral_version_failure(self.provider, &output) {
+            return Err(failure.into());
         }
         Ok(())
     }
@@ -427,6 +456,30 @@ mod tests {
         assert!(inventory_version(Provider::Claude, b"02.1.346 (Claude Code)").is_some());
         assert!(inventory_version(Provider::Claude, b"2.1.330").is_none());
         assert!(inventory_version(Provider::Claude, b"2.1.330 (Other)").is_none());
+    }
+
+    #[test]
+    fn version_failures_name_the_feature_minimum_and_safe_remedy() {
+        let expected = "Codex ephemeral interactive session requires Codex CLI 0.177.4 or newer. Detected 0.177.3. Upgrade the CLI or select a compatible installation with Client(executables=...).";
+        assert_eq!(
+            ephemeral_version_failure(Provider::Codex, b"codex-cli 0.177.3")
+                .unwrap()
+                .message,
+            expected
+        );
+        let unknown = "Claude ephemeral interactive session requires Claude CLI 2.1.346 or newer. The installed version could not be verified. Upgrade the CLI or select a compatible installation with Client(executables=...).";
+        for banner in [
+            "private-value/private-path",
+            "3.0.0-rc.1 (Claude Code)",
+            "02.1.346 (Claude Code)",
+        ] {
+            let failure = ephemeral_version_failure(Provider::Claude, banner.as_bytes()).unwrap();
+            assert_eq!(failure.code, "unsupported_setting");
+            assert_eq!(failure.message, unknown);
+        }
+        for banner in ["codex-cli 0.177.4", "codex-cli 1.0.0"] {
+            assert!(ephemeral_version_failure(Provider::Codex, banner.as_bytes()).is_none());
+        }
     }
 
     #[test]

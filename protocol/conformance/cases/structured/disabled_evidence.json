@@ -18,7 +18,7 @@
     "events": {"kinds": ["finished"]},
     "result": {"status": "failed", "error": {
       "code": "unsupported_setting",
-      "message_contains": "output_schema is unavailable for the selected run route."
+      "message_contains": "Codex structured output (output_schema) is unverified for permissions=\"prompt_only\" with fresh persistent on "
     }, "structured_output_json": null},
     "observed": {"codex": {"invocations": []}}
   }

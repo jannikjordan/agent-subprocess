@@ -152,6 +152,9 @@ class RunRequest(_ModelSelection, _RunInput):
     stored for the same provider, account and workspace.
     Pass `output_schema` to request a final object validated against a
     supported JSON Schema, or `reports` to receive typed milestone events.
+    An excluded schema or report selection raises `RunSettingError` when the operation
+    starts, before a handle or event exists. Catch around `client.run`,
+    `client.start` context entry or direct `Session` construction.
     """
 
     permissions: Permission = "prompt_only"
@@ -197,7 +200,7 @@ class RunSettingError(ValueError):
     """A requested run setting is unavailable."""
 
     def __init__(self, code: str, message: str):
-        """Store the code and safe explanation supplied by the core."""
+        """Store the stable code and safe explanation for the selection."""
         super().__init__(message)
         self._code = code
 
@@ -211,7 +214,7 @@ class RunSettingError(ValueError):
 
     @property
     def message(self) -> str:
-        """Return the same explanation used by the run error."""
+        """Return the safe explanation for the request selection."""
         return str(self)
 
 
@@ -223,6 +226,18 @@ class RateLimitWindow:
     used_percent: float
     resets_at: datetime | None
     window_minutes: int
+
+
+@dataclass(frozen=True, slots=True)
+class FeatureStatus:
+    """Static eligibility for one run feature, independent of installed CLI checks."""
+
+    name: str
+    available: bool
+    code: str | None = None
+    message: str | None = None
+    minimum_version: str | None = None
+    deferred_checks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +254,38 @@ class ProviderInfo:
     usage_status: UsageStatus = "not_requested"
     error: RunError | None = None
     features: tuple[str, ...] = ()
+
+    def feature_status(
+        self, *, permissions: Permission = "prompt_only", session: SessionMode = "ephemeral",
+        resume: bool = False, selected: tuple[str, ...] = (),
+    ) -> tuple[FeatureStatus, ...]:
+        """Check schema and report eligibility from packaged rules, without launching a process.
+
+        Each feature is checked together with `selected`. Availability describes
+        this build's static rules, not installation, authentication or runtime
+        success. Those checks remain deferred to the core when the run starts.
+        """
+        from ._run_rules import FEATURES, RunMode, host_os, refusal, selection
+
+        if type(resume) is not bool:
+            raise ValueError("resume must be a boolean.")
+        failed = selection(permissions, session, "00000000-0000-0000-0000-000000000000" if resume else None)
+        if failed:
+            raise ValueError(failed[1])
+        if type(selected) is not tuple or any(type(name) is not str or name not in FEATURES for name in selected):
+            raise ValueError("selected must be a tuple of registered run feature names.")
+        checks = []
+        for name in FEATURES:
+            mode = RunMode(self.provider, host_os(), permissions, "resume" if resume else session, (*selected, name))
+            failed = refusal(mode)
+            message = failed[1] if failed else None
+            deferred = () if failed else ("installation", "capabilities", "account", "workspace", "runtime")
+            if not failed and self.provider == "codex" and name == "reports":
+                deferred += ("developer_instructions",)
+                message = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch."
+            checks.append(FeatureStatus(name, failed is None, failed[0] if failed else None, message,
+                                        deferred_checks=deferred))
+        return tuple(checks)
 
 
 @dataclass(frozen=True, slots=True)

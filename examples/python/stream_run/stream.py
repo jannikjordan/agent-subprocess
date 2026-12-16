@@ -5,7 +5,7 @@ import asyncio
 import sys
 from pathlib import Path
 
-from agent_subprocess import Client, Prompt, RunEvent, RunRequest, RunResult
+from agent_subprocess import Client, Prompt, RunEvent, RunRequest, RunResult, RunSettingError
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
 # The offline example shares the fake CLI of the ticket-count example.
@@ -97,6 +97,9 @@ def main() -> int:
 
     try:
         result = asyncio.run(stream(Client(executables=executables), request))
+    except RunSettingError as error:
+        show(f"error: {error.code}: {error.message}")
+        return 1
     except KeyboardInterrupt:
         return 130
     return 0 if result.status == "succeeded" else 1

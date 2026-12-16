@@ -32,6 +32,7 @@ import _case_outcomes
 from _binaries import EXPECT_CORE, fake_cli, fake_core, identity_problem, needs_debug_core, real_core
 from _case_outcomes import FEATURE_SKIPPED, HOST_EXCLUDED, RELEASE_SKIPPED, missing_features
 from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run_case
+from _run_fixture_rules import HOOK_PREFIX, fixture_preflight
 from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
 from _scenarios import install_fake, install_sidecar, read_observations, with_run_id
@@ -40,7 +41,7 @@ from agent_subprocess import (
     Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
     SessionError, SessionFailure,
 )
-from agent_subprocess import _client, _wire
+from agent_subprocess import _client, _wire, _run_rules
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
 # The release smoke and this runner must classify the same wire-only cases.
@@ -64,7 +65,6 @@ DISCOVERY_ROOTS = tuple(RUNNER["discovery_roots"])
 # fixed system and application directories and drop any candidate outside
 # the case. A release core ignores them, so it runs only the cases that
 # leave nothing to discovery.
-HOOK_PREFIX = "AGENT_SUBPROCESS_CORE_TEST_"
 SYSTEM_BIN_DIRS_HOOK = HOOK_PREFIX + "SYSTEM_BIN_DIRS"
 APPLICATIONS_HOOK = HOOK_PREFIX + "APPLICATIONS"
 CONFINE_HOOK = HOOK_PREFIX + "CONFINE"
@@ -314,15 +314,6 @@ def report_scenario(provider: str, marker: str) -> dict:
     return {"expect_argv": {"contains": ["--append-system-prompt", "--no-session-persistence"]}, "steps": steps}
 
 
-def refused_opt_in(request: RunRequest, code: str | None) -> str | None:
-    """The opt-in a refusal names when it raises RunSettingError, else None."""
-    if code != "unsupported_setting":
-        return None
-    if request.output_schema is not None:
-        return "output_schema"
-    return "reports" if request.reports is not None else None
-
-
 def event_view(event) -> dict:
     # getattr: opt-in members exist only once their feature is supported.
     report = getattr(event, "report", None)
@@ -535,6 +526,23 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                         with self.assertRaisesRegex(AssertionError, "structured_output exact values"):
                             await self.check(case)
                 assert_exact_request(self, read_observations(root / "core.jsonl"))
+
+    async def test_exact_run_fixture_is_portable(self):
+        for host in ("linux", "win32"):
+            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+                await self.test_exact_run_preserves_wire_and_result()
+
+    @needs_debug_core
+    async def test_debug_fixture_evidence_is_portable(self):
+        schema = {"type": "object", "properties": {"n": {"type": "integer"}},
+                  "required": ["n"], "additionalProperties": False}
+        for host in ("linux", "win32"):
+            with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
+                with self.assertRaises(RunSettingError):
+                    fixture_preflight(RunRequest("codex", self.root, Prompt.text("Synthetic."), output_schema=schema))
+                for provider in PROVIDERS:
+                    await self.structured_case(provider, schema, '{"n":1}', '{"n":1}')
+                await self.test_reports_through_real_core()
 
     @needs_debug_core
     async def test_structured_vectors_through_real_core(self):
@@ -761,7 +769,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             return Prompt.from_file(path)
         return Prompt.text(spec["text"])
 
-    async def drive(self, client, request, control, on_terminal, *, setting_error=None):
+    async def drive(self, client, request, control, on_terminal):
         """Consume the run as `control` says; call `on_terminal` once, when the result arrives."""
         cancel_after = control.get("cancel_after_events")
         leave_after = control.get("leave_after_events")
@@ -791,16 +799,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             # Leaving the scope settles the run, so the result counts as received here.
             terminal()
             events.extend([event async for event in stream])
-        if setting_error:
-            with self.assertRaises(RunSettingError) as refusal:
-                await session.wait()
-            error = refusal.exception
-            result = events[-1].result
-            self.assertEqual((error.code, error.message), (result.error.code, result.error.message))
-            self.assertIn(setting_error, error.message)
-            self.assertNotIn("started", [event.kind for event in events])
-        else:
-            result = await session.wait()
+        result = await session.wait()
         self.assert_stream(session, request, events, result)
         return events, result
 
@@ -827,15 +826,20 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         )
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
-        code = (expect["result"].get("error") or {}).get("code")
-        with self.confined_discovery(setup):
-            events, result = await self.drive(
-                client, request, case.get("control", {}), lambda: self.assert_released(locks),
-                setting_error=refused_opt_in(request, code),
-            )
+        refused = False
+        with self.confined_discovery(setup), patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core="core" in case)):
+            try:
+                events, result = await self.drive(client, request, case.get("control", {}), lambda: self.assert_released(locks))
+            except RunSettingError as error:
+                refused = True
+                events = []
+                from agent_subprocess import RunError
+                result = RunResult("preflight", request.provider, "failed", error=RunError(error.code, error.message))
+                self.assert_released(locks)
         self.assert_observed(case, workspace)
         self.assertFalse((self.root / SHELL_RAN).exists(), "a batch shim or script ran through a shell")
-        self.assert_events(expect.get("events", {}), events)
+        if not refused:
+            self.assert_events(expect.get("events", {}), events)
         self.assert_result(expect["result"], result)
         self.assert_redacted(
             [[event_view(event) for event in events], result_view(result)],

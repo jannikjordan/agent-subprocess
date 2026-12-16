@@ -87,3 +87,9 @@ python -m unittest discover -s examples/python/stream_run
 ```
 
 Windows runs the streaming tests and skips the console interrupt test.
+
+If you add `output_schema` or `reports`, catch `RunSettingError` around the
+whole `client.start` block. An excluded selection raises at context entry,
+so no handle or event exists. Once started, inspect `result.error` for
+installation and runtime failures. `stream.py` catches the entry exception
+at its command boundary.

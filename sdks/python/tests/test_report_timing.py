@@ -19,9 +19,9 @@ from unittest.mock import patch
 import _report_timing
 from _binaries import fake_cli, needs_debug_core, real_core
 from _scenarios import install_fake
-from agent_subprocess import Client, Prompt, RunRequest
+from agent_subprocess import Client, Prompt, RunRequest, _client
 from agent_subprocess._core import CORE_PATH_VARIABLE
-from test_conformance import CONFINE_HOOK, FIXTURE_ACCOUNTS, HOOK_PREFIX, report_scenario, report_spec
+from test_conformance import fixture_preflight, CONFINE_HOOK, FIXTURE_ACCOUNTS, HOOK_PREFIX, report_scenario, report_spec
 
 MARKER = '@@report {"name":"checks_finished","fields":{"passed":true,"count":2}}'
 SPEC = report_spec({"reports": [{"name": "checks_finished", "fields": {"passed": "boolean", "count": "integer"}}]})
@@ -90,7 +90,7 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
             request = RunRequest(provider, workspace, Prompt.text("Report the synthetic milestone."),
                                  deadline_seconds=20, reports=SPEC)
             reports = []
-            with patch.dict(os.environ, hooks):
+            with patch.dict(os.environ, hooks), patch.object(_client, "preflight", fixture_preflight):
                 async with Client(executables={provider: tuple(executable)}).start(request) as session:
                     async for event in session.events():
                         if event.kind == "report":

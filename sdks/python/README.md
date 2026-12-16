@@ -20,6 +20,15 @@ has a quick start, and the
 [session contract](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md)
 describes the API behavior.
 
+
+Requests for structured output or task reports can raise `RunSettingError`
+at operation entry, before a handle, event or core process exists. Catch around `await client.run(...)`
+or the `async with client.start(...)` block, rather than only `wait()`.
+The error names the feature, why it is excluded and the settings or build
+that enables it. `ProviderInfo.feature_status(...)` checks static schema and report
+eligibility for a selected permission and session mode without a subprocess.
+Installation and runtime checks still happen when a run starts.
+
 Python 3.11 or newer, no Python dependencies. Release wheels cover macOS
 (Apple Silicon), Linux (x64 and arm64), and Windows (x64 and arm64). The
 [MIT license](LICENSE) applies.
