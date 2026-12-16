@@ -28,6 +28,20 @@
     {"feature": "output_schema", "provider": "codex", "os": "linux", "permissions": "prompt_only", "retention": "ephemeral",
      "receipt": "2026-12-15 Linux x64 live receipt, codex-cli 0.177.4"},
     {"feature": "reports", "provider": "codex", "os": "linux", "permissions": "prompt_only", "retention": "ephemeral",
-     "receipt": "2026-12-15 Linux x64 live receipt, codex-cli 0.177.4, gpt-6-luna low"}
+     "receipt": "2026-12-15 Linux x64 live receipt, codex-cli 0.177.4, gpt-6-luna low"},
+    {"feature": "answer_deltas", "provider": "claude", "os": "linux", "permissions": "prompt_only", "retention": "resume",
+     "receipt": "2026-12-16 Linux x64 live receipt, Claude Code 2.1.348, haiku"},
+    {"feature": "answer_deltas", "provider": "claude", "os": "win32", "permissions": "prompt_only", "retention": "ephemeral",
+     "receipt": "2026-12-16 Windows 11 live receipt, Claude Code 2.1.348, haiku"},
+    {"feature": "answer_deltas", "provider": "claude", "os": "win32", "permissions": "prompt_only", "retention": "persistent",
+     "receipt": "2026-12-16 Windows 11 live receipt, Claude Code 2.1.348, haiku"},
+    {"feature": "answer_deltas", "provider": "claude", "os": "win32", "permissions": "prompt_only", "retention": "resume",
+     "receipt": "2026-12-16 Windows 11 live receipt, Claude Code 2.1.348, haiku"},
+    {"feature": "output_schema", "provider": "claude", "os": "win32", "permissions": "prompt_only", "retention": "ephemeral",
+     "receipt": "2026-12-16 Windows 11 live receipt, Claude Code 2.1.348, haiku"},
+    {"feature": "output_schema", "provider": "codex", "os": "win32", "permissions": "prompt_only", "retention": "ephemeral",
+     "receipt": "2026-12-16 Windows 11 live receipt, codex-cli 0.177.4"},
+    {"feature": "reports", "provider": "codex", "os": "win32", "permissions": "prompt_only", "retention": "ephemeral",
+     "receipt": "2026-12-16 Windows 11 live receipt, codex-cli 0.177.4, gpt-6-luna low"}
   ]
 }
