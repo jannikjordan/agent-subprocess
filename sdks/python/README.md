@@ -28,8 +28,9 @@ The error names the feature, why it is excluded and the settings or build
 that enables it. `ProviderInfo.feature_status(...)` checks static schema, report and delta
 eligibility for a selected permission and session mode without a subprocess.
 Installation and runtime checks still happen when a run starts.
-`RunRequest.answer_deltas` defaults to `False`. Explicit `True` is currently
-unverified for Claude and unavailable for clean Codex. Default Claude
+`RunRequest.answer_deltas` defaults to `False`. Explicit `True` works for the
+Claude routes with live evidence (macOS `prompt_only` and `workspace_read`,
+Linux `prompt_only` fresh runs) and is unavailable for clean Codex. Default Claude
 streaming is unchanged. [Delta contract](../../docs/session-contract.md#answer-deltas)
 
 Python 3.11 or newer, no Python dependencies. Release wheels cover macOS

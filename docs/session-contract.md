@@ -79,7 +79,8 @@ route. It does not choose a different transport or generate chunks from a
 completed snapshot. Short answers may arrive in one delta. Set at most one
 of `output_schema`, `reports` and `answer_deltas=True` in a run.
 
-No explicit D route is verified in this build. Claude D raises
+Claude D is verified for the routes listed in
+[provider evidence](providers.md#answer-deltas); other Claude D routes raise
 `RunSettingError` with the unverified route and required build. Clean Codex D
 raises it for both permission profiles and every retention mode: isolated
 exec sends snapshots, and Codex CLI 0.177.4 App Server lacks the isolation

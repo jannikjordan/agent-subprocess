@@ -5,8 +5,12 @@
 ### Added
 
 - Add `RunRequest.answer_deltas=False` and the `answer_deltas` wire feature.
-  Explicit live deltas currently raise `RunSettingError` for both providers:
-  Claude D has no live qualification yet; clean Codex exec supplies snapshots.
+  Explicit live deltas work for Claude on macOS (`prompt_only` and
+  `workspace_read`, fresh, persistent and resume) and Linux (`prompt_only`
+  fresh and persistent); other routes raise `RunSettingError`, and clean
+  Codex exec supplies snapshots, so Codex D is always refused.
+- Enable live-verified Linux x64 routes: structured output for Claude and
+  Codex and task reports for Codex, each fresh ephemeral `prompt_only`.
   `ProviderInfo.feature_status()` includes D and combinations with schemas or reports.
   Default Claude streaming keeps its native text deltas.
 
