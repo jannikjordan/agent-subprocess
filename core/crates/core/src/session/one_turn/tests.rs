@@ -359,28 +359,39 @@ fn assert_only_second_candidate_inferred(case: &Case, provider: &str) {
 
 #[tokio::test]
 async fn configured_serve_sends_one_prompt_and_settles_before_finished() {
-    let case = Case::new(success());
-    let (result, events) = case.run(case.request(), case.fixture()).await;
-    assert_eq!(result["result"]["status"], "succeeded", "{result}");
-    assert_eq!(result["result"]["text"], "Answer");
-    assert_eq!(result["result"]["native_session_id"], Value::Null);
-    assert_eq!(events.iter().filter(|e| e["kind"] == "started").count(), 1);
-    assert!(case.root.path().join("cleanup-started").exists());
-    let report: Value =
-        serde_json::from_slice(&fs::read(case.root.path().join("adapter-observed.json")).unwrap())
-            .unwrap();
-    assert_eq!(report["turns"], 1);
-    let native = fs::read_to_string(case.root.path().join("native-observed.jsonl")).unwrap();
-    assert_eq!(
-        native
-            .lines()
-            .filter(|line| serde_json::from_str::<Value>(line)
-                .unwrap()
-                .get("argv")
-                .is_some())
-            .count(),
-        1
-    );
+    for answer_deltas in [false, true] {
+        let case = Case::new(success());
+        let mut request = case.request();
+        request.answer_deltas = answer_deltas;
+        if answer_deltas {
+            assert!(crate::evidence::configured_deltas(
+                request.provider,
+                crate::platform::current().unwrap()
+            ));
+        }
+        let (result, events) = case.run(request, case.fixture()).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert_eq!(result["result"]["text"], "Answer");
+        assert_eq!(result["result"]["native_session_id"], Value::Null);
+        assert_eq!(events.iter().filter(|e| e["kind"] == "started").count(), 1);
+        assert!(case.root.path().join("cleanup-started").exists());
+        let report: Value = serde_json::from_slice(
+            &fs::read(case.root.path().join("adapter-observed.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["turns"], 1);
+        let native = fs::read_to_string(case.root.path().join("native-observed.jsonl")).unwrap();
+        assert_eq!(
+            native
+                .lines()
+                .filter(|line| serde_json::from_str::<Value>(line)
+                    .unwrap()
+                    .get("argv")
+                    .is_some())
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]
@@ -410,12 +421,22 @@ async fn configured_refuses_missing_consent_and_feature_combinations() {
         match variant {
             0 => fixture.workspace_trusted = false,
             1 => request.persistent = true,
-            2 => request.answer_deltas = true,
+            2 => {
+                request.answer_deltas = true;
+                request.output_schema = Some(serde_json::from_str(r#"{"type":"object"}"#).unwrap());
+            }
             3 => request.resume_session_id = Some("opaque".into()),
             _ => request.prompt = "x".repeat(TEXT_LIMIT + 1),
         }
         let (result, events) = case.run(request, fixture).await;
         assert_eq!(result["result"]["status"], "failed", "{result}");
+        if variant == 2 {
+            let error = &result["result"]["error"];
+            assert_eq!(error["code"], "unsupported_setting", "{result}");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("output_schema"), "{message}");
+            assert!(message.contains("answer_deltas"), "{message}");
+        }
         assert!(events.is_empty());
     }
 }
