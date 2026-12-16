@@ -15,6 +15,7 @@ pub(crate) struct Fixture {
     pub environment: crate::platform::Environment,
     pub adapter: PathBuf,
     pub workspace_trusted: bool,
+    pub managed: crate::providers::claude_session::configured::Sources,
 }
 
 tokio::task_local! {
@@ -27,9 +28,11 @@ struct State {
     deadline: Instant,
     screen: Option<Arc<Screen>>,
     text: String,
+    model: Option<String>,
     bytes: usize,
     completed: bool,
     failure: Option<Failure>,
+    policy: Option<crate::providers::claude_session::configured::Policy>,
 }
 
 pub(crate) fn fixture_enabled() -> bool {
@@ -39,7 +42,15 @@ pub(super) fn active() -> bool {
     STATE.try_with(|_| ()).is_ok()
 }
 pub(super) fn adapter_path() -> Option<PathBuf> {
-    active().then(|| FIXTURE.with(|fixture| fixture.adapter.clone()))
+    active()
+        .then(|| FIXTURE.with(|fixture| fixture.adapter.clone()))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+pub(crate) fn claude_policy() -> Option<crate::providers::claude_session::configured::Policy> {
+    STATE
+        .try_with(|state| state.borrow().policy.clone())
+        .ok()
+        .flatten()
 }
 pub(super) fn bind_environment(mut request: OpenSession) -> OpenSession {
     if active() {
@@ -69,6 +80,9 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
     STATE.with(|state| {
         let mut state = state.borrow_mut();
         match frame["kind"].as_str() {
+            Some("session") => {
+                state.model = frame["data"]["model"].as_str().map(str::to_owned);
+            }
             Some("turn_started") => writer.event(RunEvent::Plain(EventKind::Started, None)),
             Some(kind @ ("answer_snapshot" | "answer_delta")) => {
                 let Some(text) = frame["data"]["text"].as_str() else {
@@ -328,9 +342,11 @@ pub(crate) async fn run(
         deadline,
         screen: None,
         text: String::new(),
+        model: None,
         bytes: 0,
         completed: false,
         failure: None,
+        policy: None,
     });
     let result = STATE.scope(state, async {
         let execution = async {
@@ -344,10 +360,18 @@ pub(crate) async fn run(
             }
             crate::operation::check_executable(request.executable.as_deref())?;
             // This happens before adapter preparation, including help/version and account probes.
-            let (screen, environment) = screen(&request, deadline)?;
+            let (mut screen, environment) = screen(&request, deadline)?;
+            let policy = if adapter_path().is_none() {
+                let sources = FIXTURE.with(|f| f.managed.clone());
+                Some(crate::providers::claude_session::configured::Policy::resolve(&mut screen, &sources, &request.selection, &environment)?)
+            } else { None };
             screen.check_async(environment.clone()).await?;
             let screen = Arc::new(screen);
-            STATE.with(|state| state.borrow_mut().screen = Some(screen.clone()));
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.screen = Some(screen.clone());
+                state.policy = policy.map(|model| crate::providers::claude_session::configured::Policy::new(model, screen.clone(), &environment));
+            });
             let id = RunIdentity { run_id: request.run_id.clone(), provider: request.provider };
             let mut frame = json!({
                 "permissions":"user_cli", "workspace_trusted":true, "approval_mode":"ask",
@@ -393,7 +417,7 @@ pub(crate) async fn run(
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
                 text: failure.is_none().then(|| std::mem::take(&mut state.text)),
                 error: failure.map(|f| f.to_json()), native_session_id: None,
-                actual_model: None, usage: None, structured_output: None,
+                actual_model: state.model.take(), usage: None, structured_output: None,
             }
         })
     }).await;

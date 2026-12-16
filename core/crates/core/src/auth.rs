@@ -588,7 +588,19 @@ async fn check_claude(
         status.extend_from_slice(record);
         Ok(Reply::Nothing)
     };
-    let status_command = command(argv, claude_status_launch().argv());
+    #[cfg(test)]
+    let status_launch = if crate::session::one_turn::claude_policy().is_some() {
+        {
+            let mut launch = claude_status_launch();
+            launch.globals.clear();
+            launch
+        }
+    } else {
+        claude_status_launch()
+    };
+    #[cfg(not(test))]
+    let status_launch = claude_status_launch();
+    let status_command = command(argv, status_launch.argv());
     let invocation = Invocation {
         argv: &status_command,
         cwd,

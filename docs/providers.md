@@ -696,3 +696,34 @@ until cleanup completes. Codex remains refused at the screening seam pending
 S1-X. No provider, feature bit or evidence cell is enabled by these fixtures.
 Provider startup and account attestation still belong to the configured adapter
 work, followed by separate public activation and qualification.
+
+### Private Claude configured adapter
+
+Configured one-shot runs remain unavailable to users. The private adapter tests
+use auth status for subscription and first-party account checks, followed by a
+correlated initialize response and `system/init` before sending the prompt.
+The init must report the expected model, workspace, manual mode, session ID,
+tool and MCP arrays, and `apiKeySource="none"`. Missing or contradictory startup
+data refuses the run. The same checks apply to later init and mode reports.
+
+The file-managed model guard reads `model` from the system
+`managed-settings.json`, then visible `*.json` fragments in
+`managed-settings.d` in alphabetical order. A later model replaces an earlier
+one. A matching or omitted caller selection leaves `--model` absent; a different
+caller selection refuses before any CLI launch. Unverified aliases are compared
+literally. Other managed keys, including model environment variables, model
+lists and overrides, are left to Claude and can cause an effective-model
+mismatch refusal. [Managed file locations and fragments](https://code.claude.com/docs/en/managed-settings)
+
+This guard does not read server-managed settings, macOS MDM preferences or
+Windows registry policy. A caller `--model` can override model choices from
+those sources. The guard therefore does not promise authority preservation for
+those sources. Windows uses the Program Files known folder, never the legacy
+ProgramData path. File and fragment membership changes stop the operation;
+these checks are observations, not an atomic filesystem snapshot.
+
+Account-authorized credits and overage can be consumed during a turn. Native
+quota failures are reported without a library retry, prompt replay, account
+switch or billing action. Cancellation cannot undo already authorized charges.
+These private tests qualify no public evidence cell and make no live account,
+retention, platform or native-delta claim.

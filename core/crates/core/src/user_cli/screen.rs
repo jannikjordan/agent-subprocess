@@ -229,6 +229,7 @@ pub(crate) struct Screen {
     bytes: usize,
     candidates: HashSet<PathBuf>,
     witnesses: Vec<Witness>,
+    listings: Vec<(PathBuf, Vec<PathBuf>)>,
     environment: Environment,
     slow_check: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
@@ -241,6 +242,7 @@ impl Screen {
             bytes: 0,
             candidates: HashSet::new(),
             witnesses: vec![],
+            listings: vec![],
             environment,
             slow_check: None,
         }
@@ -276,6 +278,36 @@ impl Screen {
             self.witness(parent, true)?;
         }
         Ok(())
+    }
+    /// Bind fragment membership as well as file contents, including an absent directory.
+    pub(crate) fn json_directory(&mut self, path: &Path) -> Result<Vec<PathBuf>> {
+        self.parents(path)?;
+        self.witness(path, true)?;
+        let paths = self.list_json(path)?;
+        self.listings.push((path.to_owned(), paths.clone()));
+        Ok(paths)
+    }
+    fn list_json(&self, path: &Path) -> Result<Vec<PathBuf>> {
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(_) => return Err(self.error(Refusal::Unsafe)),
+        };
+        let mut paths = Vec::new();
+        for (index, entry) in entries.enumerate() {
+            self.time()?;
+            if index >= MAX_PATHS {
+                return Err(self.error(Refusal::Unsafe));
+            }
+            let entry = entry.map_err(|_| self.error(Refusal::Unsafe))?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or_else(|| self.error(Refusal::Unsafe))?;
+            if !name.starts_with('.') && name.ends_with(".json") {
+                paths.push(entry.path());
+            }
+        }
+        paths.sort();
+        Ok(paths)
     }
     fn witness(&mut self, path: &Path, directory: bool) -> Result<()> {
         if self.witnesses.iter().any(|w| w.path == path) {
@@ -402,6 +434,11 @@ impl Screen {
         self.time()?;
         if environment != &self.environment {
             return Err(self.error(Refusal::Stability));
+        }
+        for (path, previous) in &self.listings {
+            if &self.list_json(path)? != previous {
+                return Err(self.error(Refusal::Stability));
+            }
         }
         for witness in &self.witnesses {
             let changed = || self.error(Refusal::Stability);

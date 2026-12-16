@@ -488,3 +488,22 @@ session tests cover approval receipt ordering, expiry, stale grants and blocked
 writes. Provider adapters must repeat their own startup and control scripts
 before qualification. Full stage-B checks through a long-lived Python client,
 provider startup attestations and stage-C account checks remain pending.
+
+### Private Claude configured adapter checks
+
+The UC tests in `session/one_turn/tests.rs::claude_configured` pass requests
+through `serve`, S1 screening and the actual Claude stream-json adapter with
+fake CLI processes. Startup frames use auth status and system/init fields;
+no account or selected-model fields are invented in initialize.
+
+The cases cover managed file and fragment precedence, ignored files and keys,
+exact model matching, zero-exec conflict and parse refusals, account and startup
+contradictions, missing init, snapshots and excluded nested/hook output,
+approval denial, quota at entry and mid-turn, credit continuation, completion,
+nonzero exit, timeout, cancellation and live file/policy drift. Each run asserts
+one terminal result through the existing U1 harness. A fixture-local claim
+namespace keeps these checks independent of the worker account's claim store.
+
+All configured public routes and evidence remain disabled. Live qualification
+and cross-platform execution are separate activation gates. The managed-source
+limitations are recorded in [the provider guide](providers.md#private-claude-configured-adapter).

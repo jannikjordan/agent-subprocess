@@ -38,6 +38,7 @@ impl Case {
             home: self.home.clone(),
             adapter: self.adapter.clone(),
             workspace_trusted: true,
+            managed: Default::default(),
             environment: crate::auth::configured_environment(
                 &[
                     ("HOME".into(), self.home.clone().into_os_string()),
@@ -731,5 +732,664 @@ async fn approvals_and_saturation_are_processed_while_native_child_is_alive() {
             if count == 2 { "succeeded" } else { "failed" }
         );
         assert!(case.root.path().join("cleanup-started").exists());
+    }
+}
+
+mod claude_configured {
+    use super::*;
+    const ID: &str = "00000000-0000-4000-8000-000000000c1a";
+    fn setup(caller: Option<&str>, managed: Option<Value>) -> (Case, RunFrame, Fixture) {
+        let case = Case::new(vec![]);
+        fs::create_dir(case.home.join(".claude")).unwrap();
+        let mut fixture = case.fixture();
+        fixture.adapter = PathBuf::new();
+        let policy = case.home.join("managed-settings.json");
+        if let Some(managed) = managed {
+            fs::write(&policy, managed.to_string()).unwrap();
+        }
+        fixture.managed =
+            crate::providers::claude_session::configured::Sources(Some(case.home.clone()));
+        let mut request = case.request();
+        request.selection.model = caller.map(str::to_owned);
+        let model = "managed-model";
+        let init = json!({"type":"system","subtype":"init","permissionMode":"manual","cwd":case.cwd,
+            "session_id":ID,"model":model,"tools":[],"mcp_servers":[],"apiKeySource":"none"});
+        let script = json!([
+            {"expect":{"type":"control_request","request_id":"initialize"}},
+            {"send":{"type":"control_response","response":{"request_id":"initialize","subtype":"success",
+                "response":{"current_permission_mode":"manual"}}}},
+            {"send":init},
+            {"expect":{"type":"user"}},
+            {"send":{"type":"assistant","session_id":ID,"message":{"role":"assistant","model":model,
+                "content":[{"type":"text","text":"Answer"}]}}},
+            {"send":{"type":"result","session_id":ID,"subtype":"success","is_error":false,"uuid":"result"}}
+        ]);
+        fs::write(case.root.path().join("native.json"), json!({
+            "version":"2.1.348 (Claude Code)", "observe":"native-observed.jsonl",
+            "record_env":["HOME","CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"],
+            "account":{"result":{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}},
+            "session":{"script":script}
+        }).to_string()).unwrap();
+        (case, request, fixture)
+    }
+    fn records(case: &Case) -> Vec<Value> {
+        fs::read_to_string(case.root.path().join("native-observed.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+    fn edit(case: &Case, update: impl FnOnce(&mut Value)) {
+        let path = case.root.path().join("native.json");
+        let mut value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        update(&mut value);
+        fs::write(path, value.to_string()).unwrap();
+    }
+    #[tokio::test]
+    async fn uc_managed_model_omits_flag_even_when_equal() {
+        for caller in [None, Some("managed-model")] {
+            let (case, request, fixture) = setup(caller, Some(json!({"model":"managed-model"})));
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+            let records = records(&case);
+            let runs: Vec<_> = records
+                .iter()
+                .filter(|r| {
+                    r["argv"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == "--print"))
+                })
+                .collect();
+            assert_eq!(runs.len(), 1);
+            let argv = runs[0]["argv"].as_array().unwrap();
+            assert!(
+                !argv
+                    .iter()
+                    .any(|a| a == "--model" || a == "--safe-mode" || a == "--restricted")
+            );
+            assert!(argv.iter().any(|a| a == "--no-session-persistence"));
+            for record in records.iter().filter(|r| r.get("argv").is_some()) {
+                assert_eq!(
+                    record["env"]["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"],
+                    Value::Null
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn uc_model_conflict_and_unresolved_have_zero_exec() {
+        for (model, policy, message) in [
+            (
+                Some("other"),
+                Some(json!({"model":"managed-model"})),
+                "Claude user configuration selects an administrator-managed model that conflicts with model. Omit model or request the same verified managed model; no CLI was launched.",
+            ),
+            (
+                None,
+                Some(json!({"model":false})),
+                "Claude user configuration could not establish the administrator-managed model before launch. Use a worker that can resolve the applicable managed policy; no CLI was launched.",
+            ),
+        ] {
+            let (case, request, fixture) = setup(model, policy);
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(
+                result["result"]["error"]["code"], "unsupported_setting",
+                "{result}"
+            );
+            assert_eq!(result["result"]["error"]["message"], message);
+            assert!(records(&case).is_empty());
+        }
+    }
+    #[tokio::test]
+    async fn uc_explicit_model_without_managed_selection_preserves_flag() {
+        let (case, request, fixture) = setup(Some("managed-model"), None);
+        let (result, _) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert!(
+            records(&case)
+                .iter()
+                .any(|r| r["argv"].as_array().is_some_and(|a| a
+                    .windows(2)
+                    .any(|p| p == [json!("--model"), json!("managed-model")])))
+        );
+    }
+    #[tokio::test]
+    async fn uc_startup_failures_settle_once() {
+        for failure in ["account", "mode", "model", "tools", "cwd", "init"] {
+            let (case, request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            edit(&case, |v| {
+                let script = v["session"]["script"].as_array_mut().unwrap();
+                match failure {
+                    "account" => script[2]["send"]["apiKeySource"] = json!("user"),
+                    "mode" => {
+                        script[1]["send"]["response"]["response"]["current_permission_mode"] =
+                            json!("auto")
+                    }
+                    "model" => script[2]["send"]["model"] = json!("other"),
+                    "tools" => script[2]["send"]["tools"] = Value::Null,
+                    "cwd" => script[2]["send"]["cwd"] = json!("different"),
+                    "init" => script[1]["send"]["response"]["request_id"] = json!("wrong"),
+                    _ => unreachable!(),
+                }
+                script.truncate(3);
+                script.push(json!({"expect_eof":true}));
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(result["result"]["status"], "failed", "{failure}: {result}");
+            if matches!(failure, "account" | "mode" | "model" | "init") {
+                assert!(
+                    !records(&case)
+                        .iter()
+                        .any(|r| r["received"]["type"] == "user"),
+                    "{failure}"
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn uc_fragment_precedence_and_ignored_keys() {
+        let (case, request, fixture) = setup(Some("managed-model"), Some(json!({"model":"lower"})));
+        let dir = case.home.join("managed-settings.d");
+        fs::create_dir(&dir).unwrap();
+        for (name, value) in [
+            ("10-first.json", json!({"model":"first"})),
+            (
+                "20-final.json",
+                json!({"model":"managed-model", "modelOverrides":{}, "availableModels":[],
+                "env":{"ANTHROPIC_MODEL":"unread-env"},"fallbackModel":"unread-fallback"}),
+            ),
+            (".hidden.json", json!({"model":"hidden"})),
+            ("30-ignored.txt", json!({"model":"ignored"})),
+        ] {
+            fs::write(dir.join(name), value.to_string()).unwrap();
+        }
+        let (result, _) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert!(
+            records(&case)
+                .iter()
+                .filter_map(|r| r["argv"].as_array())
+                .all(|a| !a.iter().any(|v| v == "--model"))
+        );
+    }
+
+    #[tokio::test]
+    async fn uc_invalid_files_aliases_and_ordinary_conflicts_refuse_before_exec() {
+        for raw in [
+            r#"{"model":null}"#,
+            r#"{"model":""}"#,
+            r#"{"model":"managed-model","model":"other"}"#,
+            "{",
+            "[]",
+        ] {
+            let (case, request, fixture) = setup(None, None);
+            fs::write(case.home.join("managed-settings.json"), raw).unwrap();
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(
+                result["result"]["error"]["code"], "unsupported_setting",
+                "{result}"
+            );
+            assert!(records(&case).is_empty());
+        }
+        for caller in ["haiku", "managed-model-alias"] {
+            let (case, request, fixture) =
+                setup(Some(caller), Some(json!({"model":"managed-model"})));
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(result["result"]["error"]["code"], "unsupported_setting");
+            assert!(records(&case).is_empty());
+        }
+        let (case, request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+        fs::write(
+            case.home.join(".claude/settings.json"),
+            r#"{"apiKeyHelper":"inert"}"#,
+        )
+        .unwrap();
+        let (result, _) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["error"]["code"], "unsupported_setting");
+        assert!(records(&case).is_empty());
+    }
+
+    #[tokio::test]
+    async fn uc_probe_identity_and_source_changes_never_reach_prompt() {
+        for kind in ["key", "provider", "missing", "changed"] {
+            let (case, request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            edit(&case, |v| match kind {
+                "key" => v["account"]["result"]["authMethod"] = json!("api_key"),
+                "provider" => v["account"]["result"]["apiProvider"] = json!("bedrock"),
+                "missing" => v["account"]["result"]["subscriptionType"] = Value::Null,
+                "changed" => {
+                    v["account"]["before"] = json!([{"touch":"home/managed-settings.json"}])
+                }
+                _ => unreachable!(),
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(result["result"]["status"], "failed", "{kind}: {result}");
+            assert!(
+                records(&case)
+                    .iter()
+                    .all(|r| r["received"]["type"] != "user")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uc_missing_init_and_each_init_contradiction_write_zero_prompts() {
+        for field in [
+            "model",
+            "permissionMode",
+            "session_id",
+            "apiKeySource",
+            "tools",
+            "mcp_servers",
+            "cwd",
+            "absent",
+        ] {
+            let (case, mut request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            request.deadline_seconds = 0.5;
+            edit(&case, |v| {
+                let script = v["session"]["script"].as_array_mut().unwrap();
+                if field == "absent" {
+                    script.remove(2);
+                } else {
+                    script[2]["send"].as_object_mut().unwrap().remove(field);
+                }
+                script.truncate(if field == "absent" { 2 } else { 3 });
+                script.push(json!({"expect_eof":true}));
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_ne!(result["result"]["status"], "succeeded", "{field}: {result}");
+            assert!(
+                records(&case)
+                    .iter()
+                    .all(|r| r["received"]["type"] != "user")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uc_native_snapshots_exclude_nested_and_hook_text_and_deltas() {
+        let (case, request, fixture) = setup(None, None);
+        edit(&case, |v| {
+            let steps = v["session"]["script"].as_array_mut().unwrap();
+            steps.insert(
+                5,
+                json!({"send":{"type":"assistant","session_id":ID,"parent_tool_use_id":"nested",
+                "message":{"content":[{"type":"text","text":"Nested"}]}}}),
+            );
+            steps.insert(6, json!({"send":{"type":"result","session_id":ID,"parent_tool_use_id":"nested","subtype":"success","is_error":false}}));
+            steps.insert(7, json!({"send":{"type":"system","subtype":"hook_response","session_id":ID,"text":"Hook"}}));
+            steps.insert(8, json!({"send":{"type":"stream_event","session_id":ID,"event":{"type":"content_block_delta",
+                "delta":{"type":"text_delta","text":"Delta"}}}}));
+            steps.insert(
+                9,
+                json!({"send":{"type":"assistant","session_id":ID,"message":{"role":"assistant",
+                "model":"managed-model","content":[{"type":"text","text":"Replacement"}]}}}),
+            );
+        });
+        let (result, events) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["text"], "Replacement", "{result}");
+        let texts: Vec<_> = events.iter().filter_map(|e| e["text"].as_str()).collect();
+        assert!(
+            !texts
+                .iter()
+                .any(|t| matches!(*t, "Nested" | "Hook" | "Delta"))
+        );
+    }
+
+    #[tokio::test]
+    async fn uc_limits_completion_and_exit_are_authoritative() {
+        for kind in [
+            "entry_limit",
+            "mid_limit",
+            "credits",
+            "nonzero",
+            "no_result",
+            "empty",
+            "failed",
+        ] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                match kind {
+                    "entry_limit" => {
+                        steps.remove(4);
+                        steps[4]["send"]["is_error"] = json!(true);
+                        steps[4]["send"]["errors"] = json!(["rate limit exceeded"]);
+                    }
+                    "mid_limit" => {
+                        steps[5]["send"]["is_error"] = json!(true);
+                        steps[5]["send"]["errors"] = json!(["status 429"]);
+                        steps.insert(5, json!({"send":{"type":"assistant","session_id":ID,"uuid":"tool-frame",
+                            "message":{"model":"managed-model","content":[{"type":"tool_use","id":"inert-loop","name":"Read","input":{"file_path":"synthetic.txt"}}]}}}));
+                        steps.insert(6, json!({"send":{"type":"user","session_id":ID,"uuid":"tool-result",
+                            "message":{"content":[{"type":"tool_result","tool_use_id":"inert-loop","content":"Synthetic"}]}}}));
+                    }
+                    "credits" => steps.insert(
+                        4,
+                        json!({"send":{"type":"system","subtype":"api_retry","attempt":1}}),
+                    ),
+                    "nonzero" => steps.push(json!({"exit":7})),
+                    "no_result" => {
+                        steps.pop();
+                        steps.push(json!({"exit":0}));
+                    }
+                    "empty" => steps[4]["send"]["message"]["content"] = json!([]),
+                    "failed" => steps[5]["send"]["is_error"] = json!(true),
+                    _ => unreachable!(),
+                }
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(
+                result["result"]["status"],
+                if kind == "credits" {
+                    "succeeded"
+                } else {
+                    "failed"
+                },
+                "{kind}: {result}"
+            );
+            if kind.ends_with("limit") {
+                assert_eq!(
+                    result["result"]["error"]["code"], "quota_exceeded",
+                    "{result}"
+                );
+            }
+            assert_eq!(
+                records(&case)
+                    .iter()
+                    .filter(|r| r["received"]["type"] == "user")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uc_policy_drift_and_cancellation_stop_a_live_child() {
+        for kind in ["cancel", "file", "fragment", "status", "model", "session"] {
+            let (case, mut request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            request.deadline_seconds = 2.0;
+            fs::create_dir(case.home.join("managed-settings.d")).unwrap();
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                steps.truncate(4);
+                steps.push(json!({"touch":"active-child"}));
+                match kind {
+                    "status" => steps.push(json!({"send":{"type":"system","subtype":"status","session_id":ID,"permissionMode":"auto"}})),
+                    "model" => { let mut init = steps[2].clone(); init["send"]["model"] = json!("other"); steps.push(init); },
+                    "session" => { let mut init = steps[2].clone(); init["send"]["session_id"] = json!("00000000-0000-4000-8000-000000000c1b"); steps.push(init); },
+                    _ => {},
+                }
+                steps.push(json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}},"capture":{"interrupt":"/request_id"}}));
+                steps.push(json!({"send":{"type":"control_response","response":{"request_id":{"$var":"interrupt"},"subtype":"success","response":{}}}}));
+                steps.push(json!({"send":{"type":"result","session_id":ID,"subtype":"error","is_error":true,"terminal_reason":"aborted_tools"}}));
+                steps.push(json!({"expect_eof":true}));
+            });
+            let (result, _) = case
+                .run_controlled(request, fixture, vec![], |_, stop| {
+                    let case = &case;
+                    async move {
+                        barrier(&case.root.path().join("active-child")).await;
+                        match kind {
+                            "cancel" => stop.request(StopReason::Cancel),
+                            "file" => fs::write(
+                                case.home.join("managed-settings.json"),
+                                r#"{"model":"other"}"#,
+                            )
+                            .unwrap(),
+                            "fragment" => {
+                                fs::write(case.home.join("managed-settings.d/new.json"), "{}")
+                                    .unwrap()
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .await;
+            assert_ne!(result["result"]["status"], "succeeded", "{kind}: {result}");
+            if kind == "cancel" {
+                assert_eq!(result["result"]["status"], "cancelled");
+            }
+            if matches!(kind, "file" | "fragment") {
+                assert_eq!(
+                    result["result"]["error"]["code"], "unsupported_setting",
+                    "{result}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn uc_startup_and_active_requests_deny_and_preserve_answer() {
+        let (case, request, fixture) = setup(None, None);
+        edit(&case, |v| {
+            let steps = v["session"]["script"].as_array_mut().unwrap();
+            steps.insert(1, json!({"send":{"type":"control_request","request_id":"early",
+                "request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"early-tool","input":{}}}}));
+            steps.insert(2, json!({"expect":{"type":"control_response","response":{"request_id":"early","response":{"behavior":"deny"}}}}));
+            steps.insert(6, json!({"send":{"type":"control_request","request_id":"active",
+                "request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"active-tool","input":{"file_path":"synthetic.txt","content":"data"}}}}));
+            steps.push(json!({"expect":{"type":"control_response","response":{"request_id":"active","response":{"behavior":"deny"}}}}));
+        });
+        let (result, events) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert_eq!(result["result"]["actual_model"], "managed-model");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["kind"] == "approval_request")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["kind"] == "approval_resolved")
+                .count(),
+            1
+        );
+        assert!(
+            records(&case)
+                .iter()
+                .all(|r| r.get("assertion_failed").is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn uc_deadline_stops_missing_init_and_retry_without_replaying() {
+        for startup in [true, false] {
+            let (case, mut request, fixture) = setup(None, None);
+            request.deadline_seconds = 0.5;
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                steps.truncate(if startup { 2 } else { 4 });
+                steps.push(json!({"wait_for_file":"never-released"}));
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(result["result"]["status"], "timed_out", "{result}");
+            assert_eq!(
+                records(&case)
+                    .iter()
+                    .filter(|r| r["received"]["type"] == "user")
+                    .count(),
+                if startup { 0 } else { 1 }
+            );
+        }
+    }
+    #[tokio::test]
+    async fn uc_review_assistant_errors_latch_before_publication() {
+        for (error, code) in [
+            ("rate_limit", "quota_exceeded"),
+            ("authentication_failed", "auth_required"),
+        ] {
+            for terminal_error in [false, true] {
+                let (case, request, fixture) = setup(None, None);
+                edit(&case, |v| {
+                    let steps = v["session"]["script"].as_array_mut().unwrap();
+                    let mut failure = steps[4].clone();
+                    failure["send"]["error"] = json!(error);
+                    failure["send"]["message"]["content"][0]["text"] = json!("Error payload");
+                    steps.insert(4, failure);
+                    if terminal_error {
+                        steps[6]["send"]["is_error"] = json!(true);
+                        steps[6]["send"]["errors"] = json!(["Unrecognized terminal prose"]);
+                    }
+                });
+                let (result, events) = case.run(request, fixture).await;
+                assert_eq!(result["result"]["error"]["code"], code, "{result}");
+                assert!(events.iter().all(|e| e["kind"] != "answer_snapshot"));
+                assert!(result["result"]["text"].is_null());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn uc_review_primary_model_drift_rejects_text_but_nested_is_separate() {
+        for nested in [false, true] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let mut drift = steps[4].clone();
+                drift["send"]["message"]["model"] = json!("other");
+                drift["send"]["message"]["content"][0]["text"] = json!("Wrong model");
+                if nested {
+                    drift["send"]["agent_id"] = json!("nested-agent");
+                }
+                steps.insert(4, drift);
+            });
+            let (result, events) = case.run(request, fixture).await;
+            assert_eq!(
+                result["result"]["status"],
+                if nested { "succeeded" } else { "failed" },
+                "{result}"
+            );
+            if !nested {
+                assert_eq!(result["result"]["error"]["code"], "unsupported_setting");
+            }
+            assert!(events.iter().all(|e| e["text"] != "Wrong model"));
+        }
+    }
+
+    #[tokio::test]
+    async fn uc_review_shutdown_checks_conflicts_and_identical_replays() {
+        for delivery in ["steps", "batch", "after_eof"] {
+            for kind in ["replay", "different_uuid", "same_uuid", "same_uuid_text"] {
+                let (case, request, fixture) = setup(None, None);
+                edit(&case, |v| {
+                    let steps = v["session"]["script"].as_array_mut().unwrap();
+                    let first = steps.pop().unwrap()["send"].clone();
+                    let mut second = first.clone();
+                    if kind == "same_uuid_text" {
+                        second["result"] = json!("Changed content");
+                    } else if kind != "replay" {
+                        second["is_error"] = json!(true);
+                        second["subtype"] = json!("error_during_execution");
+                        if kind == "different_uuid" {
+                            second["uuid"] = json!("second-result");
+                        }
+                    }
+                    if delivery == "batch" {
+                        steps.push(json!({"stdout":format!("{}\n{}\n", first, second)}));
+                    } else {
+                        steps.push(json!({"send":first}));
+                        if delivery == "after_eof" {
+                            steps.push(json!({"expect_eof":true}));
+                        }
+                        steps.push(json!({"send":second}));
+                    }
+                });
+                let (result, _) = case.run(request, fixture).await;
+                assert_eq!(
+                    result["result"]["status"],
+                    if kind == "replay" {
+                        "succeeded"
+                    } else {
+                        "failed"
+                    },
+                    "{delivery}/{kind}: {result}"
+                );
+                if kind != "replay" {
+                    assert_eq!(
+                        result["result"]["error"]["code"], "protocol_error",
+                        "{result}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn uc_review_shutdown_is_bounded_by_bytes_frames_and_deadline() {
+        for kind in ["frames", "bytes", "deadline"] {
+            let (case, mut request, fixture) = setup(None, None);
+            if kind == "deadline" {
+                request.deadline_seconds = 2.0;
+            }
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                steps.push(json!({"expect_eof":true}));
+                if kind == "deadline" {
+                    steps.push(json!({"wait_for_file":"never-released"}));
+                } else {
+                    let frame = if kind == "bytes" {
+                        json!({"type":"system","text":"x".repeat(900 * 1024)})
+                    } else {
+                        json!({"type":"system","subtype":"notice"})
+                    };
+                    let count = if kind == "bytes" { 5 } else { 260 };
+                    steps.push(json!({"stdout":format!("{}\n",frame),"repeat":count}));
+                }
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_ne!(result["result"]["status"], "succeeded", "{kind}: {result}");
+            if kind == "deadline" {
+                assert_eq!(result["result"]["status"], "timed_out");
+            } else {
+                assert_eq!(
+                    result["result"]["error"]["code"], "protocol_error",
+                    "{kind}: {result}"
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn uc_review_synthetic_diagnostics_do_not_publish_or_hide_errors() {
+        for (model, error, code) in [
+            ("<synthetic>", None, None),
+            ("<synthetic>", Some("rate_limit"), Some("quota_exceeded")),
+            (
+                "<synthetic>",
+                Some("authentication_failed"),
+                Some("auth_required"),
+            ),
+            ("<synthetic-extra>", None, Some("unsupported_setting")),
+        ] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let mut diagnostic = steps[4].clone();
+                diagnostic["send"]["message"]["model"] = json!(model);
+                diagnostic["send"]["message"]["content"][0]["text"] = json!("Diagnostic text");
+                if let Some(error) = error {
+                    diagnostic["send"]["error"] = json!(error);
+                }
+                steps.insert(4, diagnostic);
+            });
+            let (result, events) = case.run(request, fixture).await;
+            let snapshots: Vec<_> = events
+                .iter()
+                .filter(|e| e["kind"] == "answer_snapshot")
+                .map(|e| e["text"].clone())
+                .collect();
+            if let Some(code) = code {
+                assert_eq!(result["result"]["status"], "failed", "{result}");
+                assert_eq!(result["result"]["error"]["code"], code, "{result}");
+                assert!(snapshots.is_empty());
+            } else {
+                assert_eq!(result["result"]["status"], "succeeded", "{result}");
+                assert_eq!(result["result"]["text"], "Answer");
+                assert_eq!(snapshots, vec![json!("Answer")]);
+            }
+        }
     }
 }
