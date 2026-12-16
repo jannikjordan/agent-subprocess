@@ -74,6 +74,10 @@ impl Workspace {
         let mut env = vec![
             ("DO_NOT_TRACK".into(), "0".into()),
             (KEY.into(), SECRET.into()),
+            (
+                hooks::SESSION_CONTROL_TIMEOUT.into(),
+                "session-exit:5000".into(),
+            ),
         ];
         if let Some(config) = &self.config {
             env.push(("CLAUDE_CONFIG_DIR".into(), config.to_str().unwrap().into()));

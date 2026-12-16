@@ -62,7 +62,8 @@ pub const SATURATE_ID_FILTER: &str = "AGENT_SUBPROCESS_CORE_TEST_SATURATE_ID_FIL
 pub const EVIDENCE_OFF: &str = "AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF";
 /// The S14 adapter handoff file for an interactive conformance case.
 pub const ADAPTER: &str = "AGENT_SUBPROCESS_CORE_TEST_ADAPTER";
-/// `<label>:<milliseconds>`: shorten a native session control deadline in tests.
+/// `<label>:<milliseconds>`: override a native session control deadline in tests.
+/// `session-exit` overrides the fallback wait for a failed or reopened session to exit.
 pub const SESSION_CONTROL_TIMEOUT: &str = "AGENT_SUBPROCESS_CORE_TEST_SESSION_CONTROL_TIMEOUT";
 
 /// The marker the core prints on stderr when confinement dropped a candidate.

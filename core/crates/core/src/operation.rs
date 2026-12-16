@@ -1268,11 +1268,16 @@ mod tests {
                         } else {
                             (&b, b_version, b_schema)
                         };
-                        assert_eq!(info.executable.as_deref(), base.to_str());
+                        assert_eq!(
+                            info.executable.as_deref(),
+                            base.to_str(),
+                            "{}",
+                            info.to_json()
+                        );
                         assert_eq!(info.version.as_deref(), Some(version));
                         assert!(info.compatible);
                         assert_eq!(info.features.contains(&feature), has_schema);
-                        assert!(info.interactive);
+                        assert!(info.interactive, "{}", info.to_json());
 
                         for (binary, version, base, schema, interactive) in [
                             (&a, a_version, a_base, a_schema, false),
