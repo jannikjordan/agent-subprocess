@@ -596,7 +596,8 @@ mod tests {
                     request: "native".into(),
                     item: None,
                 },
-                preview: json!({"kind":"tool"}),
+                preview: json!({"kind":"tool","preview_complete":true,"decisions":["allow","deny"],
+                    "action":{"tool":"Write","input":{},"paths":[]}}),
                 credit: None,
             }))
             .await
@@ -617,7 +618,6 @@ mod tests {
                         credit: request.credit,
                     },
                     reason: "answered",
-                    refusal: "deny",
                     deadline: None,
                 },
                 |reply| Some(json!({"decision": reply.decision})),

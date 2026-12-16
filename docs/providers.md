@@ -313,6 +313,54 @@ It removes the schema file after process settlement and before the
 terminal result. A forced core exit or refused cleanup can leave private
 residue. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode#create-structured-outputs-with-a-schema)
 
+### Linux schema-file storage
+
+Codex structured output needs a temporary base outside the workspace on
+ext4, btrfs, xfs or tmpfs. OverlayFS is accepted for ancestors only. In a
+container with `/tmp` on the OverlayFS root, mount a tmpfs for `TMPDIR` or
+set `TMPDIR` to a native ext4, btrfs or xfs volume. The directory must be
+owned by the process user with mode `0700`, or be a trusted sticky
+directory such as a root-owned `1777` temporary directory. Ancestors must
+also pass the ownership and permission checks.
+
+The core tries other temporary bases when a candidate fails. If none works
+and an OverlayFS base was rejected, the `provider_error` message names
+OverlayFS and these fixes. This runtime failure is returned by `wait()`;
+static feature availability does not inspect temporary mounts.
+
+The refusal is conservative. A freshly created upper-layer file avoids
+lower-layer copy-up, but the helper also binds the base and its ancestors.
+It does not establish layer layout or effective mount options at runtime.
+The kernel's [inode properties](https://docs.kernel.org/filesystems/overlayfs.html#inode-properties)
+depend on layer layout and xino, with fallback on inode overflow.
+[redirect_dir](https://docs.kernel.org/filesystems/overlayfs.html#renaming-directories)
+also changes lower or merged directory rename behavior, with defaults from
+kernel and module settings. A successful sample on one mount cannot prove
+the required identity guarantee for every supported mount.
+
+The filesystem check keeps storage on the verified identity model.
+Retained handles and device/inode comparisons bind the launch path to the
+original objects and reject replacements. Ownership, modes, ACL checks and
+no-follow traversal protect the namespace from other principals. Cleanup
+checks identity before unlinking, so it refuses a replacement instead of
+removing it. The process account and host administrators remain trusted.
+
+Run the real OverlayFS regression on Linux with an existing OverlayFS
+directory outside the workspace:
+
+```sh
+AGENT_SUBPROCESS_OVERLAY_TEST_BASE=/path/to/overlay-directory \
+  cargo test --locked --manifest-path core/Cargo.toml -p agent-subprocess-core \
+  platform::schema_file::tests::linux_real_overlay_base_refuses_without_residue --lib
+```
+
+The test creates a private base owned by the process user with mode `0700`.
+Its ancestors, including the supplied directory, must be owned by root or
+the process user and have no group/other write bits, unless they are trusted
+sticky directories such as root-owned `1777` `/tmp`. A `0775` ancestor fails
+with a precondition error. An explicit non-OverlayFS directory also fails.
+Without the variable, the test tries `/tmp` and skips if it is not OverlayFS.
+
 ## Answer deltas
 
 On December 16, 2026, explicit `answer_deltas=True` passed for Claude

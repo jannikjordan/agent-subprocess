@@ -245,7 +245,7 @@ pub(crate) enum Replacement {
 
 // The adapter serializes native request publication, dispatch and input cutoff.
 struct ProviderState {
-    live: Vec<approval::Key>,
+    live: Vec<approval::Live>,
     approvals_changed: watch::Sender<()>,
     writing: Option<WritingApproval>,
     next_instance: u64,
@@ -282,8 +282,8 @@ impl ProviderState {
         if self.live.iter().any(|key| {
             self.writing
                 .as_ref()
-                .is_some_and(|write| write.instance == key.instance)
-                && matches(key)
+                .is_some_and(|write| write.instance == key.key.instance)
+                && matches(&key.key)
         }) {
             return Err(Failure::protocol(
                 "The provider reused an approval being written.",
@@ -409,12 +409,14 @@ impl ProviderEvents {
                 );
                 state.next_instance += 1;
                 request.key.instance = state.next_instance;
-                state.live.retain(|key| !key.same_native(&request.key));
-                state.live.push(request.key.clone());
+                state
+                    .live
+                    .retain(|live| !live.key.same_native(&request.key));
+                state.live.push(approval::Live::new(request));
             }
-            ProviderEvent::Withdraw(key) => state.live.retain(|live| live != key),
+            ProviderEvent::Withdraw(key) => state.live.retain(|live| &live.key != key),
             ProviderEvent::ApprovalDispatched(instance, approval::Outcome::Unwritable(_)) => {
-                state.live.retain(|key| key.instance != *instance);
+                state.live.retain(|live| live.key.instance != *instance);
             }
             ProviderEvent::Finished(turn, _)
             | ProviderEvent::FinishedAfterInterrupt(turn, _)
@@ -475,10 +477,10 @@ impl ProviderEvents {
                     let outcome = match state
                         .live
                         .iter()
-                        .position(|key| key.same_native(&reply.key))
+                        .position(|live| live.key.same_native(&reply.key))
                     {
                         None => Outcome::Gone,
-                        Some(index) if state.live[index] != reply.key => Outcome::Replaced,
+                        Some(index) if state.live[index].key != reply.key => Outcome::Replaced,
                         Some(index) => {
                             let expired = dispatch.deadline.is_some_and(|at| Instant::now() >= at);
                             let reason = if state.draining || stop.is_some() || close.is_some() {
@@ -486,29 +488,42 @@ impl ProviderEvents {
                             } else if expired {
                                 "timed_out"
                             } else if dispatch.reason == "answered"
-                                && reply.key.turn <= state.grants_closed_through
+                                && (reply.key.turn <= state.grants_closed_through
+                                    || !state.live[index].accepts(reply))
                             {
                                 "turn_ended"
                             } else {
                                 dispatch.reason
                             };
                             let refusal;
-                            let reply = if reason == dispatch.reason {
+                            let reply = if reason == "answered" {
                                 reply
                             } else {
                                 refusal = approval::Reply {
                                     key: reply.key.clone(),
-                                    decision: dispatch.refusal.to_owned(),
+                                    decision: state.live[index].refusal().to_owned(),
                                     fields: Map::new(),
                                     credit: None,
                                 };
                                 &refusal
                             };
-                            let timeout_refusal = reason == "timed_out";
-                            let refusal_expired = timeout_refusal && {
+                            // Denial must settle even when legacy chat has no timer.
+                            let refusing = reason != "answered"
+                                || matches!(reply.decision.as_str(), "deny" | "decline" | "cancel");
+                            let refusal_expired = refusing && {
                                 let timer = refusal_timer.get_or_insert_with(|| {
-                                    Box::pin(sleep(APPROVAL_REFUSAL_WRITE_TIMEOUT))
+                                    Box::pin(sleep(if reason == "timed_out" {
+                                        APPROVAL_REFUSAL_WRITE_TIMEOUT
+                                    } else {
+                                        CONTROL_TIMEOUT
+                                    }))
                                 });
+                                if reason == "timed_out" {
+                                    let cutoff = Instant::now() + APPROVAL_REFUSAL_WRITE_TIMEOUT;
+                                    if cutoff < timer.deadline() {
+                                        timer.as_mut().reset(cutoff);
+                                    }
+                                }
                                 Instant::now() >= timer.deadline()
                                     || timer.as_mut().poll(cx).is_ready()
                             };
@@ -518,14 +533,13 @@ impl ProviderEvents {
                                 write(cx, ApprovalWrite::Reply(reply))
                             };
                             let written = match attempt {
-                                Poll::Pending if expired && !timeout_refusal => {
-                                    Err(Failure::timeout())
-                                }
+                                Poll::Pending if expired && !refusing => Err(Failure::timeout()),
                                 Poll::Pending => return Poll::Pending,
                                 Poll::Ready(result) => result,
                             };
                             if let Err(failure) = written {
                                 state.live.swap_remove(index);
+                                state.stop_grants(reply.key.turn);
                                 state.approvals_changed.send_replace(());
                                 return Poll::Ready((Outcome::Unwritable(reason), Err(failure)));
                             }
@@ -568,7 +582,6 @@ impl ProviderEvents {
         if let Some(reason) = applied {
             let completion_deadline = refusal_timer
                 .as_ref()
-                .filter(|_| reason == "timed_out")
                 .map(|timer| timer.deadline())
                 .or(dispatch.deadline);
             // The complete frame has reached the native write call. On Windows,
@@ -600,31 +613,43 @@ impl ProviderEvents {
                 Some(result) => result,
                 // CancelIoEx can lose to completion. The native write result
                 // still decides which receipt the SDK sees.
-                None => {
-                    std::future::poll_fn(|cx| write(cx, ApprovalWrite::Complete { cancel: true }))
-                        .await
-                }
+                None => tokio::time::timeout(
+                    CLOSE_GRACE / 2,
+                    std::future::poll_fn(|cx| write(cx, ApprovalWrite::Complete { cancel: true })),
+                )
+                .await
+                .unwrap_or_else(|_| Err(Failure::timeout())),
             };
             if result.is_err() {
-                let _ = std::future::poll_fn(|cx| write(cx, ApprovalWrite::Abandon)).await;
+                let _ = tokio::time::timeout(
+                    CLOSE_GRACE / 2,
+                    std::future::poll_fn(|cx| write(cx, ApprovalWrite::Abandon)),
+                )
+                .await;
             }
             let mut state = self.gate.lock().unwrap();
             let replacement = state.writing.take().and_then(|write| write.replacement);
             if result.is_err() {
+                state.stop_grants(dispatch.reply.key.turn);
                 outcome = if replacement.is_some() {
                     Outcome::Replaced
                 } else {
                     Outcome::Unwritable(reason)
                 };
             }
-            state.live.retain(|key| key.instance != instance);
+            state.live.retain(|live| live.key.instance != instance);
             permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
             if let Some(replacement) = replacement {
                 let _ = replacement.send(result.clone());
             }
             state.approvals_changed.send_replace(());
         } else {
-            let closed = std::future::poll_fn(|cx| write(cx, ApprovalWrite::Abandon)).await;
+            let closed = tokio::time::timeout(
+                CLOSE_GRACE / 2,
+                std::future::poll_fn(|cx| write(cx, ApprovalWrite::Abandon)),
+            )
+            .await
+            .unwrap_or_else(|_| Err(Failure::timeout()));
             result = result.and(closed);
             permit.send(ProviderEvent::ApprovalDispatched(instance, outcome));
         }
@@ -670,7 +695,7 @@ impl ProviderEvents {
                 && state
                     .live
                     .iter()
-                    .any(|key| Some(key.instance) == writing && matched(key));
+                    .any(|key| Some(key.key.instance) == writing && matched(&key.key));
             let replacement = if in_flight {
                 let write = state.writing.as_mut().expect("matching submitted write");
                 if write.replacement.is_some() {
@@ -686,7 +711,9 @@ impl ProviderEvents {
             };
             let withdrawn: Vec<_> = state
                 .live
-                .extract_if(.., |key| Some(key.instance) != writing && matched(key))
+                .extract_if(.., |key| {
+                    Some(key.key.instance) != writing && matched(&key.key)
+                })
                 .collect();
             if !withdrawn.is_empty() || replacement.is_some() {
                 state.approvals_changed.send_replace(());
@@ -695,9 +722,9 @@ impl ProviderEvents {
         };
         let mut requests = Vec::with_capacity(withdrawn.len());
         for key in withdrawn {
-            requests.push(key.request.clone());
+            requests.push(key.key.request.clone());
             self.events
-                .send(ProviderEvent::Withdraw(key))
+                .send(ProviderEvent::Withdraw(key.key))
                 .await
                 .map_err(|_| provider_exit())?;
         }
@@ -716,7 +743,7 @@ impl ProviderEvents {
             state
                 .live
                 .iter()
-                .any(|key| key.generation == generation && key.request == *request)
+                .any(|key| key.key.generation == generation && key.key.request == *request)
         });
     }
 
@@ -787,8 +814,8 @@ impl ProviderEvents {
             .unwrap()
             .live
             .iter()
-            .find(|key| key.request == name)
-            .cloned()
+            .find(|live| live.key.request == name)
+            .map(|live| live.key.clone())
     }
 }
 
@@ -2216,7 +2243,6 @@ impl<'a> Session<'a> {
                         permit.send(Control::Approval(approval::Dispatch {
                             reply,
                             reason,
-                            refusal: pending.request.refusal(),
                             deadline: pending.deadline,
                         }));
                         pending.in_flight = true;
@@ -2485,6 +2511,182 @@ mod tests {
             next_mode: None,
         });
         test(session, controls, provider, rx, signal);
+    }
+
+    #[test]
+    fn queued_replies_recheck_the_original_decision_and_scope() {
+        for forged in ["unoffered", "extra_fields", "permission_scope"] {
+            with_turn(|mut session, mut controls, provider, mut events, _| {
+                runtime().block_on(async {
+                    let (_, close) = watch::channel(None);
+                    let mut native = request("native");
+                    if forged == "permission_scope" {
+                        native.preview = json!({"kind":"permissions","preview_complete":true,
+                            "decisions":["grant","deny"],
+                            "action":{"permissions":{"fileSystem":{"read":["notes"]}}}});
+                    }
+                    provider
+                        .send(ProviderEvent::Approval(native))
+                        .await
+                        .unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let card = session.writer.take_session_event().unwrap();
+                    let decision = if forged == "permission_scope" {
+                        "grant"
+                    } else {
+                        "allow"
+                    };
+                    session
+                        .approval_reply(
+                            Command {
+                                id: "reply".into(),
+                                result: session.writer.command_slots_for_test(),
+                            },
+                            json!({"request_id":card["data"]["request_id"],"decision":decision})
+                                .as_object()
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let Ok(Control::Approval(mut dispatch)) = controls.try_recv() else {
+                        panic!("expected a queued reply");
+                    };
+                    match forged {
+                        "unoffered" => dispatch.reply.decision = "allow_for_session".into(),
+                        "extra_fields" => {
+                            dispatch.reply.fields.insert("extra".into(), json!(true));
+                        }
+                        _ => {
+                            dispatch
+                                .reply
+                                .fields
+                                .insert("permissions".into(), json!({"network":{}}));
+                        }
+                    }
+                    let mut written = None;
+                    provider
+                        .dispatch(dispatch, |reply| {
+                            written = Some((reply.decision.clone(), reply.fields.clone()));
+                            Ok(())
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(written, Some(("deny".into(), Map::new())));
+                    session.pump(&mut events, &close, false).unwrap();
+                    assert_eq!(
+                        session.writer.take_session_event().unwrap()["data"]["outcome"],
+                        "rejected"
+                    );
+                    let resolved = session.writer.take_session_event().unwrap();
+                    assert_eq!(resolved["kind"], "approval_resolved");
+                    assert_eq!(resolved["data"]["reason"], "turn_ended");
+                    assert!(session.approvals.is_empty());
+                    assert!(session.writer.take_session_event().is_none());
+                });
+            });
+        }
+    }
+
+    fn check_native_denial_accept_only_and_cancel_only() {
+        for offered in ["allow", "cancel"] {
+            with_turn(|mut session, mut controls, provider, mut events, _| {
+                runtime().block_on(async {
+                    let (_, close) = watch::channel(None);
+                    let mut native = request("native");
+                    native.preview["decisions"] = json!([offered]);
+                    provider
+                        .send(ProviderEvent::Approval(native))
+                        .await
+                        .unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let card = session.writer.take_session_event().unwrap();
+                    assert_eq!(card["data"]["decisions"], json!([offered]));
+                    assert!(session.approvals[0].deadline.is_none());
+                    session.deny("turn_ended", |_| true);
+                    session.pump(&mut events, &close, false).unwrap();
+                    let Ok(Control::Approval(dispatch)) = controls.try_recv() else {
+                        panic!("expected native denial");
+                    };
+                    provider
+                        .dispatch(dispatch, |reply| {
+                            assert_eq!(reply.decision, "deny");
+                            Ok(())
+                        })
+                        .await
+                        .unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let resolved = session.writer.take_session_event().unwrap();
+                    assert_eq!(resolved["kind"], "approval_resolved");
+                    assert_eq!(resolved["data"]["request_id"], card["data"]["request_id"]);
+                    assert_eq!(resolved["data"]["decision"], "deny");
+                    assert!(session.writer.take_session_event().is_none());
+                    assert!(session.approvals.is_empty());
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn native_denial_without_a_chat_timer_has_a_bounded_write_and_completion() {
+        check_native_denial_accept_only_and_cancel_only();
+        for pending_stage in ["write", "completion", "cancellation"] {
+            with_turn(|mut session, mut controls, provider, mut events, _| {
+                runtime().block_on(async {
+                    tokio::time::pause();
+                    let (_, close) = watch::channel(None);
+                    provider
+                        .send(ProviderEvent::Approval(request("native")))
+                        .await
+                        .unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    let _card = session.writer.take_session_event().unwrap();
+                    session.deny("turn_ended", |_| true);
+                    session.pump(&mut events, &close, false).unwrap();
+                    let Ok(Control::Approval(dispatch)) = controls.try_recv() else {
+                        panic!("expected native denial");
+                    };
+                    assert!(dispatch.deadline.is_none());
+                    let start = Instant::now();
+                    let write = provider.dispatch_when_written(dispatch, |_, step| match step {
+                        ApprovalWrite::Reply(reply) => {
+                            assert_eq!(reply.decision, "deny");
+                            if pending_stage != "write" {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Pending
+                            }
+                        }
+                        ApprovalWrite::Complete { cancel: false } => Poll::Pending,
+                        ApprovalWrite::Complete { cancel: true } => {
+                            if pending_stage == "cancellation" {
+                                Poll::Pending
+                            } else {
+                                Poll::Ready(Err(Failure::timeout()))
+                            }
+                        }
+                        ApprovalWrite::Abandon => Poll::Ready(Ok(())),
+                    });
+                    let result = tokio::time::timeout(
+                        CONTROL_TIMEOUT + CLOSE_GRACE + Duration::from_secs(1),
+                        write,
+                    )
+                    .await
+                    .expect("native refusal must settle without an approval timer");
+                    assert!(result.is_err());
+                    assert!(provider.grants_stopped(1));
+                    assert!(
+                        Instant::now() - start
+                            < CONTROL_TIMEOUT + CLOSE_GRACE + Duration::from_secs(1)
+                    );
+                    session.pump(&mut events, &close, false).unwrap();
+                    assert_eq!(
+                        session.writer.take_session_event().unwrap()["kind"],
+                        "approval_resolved"
+                    );
+                    assert!(session.approvals.is_empty());
+                });
+            });
+        }
     }
 
     fn request(name: &str) -> approval::Request {

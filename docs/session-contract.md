@@ -57,6 +57,12 @@ failures remain failed results with one terminal event. `Session.wait()`
 returns that result. Bare legacy requests retain their existing result path.
 [Provider availability](providers.md#structured-output)
 
+On Linux, Codex also needs a private schema-file base outside the workspace
+on ext4, btrfs, xfs or tmpfs. If temporary storage is on OverlayFS and no
+safe fallback works, `wait()` returns `provider_error` with the cause and
+fix: mount a tmpfs for `TMPDIR` or set `TMPDIR` to a native volume.
+[Storage permissions and identity checks](providers.md#linux-schema-file-storage)
+
 ## Task reports
 
 Set `RunRequest.reports=ReportSpec((ReportType("checks_finished",
@@ -340,6 +346,21 @@ requests permission to write beneath that root for the rest of the native
 process. Show this scope alongside the patch before asking for `accept`.
 The core omits `accept_for_session` for this request. Permission grants,
 when offered, cover the displayed permissions for the current turn.
+
+The core retains the normalized decision scope independently of the queued
+reply and checks it again at each native write attempt. Reusing an ID or
+changing a queued decision, reply fields or permission scope cannot authorize
+a different action. Withdrawal, turn completion and cancellation invalidate
+pending grants before they reach provider stdin.
+
+A native refusal can be sent even when the displayed choices contain only
+acceptance or cancellation. This does not add a choice to the card or authorize
+an unoffered cancellation. Refusal writes have a 30-second control budget.
+If the write stalls, the core cancels it and closes the exchange within the
+five-second close grace period, then stops the provider. An expired approval
+retains its shorter, one-second refusal-write budget. These bounds apply even when `approval_timeout_seconds` is omitted;
+manual chat still waits for the caller's decision until another lifecycle
+limit ends the wait.
 
 ### Closing, titles and resume
 

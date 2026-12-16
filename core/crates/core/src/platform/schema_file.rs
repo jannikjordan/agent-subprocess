@@ -21,6 +21,33 @@ use std::path::{Component, Path, PathBuf};
 
 const FILE_NAME: &str = "schema.json";
 
+const OVERLAY_STORAGE_MESSAGE: &str = "The core could not prepare a private schema file: an OverlayFS temporary base was refused because stable file identity is not verified. For Codex structured output, mount a tmpfs for TMPDIR or set TMPDIR to a native ext4, btrfs or xfs volume outside the workspace.";
+
+#[derive(Debug)]
+struct OverlayStorageRefused;
+
+impl std::fmt::Display for OverlayStorageRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(OVERLAY_STORAGE_MESSAGE)
+    }
+}
+
+impl std::error::Error for OverlayStorageRefused {}
+
+fn is_overlay_refusal(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<OverlayStorageRefused>())
+}
+
+fn preparation_failure(error: io::Error) -> Failure {
+    if is_overlay_refusal(&error) {
+        Failure::new("provider_error", OVERLAY_STORAGE_MESSAGE)
+    } else {
+        schema_file_error()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Directory,
@@ -82,6 +109,16 @@ impl Base {
         location: &Location,
         check_mount: impl Fn(&File, Access) -> io::Result<()>,
     ) -> io::Result<Vec<Node>> {
+        Self::walk_checked(location, check_mount, |file, access, profile_container| {
+            os::verify(namespace, file, Kind::Directory, access, profile_container)
+        })
+    }
+
+    fn walk_checked(
+        location: &Location,
+        check_mount: impl Fn(&File, Access) -> io::Result<()>,
+        check_permissions: impl Fn(&File, Access, bool) -> io::Result<()>,
+    ) -> io::Result<Vec<Node>> {
         let mut nodes = Vec::new();
         let mut relative = PathBuf::new();
         let mut components = location.relative.components().peekable();
@@ -97,13 +134,7 @@ impl Base {
                 Access::Ancestor
             };
             check_mount(&handle, access)?;
-            os::verify(
-                namespace,
-                &handle,
-                Kind::Directory,
-                access,
-                profile_container,
-            )?;
+            check_permissions(&handle, access, profile_container)?;
             nodes.push(Node::bind(handle, Kind::Directory)?);
             let Some(Component::Normal(name)) = components.next() else {
                 return if at_base { Ok(nodes) } else { Err(refused()) };
@@ -176,7 +207,7 @@ impl SchemaFile {
             |file| file.write_all(schema),
             Hooks::default(),
         )
-        .map_err(|_| schema_file_error())
+        .map_err(preparation_failure)
     }
 
     fn prepare(
@@ -217,12 +248,20 @@ impl SchemaFile {
     ) -> io::Result<Self> {
         let namespace = Namespace::new()?;
         let workspace = Node::bind(os::open_workspace(workspace)?, Kind::Directory)?;
+        let mut rejection = refused();
         for candidate in bases {
             let Ok(location) = os::location(&candidate) else {
                 continue;
             };
-            let Ok(nodes) = Base::walk(&namespace, &location, hooks.mount) else {
-                continue;
+            let nodes = match Base::walk(&namespace, &location, hooks.mount) {
+                Ok(nodes) => nodes,
+                Err(error) => {
+                    // Retain the actionable cause only if every candidate fails.
+                    if is_overlay_refusal(&error) {
+                        rejection = error;
+                    }
+                    continue;
+                }
             };
             if nodes.contains(&workspace) {
                 continue;
@@ -254,7 +293,7 @@ impl SchemaFile {
                 });
             }
         }
-        Err(refused())
+        Err(rejection)
     }
 
     /// Rechecks the protected namespace before passing the exact path to the CLI.
