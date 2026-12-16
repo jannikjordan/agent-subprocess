@@ -232,10 +232,28 @@ fn host_allows(tag: &str) -> bool {
     }
 }
 
-fn expected_inventory_features(schema_capable: bool, interactive: &[&str]) -> Value {
-    let features: Vec<_> = (schema_capable && host_allows("macos_only"))
-        .then_some("output_schema")
+fn expected_inventory_features(provider: &str, run_capable: bool, interactive: &[&str]) -> Value {
+    let evidence: Value =
+        serde_json::from_str(include_str!("../../../../protocol/run-evidence.json")).unwrap();
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(windows) {
+        "win32"
+    } else {
+        "linux"
+    };
+    let features: Vec<_> = ["output_schema", "answer_deltas"]
         .into_iter()
+        .filter(|feature| {
+            run_capable
+                && evidence["routes"].as_array().unwrap().iter().any(|row| {
+                    row["feature"] == *feature
+                        && row["provider"] == provider
+                        && row["os"] == os
+                        && row["permissions"] == "prompt_only"
+                        && row["retention"] == "ephemeral"
+                })
+        })
         .chain(interactive.iter().copied())
         .collect();
     json!((!features.is_empty()).then_some(features))

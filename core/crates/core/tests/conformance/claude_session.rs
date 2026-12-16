@@ -474,6 +474,7 @@ fn claude_help_gates_inventory_and_launch_and_hidden_flag_rejection_is_safe() {
         assert_eq!(
             frame["providers"][1]["features"],
             super::expected_inventory_features(
+                "claude",
                 restricted,
                 if interactive {
                     super::INTERACTIVE_FEATURES
@@ -929,7 +930,7 @@ fn claude_gate_uses_s1_evidence_for_inventory_and_session_open() {
     assert_eq!(entry["compatible"], true);
     assert_eq!(
         entry["features"],
-        super::expected_inventory_features(true, &[])
+        super::expected_inventory_features("claude", true, &[])
     );
     let before = work.records();
     finish(
@@ -958,7 +959,7 @@ fn claude_evidence_off_refuses_elevated_opens_before_probing() {
     assert_eq!(entry["compatible"], true);
     assert_eq!(
         entry["features"],
-        super::expected_inventory_features(true, &["interactive"])
+        super::expected_inventory_features("claude", true, &["interactive"])
     );
     let before = work.records();
     for mode in ["auto_review", "full_access"] {
@@ -1202,7 +1203,7 @@ fn claude_inventory_and_open_select_the_same_interactive_candidate() {
     let entry = inventory(&work, Value::Null);
     assert_eq!(
         entry["features"],
-        super::expected_inventory_features(true, super::INTERACTIVE_FEATURES)
+        super::expected_inventory_features("claude", true, super::INTERACTIVE_FEATURES)
     );
     assert_eq!(entry["compatible"], true);
     assert_eq!(entry["version"], "2.1.340 (Claude Code)");
@@ -2080,7 +2081,7 @@ fn claude_inventory_keeps_interactive_when_restricted_discovery_times_out() {
     assert_eq!(entry["error"]["code"], "timeout");
     assert_eq!(
         entry["features"],
-        super::expected_inventory_features(false, super::INTERACTIVE_FEATURES)
+        super::expected_inventory_features("claude", false, super::INTERACTIVE_FEATURES)
     );
     assert!(core.wait_exit(GIVE_UP).unwrap().success());
     let probes = observations(&interactive.join("records.jsonl")).unwrap();

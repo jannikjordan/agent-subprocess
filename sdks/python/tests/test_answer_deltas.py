@@ -1,4 +1,4 @@
-"""Explicit D refuses before launch; fixture-only Claude D proves live ordering."""
+"""Explicit D follows packaged evidence; fake Claude streams prove live ordering."""
 
 import dataclasses
 import itertools
@@ -18,6 +18,7 @@ from agent_subprocess._core import CORE_PATH_VARIABLE
 from test_conformance import CONFINE_HOOK, FIXTURE_ACCOUNTS, HOOK_PREFIX, fixture_preflight
 import test_run_preflight as _preflight_tests
 from test_run_preflight import Poison, ID
+from test_run_rules import expected_alternative
 
 # Independent expected literals, never taken from the evaluator or generated rules.
 S = ('For structured output (output_schema), use permissions="prompt_only", workspace_trusted=False, '
@@ -39,7 +40,7 @@ LABELS = {'output_schema': 'structured output (output_schema)', 'reports': 'task
           'answer_deltas': 'live answer deltas (answer_deltas=True)'}
 
 
-def cases(os_name):
+def cases(os_name, eligible=_run_rules.verified):
     """All clean D profiles, retentions and S/T overlaps against packaged evidence."""
     os_label = {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}[os_name]
     for provider, profile, retention, extra in itertools.product(
@@ -53,6 +54,7 @@ def cases(os_name):
         if retention == 'resume':
             fields['resume_session_id'] = ID
         fields.update({name: {} for name in extra})
+        mode = _run_rules.RunMode(provider, os_name, profile, retention, names)
         reasons = []
         title = 'Claude' if provider == 'claude' else 'Codex'
         labels = ', '.join(LABELS[name] for name in names)
@@ -68,6 +70,9 @@ def cases(os_name):
             reasons.append(f'{title} {labels} cannot use permissions="workspace_read" on {os_label}. '
                            'Workspace reads require macOS.')
         if not reasons:
+            if all(eligible(name, mode) for name in names):
+                yield fields, None
+                continue
             retained = {'ephemeral': 'fresh ephemeral', 'persistent': 'fresh persistent', 'resume': 'persistent resume'}[retention]
             reasons.append(f'Claude live answer streaming (answer_deltas=True) is unverified for permissions="{profile}" '
                            f'with {retained} on {os_label} in this build.')
@@ -75,9 +80,9 @@ def cases(os_name):
             if provider == 'codex' and name == 'answer_deltas':
                 reasons.append(CODEX_D)
                 continue
-            if name == 'answer_deltas' or os_name != 'darwin' or (name == 'reports' and provider == 'claude'):
-                reasons.append(f'Requires a {title} build and worker advertising {name} for prompt_only and fresh ephemeral.')
-            reasons.append({'output_schema': S, 'reports': T, 'answer_deltas': D}[name])
+            reasons.append(expected_alternative(name, provider, os_name,
+                                                {'output_schema': S, 'reports': T, 'answer_deltas': D}[name],
+                                                permissions=profile, eligible=eligible))
         yield fields, ' '.join(reasons)
 
 
@@ -88,6 +93,8 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
     async def test_every_clean_d_selection_and_overlap_on_three_entry_paths(self):
         for os_name in ('darwin', 'linux', 'win32'):
             for fields, message in cases(os_name):
+                if message is None:
+                    continue
                 with self.subTest(os=os_name, fields=fields):
                     fields = dict(fields)
                     provider = fields.pop('provider')
@@ -98,11 +105,23 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
                     await self.assert_entry_failure(request, 'unsupported_setting', message,
                                                     os=os_name, eligible=_run_rules.verified)
 
-    async def test_attributed_wire_refuses_every_host_cell_without_any_cli_launch(self):
+    def test_verified_clean_d_selections_pass_preflight_and_encoding(self):
+        for os_name in ('darwin', 'linux', 'win32'):
+            for fields, message in cases(os_name):
+                if message is not None:
+                    continue
+                with self.subTest(os=os_name, fields=fields):
+                    request = RunRequest(**fields, cwd='.', prompt=Prompt.text('Synthetic.'))
+                    _run_rules.preflight(request, os=os_name)
+                    self.assertIs(json.loads(_wire.encode_run('r', request))['answer_deltas'], True)
+
+    async def test_attributed_wire_refuses_unverified_host_cells_without_any_cli_launch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / ".codex").mkdir()
             for fields, message in cases(_run_rules.host_os()):
+                if message is None:
+                    continue
                 with self.subTest(fields=fields):
                     provider = fields['provider']
                     argv = install_fake(root, provider, {'run': {'steps': []}})
@@ -152,7 +171,7 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
     @needs_debug_core
     async def test_disabled_d_evidence_wins_over_the_fixture_route(self):
         os_name = _run_rules.host_os()
-        message = next(message for fields, message in cases(os_name) if fields == {
+        message = next(message for fields, message in cases(os_name, eligible=lambda *_: False) if fields == {
             'provider': 'claude', 'permissions': 'prompt_only', 'answer_deltas': True})
         request = RunRequest('claude', '.', Prompt.text('Synthetic.'), answer_deltas=True)
         await self.assert_entry_failure(request, 'unsupported_setting', message, os=os_name, eligible=lambda *_: False)
@@ -170,16 +189,15 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.wire({'answer_deltas': False}), await self.wire({}))
 
     async def test_feature_status_includes_d_and_selected_combinations(self):
-        for provider in ('claude', 'codex'):
-            info = ProviderInfo(provider)
-            for fields, message in cases(_run_rules.host_os()):
-                if fields['provider'] != provider:
-                    continue
+        for os_name in ('darwin', 'linux', 'win32'):
+            for fields, message in cases(os_name):
+                info = ProviderInfo(fields['provider'])
                 selected = tuple(name for name in ('output_schema', 'reports') if name in fields)
-                status = info.feature_status(permissions=fields['permissions'], session=fields.get('session', 'ephemeral'),
-                                             resume='resume_session_id' in fields, selected=selected)[2]
-                self.assertEqual((status.name, status.available, status.code, status.message),
-                                 ('answer_deltas', False, 'unsupported_setting', message))
+                with self.subTest(os=os_name, fields=fields), patch.object(_run_rules, 'host_os', return_value=os_name):
+                    status = info.feature_status(permissions=fields['permissions'], session=fields.get('session', 'ephemeral'),
+                                                 resume='resume_session_id' in fields, selected=selected)[2]
+                    self.assertEqual((status.name, status.available, status.code, status.message),
+                                     ('answer_deltas', message is None, None if message is None else 'unsupported_setting', message))
 
 
 class EncodingTest(unittest.TestCase):

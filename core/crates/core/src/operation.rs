@@ -1352,7 +1352,19 @@ mod tests {
                     let refusal = |executable| {
                         run_mode_refusal(&features, provider, platform, selection, executable)
                     };
-                    assert!(refusal(Some(&argv)).is_some());
+                    let packaged = crate::run_rules::EVIDENCE.contains(&(
+                        feature.name(),
+                        provider.name(),
+                        platform.name(),
+                        selection.0.name(),
+                        route.retention.name(),
+                    ));
+                    assert_eq!(refusal(Some(&argv)).is_none(), packaged);
+                    evidence::TEST_RUN_ROUTES
+                        .scope(vec![], async {
+                            assert!(refusal(Some(&argv)).is_some());
+                        })
+                        .await;
                     evidence::TEST_RUN_ROUTES
                         .scope(vec![route], async {
                             assert!(evidence::supports_route(feature, route, Some(&argv)));

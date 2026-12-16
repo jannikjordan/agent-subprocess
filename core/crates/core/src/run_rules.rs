@@ -281,15 +281,26 @@ mod tests {
 
     #[test]
     fn verified_routes_and_plain_runs_pass() {
+        for &(feature, provider, os, permissions, retention) in EVIDENCE {
+            let features = [feature];
+            let selection = mode(provider, os, permissions, retention, &features);
+            assert!(check(selection, &packaged).is_none());
+            let without_row = |name: &str, candidate: RunMode<'_>| {
+                (
+                    name,
+                    candidate.provider,
+                    candidate.os,
+                    candidate.permissions,
+                    candidate.retention,
+                ) != (feature, provider, os, permissions, retention)
+                    && packaged(name, candidate)
+            };
+            let (code, message) =
+                check(selection, &without_row).expect("missing evidence refuses the route");
+            assert_eq!(code, "unsupported_setting");
+            assert!(message.contains("is unverified"), "{message}");
+        }
         for provider in ["claude", "codex"] {
-            let schema = mode(
-                provider,
-                "darwin",
-                "prompt_only",
-                "ephemeral",
-                &["output_schema"],
-            );
-            assert!(check(schema, &packaged).is_none());
             // Plain runs keep their established result paths.
             let plain = mode(provider, "linux", "workspace_read", "resume", &[]);
             assert!(check(plain, &packaged).is_none());
@@ -324,7 +335,7 @@ mod tests {
             &["reports"],
         );
         let expected = format!(
-            "Codex task reports (reports) require fresh ephemeral exec instructions. Codex task reports (reports) cannot use permissions=\"workspace_read\" on Linux. Workspace reads require macOS. Requires a Codex build and worker advertising reports for prompt_only and fresh ephemeral. {REPORTS_FRESH}"
+            "Codex task reports (reports) require fresh ephemeral exec instructions. Codex task reports (reports) cannot use permissions=\"workspace_read\" on Linux. Workspace reads require macOS. {REPORTS_FRESH}"
         );
         assert_eq!(
             check(codex, &packaged),
@@ -426,7 +437,7 @@ mod tests {
             &["answer_deltas"],
         );
         assert_eq!(
-            check(only, &packaged),
+            check(only, &|_, _| false),
             Some((
                 "unsupported_setting",
                 format!(

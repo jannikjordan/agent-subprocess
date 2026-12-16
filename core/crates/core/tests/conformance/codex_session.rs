@@ -1289,6 +1289,7 @@ fn codex_inventory_and_open_follow_interactive_evidence() {
         assert_eq!(
             codex["features"],
             super::expected_inventory_features(
+                "codex",
                 true,
                 if disabled {
                     &[]

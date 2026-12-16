@@ -540,7 +540,9 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                   "required": ["n"], "additionalProperties": False}
         for host in ("linux", "win32"):
             with self.subTest(host=host), patch.object(_run_rules, "host_os", return_value=host):
-                with self.assertRaises(RunSettingError):
+                row = ("output_schema", "codex", host, "prompt_only", "ephemeral")
+                without_row = _run_rules._tables.RUN_EVIDENCE - {row}
+                with patch.object(_run_rules._tables, "RUN_EVIDENCE", without_row), self.assertRaises(RunSettingError):
                     fixture_preflight(RunRequest("codex", self.root, Prompt.text("Synthetic."), output_schema=schema))
                 for provider in PROVIDERS:
                     await self.structured_case(provider, schema, '{"n":1}', '{"n":1}')
