@@ -102,30 +102,15 @@ impl TempDir {
             "core-test-{label}-{}-{serial}-{nanos:x}",
             std::process::id()
         );
-        let path = std::env::temp_dir().join(&name);
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&path).expect("create test directory");
-        let mut directory = Self {
-            path: canonical(&path),
-        };
-        if !workspace::config_free(&directory.path) {
-            // A same-volume move preserves the original temporary directory's ACL.
-            // Recreating it under a system temp directory can inherit broader grants.
-            directory.path = workspace::bases()
-                .find_map(|base| {
-                    let target = base.join(&name);
-                    fs::rename(&directory.path, &target)
-                        .ok()
-                        .map(|()| canonical(&target))
-                })
-                .expect(
-                    "a writable temporary directory without .codex ancestors on the same volume",
-                );
-        }
-        directory
+        let path = workspace::bases()
+            .find_map(|base| {
+                let path = base.join(&name);
+                agent_subprocess_core::platform::create_private_directory(&path)
+                    .ok()
+                    .map(|()| canonical(&path))
+            })
+            .expect("a writable temporary directory without .codex ancestors");
+        Self { path }
     }
 }
 
