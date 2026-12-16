@@ -3040,12 +3040,10 @@ impl<'a> RunLaunch<'a> {
         if !consent {
             return Err(crate::failure::Failure::invalid_frame());
         }
-        if request.persistent
-            || request.resume_session_id.is_some()
-            || request.output_schema.is_some()
-            || request.reports.is_some()
-            || request.answer_deltas
-        {
+        if let Some(failure) = crate::operation::configured_feature_refusal(request) {
+            return Err(failure);
+        }
+        if request.persistent || request.resume_session_id.is_some() {
             return Err(crate::failure::Failure::new(
                 "unsupported_setting",
                 crate::run_rules::CONFIGURED_SHAPE,

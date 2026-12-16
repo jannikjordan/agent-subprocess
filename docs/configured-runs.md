@@ -88,3 +88,13 @@ providers. They also check current Python against the actual prior core and
 scripted missing capabilities. Refusals require zero provider launches;
 missing-capability handshakes must leave core stdin untouched. Artifacts remain
 outside the repository and no account or live provider is used.
+
+Configured runs use the bounded control reader for replies and immediate startup
+cancellation. Streamed run events retain the same run identity through either
+launch route. Protected control traffic has its own queue allowance and preserves
+all 128 ordinary event slots. Excluded schemas, reports and deltas use the shared
+feature-specific refusal rules, including required build names and exact remedies.
+Workspace consent is checked before feature payloads are read.
+
+Raw-wire callers keep stdin open through the terminal result. Closing it during
+startup signals cancellation, just as an explicit cancel frame does.

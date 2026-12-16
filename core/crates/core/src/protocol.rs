@@ -747,69 +747,87 @@ pub fn spawn_reader(
         .spawn(move || {
             let stdin = io::stdin();
             let mut input = stdin.lock();
-            let mut first = true;
-            let mut session = false;
-            let mut overflow = false;
-            loop {
-                let frame = match read_line(&mut input) {
-                    Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
-                    Ok(Some(line)) => parse_frame(&line, first),
-                    Ok(None) => Inbound::Eof,
-                    Err(()) => Inbound::Invalid,
+            read_frames(&mut input, sender, close, stop);
+        })
+        .map(drop)
+}
+
+/// Shared bounded parser for stdin and pipe-based transport tests.
+pub(crate) fn read_frames(
+    input: &mut impl BufRead,
+    sender: mpsc::Sender<Inbound>,
+    close: watch::Sender<Option<String>>,
+    stop: StopHandle,
+) {
+    let mut first = true;
+    let mut session = false;
+    let mut configured = false;
+    let mut overflow = false;
+    loop {
+        let frame = match read_line(input) {
+            Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
+            Ok(Some(line)) => parse_frame(&line, first),
+            Ok(None) => Inbound::Eof,
+            Err(()) => Inbound::Invalid,
+        };
+        if session {
+            if configured
+                && matches!(&frame, Inbound::Command(_, command) if command.get("type").and_then(Value::as_str) != Some("approval_reply"))
+            {
+                stop.request(StopReason::Invalid);
+                return;
+            }
+            let reason = match frame {
+                Inbound::Cancel => Some(StopReason::Cancel),
+                Inbound::Eof => Some(StopReason::Eof),
+                Inbound::Invalid => Some(StopReason::Invalid),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                stop.request(reason);
+                return;
+            }
+            if let Inbound::Command(id, command) = &frame
+                && command.get("type").and_then(Value::as_str) == Some("close")
+                && close.send_if_modified(|first| {
+                    if first.is_some() {
+                        return false;
+                    }
+                    *first = Some(id.clone());
+                    true
+                })
+            {
+                continue;
+            }
+            // This is the sole producer. The final slot is reserved
+            // for the overflow marker, so neither write can block.
+            if !overflow {
+                overflow = sender.capacity() == 1;
+                let queued = if overflow {
+                    Inbound::SessionOverflow
+                } else {
+                    frame
                 };
-                if session {
-                    let reason = match frame {
-                        Inbound::Cancel => Some(StopReason::Cancel),
-                        Inbound::Eof => Some(StopReason::Eof),
-                        Inbound::Invalid => Some(StopReason::Invalid),
-                        _ => None,
-                    };
-                    if let Some(reason) = reason {
-                        stop.request(reason);
-                        return;
-                    }
-                    if let Inbound::Command(id, command) = &frame
-                        && command.get("type").and_then(Value::as_str) == Some("close")
-                        && close.send_if_modified(|first| {
-                            if first.is_some() {
-                                return false;
-                            }
-                            *first = Some(id.clone());
-                            true
-                        })
-                    {
-                        continue;
-                    }
-                    // This is the sole producer. The final slot is reserved
-                    // for the overflow marker, so neither write can block.
-                    if !overflow {
-                        overflow = sender.capacity() == 1;
-                        let queued = if overflow {
-                            Inbound::SessionOverflow
-                        } else {
-                            frame
-                        };
-                        if sender.try_send(queued).is_err() {
-                            return;
-                        }
-                    }
-                    continue;
-                }
-                first = false;
-                session |= matches!(frame, Inbound::OpenSession(..));
-                let last = matches!(
-                    frame,
-                    Inbound::Eof
-                        | Inbound::Invalid
-                        | Inbound::InvalidRun { .. }
-                        | Inbound::InvalidInventory
-                );
-                if sender.blocking_send(frame).is_err() || last {
+                if sender.try_send(queued).is_err() {
                     return;
                 }
             }
-        })
-        .map(drop)
+            continue;
+        }
+        first = false;
+        configured = matches!(&frame, Inbound::Run(request) if request.permissions == "user_cli");
+        session |= matches!(frame, Inbound::OpenSession(..)) || configured;
+        let last = matches!(
+            frame,
+            Inbound::Eof
+                | Inbound::Invalid
+                | Inbound::InvalidRun { .. }
+                | Inbound::InvalidInventory
+        );
+        if sender.blocking_send(frame).is_err() || last {
+            return;
+        }
+    }
 }
 
 /// A frame waiting for the writer.

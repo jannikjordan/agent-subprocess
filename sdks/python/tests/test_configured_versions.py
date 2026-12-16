@@ -81,7 +81,16 @@ class ConfiguredVersionTest(unittest.IsolatedAsyncioTestCase):
             hello = json.loads(await asyncio.wait_for(child.stdout.readline(), 10))
             self.assertIn('run_user_cli', hello['features'])
             frame = dict(type='run', run_id='compat', provider=provider, cwd=str(self.root), prompt='Synthetic', permissions='user_cli', deadline_seconds=5, executable=self.argv)
-            out, err = await asyncio.wait_for(child.communicate(json.dumps(frame).encode()+b'\n'), 15)
+            child.stdin.write(json.dumps(frame).encode()+b'\n')
+            await child.stdin.drain()
+            async def terminal():
+                lines = []
+                while line := await child.stdout.readline():
+                    lines.append(line)
+                    if json.loads(line)['type'] == 'finished': return b''.join(lines)
+                self.fail('missing terminal')
+            out = await asyncio.wait_for(terminal(),15)
+            _, err = await child.communicate()
             self.assertEqual(child.returncode, 0, err.decode())
             results = [json.loads(line) for line in out.splitlines() if json.loads(line)['type'] == 'finished']
             self.assertEqual(len(results), 1)

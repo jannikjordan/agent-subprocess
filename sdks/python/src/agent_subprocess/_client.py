@@ -53,6 +53,7 @@ class Session:
         self._sequence = 0
         self._consumer = False
         self._overflow = False
+        self._ordinary = 0
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
         self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
@@ -105,7 +106,11 @@ class Session:
         self._consumer = True
         while True:
             event = await self._queue.get()
-            self._control_bytes -= self._control_sizes.pop(id(event), 0)
+            size = self._control_sizes.pop(id(event), None)
+            if size is None:
+                self._ordinary -= 1
+            else:
+                self._control_bytes -= size
             yield event
             if event.kind == "finished":
                 return
@@ -140,10 +145,11 @@ class Session:
         required: bool = False,
     ) -> None:
         """Queue an event under the public sequence; past the bound only required ones."""
-        if not required and (self._overflow or self._queue.qsize() >= _BUFFERED_EVENTS):
+        if not required and (self._overflow or self._ordinary >= _BUFFERED_EVENTS):
             self._overflow = True
             return
         self._sequence += 1
+        self._ordinary += 1
         self._queue.put_nowait(
             RunEvent(
                 self.run_id, self._provider, self._sequence, kind, text, activity, result,

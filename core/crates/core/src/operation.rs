@@ -257,6 +257,46 @@ fn run_mode_refusal(
             .name(),
         features,
     };
+    run_feature_refusal(mode, provider, platform, executable)
+}
+
+/// Refuse configured feature selections before decoding their payloads.
+pub(crate) fn configured_feature_refusal(request: &RunFrame) -> Option<Failure> {
+    let features: Vec<_> = [
+        (request.output_schema.is_some(), "output_schema"),
+        (request.reports.is_some(), "reports"),
+        (request.answer_deltas, "answer_deltas"),
+    ]
+    .into_iter()
+    .filter_map(|(present, name)| present.then_some(name))
+    .collect();
+    let platform = check_platform().ok()?;
+    run_feature_refusal(
+        crate::run_rules::RunMode {
+            provider: request.provider.name(),
+            os: platform.name(),
+            permissions: "user_cli",
+            retention: if request.resume_session_id.is_some() {
+                "resume"
+            } else if request.persistent {
+                "persistent"
+            } else {
+                "ephemeral"
+            },
+            features: &features,
+        },
+        request.provider,
+        platform,
+        request.executable.as_deref(),
+    )
+}
+
+fn run_feature_refusal(
+    mode: crate::run_rules::RunMode<'_>,
+    provider: Provider,
+    platform: Platform,
+    executable: Option<&[String]>,
+) -> Option<Failure> {
     crate::run_rules::refusal(mode, &|feature, target| {
         let opt_in = RunOptIn::ALL
             .into_iter()
@@ -265,6 +305,7 @@ fn run_mode_refusal(
         let permission = match target.permissions {
             "prompt_only" => Permission::PromptOnly,
             "workspace_read" => Permission::WorkspaceRead,
+            "user_cli" => return false,
             _ => unreachable!("generated permissions"),
         };
         let session = match target.retention {

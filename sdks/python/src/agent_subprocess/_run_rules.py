@@ -295,14 +295,14 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                     failed = check(policy, operation="run", provider=info.provider, mode="ask", retention=keep)
                 if failed:
                     return failed
-            if profile == "user_cli":
-                if opts or keep != "ephemeral" or any(x in names for x in ("workspace_read", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage")):
-                    return "unsupported_setting", _tables.CONFIGURED_RUN["shape"]
-                if ("run_user_cli", info.provider, host_os(), "user_cli", "ephemeral") not in _tables.RUN_EVIDENCE:
-                    return "unsupported_setting", CONFIGURED_UNAVAILABLE
             mode = RunMode(info.provider, host_os(), profile, keep, opts)
             if opts and (failed := refusal(mode)):
                 return failed
+            if profile == "user_cli":
+                if keep != "ephemeral" or any(x in names for x in ("workspace_read", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage")):
+                    return "unsupported_setting", _tables.CONFIGURED_RUN["shape"]
+                if ("run_user_cli", info.provider, host_os(), "user_cli", "ephemeral") not in _tables.RUN_EVIDENCE:
+                    return "unsupported_setting", CONFIGURED_UNAVAILABLE
             if profile == "workspace_read" and host_os() != "darwin":
                 return "unsupported_setting", 'workspace_read requires a verified macOS worker. Use permissions="prompt_only".'
             if profile != "user_cli" and any(x in names for x in ("approval_forwarding", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage")):
@@ -413,8 +413,11 @@ def configured_failure(request):
     failed = selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas)
     if failed:
         return failed
-    if (request.session != "ephemeral" or request.resume_session_id is not None
-        or request.output_schema is not None or request.reports is not None or request.answer_deltas):
+    features = tuple(name for name in FEATURES if (request.answer_deltas is True if name == "answer_deltas" else getattr(request, name) is not None))
+    failed = refusal(RunMode(request.provider, host_os(), "user_cli", "resume" if request.resume_session_id else request.session, features))
+    if failed:
+        return failed
+    if request.session != "ephemeral" or request.resume_session_id is not None:
         return "unsupported_setting", _tables.CONFIGURED_RUN["shape"]
     if ("run_user_cli", request.provider, host_os(), "user_cli", "ephemeral") not in _tables.RUN_EVIDENCE:
         return "unsupported_setting", CONFIGURED_UNAVAILABLE

@@ -137,6 +137,110 @@ impl Case {
         (result, frames)
     }
 }
+/// Exercise the actual line parser and stdout serializer, including their threads.
+async fn wire_run(
+    case: &Case,
+    request: RunFrame,
+    fixture: Fixture,
+    cancel_start: bool,
+) -> Vec<Value> {
+    use std::io::{BufRead, BufReader, Write};
+    crate::process::start_test_spawner();
+    let (input, mut send) = std::io::pipe().unwrap();
+    let (output, sink) = std::io::pipe().unwrap();
+    let (events, mut receive) = mpsc::channel(128);
+    let collector = std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if events.blocking_send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    let provider = request.provider;
+    let frame = json!({"type":"run","run_id":request.run_id,"provider":provider.name(),"cwd":request.cwd,
+        "prompt":request.prompt,"permissions":"user_cli","workspace_trusted":true,"deadline_seconds":10,
+        "model":request.selection.model,"effort":request.selection.effort,"executable":request.executable});
+    let marker = case.root.path().join("wire-startup");
+    let serve = Box::pin(crate::evidence::TEST_CONFIGURED_ROUTES.scope(
+        vec![(provider, crate::platform::current().unwrap())],
+        FIXTURE.scope(
+            fixture,
+            crate::serve(move |identity, sender, close, stop| {
+                let (writer, thread) = Writer::start_sink(identity, move || sink)?;
+                std::thread::spawn(move || {
+                    crate::protocol::read_frames(&mut BufReader::new(input), sender, close, stop)
+                });
+                Ok((writer, move || thread.join().unwrap()))
+            }),
+        ),
+    ));
+    let observer = async move {
+        let mut frames = Vec::new();
+        assert_eq!(receive.recv().await.unwrap()["type"], "hello");
+        writeln!(send, "{frame}").unwrap();
+        if cancel_start {
+            while !marker.exists() {
+                tokio::task::yield_now().await;
+            }
+            writeln!(send, "{{\"type\":\"cancel\"}}").unwrap();
+        }
+        while let Some(frame) = receive.recv().await {
+            if frame["kind"] == "approval_request" {
+                let decisions = frame["data"]["decisions"].as_array().unwrap();
+                let decision = decisions
+                    .iter()
+                    .find(|d| *d == "deny" || *d == "decline")
+                    .unwrap();
+                writeln!(send, "{}", json!({"type":"approval_reply","command_id":"wire-reply","request_id":frame["data"]["request_id"],"decision":decision})).unwrap();
+            }
+            let finished = frame["type"] == "finished";
+            frames.push(frame);
+            if finished {
+                break;
+            }
+        }
+        frames
+    };
+    let (code, frames) = tokio::time::timeout(_BUDGET * 3, async { tokio::join!(serve, observer) })
+        .await
+        .expect("wire transport settled");
+    assert_eq!(code, 0);
+    collector.join().unwrap();
+    assert_eq!(frames.iter().filter(|f| f["type"] == "finished").count(), 1);
+    if cancel_start {
+        assert_eq!(
+            frames.last().unwrap()["result"]["status"],
+            "cancelled",
+            "{frames:?}"
+        );
+    } else {
+        assert_eq!(
+            frames.last().unwrap()["result"]["status"],
+            "succeeded",
+            "{frames:?}"
+        );
+        assert_eq!(
+            frames.iter().filter(|f| f["kind"] == "started").count(),
+            1,
+            "{frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["kind"] == "answer_snapshot" && f["text"] == "Answer"),
+            "{frames:?}"
+        );
+        assert!(
+            frames.iter().any(|f| f["kind"] == "command_result"
+                && f["data"]["command_id"] == "wire-reply"
+                && f["data"]["outcome"] == "accepted"),
+            "{frames:?}"
+        );
+    }
+    frames
+}
+
 fn success() -> Vec<Value> {
     vec![
         json!({"event":{"kind":"answer_snapshot","data":{"text":"Answer"}}}),
@@ -847,6 +951,30 @@ mod claude_configured {
             .await;
         assert_eq!(result["result"]["text"], "Answer", "{result}");
         assert_only_second_candidate_inferred(&case, "claude");
+    }
+
+    #[tokio::test]
+    async fn configured_real_wire_stream_reply_and_startup_cancel() {
+        for cancel in [false, true] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                if cancel {
+                    v["session"]["script"] = json!([{"touch":"wire-startup"},{"wait_for_file":"never","timeout_ms":15000}]);
+                } else {
+                    let steps = v["session"]["script"].as_array_mut().unwrap();
+                    steps.insert(4, json!({"send":{"type":"control_request","request_id":"manual","request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"wire-tool","input":{"file_path":"synthetic.txt","content":"data"}}}}));
+                    steps.insert(5, json!({"expect":{"type":"control_response","response":{"request_id":"manual","response":{"behavior":"deny"}}}}));
+                }
+            });
+            wire_run(&case, request, fixture, cancel).await;
+            if cancel {
+                assert!(
+                    !records(&case)
+                        .iter()
+                        .any(|r| r["received"]["type"] == "user")
+                );
+            }
+        }
     }
 
     #[tokio::test]

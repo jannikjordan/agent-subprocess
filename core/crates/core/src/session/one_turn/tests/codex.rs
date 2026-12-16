@@ -255,6 +255,30 @@ async fn configured_discovery_launches_only_the_qualified_candidate() {
 }
 
 #[tokio::test]
+async fn configured_real_wire_stream_reply_and_startup_cancel() {
+    for cancel in [false, true] {
+        let codex = Codex::new();
+        if cancel {
+            codex.script(vec![
+                json!({"touch":"wire-startup"}),
+                json!({"wait_for_file":"never","timeout_ms":15000}),
+            ]);
+        } else {
+            let mut traffic = vec![
+                command_request(&codex.cwd()),
+                json!({"expect":{"id":"srv-1","result":{"decision":"decline"}},"exact":true}),
+            ];
+            traffic.extend(answer("Answer"));
+            codex.script(codex.turn(traffic));
+        }
+        wire_run(&codex.case, codex.request(), codex.case.fixture(), cancel).await;
+        if cancel {
+            assert!(!codex.methods().iter().any(|m| m == "turn/start"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn configured_codex_attests_startup_and_returns_the_final_answer() {
     let codex = Codex::new();
     codex.script(codex.turn(answer("Answer")));
