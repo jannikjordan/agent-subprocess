@@ -55,9 +55,17 @@ location. See the entries below for supported routes and migration details.
 
 ### Fixed
 
+- On Windows, keep draining CLI output while an IOCP read completion is pending.
+  A pending read no longer starts the cleanup idle timer and discards buffered
+  help or account status under load. EOF, cancellation or the operation deadline
+  ends the drain. An external writer can therefore delay delivery until the
+  deadline. Probes requiring complete output and runs missing a terminal result
+  report `timeout` instead of an early open-stream `protocol_error`; a terminal
+  result completed in time can still stand.
+
 - Keep valid CLIs in discovery on slow hosts by restarting the post-exit
   drain grace on output consumption and starting it only after unfinished
-  readers have observed no available output after exit. Silent external
+  readers have observed no available output after exit. On Unix, silent external
   pipe holders still get the bounded open-stream error.
 
 - Move Linux writer claims to `<account-home>/.agent-subprocess/claims` so

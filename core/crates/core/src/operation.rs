@@ -2155,6 +2155,51 @@ mod schema_tests {
         assert_error(&terminal(&plain), "provider_error");
     }
 
+    #[tokio::test]
+    async fn schema_precedence_survives_delayed_preflight_reads() {
+        assert_delayed_preflight_reads().await;
+    }
+
+    #[tokio::test]
+    async fn schema_precedence_survives_pending_iocp_completions() {
+        crate::process::TEST_COMPLETION_READ
+            .scope((), assert_delayed_preflight_reads())
+            .await;
+    }
+
+    async fn assert_delayed_preflight_reads() {
+        // Hold the first read until exit, then delay beyond both cleanup grace
+        // windows. Buffered preflight output must still reach the decoder.
+        let mut results = Vec::new();
+        for label in ["help", "account"] {
+            let bytes = crate::process::TEST_DELAYED_READ_LABEL
+                .scope(
+                    label,
+                    crate::process::TEST_FIRST_READ_DELAY.scope(
+                        RefCell::new(Some(Duration::from_millis(750))),
+                        wire(
+                            Provider::Claude,
+                            Some(SCHEMA),
+                            vec![
+                                emit(json!({"type":"result","subtype":RETRIES,"is_error":false})),
+                                json!({"exit":1}),
+                            ],
+                        ),
+                    ),
+                )
+                .await;
+            results.push(terminal(&bytes));
+        }
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result["error"]["code"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["protocol_error", "protocol_error"],
+            "help and account readers: {results:?}",
+        );
+    }
+
     fn valid_claude() -> Vec<Value> {
         vec![
             claude_init(),

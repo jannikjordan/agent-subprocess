@@ -447,6 +447,14 @@ directions with a workspace already trusted in the terminal UI.
 - Use an application-owned run ID to route events and cancellation. The
   library supplies its own run ID for correlation. The native session ID has
   meaning only to its provider.
+- For Windows probes and one-shot runs, a pending named-pipe read can be
+  awaiting an IOCP completion with data already in flight. After CLI exit and
+  after requesting job termination, the core waits for output EOF, cancellation
+  or the operation deadline. Session preflight probes use the session startup
+  deadline. An idle grace period cannot prove that these pipes have no unread
+  output. A pipe that never completes its read reaches the deadline rather
+  than a grace timeout. Established interactive sessions use separate close
+  and stderr-drain bounds.
 - The core continually drains provider stdout and stderr, and the SDK
   drains the core. A client waiting
   without reading events can still finish. If the queue fills at 128 pending
