@@ -156,7 +156,8 @@ class RunRequest(_ModelSelection, _RunInput):
     Configured ordinary text uses `permissions="user_cli"` with keyword-only
     `workspace_trusted=True`, acknowledging the workspace and native CLI setup.
     Only qualified ephemeral routes can launch. Optional approval policies and
-    deltas require their own qualification. Use events and reply for manual cards.
+    native deltas require their own qualification; request deltas explicitly with
+    answer_deltas=True. Use events and reply for manual cards.
     An excluded schema, report or delta selection raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.

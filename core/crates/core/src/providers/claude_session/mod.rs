@@ -704,7 +704,6 @@ impl<'a> Connection<'a> {
 
     async fn initialize(&mut self, startup: Instant) -> Result<()> {
         self.send(codec::control("initialize", "initialize"))?;
-        let mut acknowledged = false;
         loop {
             let frame = self.read().await?;
             match frame["type"].as_str() {
@@ -731,15 +730,6 @@ impl<'a> Connection<'a> {
                         check_mode(&self.settings.mode, mode.unwrap_or(&Value::Null))?;
                     }
                     self.rename_builtin = body.get("commands").is_some_and(codec::supports_rename);
-                    if self.settings.configured.is_some() {
-                        if acknowledged {
-                            return Err(codec::invalid().into());
-                        }
-                        acknowledged = true;
-                        if self.native_id.is_none() {
-                            continue;
-                        }
-                    }
                     return Ok(());
                 }
                 Some("control_request") => self.approval(frame, false).await?,
@@ -748,9 +738,6 @@ impl<'a> Connection<'a> {
                 }
                 Some("system") if frame["subtype"] == "init" => {
                     self.observe_init(&frame, startup)?;
-                    if self.settings.configured.is_some() && acknowledged {
-                        return Ok(());
-                    }
                 }
                 Some("system") if frame["subtype"] == "status" => {
                     self.observe_status(&frame)?;
@@ -931,6 +918,9 @@ impl<'a> Connection<'a> {
         })? {
             if self.settings.configured.is_some() {
                 self.configured_turn.prompt = Some(prompt_id.clone());
+                if !self.attested && self.verification.is_none() {
+                    self.attest_by = Some(deadline);
+                }
             }
             self.output.start_turn();
             self.turn = Some(Turn {
@@ -955,6 +945,12 @@ impl<'a> Connection<'a> {
             error
         };
         self.events.stop_grants(u64::MAX);
+        if self.settings.configured.is_some() && !self.failed {
+            self.deferred.clear();
+            if let Some(turn) = &self.turn {
+                self.interrupt(turn.id).await?;
+            }
+        }
         self.failed = true;
         self.verification = None;
         self.prompt = None;
@@ -976,6 +972,9 @@ impl<'a> Connection<'a> {
         }
         self.refuse_held()?;
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == id) {
+            if turn.interrupt.is_some() {
+                return Ok(());
+            }
             let request = format!("interrupt-{id}");
             turn.interrupt = Some(request.clone());
             self.send(codec::control(&request, "interrupt"))?;
@@ -1031,6 +1030,23 @@ impl<'a> Connection<'a> {
     }
 
     async fn receive(&mut self, frame: Value, closing: bool) -> Result<()> {
+        // Only startup and control traffic may bypass verification. Keep every
+        // other frame in native order, including user frames with tool results.
+        if self.settings.configured.is_some()
+            && !self.failed
+            && !closing
+            && (!self.attested || self.verification.is_some())
+            && !matches!(
+                frame["type"].as_str(),
+                Some("system" | "control_request" | "control_response" | "control_cancel_request")
+            )
+        {
+            if self.deferred.len() >= CONTROL_QUEUE {
+                return Err(codec::invalid().into());
+            }
+            self.deferred.push(frame);
+            return Ok(());
+        }
         if self.settings.configured.is_some()
             && self.configured_turn.observe(
                 &frame,
@@ -1157,15 +1173,6 @@ impl<'a> Connection<'a> {
                 && self.native_id.is_some()
                 && frame["session_id"].as_str() == self.native_id.as_deref() =>
             {
-                if self.settings.configured.is_some()
-                    && (!self.attested || self.verification.is_some())
-                {
-                    if self.deferred.len() >= CONTROL_QUEUE {
-                        return Err(codec::invalid().into());
-                    }
-                    self.deferred.push(frame);
-                    return Ok(());
-                }
                 self.output
                     .receive(self.events, turn.id, &turn.prompt_id, &frame)
                     .await?;
@@ -1440,12 +1447,8 @@ impl<'a> Connection<'a> {
             self.rename_builtin &= id.is_some() && id == self.native_id && builtin;
         }
         self.attested = true;
-        if let Some(turn) = &self.turn {
-            for frame in std::mem::take(&mut self.deferred) {
-                self.output
-                    .receive(self.events, turn.id, &turn.prompt_id, &frame)
-                    .await?;
-            }
+        for frame in std::mem::take(&mut self.deferred) {
+            Box::pin(self.receive(frame, false)).await?;
         }
         if !self.ready {
             self.report_ready().await?;
@@ -1607,3 +1610,6 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
         ]
     );
 }
+
+#[cfg(test)]
+mod verification_tests;

@@ -165,6 +165,7 @@ pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
             row.1 == provider.name()
                 && row.2 == platform.name()
                 && !hooks::evidence_off(provider.name(), row.0)
+                && (row.3 != "user_cli" || configured(provider, platform))
         })
         .map(|row| vec![row.0, row.3, row.4])
         .collect();
@@ -172,6 +173,11 @@ pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
         && !rows.contains(&vec!["run_user_cli", "user_cli", "ephemeral"])
     {
         rows.push(vec!["run_user_cli", "user_cli", "ephemeral"]);
+    }
+    if configured_deltas(provider, platform)
+        && !rows.contains(&vec![ANSWER_DELTAS, "user_cli", "ephemeral"])
+    {
+        rows.push(vec![ANSWER_DELTAS, "user_cli", "ephemeral"]);
     }
     rows
 }
@@ -325,4 +331,29 @@ pub(crate) fn configured(provider: Provider, platform: Platform) -> bool {
         "user_cli",
         "ephemeral",
     )) && !hooks::evidence_off(provider.name(), "run_user_cli")
+}
+
+/// Configured native deltas require both independent qualifications.
+pub(crate) fn configured_deltas(provider: Provider, platform: Platform) -> bool {
+    configured(provider, platform)
+        && !hooks::evidence_off(provider.name(), ANSWER_DELTAS)
+        && configured_delta_row(provider, platform)
+}
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_CONFIGURED_DELTA_ROUTES: Vec<(Provider, Platform)>; }
+fn configured_delta_row(provider: Provider, platform: Platform) -> bool {
+    #[cfg(test)]
+    if let Ok(allowed) =
+        TEST_CONFIGURED_DELTA_ROUTES.try_with(|rows| rows.contains(&(provider, platform)))
+    {
+        return allowed;
+    }
+    run_rules::EVIDENCE.contains(&(
+        ANSWER_DELTAS,
+        provider.name(),
+        platform.name(),
+        "user_cli",
+        "ephemeral",
+    ))
 }

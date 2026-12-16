@@ -16,9 +16,10 @@ remain the account owner's choice. API-key authentication and other inference
 providers are refused. Provider rate limits remain classified failures; native
 retries are bounded by cancellation and the run deadline.
 
-Only ordinary text is supported on this configured route. Persistent runs,
-resume, output schemas, reports and explicit answer deltas are refused before
-provider launch. Approval policies remain separately disabled. No request is
+Ordinary snapshots and explicit native answer deltas have independent
+qualification. Set `answer_deltas=True` only when the configured delta cell for
+that provider and OS is verified. Persistent runs, resume, output schemas and
+reports are refused before provider launch. Approval policies remain separately disabled. No request is
 replayed using a weaker profile or a different provider.
 
 ## Manual approvals
@@ -41,8 +42,9 @@ pending reply waiters and ends with one terminal run result.
 
 ## Compatibility and refusals
 
-The hello bit is `run_user_cli`. It is independent of `interactive` and
-`approval_policy`. Current SDKs refuse a core missing a required bit with
+Ordinary configured runs require the `run_user_cli` hello bit. Configured
+`answer_deltas=True` requires both `run_user_cli` and `answer_deltas`; neither
+`interactive` nor `approval_policy` is required. Current SDKs refuse a core missing a required bit with
 `core_error` before writing the request. Upgrade the SDK and bundled core
 together. Earlier SDKs sending bare `permissions="user_cli"` are refused with
 `invalid_request`, including when no schema, reports or deltas were requested.
@@ -64,6 +66,10 @@ a configured failure never borrows a chat candidate's evidence.
 
 `protocol/run-evidence.json` holds the qualification cells. Enabling one requires
 both `status="PASS"` and `enabled=true`, followed by regenerating protocol tables.
+A configured `answer_deltas` row also requires an enabled `run_user_cli` row for
+the same provider and OS. All six configured delta cells remain PROVISIONAL and
+disabled until their own native timing and gate C checks pass. An ordinary
+snapshot qualification does not qualify deltas.
 Synthetic evidence in tests does not qualify a real account or host. See
 [provider verification](providers.md) and [the session contract](session-contract.md).
 
@@ -92,7 +98,7 @@ outside the repository and no account or live provider is used.
 Configured runs use the bounded control reader for replies and immediate startup
 cancellation. Streamed run events retain the same run identity through either
 launch route. Protected control traffic has its own queue allowance and preserves
-all 128 ordinary event slots. Excluded schemas, reports and deltas use the shared
+all 128 ordinary event slots. Excluded schemas, reports and unqualified deltas use the shared
 feature-specific refusal rules, including required build names and exact remedies.
 Workspace consent is checked before feature payloads are read.
 
@@ -101,9 +107,63 @@ startup signals cancellation, just as an explicit cancel frame does.
 
 Invalid event-window bounds or missing members return `invalid_request` before
 provider launch. Cancelling during terminal control backpressure uses the shared
-counted drain: discarded controls are omitted from delivery and summarized once
-in an `events_discarded` notice with core and SDK counts.
+counted drain: discarded controls and configured deltas are omitted from delivery
+and summarized once in an `events_discarded` notice with core and SDK counts.
 
+## Native delta qualification
+
+Configured deltas forward native text only. They never split a completed
+snapshot into chunks. The final result comes from the authoritative snapshot;
+ordinary configured snapshots remain usable when delta qualification fails.
+
+The candidate core's typed fixture runs the public Python SDK against fake native
+providers through a byte relay. Public iteration records each delta in the causal
+journal before releasing that item's completion. Both providers must agree with
+the snapshot, finish within the deadline, and cancel separately after a delta.
+Run `configured_deltas_public_python_native_barrier` in the core test suite;
+`AGENT_SUBPROCESS_TEST_PYTHON` can select the Python interpreter. Python tests
+also check the four hello-bit combinations and credit return. Configured delta events share the
+bounded event-credit lane with approvals. The consumer returns credit when it
+iterates them. A full lane fails closed rather than inventing or merging text.
+
+Real qualification reuses the causal observer in
+`sdks/python/tests/_report_timing.py`. Its journal orders public delivery against
+native receipt of the same answer item's completion on one monotonic clock.
+Clock samples alone, tied observations, commentary alone and a snapshot arriving
+after completion do not prove native streaming. Gate C must repeat the public
+Python timing and cancel checks on each candidate before enabling its cell.
+
+## Startup checks and result metadata
+
+Claude sends the prompt after the correlated initialize response confirms manual
+mode. The first `system/init` normally follows that prompt. Until its model,
+account source, workspace and writer checks pass, the core withholds all answer
+deltas, snapshots, tool cards and results. A mismatch interrupts the native turn
+and returns the existing typed failure. The startup/control deadline bounds the
+wait. A CLI that emits init before the prompt remains supported.
+Tool-use frames and native user frames carrying tool results wait in the same
+bounded queue, preserving their order. Only system and control traffic bypass
+verification. Queue exhaustion fails closed.
+
+The C16 file-managed model guard still omits `--model` for an authoritative
+managed selection and refuses a conflicting caller selection before launch.
+Effective-model verification happens at init, after prompt dispatch.
+
+Codex command cards use chat's native decision mapping: `accept` permits the
+command, `decline` denies it and lets the turn continue, and `cancel` ends the
+turn with a cancelled result. Persistent grants are removed. A missing native
+`environmentId` does not prevent manual review of an otherwise complete card.
+Automatic policies retain their separate scope checks.
+The mapping was checked against the installed 0.178.0 generated App Server schema
+and [native approval definitions](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/protocol/src/approvals.rs).
+
+An untrusted Codex workspace returns `unsupported_setting` with the workspace
+trust remedy in its message. Run errors carry code and message; session-only
+`reason` details are omitted at the configured-run boundary.
+
+`RunResult.actual_model` reports the observed model. This API has no separate
+account, route or service-tier result fields. Account and route checks are
+internal launch/turn checks; qualification receipts record what is observable.
 
 ## Optional approval policies
 
@@ -118,7 +178,7 @@ policy cells (two providers, three operating systems, two policies) are
 `PROVISIONAL` and disabled in `protocol/run-evidence.json`. Gate C must qualify
 both the manual route and the selected policy cell before either can launch.
 Setting a policy does not bypass workspace consent, the ephemeral-only route,
-or refusals for schemas, reports and deltas.
+or refusals for schemas, reports and unqualified delta routes.
 
 On a qualified worker, select the policy explicitly:
 

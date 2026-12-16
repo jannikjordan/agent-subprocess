@@ -12,7 +12,7 @@ pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = &["set_mode", "set_title
 pub(crate) const CONFIGURED_POLICY_ROUTE: &str = "Run approval policies require permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_UNAVAILABLE: &str = "Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
 pub(crate) const CONFIGURED_CONSENT: &str = "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.";
-pub(crate) const CONFIGURED_SHAPE: &str = "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports, and answer_deltas=False.";
+pub(crate) const CONFIGURED_SHAPE: &str = "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.";
 pub(crate) const CONFIGURED_TIMEOUT: &str = "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.";
 pub(crate) const POLICY_INVALID: &str = "Invalid approval_policy. Expected auto_approve or auto_deny.";
 pub(crate) const POLICY_ELEVATED: &str = "Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.";
@@ -57,11 +57,11 @@ pub(super) const RULES: &[Rule] = &[
         os: &[],
         permissions: &["user_cli"],
         retention: &[],
-        features: &[],
+        features: &["output_schema", "reports"],
         min_features: 0,
         fallback: false,
         code: "unsupported_setting",
-        reason: "{provider} {features} require clean permissions in this build. Configured runs support ordinary text only.",
+        reason: "{provider} {features} require clean permissions in this build. Configured runs support ordinary text and separately verified native answer deltas.",
     },
     // combined
     Rule {
@@ -79,7 +79,7 @@ pub(super) const RULES: &[Rule] = &[
     Rule {
         provider: &["codex"],
         os: &[],
-        permissions: &[],
+        permissions: &["prompt_only", "workspace_read"],
         retention: &[],
         features: &["answer_deltas"],
         min_features: 0,

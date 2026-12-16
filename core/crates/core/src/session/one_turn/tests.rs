@@ -144,6 +144,17 @@ async fn wire_run(
     fixture: Fixture,
     cancel_start: bool,
 ) -> Vec<Value> {
+    wire_run_mode(case, request, fixture, cancel_start, false, None).await
+}
+
+async fn wire_run_mode(
+    case: &Case,
+    request: RunFrame,
+    fixture: Fixture,
+    cancel_start: bool,
+    cancel_delta: bool,
+    expected_error: Option<&str>,
+) -> Vec<Value> {
     use std::io::{BufRead, BufReader, Write};
     crate::process::start_test_spawner();
     let (input, mut send) = std::io::pipe().unwrap();
@@ -160,29 +171,38 @@ async fn wire_run(
     let provider = request.provider;
     let frame = json!({"type":"run","run_id":request.run_id,"provider":provider.name(),"cwd":request.cwd,
         "prompt":request.prompt,"permissions":"user_cli","workspace_trusted":true,"deadline_seconds":10,
-        "event_window":{"frames":1,"bytes":33554432},
+        "event_window":{"frames":1,"bytes":33554432}, "answer_deltas":request.answer_deltas,
         "model":request.selection.model,"effort":request.selection.effort,"executable":request.executable});
     let marker = case.root.path().join("wire-startup");
-    let serve = Box::pin(crate::evidence::TEST_CONFIGURED_ROUTES.scope(
-        vec![(provider, crate::platform::current().unwrap())],
-        FIXTURE.scope(
-            fixture,
-            crate::serve(move |identity, sender, close, stop| {
-                let (writer, thread) = Writer::start_sink(identity, move || sink)?;
-                let reader_writer = writer.clone();
-                std::thread::spawn(move || {
-                    crate::protocol::read_frames(
-                        &mut BufReader::new(input),
-                        sender,
-                        close,
-                        stop,
-                        reader_writer,
-                    )
-                });
-                Ok((writer, move || thread.join().unwrap()))
-            }),
+    let serve = Box::pin(crate::evidence::TEST_CONFIGURED_DELTA_ROUTES.scope(
+        if request.answer_deltas {
+            vec![(provider, crate::platform::current().unwrap())]
+        } else {
+            vec![]
+        },
+        crate::evidence::TEST_CONFIGURED_ROUTES.scope(
+            vec![(provider, crate::platform::current().unwrap())],
+            FIXTURE.scope(
+                fixture,
+                crate::serve(move |identity, sender, close, stop| {
+                    let (writer, thread) = Writer::start_sink(identity, move || sink)?;
+                    let reader_writer = writer.clone();
+                    std::thread::spawn(move || {
+                        crate::protocol::read_frames(
+                            &mut BufReader::new(input),
+                            sender,
+                            close,
+                            stop,
+                            reader_writer,
+                        )
+                    });
+                    Ok((writer, move || thread.join().unwrap()))
+                }),
+            ),
         ),
     ));
+    let release = case.root.path().join("delta-release");
+    let completion = case.root.path().join("delta-completed");
     let observer = async move {
         let mut frames = Vec::new();
         assert_eq!(receive.recv().await.unwrap()["type"], "hello");
@@ -201,10 +221,22 @@ async fn wire_run(
             if !barrier
                 && matches!(
                     frame["kind"].as_str(),
-                    Some("approval_request" | "approval_resolved")
+                    Some("approval_request" | "approval_resolved" | "answer_delta")
                 )
             {
                 writeln!(send, "{}", json!({"type":"event_credit","session_ref":"configured","through":frame["sequence"]})).unwrap();
+            }
+            if frame["kind"] == "answer_delta" {
+                assert_eq!(frame["text"], "Answer");
+                assert!(
+                    !completion.exists(),
+                    "native completion preceded public wire delivery"
+                );
+                if cancel_delta {
+                    writeln!(send, "{{\"type\":\"cancel\"}}").unwrap();
+                } else {
+                    fs::write(&release, []).unwrap();
+                }
             }
             if frame["kind"] == "approval_request" {
                 let decisions = frame["data"]["decisions"].as_array().unwrap();
@@ -229,7 +261,13 @@ async fn wire_run(
     assert_eq!(code, 0);
     collector.join().unwrap();
     assert_eq!(frames.iter().filter(|f| f["type"] == "finished").count(), 1);
-    if cancel_start {
+    if let Some(code) = expected_error {
+        assert_eq!(
+            frames.last().unwrap()["result"]["error"]["code"],
+            code,
+            "{frames:?}"
+        );
+    } else if cancel_start || cancel_delta {
         assert_eq!(
             frames.last().unwrap()["result"]["status"],
             "cancelled",
@@ -253,9 +291,10 @@ async fn wire_run(
             "{frames:?}"
         );
         assert!(
-            frames.iter().any(|f| f["kind"] == "command_result"
-                && f["data"]["command_id"] == "wire-reply"
-                && f["data"]["outcome"] == "accepted"),
+            request.answer_deltas
+                || frames.iter().any(|f| f["kind"] == "command_result"
+                    && f["data"]["command_id"] == "wire-reply"
+                    && f["data"]["outcome"] == "accepted"),
             "{frames:?}"
         );
     }
@@ -720,7 +759,7 @@ fn configured_scope_keeps_native_refusal_and_removes_lasting_grants() {
                 item: None,
             },
             credit: None,
-            preview: json!({"kind":"tool","preview_complete":true,"_automatic_scope":!unsafe_scope,
+            preview: json!({"kind":"tool","preview_complete":!unsafe_scope,"_automatic_scope":!unsafe_scope,
                 "decisions":["allow","allow_for_session","deny"], "action":{"tool":"Write","input":{},"paths":[],"rule":{"scope":"session","text":"rule"}}}),
         };
         restrict_request(&mut request);
@@ -915,7 +954,7 @@ async fn approvals_and_saturation_are_processed_while_native_child_is_alive() {
 mod claude_configured {
     use super::*;
     const ID: &str = "00000000-0000-4000-8000-000000000c1a";
-    fn setup(caller: Option<&str>, managed: Option<Value>) -> (Case, RunFrame, Fixture) {
+    pub(super) fn setup(caller: Option<&str>, managed: Option<Value>) -> (Case, RunFrame, Fixture) {
         let case = Case::new(vec![]);
         crate::platform::create_private_directory(&case.home.join(".claude")).unwrap();
         let mut fixture = case.fixture();
@@ -935,8 +974,8 @@ mod claude_configured {
             {"expect":{"type":"control_request","request_id":"initialize"}},
             {"send":{"type":"control_response","response":{"request_id":"initialize","subtype":"success",
                 "response":{"current_permission_mode":"manual"}}}},
-            {"send":init},
             {"expect":{"type":"user"}},
+            {"send":init},
             {"send":{"type":"assistant","session_id":ID,"message":{"role":"assistant","model":model,
                 "content":[{"type":"text","text":"Answer"}]}}},
             {"send":{"type":"result","session_id":ID,"subtype":"success","is_error":false,"uuid":"result"}}
@@ -956,12 +995,84 @@ mod claude_configured {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
-    fn edit(case: &Case, update: impl FnOnce(&mut Value)) {
+    pub(super) fn edit(case: &Case, update: impl FnOnce(&mut Value)) {
         let path = case.root.path().join("native.json");
         let mut value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         update(&mut value);
         fs::write(path, value.to_string()).unwrap();
     }
+    #[tokio::test]
+    async fn uc_early_init_remains_supported() {
+        let (case, request, fixture) = setup(None, None);
+        edit(&case, |v| {
+            v["session"]["script"].as_array_mut().unwrap().swap(2, 3)
+        });
+        let (result, _) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["text"], "Answer", "{result}");
+    }
+
+    #[tokio::test]
+    async fn uc_pre_init_answers_and_cards_are_held_until_checks_pass() {
+        for mismatch in [false, true] {
+            let (case, request, fixture) = setup(None, Some(json!({"model":"managed-model"})));
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let mut init = steps[3].clone();
+                if mismatch {
+                    init["send"]["model"] = json!("other");
+                }
+                let answer = steps[4].clone();
+                steps.truncate(3);
+                steps.push(answer);
+                steps.push(json!({"send":{"type":"stream_event","session_id":ID,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Held"}}}}));
+                steps.push(json!({"send":{"type":"control_request","request_id":"held","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"synthetic.txt","content":"Synthetic"},"tool_use_id":"tool-1"}}}));
+                steps.push(init);
+                if mismatch {
+                    steps.push(json!({"expect":{"type":"control_response","response":{"request_id":"held","response":{"behavior":"deny"}}}}));
+                    steps.push(json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}));
+                } else {
+                    steps.push(json!({"expect":{"type":"control_response","response":{"request_id":"held","response":{"behavior":"deny"}}}}));
+                    steps.push(json!({"send":{"type":"result","session_id":ID,"subtype":"success","is_error":false,"uuid":"result"}}));
+                }
+                steps.push(json!({"expect_eof":true}));
+            });
+            let (result, events) = case.run_controlled(request, fixture, vec![], |writer, _, inbound| async move {
+                if mismatch { return; }
+                let card = tokio::time::timeout(_BUDGET, async {
+                    loop {
+                        if let Some(event) = writer.take_event_for_one_turn_test()
+                            && event["kind"] == "approval_request" { break event; }
+                        tokio::task::yield_now().await;
+                    }
+                }).await.unwrap();
+                let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"deny"});
+                inbound.try_send(Inbound::Command("held-reply".into(), reply.as_object().unwrap().clone())).unwrap();
+            }).await;
+            if mismatch {
+                assert_eq!(
+                    result["result"]["error"]["code"], "unsupported_setting",
+                    "{result}"
+                );
+                assert!(
+                    events.iter().all(|e| !matches!(
+                        e["kind"].as_str(),
+                        Some("answer_delta" | "answer_snapshot" | "approval_request" | "tool_call")
+                    )),
+                    "{events:?}"
+                );
+            } else {
+                assert_eq!(result["result"]["text"], "Answer", "{result}");
+            }
+            assert!(
+                records(&case)
+                    .iter()
+                    .all(|r| r.get("assertion_failed").is_none()),
+                "{:?}",
+                records(&case)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn configured_discovery_launches_only_the_qualified_candidate() {
         let (case, mut request, fixture) = setup(None, None);
@@ -1223,23 +1334,30 @@ mod claude_configured {
             edit(&case, |v| {
                 let script = v["session"]["script"].as_array_mut().unwrap();
                 match failure {
-                    "account" => script[2]["send"]["apiKeySource"] = json!("user"),
+                    "account" => script[3]["send"]["apiKeySource"] = json!("user"),
                     "mode" => {
                         script[1]["send"]["response"]["response"]["current_permission_mode"] =
                             json!("auto")
                     }
-                    "model" => script[2]["send"]["model"] = json!("other"),
-                    "tools" => script[2]["send"]["tools"] = Value::Null,
-                    "cwd" => script[2]["send"]["cwd"] = json!("different"),
+                    "model" => script[3]["send"]["model"] = json!("other"),
+                    "tools" => script[3]["send"]["tools"] = Value::Null,
+                    "cwd" => script[3]["send"]["cwd"] = json!("different"),
                     "init" => script[1]["send"]["response"]["request_id"] = json!("wrong"),
                     _ => unreachable!(),
                 }
-                script.truncate(3);
+                script.truncate(if matches!(failure, "mode" | "init") {
+                    2
+                } else {
+                    4
+                });
+                if !matches!(failure, "mode" | "init") {
+                    script.push(json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}));
+                }
                 script.push(json!({"expect_eof":true}));
             });
             let (result, _) = case.run(request, fixture).await;
             assert_eq!(result["result"]["status"], "failed", "{failure}: {result}");
-            if matches!(failure, "account" | "mode" | "model" | "init") {
+            if matches!(failure, "mode" | "init") {
                 assert!(
                     !records(&case)
                         .iter()
@@ -1336,7 +1454,7 @@ mod claude_configured {
     }
 
     #[tokio::test]
-    async fn uc_missing_init_and_each_init_contradiction_write_zero_prompts() {
+    async fn uc_missing_init_and_each_init_contradiction_withhold_answers() {
         for field in [
             "model",
             "permissionMode",
@@ -1352,19 +1470,24 @@ mod claude_configured {
             edit(&case, |v| {
                 let script = v["session"]["script"].as_array_mut().unwrap();
                 if field == "absent" {
-                    script.remove(2);
+                    script.remove(3);
                 } else {
-                    script[2]["send"].as_object_mut().unwrap().remove(field);
+                    script[3]["send"].as_object_mut().unwrap().remove(field);
                 }
-                script.truncate(if field == "absent" { 2 } else { 3 });
+                script.truncate(if field == "absent" { 3 } else { 4 });
+                script.push(
+                    json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}),
+                );
                 script.push(json!({"expect_eof":true}));
             });
-            let (result, _) = case.run(request, fixture).await;
+            let (result, events) = case.run(request, fixture).await;
             assert_ne!(result["result"]["status"], "succeeded", "{field}: {result}");
             assert!(
-                records(&case)
-                    .iter()
-                    .all(|r| r["received"]["type"] != "user")
+                events.iter().all(|e| !matches!(
+                    e["kind"].as_str(),
+                    Some("answer_delta" | "answer_snapshot" | "approval_request" | "tool_call")
+                )),
+                "{events:?}"
             );
         }
     }
@@ -1479,8 +1602,8 @@ mod claude_configured {
                 steps.push(json!({"touch":"active-child"}));
                 match kind {
                     "status" => steps.push(json!({"send":{"type":"system","subtype":"status","session_id":ID,"permissionMode":"auto"}})),
-                    "model" => { let mut init = steps[2].clone(); init["send"]["model"] = json!("other"); steps.push(init); },
-                    "session" => { let mut init = steps[2].clone(); init["send"]["session_id"] = json!("00000000-0000-4000-8000-000000000c1b"); steps.push(init); },
+                    "model" => { let mut init = steps[3].clone(); init["send"]["model"] = json!("other"); steps.push(init); },
+                    "session" => { let mut init = steps[3].clone(); init["send"]["session_id"] = json!("00000000-0000-4000-8000-000000000c1b"); steps.push(init); },
                     _ => {},
                 }
                 steps.push(json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}},"capture":{"interrupt":"/request_id"}}));
@@ -1575,7 +1698,7 @@ mod claude_configured {
                     .iter()
                     .filter(|r| r["received"]["type"] == "user")
                     .count(),
-                if startup { 0 } else { 1 }
+                1
             );
         }
     }
@@ -1891,6 +2014,140 @@ async fn configured_policy_no_reader_denies_once_and_accept_only_never_grants() 
             .unwrap();
             assert_eq!(report["replies"].as_array().unwrap().len(), 1);
             assert_eq!(report["replies"][0]["decision"], "deny");
+        }
+    }
+}
+
+#[tokio::test]
+async fn configured_deltas_native_wire_barrier_snapshot_and_cancel() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        for cancel in [false, true] {
+            let (case, mut request, fixture) = delta_case(provider);
+            request.answer_deltas = true;
+            let frames = wire_run_mode(&case, request, fixture, false, cancel, None).await;
+            let deltas: Vec<_> = frames
+                .iter()
+                .filter(|f| f["kind"] == "answer_delta")
+                .collect();
+            assert_eq!(deltas.len(), 1, "{provider:?}: {frames:?}");
+            let result = &frames.last().unwrap()["result"];
+            assert_eq!(
+                result["status"],
+                if cancel { "cancelled" } else { "succeeded" },
+                "{frames:?}"
+            );
+            if !cancel {
+                assert_eq!(result["text"], "Answer");
+                assert!(
+                    frames
+                        .iter()
+                        .any(|f| f["kind"] == "answer_snapshot" && f["text"] == "Answer")
+                );
+                assert!(case.root.path().join("delta-completed").exists());
+            }
+        }
+    }
+}
+
+fn delta_case(provider: Provider) -> (Case, RunFrame, Fixture) {
+    match provider {
+        Provider::Claude => {
+            let (case, request, fixture) = claude_configured::setup(None, None);
+            claude_configured::edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let stream = |event: Value| json!({"send":{"type":"stream_event","session_id":"00000000-0000-4000-8000-000000000c1a","parent_tool_use_id":null,"event":event}});
+                steps.splice(4..4, [
+                            stream(json!({"type":"message_start","message":{"id":"a1","model":"managed-model"}})),
+                            stream(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})),
+                            stream(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Answer"}})),
+                            json!({"wait_for_file":"delta-release","timeout_ms":15000}),
+                            json!({"touch":"delta-completed"}),
+                        ]);
+                steps.insert(10, stream(json!({"type":"message_stop"})));
+            });
+            (case, request, fixture)
+        }
+        Provider::Codex => codex::delta_case(),
+    }
+}
+
+/// Run public Python iteration against the candidate serve loop, with typed isolated inputs.
+#[tokio::test]
+async fn configured_deltas_public_python_native_barrier() {
+    use std::io::BufReader;
+    use std::process::{Command, Stdio};
+    crate::process::start_test_spawner();
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let python = std::env::var("AGENT_SUBPROCESS_TEST_PYTHON")
+        .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+    for provider in [Provider::Claude, Provider::Codex] {
+        for cancel in [false, true] {
+            let (case, request, fixture) = delta_case(provider);
+            let descriptor = json!({"root":case.root.path(), "cwd":case.cwd, "argv":request.executable,
+                "provider":provider.name(), "cancel":cancel,
+                "model":request.selection.model,"effort":request.selection.effort});
+            let mut child = Command::new(&python)
+                .args([
+                    "-m",
+                    "unittest",
+                    "test_configured_deltas.NativePublicTest",
+                    "-q",
+                ])
+                .env(
+                    "PYTHONPATH",
+                    std::env::join_paths([
+                        repository.join("sdks/python/src"),
+                        repository.join("sdks/python/tests"),
+                    ])
+                    .unwrap(),
+                )
+                .env("AGENT_SUBPROCESS_D2B_BRIDGE", descriptor.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("Python SDK test interpreter");
+            let input = child.stdout.take().unwrap();
+            let output = child.stdin.take().unwrap();
+            let scope = vec![(provider, crate::platform::current().unwrap())];
+            let code = crate::evidence::TEST_CONFIGURED_DELTA_ROUTES
+                .scope(
+                    scope.clone(),
+                    crate::evidence::TEST_CONFIGURED_ROUTES.scope(
+                        scope,
+                        FIXTURE.scope(
+                            fixture,
+                            crate::serve(move |identity, sender, close, stop| {
+                                let (writer, thread) =
+                                    Writer::start_sink(identity, move || output)?;
+                                let read_writer = writer.clone();
+                                std::thread::spawn(move || {
+                                    crate::protocol::read_frames(
+                                        &mut BufReader::new(input),
+                                        sender,
+                                        close,
+                                        stop,
+                                        read_writer,
+                                    )
+                                });
+                                Ok((writer, move || thread.join().unwrap()))
+                            }),
+                        ),
+                    ),
+                )
+                .await;
+            assert_eq!(code, 0);
+            let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 }

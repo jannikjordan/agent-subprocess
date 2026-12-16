@@ -1857,6 +1857,15 @@ class CoreTransport:
                     await self._session_sink(frame, len(line) + 1)
                 return
             frame = self._operation.finished(frame)
+        if (isinstance(frame, RunEvent) and frame.kind == "answer_delta"
+                and isinstance(self._operation, RunOperation) and self._operation.request.permissions == "user_cli"):
+            assert self._session_sink is not None
+            self._evaluate()
+            if not self._settled.done():
+                await self._session_sink({"type":"event", "session_ref":frame.run_id,
+                    "provider":frame.provider, "sequence":frame.sequence, "turn_id":None,
+                    "kind":frame.kind, "data":{"text":frame.text}}, len(line) + 1)
+            return
         if not isinstance(frame, Finished):
             # Validation may have crossed the deadline or the watchdog.
             self._evaluate()

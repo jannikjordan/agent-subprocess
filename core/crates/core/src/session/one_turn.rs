@@ -27,6 +27,7 @@ tokio::task_local! {
 
 struct State {
     provider: Provider,
+    answer_deltas: bool,
     prompt: Option<String>,
     #[cfg(test)]
     deadline: Instant,
@@ -35,6 +36,7 @@ struct State {
     model: Option<String>,
     bytes: usize,
     completed: bool,
+    interrupted: bool,
     failure: Option<Failure>,
     environment: crate::platform::Environment,
     policy: Option<crate::providers::claude_session::configured::Policy>,
@@ -44,6 +46,7 @@ impl State {
     fn new(provider: Provider, prompt: Option<String>, _deadline: Instant) -> Self {
         Self {
             provider,
+            answer_deltas: false,
             prompt,
             #[cfg(test)]
             deadline: _deadline,
@@ -52,6 +55,7 @@ impl State {
             model: None,
             bytes: 0,
             completed: false,
+            interrupted: false,
             failure: None,
             policy: None,
             environment: crate::platform::Environment::default(),
@@ -79,6 +83,12 @@ pub(crate) fn fixture_enabled() -> bool {
         return true;
     }
     false
+}
+/// The immutable configured run selector, independent of chat's native stream.
+pub(crate) fn answer_deltas() -> bool {
+    STATE
+        .try_with(|state| state.borrow().answer_deltas)
+        .unwrap_or(false)
 }
 pub(crate) fn active() -> bool {
     STATE.try_with(|_| ()).is_ok()
@@ -163,17 +173,23 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
                     return false;
                 }
                 state.bytes += text.len();
-                // U1 does not qualify native deltas. Snapshots remain ordinary text.
+                // Snapshots are authoritative; forward only native deltas explicitly requested.
                 if kind == "answer_snapshot" {
                     state.text = text.to_owned();
                     writer.event(RunEvent::Plain(
                         EventKind::AnswerSnapshot,
                         Some(text.to_owned()),
                     ));
+                } else if state.answer_deltas {
+                    return writer.session_event(json!({
+                        "type":"event", "run_id":frame["session_ref"], "provider":frame["provider"],
+                        "kind":"answer_delta", "text":text,
+                    }), SessionCapacity::Event);
                 }
             }
             Some("turn_finished") => {
                 state.completed = frame["data"]["outcome"] == "completed";
+                state.interrupted = frame["data"]["outcome"] == "interrupted";
             }
             Some("approval_request" | "approval_resolved") => {
                 // Reuse the session writer's protected permits and A1 receipts.
@@ -185,10 +201,11 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
     })
 }
 
-/// Keep the native scope verdict and remove grants lasting beyond this turn.
+/// Keep manual choices for complete previews and remove grants lasting beyond this turn.
 pub(super) fn restrict_request(request: &mut approval::Request) {
     let action = &request.preview["action"];
-    let refusal_only = request.preview["_automatic_scope"] == false
+    // Automatic policies enforce their stricter scope separately from manual consent.
+    let refusal_only = request.preview["preview_complete"] != true
         || request.preview["kind"] == "plan_exit"
         || !action["grant_root"].is_null()
         || !action["network"].is_null();
@@ -467,6 +484,7 @@ pub(crate) async fn run(
             let screen = Arc::new(screen);
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
+                state.answer_deltas = request.answer_deltas;
                 state.environment = environment.clone();
                 state.screen = Some(screen.clone());
                 state.policy = policy.map(|model| crate::providers::claude_session::configured::Policy::new(model, screen.clone(), &environment));
@@ -510,14 +528,16 @@ pub(crate) async fn run(
                 Some(cancelled())
             } else {
                 execution.err().or_else(|| state.failure.take()).or_else(|| {
-                    (!state.completed || state.text.trim().is_empty()).then(|| Failure::protocol("The CLI ended without a usable completed answer."))
+                    if state.interrupted { Some(cancelled()) } else {
+                        (!state.completed || state.text.trim().is_empty()).then(|| Failure::protocol("The CLI ended without a usable completed answer."))
+                    }
                 })
             };
             RunResult {
                 run_id: request.run_id, provider: request.provider.name(),
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
                 text: failure.is_none().then(|| std::mem::take(&mut state.text)),
-                error: failure.map(|f| f.to_json()), native_session_id: None,
+                error: failure.map(|f| json!({"code":f.code,"message":f.message})), native_session_id: None,
                 actual_model: state.model.take(), usage: None, structured_output: None,
             }
         })

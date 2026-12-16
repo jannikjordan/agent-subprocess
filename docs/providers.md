@@ -363,6 +363,12 @@ Without the variable, the test tries `/tmp` and skips if it is not OverlayFS.
 
 ## Answer deltas
 
+Configured Claude and Codex native deltas are implemented through the shared
+one-turn driver. Their provider/OS evidence rows remain PROVISIONAL and disabled.
+They require separate timing and gate C qualification in addition to the ordinary
+configured route. No new permission mode or isolation claim is introduced.
+See [configured runs](configured-runs.md#native-delta-qualification).
+
 On December 16, 2026, explicit `answer_deltas=True` passed for Claude
 Code with `haiku` on Apple Silicon macOS (Claude Code 2.1.347) for
 `prompt_only` and `workspace_read`, each with a fresh ephemeral run, a
@@ -700,7 +706,11 @@ for each provider.
 
 Configured one-shot runs remain unavailable to users. The private adapter tests
 use auth status for subscription and first-party account checks, followed by a
-correlated initialize response and `system/init` before sending the prompt.
+correlated initialize response before sending the prompt. Claude emits
+`system/init` after the first user frame. The core withholds answer deltas,
+snapshots, tool cards and results until init and writer verification pass.
+A mismatch interrupts the native turn and fails before publishing its answers.
+The existing control deadline bounds this wait; early init remains supported.
 The init must report the expected model, workspace, manual mode, session ID,
 tool and MCP arrays, and `apiKeySource="none"`. Missing or contradictory startup
 data refuses the run. The same checks apply to later init and mode reports.

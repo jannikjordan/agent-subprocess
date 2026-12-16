@@ -32,7 +32,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
     def test_cells_are_provisional_and_never_generated_as_enabled(self):
         root = Path(__file__).resolve().parents[3]
         rows = json.loads((root / 'protocol/run-evidence.json').read_text())['configured_routes']
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 12)
         self.assertTrue(all(row['status'] == 'PROVISIONAL' and row['enabled'] is False for row in rows))
         self.assertFalse(any(row[0] == 'run_user_cli' for row in _protocol_tables.RUN_EVIDENCE))
         for provider in ('claude', 'codex'):
@@ -104,6 +104,25 @@ class ConfiguredSelectionTest(unittest.TestCase):
 
 
 class ConfiguredPublicRunTest(unittest.IsolatedAsyncioTestCase):
+    async def test_workspace_trust_remedy_survives_run_wire(self):
+        message = ('Codex user configuration requires an already trusted workspace. '
+                   'Review workspace trust in Codex before requesting permissions="user_cli".')
+        with workspace_directory() as directory:
+            root = Path(directory).resolve()
+            binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
+            install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
+                {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli'])},
+                {'read_stdin': {'lines': 1}},
+                {'emit': dict(type='finished', result=dict(run_id=RUN, provider='codex', status='failed', text=None,
+                    error=dict(code='unsupported_setting', message=message)))},
+            ]}, 'observed.jsonl')
+            evidence = frozenset({('run_user_cli', 'codex', _run_rules.host_os(), 'user_cli', 'ephemeral')})
+            with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex=RUN)):
+                async with Client().start(RunRequest('codex', root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)) as run:
+                    result = await run.wait()
+                self.assertEqual(result.error.code, 'unsupported_setting')
+                self.assertEqual(result.error.message, message)
+
     async def test_reply_inside_iteration_requires_only_manual_wire_bit(self):
         await self.reply_case(False)
 

@@ -305,7 +305,11 @@ fn run_feature_refusal(
         let permission = match target.permissions {
             "prompt_only" => Permission::PromptOnly,
             "workspace_read" => Permission::WorkspaceRead,
-            "user_cli" => return false,
+            "user_cli" => {
+                return feature == "answer_deltas"
+                    && target.retention == "ephemeral"
+                    && evidence::configured_deltas(provider, platform);
+            }
             _ => unreachable!("generated permissions"),
         };
         let session = match target.retention {
@@ -1152,6 +1156,10 @@ async fn probe_provider(
                 } else {
                     Some(evidence::CONFIGURED_UNAVAILABLE.to_owned())
                 };
+                if evidence::configured_deltas(provider, platform) {
+                    route_checks
+                        .insert("user_cli/ephemeral/answer_deltas".into(), json!(configured));
+                }
                 route_checks.insert("user_cli/ephemeral".into(), json!(configured));
                 Ok(json!({"route_checks": route_checks}))
             }
@@ -1861,7 +1869,7 @@ mod tests {
                             retention: route.retention.name(),
                             features: &features,
                         },
-                        &|_, _| true,
+                        &|_, mode| mode.permissions != "user_cli",
                     );
                     let refusal = |executable| {
                         run_mode_refusal(&features, provider, platform, selection, executable)

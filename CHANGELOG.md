@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Fix configured Claude startup ordering, retain answer frames until init checks pass,
+  and interrupt turns on model or account mismatches.
+- Preserve manual Codex command acceptance and denial with native approval requests,
+  and classify interrupted configured turns as cancelled.
+- Keep configured-run errors within the run wire schema so workspace trust remedies
+  reach Python callers.
+
 - Reject invalid configured event windows before provider launch using the shared
   validator. Release terminal control backpressure on cancellation through the
   shared counted drain, without retaining discarded controls in the public queue.
@@ -14,6 +21,12 @@
   checks and receipt dispatcher for both providers. Policy cells remain provisional
   and disabled pending gate C qualification. Validate approval bounds and preserve
   manual-route and mixed-version checks when a policy is selected.
+
+- Implement opt-in native answer deltas for configured Claude and Codex runs,
+  with independent provider/OS qualification, both required hello bits, bounded
+  event credit and snapshot-based final results. All six delta cells remain
+  PROVISIONAL and disabled pending native timing and gate C checks. Ordinary
+  configured snapshot eligibility remains independent.
 
 - Add the `run_user_cli` wire capability, keyword-only `workspace_trusted`
   acknowledgement, configured discovery and `Session.reply()` using the shared

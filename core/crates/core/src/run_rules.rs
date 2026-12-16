@@ -149,6 +149,20 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
         .iter()
         .find(|(provider, _)| *provider == mode.provider)
     {
+        let only = [feature];
+        let target = RunMode {
+            permissions: "user_cli",
+            retention: "ephemeral",
+            features: &only,
+            ..mode
+        };
+        if reasons(target, eligible).is_empty() {
+            return text
+                .split_once(". ")
+                .expect("future build prerequisite")
+                .1
+                .to_owned();
+        }
         return (*text).to_owned();
     }
     let only = [feature];
@@ -164,7 +178,16 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
     }
     let mut settings: Vec<String> = table::SETTINGS
         .iter()
-        .map(|clause| clause.replace("{permissions}", target.permissions))
+        .map(|clause| {
+            clause.replace("{permissions}", target.permissions).replace(
+                "workspace_trusted=False",
+                if target.permissions == "user_cli" {
+                    "workspace_trusted=True"
+                } else {
+                    "workspace_trusted=False"
+                },
+            )
+        })
         .collect();
     settings.extend(table::FEATURES.iter().map(|entry| {
         let clause = if entry.name == feature {
@@ -406,7 +429,7 @@ mod tests {
                     if profile == "workspace_read" && os != "darwin" {
                         expected.push_str(&format!("Codex live answer deltas (answer_deltas=True) cannot use permissions=\"workspace_read\" on {label}. Workspace reads require macOS. "));
                     }
-                    expected.push_str(remedy);
+                    expected.push_str(remedy.split_once(". ").unwrap().1);
                     // Even arbitrary test evidence cannot lift an inherent exclusion.
                     assert_eq!(
                         check(selection, &|_, _| true),

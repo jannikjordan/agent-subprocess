@@ -45,18 +45,12 @@ class ConfiguredStreamTest(unittest.TestCase):
         # Reuse the Rust conformance validator, without adding a Python dependency.
         # message.schema.json selects session-event.schema.json for these frames.
         configured = os.environ.get("AGENT_SUBPROCESS_FAKE_CORE")
-        core = os.environ.get("AGENT_SUBPROCESS_CORE_PATH")
-        binary = Path(configured) if configured else (
-            Path(core).with_name("fake-core.exe" if os.name == "nt" else "fake-core")
-            if core else None
+        binary = Path(configured) if configured else None
+        self.assertTrue(
+            binary is not None and binary.is_absolute() and binary.is_file(),
+            "Schema checks require AGENT_SUBPROCESS_FAKE_CORE. "
+            "Run scripts/check_examples.py to resolve or build it offline.",
         )
-        if binary is None or not binary.is_file():
-            message = "Schema checks need AGENT_SUBPROCESS_FAKE_CORE or fake-core beside the configured core."
-            if configured or any(os.environ.get(name) == "1" for name in (
-                "AGENT_SUBPROCESS_REQUIRE_CASES", "AGENT_SUBPROCESS_EXPECT_CORE",
-            )):
-                self.fail(message)
-            self.skipTest(message)
 
         async def frames(provider, decision):
             from agent_subprocess import SessionEvent

@@ -437,7 +437,10 @@ fn codex_legacy_command_uses_native_defaults_for_omitted_and_null_decisions() {
     for case in ["omitted", "null"] {
         let approval = event(&core, "approval_request");
         assert_eq!(approval["data"]["preview_complete"], true, "{case}");
-        assert_eq!(approval["data"]["decisions"], json!(["accept", "cancel"]));
+        assert_eq!(
+            approval["data"]["decisions"],
+            json!(["accept", "decline", "cancel"])
+        );
         let session = format!("{case}-session");
         reply(&mut core, &approval, &session, "accept_for_session", None);
         result(&core, &session, Some("invalid_request"));

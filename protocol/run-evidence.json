@@ -1,5 +1,5 @@
 {
-  "$comment": "Static evidence for run features: one row per route with a passing live receipt from the reviewed core and SDK. scripts/gen_protocol_tables.py generates the core's and each SDK's copy; a route without a row is unverified. The core may still switch a row off at runtime. Explicit answer_deltas rows are Claude only; clean Codex D is refused by rule, and default Claude streaming is independent of explicit D.",
+  "$comment": "Static evidence for run features: one row per route with a passing live receipt from the reviewed core and SDK. scripts/gen_protocol_tables.py generates the core's and each SDK's copy; a route without a row is unverified. The core may still switch a row off at runtime. Clean explicit answer_deltas rows are Claude only; configured delta cells require their own qualification; clean Codex D is refused by rule, and default Claude streaming is independent of explicit D.",
   "routes": [
     {"feature": "output_schema", "provider": "claude", "os": "darwin", "permissions": "prompt_only", "retention": "ephemeral", "receipt": "2026-12-15 macOS live receipt, Claude Code 2.1.347"},
     {"feature": "output_schema", "provider": "codex", "os": "darwin", "permissions": "prompt_only", "retention": "ephemeral", "receipt": "2026-12-15 macOS live receipt, codex-cli 0.177.4"},
@@ -29,7 +29,13 @@
     {"feature": "run_user_cli", "provider": "claude", "os": "win32", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C qualification"},
     {"feature": "run_user_cli", "provider": "codex", "os": "darwin", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C qualification"},
     {"feature": "run_user_cli", "provider": "codex", "os": "linux", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C qualification"},
-    {"feature": "run_user_cli", "provider": "codex", "os": "win32", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C qualification"}
+    {"feature": "run_user_cli", "provider": "codex", "os": "win32", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C qualification"},
+    {"feature": "answer_deltas", "provider": "claude", "os": "darwin", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending native delta timing and real-account gate C qualification"},
+    {"feature": "answer_deltas", "provider": "claude", "os": "linux", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending native delta timing and real-account gate C qualification"},
+    {"feature": "answer_deltas", "provider": "claude", "os": "win32", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending native delta timing and real-account gate C qualification"},
+    {"feature": "answer_deltas", "provider": "codex", "os": "darwin", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending native delta timing and real-account gate C qualification"},
+    {"feature": "answer_deltas", "provider": "codex", "os": "linux", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending native delta timing and real-account gate C qualification"},
+    {"feature": "answer_deltas", "provider": "codex", "os": "win32", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending native delta timing and real-account gate C qualification"}
   ],
   "policy_routes": [
     {"feature": "approval_policy", "operation": "run", "provider": "claude", "os": "darwin", "mode": "ask", "retention": "ephemeral", "policy": "auto_approve", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C policy qualification"},
