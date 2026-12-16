@@ -105,3 +105,30 @@ python examples/python/analysis_job/analyze.py stream --provider claude --live -
 
 See the [session contract](../../../docs/session-contract.md) and
 [provider guide](../../../docs/providers.md) for permission coverage.
+
+## Validate a summary object
+
+```sh
+python examples/python/analysis_job/analyze.py run --provider claude --structured
+```
+
+The schema accepts any string in `action`. The application allows only
+`action="display"` and prints the summary. A schema-valid `action="publish"`
+is refused without printing its payload. Apply your own authorization
+policy before acting on model output.
+
+`--answer-deltas` sets `RunRequest.answer_deltas=True` to require native
+live text. The default accepts snapshots too. Both commands catch
+`RunSettingError` before a run starts; runtime failures remain in
+`result.error`. Check static eligibility before presenting choices:
+
+```python
+from agent_subprocess import ProviderInfo
+
+for status in ProviderInfo("claude").feature_status(selected=("output_schema",)):
+    print(status.name, status.available, status.message)
+```
+
+Installation, account and runtime checks still happen at start. See the
+[schema, report and delta contract](../../../docs/session-contract.md) for
+combinations and limits.

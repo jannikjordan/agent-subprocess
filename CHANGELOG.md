@@ -34,6 +34,11 @@
   Claude Code routes are not verified yet. Other reports requests raise
   `RunSettingError` before any CLI starts.
 
+- The `analysis_job` and `stream_run` examples now refuse schema-valid
+  results the application did not authorize, show task reports as
+  unverified without acting on them, and use `answer_deltas`,
+  `RunSettingError` and `ProviderInfo.feature_status()`.
+
 ### Fixed
 
 - Move Linux writer claims to `<account-home>/.agent-subprocess/claims` so
