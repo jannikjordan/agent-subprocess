@@ -335,9 +335,11 @@ Ordinary deltas still truncate with `stream_truncated` accounting when the
 ordinary queue fills; they do not consume the control reserve. Lossless frames
 use bounded read-ahead space so the reader can reach cards, receipts and
 resolutions behind them. Their arrival order is preserved. Before treating
-exhausted capacity as a stalled consumer, the reader yields to let an active
-iterator drain and retries. If capacity remains exhausted, the SDK closes
-command input and reports `consumer_stalled`. A receipt already consumed can
+exhausted capacity as a stalled consumer, the reader waits for consumption or
+a resumed receipt waiter. Progress restarts the existing 30-second transport
+watchdog bound. Cancellation continues draining through the transport lifecycle.
+If the bound passes without progress and capacity remains exhausted, the SDK
+closes command input and reports `consumer_stalled`. A receipt already consumed can
 still return its core outcome before that terminal failure. Always check the
 terminal result and clear displayed cards on terminal loss. Ordinary streaming
 backpressure and the existing chat approval timeout remain unchanged.

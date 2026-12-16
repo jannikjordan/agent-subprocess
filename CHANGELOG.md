@@ -7,8 +7,9 @@
 - Register interactive commands before waiting for a writable pipe and consume
   their receipts independently of event iteration. Backpressure command
   admission and preserve ordinary update truncation while approvals are pending.
-  Let active event consumers drain before retrying exhausted control capacity;
-  a stalled consumer still fails with `consumer_stalled`. EOF and write failures
+  Wait for consumer progress at exhausted control capacity, with cancellation-aware
+  draining and the existing transport watchdog bound. A consumer that stops
+  reading still fails with `consumer_stalled`. EOF and write failures
   settle abandoned receipt waiters. Manual approval choices and chat
   timeout semantics remain unchanged.
 

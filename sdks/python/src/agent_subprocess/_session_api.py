@@ -167,7 +167,7 @@ class AssistantSession:
         while True:
             frame = self._queue.pop()
             if frame is not None:
-                self._transport.flow_changed()
+                self._transport.session_progress()
                 yield public_event(frame)
             elif self._finished is not None:
                 yield SessionFinished(
@@ -286,7 +286,9 @@ class AssistantSession:
         if self._close is not None and not closing:
             return _CLOSING
         pending = await self._receipts.register(command_id, frame, closing=closing)
-        return await asyncio.shield(pending)
+        outcome = await asyncio.shield(pending)
+        self._transport.session_progress()
+        return outcome
 
     async def _on_frame(self, frame: dict[str, Any], size: int) -> None:
         kind = frame["kind"]
@@ -314,14 +316,7 @@ class AssistantSession:
             return False
 
         try:
-            try:
-                await self._transport.session_offer(offer)
-            except WireError as error:
-                if error.code != "consumer_stalled":
-                    raise
-                # A buffered stdout chunk can otherwise outrun a runnable iterator.
-                await asyncio.sleep(0)
-                await self._transport.session_offer(offer)
+            await self._transport.session_offer(offer)
         except WireError as error:
             self._fail_pending(SessionFailure(error.code, error.message))
             raise
