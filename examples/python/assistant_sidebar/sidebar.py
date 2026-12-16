@@ -88,6 +88,7 @@ class Stdin:
     def __init__(self) -> None:
         self.loop = asyncio.get_running_loop()
         self.requests: Queue[asyncio.Future[str | None] | None] = Queue()
+        self._pending = bytearray()
         # Joining a reader blocked in stdin would hang Ctrl-C and provider exit.
         Thread(target=self._read, daemon=True).start()
 
@@ -102,10 +103,23 @@ class Stdin:
         """Stop the reader when its current read returns."""
         self.requests.put(None)
 
+    def _readline(self) -> str:
+        """Read a line without holding Python's buffered stdin lock at shutdown."""
+        while b"\n" not in self._pending:
+            data = os.read(0, 4096)
+            if not data:
+                break
+            self._pending.extend(data)
+        end = self._pending.find(b"\n")
+        end = len(self._pending) if end < 0 else end + 1
+        value = bytes(self._pending[:end])
+        del self._pending[:end]
+        return value.decode(sys.stdin.encoding or "utf-8", errors=sys.stdin.errors or "replace")
+
     def _read(self) -> None:
         while (line := self.requests.get()) is not None:
             try:
-                value = sys.stdin.readline()
+                value = self._readline()
             except (OSError, ValueError):
                 value = ""
             try:

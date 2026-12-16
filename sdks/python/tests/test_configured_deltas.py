@@ -262,7 +262,7 @@ if os.name == 'nt':
     write = msvcrt.open_osfhandle(write, os.O_WRONLY | os.O_BINARY)
 def input():
     try:
-        while data := sys.stdin.buffer.read1(65536):
+        while data := os.read(0, 65536):
             view = memoryview(data)
             while view: view = view[os.write(write, view):]
     except OSError: pass
@@ -272,22 +272,35 @@ while data := os.read(read, 65536):
     sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
 """
+        relay_processes, relay_stderr = [], bytearray()
+        receive_data = _core._CorePipe.data_received
+
+        def capture_stderr(pipe, data):
+            if pipe._fd == 2:
+                relay_stderr.extend(data)
+            receive_data(pipe, data)
+
         def connect(core):
             import subprocess
             argv = [sys.executable, '-c', relay, *(str(h) for h in handles)]
             options = dict(close_fds=False, bufsize=0, **_core._NEW_GROUP)
             if os.name == 'nt':
-                return _core._spawn_overlapped(argv, **options)
-            child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, **options)
-            return child, (child.stdin, child.stdout, child.stderr)
+                child, pipes = _core._spawn_overlapped(argv, **options)
+            else:
+                child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, **options)
+                pipes = (child.stdin, child.stdout, child.stderr)
+            relay_processes.append(child)
+            return child, pipes
         delivered, snapshots, events = [], [], []
         selected = RunRequest(provider, descriptor['cwd'], Prompt.text('Synthetic\n"escaped"'),
                               permissions='user_cli', workspace_trusted=True, answer_deltas=True,
                               model=descriptor['model'], effort=descriptor['effort'], deadline_seconds=10)
         with patch.object(tables, 'RUN_EVIDENCE', evidence(provider)), patch.object(
             _core, '_spawn_core', connect
-        ), patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: sys.executable}):
+        ), patch.object(_core._CorePipe, 'data_received', capture_stderr), patch.dict(
+            os.environ, {_core.CORE_PATH_VARIABLE: sys.executable}
+        ):
             async with Client(executables={provider: tuple(executable)}).start(selected) as run:
                 async with asyncio.timeout(15):
                     async for event in run.events():
@@ -309,6 +322,10 @@ while data := os.read(read, 65536):
                         elif event.kind == 'answer_snapshot':
                             snapshots.append(event.text)
                     result = await run.wait()
+                await asyncio.wait_for(run._transport.closed(), 15)
+        self.assertEqual(len(relay_processes), 1)
+        self.assertEqual(relay_processes[0].returncode, 0, bytes(relay_stderr))
+        self.assertEqual(bytes(relay_stderr), b'')
         self.assertEqual(len(delivered), 1, f'suppressed or delayed native delta: {result!r}, events={events!r}')
         self.assertEqual(events.count('finished'), 1)
         self.assertEqual(result.status, 'cancelled' if cancel else 'succeeded', result.error)
