@@ -949,6 +949,12 @@ async fn adapter(
     if let Some(path) = one_turn::adapter_path() {
         return Ok(Box::new(scripted::load(&path)?));
     }
+    #[cfg(test)]
+    if one_turn::configured_codex() {
+        return Ok(Box::new(
+            codex_app_server::prepare_configured(request, stop, startup).await?,
+        ));
+    }
     #[cfg(debug_assertions)]
     if let Some(path) = crate::hooks::get(crate::hooks::ADAPTER) {
         let load = tokio::task::spawn_blocking(move || scripted::load(Path::new(&path)));

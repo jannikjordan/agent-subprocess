@@ -564,43 +564,50 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    let session = with_session_child_diagnostics(
+        spec,
+        stop,
+        deadline,
+        |input, output| async move { before_stop(exchange(input, output), stop, deadline).await? },
+        |_| Some(deadline.min(Instant::now() + GRACE)),
+        |error, _| error,
+    );
+    let (value, verdict) = one_turn_exit(stop, session).await?;
+    verdict.map(|()| value)
+}
+
+/// Run a session helper and judge its child: a zero exit status and settled
+/// descendants within the helper's close budget. The session's own result comes
+/// first; the verdict is separate so a caller can report it after a clean close.
+#[cfg(test)]
+pub(crate) async fn one_turn_exit<T>(
+    stop: &Stop,
+    session: impl Future<Output = Result<T>>,
+) -> Result<(T, Result<()>)> {
     ONE_TURN_EXIT
         .scope(
             std::cell::Cell::new(None),
             ONE_TURN_SETTLED.scope(std::cell::Cell::new(false), async {
-                let result = with_session_child_diagnostics(
-                    spec,
-                    stop,
-                    deadline,
-                    |input, output| async move {
-                        before_stop(exchange(input, output), stop, deadline).await?
-                    },
-                    |_| Some(deadline.min(Instant::now() + GRACE)),
-                    |error, _| error,
-                )
-                .await;
-                let value = result?;
-                if stop.is_set() {
-                    return Err(Failure::cancelled().into());
-                }
-                if !ONE_TURN_SETTLED.with(|settled| settled.get()) {
-                    return Err(Failure::protocol(
+                let value = session.await?;
+                let verdict = if stop.is_set() {
+                    Err(Failure::cancelled())
+                } else if !ONE_TURN_SETTLED.with(|settled| settled.get()) {
+                    Err(Failure::protocol(
                         "The CLI did not exit and settle within the close budget.",
-                    )
-                    .into());
-                }
-                match ONE_TURN_EXIT.with(|exit| exit.get()) {
-                    Some(0) => Ok(value),
-                    Some(_) => Err(Failure::new(
-                        "provider_error",
-                        "The CLI exited unsuccessfully after its answer.",
-                    )
-                    .into()),
-                    None => Err(Failure::protocol(
-                        "The CLI ended without an observed exit status.",
-                    )
-                    .into()),
-                }
+                    ))
+                } else {
+                    match ONE_TURN_EXIT.with(|exit| exit.get()) {
+                        Some(0) => Ok(()),
+                        Some(_) => Err(Failure::new(
+                            "provider_error",
+                            "The CLI exited unsuccessfully after its answer.",
+                        )),
+                        None => Err(Failure::protocol(
+                            "The CLI ended without an observed exit status.",
+                        )),
+                    }
+                };
+                Ok((value, verdict.map_err(Into::into)))
             }),
         )
         .await

@@ -24,6 +24,7 @@ tokio::task_local! {
 }
 
 struct State {
+    provider: Provider,
     prompt: Option<String>,
     deadline: Instant,
     screen: Option<Arc<Screen>>,
@@ -41,14 +42,30 @@ pub(crate) fn fixture_enabled() -> bool {
 pub(super) fn active() -> bool {
     STATE.try_with(|_| ()).is_ok()
 }
+/// A scripted fixture path keeps the scripted adapter; an empty path selects the
+/// Claude configured adapter. Codex always uses its configured App Server adapter.
 pub(super) fn adapter_path() -> Option<PathBuf> {
-    active()
+    STATE
+        .try_with(|state| state.borrow().provider != Provider::Codex)
+        .unwrap_or(false)
         .then(|| FIXTURE.with(|fixture| fixture.adapter.clone()))
         .filter(|p| !p.as_os_str().is_empty())
 }
 pub(crate) fn claude_policy() -> Option<crate::providers::claude_session::configured::Policy> {
     STATE
         .try_with(|state| state.borrow().policy.clone())
+        .ok()
+        .flatten()
+}
+pub(super) fn configured_codex() -> bool {
+    STATE
+        .try_with(|state| state.borrow().provider == Provider::Codex)
+        .unwrap_or(false)
+}
+/// The screened sources of this operation, for a recheck right before a provider spawn.
+pub(crate) fn screened() -> Option<Arc<Screen>> {
+    STATE
+        .try_with(|state| state.borrow().screen.clone())
         .ok()
         .flatten()
 }
@@ -304,7 +321,8 @@ pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Resul
         .map_err(crate::failure::Error::into_failure)
 }
 
-/// The single screening seam for configured runs. Codex remains refused until S1-X.
+/// The single screening seam for configured runs, before any provider help, version,
+/// account or inference child. Fixtures isolate the Codex system root under home.
 fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::platform::Environment)> {
     FIXTURE.with(|fixture| {
         let environment = fixture.environment.clone();
@@ -317,12 +335,17 @@ fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::platf
                 environment.clone(),
                 deadline,
             )?,
-            Provider::Codex => {
-                return Err(Failure::new(
-                    "unsupported_setting",
-                    "Codex configured runs require S1-X screening and remain unavailable.",
-                ));
-            }
+            Provider::Codex => screen::codex::discover(
+                Path::new(&request.cwd),
+                &fixture.home,
+                &fixture.home.join("system"),
+                environment.clone(),
+                screen::codex::Selection {
+                    model: request.selection.model.as_deref(),
+                    effort: request.selection.effort.as_deref(),
+                },
+                deadline,
+            )?,
         };
         Ok((selected, environment))
     })
@@ -338,6 +361,7 @@ pub(crate) async fn run(
 ) {
     let deadline = deadline_after(request.deadline_seconds, start);
     let state = RefCell::new(State {
+        provider: request.provider,
         prompt: Some(request.prompt.clone()),
         deadline,
         screen: None,
@@ -361,7 +385,8 @@ pub(crate) async fn run(
             crate::operation::check_executable(request.executable.as_deref())?;
             // This happens before adapter preparation, including help/version and account probes.
             let (mut screen, environment) = screen(&request, deadline)?;
-            let policy = if adapter_path().is_none() {
+            // The managed-model guard belongs to the Claude configured adapter only.
+            let policy = if request.provider == Provider::Claude && adapter_path().is_none() {
                 let sources = FIXTURE.with(|f| f.managed.clone());
                 Some(crate::providers::claude_session::configured::Policy::resolve(&mut screen, &sources, &request.selection, &environment)?)
             } else { None };

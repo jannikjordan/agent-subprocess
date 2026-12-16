@@ -94,8 +94,10 @@ files. Decoded trees must also fit depth 32 and 16,384 keys/nodes. Invalid UTF-8
 BOMs, duplicate decoded keys, repeated/conflicting tables and dotted/quoted aliases
 that redefine a key refuse. Parsing never uses recovery.
 
-No CLI invocation is added here. The configured startup integration must qualify
-`app-server --listen stdio:// --strict-config`, bind the screened store and omit
-`--profile`. Deprecated `-c`/`--config` overrides require version-qualified native
-proof; screening does not certify them or invoke `--print-startup-config`.
+Screening adds no CLI invocation and never invokes `--print-startup-config`. The
+private configured adapter launches `app-server --listen stdio:// --strict-config`
+without `--profile`, binds the screened store and rechecks these sources right
+before the App Server starts. Its deprecated `-c` pins are the set qualified in
+stage A for Codex 0.178.0, so older installations are refused before launch;
+screening does not certify those pins. See [providers](providers.md).
 [Tagged Codex loader](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/config/src/loader/mod.rs).

@@ -76,7 +76,7 @@ impl Case {
         fixture: Fixture,
         extra: Vec<Inbound>,
     ) -> (Value, Vec<Value>) {
-        self.run_controlled(request, fixture, extra, |_, _| std::future::ready(()))
+        self.run_controlled(request, fixture, extra, |_, _, _| std::future::ready(()))
             .await
     }
     async fn run_controlled<F, Fut>(
@@ -87,13 +87,14 @@ impl Case {
         observe: F,
     ) -> (Value, Vec<Value>)
     where
-        F: FnOnce(Writer, crate::process::StopHandle) -> Fut,
+        F: FnOnce(Writer, crate::process::StopHandle, mpsc::Sender<Inbound>) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
         crate::process::start_test_spawner();
         let output = Writer::new();
         let writer = output.clone();
         let (ready, receive) = tokio::sync::oneshot::channel();
+        let (inbound, inbound_ready) = tokio::sync::oneshot::channel();
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
         let finished = count.clone();
         let serve = crate::run_test_hooks::BEFORE_FINISHED.scope(
@@ -102,6 +103,7 @@ impl Case {
                 fixture,
                 crate::serve(|_, sender, _, stop| {
                     assert!(ready.send(stop).is_ok());
+                    assert!(inbound.send(sender.clone()).is_ok());
                     sender.try_send(Inbound::Run(request)).unwrap();
                     for frame in extra {
                         sender.try_send(frame).unwrap();
@@ -112,7 +114,8 @@ impl Case {
             ),
         );
         let observer = async {
-            observe(output.clone(), receive.await.unwrap()).await;
+            let stop = receive.await.unwrap();
+            observe(output.clone(), stop, inbound_ready.await.unwrap()).await;
         };
         tokio::time::timeout(_BUDGET * 2, async {
             tokio::join!(serve, observer);
@@ -164,7 +167,7 @@ async fn configured_serve_sends_one_prompt_and_settles_before_finished() {
 }
 
 #[tokio::test]
-async fn configured_screening_and_codex_seam_refuse_before_adapter_load() {
+async fn configured_screening_refuses_before_adapter_load() {
     let case = Case::new(success());
     fs::create_dir_all(case.home.join(".claude")).unwrap();
     fs::write(
@@ -179,15 +182,6 @@ async fn configured_screening_and_codex_seam_refuse_before_adapter_load() {
     assert!(!result.to_string().contains("private-canary"));
     assert!(events.is_empty());
     assert!(!case.root.path().join("cleanup-started").exists());
-    let mut request = case.request();
-    request.provider = Provider::Codex;
-    let (result, _) = case.run(request, case.fixture()).await;
-    assert!(
-        result["result"]["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("S1-X")
-    );
 }
 
 #[tokio::test]
@@ -644,7 +638,7 @@ async fn cancellation_interrupts_a_live_child_and_settles_once() {
     ]);
     held_child(&case, 0);
     let (result, _) = case
-        .run_controlled(case.request(), case.fixture(), vec![], |_, stop| {
+        .run_controlled(case.request(), case.fixture(), vec![], |_, stop, _| {
             let case = &case;
             async move {
                 barrier(&case.root.path().join("child-started")).await;
@@ -667,7 +661,7 @@ async fn published_answer_does_not_hide_a_later_nonzero_exit() {
     let case = Case::new(turn);
     held_child(&case, 7);
     let (result, _) = case
-        .run_controlled(case.request(), case.fixture(), vec![], |writer, _| {
+        .run_controlled(case.request(), case.fixture(), vec![], |writer, _, _| {
             let case = &case;
             async move {
                 tokio::time::timeout(_BUDGET, async {
@@ -703,7 +697,7 @@ async fn approvals_and_saturation_are_processed_while_native_child_is_alive() {
         let case = Case::new(turn);
         held_child(&case, 0);
         let (result, _) = case
-            .run_controlled(case.request(), case.fixture(), vec![], |writer, _| {
+            .run_controlled(case.request(), case.fixture(), vec![], |writer, _, _| {
                 let case = &case;
                 async move {
                     tokio::time::timeout(_BUDGET, async {
@@ -1126,7 +1120,7 @@ mod claude_configured {
                 steps.push(json!({"expect_eof":true}));
             });
             let (result, _) = case
-                .run_controlled(request, fixture, vec![], |_, stop| {
+                .run_controlled(request, fixture, vec![], |_, stop, _| {
                     let case = &case;
                     async move {
                         barrier(&case.root.path().join("active-child")).await;
@@ -1393,3 +1387,5 @@ mod claude_configured {
         }
     }
 }
+
+mod codex;

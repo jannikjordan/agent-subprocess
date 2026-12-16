@@ -691,11 +691,10 @@ cover Claude settings. They do not qualify or enable configured runs.
 
 The U1 one-turn lifecycle is available only through typed Rust test fixtures.
 It reuses the session driver for approvals, interruption and drain, screens
-Claude settings before adapter preparation, and checks configuration stability
-until cleanup completes. Codex remains refused at the screening seam pending
-S1-X. No provider, feature bit or evidence cell is enabled by these fixtures.
-Provider startup and account attestation still belong to the configured adapter
-work, followed by separate public activation and qualification.
+Claude and Codex settings before adapter preparation, and checks configuration
+stability until cleanup completes. No provider, feature bit or evidence cell is
+enabled by these fixtures. Public activation and qualification remain separate
+for each provider.
 
 ### Private Claude configured adapter
 
@@ -727,3 +726,35 @@ quota failures are reported without a library retry, prompt replay, account
 switch or billing action. Cancellation cannot undo already authorized charges.
 These private tests qualify no public evidence cell and make no live account,
 retention, platform or native-delta claim.
+
+### Private Codex configured adapter
+
+The Codex configured adapter is reachable only through these fixtures. It requires
+Codex CLI 0.178.0 or newer and launches `app-server --listen stdio://
+--strict-config` with the stage-A qualified `-c` pins (routing, telemetry, remote
+control, model discovery, fast modes and both permission-request features off),
+without `--profile`. Screening is rechecked immediately before the App Server
+starts. On one connection it requires the experimental API, a subscription
+account from `account/read`, requirements that leave approval scopes visible,
+existing native trust (read before and after the thread opens) and the shared
+store and SQLite containment. The guarded `thread/start` omits cwd and asks for
+an ephemeral read-only thread with on-request user review and a cleared service
+tier. The reply must report the canonical cwd and roots, exactly `readOnly` with
+`networkAccess=false`, no permission profile, provider `openai`, no service tier,
+the requested model and effort, well-formed instruction sources, an ephemeral
+thread with a null path and one local environment. Any failure ends the run
+before the prompt. An `account/updated` report other than the proven mode and
+plan, or a completed login, fails the run like settings drift: pending approvals
+are denied and an active turn is interrupted. The single turn forwards only
+command and file approvals with turn-only choices; questions, permission
+requests, elicitations and unknown requests are refused natively. The answer is
+the one final assistant item of the acknowledged turn under the same rule as
+exec, published once after a successful `turn/completed`. The ended turn keeps
+that authority until stdout ends: another outcome or a changed or new assistant
+item fails the run, and a request after stdin closed fails it too. Account and
+settings reports keep their checks after stdin closes. Stdout must end within
+the one close deadline that also bounds the exit and settlement check. A failed turn
+is classified from `codexErrorInfo`, a final `error` notification (retried ones
+are ignored) or its message, so limits report `quota_exceeded` without provider
+text. The run also needs a zero exit and settled descendants within the one-turn
+close budget. Native deltas stay off for ordinary configured runs.

@@ -507,3 +507,42 @@ namespace keeps these checks independent of the worker account's claim store.
 All configured public routes and evidence remain disabled. Live qualification
 and cross-platform execution are separate activation gates. The managed-source
 limitations are recorded in [the provider guide](providers.md#private-claude-configured-adapter).
+
+### Private Codex configured adapter checks
+
+The Codex configured adapter runs through the same fixtures with the scripted
+App Server in `session/one_turn/tests/codex.rs`. Expected argv, RPC requests and
+refusal messages are written as literals. Cases cover:
+
+- screening before any CLI invocation and its recheck before the App Server spawn;
+- the version floor and the `--strict-config` declaration;
+- the `thread/start` reply: 22 attested fields by JSON pointer, each mutated,
+  omitted, duplicated with a decoy a last-key parser would accept, and null where
+  null is not the attested value, plus extra and missing sandbox fields and the
+  `thread/read` fallback, all with zero turns (the adopted thread ID may change);
+- account, requirements and experimental API refusals; undecided, untrusted and
+  changed trust; early settings drift;
+- account changes after the proof (other mode, other plan, sign-out, a completed
+  login) before the prompt, and sign-out during a pending approval, which is
+  denied with no later grant;
+- the final-item rule, turn outcomes, a missing completion and an answer that
+  overtakes the start response;
+- after a successful completion, a conflicting outcome or a changed or new
+  assistant item fails while identical replays pass, both before and after stdin
+  closes; after stdin closes, a request, sign-out, another account, invalid
+  settings, a delayed end and an unfinished frame each fail even when the child
+  then exits with zero, while unchanged reports pass; requests while an
+  interrupted turn awaits its acknowledgement are refused natively;
+- refused questions, permission requests, elicitations and unknown or early
+  requests; command and file approvals forwarded with a manual reply; denial of a
+  pending approval at turn end; drift interruption;
+- limits classified from `codexErrorInfo` (named kinds and HTTP 429), a final
+  `error` notification, the message text and a rejected `turn/start`, retried
+  limits that still answer, and private provider text;
+- after a valid answer, a nonzero exit, a stall with stdout open or closed and a
+  lingering descendant holding stdout, each failing and each followed by a
+  successful run on the same store.
+
+Policy (A2) replies are not exercised through these fixtures.
+`providers/codex_app_server/answer.rs` unit tests cover the delta projection a
+later configured answer-delta activation would use.

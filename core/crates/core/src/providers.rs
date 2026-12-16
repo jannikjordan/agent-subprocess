@@ -306,9 +306,9 @@ const CODEX_COMMON_CONFIG: [&str; 7] = [
 /// the subscription check refuses anyway. An empty `openai_base_url` is
 /// read as unset, so the built-in `openai` provider keeps its default
 /// routing (`config/mod.rs` and `network-proxy/src/config.rs` at that tag).
-/// Managed requirements still take precedence.
-const CODEX_RESTRICTED_STARTUP_CONFIG: [&str; 6] = [
-    "approval_policy='never'",
+/// Managed requirements still take precedence. Configured App Server launches
+/// reuse the same routing pins; their approval policy comes from the thread.
+const CODEX_ROUTING_CONFIG: [&str; 5] = [
     "model_provider='openai'",
     "chatgpt_base_url='https://chatgpt.com/backend-api/'",
     "openai_base_url=''",
@@ -376,8 +376,9 @@ pub fn config_path(path: &Path) -> Result<&str, Failure> {
 pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
     let project_key = json_string(cwd);
     let project = format!("projects={{{project_key}={{trust_level='untrusted'}}}}");
-    CODEX_RESTRICTED_STARTUP_CONFIG
+    ["approval_policy='never'"]
         .iter()
+        .chain(&CODEX_ROUTING_CONFIG)
         .chain(&CODEX_COMMON_CONFIG)
         .chain(&CODEX_RESTRICTED_CAPABILITY_CONFIG)
         .map(|setting| (*setting).to_owned())
@@ -1155,7 +1156,6 @@ struct CodexAuthority {
 }
 
 impl CodexAuthority {
-    #[cfg(test)]
     fn acknowledged(thread: &str, turn: &str) -> Result<Self, Failure> {
         if thread.is_empty() || turn.is_empty() {
             return Err(Failure::protocol(
@@ -1304,6 +1304,76 @@ impl CodexAuthority {
         if display != completion.text {
             completion.display = Some(display);
         }
+    }
+}
+
+/// App Server assistant items on one acknowledged turn, under the exec final-item rule.
+pub(crate) struct CodexTurnAnswer(CodexAuthority);
+
+impl CodexTurnAnswer {
+    pub(crate) fn new(thread: &str, turn: &str) -> Result<Self, Failure> {
+        CodexAuthority::acknowledged(thread, turn).map(Self)
+    }
+
+    /// Observe `item/started` or `item/completed`; true for an identical replay.
+    pub(crate) fn observe(
+        &mut self,
+        method: &str,
+        params: &Value,
+        terminal: bool,
+    ) -> Result<bool, Failure> {
+        let completed = match method {
+            "item/started" => false,
+            "item/completed" => true,
+            _ => return Ok(false),
+        };
+        let scope_field = |key| params.get(key).map(nonempty_text).transpose();
+        let scope = CodexScope {
+            thread: scope_field("threadId")?,
+            turn: scope_field("turnId")?,
+        };
+        let item = params["item"].as_object().ok_or_else(invalid_record)?;
+        let assistant = if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
+            Some(AssistantItem {
+                phase: match item.get("phase") {
+                    None | Some(Value::Null) => None,
+                    Some(phase) => Some(nonempty_text(phase)?),
+                },
+                completed_text: if completed {
+                    Some(
+                        item.get("text")
+                            .and_then(Value::as_str)
+                            .ok_or_else(invalid_record)?,
+                    )
+                } else {
+                    None
+                },
+            })
+        } else {
+            None
+        };
+        let observation = match item.get("id") {
+            Some(id) => CodexObservation::Item {
+                id: nonempty_text(id)?,
+                assistant,
+            },
+            None if assistant.is_none() => CodexObservation::Other,
+            None => return Err(invalid_record()),
+        };
+        self.0.observe(scope, observation, terminal)
+    }
+
+    /// True while a started assistant item of this turn awaits its completion.
+    pub(crate) fn streaming(&self, id: &str) -> bool {
+        matches!(
+            self.0.items.get(id),
+            Some(CodexItem::Assistant { phase, completion: None })
+                if phase.as_deref() != Some("commentary")
+        )
+    }
+
+    pub(crate) fn final_text(&self) -> Option<&str> {
+        self.0.final_text()
     }
 }
 
