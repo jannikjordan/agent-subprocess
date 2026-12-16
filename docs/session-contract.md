@@ -321,18 +321,23 @@ provider is ready. `SessionState` reports readiness and attestation, and
 `SessionFinished.result` is the authoritative terminal outcome. Handle
 `SessionError` around commands that may race startup or settlement.
 
-Python registers each command before scheduling its write. A bounded dispatcher
-serializes writes and consumes receipts before putting them in `events()`.
+Python waits asynchronously for command admission, then registers each command
+before scheduling its write. A bounded dispatcher serializes writes and consumes
+receipts before putting them in `events()`. Admission waits are cancellable;
+close or terminal loss settles callers still waiting for admission.
 Awaiting `reply()` inside iteration works, and commands also settle without an
 event iterator. Cancelling a command's waiter leaves the submitted command in
 flight; it does not withdraw a decision. EOF or terminal loss settles every
 outstanding waiter and clears pending cards.
 
-Pending commands and unresolved approval cards keep the reader using the
-bounded session control reserve, even when ordinary events fill the queue.
-Cards, receipts and resolutions retain their arrival order. If control capacity
-is exhausted, the SDK closes command input and reports `consumer_stalled`
-instead of waiting for public consumption. A receipt already consumed can
+Pending commands and unresolved approval cards keep control processing active.
+Ordinary deltas still truncate with `stream_truncated` accounting when the
+ordinary queue fills; they do not consume the control reserve. Lossless frames
+use bounded read-ahead space so the reader can reach cards, receipts and
+resolutions behind them. Their arrival order is preserved. Before treating
+exhausted capacity as a stalled consumer, the reader yields to let an active
+iterator drain and retries. If capacity remains exhausted, the SDK closes
+command input and reports `consumer_stalled`. A receipt already consumed can
 still return its core outcome before that terminal failure. Always check the
 terminal result and clear displayed cards on terminal loss. Ordinary streaming
 backpressure and the existing chat approval timeout remain unchanged.

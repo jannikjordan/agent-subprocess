@@ -48,7 +48,7 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.dispatcher.finish, SessionFailure("session_closing", "Closed."))
 
     async def test_registration_precedes_writability_and_immediate_receipt(self):
-        pending = self.dispatcher.register("c1", b"one")
+        pending = await self.dispatcher.register("c1", b"one")
         await self.transport.entered.wait()
         self.assertTrue(self.dispatcher)
         self.assertEqual(self.transport.writes, [])
@@ -59,7 +59,7 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.transport.writes, [b"one"])
 
     async def test_abandoned_waiter_does_not_cancel_submission_or_lose_rejected_receipt(self):
-        pending = self.dispatcher.register("c1", b"one")
+        pending = await self.dispatcher.register("c1", b"one")
         async def wait():
             return await asyncio.shield(pending)
         waiter = asyncio.create_task(wait())
@@ -75,7 +75,7 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.dispatcher)
 
     async def test_loss_before_write_settles_all_waiters_and_cancels_writer(self):
-        pending = [self.dispatcher.register(str(i), b"frame") for i in range(3)]
+        pending = [await self.dispatcher.register(str(i), b"frame") for i in range(3)]
         await self.transport.entered.wait()
         writer = self.dispatcher._writer
         loss = SessionFailure("core_error", "Synthetic EOF.")
@@ -87,26 +87,56 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.dispatcher._queued)
         self.assertFalse(self.dispatcher._sent)
         self.assertIsNone(self.dispatcher._writer)
-        self.assertIs((await self.dispatcher.register("late", b"late")), loss)
+        self.assertIs((await (await self.dispatcher.register("late", b"late"))), loss)
 
-    async def test_count_and_byte_overflow_fail_every_waiter_without_further_writes(self):
-        for frames in ([b"x"] * (SESSION_QUEUE_FRAMES + 1), [b"x" * CONTROL_RESERVE_BYTES, b"y"]):
-            with self.subTest(sizes=[len(frame) for frame in frames]):
+    async def test_count_and_byte_admission_waits_and_wakes_on_receipt(self):
+        for frames in ([b"x"] * SESSION_QUEUE_FRAMES, [b"x" * CONTROL_RESERVE_BYTES]):
+            with self.subTest(count=len(frames)):
                 transport = Transport()
                 dispatcher = _ReceiptDispatcher(transport)
-                pending = [dispatcher.register(str(i), frame) for i, frame in enumerate(frames)]
-                outcomes = await asyncio.gather(*pending)
-                self.assertTrue(all(result.code == "consumer_stalled" for result in outcomes))
-                self.assertEqual(transport.failure.code, "consumer_stalled")
-                self.assertTrue(dispatcher.stopped)
-                transport.writable.set()
+                pending = [await dispatcher.register(str(i), frame) for i, frame in enumerate(frames)]
+                admission = asyncio.create_task(dispatcher.register("next", b"y"))
+                await transport.entered.wait()
                 await asyncio.sleep(0)
-                self.assertEqual(transport.writes, [])
-                self.assertFalse(dispatcher)
-                self.assertFalse(dispatcher._queued)
+                self.assertFalse(admission.done())
+                transport.writable.set()
+                await dispatcher._writer
+                dispatcher.consume(receipt("0"))
+                next_receipt = await asyncio.wait_for(admission, 1)
+                if dispatcher._writer is not None:
+                    await dispatcher._writer
+                dispatcher.consume(receipt("next"))
+                self.assertEqual((await next_receipt).outcome, "accepted")
+                dispatcher.finish(SessionFailure("session_closing", "Closed."))
+                await asyncio.gather(*pending)
+                self.assertIsNone(transport.failure)
+
+    async def test_waiting_admission_is_cancelled_or_settled_on_close_and_loss(self):
+        for stop in ("cancel", "close", "loss"):
+            with self.subTest(stop=stop):
+                dispatcher = _ReceiptDispatcher(Transport())
+                pending = await dispatcher.register("full", b"x" * CONTROL_RESERVE_BYTES)
+                admission = asyncio.create_task(dispatcher.register("waiting", b"y"))
+                await asyncio.sleep(0)
+                self.assertFalse(admission.done())
+                if stop == "cancel":
+                    admission.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await admission
+                else:
+                    failure = SessionFailure("session_closing" if stop == "close" else "core_error", "Stopped.")
+                    if stop == "close":
+                        dispatcher.discard_queued(failure)
+                    else:
+                        dispatcher.finish(failure)
+                    self.assertEqual((await (await admission)).code, failure.code)
+                dispatcher.finish(SessionFailure("session_closing", "Closed."))
+                await pending
+                await asyncio.sleep(0)
+                self.assertNotIn("waiting", dispatcher._pending)
 
     async def test_duplicate_and_unsent_receipts_are_protocol_errors(self):
-        self.dispatcher.register("c1", b"one")
+        await self.dispatcher.register("c1", b"one")
         with self.assertRaises(WireError):
             self.dispatcher.consume(receipt("c1"))
         self.transport.on_write = lambda frame: self.dispatcher.consume(receipt("c1"))
@@ -119,7 +149,7 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         def fail(frame):
             raise BrokenPipeError("synthetic private write diagnostic")
         self.transport.on_write = fail
-        pending = [self.dispatcher.register(str(i), b"frame") for i in range(2)]
+        pending = [await self.dispatcher.register(str(i), b"frame") for i in range(2)]
         self.transport.writable.set()
         outcomes = await asyncio.wait_for(asyncio.gather(*pending), 1)
         self.assertEqual([outcome.code for outcome in outcomes], ["core_error"] * 2)
@@ -129,12 +159,12 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.dispatcher._queued)
 
     async def test_close_withdraws_queued_reply_while_preserving_the_close_write(self):
-        pending = self.dispatcher.register("reply", b"positive decision")
+        pending = await self.dispatcher.register("reply", b"positive decision")
         await self.transport.entered.wait()
         closing = SessionFailure("session_closing", "Closing.")
         self.dispatcher.discard_queued(closing)
         self.assertIs(await pending, closing)
-        close = self.dispatcher.register("close", b"close")
+        close = await self.dispatcher.register("close", b"close", closing=True)
         self.transport.on_write = lambda frame: self.dispatcher.consume(receipt("close"))
         self.transport.writable.set()
         await asyncio.wait_for(close, 1)

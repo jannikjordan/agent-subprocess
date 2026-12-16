@@ -92,11 +92,11 @@ class SessionQueue:
 
         control = closing or awaiting_result or settled_result
         if len(self._ready) < self._frames or (
-            control and self._reserve_fits(self._reserve, self._reserve_bytes, wire_bytes)
+            control and not _droppable(event) and self._reserve_fits(self._reserve, self._reserve_bytes, wire_bytes)
         ):
             self._append(event, wire_bytes)
             return True
-        if (not control or not _droppable(event)) and self._offer_overflow(event, wire_bytes):
+        if self._offer_overflow(event, wire_bytes):
             return True
         if self._close_ack or (closing and kind not in _PROTECTED):
             self._sdk_discarded += 1
@@ -129,9 +129,9 @@ class SessionQueue:
 
     def _offer_overflow(self, event: _Event, wire_bytes: int) -> bool:
         first = next((queued for queued in self._ready if _droppable(queued)), None)
-        if first is None:
-            return False
         evict = not _droppable(event)
+        if first is None and evict:
+            return False
         turn_id = (first if evict else event)["turn_id"]
         if evict:
             # The first droppable frame is the gap. Suppress later updates

@@ -38,6 +38,8 @@ class _ReceiptDispatcher:
         self._sent: set[str] = set()
         self._writer: asyncio.Task[None] | None = None
         self._failure: SessionFailure | None = None
+        self._closing = False
+        self._capacity = asyncio.Event()
 
     def __bool__(self) -> bool:
         return bool(self._pending)
@@ -47,19 +49,23 @@ class _ReceiptDispatcher:
         """Whether receipt loss has ended dispatch and public buffering must drain."""
         return self._failure is not None
 
-    def register(self, command_id: str, frame: bytes) -> asyncio.Future[_Outcome]:
-        """Reserve capacity before scheduling any write, without awaiting I/O."""
+    async def register(
+        self, command_id: str, frame: bytes, *, closing: bool = False,
+    ) -> asyncio.Future[_Outcome]:
+        """Await admission outside the reader, then register before scheduling I/O."""
         pending: asyncio.Future[_Outcome] = asyncio.get_running_loop().create_future()
-        if self._failure is not None:
-            pending.set_result(self._failure)
+        if len(frame) > CONTROL_RESERVE_BYTES:
+            pending.set_result(SessionFailure("invalid_request", "The session command is too large."))
             return pending
-        if len(self._pending) >= SESSION_QUEUE_FRAMES or self._bytes + len(frame) > CONTROL_RESERVE_BYTES:
-            error = WireError("consumer_stalled", "The session command reserve is exhausted.")
-            failure = SessionFailure(error.code, error.message)
-            self.finish(failure)
-            self._transport.session_failed(error)
-            pending.set_result(failure)
-            return pending
+        while True:
+            failure = self._failure or (_CLOSING if self._closing and not closing else None)
+            if failure is not None:
+                pending.set_result(failure)
+                return pending
+            if len(self._pending) < SESSION_QUEUE_FRAMES and self._bytes + len(frame) <= CONTROL_RESERVE_BYTES:
+                break
+            self._capacity.clear()
+            await self._capacity.wait()
         self._pending[command_id] = pending
         self._sizes[command_id] = len(frame)
         self._bytes += len(frame)
@@ -89,6 +95,8 @@ class _ReceiptDispatcher:
 
     def discard_queued(self, failure: SessionFailure) -> None:
         """Withdraw commands which have not reached the writer when close wins."""
+        self._closing = True
+        self._capacity.set()
         while self._queued:
             command_id, _ = self._queued.popleft()
             self._bytes -= self._sizes.pop(command_id)
@@ -102,10 +110,12 @@ class _ReceiptDispatcher:
         self._sent.remove(command_id)
         self._bytes -= self._sizes.pop(command_id)
         self._pending.pop(command_id).set_result(result)
+        self._capacity.set()
 
     def finish(self, failure: SessionFailure) -> None:
         """Release all reservations and settle even abandoned receipt waiters."""
         self._failure = failure
+        self._capacity.set()
         for pending in self._pending.values():
             pending.set_result(failure)
         self._pending.clear()
@@ -275,7 +285,7 @@ class AssistantSession:
     async def _submit(self, command_id: str, frame: bytes, *, closing: bool = False) -> _Outcome:
         if self._close is not None and not closing:
             return _CLOSING
-        pending = self._receipts.register(command_id, frame)
+        pending = await self._receipts.register(command_id, frame, closing=closing)
         return await asyncio.shield(pending)
 
     async def _on_frame(self, frame: dict[str, Any], size: int) -> None:
@@ -304,7 +314,14 @@ class AssistantSession:
             return False
 
         try:
-            await self._transport.session_offer(offer)
+            try:
+                await self._transport.session_offer(offer)
+            except WireError as error:
+                if error.code != "consumer_stalled":
+                    raise
+                # A buffered stdout chunk can otherwise outrun a runnable iterator.
+                await asyncio.sleep(0)
+                await self._transport.session_offer(offer)
         except WireError as error:
             self._fail_pending(SessionFailure(error.code, error.message))
             raise

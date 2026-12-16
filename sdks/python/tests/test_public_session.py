@@ -673,7 +673,7 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
     async def test_unanswered_cards_protect_control_flow_until_bounded_overflow(self):
         self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=2)))
         script = Script()
-        script.steps.append(_READ)
+        script.steps.extend([_READ, {"touch": "ready"}, {"wait_for_file": "release", "timeout_ms": 15000}])
         for request_id in ("manual-1", "manual-2"):
             script.event(
                 "approval_request", "t1", request_id=request_id, kind="command",
@@ -683,8 +683,10 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
         for i in range(3):
             script.event("answer_snapshot", "t1", text=f"snapshot {i}")
         script.steps.append(_EOF)
-        async with asyncio.timeout(3):
-            session = await self.open(script)
+        session = await self.open(script)
+        self.assertTrue(await wait_for_path(self.case / "ready", _BUDGET))
+        (self.case / "release").touch()
+        async with asyncio.timeout(_BUDGET):
             result = await session._transport.result()
             self.assertEqual(result.result.error.code, "consumer_stalled")
             self.assertFalse(session._approvals)
@@ -711,3 +713,78 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.result.error.code, "consumer_stalled")
             self.assertFalse(session._approvals)
             self.assertEqual([frame["type"] for frame in await self.writes(session)], ["open_session"])
+
+
+    async def test_active_iterator_truncates_updates_and_drains_buffered_bursts(self):
+        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=4)))
+        script = Script()
+        script.steps.extend([_READ, {"touch": "ready"}, {
+            "wait_for_file": "release", "timeout_ms": 15000,
+        }])
+        start = len(script.steps)
+        script.event("approval_request", "t1", request_id="manual", kind="command",
+                     decisions=["accept", "decline"], preview_complete=True,
+                     action={"command": "synthetic", "cwd": "/synthetic"})
+        for _ in range(1024):
+            script.event("answer_delta", "t1", text="x")
+        for _ in range(1024):
+            script.event("answer_snapshot", "t1", text="synthetic snapshot")
+        script.event("approval_resolved", "t1", request_id="manual",
+                     reason="provider_withdrawn", decision=None)
+        script.event("turn_finished", "t1", outcome="completed", error=None)
+        burst = "".join(json.dumps(step["emit"]) + "\n" for step in script.steps[start:])
+        script.steps[start:] = [{"stdout": burst}]
+        script.steps.append(_READ)
+        script.result("title")
+        script.finish()
+        session = await self.open(script, "title")
+        consumer = asyncio.create_task(self.events(session))
+        try:
+            self.assertTrue(await wait_for_path(self.case / "ready", _BUDGET))
+            (self.case / "release").touch()
+            async with asyncio.timeout(_BUDGET):
+                self.assertEqual((await session.set_title("synthetic")).outcome, "accepted")
+                events = await consumer
+                self.assertEqual(events[-1].result.status, "closed")
+                self.assertTrue(any(event.kind == "notice" and event.reason == "stream_truncated" for event in events))
+                self.assertEqual([event.kind for event in events if event.kind in (
+                    "approval_request", "approval_resolved", "command_result",
+                )], ["approval_request", "approval_resolved", "command_result"])
+        finally:
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+
+    async def test_concurrent_command_burst_waits_for_admission_with_active_iterator(self):
+        count = _protocol_tables.SESSION_QUEUE_FRAMES + 20
+        ids = [f"command-{i}" for i in range(count)]
+        script = Script()
+        script.steps.extend([_READ, {"touch": "ready"}, {
+            "wait_for_file": "release", "timeout_ms": 15000,
+        }])
+        for command_id in ids:
+            script.steps.append(_READ)
+            script.result(command_id)
+        script.finish()
+        session = await self.open(script, *ids)
+        consumer = asyncio.create_task(self.events(session))
+        calls = []
+        try:
+            self.assertTrue(await wait_for_path(self.case / "ready", _BUDGET))
+            calls = [asyncio.create_task(session.set_title("synthetic")) for _ in ids]
+            # Queue the caller burst before allowing the fake to return receipts.
+            await asyncio.sleep(0)
+            (self.case / "release").touch()
+            async with asyncio.timeout(_BUDGET):
+                results = await asyncio.gather(*calls)
+                self.assertEqual([result.command_id for result in results], ids)
+                self.assertTrue(all(result.outcome == "accepted" for result in results))
+                events = await consumer
+                self.assertEqual(events[-1].result.status, "closed")
+                self.assertEqual(sum(event.kind == "command_result" for event in events), count)
+                writes = await self.writes(session)
+                self.assertEqual([frame["command_id"] for frame in writes[1:]], ids)
+        finally:
+            for call in calls:
+                call.cancel()
+            consumer.cancel()
+            await asyncio.gather(*calls, consumer, return_exceptions=True)
