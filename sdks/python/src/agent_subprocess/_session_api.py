@@ -110,10 +110,12 @@ class _ReceiptDispatcher:
                 if self._queued:
                     command_id, frame = self._queued.popleft()
                     self._sent.add(command_id)
-                    self._transport.session_command_sent(command_id, command_id in self._close_ids)
+                    record = getattr(self._transport, "session_command_sent", None)
+                    if record is not None:
+                        record(command_id, command_id in self._close_ids)
                     self._transport.write_frame(frame)
-        except (OSError, RuntimeError):
-            error = WireError("core_error", "The session command could not be written.")
+        except (OSError, RuntimeError, WireError) as failure:
+            error = failure if isinstance(failure, WireError) else WireError("core_error", "The session command could not be written.")
             self.finish(SessionFailure(error.code, error.message))
             self._transport.session_failed(error)
         finally:
@@ -352,7 +354,7 @@ class AssistantSession:
             self._approvals.add(frame["data"]["request_id"])
             if len(self._approvals) > SESSION_QUEUE_FRAMES:
                 raise WireError("consumer_stalled", "The session approval reserve is exhausted.")
-            if self._policy is not None:
+            if self._policy is not None and not self._receipts._barrier:
                 if len(self._policy_tasks) >= SESSION_QUEUE_FRAMES:
                     raise WireError("consumer_stalled", "The session policy reserve is exhausted.")
                 task = asyncio.create_task(self._apply_policy(frame["data"]))

@@ -1237,7 +1237,19 @@ impl Writer {
 
     #[cfg(test)]
     pub(crate) fn select_credit_for_test(&self, sequence: u64) -> bool {
-        self.shared.0.lock().unwrap().next_write(sequence).is_some()
+        self.next_credit_frame_for_test(sequence).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_credit_frame_for_test(&self, sequence: u64) -> Option<Value> {
+        match self.shared.0.lock().unwrap().next_write(sequence)? {
+            Pending::Session(mut frame, _) => {
+                frame["sequence"] = json!(sequence + 1);
+                Some(frame)
+            }
+            Pending::Barrier(frame) => Some(frame),
+            _ => panic!("expected a session frame"),
+        }
     }
 
     pub(crate) fn credit_deadline(&self) -> Option<Instant> {
@@ -2140,6 +2152,62 @@ mod tests {
             output.next_turn.is_some(),
             "the follow-up could not reserve its turn"
         );
+    }
+
+    #[tokio::test]
+    async fn negotiated_command_saturation_does_not_block_credit_or_barrier() {
+        use std::future::Future;
+        let writer = Writer::new();
+        writer
+            .configure_event_window(
+                "s1",
+                json!({"event_window":{"frames":1,"bytes":33554432}})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        writer.session_event(json!({"kind":"answer_snapshot"}), SessionCapacity::Event);
+        assert!(writer.select_credit_for_test(0));
+        writer.session_event(json!({"kind":"approval_resolved"}), SessionCapacity::Event);
+        assert!(!writer.select_credit_for_test(1));
+        for number in 0..WRITER_QUEUE {
+            writer.admit_command(&format!("c{number}"), false);
+            let permit = writer.command_slot().await.unwrap();
+            writer.session_event(
+                json!({"kind":"command_result","data":{"command_id":format!("c{number}")}}),
+                SessionCapacity::Command(permit.into()),
+            );
+        }
+        assert_eq!(writer.command_slots.available_permits(), 0);
+        let waiting = writer.command_slot();
+        tokio::pin!(waiting);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        writer.acknowledge("s1", 1).unwrap();
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(writer.select_credit_for_test(1));
+        drop(waiting.await.unwrap());
+        writer.finish_session(
+            json!({"session_ref":"s1","provider":"codex","status":"closed","error":null}),
+        );
+        let mut queue = writer.shared.0.lock().unwrap();
+        for sequence in 2..=WRITER_QUEUE as u64 {
+            let Some(Pending::Session(frame, _)) = queue.next_write(sequence) else {
+                panic!("missing receipt")
+            };
+            assert_eq!(frame["kind"], "command_result");
+        }
+        let Some(Pending::Barrier(done)) = queue.next_write(257) else {
+            panic!("missing barrier")
+        };
+        assert_eq!(done["ordinary_count"], WRITER_QUEUE);
+        let Some(Pending::Session(frame, _)) = queue.next_write(257) else {
+            panic!("lost protected event")
+        };
+        assert_eq!(frame["kind"], "approval_resolved");
+        assert!(queue.commands.is_empty());
+        assert!(queue.frames.is_empty());
+        assert_eq!(queue.counts, [0, 0]);
     }
 
     #[tokio::test]

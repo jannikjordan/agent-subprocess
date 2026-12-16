@@ -159,6 +159,14 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(_core.CoreTransport, "_wait_flow", observe_wait))
         return waiting
 
+    def use_credited_queue(self, frames=1):
+        """Use a small credited FIFO to expose deterministic reader pressure."""
+        from agent_subprocess._session_queue import CreditedSessionQueue
+        class Queue(CreditedSessionQueue):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, frames=frames, **kwargs)
+        self.enterContext(patch.object(_session_api, "CreditedSessionQueue", Queue))
+
     async def test_old_core_refuses_open_without_writing(self):
         for features, mode, retention in (
             ((), "ask", "persistent"), (("interactive",), "auto_review", "persistent"),
@@ -889,11 +897,7 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_negotiated_reply_receipts_bypass_lossless_backlog(self):
-        from agent_subprocess._session_queue import CreditedSessionQueue
-        class TinyQueue(CreditedSessionQueue):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, frames=1, **kwargs)
-        self.enterContext(patch.object(_session_api, "CreditedSessionQueue", TinyQueue))
+        self.use_credited_queue()
         script = Script(features=("interactive", "interactive_event_credit"))
         script.steps.append(_READ)
         script.event("approval_request", "t1", request_id="manual", kind="command",
@@ -929,11 +933,7 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(events[-1].result.status, "closed")
 
     async def test_close_and_cancel_wake_a_terminal_reader_wait(self):
-        from agent_subprocess._session_queue import CreditedSessionQueue
-        class TinyQueue(CreditedSessionQueue):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, frames=1, **kwargs)
-        self.enterContext(patch.object(_session_api, "CreditedSessionQueue", TinyQueue))
+        self.use_credited_queue()
         waiting = self.observe_reader_wait()
         for action in ("close", "cancel"):
             with self.subTest(action=action):
@@ -964,6 +964,38 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(notices), 1)
                     self.assertEqual((notices[0].reason, notices[0].count), ("events_discarded", 1))
                     self.assertEqual(events[-1].kind, "finished")
+
+    async def test_terminal_policy_approval_backlog_preserves_lossless_output(self):
+        from agent_subprocess import _run_rules
+        self.use_credited_queue()
+        row = ("interactive", "claude", _run_rules.host_os(), "ask", "persistent", "auto_approve")
+        self.enterContext(patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)))
+        script = Script(features=("interactive", "interactive_event_credit", "approval_policy"))
+        script.steps.append(_READ)
+        script.event("answer_snapshot", "t1", text="first")
+        script.steps.append({"emit": {
+            "type":"commands_done", "session_ref":_REF, "provider":script.provider,
+            "last_sequence":1, "ordinary_count":0, "close_id":None,
+            "status":"failed", "error_code":"provider_error",
+        }})
+        script.event("approval_request", "t1", request_id="late", kind="command",
+                     decisions=["accept", "decline"], preview_complete=True,
+                     action={"command":"synthetic", "cwd":"/synthetic"})
+        script.event("answer_snapshot", "t1", text="last")
+        script.event("approval_resolved", "t1", request_id="late", reason="draining", decision="decline")
+        script.finish(status="failed", error={"code":"provider_error", "message":"Synthetic exit."})
+        waiting = self.observe_reader_wait()
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, approval_policy="auto_approve")
+            with patch.object(session._transport, "cancel", wraps=session._transport.cancel) as cancel:
+                await waiting.wait()
+                events = await self.events(session)
+                self.assertEqual([event.sequence for event in events[:-1]], [1,2,3,4])
+                self.assertEqual(events[-1].result.error.code, "provider_error")
+                self.assertFalse(any(event.kind == "notice" for event in events))
+                self.assertFalse(session._policy_tasks)
+                cancel.assert_not_called()
+                self.assertEqual([frame["type"] for frame in await self.writes(session)], ["open_session"])
 
     async def test_lossless_backlog_before_reply_receipt_fails_bounded_without_grant(self):
         self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=1)))

@@ -498,9 +498,10 @@ class SessionFrames:
             if closing:
                 self._close_id = command_id
             else:
-                self._ordinary.append(command_id)
-                if len(self._ordinary) > tables.RECEIPT_FRAMES:
-                    raise _bad_frame("The session exceeded its command bound.")
+                # Only this prefix can be admitted. The core seals after its
+                # limit rejection; a pipelined suffix has no receipt obligation.
+                if len(self._ordinary) < tables.RECEIPT_FRAMES:
+                    self._ordinary.append(command_id)
 
 
     def accept(self, line: bytes | bytearray) -> Hello | dict[str, Any]:

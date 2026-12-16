@@ -2697,6 +2697,61 @@ mod tests {
     }
 
     #[test]
+    fn policy_withdrawal_and_cancel_preserve_a_credit_blocked_terminal_backlog() {
+        for cancel in [false, true] {
+            with_policy_turn(
+                Some("auto_approve"),
+                |mut session, mut controls, provider, mut events, stop| {
+                    runtime().block_on(async {
+                    tokio::time::pause();
+                    let started = Instant::now();
+                    let (_close_tx, close) = watch::channel(None);
+                    session.writer.configure_event_window("s", json!({"event_window":{"frames":1,"bytes":33554432}}).as_object().unwrap()).unwrap();
+                    session.emit("answer_snapshot", Some(1), json!({"text":"retained"}), SessionCapacity::Event);
+                    assert!(session.writer.select_credit_for_test(0));
+                    provider.send(ProviderEvent::Approval(request("native"))).await.unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    assert!(!session.writer.select_credit_for_test(1));
+                    let issued = session.approvals[0].visible.as_ref().unwrap().0.clone();
+                    session.command("reply".into(), json!({"type":"approval_reply","request_id":issued,"decision":"allow"}).as_object().unwrap().clone(), session.writer.command_slots_for_test()).unwrap();
+                    if cancel {
+                        stop.request(StopReason::Cancel);
+                        session.closing = true;
+                        session.deny("draining", |_| true);
+                        session.pump(&mut events, &close, false).unwrap();
+                        let Control::Approval(dispatch) = controls.try_recv().unwrap() else { panic!("missing refusal") };
+                        provider.dispatch(dispatch, |reply| { assert_eq!(reply.decision, "deny"); Ok(()) }).await.unwrap();
+                        let _ = session.pump(&mut events, &close, false);
+                    } else {
+                        provider.withdraw_requests(1, |_| true).await.unwrap();
+                        session.pump(&mut events, &close, false).unwrap();
+                    }
+                    assert!(session.approvals.is_empty());
+                    assert!(controls.try_recv().is_err());
+                    session.end_turn("interrupted", None, None);
+                    session.writer.finish_session(json!({"session_ref":"s","provider":"codex","status":if cancel {"cancelled"} else {"closed"},"error":if cancel {json!({"code":"cancelled"})} else {Value::Null}}));
+                    let receipt = session.writer.next_credit_frame_for_test(1).unwrap();
+                    assert_eq!(receipt["kind"], "command_result");
+                    assert_eq!(receipt["data"]["outcome"], "rejected");
+                    let barrier = session.writer.next_credit_frame_for_test(2).unwrap();
+                    assert_eq!(barrier["type"], "commands_done");
+                    assert_eq!(barrier["ordinary_count"], 1);
+                    let mut sequence = 2;
+                    let mut kinds = Vec::new();
+                    while let Some(frame) = session.writer.next_credit_frame_for_test(sequence) {
+                        sequence += 1;
+                        kinds.push(frame["kind"].as_str().unwrap().to_owned());
+                    }
+                    assert_eq!(kinds, ["approval_request", "approval_resolved", "turn_finished"]);
+                    assert!(session.writer.take_finished_for_test().is_some());
+                    assert_eq!(Instant::now(), started);
+                });
+                },
+            );
+        }
+    }
+
+    #[test]
     fn title_saturation_rejects_before_native_dispatch() {
         with_turn(|mut session, mut controls, _, _, _| {
             session.turn = None;
