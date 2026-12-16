@@ -62,14 +62,14 @@ class ConfiguredDemo:
         assert request_id == "demo-approval" and decision in {"allow", "deny"}
         self.decision = decision
         self.receipt = CommandResult(
-            **self.metadata(3), command_id="demo-reply", outcome="accepted", error=None,
+            **self.metadata(3, turn_id=None), command_id="demo-reply", outcome="accepted", error=None,
         )
         return self.receipt
 
-    def metadata(self, sequence):
+    def metadata(self, sequence, *, turn_id="demo-turn"):
         """Use one stable run identity for every control event."""
         return dict(session_ref="demo-run", provider=self.request.provider,
-                    sequence=sequence, turn_id="demo-turn")
+                    sequence=sequence, turn_id=turn_id)
 
     async def events(self):
         """Yield the synthetic action card, resolution, receipt and terminal event."""
@@ -77,7 +77,8 @@ class ConfiguredDemo:
         yield ApprovalRequest(
             **self.metadata(1), request_id="demo-approval", approval_kind="tool",
             decisions=("allow", "deny"), preview_complete=True,
-            action={"tool": "Write", "input": {"file_path": "notes.txt", "content": "Synthetic notes"}},
+            action={"tool": "Write", "input": {"file_path": "notes.txt", "content": "Synthetic notes"},
+                    "paths": ["notes.txt"]},
         )
         assert self.decision is not None or self.cancelled, "The example left a card unanswered."
         if self.receipt is not None:
