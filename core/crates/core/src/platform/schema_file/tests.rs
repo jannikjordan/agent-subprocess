@@ -490,6 +490,52 @@ fn injected_linux_storage_facts_preserve_the_boundary() {
 
 #[cfg(unix)]
 #[test]
+fn root_owned_sticky_tmp_on_overlay_reports_the_remedy() {
+    let fixture = Fixture::new();
+    fixture.base("tmp");
+    // Inject the container's / (0755) and /tmp (1777), both owned by root.
+    let location = Location {
+        root: fixture.root.path().to_owned(),
+        relative: "tmp".into(),
+        profile_drive: false,
+    };
+    let permissions = |_: &File, access, _: bool| {
+        let mode = if access == Access::Base {
+            0o1777
+        } else {
+            0o755
+        };
+        os::verify_permissions(1000, 0, mode, Kind::Directory, access)
+    };
+    let handle = os::open_root(&location.root).unwrap();
+    permissions(&handle, Access::Base, false).unwrap();
+    let visited = RefCell::new(Vec::new());
+    let error = Base::walk_checked(
+        &location,
+        |_, access| {
+            visited.borrow_mut().push(access);
+            os::verify_linux_storage(false, true, access)
+        },
+        permissions,
+    )
+    .err()
+    .unwrap();
+    assert!(*visited.borrow() == [Access::Ancestor, Access::Base]);
+    let failure = preparation_failure(error);
+    assert_eq!(failure.code, "provider_error");
+    assert_eq!(failure.message, OVERLAY_STORAGE_MESSAGE);
+    assert!(failure.message.contains("mount a tmpfs for TMPDIR"));
+    assert!(failure.message.contains("set TMPDIR to a native"));
+    assert_eq!(
+        fs::read_dir(fixture.root.path().join("tmp"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn overlay_refusal_survives_failed_candidates_but_allows_native_fallback() {
     let fixture = Fixture::new();
     let overlay = fixture.base("overlay");
@@ -541,6 +587,7 @@ fn linux_real_overlay_base_refuses_without_residue() {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
         let base = std::env::var_os("AGENT_SUBPROCESS_OVERLAY_TEST_BASE")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -558,7 +605,22 @@ fn linux_real_overlay_base_refuses_without_residue() {
             );
             return;
         }
-        let root = TemporaryDirectory::new_in([base], false).unwrap();
+        let precondition = "real OverlayFS test requires a private base owned by the process user with mode 0700, and trusted ancestors without group/other write (or trusted sticky directories); fix the test base and its ancestors";
+        let root = TemporaryDirectory::new_in([base], false).expect(precondition);
+        let metadata = fs::metadata(root.path()).expect(precondition);
+        // SAFETY: geteuid has no preconditions.
+        assert!(
+            metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o7777 == 0o700,
+            "{precondition}"
+        );
+        // Check traversal separately so an unsafe ancestor is not mistaken for
+        // a failure to recognize OverlayFS. This check creates no schema files.
+        Base::walk(
+            &Namespace::new().unwrap(),
+            &os::location(root.path()).expect(precondition),
+            |_, _| Ok(()),
+        )
+        .unwrap_or_else(|_| panic!("{precondition}"));
         let workspace = root.path().join("workspace");
         Namespace::new()
             .unwrap()

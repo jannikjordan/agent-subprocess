@@ -103,25 +103,34 @@ pub(super) fn verify(
     _profile_container: bool,
 ) -> io::Result<()> {
     let info = file.metadata()?;
-    let owner = info.uid();
-    let mode = info.mode() & 0o7777;
+    verify_permissions(namespace.0, info.uid(), info.mode() & 0o7777, kind, access)?;
+    #[cfg(target_os = "macos")]
+    crate::claims::check_schema_acl(file)?;
+    Ok(())
+}
+
+pub(super) fn verify_permissions(
+    user: u32,
+    owner: u32,
+    mode: u32,
+    kind: Kind,
+    access: Access,
+) -> io::Result<()> {
     // The local Linux filesystems above expose the POSIX access ACL mask in
     // the group mode bits. In a sticky directory, the directory owner can
     // replace children, so that owner must also be trusted.
-    let trusted = owner == 0 || owner == namespace.0;
+    let trusted = owner == 0 || owner == user;
     let sticky = trusted && mode & 0o1000 != 0;
-    let private = owner == namespace.0 && mode == 0o700;
+    let private = owner == user && mode == 0o700;
     let allowed = match (kind, access) {
         (Kind::Directory, Access::Ancestor) => sticky || trusted && mode & 0o022 == 0,
         (Kind::Directory, Access::Base) => sticky || private,
         (Kind::Directory, Access::Private) => private,
-        (Kind::File, _) => owner == namespace.0 && mode == 0o600,
+        (Kind::File, _) => owner == user && mode == 0o600,
     };
     if !allowed {
         return Err(refused());
     }
-    #[cfg(target_os = "macos")]
-    crate::claims::check_schema_acl(file)?;
     Ok(())
 }
 

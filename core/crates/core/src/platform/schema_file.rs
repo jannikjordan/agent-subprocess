@@ -109,6 +109,16 @@ impl Base {
         location: &Location,
         check_mount: impl Fn(&File, Access) -> io::Result<()>,
     ) -> io::Result<Vec<Node>> {
+        Self::walk_checked(location, check_mount, |file, access, profile_container| {
+            os::verify(namespace, file, Kind::Directory, access, profile_container)
+        })
+    }
+
+    fn walk_checked(
+        location: &Location,
+        check_mount: impl Fn(&File, Access) -> io::Result<()>,
+        check_permissions: impl Fn(&File, Access, bool) -> io::Result<()>,
+    ) -> io::Result<Vec<Node>> {
         let mut nodes = Vec::new();
         let mut relative = PathBuf::new();
         let mut components = location.relative.components().peekable();
@@ -124,13 +134,7 @@ impl Base {
                 Access::Ancestor
             };
             check_mount(&handle, access)?;
-            os::verify(
-                namespace,
-                &handle,
-                Kind::Directory,
-                access,
-                profile_container,
-            )?;
+            check_permissions(&handle, access, profile_container)?;
             nodes.push(Node::bind(handle, Kind::Directory)?);
             let Some(Component::Normal(name)) = components.next() else {
                 return if at_base { Ok(nodes) } else { Err(refused()) };
