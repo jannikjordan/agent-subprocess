@@ -1223,6 +1223,16 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn inventory_keeps_the_base_candidate_when_its_reader_is_slow() {
+        crate::process::TEST_RECORD_PAUSE
+            .scope(
+                std::cell::RefCell::new(vec![Duration::from_millis(750); 2]),
+                inventory_opt_in_belongs_to_the_base_candidate(RunOptIn::OutputSchema),
+            )
+            .await;
+    }
+
     async fn inventory_opt_in_belongs_to_the_base_candidate(opt_in: RunOptIn) {
         let feature = opt_in.name();
         crate::process::start_test_spawner();

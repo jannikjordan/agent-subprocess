@@ -34,6 +34,9 @@
 
 ### Fixed
 
+- Keep valid CLIs in discovery on slow hosts by restarting the post-exit
+  drain grace whenever a reader consumes output.
+
 - Move Linux writer claims to `<account-home>/.agent-subprocess/claims` so
   persistent resume works with untouched 0775 `.local/state` ancestors.
   The OS account database selects the home, ignoring `HOME` and XDG overrides.

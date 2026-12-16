@@ -13,8 +13,8 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::OnceLock;
 use std::sync::mpsc as sync_mpsc;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 #[cfg(unix)]
 use tokio::io::AsyncWrite;
@@ -43,7 +43,7 @@ pub use windows::{install_panic_cleanup, lead_own_group};
 /// Longest native record, including its newline.
 pub const MAX_RECORD: usize = 1_048_576;
 const STDERR_SAMPLE: usize = 65_536;
-/// Time a process tree gets between the polite and the forced stop.
+/// Cleanup grace and the reader idle window between polite and forced stops.
 pub const GRACE: Duration = Duration::from_millis(250);
 /// After this long without confirmation, cleanup retries less often.
 const BACKOFF_AFTER: Duration = Duration::from_secs(2);
@@ -189,6 +189,8 @@ tokio::task_local! {
     pub(crate) static CHECK_RUN_ARGUMENTS: ();
     #[cfg(test)]
     pub(crate) static TEST_CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
+    #[cfg(test)]
+    pub(crate) static TEST_RECORD_PAUSE: std::cell::RefCell<Vec<Duration>>;
 }
 
 #[cfg(unix)]
@@ -493,7 +495,7 @@ where
     let stderr = child.stderr.take();
     let mut drain = tokio::spawn(async move {
         let mut sample = Vec::new();
-        read_stderr(stderr, &mut sample, None).await;
+        read_stderr(stderr, &mut sample, None, None).await;
         sample
     });
     let outcome = tokio::select! {
@@ -568,6 +570,31 @@ enum Input {
     Close,
 }
 
+/// Shared by stdout and stderr, including records already buffered by a reader.
+struct ReadProgress {
+    last: Mutex<Instant>,
+    #[cfg(test)]
+    draining: std::sync::atomic::AtomicBool,
+}
+
+impl ReadProgress {
+    fn new() -> Self {
+        Self {
+            last: Mutex::new(Instant::now()),
+            #[cfg(test)]
+            draining: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn mark(&self) {
+        *self.last.lock().unwrap() = Instant::now();
+    }
+
+    fn last(&self) -> Instant {
+        *self.last.lock().unwrap()
+    }
+}
+
 /// Exchange records with the CLI until it exits and its streams end.
 ///
 /// The deadline bounds the CLI and the output that can decide its result.
@@ -594,6 +621,7 @@ async fn interact(
     let replies = invocation.interactive.then(|| sender.clone());
     drop(sender);
     let mut sample = Vec::new();
+    let progress = ReadProgress::new();
     let (code, output) = {
         let pipes = async {
             let ((), stdout_cut, stderr_cut) = tokio::try_join!(
@@ -601,14 +629,26 @@ async fn interact(
                     write_input(stdin, receiver).await;
                     Ok(())
                 },
-                read_records(
-                    stdout,
-                    on_record,
-                    replies,
-                    invocation.blank_records,
-                    deadline
-                ),
-                async { Ok(read_stderr(stderr, &mut sample, Some(deadline)).await) },
+                async {
+                    #[cfg(test)]
+                    if TEST_RECORD_PAUSE.try_with(|_| ()).is_ok() {
+                        while !progress.draining.load(std::sync::atomic::Ordering::Relaxed) {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    read_records(
+                        stdout,
+                        on_record,
+                        replies,
+                        invocation.blank_records,
+                        deadline,
+                        Some(&progress),
+                    )
+                    .await
+                },
+                async {
+                    Ok(read_stderr(stderr, &mut sample, Some(deadline), Some(&progress)).await)
+                },
             )?;
             Ok(stdout_cut || stderr_cut)
         };
@@ -638,6 +678,7 @@ async fn interact(
                         stop,
                         deadline,
                         hooks::drain_grace(invocation.label),
+                        &progress,
                     )
                     .await?,
                 )
@@ -662,32 +703,32 @@ async fn interact(
 /// exited, and say how the drain ended.
 ///
 /// The readers stop accepting output at the deadline, which also ends the
-/// drain; a stream still open after the forced stop ends it as well.
+/// drain. Each stop round allows one grace period without reader progress;
+/// consuming stdout records or stderr bytes restarts that idle window.
 async fn drain_after_exit(
     tree: &mut sys::Tree,
     mut pipes: Pin<&mut impl Future<Output = Result<bool>>>,
     stop: &Stop,
     deadline: Instant,
     test_grace: Option<Duration>,
+    progress: &ReadProgress,
 ) -> Result<Output> {
     let grace = test_grace.unwrap_or(GRACE);
+    #[cfg(test)]
+    progress
+        .draining
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     for force in [false, true] {
         tree.stop(force).await;
-        tokio::select! {
-            biased;
-            drained = timeout(grace, &mut pipes) => {
-                if let Ok(result) = drained {
-                    return Ok(if result? { Output::CutOff } else { Output::Complete });
-                }
+        progress.mark();
+        if let Some(output) =
+            drain_until_idle(pipes.as_mut(), progress, grace, stop, deadline).await?
+        {
+            #[cfg(debug_assertions)]
+            if output == Output::CutOff && test_grace.is_some() {
+                eprintln!("{}", hooks::DRAIN_DEADLINE_MARKER);
             }
-            () = stop.wait() => return Err(Failure::cancelled().into()),
-            () = sleep_until(deadline) => {
-                #[cfg(debug_assertions)]
-                if test_grace.is_some() {
-                    eprintln!("{}", hooks::DRAIN_DEADLINE_MARKER);
-                }
-                return Ok(Output::CutOff);
-            }
+            return Ok(output);
         }
     }
     // A grace period that ran out with the deadline ends at the deadline.
@@ -696,6 +737,34 @@ async fn drain_after_exit(
     } else {
         Output::LeftOpen
     })
+}
+
+/// Give quiet inherited pipes a bounded idle window without dropping buffered output.
+async fn drain_until_idle(
+    mut pipes: Pin<&mut impl Future<Output = Result<bool>>>,
+    progress: &ReadProgress,
+    grace: Duration,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Option<Output>> {
+    loop {
+        let idle_at = progress.last() + grace;
+        tokio::select! {
+            biased;
+            drained = &mut pipes => {
+                return Ok(Some(if drained? { Output::CutOff } else { Output::Complete }));
+            }
+            () = stop.wait() => return Err(Failure::cancelled().into()),
+            () = sleep_until(deadline) => return Ok(Some(Output::CutOff)),
+            () = sleep_until(idle_at) => {
+                // Polling a reader above may have consumed data or run a slow
+                // record callback while this timer was already ready.
+                if Instant::now() >= progress.last() + grace {
+                    return Ok(None);
+                }
+            }
+        }
+    }
 }
 
 async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::UnboundedReceiver<Input>) {
@@ -719,6 +788,7 @@ async fn read_records(
     replies: Option<mpsc::UnboundedSender<Input>>,
     blank_records: bool,
     deadline: Instant,
+    progress: Option<&ReadProgress>,
 ) -> Result<bool> {
     let Some(stdout) = stdout else {
         return Ok(false);
@@ -756,6 +826,23 @@ async fn read_records(
             }
             record.clear();
         }
+        #[cfg(test)]
+        let pause = TEST_RECORD_PAUSE
+            .try_with(|pause| pause.borrow_mut().pop())
+            .ok()
+            .flatten();
+        #[cfg(test)]
+        if let Some(pause) = pause {
+            // Model a reader descheduled while consuming an already buffered record.
+            std::thread::sleep(pause);
+        }
+        if let Some(progress) = progress {
+            progress.mark();
+        }
+        #[cfg(test)]
+        if pause.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -785,6 +872,7 @@ async fn read_stderr(
     stderr: Option<ChildOutput>,
     sample: &mut Vec<u8>,
     deadline: Option<Instant>,
+    progress: Option<&ReadProgress>,
 ) -> bool {
     let Some(mut stderr) = stderr else {
         return false;
@@ -801,6 +889,9 @@ async fn read_stderr(
         }
         let room = STDERR_SAMPLE.saturating_sub(sample.len());
         sample.extend_from_slice(&chunk[..size.min(room)]);
+        if let Some(progress) = progress {
+            progress.mark();
+        }
     }
 }
 
@@ -886,6 +977,48 @@ mod tests {
     use std::time::Duration;
     use tokio::time::Instant;
 
+    #[tokio::test(start_paused = true)]
+    async fn inherited_pipe_idle_progress_and_deadline_bounds() {
+        use super::{Output, ReadProgress, drain_until_idle};
+        use std::future::pending;
+        // Both graceful and forced-stop rounds use this same drain.
+        for _round in [false, true] {
+            let progress = ReadProgress::new();
+            let (_handle, stop) = stop_channel();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let silent = pending::<crate::failure::Result<bool>>();
+            tokio::pin!(silent);
+            let start = Instant::now();
+            assert_eq!(
+                drain_until_idle(silent, &progress, super::GRACE, &stop, deadline)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(Instant::now() - start, super::GRACE);
+
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(1);
+            progress.mark();
+            let writing = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    progress.mark();
+                }
+                #[allow(unreachable_code)]
+                Ok(false)
+            };
+            tokio::pin!(writing);
+            assert_eq!(
+                drain_until_idle(writing, &progress, super::GRACE, &stop, deadline)
+                    .await
+                    .unwrap(),
+                Some(Output::CutOff)
+            );
+            assert_eq!(Instant::now(), deadline);
+        }
+    }
+
     #[tokio::test]
     async fn read_records_reassembles_a_split_utf8_scalar_before_decoding() {
         use crate::providers::{Decoder, EventKind, Permission, Provider};
@@ -906,6 +1039,7 @@ mod tests {
             None,
             false,
             Instant::now() + Duration::from_secs(5),
+            None,
         )
         .await
         .unwrap();
@@ -1055,6 +1189,7 @@ mod tests {
                 None,
                 false,
                 Instant::now(),
+                None,
             )
             .await
             .expect("output after the deadline is not judged");
@@ -1084,7 +1219,15 @@ mod tests {
         async fn stderr_is_not_sampled() {
             for data in [&b"late"[..], b""] {
                 let mut sample = Vec::new();
-                assert!(read_stderr(Some(Box::new(data)), &mut sample, Some(Instant::now())).await);
+                assert!(
+                    read_stderr(
+                        Some(Box::new(data)),
+                        &mut sample,
+                        Some(Instant::now()),
+                        None
+                    )
+                    .await
+                );
                 assert!(sample.is_empty());
             }
         }

@@ -437,7 +437,10 @@ The SDK turns frames into the public session contract:
   exit counts only when the core observed it within the budget. A
   descendant can hold the output streams open after the exit: the core
   reads them until they end, the deadline passes, or the forced stop
-  leaves them open.
+  leaves them open. Each stop round allows 250 ms of reader idle time.
+  Consuming stdout records or stderr bytes restarts that window, so buffered
+  output on a slow host can finish draining. The operation deadline and
+  cancellation still end the drain.
 - A CLI whose exit the core observes only after the deadline times out.
   After an exit observed in time, a run with a terminal record decoded in
   time keeps that result however the drain ends, even when the drain,

@@ -684,6 +684,34 @@ fn a_stream_left_open_without_a_result_is_a_protocol_error() {
     assert_exits_cleanly(&mut core);
 }
 
+/// A live inherited pipe may restart the idle grace, but cannot extend the budget.
+#[test]
+fn a_slowly_writing_descendant_cannot_extend_the_drain_deadline() {
+    let harness = Harness::new("drain-writing");
+    let mut writing = Vec::new();
+    for _ in 0..200 {
+        writing.extend([json!({"stdout":"\n"}), json!({"sleep_ms":100})]);
+    }
+    let scenario = exiting_with_held_stdout(vec![], writing, false);
+    let mut core = harness.launch(
+        &[
+            (hooks::CLEANUP_FAULT, "run:12000"),
+            (hooks::DRAIN_GRACE, "run:1000"),
+        ],
+        None,
+    );
+    core.send(&harness.run_frame(&scenario, "Answer.", DRAIN_BUDGET.as_secs_f64()));
+    let (frame, _) = finished(&core, PATIENCE);
+    assert_eq!(frame["result"]["error"]["code"], "timeout", "{frame}");
+    assert_exits_cleanly(&mut core);
+    assert!(
+        eventually(PATIENCE, || core
+            .stderr_text()
+            .contains(hooks::DRAIN_DEADLINE_MARKER)),
+        "an idle timeout ended the drain before the deadline"
+    );
+}
+
 // ---- Stalled stdout -------------------------------------------------------
 
 fn flood(count: u64, then: Vec<Value>) -> Value {
