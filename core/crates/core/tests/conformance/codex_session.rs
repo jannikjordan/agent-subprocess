@@ -834,9 +834,7 @@ fn codex_binds_a_native_default_home_when_it_is_created() {
             await_mode(&core, "ask");
             assert!(work.home.is_dir());
             assert!(
-                work.root
-                    .path
-                    .join("agent-subprocess/claims")
+                super::common::claim_directory(&work.root.path)
                     .read_dir()
                     .unwrap()
                     .next()

@@ -34,6 +34,18 @@
 
 ### Fixed
 
+- Move Linux writer claims to `<account-home>/.agent-subprocess/claims` so
+  persistent resume works with untouched 0775 `.local/state` ancestors.
+  The OS account database selects the home, ignoring `HOME` and XDG overrides.
+  Ownership, symlink, ancestry and ACL-mask checks remain enforced, with 0700
+  claim directories and empty 0600 files. Unsafe paths return `core_error`;
+  stop operations before repairing them. Upgrade or rollback from the old
+  layout (0.5.0 and 0.5.1) requires stopping all library operations for the
+  account, including fresh interactive sessions, and switching all callers
+  together. Empty locks need no transfer; native IDs and provider stores are
+  unchanged. NFS homes assume trusted administration and working `flock`,
+  without a cross-host guarantee.
+
 - Reject repeated recognized run fields before selector and mode validation,
   including a failed numeric decode followed by a valid replacement.
 

@@ -239,6 +239,18 @@ native ID until cleanup. On `session_busy`, close the other writer
 before retrying. Codex also enforces its native writer lock. Claude's
 check is advisory, so close the app session before opening it in the
 terminal and close the terminal session before reopening it in the app.
+
+Linux writer claims live at `<account-home>/.agent-subprocess/claims`, with
+0700 directories and empty 0600 files. The OS account database selects the home;
+`HOME` and XDG overrides do not move claims. Unsafe ownership, writable home
+ancestry or symlinks cause `core_error`; stop operations before repairing them.
+For upgrade or rollback from the old Linux layout (0.5.0 and 0.5.1), stop all
+library operations for the account, including fresh interactive sessions,
+then switch all callers together. No lock transfer is needed; native IDs and
+provider stores are unchanged. NFS homes require trusted administration and
+working `flock`, with no cross-host guarantee.
+[Claim validation and recovery](protocol.md#session-writer-claims)
+
 Use the native resume command with the ID to hand off a persistent session.
 Codex terminal handoff passed a live check on CLI 0.175.0. Claude Code
 terminal handoff still needs a live check.

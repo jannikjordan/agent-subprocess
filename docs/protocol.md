@@ -316,7 +316,7 @@ resolve to the same store compete for the same claim.
 
 Empty lock files stay in the OS account's claim directory. That directory
 is `Library/Application Support/agent-subprocess/claims` under the account
-home on macOS, `.local/state/agent-subprocess/claims` under the account
+home on macOS, `.agent-subprocess/claims` under the account
 home on Linux, and `agent-subprocess\claims` under the Windows Local AppData
 known folder. The core takes an exclusive, non-blocking OS lock on the
 file. POSIX claim directories and files use modes 0700 and 0600. The core
@@ -330,6 +330,27 @@ an owner-only lock file DACL. The default Windows system directories may
 grant permission to add a subdirectory, which does not permit replacing
 a verified child. A store resolution or writer
 claim setup failure returns `core_error`.
+
+On Linux, the account home comes from the OS user database, ignoring `HOME`
+and XDG overrides. Ancestry is verified from `/`: directories must belong to
+root or the account and must not allow group/world writes, including the
+POSIX ACL mask. Both `.agent-subprocess` and `claims` must be account-owned
+0700 directories; empty lock files must be account-owned 0600 regular files.
+Existing directories are never chmodded. A group-writable home or ancestor
+still fails. For `core_error`, stop library operations, then have the account
+owner or administrator repair ownership, permissions or symlinks. Do not
+remove or replace lock files while any library operation may be active.
+
+Linux upgrade and rollback across this location change require stopping all
+library operations for the account, including fresh interactive sessions,
+and switching all callers together. Versions 0.5.0 and 0.5.1 use the old
+`.local/state/agent-subprocess/claims` location. The core does not inspect,
+copy, rename or delete legacy locks. Empty files need no transfer; provider
+stores and native session IDs are unchanged, so previous sessions can resume.
+Concurrent old and new cores do not coordinate. A rolling upgrade is unsupported.
+NFS homes assume trusted administration and working OS file locking (`flock`);
+there is no cross-host coordination guarantee.
+
 Claims coordinate library processes running as the same OS user. Native
 CLI writers and writers under other OS accounts are outside this lock.
 

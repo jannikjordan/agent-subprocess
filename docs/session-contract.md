@@ -533,6 +533,20 @@ Expected codes include `cli_missing`, `invalid_request`,
 sessions only, `session_not_found` and `session_busy`. `core_error`
 covers a missing core, a protocol failure, a missed watchdog, or a store
 resolution or writer claim setup failure.
+
+On Linux, claims use `<account-home>/.agent-subprocess/claims` from the OS
+account database, independently of `HOME` and XDG variables. Ancestry from `/`
+must be root/account-owned without group/world write access (including ACL
+masks); claim directories and empty files must be account-owned 0700 and 0600.
+Unsafe paths fail with `core_error` and are never repaired automatically.
+Stop library operations before repairing ownership, modes or symlinks.
+For upgrade or rollback across the old Linux layout used by 0.5.0 and 0.5.1,
+stop every library operation for the account, including fresh interactive
+sessions, and switch all callers together. Empty locks need no transfer;
+provider stores and native IDs remain usable. NFS homes require trusted
+administration and working `flock`; cross-host coordination is not guaranteed.
+[Writer claim guarantees and recovery](protocol.md#session-writer-claims)
+
 Provider
 completion and a usable result are both required for success. Missing or
 malformed terminal output produces a protocol failure when no recognized

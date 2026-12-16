@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    Core, Launch, Line, TempDir, confined_env, eventually, fake_override, hooks, lock_held,
-    observations, run_id,
+    Core, Launch, Line, TempDir, claim_directory, confined_env, eventually, fake_override, hooks,
+    lock_held, observations, run_id,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -25,7 +25,11 @@ impl Fixture {
 
     fn dir(&self, name: &str) -> PathBuf {
         let path = self.0.path.join(name);
-        fs::create_dir_all(&path).unwrap();
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path).unwrap();
         path
     }
 
@@ -125,20 +129,7 @@ impl Fixture {
     }
 
     fn claim_file(&self) -> PathBuf {
-        let directory = self.0.path.join("agent-subprocess").join("claims");
-        let entries = fs::read_dir(directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect::<Vec<_>>();
-        let [path] = entries.as_slice() else {
-            panic!("expected exactly one claim, got {}", entries.len());
-        };
-        let hash = path.file_stem().unwrap().to_str().unwrap();
-        assert_eq!(hash.len(), 64);
-        assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert_eq!(path.extension().unwrap(), "lock");
-        assert_eq!(path.metadata().unwrap().len(), 0);
-        path.clone()
+        claim_in(&claim_directory(&self.0.path))
     }
 }
 
@@ -394,10 +385,14 @@ fn unsafe_namespace_entries_refuse_before_taking_a_claim() {
     for unsafe_entry in ["ancestor", "redirected", "file"] {
         let fixture = Fixture::new();
         fixture.dir("default-home/.claude");
-        let parent = fixture.0.path.join("agent-subprocess");
+        let claims = claim_directory(&fixture.0.path);
+        let parent = claims.parent().unwrap();
         match unsafe_entry {
-            "ancestor" => permit_other_writers(&fixture.dir("agent-subprocess")),
-            "redirected" => fake_cli::executable::link_directory(&parent, &fixture.dir("target")),
+            "ancestor" => {
+                fs::create_dir(parent).unwrap();
+                permit_other_writers(parent);
+            }
+            "redirected" => fake_cli::executable::link_directory(parent, &fixture.dir("target")),
             _ => {
                 let setup = fixture.run("setup", false, &[]);
                 assert_eq!(finish(&setup)["result"]["status"], "succeeded");
@@ -411,7 +406,7 @@ fn unsafe_namespace_entries_refuse_before_taking_a_claim() {
             "{unsafe_entry}"
         );
         if unsafe_entry != "file" {
-            assert!(!parent.join("claims").exists());
+            assert!(!claims.exists());
         }
     }
 }
@@ -422,5 +417,229 @@ fn a_missing_store_never_creates_a_claim_or_store() {
     let run = fixture.run("missing", false, &[]);
     assert_eq!(finish(&run)["result"]["error"]["code"], "session_not_found");
     assert!(!fixture.0.path.join("default-home/.claude").exists());
-    assert!(!fixture.0.path.join("agent-subprocess").exists());
+    assert!(!claim_directory(&fixture.0.path).parent().unwrap().exists());
+}
+
+// A subprocess keeps umask changes out of the parallel test runner.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux account layout and umask"
+)]
+fn linux_production_layout_resumes_with_shared_legacy_state() {
+    #[cfg(target_os = "linux")]
+    {
+        if !production_layout_child("linux_production_layout_resumes_with_shared_legacy_state") {
+            return;
+        }
+        let fixture = production_fixture();
+        let home = fixture.dir("account");
+        let local = fixture.dir("account/.local");
+        let state = fixture.dir("account/.local/state");
+        for path in [&local, &state] {
+            chmod(path, 0o775);
+        }
+        let store = fixture.dir("default-home/.claude");
+        let alternate = fixture.dir("alternate-home");
+        fake_cli::executable::link_directory(&alternate.join(".claude"), &store);
+        let mut env = vec![(
+            hooks::CLAIM_ACCOUNT_HOME,
+            home.to_string_lossy().into_owned(),
+        )];
+        let mut writer = fixture.run("winner", true, &env);
+        assert!(eventually(PATIENCE, || lock_held(
+            &fixture.dir("winner").join("provider.lock")
+        )));
+        let claims = claim_directory(&home);
+        let claim = claim_in(&claims);
+        for path in [claims.parent().unwrap(), claims.as_path()] {
+            assert_eq!(mode(path), 0o700);
+        }
+        assert_eq!(mode(&claim), 0o600);
+        env.extend([
+            ("HOME", alternate.to_string_lossy().into_owned()),
+            ("XDG_STATE_HOME", state.to_string_lossy().into_owned()),
+            ("XDG_RUNTIME_DIR", alternate.to_string_lossy().into_owned()),
+            ("XDG_DATA_HOME", alternate.to_string_lossy().into_owned()),
+        ]);
+        let loser = fixture.run("loser", false, &env);
+        assert_eq!(finish(&loser)["result"]["error"]["code"], "session_busy");
+        assert_no_provider_run(&fixture, "loser");
+        writer.close_stdin();
+        assert_eq!(finish(&writer)["result"]["status"], "cancelled");
+        assert!(!lock_held(&claim));
+        assert_eq!(
+            finish(&fixture.run("retry", false, &env))["result"]["status"],
+            "succeeded"
+        );
+
+        let mut crashed = fixture.session(
+            "crashed",
+            "default-home",
+            true,
+            json!([{"report": {}}]),
+            &env,
+        );
+        next_frame(&crashed, |frame| frame["kind"] == "session");
+        assert!(lock_held(&claim));
+        crashed.child.kill().unwrap();
+        assert!(crashed.wait_exit(PATIENCE).is_some());
+        assert!(!lock_held(&claim));
+        assert_eq!(
+            finish(&fixture.run("after-crash", false, &env))["result"]["status"],
+            "succeeded"
+        );
+        for path in [&local, &state] {
+            assert_eq!(mode(path), 0o775);
+        }
+        assert_eq!(mode(&home), 0o755);
+        assert!(state.read_dir().unwrap().next().is_none());
+        assert!(!claim_directory(&alternate).parent().unwrap().exists());
+        assert!(
+            !claim_directory(&fixture.0.path).exists(),
+            "confinement bypassed production layout"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn production_layout_child(test_name: &str) -> bool {
+    if std::env::var("CLAIM_LAYOUT_CHILD").as_deref() == Ok(test_name) {
+        // SAFETY: --exact selects only this test in its subprocess.
+        unsafe { libc::umask(0o002) };
+        assert_eq!(mode(&std::env::current_dir().unwrap()), 0o775);
+        assert!(std::env::var_os("HOME").is_none());
+        return true;
+    }
+    let checkout = TempDir::new("writable-checkout");
+    chmod(&checkout.path, 0o775);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env("CLAIM_LAYOUT_CHILD", test_name)
+        .env("AGENT_SUBPROCESS_FAKE_CLI", common::fake_cli())
+        // Reuse the production account-home lookup without a HOME override.
+        .env_remove("HOME")
+        .current_dir(&checkout.path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn production_fixture() -> Fixture {
+    assert!(std::env::var_os("HOME").is_none());
+    // Shared temporary directories and checkouts need not have safe ancestry.
+    let home = agent_subprocess_core::platform::home_directory().unwrap();
+    let fixture = Fixture(TempDir::new_in(&home, "production-claim"));
+    chmod(&fixture.0.path, 0o700);
+    chmod(&fixture.dir("account"), 0o755);
+    assert!(!fixture.0.path.starts_with(std::env::current_dir().unwrap()));
+    fixture
+}
+
+#[cfg(target_os = "linux")]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    path.metadata().unwrap().mode() & 0o777
+}
+
+#[cfg(target_os = "linux")]
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn claim_in(directory: &Path) -> PathBuf {
+    let entries = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    let [path] = entries.as_slice() else {
+        panic!("expected exactly one claim, got {}", entries.len());
+    };
+    let hash = path.file_stem().unwrap().to_str().unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(path.extension().unwrap(), "lock");
+    assert_eq!(path.metadata().unwrap().len(), 0);
+    path.clone()
+}
+
+#[cfg(target_os = "linux")]
+fn assert_no_provider_run(fixture: &Fixture, label: &str) {
+    let observed = observations(&fixture.dir(label).join("claude.observations.jsonl")).unwrap();
+    assert!(observed.iter().all(|frame| frame["kind"] != "run"));
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "requires Linux account layout and ownership"
+)]
+fn linux_production_layout_refuses_unsafe_entries_before_launch() {
+    #[cfg(target_os = "linux")]
+    if !production_layout_child("linux_production_layout_refuses_unsafe_entries_before_launch") {
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    for entry in [
+        "home",
+        "ancestor",
+        "home-symlink",
+        "private-symlink",
+        "directory-mode",
+        "file-mode",
+        "file-symlink",
+    ] {
+        let fixture = production_fixture();
+        fixture.dir("default-home/.claude");
+        let home = fixture.dir("account");
+        let claims = claim_directory(&home);
+        let root = claims.parent().unwrap();
+        let env = [(
+            hooks::CLAIM_ACCOUNT_HOME,
+            home.to_string_lossy().into_owned(),
+        )];
+        match entry {
+            "home" => chmod(&home, 0o775),
+            "ancestor" => chmod(&fixture.0.path, 0o775),
+            "home-symlink" => {
+                fs::remove_dir(&home).unwrap();
+                fake_cli::executable::link_directory(&home, &fixture.dir("target"));
+            }
+            "private-symlink" => fake_cli::executable::link_directory(root, &fixture.dir("target")),
+            _ => {
+                assert_eq!(
+                    finish(&fixture.run("setup", false, &env))["result"]["status"],
+                    "succeeded"
+                );
+                let file = claim_in(&claims);
+                match entry {
+                    "directory-mode" => chmod(root, 0o750),
+                    "file-mode" => chmod(&file, 0o640),
+                    _ => {
+                        fs::remove_file(&file).unwrap();
+                        std::os::unix::fs::symlink(fixture.dir("target").join("lock"), file)
+                            .unwrap();
+                    }
+                }
+            }
+        }
+        let result = finish(&fixture.run("unsafe", false, &env));
+        assert_eq!(result["result"]["error"]["code"], "core_error", "{entry}");
+        assert!(
+            result["result"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("0700")
+        );
+        assert_no_provider_run(&fixture, "unsafe");
+    }
 }
