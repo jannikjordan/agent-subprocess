@@ -94,6 +94,7 @@ class Messages:
         self._ordinals: dict[str, int] = {}
         self._completed: set[int] = set()
         self._current: int | None = None
+        self._open_items: set[tuple[str, str, str]] = set()
 
     def _ordinal(self, key: str) -> int:
         return self._ordinals.setdefault(key, len(self._ordinals) + 1)
@@ -102,8 +103,15 @@ class Messages:
         """The ordinal this record completes for the first time, if any."""
         ordinal = None
         method, params = record.get("method"), record.get("params") or {}
-        if method == "item/completed" and (params.get("item") or {}).get("type") == "agentMessage":
-            ordinal = self._ordinal("app:" + str((params.get("threadId"), params.get("turnId"), params["item"].get("id"))))
+        item = params.get("item") or {}
+        key = (params.get("threadId"), params.get("turnId"), item.get("id"))
+        eligible = item.get("type") == "agentMessage" and item.get("phase") in (None, "final_answer")
+        if method == "item/started" and eligible and all(isinstance(x, str) and x for x in key):
+            self._open_items.add(key)
+        elif method == "item/completed":
+            if key in self._open_items and eligible:
+                ordinal = self._ordinal("app:" + str(key))
+            self._open_items.discard(key)
         kind = record.get("type")
         if kind == "item.completed" and (record.get("item") or {}).get("type") == "agent_message":
             ordinal = self._ordinal("codex:" + str(record["item"].get("id")))
@@ -127,8 +135,10 @@ class Messages:
         """The primary message ordinal of a native text delta, when associated."""
         params = record.get("params") or {}
         if record.get("method") == "item/agentMessage/delta" and isinstance(params.get("delta"), str) and params["delta"]:
-            ordinal = self._ordinal("app:" + str((params.get("threadId"), params.get("turnId"), params.get("itemId"))))
-            return ordinal if ordinal not in self._completed else None
+            key = (params.get("threadId"), params.get("turnId"), params.get("itemId"))
+            if key in self._open_items:
+                return self._ordinal("app:" + str(key))
+            return None
         event = record.get("event") or {}
         if (record.get("type") == "stream_event" and record.get("parent_tool_use_id") is None
                 and event.get("type") == "content_block_delta"

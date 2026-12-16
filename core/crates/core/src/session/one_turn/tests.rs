@@ -1667,25 +1667,7 @@ mod codex;
 async fn configured_deltas_native_wire_barrier_snapshot_and_cancel() {
     for provider in [Provider::Claude, Provider::Codex] {
         for cancel in [false, true] {
-            let (case, mut request, fixture) = match provider {
-                Provider::Claude => {
-                    let (case, request, fixture) = claude_configured::setup(None, None);
-                    claude_configured::edit(&case, |v| {
-                        let steps = v["session"]["script"].as_array_mut().unwrap();
-                        let stream = |event: Value| json!({"send":{"type":"stream_event","session_id":"00000000-0000-4000-8000-000000000c1a","parent_tool_use_id":null,"event":event}});
-                        steps.splice(4..4, [
-                            stream(json!({"type":"message_start","message":{"id":"a1","model":"managed-model"}})),
-                            stream(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})),
-                            stream(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Answer"}})),
-                            json!({"wait_for_file":"delta-release","timeout_ms":15000}),
-                            json!({"touch":"delta-completed"}),
-                        ]);
-                        steps.insert(10, stream(json!({"type":"message_stop"})));
-                    });
-                    (case, request, fixture)
-                }
-                Provider::Codex => codex::delta_case(),
-            };
+            let (case, mut request, fixture) = delta_case(provider);
             request.answer_deltas = true;
             let frames = wire_run_mode(&case, request, fixture, false, cancel).await;
             let deltas: Vec<_> = frames
@@ -1708,6 +1690,109 @@ async fn configured_deltas_native_wire_barrier_snapshot_and_cancel() {
                 );
                 assert!(case.root.path().join("delta-completed").exists());
             }
+        }
+    }
+}
+
+fn delta_case(provider: Provider) -> (Case, RunFrame, Fixture) {
+    match provider {
+        Provider::Claude => {
+            let (case, request, fixture) = claude_configured::setup(None, None);
+            claude_configured::edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let stream = |event: Value| json!({"send":{"type":"stream_event","session_id":"00000000-0000-4000-8000-000000000c1a","parent_tool_use_id":null,"event":event}});
+                steps.splice(4..4, [
+                            stream(json!({"type":"message_start","message":{"id":"a1","model":"managed-model"}})),
+                            stream(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})),
+                            stream(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Answer"}})),
+                            json!({"wait_for_file":"delta-release","timeout_ms":15000}),
+                            json!({"touch":"delta-completed"}),
+                        ]);
+                steps.insert(10, stream(json!({"type":"message_stop"})));
+            });
+            (case, request, fixture)
+        }
+        Provider::Codex => codex::delta_case(),
+    }
+}
+
+/// Run public Python iteration against the candidate serve loop, with typed isolated inputs.
+#[tokio::test]
+async fn configured_deltas_public_python_native_barrier() {
+    use std::io::BufReader;
+    use std::process::{Command, Stdio};
+    crate::process::start_test_spawner();
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let python = std::env::var("AGENT_SUBPROCESS_TEST_PYTHON")
+        .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+    for provider in [Provider::Claude, Provider::Codex] {
+        for cancel in [false, true] {
+            let (case, request, fixture) = delta_case(provider);
+            let descriptor = json!({"root":case.root.path(), "cwd":case.cwd, "argv":request.executable,
+                "provider":provider.name(), "cancel":cancel,
+                "model":request.selection.model,"effort":request.selection.effort});
+            let mut child = Command::new(&python)
+                .args([
+                    "-m",
+                    "unittest",
+                    "test_configured_deltas.NativePublicTest",
+                    "-q",
+                ])
+                .env(
+                    "PYTHONPATH",
+                    std::env::join_paths([
+                        repository.join("sdks/python/src"),
+                        repository.join("sdks/python/tests"),
+                    ])
+                    .unwrap(),
+                )
+                .env("AGENT_SUBPROCESS_D2B_BRIDGE", descriptor.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("Python SDK test interpreter");
+            let input = child.stdout.take().unwrap();
+            let output = child.stdin.take().unwrap();
+            let scope = vec![(provider, crate::platform::current().unwrap())];
+            let code = crate::evidence::TEST_CONFIGURED_DELTA_ROUTES
+                .scope(
+                    scope.clone(),
+                    crate::evidence::TEST_CONFIGURED_ROUTES.scope(
+                        scope,
+                        FIXTURE.scope(
+                            fixture,
+                            crate::serve(move |identity, sender, close, stop| {
+                                let (writer, thread) =
+                                    Writer::start_sink(identity, move || output)?;
+                                let read_writer = writer.clone();
+                                std::thread::spawn(move || {
+                                    crate::protocol::read_frames(
+                                        &mut BufReader::new(input),
+                                        sender,
+                                        close,
+                                        stop,
+                                        read_writer,
+                                    )
+                                });
+                                Ok((writer, move || thread.join().unwrap()))
+                            }),
+                        ),
+                    ),
+                )
+                .await;
+            assert_eq!(code, 0);
+            let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 }

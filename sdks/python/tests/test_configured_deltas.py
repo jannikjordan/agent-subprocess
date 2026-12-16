@@ -4,6 +4,7 @@ import asyncio
 import itertools
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -65,6 +66,19 @@ class SelectionTest(unittest.TestCase):
         decoder.accept(json.dumps(dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli'])).encode())
         with self.assertRaises(WireError):
             decoder.accept(json.dumps(dict(type='event', run_id='r', provider='claude', sequence=1, kind='answer_delta', text='Unsolicited')).encode())
+
+    def test_configured_discard_notice_preserves_cancelled_terminal(self):
+        from agent_subprocess._wire import InboundFrames
+        decoder = InboundFrames('r', 'codex', opt_ins=frozenset({'workspace_trusted', 'answer_deltas'}))
+        def accept(frame):
+            return decoder.accept(json.dumps(frame).encode())
+        accept(dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', 'answer_deltas']))
+        notice = accept(dict(type='session_event', session_ref='r', provider='codex', sequence=1,
+                             turn_id=None, kind='notice', data=dict(reason='events_discarded', count=2)))
+        self.assertEqual(notice['data']['count'], 2)
+        result = accept(dict(type='finished', result=dict(run_id='r', provider='codex', status='cancelled',
+                        text=None, error=dict(code='cancelled', message='Cancelled.'))))
+        self.assertEqual(result.result.status, 'cancelled')
 
     def test_inventory_requires_both_bits_and_both_evidence_rows(self):
         for provider, run_bit, delta_bit in itertools.product(PROVIDERS, (False, True), (False, True)):
@@ -165,6 +179,16 @@ class ObserverTest(unittest.TestCase):
         self.assertEqual(completed, delta)
         self.assertIsNone(messages.delta(dict(method='item/agentMessage/delta', params=base | dict(itemId='a', delta='late'))))
 
+    def test_commentary_and_unopened_items_never_enter_observations(self):
+        for phase, opened in (("commentary", True), ("final_answer", False)):
+            with self.subTest(phase=phase, opened=opened):
+                messages = timing.Messages()
+                params = dict(threadId='t', turnId='u', item=dict(id='a', type='agentMessage', phase=phase))
+                if opened:
+                    self.assertIsNone(messages.completion(dict(method='item/started', params=params)))
+                self.assertIsNone(messages.delta(dict(method='item/agentMessage/delta', params=dict(threadId='t', turnId='u', itemId='a', delta='text'))))
+                self.assertIsNone(messages.completion(dict(method='item/completed', params=params)))
+
     def test_tie_late_snapshot_and_commentary_do_not_qualify(self):
         final = timing.Observation('r', 3, 0)
         for deltas, expected in (([], timing.FAIL), ([(1, timing.Observation('r', 1, 0))], timing.FAIL),
@@ -205,3 +229,89 @@ class GeneratorTest(unittest.TestCase):
                     active = generator.run_mode()['evidence']
                     configured = [r for r in active if r[3] == 'user_cli']
                     self.assertEqual(set(configured), set(evidence(provider, system)))
+
+
+class NativePublicTest(unittest.IsolatedAsyncioTestCase):
+    async def test_native_completion_waits_for_public_iteration(self):
+        """The typed Rust fixture starts this test against its real serve loop."""
+        raw = os.environ.get('AGENT_SUBPROCESS_D2B_BRIDGE')
+        if raw is None:
+            self.skipTest('run by the candidate core configured_deltas_public_python_native_barrier test')
+        descriptor = json.loads(raw)
+        root = Path(descriptor['root'])
+        provider, cancel = descriptor['provider'], descriptor['cancel']
+        log = root / 'public-observer.jsonl'
+        executable = timing.install(root, descriptor['argv'], log)
+        # Relay bytes only. The Rust fixture supplies the candidate core, not a
+        # scripted hello/event producer. Keep this transport shim outside production.
+        read_fd, write_fd = os.dup(sys.stdin.fileno()), os.dup(sys.stdout.fileno())
+        os.set_inheritable(read_fd, True)
+        os.set_inheritable(write_fd, True)
+        handles = (read_fd, write_fd)
+        if os.name == 'nt':
+            import msvcrt
+            handles = tuple(msvcrt.get_osfhandle(fd) for fd in handles)
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        relay = """
+import os, sys, threading
+read, write = map(int, sys.argv[1:])
+if os.name == 'nt':
+    import msvcrt
+    read = msvcrt.open_osfhandle(read, os.O_RDONLY | os.O_BINARY)
+    write = msvcrt.open_osfhandle(write, os.O_WRONLY | os.O_BINARY)
+def input():
+    try:
+        while data := sys.stdin.buffer.read1(65536):
+            view = memoryview(data)
+            while view: view = view[os.write(write, view):]
+    except OSError: pass
+    finally: os.close(write)
+threading.Thread(target=input, daemon=True).start()
+while data := os.read(read, 65536):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+"""
+        def connect(core):
+            import subprocess
+            argv = [sys.executable, '-c', relay, *(str(h) for h in handles)]
+            options = dict(close_fds=False, bufsize=0, **_core._NEW_GROUP)
+            if os.name == 'nt':
+                return _core._spawn_overlapped(argv, **options)
+            child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, **options)
+            return child, (child.stdin, child.stdout, child.stderr)
+        delivered, snapshots, events = [], [], []
+        selected = RunRequest(provider, descriptor['cwd'], Prompt.text('Synthetic\n"escaped"'),
+                              permissions='user_cli', workspace_trusted=True, answer_deltas=True,
+                              model=descriptor['model'], effort=descriptor['effort'], deadline_seconds=10)
+        with patch.object(tables, 'RUN_EVIDENCE', evidence(provider)), patch.object(
+            _core, '_spawn_core', connect
+        ), patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: sys.executable}):
+            async with Client(executables={provider: tuple(executable)}).start(selected) as run:
+                async with asyncio.timeout(15):
+                    async for event in run.events():
+                        events.append(event.kind)
+                        if event.kind == 'answer_delta':
+                            self.assertEqual(event.text, 'Answer')
+                            native = timing.read_deltas(log)
+                            self.assertEqual(len(native), 1)
+                            identity, received = native[0]
+                            at = timing.record_delivery(log, identity)
+                            self.assertTrue(timing.precedes(received, at))
+                            self.assertEqual(timing.read_completions(log), [])
+                            self.assertFalse((root / 'delta-completed').exists())
+                            delivered.append((identity, at))
+                            if cancel:
+                                await run.cancel()
+                            else:
+                                (root / 'delta-release').touch()
+                        elif event.kind == 'answer_snapshot':
+                            snapshots.append(event.text)
+                    result = await run.wait()
+        self.assertEqual(len(delivered), 1, f'suppressed or delayed native delta: {result!r}, events={events!r}')
+        self.assertEqual(events.count('finished'), 1)
+        self.assertEqual(result.status, 'cancelled' if cancel else 'succeeded', result.error)
+        if not cancel:
+            self.assertEqual((result.text, snapshots), ('Answer', ['Answer']))
+            self.assertEqual(timing.delta_verdict(timing.read_completions(log), delivered), timing.PASS)

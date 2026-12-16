@@ -1412,7 +1412,7 @@ class InboundFrames:
             control = self._controls.accept(line)
             if kind == "commands_done":
                 return control
-            if control["kind"] not in ("approval_request", "approval_resolved", "command_result"):
+            if control["kind"] not in ("approval_request", "approval_resolved", "command_result", "notice"):
                 raise _bad_frame("The core sent an unsupported run control frame.")
             self._last_sequence = self._controls._sequence
             return control

@@ -111,11 +111,13 @@ Configured deltas forward native text only. They never split a completed
 snapshot into chunks. The final result comes from the authoritative snapshot;
 ordinary configured snapshots remain usable when delta qualification fails.
 
-The fake native adapter checks hold an answer item open until the core's public
-wire delivers its delta, then release that item's completion. Both providers
-must agree with the snapshot, finish successfully within the deadline, and
-cancel separately after a delta. Python tests check public iteration, the four
-hello-bit combinations, and credit return. Configured delta events share the
+The candidate core's typed fixture runs the public Python SDK against fake native
+providers through a byte relay. Public iteration records each delta in the causal
+journal before releasing that item's completion. Both providers must agree with
+the snapshot, finish within the deadline, and cancel separately after a delta.
+Run `configured_deltas_public_python_native_barrier` in the core test suite;
+`AGENT_SUBPROCESS_TEST_PYTHON` can select the Python interpreter. Python tests
+also check the four hello-bit combinations and credit return. Configured delta events share the
 bounded event-credit lane with approvals. The consumer returns credit when it
 iterates them. A full lane fails closed rather than inventing or merging text.
 
