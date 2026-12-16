@@ -5,18 +5,13 @@
 mod common;
 
 use common::{
-    Core, Launch, Line, TempDir, confined_env, eventually, fake_override, hooks, lock_held,
-    observations, run_id,
+    Core, Launch, Line, TempDir, claim_directory, confined_env, eventually, fake_override, hooks,
+    lock_held, observations, run_id,
 };
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-#[cfg(target_os = "linux")]
-const CLAIM_ROOT: &str = ".agent-subprocess";
-#[cfg(not(target_os = "linux"))]
-const CLAIM_ROOT: &str = "agent-subprocess";
 
 const ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -134,7 +129,7 @@ impl Fixture {
     }
 
     fn claim_file(&self) -> PathBuf {
-        claim_in(&self.0.path.join(CLAIM_ROOT).join("claims"))
+        claim_in(&claim_directory(&self.0.path))
     }
 }
 
@@ -390,10 +385,14 @@ fn unsafe_namespace_entries_refuse_before_taking_a_claim() {
     for unsafe_entry in ["ancestor", "redirected", "file"] {
         let fixture = Fixture::new();
         fixture.dir("default-home/.claude");
-        let parent = fixture.0.path.join(CLAIM_ROOT);
+        let claims = claim_directory(&fixture.0.path);
+        let parent = claims.parent().unwrap();
         match unsafe_entry {
-            "ancestor" => permit_other_writers(&fixture.dir(CLAIM_ROOT)),
-            "redirected" => fake_cli::executable::link_directory(&parent, &fixture.dir("target")),
+            "ancestor" => {
+                fs::create_dir(parent).unwrap();
+                permit_other_writers(parent);
+            }
+            "redirected" => fake_cli::executable::link_directory(parent, &fixture.dir("target")),
             _ => {
                 let setup = fixture.run("setup", false, &[]);
                 assert_eq!(finish(&setup)["result"]["status"], "succeeded");
@@ -407,7 +406,7 @@ fn unsafe_namespace_entries_refuse_before_taking_a_claim() {
             "{unsafe_entry}"
         );
         if unsafe_entry != "file" {
-            assert!(!parent.join("claims").exists());
+            assert!(!claims.exists());
         }
     }
 }
@@ -418,7 +417,7 @@ fn a_missing_store_never_creates_a_claim_or_store() {
     let run = fixture.run("missing", false, &[]);
     assert_eq!(finish(&run)["result"]["error"]["code"], "session_not_found");
     assert!(!fixture.0.path.join("default-home/.claude").exists());
-    assert!(!fixture.0.path.join(CLAIM_ROOT).exists());
+    assert!(!claim_directory(&fixture.0.path).parent().unwrap().exists());
 }
 
 // A subprocess keeps umask changes out of the parallel test runner.
@@ -451,9 +450,10 @@ fn linux_production_layout_resumes_with_shared_legacy_state() {
         assert!(eventually(PATIENCE, || lock_held(
             &fixture.dir("winner").join("provider.lock")
         )));
-        let claim = claim_in(&home.join(CLAIM_ROOT).join("claims"));
-        for path in [home.join(CLAIM_ROOT), home.join(CLAIM_ROOT).join("claims")] {
-            assert_eq!(mode(&path), 0o700);
+        let claims = claim_directory(&home);
+        let claim = claim_in(&claims);
+        for path in [claims.parent().unwrap(), claims.as_path()] {
+            assert_eq!(mode(path), 0o700);
         }
         assert_eq!(mode(&claim), 0o600);
         env.extend([
@@ -493,10 +493,10 @@ fn linux_production_layout_resumes_with_shared_legacy_state() {
             assert_eq!(mode(path), 0o775);
         }
         assert_eq!(mode(&home), 0o755);
-        assert!(!state.join("agent-subprocess").exists());
-        assert!(!alternate.join(CLAIM_ROOT).exists());
+        assert!(state.read_dir().unwrap().next().is_none());
+        assert!(!claim_directory(&alternate).parent().unwrap().exists());
         assert!(
-            !fixture.0.path.join(CLAIM_ROOT).exists(),
+            !claim_directory(&fixture.0.path).exists(),
             "confinement bypassed production layout"
         );
     }
@@ -533,14 +533,10 @@ fn production_layout_child(test_name: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn production_fixture() -> Fixture {
-    use std::os::unix::fs::DirBuilderExt;
     assert!(std::env::var_os("HOME").is_none());
-    let temporary = TempDir::new("production-claim");
     // Shared temporary directories and checkouts need not have safe ancestry.
     let home = agent_subprocess_core::platform::home_directory().unwrap();
-    let path = home.join(temporary.path.file_name().unwrap());
-    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-    let fixture = Fixture(TempDir { path });
+    let fixture = Fixture(TempDir::new_in(&home, "production-claim"));
     chmod(&fixture.0.path, 0o700);
     chmod(&fixture.dir("account"), 0o755);
     assert!(!fixture.0.path.starts_with(std::env::current_dir().unwrap()));
@@ -605,7 +601,8 @@ fn linux_production_layout_refuses_unsafe_entries_before_launch() {
         let fixture = production_fixture();
         fixture.dir("default-home/.claude");
         let home = fixture.dir("account");
-        let root = home.join(CLAIM_ROOT);
+        let claims = claim_directory(&home);
+        let root = claims.parent().unwrap();
         let env = [(
             hooks::CLAIM_ACCOUNT_HOME,
             home.to_string_lossy().into_owned(),
@@ -617,17 +614,15 @@ fn linux_production_layout_refuses_unsafe_entries_before_launch() {
                 fs::remove_dir(&home).unwrap();
                 fake_cli::executable::link_directory(&home, &fixture.dir("target"));
             }
-            "private-symlink" => {
-                fake_cli::executable::link_directory(&root, &fixture.dir("target"))
-            }
+            "private-symlink" => fake_cli::executable::link_directory(root, &fixture.dir("target")),
             _ => {
                 assert_eq!(
                     finish(&fixture.run("setup", false, &env))["result"]["status"],
                     "succeeded"
                 );
-                let file = claim_in(&root.join("claims"));
+                let file = claim_in(&claims);
                 match entry {
-                    "directory-mode" => chmod(&root, 0o750),
+                    "directory-mode" => chmod(root, 0o750),
                     "file-mode" => chmod(&file, 0o640),
                     _ => {
                         fs::remove_file(&file).unwrap();

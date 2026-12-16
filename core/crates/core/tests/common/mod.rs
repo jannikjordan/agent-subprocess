@@ -83,6 +83,16 @@ pub fn canonical(path: &Path) -> PathBuf {
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
+/// Claim directory under the selected namespace base, including confinement.
+pub fn claim_directory(base: &Path) -> PathBuf {
+    let private = if cfg!(target_os = "linux") {
+        ".agent-subprocess"
+    } else {
+        "agent-subprocess"
+    };
+    base.join(private).join("claims")
+}
+
 /// A fresh private directory, removed on drop.
 pub struct TempDir {
     pub path: PathBuf,
@@ -90,13 +100,18 @@ pub struct TempDir {
 
 impl TempDir {
     pub fn new(label: &str) -> Self {
+        Self::new_in(&std::env::temp_dir(), label)
+    }
+
+    /// Create a private temporary directory under a caller-selected safe base.
+    pub fn new_in(base: &Path, label: &str) -> Self {
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let path = base.join(format!(
             "core-test-{label}-{}-{serial}-{nanos:x}",
             std::process::id()
         ));
@@ -105,10 +120,26 @@ impl TempDir {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&path).expect("create test directory");
-        Self {
-            path: canonical(&path),
-        }
+        // Own cleanup before canonicalization or any later setup can panic.
+        let mut directory = Self { path };
+        directory.path = canonical(&directory.path);
+        directory
     }
+}
+
+#[test]
+fn temporary_directory_is_removed_when_setup_panics() {
+    let parent = TempDir::new("panic-parent");
+    let mut created = PathBuf::new();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let directory = TempDir::new_in(&parent.path, "panic-child");
+        created = directory.path.clone();
+        fs::write(directory.path.join("partial-setup"), []).unwrap();
+        panic!("synthetic setup failure");
+    }));
+    assert!(failure.is_err());
+    assert!(!created.as_os_str().is_empty());
+    assert!(!created.exists());
 }
 
 impl Drop for TempDir {
