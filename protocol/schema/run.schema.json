@@ -4,6 +4,13 @@
   "title": "run",
   "description": "SDK to core. Starts one provider run. The core validates the values and answers invalid settings with a failed result.",
   "$comment": "x-run-mode-rules is the one ordered table of run-mode exclusions. Each SDK and the core evaluate it before any CLI launch; scripts/gen_protocol_tables.py generates their copies. Every matching rule contributes its reason in table order, a fallback rule only when no earlier rule matched. Per feature, label names it in a list, subject names it as the singular subject of a reason that names one feature, and keep and omit spell its remedy clauses. A future alternative names a build for a profile outside the current vocabulary; it never enables a route. Static eligibility per route comes from protocol/run-evidence.json.",
+  "x-approval-policy": {
+    "values": ["auto_approve", "auto_deny"],
+    "modes": ["ask", "accept_edits", "plan"],
+    "invalid": "Invalid approval_policy. Expected auto_approve or auto_deny.",
+    "elevated": "Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.",
+    "unavailable": "Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply()."
+  },
   "x-run-mode-rules": {
     "labels": {
       "provider": {"claude": "Claude", "codex": "Codex"},
@@ -62,6 +69,8 @@
     "deadline_seconds"
   ],
   "properties": {
+    "approval_policy": {"type": "string", "enum": ["auto_approve", "auto_deny"]},
+    "approval_timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
     "type": {
       "const": "run"
     },

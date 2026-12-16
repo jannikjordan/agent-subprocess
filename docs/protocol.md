@@ -1465,3 +1465,10 @@ deadline (also with partial answer text), a cancel while the request is
 only partly written to a core that does not read, and a core `truncated`
 flag merged with the SDK's queue overflow, and the overflow alone, each
 giving 128 live events and one `stream_truncated`.
+
+Policy vocabulary uses the independent `approval_policy` hello feature. SDKs
+omit an unset policy and require this bit before sending an explicit policy in
+either operation. A missing bit gives `core_error` without a request write.
+The bit grants no route eligibility. Qualified policy evidence is keyed by
+operation, provider, OS, mode, retention and policy value in
+`protocol/run-evidence.json`; no policy cells are currently enabled.

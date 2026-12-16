@@ -28,6 +28,7 @@ pub const FEATURES: &[&str] = &[
     crate::evidence::OUTPUT_SCHEMA,
     crate::evidence::REPORTS,
     crate::evidence::ANSWER_DELTAS,
+    "approval_policy",
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]
@@ -194,6 +195,25 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     {
         return Some(invalid("answer_deltas"));
     }
+    if let Some(policy) = frame.get("approval_policy") {
+        return crate::session::approval::check_policy(Some(policy), "run", "", "ask", "ephemeral")
+            .err();
+    }
+    if let Some(timeout) = frame.get("approval_timeout_seconds") {
+        return Some(
+            if !timeout.as_f64().is_some_and(|x| x.is_finite() && x > 0.0) {
+                Failure::new(
+                    "invalid_request",
+                    "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero.",
+                )
+            } else {
+                Failure::new(
+                    "unsupported_setting",
+                    "Run approval bounds require a configured manual route. Omit approval_timeout_seconds.",
+                )
+            },
+        );
+    }
     if frame.contains_key("resume_session_id") && persistent(frame) == Ok(false) {
         return Some(crate::run_rules::validation_failure("retention_pair"));
     }
@@ -204,7 +224,9 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
     };
-    let scoped = frame.contains_key("output_schema")
+    let scoped = frame.contains_key("approval_policy")
+        || frame.contains_key("approval_timeout_seconds")
+        || frame.contains_key("output_schema")
         || frame.contains_key("reports")
         || frame
             .get("answer_deltas")
@@ -501,6 +523,7 @@ const OPEN_SESSION: &[Field] = &[
     plain("turn_deadline_seconds"),
     plain("idle_close_seconds"),
     plain("approval_timeout_seconds"),
+    consent("approval_policy"),
     plain("executable"),
     plain("env_passthrough"),
     consent("trust_workspace"),
@@ -589,6 +612,8 @@ const RUN: &[Field] = &[
     raw_payload("output_schema"),
     raw_payload("reports"),
     payload("answer_deltas"),
+    payload("approval_policy"),
+    payload("approval_timeout_seconds"),
 ];
 /// Reject duplicate recognized keys before decoding can discard an earlier failure.
 fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
@@ -610,7 +635,9 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
     Inbound::InvalidRun {
         run_id,
         provider,
-        scoped: presence.contains_key("output_schema")
+        scoped: presence.contains_key("approval_policy")
+            || presence.contains_key("approval_timeout_seconds")
+            || presence.contains_key("output_schema")
             || presence.contains_key("reports")
             || presence.contains_key("answer_deltas"),
     }

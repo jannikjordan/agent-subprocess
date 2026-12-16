@@ -1,0 +1,330 @@
+"""Policy selection, automatic scope and reader-independent receipt controls."""
+
+import asyncio
+import dataclasses
+import json
+import pickle
+import tempfile
+from pathlib import Path, PureWindowsPath
+import unittest
+from unittest.mock import patch
+
+from agent_subprocess import Prompt, RunRequest, RunSettingError, SessionRequest
+from agent_subprocess import _approval_policy as policy, _protocol_tables as tables, _run_rules
+from agent_subprocess._session_api import AssistantSession
+from agent_subprocess._session_events import SessionError
+from agent_subprocess._session_api import _CLOSING
+from agent_subprocess._session_wire import SessionFrames, encode_open_session
+from agent_subprocess._wire import WireError
+from test_session_conformance import _BUDGET
+
+
+def card(kind="command", **overrides):
+    data = dict(request_id="a1", kind=kind, preview_complete=True,
+                decisions=["accept", "decline"], action={"command": "echo test", "cwd": str(Path(tempfile.gettempdir()).resolve())})
+    if kind == "tool":
+        data.update(decisions=["allow", "deny"], action={"tool": "Read", "input": {"path": "a"}, "paths": ["a"]})
+    elif kind == "file_change":
+        data["action"] = {"changes": [{"path": "a", "kind": "update", "diff": "patch"}], "grant_root": None}
+    data.update(overrides)
+    return data
+
+
+class PolicyTest(unittest.TestCase):
+    def test_complete_single_actions_and_closed_scope(self):
+        for kind, positive in (("command", "accept"), ("file_change", "accept"), ("tool", "allow")):
+            data = card(kind)
+            self.assertEqual(policy.decision("auto_approve", data), positive)
+            self.assertEqual(policy.decision("auto_deny", data), data["decisions"][-1])
+            for field, value in (("network", {}), ("permissions", {}), ("rule", {}), ("grant_root", str(Path(tempfile.gettempdir()).resolve())), ("unknown", True)):
+                changed = {**data, "action": {**data["action"], field: value}}
+                self.assertEqual(policy.decision("auto_approve", changed), data["decisions"][-1])
+            for changed in ({**data, "preview_complete": False}, {**data, "truncated": True},
+                            {**data, "decisions": [positive]}):
+                self.assertNotEqual(policy.decision("auto_approve", changed), positive)
+        self.assertIsNone(policy.eligible(card(action={"command": "x", "cwd": "relative"})))
+        self.assertIsNone(policy.eligible(card("file_change", action={"changes": [{}]})))
+        self.assertEqual(policy.decision("auto_deny", card(decisions=["cancel"])), "cancel")
+        self.assertIsNone(policy.decision("auto_deny", card(decisions=["accept"])))
+
+    def test_windows_command_paths_require_a_drive_or_unc_root(self):
+        with patch.object(policy, "Path", PureWindowsPath):
+            for cwd, absolute in ((r"C:\Temp", True), (r"\\server\share\Temp", True),
+                                  (r"C:Temp", False), (r"\Temp", False),
+                                  ("/tmp", False), ("relative", False)):
+                with self.subTest(cwd=cwd):
+                    data = card(action={"command": "echo test", "cwd": cwd})
+                    self.assertEqual(policy.decision("auto_approve", data), "accept" if absolute else "decline")
+                    self.assertEqual(policy.decision("auto_deny", data), "decline")
+
+    def test_disabled_cells_and_invalid_policy_before_transport(self):
+        for provider in ("codex", "claude"):
+            for mode in tables.APPROVAL_MODES:
+                for retention in ("ephemeral", "persistent"):
+                    for choice in ("auto_approve", "auto_deny"):
+                        request = SessionRequest(provider, ".", workspace_trusted=True, approval_mode=mode,
+                                                 session=retention, approval_policy=choice)
+                        with patch("agent_subprocess._session_api.CoreTransport") as transport:
+                            with self.assertRaises(SessionError) as caught:
+                                AssistantSession(None, request, None)
+                            self.assertEqual(caught.exception.code, "unsupported_setting")
+                            transport.assert_not_called()
+                        with self.assertRaises(WireError):
+                            encode_open_session("s", request)
+                        with self.assertRaises(RunSettingError):
+                            _run_rules.preflight(RunRequest(provider, ".", Prompt.text("test"), approval_policy=choice))
+        for value in (False, "allow", [], 4):
+            failed = policy.check(value, operation="interactive", provider="codex", mode="ask", retention="persistent")
+            self.assertEqual(failed, ("invalid_request", tables.APPROVAL_POLICY["invalid"]))
+
+    def test_run_discovery_matches_preflight_policy_precedence(self):
+        from agent_subprocess import ProviderInfo
+        for provider in ("claude", "codex"):
+            for profile in ("prompt_only", "workspace_read", "user_cli"):
+                for retention in ("ephemeral", "persistent", "resume"):
+                    for selected in ((), ("output_schema",), ("answer_deltas",)):
+                        statuses = ProviderInfo(provider).feature_status(operation="run", permissions=profile,
+                            session="persistent" if retention == "resume" else retention,
+                            resume=retention == "resume", selected=selected)
+                        for status in (x for x in statuses if x.name in ("auto_approve", "auto_deny")):
+                            request = RunRequest(provider, ".", Prompt.text("test"), permissions=profile,
+                                session="persistent" if retention == "resume" else retention,
+                                resume_session_id="00000000-0000-0000-0000-000000000001" if retention == "resume" else None,
+                                approval_policy=status.name, output_schema={} if "output_schema" in selected else None,
+                                answer_deltas="answer_deltas" in selected)
+                            with self.assertRaises(RunSettingError) as caught:
+                                _run_rules.preflight(request)
+                            self.assertEqual((status.code, status.message), (caught.exception.code, caught.exception.message))
+
+    def test_run_bound_rejects_nonfinite_boolean_and_oversized_values(self):
+        for value in (False, 0, -1, float("nan"), float("inf"), 10 ** 400):
+            with self.assertRaises(RunSettingError) as caught:
+                _run_rules.preflight(RunRequest("codex", ".", Prompt.text("test"), approval_timeout_seconds=value))
+            self.assertEqual(caught.exception.code, "invalid_request")
+
+    def test_discovery_uses_the_same_unqualified_cells(self):
+        from agent_subprocess import ProviderInfo
+        for provider in ("codex", "claude"):
+            info = ProviderInfo(provider)
+            for mode in tables.APPROVAL_MODES:
+                checks = info.feature_status(operation="interactive", approval_mode=mode)
+                for status in (x for x in checks if x.name in ("auto_approve", "auto_deny")):
+                    expected = policy.check(status.name, operation="interactive", provider=provider,
+                                            mode=mode, retention="persistent")
+                    self.assertFalse(status.available)
+                    self.assertEqual((status.code, status.message), expected)
+            self.assertTrue(all(not x.available for x in info.feature_status(operation="run")
+                                if x.name in ("auto_approve", "auto_deny")))
+
+    def test_omission_pickle_and_negotiation(self):
+        request = SessionRequest("codex", ".", workspace_trusted=True)
+        self.assertNotIn("approval_policy", json.loads(encode_open_session("s", request)))
+        self.assertIsNone(pickle.loads(pickle.dumps(request)).approval_policy)
+        fields = dataclasses.fields(RunRequest)
+        self.assertTrue(next(x for x in fields if x.name == "approval_policy").kw_only)
+        hello = json.dumps({"type": "hello", "protocol": 1, "core_version": "0.6.0", "features": ["interactive"]}).encode()
+        with self.assertRaises(WireError) as caught:
+            SessionFrames("s", "codex", policy=True).accept(hello)
+        self.assertEqual(caught.exception.code, "core_error")
+        from agent_subprocess._wire import InboundFrames, prepare_run
+        frame, options = prepare_run("r", RunRequest("codex", ".", Prompt.text("test"), approval_policy="auto_deny"), None)
+        self.assertEqual(json.loads(frame)["approval_policy"], "auto_deny")
+        self.assertEqual(options, frozenset({"approval_policy"}))
+        with self.assertRaises(WireError) as caught:
+            InboundFrames("r", "codex", options).accept(hello)
+        self.assertEqual(caught.exception.code, "core_error")
+
+
+class ScriptedTransport:
+    """Echo command receipts immediately or when the fixture releases them."""
+
+    session_cancelled = False
+
+    def __init__(self, core, operation, sink, **callbacks):
+        self.sink = callbacks["session_sink"]
+        self.frames = []
+        self.ready = asyncio.Event()
+        self.delay = False
+        self.reject = False
+        self.sequence = 0
+
+    def flow_changed(self):
+        pass
+
+    async def session_writable(self):
+        return True
+
+    def write_frame(self, frame):
+        self.frames.append(json.loads(frame))
+        self.ready.set()
+        if not self.delay:
+            asyncio.create_task(self.receipt(self.frames[-1]))
+
+    async def receipt(self, frame):
+        self.sequence += 1
+        data = dict(command_id=frame["command_id"], outcome="rejected" if self.reject else "accepted",
+                    error={"code": "invalid_request", "message": "Rejected."} if self.reject else None)
+        await self.sink(dict(type="session_event", session_ref="s", provider="codex", sequence=self.sequence,
+                             turn_id=None, kind="command_result", data=data), 100)
+
+    def session_progress(self):
+        pass
+
+    async def session_offer(self, offer):
+        if not offer():
+            raise AssertionError("Policy reader blocked on public consumption")
+
+    def cancel(self):
+        self.session_cancelled = True
+
+
+class PolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
+    async def test_no_iterator_full_queue_and_receipts(self):
+        for provider in ("codex", "claude"):
+            for mode in ("ask", "accept_edits", "plan"):
+                for choice in ("auto_approve", "auto_deny"):
+                    for delayed in (False, True):
+                        with self.subTest(provider=provider, mode=mode, choice=choice, delayed=delayed):
+                            row = ("interactive", provider, _run_rules.host_os(), mode, "persistent", choice)
+                            with patch.object(tables, "POLICY_EVIDENCE", (row,)), patch(
+                                "agent_subprocess._session_api.CoreTransport", ScriptedTransport
+                            ):
+                                session = AssistantSession(None, SessionRequest(provider, ".", workspace_trusted=True,
+                                                           approval_mode=mode, approval_policy=choice), None)
+                            transport = session._transport
+                            transport.delay = delayed
+                            async with asyncio.timeout(_BUDGET):
+                                for sequence in range(tables.SESSION_QUEUE_FRAMES + 1):
+                                    await session._on_frame(dict(type="session_event", session_ref="s", provider=provider,
+                                        sequence=sequence + 1, turn_id="t1", kind="answer_delta", data={"text": "x"}), 100)
+                                data = card("tool" if provider == "claude" else "command")
+                                await session._on_frame(dict(type="session_event", session_ref="s", provider=provider,
+                                    sequence=300, turn_id="t1", kind="approval_request", data=data), 100)
+                                await transport.ready.wait()
+                                if delayed:
+                                    await transport.receipt(transport.frames[0])
+                                await asyncio.gather(*session._policy_tasks)
+                                self.assertEqual(len(transport.frames), 1)
+                                self.assertEqual(transport.frames[0]["decision"], policy.decision(choice, data))
+                                self.assertFalse(session._receipts)
+                                self.assertFalse(transport.session_cancelled)
+                                with self.assertRaises(SessionError):
+                                    await session.reply("a1", "accept")
+                                session._fail_pending(_CLOSING)
+
+    async def test_rejected_receipt_interrupts_and_loss_settles_without_iterator(self):
+        for choice in ("auto_approve", "auto_deny"):
+            row = ("interactive", "codex", _run_rules.host_os(), "ask", "persistent", choice)
+            with patch.object(tables, "POLICY_EVIDENCE", (row,)), patch(
+                "agent_subprocess._session_api.CoreTransport", ScriptedTransport
+            ):
+                session = AssistantSession(None, SessionRequest("codex", ".", workspace_trusted=True,
+                                           approval_policy=choice), None)
+            transport = session._transport
+            transport.reject = True
+            async with asyncio.timeout(_BUDGET):
+                await session._on_frame(dict(type="session_event", session_ref="s", provider="codex",
+                    sequence=1, turn_id="t1", kind="approval_request", data=card()), 100)
+                await transport.ready.wait()
+                await asyncio.gather(*session._policy_tasks)
+                self.assertEqual([x["type"] for x in transport.frames], ["approval_reply", "interrupt"])
+                self.assertTrue(transport.session_cancelled)
+                self.assertFalse(session._receipts)
+            session._fail_pending(_CLOSING)
+
+    async def test_public_entry_refuses_policy_before_core_allocation(self):
+        from agent_subprocess import Client
+        for choice in ("auto_approve", "auto_deny"):
+            with patch("agent_subprocess._core.CoreTransport.__init__", side_effect=AssertionError("allocated")):
+                with self.assertRaises(RunSettingError):
+                    await Client().run(RunRequest("codex", ".", Prompt.text("test"), approval_policy=choice))
+                with self.assertRaises(SessionError):
+                    await Client().open_session(SessionRequest("codex", ".", workspace_trusted=True,
+                                                               approval_policy=choice))
+
+    async def test_multiple_policy_cards_settle_or_lose_receipts_without_reader(self):
+        from agent_subprocess._session_events import SessionFailure
+        for choice in ("auto_approve", "auto_deny"):
+            for lost in (False, True):
+                row = ("interactive", "codex", _run_rules.host_os(), "ask", "persistent", choice)
+                with patch.object(tables, "POLICY_EVIDENCE", (row,)), patch(
+                    "agent_subprocess._session_api.CoreTransport", ScriptedTransport
+                ):
+                    session = AssistantSession(None, SessionRequest("codex", ".", workspace_trusted=True,
+                                               approval_policy=choice), None)
+                transport = session._transport
+                transport.delay = True
+                async with asyncio.timeout(_BUDGET):
+                    for number in range(4):
+                        await session._on_frame(dict(type="session_event", session_ref="s", provider="codex",
+                            sequence=number + 1, turn_id="t1", kind="approval_request",
+                            data=card(request_id=f"a{number}")), 100)
+                    await transport.ready.wait()
+                    tasks = tuple(session._policy_tasks)
+                    self.assertEqual(len(transport.frames), 4)
+                    if lost:
+                        session._fail_pending(SessionFailure("core_error", "Synthetic EOF."))
+                    else:
+                        for frame in transport.frames:
+                            await transport.receipt(frame)
+                    await asyncio.gather(*tasks, return_exceptions=lost)
+                    self.assertFalse(session._receipts)
+                    self.assertEqual(len({x["command_id"] for x in transport.frames}), 4)
+                session._fail_pending(_CLOSING)
+
+class PolicyCoreQueueTest(unittest.IsolatedAsyncioTestCase):
+    async def test_real_core_policy_with_paused_reader_and_exhausted_reserve(self):
+        import os
+        from functools import partial
+        from agent_subprocess._core import CoreTransport
+        from test_session_conformance import CloseWithoutConsumerTest
+        from _binaries import debug_core
+        from _session_cases import ADAPTER_HOOK, adapter_handoff
+        from _scenarios import wait_for_path
+        from agent_subprocess import Client, _session_api
+        from agent_subprocess._session_queue import SessionQueue
+        for choice in ("auto_approve", "auto_deny"):
+            for overflow in (False, True):
+                owner = CloseWithoutConsumerTest()
+                case, root, workspace, executable, environment = owner.fixture()
+                self.addAsyncCleanup(owner.remove_fixture, root)
+                environment.update(AGENT_SUBPROCESS_CORE_PATH=str(debug_core()),
+                                   AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI=executable[0])
+                adapter = case["adapter"]
+                adapter["turns"] = [[{"approval": card("tool", decisions=["deny"]), "as": "pending"},
+                    {"await_reply": "pending"}, {"touch": "replied"},
+                    {"snapshots": {"count": 30 if overflow else 4, "text_bytes": 1024}},
+                    {"touch": "filled"}, {"await_interrupt_request": {}},
+                    {"touch": "interrupt-observed"}, {"stop_reading": {}}]]
+                adapter["turns"][0][0]["approval"].pop("request_id")
+                environment[ADAPTER_HOOK] = adapter_handoff(root, adapter)
+                row = ("interactive", "codex", _run_rules.host_os(), "ask", "persistent", choice)
+                class Queue(SessionQueue):
+                    def __init__(self, ref, provider):
+                        super().__init__(ref, provider, frames=3, reserve_bytes=4096 if overflow else 65536)
+                session = None
+                try:
+                    with patch.dict(os.environ, environment, clear=True), patch.object(tables, "POLICY_EVIDENCE", (row,)), patch.object(_session_api, "SessionQueue", Queue), patch.object(_session_api, "CoreTransport", partial(CoreTransport, watchdog_seconds=_BUDGET / 4 if overflow else _BUDGET)):
+                        async with asyncio.timeout(_BUDGET):
+                            session = await Client(executables={"codex": executable}).open_session(
+                                SessionRequest("codex", workspace, workspace_trusted=True, approval_policy=choice))
+                            await session.send("Synthetic task.")
+                            self.assertTrue(await wait_for_path(root / "replied", _BUDGET))
+                            if overflow:
+                                await session._transport.closed()
+                            else:
+                                self.assertTrue(await wait_for_path(root / "filled", _BUDGET))
+                                await session.close()
+                            events = [event async for event in session.events()]
+                            self.assertEqual(sum(event.kind == "approval_resolved" for event in events), 1)
+                            receipts = [event for event in events if event.kind == "command_result"]
+                            self.assertGreaterEqual(len(receipts), 2)
+                            observed = json.loads((root / "adapter-observed.json").read_text())
+                            self.assertEqual([x["decision"] for x in observed["replies"]], ["deny"])
+                            self.assertFalse(session._receipts)
+                            self.assertEqual(events[-1].result.status, "failed" if overflow else "closed")
+                finally:
+                    (root / "release-provider").touch()
+                    if session is not None:
+                        session._transport.cancel()
+                        await asyncio.wait_for(session._transport.closed(), _BUDGET)

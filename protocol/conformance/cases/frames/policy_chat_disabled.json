@@ -1,0 +1,43 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An unqualified policy cell fails before any provider launch.",
+  "requires": [
+    "approval_policy"
+  ],
+  "operation": "frames",
+  "request": {
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "codex",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask",
+        "approval_policy": "auto_approve"
+      }
+    ]
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.177.4"
+    }
+  },
+  "expect": {
+    "finished": {
+      "type": "finished",
+      "session": {
+        "status": "failed",
+        "error": {
+          "code": "unsupported_setting"
+        }
+      }
+    },
+    "observed": {
+      "codex": {
+        "invocations": []
+      }
+    }
+  }
+}

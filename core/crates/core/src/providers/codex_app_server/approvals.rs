@@ -124,6 +124,10 @@ impl Kind {
             ),
         };
         json!({
+            "_automatic_scope": (self != Self::File || params.get("grantRoot") == Some(&Value::Null))
+                && params.get("environmentId").is_some_and(|v| v == "local")
+                && ["networkApprovalContext", "additionalPermissions", "grantRoot", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments"].iter().all(|key| params[*key].is_null())
+                && params["availableDecisions"].as_array().is_none_or(|choices| choices.iter().all(Value::is_string)),
             "kind":kind,"action":action,"decisions":decisions,
             "preview_complete":local && complete,
             "truncated":(self == Self::File && patch == Some(&Value::Null))
@@ -244,6 +248,7 @@ fn members(value: &Value, mut valid: impl FnMut(&str, &Value) -> bool) -> bool {
 fn file_request_is_complete(params: &Value) -> bool {
     members(params, |key, value| match key {
         "threadId" | "turnId" | "itemId" => nonempty(value),
+        "environmentId" => value == "local",
         "startedAtMs" => value.is_i64(),
         "reason" => nullable_string(value),
         "grantRoot" => {
@@ -477,4 +482,69 @@ impl Patches {
         }
         self.0.push_back((item.to_owned(), patch));
     }
+}
+
+#[test]
+fn policy_inspects_native_scope_before_projection() {
+    let base = json!({"environmentId":"local", "threadId":"t", "turnId":"u", "itemId":"i", "command":"echo test", "cwd":std::env::temp_dir(), "availableDecisions":["accept","decline"]});
+    for (field, value) in [
+        (
+            "networkApprovalContext",
+            json!({"host":"example.invalid","protocol":"https"}),
+        ),
+        ("additionalPermissions", json!({"network":{}})),
+        ("proposedExecpolicyAmendment", json!(["echo"])),
+        (
+            "proposedNetworkPolicyAmendments",
+            json!([{"host":"example.invalid","action":"allow"}]),
+        ),
+        (
+            "availableDecisions",
+            json!(["accept", "decline", {"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo"]}}]),
+        ),
+        ("unknown", json!(true)),
+    ] {
+        let mut params = base.clone();
+        params[field] = value;
+        let mut request = approval::Request {
+            key: approval::Key {
+                instance: 1,
+                generation: 1,
+                turn: 1,
+                request: "r".into(),
+                item: None,
+            },
+            preview: Kind::Command.preview(&params, None, true),
+            credit: None,
+        };
+        request.restrict_policy("auto_approve");
+        request.normalize().unwrap();
+        assert!(
+            !request.preview["decisions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("accept")),
+            "{field}"
+        );
+    }
+    let patch = json!([{"path":"a","kind":"update","diff":"patch"}]);
+    for root in [None, Some(Value::Null), Some(json!("/tmp"))] {
+        let mut params = json!({"environmentId":"local"});
+        if let Some(root) = &root {
+            params["grantRoot"] = root.clone();
+        }
+        let preview = Kind::File.preview(&params, Some(&patch), true);
+        assert_eq!(
+            approval::policy_decision("auto_approve", &preview),
+            Some(if root == Some(Value::Null) {
+                "accept"
+            } else {
+                "decline"
+            })
+        );
+    }
+    assert_eq!(
+        approval::policy_decision("auto_approve", &Kind::Command.preview(&base, None, true)),
+        Some("accept")
+    );
 }

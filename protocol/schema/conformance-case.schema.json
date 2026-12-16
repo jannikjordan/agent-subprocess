@@ -1224,12 +1224,14 @@
     },
     "feature": {
       "enum": [
-        "output_schema",
         "session",
+        "interactive",
+        "interactive_permission_modes",
+        "interactive_ephemeral",
+        "output_schema",
         "reports",
         "answer_deltas",
-        "interactive",
-        "interactive_ephemeral",
+        "approval_policy",
         "x_test_interactive",
         "x_test_interactive_control"
       ],

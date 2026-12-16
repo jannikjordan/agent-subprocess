@@ -9,7 +9,10 @@
 mod table;
 
 use crate::failure::Failure;
-pub(crate) use table::{EVIDENCE, PERSISTENT_SESSION_COMMANDS};
+pub(crate) use table::{
+    EVIDENCE, PERSISTENT_SESSION_COMMANDS, POLICY_ELEVATED, POLICY_EVIDENCE, POLICY_INVALID,
+    POLICY_MODES, POLICY_UNAVAILABLE, POLICY_VALUES,
+};
 
 /// (feature, provider, os, permissions, retention) of one verified route.
 pub(crate) type Route = (

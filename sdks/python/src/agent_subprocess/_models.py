@@ -165,6 +165,8 @@ class RunRequest(_ModelSelection, _RunInput):
     output_schema: Mapping[str, object] | None = field(default=None, repr=False)
     reports: ReportSpec | None = field(default=None, repr=False)
     answer_deltas: bool = False
+    approval_policy: Literal["auto_approve", "auto_deny"] | None = field(default=None, kw_only=True)
+    approval_timeout_seconds: float | None = field(default=None, kw_only=True)
 
     __setstate__ = _restore_slots
 
@@ -186,6 +188,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     trust_workspace: bool | None = None
     acknowledge_unrestricted: bool = False
     session: SessionMode = "persistent"
+    approval_policy: Literal["auto_approve", "auto_deny"] | None = None
 
     __setstate__ = _restore_slots
 
