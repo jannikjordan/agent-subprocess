@@ -952,53 +952,63 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
-    async fn duplicated_external_writer_keeps_the_idle_cutoff() {
+    async fn duplicated_external_writer_waits_for_eof_or_deadline() {
         use crate::process::{
-            GRACE, ObservedRead, ReadProgress, Reply, drain_until_idle, read_records, stop_channel,
+            GRACE, ObservedRead, Output, ReadProgress, Reply, drain_until_idle, read_records,
+            stop_channel,
         };
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
         use tokio::time::Instant;
-        let (reader, writer, _) = super::pipe_for_test(false).unwrap();
-        // File::try_clone duplicates the native handle in this unrelated process.
-        let external_writer = writer.try_clone().unwrap();
-        drop(writer);
-        let progress = ReadProgress::new();
-        progress
-            .draining
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        progress.observed(1, false, true);
-        let (_handle, stop) = stop_channel();
-        let deadline = Instant::now() + std::time::Duration::from_secs(30);
-        let mut records = |_: &[u8]| Ok(Reply::Nothing);
-        let read = read_records(
-            Some(ObservedRead {
-                inner: reader,
-                progress: &progress,
-                index: 0,
-            }),
-            &mut records,
-            None,
-            true,
-            deadline,
-            Some(&progress),
-        );
-        tokio::pin!(read);
-        for _ in 0..2 {
-            progress.mark();
-            assert_eq!(
-                drain_until_idle(read.as_mut(), &progress, GRACE, &stop, deadline)
-                    .await
-                    .unwrap(),
-                None
+
+        for release in [false, true] {
+            let (reader, writer, _) = super::pipe_for_test(false).unwrap();
+            // File::try_clone duplicates the native handle in this unrelated process.
+            let mut external_writer = Some(writer.try_clone().unwrap());
+            drop(writer);
+            let progress = ReadProgress::new();
+            progress
+                .draining
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            progress.observed(1, false, true);
+            let (_handle, stop) = stop_channel();
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            let mut records = |_: &[u8]| Ok(Reply::Nothing);
+            let read = read_records(
+                Some(ObservedRead {
+                    inner: reader,
+                    progress: &progress,
+                    index: 0,
+                }),
+                &mut records,
+                None,
+                true,
+                deadline,
+                Some(&progress),
             );
-        }
-        assert!(Instant::now() < deadline);
-        drop(external_writer);
-        assert!(
-            !tokio::time::timeout_at(deadline, read)
+            tokio::pin!(read);
+            // Establish a pending native read while the duplicate is still held.
+            poll_fn(|cx| match read.as_mut().poll(cx) {
+                Poll::Pending => Poll::Ready(()),
+                Poll::Ready(result) => panic!("held writer unexpectedly completed: {result:?}"),
+            })
+            .await;
+            if release {
+                drop(external_writer.take());
+                assert!(Instant::now() < deadline);
+            }
+            let output = drain_until_idle(read, &progress, GRACE, &stop, deadline)
                 .await
-                .unwrap()
-                .unwrap()
-        );
+                .unwrap();
+            if release {
+                assert_eq!(output, Some(Output::Complete));
+                assert!(Instant::now() < deadline);
+            } else {
+                assert_eq!(output, Some(Output::CutOff));
+                assert!(Instant::now() >= deadline);
+            }
+            drop(external_writer);
+        }
     }
 
     use super::{Spec, command_line, descends_from, environment_block, refuses_a_descendant};
