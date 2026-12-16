@@ -35,7 +35,7 @@ pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const APPROVAL_REFUSAL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const TEXT_LIMIT: usize = 1024 * 1024;
 const REVIEW_ID_PREFIX: &str = "review:";
-const COMMAND_LIMIT: usize = 16_384;
+const COMMAND_LIMIT: usize = crate::run_rules::RECEIPT_FRAMES - 1;
 // The adapter must be able to take a full turn's refusals, interrupt and EOF.
 pub(crate) const CONTROL_QUEUE: usize = protocol::WRITER_QUEUE + 2;
 type Result<T> = std::result::Result<T, Failure>;
@@ -1179,11 +1179,13 @@ async fn settle_preparation_close(
 ) -> Result<()> {
     let mut admitted = HashSet::new();
     admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
+    writer.admit_command(&command, true);
     write_command_result(writer, id, &command, writer.close_slot().into(), None);
     for _ in 0..frames.len() {
         match frames.try_recv() {
             Ok(Inbound::Command(command, frame)) => {
                 admit_id(&mut admitted, &command, COMMAND_LIMIT)?;
+                writer.admit_command(&command, false);
                 let slot = writer
                     .command_slot()
                     .await
@@ -1242,6 +1244,7 @@ struct Session<'a> {
     pending_send: Option<(Command, String)>,
     pending_mode: Option<(Option<Command>, String)>,
     pending_title: Option<(Command, Option<String>)>,
+    pending_title_slot: Option<OwnedSemaphorePermit>,
     title_control: TitleControl,
     permission_modes: &'static [&'static str],
     mode_changes_after: Option<u64>,
@@ -1394,6 +1397,7 @@ impl<'a> Session<'a> {
             pending_send: None,
             pending_mode: None,
             pending_title: None,
+            pending_title_slot: None,
             title_control: transport.title_control,
             permission_modes: transport.permission_modes,
             mode_changes_after: None,
@@ -1463,7 +1467,20 @@ impl<'a> Session<'a> {
                 .filter(|pending| !pending.in_flight && pending.terminal.is_none())
                 .filter_map(|pending| pending.deadline)
                 .min();
+            let credit = self
+                .request
+                .approval_policy
+                .as_ref()
+                .and_then(|_| self.writer.credit_deadline());
+            let credit_poll = self
+                .request
+                .approval_policy
+                .as_ref()
+                .filter(|_| self.writer.event_credit_enabled())
+                .map(|_| Instant::now() + std::time::Duration::from_secs(1));
             let deadline = [
+                credit,
+                credit_poll,
                 self.startup,
                 self.idle,
                 turn,
@@ -1486,10 +1503,12 @@ impl<'a> Session<'a> {
                 () = stop.wait() => return Err(input_stop(stop, frames, close, &self.commands)),
                 Ok(()) = close.changed() => {
                     let id = close.borrow_and_update().clone().expect("close is set once");
-                    self.command(id, json!({"type":"close"}).as_object().unwrap().clone(), self.writer.close_slot())?;
+                    self.command(id, json!({"type":"close", "x_priority":true}).as_object().unwrap().clone(), self.writer.close_slot())?;
                 }
                 alarm = alarms.recv() => {
                     if alarm != deadline || alarm.is_none() { continue; }
+                    if deadline == credit { return Err(event_backlog()); }
+                    if deadline == credit_poll { continue; }
                     if deadline == self.startup { return Err(startup_timeout()); }
                     if deadline == interrupt || deadline == startup_reply {
                         return Err(Failure::new("provider_error", "A provider control request timed out."));
@@ -1538,18 +1557,28 @@ impl<'a> Session<'a> {
             .session_event(self.event_frame(kind, turn, data), capacity)
     }
 
-    fn result(&self, command: Command, error: Option<&Failure>) {
+    fn result(&mut self, command: Command, error: Option<&Failure>) {
         self.result_with_title(command, error, None);
     }
 
-    fn result_with_title(&self, command: Command, error: Option<&Failure>, title: Option<Value>) {
+    fn result_with_title(
+        &mut self,
+        command: Command,
+        error: Option<&Failure>,
+        title: Option<Value>,
+    ) {
         let credit = Arc::new(command.result);
         if let Some(title) = title {
+            let title_slot = self
+                .pending_title_slot
+                .take()
+                .map(Arc::new)
+                .unwrap_or_else(|| Arc::clone(&credit));
             self.emit(
                 "title",
                 None,
                 title,
-                SessionCapacity::ConfirmedTitle(Arc::clone(&credit)),
+                SessionCapacity::ConfirmedTitle(title_slot),
             );
         }
         write_command_result(self.writer, self.id, &command.id, credit, error);
@@ -1566,12 +1595,15 @@ impl<'a> Session<'a> {
         result: OwnedSemaphorePermit,
     ) -> Result<()> {
         let command = Command { id, result };
+        let priority = frame.get("x_priority").and_then(Value::as_bool) == Some(true);
         if let Err(failure) = admit_id(&mut self.commands, &command.id, COMMAND_LIMIT) {
             if failure.code == "command_limit" {
+                self.writer.admit_command(&command.id, priority);
                 self.result(command, Some(&failure));
             }
             return Err(failure);
         }
+        self.writer.admit_command(&command.id, priority);
         #[cfg(debug_assertions)]
         self.observations.send_if_modified(|state| {
             state.record(&command.id, scripted::CommandMilestone::Admitted)
@@ -1652,6 +1684,13 @@ impl<'a> Session<'a> {
                         && self.pending_mode.is_none()
                         && self.pending_title.is_none() =>
                 {
+                    if self.writer.event_credit_enabled() {
+                        let Some(slot) = self.writer.title_slot() else {
+                            self.result(command, Some(&event_backlog()));
+                            return Ok(());
+                        };
+                        self.pending_title_slot = Some(slot);
+                    }
                     self.pending_title = Some((command, Some(title.to_owned())));
                     self.idle = None;
                     return Ok(());
@@ -1786,6 +1825,7 @@ impl<'a> Session<'a> {
             let polled = self.pump(events, close, eof);
             // The first drain pump settles acknowledgements already published under the gate.
             if let Some((command, _)) = self.pending_title.take() {
+                self.pending_title_slot.take();
                 self.result(
                     command,
                     Some(outcome.as_ref().err().unwrap_or(&session_closing())),
@@ -2073,7 +2113,10 @@ impl<'a> Session<'a> {
                 if let Some((command, _)) = self.pending_title.take() {
                     match outcome {
                         Ok(title) => self.result_with_title(command, None, Some(title)),
-                        Err(error) => self.result(command, Some(&error)),
+                        Err(error) => {
+                            self.pending_title_slot.take();
+                            self.result(command, Some(&error));
+                        }
                     }
                     self.reset_idle();
                 }
@@ -2607,6 +2650,157 @@ mod tests {
             next_mode: None,
         });
         test(session, controls, provider, rx, signal);
+    }
+
+    #[test]
+    fn policy_credit_pressure_uses_the_timer_and_fails_closed() {
+        with_policy_turn(
+            Some("auto_approve"),
+            |mut session, mut controls, _provider, mut events, _| {
+                runtime().block_on(async {
+                    tokio::time::pause();
+                    let start = Instant::now();
+                    session
+                        .writer
+                        .configure_event_window(
+                            "s",
+                            json!({"event_window":{"frames":1,"bytes":33554432}})
+                                .as_object()
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    for _ in 0..2 {
+                        session.emit(
+                            "answer_snapshot",
+                            Some(1),
+                            json!({"text":"synthetic"}),
+                            SessionCapacity::Event,
+                        );
+                    }
+                    assert!(session.writer.select_credit_for_test(0));
+                    assert!(!session.writer.select_credit_for_test(1));
+                    let (_frames, mut frames) = mpsc::channel(1);
+                    let (_close, mut close) = watch::channel(None);
+                    let (arm, deadlines) = watch::channel(None);
+                    let (elapsed, mut alarms) = mpsc::channel(1);
+                    let timer = tokio::spawn(run_timer(deadlines, elapsed));
+                    let stop = session.stop;
+                    let failure = tokio::time::timeout(
+                        Duration::from_secs(31),
+                        session.drive(
+                            &mut frames,
+                            &mut close,
+                            &mut events,
+                            &arm,
+                            &mut alarms,
+                            stop,
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                    assert_eq!(failure.code, "cancelled");
+                    assert_eq!(failure.to_json()["reason"], "event_backlog_full");
+                    assert!(
+                        (Duration::from_secs(30)..Duration::from_secs(31))
+                            .contains(&(Instant::now() - start))
+                    );
+                    assert!(controls.try_recv().is_err());
+                    timer.abort();
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn policy_withdrawal_and_cancel_preserve_a_credit_blocked_terminal_backlog() {
+        for cancel in [false, true] {
+            with_policy_turn(
+                Some("auto_approve"),
+                |mut session, mut controls, provider, mut events, stop| {
+                    runtime().block_on(async {
+                    tokio::time::pause();
+                    let started = Instant::now();
+                    let (_close_tx, close) = watch::channel(None);
+                    session.writer.configure_event_window("s", json!({"event_window":{"frames":1,"bytes":33554432}}).as_object().unwrap()).unwrap();
+                    session.emit("answer_snapshot", Some(1), json!({"text":"retained"}), SessionCapacity::Event);
+                    assert!(session.writer.select_credit_for_test(0));
+                    provider.send(ProviderEvent::Approval(request("native"))).await.unwrap();
+                    session.pump(&mut events, &close, false).unwrap();
+                    assert!(!session.writer.select_credit_for_test(1));
+                    let issued = session.approvals[0].visible.as_ref().unwrap().0.clone();
+                    session.command("reply".into(), json!({"type":"approval_reply","request_id":issued,"decision":"allow"}).as_object().unwrap().clone(), session.writer.command_slots_for_test()).unwrap();
+                    if cancel {
+                        stop.request(StopReason::Cancel);
+                        session.closing = true;
+                        session.deny("draining", |_| true);
+                        session.pump(&mut events, &close, false).unwrap();
+                        let Control::Approval(dispatch) = controls.try_recv().unwrap() else { panic!("missing refusal") };
+                        provider.dispatch(dispatch, |reply| { assert_eq!(reply.decision, "deny"); Ok(()) }).await.unwrap();
+                        let _ = session.pump(&mut events, &close, false);
+                    } else {
+                        provider.withdraw_requests(1, |_| true).await.unwrap();
+                        session.pump(&mut events, &close, false).unwrap();
+                    }
+                    assert!(session.approvals.is_empty());
+                    assert!(controls.try_recv().is_err());
+                    session.end_turn("interrupted", None, None);
+                    session.writer.finish_session(json!({"session_ref":"s","provider":"codex","status":if cancel {"cancelled"} else {"closed"},"error":if cancel {json!({"code":"cancelled"})} else {Value::Null}}));
+                    let receipt = session.writer.next_credit_frame_for_test(1).unwrap();
+                    assert_eq!(receipt["kind"], "command_result");
+                    assert_eq!(receipt["data"]["outcome"], "rejected");
+                    let barrier = session.writer.next_credit_frame_for_test(2).unwrap();
+                    assert_eq!(barrier["type"], "commands_done");
+                    assert_eq!(barrier["ordinary_count"], 1);
+                    let mut sequence = 2;
+                    let mut kinds = Vec::new();
+                    while let Some(frame) = session.writer.next_credit_frame_for_test(sequence) {
+                        sequence += 1;
+                        kinds.push(frame["kind"].as_str().unwrap().to_owned());
+                    }
+                    assert_eq!(kinds, ["approval_request", "approval_resolved", "turn_finished"]);
+                    assert!(session.writer.take_finished_for_test().is_some());
+                    assert_eq!(Instant::now(), started);
+                });
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn title_saturation_rejects_before_native_dispatch() {
+        with_turn(|mut session, mut controls, _, _, _| {
+            session.turn = None;
+            session.title_control = TitleControl::Independent;
+            session
+                .writer
+                .configure_event_window(
+                    "s",
+                    json!({"event_window":{"frames":1,"bytes":33554432}})
+                        .as_object()
+                        .unwrap(),
+                )
+                .unwrap();
+            let permits: Vec<_> = (0..256)
+                .map(|_| session.writer.title_slot().unwrap())
+                .collect();
+            session
+                .command(
+                    "rename".into(),
+                    json!({"type":"set_title","title":"Synthetic"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    session.writer.command_slots_for_test(),
+                )
+                .unwrap();
+            assert!(controls.try_recv().is_err());
+            let receipt = session.writer.take_session_event().unwrap();
+            assert_eq!(receipt["data"]["outcome"], "rejected");
+            assert_eq!(receipt["data"]["error"]["code"], "cancelled");
+            assert_eq!(receipt["data"]["error"]["reason"], "event_backlog_full");
+            drop(permits);
+        });
     }
 
     #[test]

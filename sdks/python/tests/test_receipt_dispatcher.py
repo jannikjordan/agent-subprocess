@@ -170,3 +170,80 @@ class ReceiptDispatcherTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(close, 1)
         self.assertEqual(self.transport.writes, [b"close"])
         self.assertFalse(self.dispatcher)
+
+    async def test_pipelined_limit_bounds_tracking_and_settles_unadmitted_suffix(self):
+        from agent_subprocess._session_wire import SessionFrames
+        from agent_subprocess._protocol_tables import RECEIPT_FRAMES
+        decoder = SessionFrames("s", "codex")
+        decoder.select_credit(True)
+        self.transport.session_command_sent = decoder.command_sent
+        self.transport.writable.set()
+        suffix_written = asyncio.Event()
+        total = RECEIPT_FRAMES + 10
+        failures = []
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda loop, context: failures.append(context))
+        self.addCleanup(loop.set_exception_handler, previous)
+        def written(frame):
+            number = int(frame)
+            if number < RECEIPT_FRAMES:
+                self.dispatcher.consume(receipt(str(number), rejected=number == RECEIPT_FRAMES - 1))
+            if number == total - 1:
+                suffix_written.set()
+        self.transport.on_write = written
+        async with asyncio.timeout(15):
+            pending = [await self.dispatcher.register(str(i), str(i).encode()) for i in range(total)]
+            await suffix_written.wait()
+            self.assertEqual(len(decoder._ordinary), RECEIPT_FRAMES)
+            self.assertEqual(decoder._ordinary[-1], str(RECEIPT_FRAMES - 1))
+            self.assertLessEqual(len(self.dispatcher._pending), SESSION_QUEUE_FRAMES)
+            self.dispatcher.commands_done(SessionFailure("command_limit", "Limit reached."))
+            outcomes = await asyncio.gather(*pending)
+            self.assertEqual(sum(isinstance(x, CommandResult) for x in outcomes), RECEIPT_FRAMES)
+            self.assertEqual([x.code for x in outcomes[RECEIPT_FRAMES:]], ["command_limit"] * 10)
+            self.assertFalse(failures)
+            self.assertFalse(self.dispatcher._pending)
+
+    async def test_credit_and_commands_progress_during_admission_pressure(self):
+        import json
+        entered = asyncio.Event()
+        admission_wait = asyncio.Event()
+        original_wait = self.dispatcher._capacity.wait
+        async def wait():
+            admission_wait.set()
+            await original_wait()
+        self.dispatcher._capacity.wait = wait
+        pending = [await self.dispatcher.register(str(i), b"ordinary") for i in range(SESSION_QUEUE_FRAMES)]
+        admission = asyncio.create_task(self.dispatcher.register("suffix", b"suffix"))
+        await admission_wait.wait()
+        self.dispatcher.acknowledge("s", 1)
+        self.dispatcher.acknowledge("s", 2)
+        self.transport.on_write = lambda frame: entered.set()
+        writer = self.dispatcher._writer
+        self.transport.writable.set()
+        await entered.wait()
+        await writer
+        self.assertEqual(json.loads(self.transport.writes[0])["through"], 2)
+        self.assertEqual(self.transport.writes[1:], [b"ordinary"] * SESSION_QUEUE_FRAMES)
+        self.assertFalse(admission.done())
+        self.dispatcher.consume(receipt("0"))
+        suffix = await asyncio.wait_for(admission, 1)
+        if self.dispatcher._writer is not None:
+            await self.dispatcher._writer
+        self.assertEqual(self.transport.writes[-1], b"suffix")
+        self.dispatcher.commands_done(SessionFailure("session_closing", "Closed."))
+        await asyncio.gather(*pending, suffix)
+        self.assertFalse(self.dispatcher._pending)
+
+    async def test_writer_validation_failure_settles_every_waiter(self):
+        def reject(*args):
+            raise WireError("core_error", "Synthetic validation failure.")
+        self.transport.session_command_sent = reject
+        pending = [await self.dispatcher.register(str(i), b"frame") for i in range(3)]
+        self.transport.writable.set()
+        writer = self.dispatcher._writer
+        await writer
+        self.assertEqual([x.code for x in await asyncio.gather(*pending)], ["core_error"] * 3)
+        self.assertEqual(self.transport.writes, [])
+        self.assertIsNotNone(self.transport.failure)

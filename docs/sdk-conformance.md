@@ -355,3 +355,13 @@ the sampled pipe prefix and the rest of one in-flight ordinary frame.
 The debug writer records whether adapter cleanup completed at publication.
 The Python test checks that record and the provider lock on receipt, then
 drains the public queue and checks the combined discard notice.
+
+
+The S8 codec vectors in `protocol/conformance/codec/event-credit.json` are
+mandatory for Python, C# and Node.js on all three supported operating systems.
+A context with `event_credit: true` selects the negotiated extension after
+hello and open. `sent_commands` records command IDs and the priority-close flag
+in actual stdin transmission order before inbound frames are decoded. These
+vectors require exact prefix and receipt-set validation, strict counts and
+terminal barrier consistency. The legacy session vectors require rejection
+of an unsolicited barrier.

@@ -1,0 +1,110 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Exhausted negotiated credit preserves protected events and settles receipts before the barrier on eof. No further credit or stdin participation is needed.",
+  "operation": "frames",
+  "requires": [
+    "interactive_event_credit",
+    "x_test_interactive",
+    "x_test_interactive_control"
+  ],
+  "request": {
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "codex",
+        "cwd": "{cwd}",
+        "permissions": "user_cli",
+        "workspace_trusted": true,
+        "approval_mode": "ask",
+        "event_window": {
+          "frames": 1,
+          "bytes": 33554432
+        }
+      },
+      {
+        "type": "send",
+        "command_id": "c1",
+        "text": "Synthetic task."
+      },
+      {
+        "await_frame": {
+          "kind": "command_result",
+          "data": {
+            "command_id": "c1"
+          }
+        }
+      },
+      {
+        "wait_for_file": {
+          "path": "backlog-ready"
+        }
+      },
+      {
+        "close_stdin": true
+      }
+    ]
+  },
+  "adapter": {
+    "start": [
+      {
+        "report": {}
+      }
+    ],
+    "turns": [
+      [
+        {
+          "snapshots": {
+            "count": 3,
+            "text_bytes": 32
+          }
+        },
+        {
+          "touch": "backlog-ready"
+        },
+        {
+          "await_interrupt_request": {}
+        },
+        {
+          "ack_interrupt": {}
+        }
+      ]
+    ]
+  },
+  "expect": {
+    "commands": {
+      "c1": {
+        "outcome": "accepted"
+      }
+    },
+    "counts": {
+      "answer_snapshot": 3,
+      "turn_started": 1,
+      "turn_finished": 1
+    },
+    "frames": [
+      {
+        "type": "commands_done",
+        "ordinary_count": 1,
+        "close_id": null,
+        "status": "cancelled",
+        "error_code": "cancelled"
+      },
+      {
+        "kind": "turn_finished",
+        "data": {
+          "outcome": "interrupted"
+        }
+      }
+    ],
+    "finished": {
+      "type": "finished",
+      "session": {
+        "status": "cancelled",
+        "error": {
+          "code": "cancelled"
+        }
+      }
+    }
+  }
+}
