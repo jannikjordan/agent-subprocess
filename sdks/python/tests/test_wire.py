@@ -1541,6 +1541,22 @@ class ErrorContractTest(unittest.TestCase):
 
 
 class ConversionTest(unittest.TestCase):
+    def test_overlay_storage_failure_preserves_actionable_message(self):
+        message = (
+            "The core could not prepare a private schema file: an OverlayFS temporary "
+            "base was refused because stable file identity is not verified. For Codex "
+            "structured output, mount a tmpfs for TMPDIR or set TMPDIR to a native "
+            "ext4, btrfs or xfs volume outside the workspace."
+        )
+        stream = InboundFrames("r1", "codex")
+        stream.accept(dump(HELLO))
+        finished = stream.accept(dump({"type": "finished", "result": {
+            **RESULT, "provider": "codex", "status": "failed", "text": None,
+            "error": {"code": "provider_error", "message": message},
+        }}))
+        self.assertEqual(finished.result.error, RunError("provider_error", message))
+        self.assertIsNone(finished.result.structured_output)
+
     def test_lone_surrogates_are_rejected_and_pairs_are_kept(self):
         for text in ("\ud800", "a\udc00b", "\ud83d"):
             with self.assertRaises(WireError):
