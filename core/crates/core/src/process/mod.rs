@@ -526,7 +526,9 @@ async fn wait_for_session_exit<Fut: Future<Output = bool>>(
     wait_settled: impl FnOnce(Duration) -> Fut,
 ) -> bool {
     let now = Instant::now();
-    let deadline = close_deadline.unwrap_or(now + GRACE);
+    // Fake CLIs may be descheduled while recording their final observations.
+    let grace = hooks::session_control_timeout("session-exit").unwrap_or(GRACE);
+    let deadline = close_deadline.unwrap_or(now + grace);
     // Keep the driver's deadline even if the first settlement poll runs late.
     let wait = wait_settled(deadline.saturating_duration_since(now));
     tokio::select! {

@@ -1,5 +1,10 @@
 use super::{review, *};
 
+// Release conformance runs ignore debug timeout overrides.
+fn completion_delay() -> Value {
+    json!({"sleep_ms": if hooks_ignored() { 0 } else { 600 }})
+}
+
 const FOREIGN_ID: &str = "00000000-0000-4000-8000-000000000c1b";
 
 fn elevated_workspace() -> Workspace {
@@ -188,7 +193,8 @@ fn claude_startup_attestation_failure_flushes_refusals_before_eof() {
             if close_stdout {
                 steps.push(json!({"close_stdout":true}));
             }
-            steps.extend([deny(TOOL), json!({"expect_eof":true})]);
+            // Model a loaded host after the refusal has already reached stdin.
+            steps.extend([completion_delay(), deny(TOOL), json!({"expect_eof":true})]);
             let mut core = work.open(&work.script(steps, "manual", false), request("ask", false));
             prompt(&mut core, "must stay in core", "queued");
             finish_with(core, Some("unsupported_setting"), |frame| {
@@ -249,6 +255,8 @@ fn claude_mode_drift_denies_held_published_and_arriving_approvals() {
             deny("after-drift"),
             interrupt_ack,
             result(),
+            // Delay recording completion after the adapter has seen the result.
+            completion_delay(),
         ]);
         let script = work.script(steps, "auto", false);
         let mut core = work.open(&script, request("auto_review", false));
