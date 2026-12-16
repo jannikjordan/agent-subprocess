@@ -1473,3 +1473,7 @@ either operation. A missing bit gives `core_error` without a request write.
 The bit grants no route eligibility. Qualified policy evidence is keyed by
 operation, provider, OS, mode, retention and policy value in
 `protocol/run-evidence.json`; no policy cells are currently enabled.
+
+Configured one-turn runs for Claude and Codex implement the public wire and manual
+approval API, with every provider/OS cell disabled pending qualification. See
+[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

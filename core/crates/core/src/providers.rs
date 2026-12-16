@@ -3013,13 +3013,11 @@ fn non_unicode_codex_home_uses_the_same_store_as_the_restricted_launch() {
 }
 
 /// Exhaustive launch policy for the private one-turn fixture. Restricted permissions stay closed.
-#[cfg(test)]
 pub(crate) enum RunLaunch<'a> {
     Restricted(Permission, Session<'a>),
     Configured,
 }
 
-#[cfg(test)]
 impl<'a> RunLaunch<'a> {
     pub(crate) fn select(
         request: &'a crate::protocol::RunFrame,
@@ -3050,7 +3048,7 @@ impl<'a> RunLaunch<'a> {
         {
             return Err(crate::failure::Failure::new(
                 "unsupported_setting",
-                "Configured one-turn fixtures require fresh ephemeral ordinary text.",
+                crate::run_rules::CONFIGURED_SHAPE,
             ));
         }
         validate_model_effort(

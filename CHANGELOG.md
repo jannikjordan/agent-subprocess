@@ -4,10 +4,17 @@
 
 ### Added
 
+- Add the `run_user_cli` wire capability, keyword-only `workspace_trusted`
+  acknowledgement, configured discovery and `Session.reply()` using the shared
+  manual receipt dispatcher. Claude and Codex reuse their configured adapters.
+  Every provider/OS cell stays PROVISIONAL and disabled pending real-account
+  qualification. Clean runs remain the default. Policies and configured deltas
+  remain disabled; examples are extended separately.
+
 - Add keyword-only `approval_policy` to both requests and
   `approval_timeout_seconds` to run requests. The policy vocabulary is negotiated
   independently of interactive support. All policy cells remain unqualified and
-  fail before launch; configured runs still require separate activation.
+  fail before launch; configured runs still require separate qualification.
 - Implement automatic one-use approval replies with independent SDK and core
   action checks, native scope filtering and a frozen-policy check at native write.
   Policy receipts use the existing bounded dispatcher without requiring an iterator.

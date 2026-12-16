@@ -724,7 +724,6 @@ mod tests {
 }
 
 /// Configured auth and inference must share this exact environment binding.
-#[cfg(test)]
 pub(crate) fn configured_environment(
     source: &crate::platform::Environment,
 ) -> std::result::Result<crate::platform::Environment, Failure> {

@@ -1,7 +1,6 @@
 //! Claude Code's persistent stream-json adapter.
 
 mod codec;
-#[cfg(test)]
 pub(crate) mod configured;
 mod events;
 mod handoff;
@@ -80,6 +79,20 @@ pub(crate) fn requirements_for(ephemeral: bool, title: bool) -> Launch {
     launch("ask", &selection, Some(""), title.then_some(""), ephemeral)
 }
 
+/// Required flags for one configured turn, without unrelated chat controls.
+pub(crate) fn configured_requirements() -> Launch {
+    launch(
+        "ask",
+        &ModelSelection {
+            model: Some(String::new()),
+            effort: Some(String::new()),
+        },
+        None,
+        None,
+        true,
+    )
+}
+
 fn launch(
     mode: &str,
     selection: &ModelSelection,
@@ -128,32 +141,6 @@ pub(crate) async fn prepare(
     stop: &Stop,
     startup: Instant,
 ) -> std::result::Result<impl Adapter + use<>, Failure> {
-    #[cfg(test)]
-    if let Some(policy) = crate::session::one_turn::claude_policy() {
-        policy.check().await.map_err(Error::into_failure)?;
-        let env = request.environment.clone();
-        process::TEST_CHILD_ENVIRONMENT
-            .scope(
-                env,
-                crate::auth::check_subscription(
-                    Provider::Claude,
-                    &request
-                        .executable
-                        .as_ref()
-                        .unwrap()
-                        .iter()
-                        .map(OsString::from)
-                        .collect::<Vec<_>>(),
-                    Path::new(&request.cwd),
-                    stop,
-                    startup,
-                    false,
-                ),
-            )
-            .await
-            .map_err(Error::into_failure)?;
-        policy.check().await.map_err(Error::into_failure)?;
-    }
     let platform = check_platform()?;
     let executable = request.executable.as_deref();
     check_executable(executable)?;
@@ -163,7 +150,11 @@ pub(crate) async fn prepare(
     {
         return Err(invalid_title());
     }
-    let requirements = requirements_for(request.ephemeral, request.title.is_some());
+    let requirements = if crate::session::one_turn::active() {
+        configured_requirements()
+    } else {
+        requirements_for(request.ephemeral, request.title.is_some())
+    };
     let required = [&requirements];
     let discovery = find_installation(
         Provider::Claude,
@@ -174,19 +165,36 @@ pub(crate) async fn prepare(
         stop,
         startup,
     );
-    #[cfg(test)]
     let discovered = if crate::session::one_turn::claude_policy().is_some() {
-        process::TEST_CHILD_ENVIRONMENT
+        process::CHILD_ENVIRONMENT
             .scope(request.environment.clone(), discovery)
             .await
     } else {
         discovery.await
     };
-    #[cfg(not(test))]
-    let discovered = discovery.await;
+
     let installation = discovered.map_err(Error::into_failure)?;
     if let Some(problem) = installation.problem {
         return Err(Failure::new("unsupported_setting", problem));
+    }
+    if let Some(policy) = crate::session::one_turn::claude_policy() {
+        policy.check().await.map_err(Error::into_failure)?;
+        let env = request.environment.clone();
+        process::CHILD_ENVIRONMENT
+            .scope(
+                env,
+                crate::auth::check_subscription(
+                    Provider::Claude,
+                    &installation.argv,
+                    Path::new(&request.cwd),
+                    stop,
+                    startup,
+                    false,
+                ),
+            )
+            .await
+            .map_err(Error::into_failure)?;
+        policy.check().await.map_err(Error::into_failure)?;
     }
     if request.ephemeral {
         installation
@@ -224,7 +232,6 @@ pub(crate) async fn prepare(
 }
 
 struct Settings {
-    #[cfg(test)]
     configured: Option<configured::Policy>,
     cwd: String,
     selection: ModelSelection,
@@ -238,7 +245,6 @@ struct Settings {
 
 impl Settings {
     fn requires_initialize_mode(&self) -> bool {
-        #[cfg(test)]
         if self.configured.is_some() {
             return true;
         }
@@ -273,7 +279,6 @@ impl Adapter for Claude {
         startup: Instant,
     ) -> Transport {
         let settings = Settings {
-            #[cfg(test)]
             configured: crate::session::one_turn::claude_policy(),
             cwd: request.cwd.clone(),
             selection: request.selection.clone(),
@@ -394,15 +399,13 @@ impl Claude {
                 )
                 .into());
             }
-            #[cfg(test)]
             let selection = if let Some(policy) = &settings.configured {
                 policy.check().await?;
                 policy.selection(&settings.selection)
             } else {
                 settings.selection.clone()
             };
-            #[cfg(not(test))]
-            let selection = settings.selection.clone();
+
             let launch = launch(
                 &settings.mode,
                 &selection,
@@ -424,7 +427,6 @@ impl Claude {
                 label: hook_label!("session"),
             };
             let initialized = AtomicBool::new(false);
-            #[cfg(test)]
             if settings.configured.is_some() {
                 process::with_one_turn_child(spec, stop, startup, |stdin, stdout| {
                     Connection::new(&settings, events, &self.store, pinned, stdin, stdout).exchange(
@@ -564,9 +566,7 @@ fn verify_child_store(store: &Store, pinned: bool) -> std::result::Result<(), Fa
 }
 
 struct Connection<'a> {
-    #[cfg(test)]
     deferred: Vec<Value>,
-    #[cfg(test)]
     configured_turn: configured::Turn,
     settings: &'a Settings,
     events: &'a Arc<ProviderEvents>,
@@ -622,9 +622,7 @@ impl<'a> Connection<'a> {
         stdout: ChildOutput,
     ) -> Self {
         Self {
-            #[cfg(test)]
             deferred: Vec::new(),
-            #[cfg(test)]
             configured_turn: configured::Turn::default(),
             settings,
             events,
@@ -706,7 +704,6 @@ impl<'a> Connection<'a> {
 
     async fn initialize(&mut self, startup: Instant) -> Result<()> {
         self.send(codec::control("initialize", "initialize"))?;
-        #[cfg(test)]
         let mut acknowledged = false;
         loop {
             let frame = self.read().await?;
@@ -734,7 +731,6 @@ impl<'a> Connection<'a> {
                         check_mode(&self.settings.mode, mode.unwrap_or(&Value::Null))?;
                     }
                     self.rename_builtin = body.get("commands").is_some_and(codec::supports_rename);
-                    #[cfg(test)]
                     if self.settings.configured.is_some() {
                         if acknowledged {
                             return Err(codec::invalid().into());
@@ -752,7 +748,6 @@ impl<'a> Connection<'a> {
                 }
                 Some("system") if frame["subtype"] == "init" => {
                     self.observe_init(&frame, startup)?;
-                    #[cfg(test)]
                     if self.settings.configured.is_some() && acknowledged {
                         return Ok(());
                     }
@@ -801,7 +796,6 @@ impl<'a> Connection<'a> {
         loop {
             if closing && self.events.close_input(|| {}).await? {
                 self.writer.finish().await?;
-                #[cfg(test)]
                 if self.settings.configured.is_some() {
                     configured::drain(
                         &mut self.reader,
@@ -924,7 +918,6 @@ impl<'a> Connection<'a> {
             input, deadline, ..
         } = self.prompt.take().expect("ready prompt");
         process::check_deadline(deadline)?;
-        #[cfg(test)]
         if let Some(policy) = &self.settings.configured {
             policy.check().await?;
         }
@@ -936,7 +929,6 @@ impl<'a> Connection<'a> {
         if self.events.send_if_active(Some(id), || {
             self.send(codec::user(text, self.native_id.as_deref(), &prompt_id))
         })? {
-            #[cfg(test)]
             if self.settings.configured.is_some() {
                 self.configured_turn.prompt = Some(prompt_id.clone());
             }
@@ -953,7 +945,6 @@ impl<'a> Connection<'a> {
     }
 
     async fn fail(&mut self, error: Error) -> Result<()> {
-        #[cfg(test)]
         let error = if self.settings.configured.is_some() {
             let first = self
                 .configured_turn
@@ -1040,7 +1031,6 @@ impl<'a> Connection<'a> {
     }
 
     async fn receive(&mut self, frame: Value, closing: bool) -> Result<()> {
-        #[cfg(test)]
         if self.settings.configured.is_some()
             && self.configured_turn.observe(
                 &frame,
@@ -1115,7 +1105,6 @@ impl<'a> Connection<'a> {
                 {
                     return Err(codec::invalid().into());
                 }
-                #[cfg(test)]
                 if self.settings.configured.is_some() && frame["is_error"] == true {
                     let failure = frame["errors"]
                         .as_array()
@@ -1168,7 +1157,6 @@ impl<'a> Connection<'a> {
                 && self.native_id.is_some()
                 && frame["session_id"].as_str() == self.native_id.as_deref() =>
             {
-                #[cfg(test)]
                 if self.settings.configured.is_some()
                     && (!self.attested || self.verification.is_some())
                 {
@@ -1353,7 +1341,6 @@ impl<'a> Connection<'a> {
 
     fn observe_init(&mut self, frame: &Value, deadline: Instant) -> Result<()> {
         check_mode(&self.settings.mode, &frame["permissionMode"])?;
-        #[cfg(test)]
         if let Some(policy) = &self.settings.configured {
             policy.model(&frame["model"], &self.settings.selection)?;
             if frame["apiKeySource"] != "none" {
@@ -1435,10 +1422,8 @@ impl<'a> Connection<'a> {
     async fn complete_verification(&mut self) -> Result<()> {
         // An early report claims the native ID before any user frame. A strict
         // startup still needs a first-turn report before exposing approvals.
-        #[cfg(test)]
         let configured = self.settings.configured.is_some();
-        #[cfg(not(test))]
-        let configured = false;
+
         if !configured
             && self.settings.requires_initialize_mode()
             && !self.attested
@@ -1455,7 +1440,6 @@ impl<'a> Connection<'a> {
             self.rename_builtin &= id.is_some() && id == self.native_id && builtin;
         }
         self.attested = true;
-        #[cfg(test)]
         if let Some(turn) = &self.turn {
             for frame in std::mem::take(&mut self.deferred) {
                 self.output
@@ -1568,7 +1552,6 @@ async fn stdout_eof_drains_a_queued_startup_refusal() {
     use tokio::io::AsyncReadExt;
 
     let settings = Settings {
-        #[cfg(test)]
         configured: None,
         cwd: String::new(),
         selection: ModelSelection {

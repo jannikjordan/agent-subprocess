@@ -1818,7 +1818,6 @@ class CoreTransport:
             self._on_hello(frame)
             return
         if isinstance(frame, dict):
-            assert isinstance(self._operation, SessionOperation)
             if frame["type"] != "finished":
                 assert self._session_sink is not None
                 self._evaluate()

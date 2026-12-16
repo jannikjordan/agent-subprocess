@@ -1,0 +1,43 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Configured claude false consent or evidence refuses before any provider launch.",
+  "requires": [
+    "run_user_cli"
+  ],
+  "operation": "frames",
+  "request": {
+    "frames": [
+      {
+        "type": "run",
+        "run_id": "{run_id}",
+        "provider": "claude",
+        "cwd": "{cwd}",
+        "prompt": "Synthetic",
+        "permissions": "user_cli",
+        "deadline_seconds": 5,
+        "workspace_trusted": false
+      }
+    ]
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.348 (Claude Code)"
+    }
+  },
+  "expect": {
+    "finished": {
+      "type": "finished",
+      "result": {
+        "status": "failed",
+        "error": {
+          "code": "invalid_request"
+        }
+      }
+    },
+    "observed": {
+      "claude": {
+        "invocations": []
+      }
+    }
+  }
+}

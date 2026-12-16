@@ -12,7 +12,7 @@ Provider = Literal["codex", "claude"]
 AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknown"]
 UsageStatus = Literal["not_requested", "available", "unavailable"]
 RateLimitKind = Literal["session", "weekly"]
-Permission = Literal["prompt_only", "workspace_read"]
+Permission = Literal["prompt_only", "workspace_read", "user_cli"]
 SessionMode = Literal["ephemeral", "persistent"]
 RunStatus = Literal["succeeded", "failed", "timed_out", "cancelled"]
 EventKind = Literal[
@@ -153,6 +153,10 @@ class RunRequest(_ModelSelection, _RunInput):
     Pass `output_schema` to request a final object validated against a
     supported JSON Schema, or `reports` to receive typed milestone events.
     Use `answer_deltas=True` to require verified native live text.
+    Configured ordinary text uses `permissions="user_cli"` with keyword-only
+    `workspace_trusted=True`, acknowledging the workspace and native CLI setup.
+    Only qualified ephemeral routes can launch; configured policies and deltas
+    remain unavailable. Use the run handle's events and reply for manual cards.
     An excluded schema, report or delta selection raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
@@ -167,6 +171,8 @@ class RunRequest(_ModelSelection, _RunInput):
     answer_deltas: bool = False
     approval_policy: Literal["auto_approve", "auto_deny"] | None = field(default=None, kw_only=True)
     approval_timeout_seconds: float | None = field(default=None, kw_only=True)
+
+    workspace_trusted: bool = field(default=False, kw_only=True)
 
     __setstate__ = _restore_slots
 

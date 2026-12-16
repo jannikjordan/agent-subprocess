@@ -546,3 +546,7 @@ refusal messages are written as literals. Cases cover:
 Policy (A2) replies are not exercised through these fixtures.
 `providers/codex_app_server/answer.rs` unit tests cover the delta projection a
 later configured answer-delta activation would use.
+
+Configured one-turn runs for Claude and Codex implement the public wire and manual
+approval API, with every provider/OS cell disabled pending qualification. See
+[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

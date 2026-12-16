@@ -4,6 +4,10 @@
 use super::{Feature, Rule, Route};
 
 pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = &["set_mode", "set_title"];
+pub(crate) const CONFIGURED_UNAVAILABLE: &str = "Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".";
+pub(crate) const CONFIGURED_CONSENT: &str = "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.";
+pub(crate) const CONFIGURED_SHAPE: &str = "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports, and answer_deltas=False.";
+pub(crate) const CONFIGURED_TIMEOUT: &str = "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.";
 pub(crate) const POLICY_INVALID: &str = "Invalid approval_policy. Expected auto_approve or auto_deny.";
 pub(crate) const POLICY_ELEVATED: &str = "Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.";
 pub(crate) const POLICY_UNAVAILABLE: &str = "Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply().";
@@ -12,7 +16,7 @@ pub(crate) const POLICY_MODES: &[&str] = &["ask", "accept_edits", "plan"];
 pub(crate) const POLICY_EVIDENCE: &[(&str, &str, &str, &str, &str, &str)] = &[];
 pub(super) const PROVIDER_LABELS: &[(&str, &str)] = &[("claude", "Claude"), ("codex", "Codex")];
 pub(super) const OS_LABELS: &[(&str, &str)] = &[("darwin", "macOS"), ("linux", "Linux"), ("win32", "Windows")];
-pub(super) const PERMISSIONS_LABELS: &[(&str, &str)] = &[("prompt_only", "prompt_only"), ("workspace_read", "workspace_read")];
+pub(super) const PERMISSIONS_LABELS: &[(&str, &str)] = &[("prompt_only", "prompt_only"), ("workspace_read", "workspace_read"), ("user_cli", "user_cli")];
 pub(super) const RETENTION_LABELS: &[(&str, &str)] = &[("ephemeral", "fresh ephemeral"), ("persistent", "fresh persistent"), ("resume", "persistent resume")];
 pub(super) const FEATURES: &[Feature] = &[
     Feature {
@@ -41,6 +45,18 @@ pub(super) const FEATURES: &[Feature] = &[
     },
 ];
 pub(super) const RULES: &[Rule] = &[
+    // configured_features
+    Rule {
+        provider: &[],
+        os: &[],
+        permissions: &["user_cli"],
+        retention: &[],
+        features: &[],
+        min_features: 0,
+        fallback: false,
+        code: "unsupported_setting",
+        reason: "{provider} {features} require clean permissions in this build. Configured runs support ordinary text only.",
+    },
     // combined
     Rule {
         provider: &[],
@@ -102,7 +118,7 @@ pub(super) const RULES: &[Rule] = &[
         reason: "{provider} {subject} is unverified for permissions=\"{permissions}\" with {retention} on {os} in this build.",
     },
 ];
-pub(super) const SELECTOR_DOMAINS: &[(&str, &str)] = &[("permissions", "prompt_only or workspace_read"), ("session", "ephemeral or persistent"), ("resume_session_id", "a lowercase UUID"), ("answer_deltas", "a boolean")];
+pub(super) const SELECTOR_DOMAINS: &[(&str, &str)] = &[("permissions", "prompt_only, workspace_read or user_cli"), ("session", "ephemeral or persistent"), ("resume_session_id", "a lowercase UUID"), ("answer_deltas", "a boolean")];
 pub(super) const VALIDATION_MESSAGES: &[(&str, &str)] = &[("deadline", "The deadline must be a finite number of seconds above zero."), ("selector", "Invalid {parameter}. Expected {domain}."), ("retention_pair", "resume_session_id requires session=\"persistent\". Remove resume_session_id to start fresh.")];
 pub(super) const FALLBACK_PERMISSIONS: &str = "prompt_only";
 pub(super) const RETENTION: &str = "ephemeral";

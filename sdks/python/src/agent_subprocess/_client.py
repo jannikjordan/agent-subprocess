@@ -21,7 +21,10 @@ from ._models import (
     EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, RunSettingError,
     SessionRequest, TaskReport,
 )
-from ._session_api import AssistantSession
+from ._session_api import AssistantSession, _ReceiptDispatcher
+from ._session_events import CommandResult, SessionError, SessionFailure, SessionEvent, public_event
+from ._session_wire import encode_command
+from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
 from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
@@ -43,27 +46,66 @@ class Session:
         core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
-        self._queue: asyncio.Queue[RunEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + 2)
+        self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + SESSION_QUEUE_FRAMES + 2)
+        self._control_bytes = 0
+        self._control_sizes: dict[int, int] = {}
+        self._configured = request.permissions == "user_cli"
         self._sequence = 0
         self._consumer = False
         self._overflow = False
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
         self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
+        self._receipts = None
         self._transport = CoreTransport(
             core,
             RunOperation(self.run_id, request, executable),
             self._on_frame,
             on_settled=self._publish,
+            **({"session_sink": self._on_control} if self._configured else {}),
         )
+        if self._configured:
+            self._receipts = _ReceiptDispatcher(self._transport)
 
-    async def events(self) -> AsyncIterator[RunEvent]:
+    async def reply(self, request_id: str, decision: str, message: str | None = None,
+                    answers: Mapping[str, str] | None = None, next_mode: str | None = None) -> CommandResult:
+        """Reply to a pending configured run approval and await its receipt."""
+        if not self._configured or self._result.done():
+            raise SessionError(SessionFailure("session_closing", "The run is closing or has closed."))
+        command_id = uuid.uuid4().hex
+        try:
+            frame = encode_command("approval_reply", command_id, request_id=request_id, decision=decision,
+                **{key: value for key, value in {"message": message, "answers": answers if not isinstance(answers, Mapping) else dict(answers), "next_mode": next_mode}.items() if value is not None})
+        except WireError as error:
+            raise SessionError(SessionFailure(error.code, error.message)) from None
+        assert self._receipts is not None
+        pending = await self._receipts.register(command_id, frame)
+        outcome = await asyncio.shield(pending)
+        self._transport.session_progress()
+        return AssistantSession._require_result(outcome)
+
+    async def _on_control(self, frame: dict, size: int) -> None:
+        assert self._receipts is not None
+        event = public_event(frame)
+        if isinstance(event, CommandResult):
+            self._receipts.consume(event)
+        if len(self._control_sizes) >= SESSION_QUEUE_FRAMES or self._control_bytes + size > CONTROL_RESERVE_BYTES:
+            raise WireError("consumer_stalled", "The run approval reserve is exhausted.")
+        self._sequence += 1
+        from dataclasses import replace
+        event = replace(event, sequence=self._sequence)
+        self._control_sizes[id(event)] = size
+        self._control_bytes += size
+        self._queue.put_nowait(event)
+
+    async def events(self) -> AsyncIterator[RunEvent | SessionEvent]:
         """Read queued events, through the single terminal event."""
         if self._consumer:
             raise RuntimeError("A session supports one event iterator.")
         self._consumer = True
         while True:
             event = await self._queue.get()
+            self._control_bytes -= self._control_sizes.pop(id(event), 0)
             yield event
             if event.kind == "finished":
                 return
@@ -116,6 +158,8 @@ class Session:
         if self._overflow or finished.truncated:
             self._emit("activity", activity="stream_truncated", required=True)
         self._emit("finished", result=result, required=True)
+        if self._receipts is not None:
+            self._receipts.finish(SessionFailure("session_closing", "The run is closing or has closed."))
         self._result.set_result(finished)
 
 

@@ -43,3 +43,7 @@ your Python SDK and core setup before signing in to a provider.
    result before using the answer and keep account data out of logs and issues.
 
 [Project vision](../VISION.md) · [Maintenance instructions](../AGENTS.md)
+
+Configured one-turn runs for Claude and Codex implement the public wire and manual
+approval API, with every provider/OS cell disabled pending qualification. See
+[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

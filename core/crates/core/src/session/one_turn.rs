@@ -1,4 +1,4 @@
-//! Private configured-run driver. Activation and provider startup belong to U3 and UC/UX.
+//! Configured one-turn driver, sharing interactive approval dispatch and native adapters.
 
 use super::*;
 use crate::protocol::{RunEvent, RunFrame, RunResult};
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 const _BUDGET: Duration = Duration::from_secs(10);
 
 /// Inputs supplied only by the typed `serve` fixture, never by wire fields or environment.
+#[cfg(test)]
 pub(crate) struct Fixture {
     pub home: PathBuf,
     pub environment: crate::platform::Environment,
@@ -19,6 +20,7 @@ pub(crate) struct Fixture {
 }
 
 tokio::task_local! {
+    #[cfg(test)]
     pub(crate) static FIXTURE: Fixture;
     static STATE: RefCell<State>;
 }
@@ -26,6 +28,7 @@ tokio::task_local! {
 struct State {
     provider: Provider,
     prompt: Option<String>,
+    #[cfg(test)]
     deadline: Instant,
     screen: Option<Arc<Screen>>,
     text: String,
@@ -33,23 +36,66 @@ struct State {
     bytes: usize,
     completed: bool,
     failure: Option<Failure>,
+    environment: crate::platform::Environment,
     policy: Option<crate::providers::claude_session::configured::Policy>,
 }
 
+impl State {
+    fn new(provider: Provider, prompt: Option<String>, _deadline: Instant) -> Self {
+        Self {
+            provider,
+            prompt,
+            #[cfg(test)]
+            deadline: _deadline,
+            screen: None,
+            text: String::new(),
+            model: None,
+            bytes: 0,
+            completed: false,
+            failure: None,
+            policy: None,
+            environment: crate::platform::Environment::default(),
+        }
+    }
+}
+
+/// Exercise production discovery under the configured operation selector.
+#[cfg(test)]
+pub(crate) async fn selection_scope<T>(
+    provider: Provider,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    STATE
+        .scope(
+            RefCell::new(State::new(provider, None, Instant::now() + _BUDGET)),
+            work,
+        )
+        .await
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_enabled() -> bool {
     FIXTURE.try_with(|_| ()).is_ok()
 }
-pub(super) fn active() -> bool {
+pub(crate) fn active() -> bool {
     STATE.try_with(|_| ()).is_ok()
 }
 /// A scripted fixture path keeps the scripted adapter; an empty path selects the
 /// Claude configured adapter. Codex always uses its configured App Server adapter.
+#[cfg(test)]
 pub(super) fn adapter_path() -> Option<PathBuf> {
     STATE
         .try_with(|state| state.borrow().provider != Provider::Codex)
         .unwrap_or(false)
         .then(|| FIXTURE.with(|fixture| fixture.adapter.clone()))
         .filter(|p| !p.as_os_str().is_empty())
+}
+fn scripted_adapter() -> bool {
+    #[cfg(test)]
+    if adapter_path().is_some() {
+        return true;
+    }
+    false
 }
 pub(crate) fn claude_policy() -> Option<crate::providers::claude_session::configured::Policy> {
     STATE
@@ -72,7 +118,7 @@ pub(crate) fn screened() -> Option<Arc<Screen>> {
 pub(super) fn bind_environment(mut request: OpenSession) -> OpenSession {
     if active() {
         request.environment =
-            FIXTURE.with(|fixture| fixture.environment.clone().into_iter().collect());
+            STATE.with(|state| state.borrow().environment.clone().into_iter().collect());
     }
     request
 }
@@ -82,8 +128,9 @@ pub(super) fn initial_send(writer: &Writer) -> Option<(Command, String)> {
             state.borrow_mut().prompt.take().map(|text| {
                 (
                     Command {
-                        id: "configured-prompt".into(),
-                        result: writer.command_slots_for_test(),
+                        // Empty IDs cannot arrive over the wire, so callers cannot lose a receipt.
+                        id: String::new(),
+                        result: writer.reserve_command_slot(),
                     },
                     text,
                 )
@@ -169,6 +216,7 @@ pub(super) fn complete(failure: Option<&Failure>) -> bool {
 }
 
 /// Capture owned child inputs before the scripted adapter starts its task.
+#[cfg(test)]
 pub(super) struct Child {
     spec: crate::process::Spec,
     deadline: Instant,
@@ -176,6 +224,7 @@ pub(super) struct Child {
     environment: crate::platform::Environment,
 }
 
+#[cfg(test)]
 pub(super) fn child_spec(request: &OpenSession) -> Option<Child> {
     if !active() {
         return None;
@@ -203,11 +252,13 @@ pub(super) fn child_spec(request: &OpenSession) -> Option<Child> {
 
 /// Retain the native task beyond scripted-reader teardown.
 #[derive(Clone)]
+#[cfg(test)]
 pub(super) struct Native {
     task: Arc<Mutex<Option<JoinHandle<Result<()>>>>>,
     cancel: crate::process::StopHandle,
     stop: Stop,
 }
+#[cfg(test)]
 impl Native {
     pub fn new() -> Self {
         let (cancel, stop) = crate::process::stop_channel();
@@ -261,6 +312,7 @@ impl Native {
 }
 
 /// Await a fixture-owned file barrier within the same finite test budget.
+#[cfg(test)]
 pub(super) async fn wait_file(path: &Path) -> Result<()> {
     tokio::time::timeout(_BUDGET, async {
         while !path.exists() {
@@ -272,6 +324,7 @@ pub(super) async fn wait_file(path: &Path) -> Result<()> {
 }
 
 /// The shared fake runner feeds exactly one prompt and retains the actual child exit.
+#[cfg(test)]
 pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     child.screen.check_async(child.environment).await?;
@@ -324,21 +377,37 @@ pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Resul
 /// The single screening seam for configured runs, before any provider help, version,
 /// account or inference child. Fixtures isolate the Codex system root under home.
 fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::platform::Environment)> {
-    FIXTURE.with(|fixture| {
-        let environment = fixture.environment.clone();
+    let environment = crate::auth::configured_environment(&crate::platform::environment())?;
+    let home = crate::platform::home_directory().ok_or_else(invalid)?;
+    let roaming = environment
+        .get(std::ffi::OsStr::new("APPDATA"))
+        .map(PathBuf::from);
+    let system = screen::codex::system_root(crate::operation::check_platform()?)?;
+    #[cfg(test)]
+    let (environment, home, roaming, system) = FIXTURE
+        .try_with(|f| {
+            (
+                f.environment.clone(),
+                f.home.clone(),
+                Some(f.home.join("roaming")),
+                f.home.join("system"),
+            )
+        })
+        .unwrap_or((environment, home, roaming, system));
+    {
         let selected = match request.provider {
             Provider::Claude => screen::claude::discover(
                 Path::new(&request.cwd),
-                &fixture.home,
-                Some(&fixture.home.join("roaming")),
+                &home,
+                roaming.as_deref(),
                 crate::operation::check_platform()?,
                 environment.clone(),
                 deadline,
             )?,
             Provider::Codex => screen::codex::discover(
                 Path::new(&request.cwd),
-                &fixture.home,
-                &fixture.home.join("system"),
+                &home,
+                &system,
                 environment.clone(),
                 screen::codex::Selection {
                     model: request.selection.model.as_deref(),
@@ -348,7 +417,7 @@ fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::platf
             )?,
         };
         Ok((selected, environment))
-    })
+    }
 }
 
 pub(crate) async fn run(
@@ -360,24 +429,23 @@ pub(crate) async fn run(
     start: Instant,
 ) {
     let deadline = deadline_after(request.deadline_seconds, start);
-    let state = RefCell::new(State {
-        provider: request.provider,
-        prompt: Some(request.prompt.clone()),
+    let state = RefCell::new(State::new(
+        request.provider,
+        Some(request.prompt.clone()),
         deadline,
-        screen: None,
-        text: String::new(),
-        model: None,
-        bytes: 0,
-        completed: false,
-        failure: None,
-        policy: None,
-    });
+    ));
     let result = STATE.scope(state, async {
         let execution = async {
             crate::process::check_deadline(deadline)?;
             if stop.is_set() { return Err(cancelled()); }
-            let consent = FIXTURE.with(|fixture| fixture.workspace_trusted);
+            let consent = request.workspace_trusted;
+            #[cfg(test)]
+            let consent = FIXTURE.try_with(|fixture| fixture.workspace_trusted).unwrap_or(consent);
+            if let Some(failure) = &request.selector_failure { return Err((**failure).clone()); }
             let route = crate::providers::RunLaunch::select(&request, consent)?;
+            if !crate::evidence::configured(request.provider, crate::operation::check_platform()?) {
+                return Err(Failure::new("unsupported_setting", crate::evidence::CONFIGURED_UNAVAILABLE));
+            }
             if !matches!(route, crate::providers::RunLaunch::Configured) { return Err(invalid()); }
             if request.prompt.len() > TEXT_LIMIT || request.prompt.trim().is_empty() || request.prompt.contains('\0') {
                 return Err(Failure::new("invalid_request", "Supply a nonempty prompt within the 1 MiB limit without NUL characters."));
@@ -386,14 +454,17 @@ pub(crate) async fn run(
             // This happens before adapter preparation, including help/version and account probes.
             let (mut screen, environment) = screen(&request, deadline)?;
             // The managed-model guard belongs to the Claude configured adapter only.
-            let policy = if request.provider == Provider::Claude && adapter_path().is_none() {
-                let sources = FIXTURE.with(|f| f.managed.clone());
+            let policy = if request.provider == Provider::Claude && !scripted_adapter() {
+                let sources = crate::providers::claude_session::configured::Sources::default();
+                #[cfg(test)]
+                let sources = FIXTURE.try_with(|f| f.managed.clone()).unwrap_or(sources);
                 Some(crate::providers::claude_session::configured::Policy::resolve(&mut screen, &sources, &request.selection, &environment)?)
             } else { None };
             screen.check_async(environment.clone()).await?;
             let screen = Arc::new(screen);
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
+                state.environment = environment.clone();
                 state.screen = Some(screen.clone());
                 state.policy = policy.map(|model| crate::providers::claude_session::configured::Policy::new(model, screen.clone(), &environment));
             });
@@ -402,13 +473,14 @@ pub(crate) async fn run(
                 "permissions":"user_cli", "workspace_trusted":true, "approval_mode":"ask",
                 "cwd":request.cwd, "session":"ephemeral",
                 "startup_timeout_seconds":request.deadline_seconds,
-                "approval_timeout_seconds":request.deadline_seconds.min(CONTROL_TIMEOUT.as_secs_f64()),
+                "approval_timeout_seconds":request.approval_timeout_seconds.unwrap_or(CONTROL_TIMEOUT.as_secs_f64()).min(request.deadline_seconds),
             }).as_object().unwrap().clone();
             if let Some(argv) = &request.executable { frame.insert("executable".into(), json!(argv)); }
             if let Some(model) = &request.selection.model { frame.insert("model".into(), json!(model)); }
             if let Some(effort) = &request.selection.effort { frame.insert("effort".into(), json!(effort)); }
             let (cancel, local_stop) = crate::process::stop_channel();
-            let operation = super::run(id, Some(frame), writer, frames, close, &local_stop, start);
+            // Keep the session driver's large parser future off the caller's stack.
+            let operation = Box::pin(crate::process::CHILD_ENVIRONMENT.scope(environment.clone().into_iter().collect(), super::run(id, Some(frame), writer, frames, close, &local_stop, start)));
             tokio::pin!(operation);
             let failure = tokio::select! {
                 biased;

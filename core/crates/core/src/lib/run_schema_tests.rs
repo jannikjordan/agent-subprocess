@@ -132,6 +132,8 @@ impl Fake {
 
     fn request(&self, schema: Option<&str>, permission: Permission) -> RunFrame {
         RunFrame {
+            workspace_trusted: false,
+            approval_timeout_seconds: None,
             run_id: "schema-test".to_owned(),
             provider: self.provider,
             cwd: self.workspace.to_str().unwrap().to_owned(),
@@ -671,7 +673,7 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
         let routes = vec![route(provider, Permission::PromptOnly, Retention::Resume)];
         let run = drive(request, routes, |_, _| ready(()));
         let result = BEFORE_SPAWN
-            .scope(hook, process::TEST_CHILD_ENVIRONMENT.scope(env, run))
+            .scope(hook, process::CHILD_ENVIRONMENT.scope(env, run))
             .await;
         if parent_schema && nested_positionals {
             assert_eq!(result["status"], "succeeded", "{result}");
@@ -1003,7 +1005,7 @@ async fn oversized_account_argv_refuses_after_help_and_before_spawn() {
     let run = drive(request, only_route(provider), |_, _| ready(()));
     let (result, attempts) = count_spawn_attempts(
         |spec| spec.argv.last().is_none_or(|arg| arg != "--help"),
-        process::TEST_CHILD_ENVIRONMENT.scope(help.env, run),
+        process::CHILD_ENVIRONMENT.scope(help.env, run),
     )
     .await;
     assert_eq!(result["error"]["code"], "invalid_request", "{result}");
@@ -1033,7 +1035,7 @@ async fn posix_guard_counts_the_actual_child_environment_before_help() {
             |_, _| ready(()),
         );
         let (result, attempts) =
-            count_spawn_attempts(|_| true, process::TEST_CHILD_ENVIRONMENT.scope(env, run)).await;
+            count_spawn_attempts(|_| true, process::CHILD_ENVIRONMENT.scope(env, run)).await;
         assert_eq!(attempts > 0, fits);
         if fits {
             assert_eq!(result["status"], "succeeded", "{result}");

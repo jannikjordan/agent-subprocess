@@ -78,6 +78,7 @@ _OPT_IN_FIELDS = {
     "answer_deltas": "answer_deltas",
     "approval_policy": "approval_policy",
     "approval_timeout_seconds": "run_user_cli",
+    "workspace_trusted": "run_user_cli",
 }
 # The exact values each declared report field type accepts (S1a numbers:
 # integral values decode to int, fractions to Decimal; bool is distinct).
@@ -182,6 +183,8 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
     fields: dict[str, Any] = {}
+    if request.permissions == "user_cli":
+        fields["workspace_trusted"] = request.workspace_trusted
     if request.approval_policy is not None:
         from . import _protocol_tables as tables
         if request.approval_policy not in tables.APPROVAL_POLICY["values"]:
@@ -1375,10 +1378,27 @@ class InboundFrames:
         self._greeted = False
         self._finished = False
         self._last_sequence = 0
+        self._controls = None
+        self._tables = _TABLES[self._operation]
+        if "workspace_trusted" in opt_ins:
+            from ._session_wire import SessionFrames, _TABLES as session_tables
+            self._tables = {**self._tables, "session_event": session_tables["session_event"]}
+            self._controls = SessionFrames(*self._run, ephemeral=True)
+            self._controls._greeted = True
 
-    def accept(self, line: bytes | bytearray) -> Hello | RunEvent | Finished:
-        frame = parse_frame(line, self._operation)
+    def accept(self, line: bytes | bytearray) -> Hello | RunEvent | Finished | dict[str, Any]:
+        frame = parse_frame(line, tables=self._tables)
         kind = frame["type"]
+        if kind == "session_event":
+            if not self._greeted or self._finished or "workspace_trusted" not in self._opt_ins:
+                raise _bad_frame("The core sent an unsolicited run control frame.")
+            assert self._controls is not None
+            self._controls._sequence = self._last_sequence
+            control = self._controls.accept(line)
+            if control["kind"] not in ("approval_request", "approval_resolved", "command_result"):
+                raise _bad_frame("The core sent an unsupported run control frame.")
+            self._last_sequence = self._controls._sequence
+            return control
         expected = ("event", "finished") if self._greeted else ("hello",)
         if self._finished or kind not in expected:
             raise _bad_frame("The core sent an unexpected or out-of-order frame.")

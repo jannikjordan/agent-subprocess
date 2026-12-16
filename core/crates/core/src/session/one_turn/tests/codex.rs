@@ -236,6 +236,25 @@ fn answer(text: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn configured_discovery_launches_only_the_qualified_candidate() {
+    let codex = Codex::new();
+    codex.script(codex.turn(answer("Answer")));
+    let candidates = candidate_pair(
+        &codex.case,
+        "codex",
+        "codex-cli 0.177.9",
+        &codex.base.join("codex.json"),
+    );
+    let mut request = codex.request();
+    request.executable = None;
+    let (result, _) = crate::operation::TEST_DISCOVERY_CANDIDATES
+        .scope(candidates, codex.case.run(request, codex.case.fixture()))
+        .await;
+    assert_eq!(result["result"]["text"], "Answer", "{result}");
+    assert_only_second_candidate_inferred(&codex.case, "codex");
+}
+
+#[tokio::test]
 async fn configured_codex_attests_startup_and_returns_the_final_answer() {
     let codex = Codex::new();
     codex.script(codex.turn(answer("Answer")));
@@ -892,12 +911,18 @@ async fn configured_codex_forwards_a_command_approval_and_writes_the_manual_repl
             assert!(!decisions.contains(&json!("accept_for_session")), "{card}");
             let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"accept"});
             inbound
-                .try_send(Inbound::Command("reply-1".into(), reply.as_object().unwrap().clone()))
+                .try_send(Inbound::Command("configured-prompt".into(), reply.as_object().unwrap().clone()))
                 .unwrap();
         })
         .await;
     assert_eq!(result["result"]["status"], "succeeded", "{result}");
     codex.assert_no_failed_assertions();
+    assert!(
+        events.iter().any(
+            |e| e["kind"] == "command_result" && e["data"]["command_id"] == "configured-prompt"
+        ),
+        "caller IDs must receive receipts: {events:?}"
+    );
     assert!(
         events.iter().any(|e| e["kind"] == "approval_resolved"),
         "{events:?}"

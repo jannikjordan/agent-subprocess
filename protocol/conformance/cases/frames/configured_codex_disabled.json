@@ -1,0 +1,43 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Configured codex disabled consent or evidence refuses before any provider launch.",
+  "requires": [
+    "run_user_cli"
+  ],
+  "operation": "frames",
+  "request": {
+    "frames": [
+      {
+        "type": "run",
+        "run_id": "{run_id}",
+        "provider": "codex",
+        "cwd": "{cwd}",
+        "prompt": "Synthetic",
+        "permissions": "user_cli",
+        "deadline_seconds": 5,
+        "workspace_trusted": true
+      }
+    ]
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.178.0"
+    }
+  },
+  "expect": {
+    "finished": {
+      "type": "finished",
+      "result": {
+        "status": "failed",
+        "error": {
+          "code": "unsupported_setting"
+        }
+      }
+    },
+    "observed": {
+      "codex": {
+        "invocations": []
+      }
+    }
+  }
+}

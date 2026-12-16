@@ -32,6 +32,7 @@ pub(crate) enum Source {
     Local,
     Ancestor,
     System,
+    #[cfg(test)]
     Federation,
 }
 impl Source {
@@ -42,6 +43,7 @@ impl Source {
             Self::Local => "local",
             Self::Ancestor => "ancestor",
             Self::System => "system",
+            #[cfg(test)]
             Self::Federation => "federation",
         }
     }

@@ -95,8 +95,8 @@ Claude D is verified for the routes listed in
 raises it for both permission profiles and every retention mode: isolated
 exec sends snapshots, and Codex CLI 0.177.4 App Server lacks the isolation
 switches. Its remedy names the future `run_user_cli_answer_deltas`
-capability and workspace consent parameters. Configured runs remain
-unavailable in this API. Do not retry with those parameters automatically.
+capability and workspace consent parameters. Configured ordinary-text runs have a separate qualification gate; configured
+deltas remain unavailable. Do not retry with those parameters automatically.
 [Provider evidence](providers.md#answer-deltas)
 
 `False` preserves default streaming and is omitted on the wire. Claude
@@ -685,3 +685,7 @@ fixtures for parser examples and tests.
 Configured one-shot runs remain unavailable. Their private
 [screening fixtures](configuration-screening.md) do not change clean or
 interactive request validation, launch behavior or error handling.
+
+Configured one-turn runs for Claude and Codex implement the public wire and manual
+approval API, with every provider/OS cell disabled pending qualification. See
+[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

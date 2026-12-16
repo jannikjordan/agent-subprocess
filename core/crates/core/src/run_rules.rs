@@ -10,8 +10,9 @@ mod table;
 
 use crate::failure::Failure;
 pub(crate) use table::{
-    EVIDENCE, PERSISTENT_SESSION_COMMANDS, POLICY_ELEVATED, POLICY_EVIDENCE, POLICY_INVALID,
-    POLICY_MODES, POLICY_UNAVAILABLE, POLICY_VALUES,
+    CONFIGURED_CONSENT, CONFIGURED_SHAPE, CONFIGURED_TIMEOUT, CONFIGURED_UNAVAILABLE, EVIDENCE,
+    PERSISTENT_SESSION_COMMANDS, POLICY_ELEVATED, POLICY_EVIDENCE, POLICY_INVALID, POLICY_MODES,
+    POLICY_UNAVAILABLE, POLICY_VALUES,
 };
 
 /// (feature, provider, os, permissions, retention) of one verified route.
@@ -274,7 +275,7 @@ mod tests {
         );
         assert_eq!(
             invalid_selector("permissions").message,
-            "Invalid permissions. Expected prompt_only or workspace_read."
+            "Invalid permissions. Expected prompt_only, workspace_read or user_cli."
         );
         assert_eq!(
             validation_failure("retention_pair").message,
@@ -605,7 +606,11 @@ mod tests {
         );
         assert_eq!(
             names(table::PERMISSIONS_LABELS),
-            [Permission::PromptOnly, Permission::WorkspaceRead].map(Permission::name)
+            [
+                Permission::PromptOnly.name(),
+                Permission::WorkspaceRead.name(),
+                "user_cli"
+            ]
         );
         assert_eq!(
             names(table::RETENTION_LABELS),

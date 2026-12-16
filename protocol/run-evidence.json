@@ -43,5 +43,13 @@
      "receipt": "2026-12-16 Windows 11 live receipt, codex-cli 0.177.4"},
     {"feature": "reports", "provider": "codex", "os": "win32", "permissions": "prompt_only", "retention": "ephemeral",
      "receipt": "2026-12-16 Windows 11 live receipt, codex-cli 0.177.4, gpt-6-luna low"}
+  ],
+  "configured_routes": [
+    {"feature": "run_user_cli", "provider": "claude", "os": "darwin", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C qualification"},
+    {"feature": "run_user_cli", "provider": "claude", "os": "linux", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C qualification"},
+    {"feature": "run_user_cli", "provider": "claude", "os": "win32", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C qualification"},
+    {"feature": "run_user_cli", "provider": "codex", "os": "darwin", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C qualification"},
+    {"feature": "run_user_cli", "provider": "codex", "os": "linux", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C qualification"},
+    {"feature": "run_user_cli", "provider": "codex", "os": "win32", "permissions": "user_cli", "retention": "ephemeral", "status": "PROVISIONAL", "enabled": false, "receipt": "Pending real-account gate C qualification"}
   ]
 }

@@ -32,7 +32,7 @@ REPORTS_FRESH = (
 DOMAINS = {
     "provider": ("claude", "codex"),
     "os": ("darwin", "linux", "win32"),
-    "permissions": ("prompt_only", "workspace_read"),
+    "permissions": ("prompt_only", "workspace_read", "user_cli"),
     "retention": ("ephemeral", "persistent", "resume"),
 }
 
@@ -230,7 +230,7 @@ class GeneratorTest(unittest.TestCase):
             "min_features not an int": lambda table: table["rules"][0]["when"].update(min_features=True),
             "duplicate rule under a new id": lambda table: table["rules"].insert(1, deepcopy(table["rules"][1]) | {
                 "id": "again"}),
-            "subject for several features": lambda table: table["rules"][3].update(
+            "subject for several features": lambda table: next(rule for rule in table["rules"] if rule["id"] == "workspace_read_os").update(
                 reason="{provider} {subject} cannot use {os}."),
             "feature without a subject": lambda table: table["features"][1].pop("subject"),
             "foreign remedy clause": lambda table: table["features"][1].update(omit="omit output_schema"),
@@ -286,7 +286,7 @@ class GeneratorTest(unittest.TestCase):
         for message in messages.values():
             self.assertIn(json.dumps(message), rust)
         with patch.object(_protocol_tables, "RUN_VALIDATION_MESSAGES", messages, create=True):
-            self.assertEqual(invalid_selector("permissions"), ("invalid_request", "permissions has domain prompt_only or workspace_read."))
+            self.assertEqual(invalid_selector("permissions"), ("invalid_request", "permissions has domain prompt_only, workspace_read or user_cli."))
             self.assertEqual(selection("prompt_only", "ephemeral", "00000000-0000-0000-0000-000000000000"),
                              ("invalid_request", "A persistent session is required for resume."))
             with self.assertRaises(_wire.WireError) as caught:

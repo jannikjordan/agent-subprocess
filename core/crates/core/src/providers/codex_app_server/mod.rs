@@ -1,6 +1,5 @@
 //! Codex App Server transport and interactive session adapter.
 
-#[cfg(test)]
 use super::CODEX_ROUTING_CONFIG;
 use super::{CODEX_COMMON_CONFIG, Launch, codex_app_server_stdio, config_path};
 use crate::failure::Failure;
@@ -21,7 +20,6 @@ pub(crate) mod rpc;
 mod store;
 pub(crate) mod trust;
 pub(crate) use adapter::prepare;
-#[cfg(test)]
 pub(crate) use adapter::prepare_configured;
 
 const SETTINGS_UPDATED: &str = "thread/settings/updated";
@@ -37,7 +35,6 @@ pub(crate) fn launch() -> Launch {
 /// Configured runs load ordinary sources, so they add only the stage-A qualified
 /// pins for Codex 0.178.0: `--strict-config`, routing, telemetry and capability
 /// controls. `-c` is deprecated on App Server, so `compat` requires that floor.
-#[cfg(test)]
 pub(crate) fn configured_launch() -> Launch {
     let pins = CODEX_ROUTING_CONFIG
         .into_iter()

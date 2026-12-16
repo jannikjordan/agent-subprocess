@@ -199,6 +199,7 @@ fn ephemeral_version_failure(provider: Provider, output: &[u8]) -> Option<Failur
 }
 
 /// The first Codex release whose configured App Server launch was qualified.
+pub(crate) const CLAUDE_CONFIGURED_MINIMUM: [u32; 3] = [2, 1, 348];
 pub(crate) const CODEX_CONFIGURED_MINIMUM: [u32; 3] = [0, 178, 0];
 
 fn version_failure(
@@ -395,7 +396,6 @@ impl<'a> Installation<'a> {
     }
 
     /// Require a stable installed version at or above a qualified floor.
-    #[cfg(test)]
     pub(crate) async fn require_version(&self, minimum: [u32; 3], feature: &str) -> Result<()> {
         let output = self.probe_version().await?;
         if let Some(failure) = version_failure(self.provider, &output, minimum, feature) {

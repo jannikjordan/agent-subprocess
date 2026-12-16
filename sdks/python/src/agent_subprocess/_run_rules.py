@@ -154,6 +154,11 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
     features = tuple(name for name in FEATURES if (
         request.answer_deltas is True if name == "answer_deltas" else getattr(request, name) is not None
     ))
+    if request.permissions == "user_cli":
+        failed = configured_failure(request)
+        if failed:
+            raise RunSettingError(*failed)
+        return
     if not features and request.answer_deltas is False and request.approval_policy is None and request.approval_timeout_seconds is None:
         return
     try:
@@ -291,13 +296,16 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 if failed:
                     return failed
             if profile == "user_cli":
-                return "unsupported_setting", 'Configured runs are unavailable in this build. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True.'
+                if opts or keep != "ephemeral" or any(x in names for x in ("workspace_read", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage")):
+                    return "unsupported_setting", _tables.CONFIGURED_RUN["shape"]
+                if ("run_user_cli", info.provider, host_os(), "user_cli", "ephemeral") not in _tables.RUN_EVIDENCE:
+                    return "unsupported_setting", CONFIGURED_UNAVAILABLE
             mode = RunMode(info.provider, host_os(), profile, keep, opts)
             if opts and (failed := refusal(mode)):
                 return failed
             if profile == "workspace_read" and host_os() != "darwin":
                 return "unsupported_setting", 'workspace_read requires a verified macOS worker. Use permissions="prompt_only".'
-            if any(x in names for x in ("approval_forwarding", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage")):
+            if profile != "user_cli" and any(x in names for x in ("approval_forwarding", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage")):
                 return "unsupported_setting", "This feature is unavailable for run. Use operation=\"interactive\" for chat features."
         else:
             if profile != "user_cli":
@@ -315,6 +323,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 if "approval_policy" not in hello:
                     return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
         bits = [*(opts if operation == "run" else ("interactive",))]
+        if operation == "run" and profile == "user_cli":
+            bits.append("run_user_cli")
         if keep != "ephemeral":
             bits.append("session" if operation == "run" else "interactive")
         if operation == "interactive" and keep == "ephemeral":
@@ -332,6 +342,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         if facts.get("probe_error"):
             return facts["probe_error"]
         if operation == "run":
+            if profile == "user_cli" and ("run_user_cli", "user_cli", "ephemeral") not in facts["evidence"]:
+                return "unsupported_setting", CONFIGURED_UNAVAILABLE
             for opt in opts:
                 if (opt, profile, keep) not in facts["evidence"]:
                     return "unsupported_setting", f"Use a worker with verified {opt} for {label} {profile} and {keep}."
@@ -372,3 +384,38 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                                     facts.get("minimum_version") if operation == "interactive" and retention == "ephemeral" else None,
                                     deferred))
     return tuple(checks)
+
+
+CONFIGURED_UNAVAILABLE = _tables.CONFIGURED_RUN["unavailable"]
+
+
+def configured_failure(request):
+    """The configured manual route is distinct from clean feature evidence."""
+    from ._wire import WireError, _deadline, _provider, _working_directory
+    try:
+        _provider(request.provider)
+        _working_directory(request.cwd)
+        _deadline(request.deadline_seconds)
+    except WireError as error:
+        return error.code, error.message
+    if request.workspace_trusted is not True:
+        return "invalid_request", _tables.CONFIGURED_RUN["consent"]
+    if request.approval_policy is not None:
+        from ._approval_policy import check
+        return check(request.approval_policy, operation="run", provider=request.provider, mode="ask", retention=request.session)
+    if request.approval_timeout_seconds is not None:
+        try:
+            _deadline(request.approval_timeout_seconds)
+            if request.approval_timeout_seconds > 315360000:
+                raise ValueError()
+        except (WireError, ValueError):
+            return "invalid_request", _tables.CONFIGURED_RUN["timeout"]
+    failed = selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas)
+    if failed:
+        return failed
+    if (request.session != "ephemeral" or request.resume_session_id is not None
+        or request.output_schema is not None or request.reports is not None or request.answer_deltas):
+        return "unsupported_setting", _tables.CONFIGURED_RUN["shape"]
+    if ("run_user_cli", request.provider, host_os(), "user_cli", "ephemeral") not in _tables.RUN_EVIDENCE:
+        return "unsupported_setting", CONFIGURED_UNAVAILABLE
+    return None

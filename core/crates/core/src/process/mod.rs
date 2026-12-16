@@ -187,8 +187,7 @@ pub(crate) fn map_argument_size_error(error: Error) -> Error {
 tokio::task_local! {
     /// Guard every launch in an opt-in run, including its help and account probes.
     pub(crate) static CHECK_RUN_ARGUMENTS: ();
-    #[cfg(test)]
-    pub(crate) static TEST_CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
+    pub(crate) static CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
     #[cfg(test)]
     pub(crate) static TEST_RECORD_PAUSE: std::cell::RefCell<Vec<Duration>>;
     #[cfg(test)]
@@ -387,8 +386,7 @@ pub async fn run_child(
 
 /// Snapshot used by both the restricted process and its native store lookup.
 pub(crate) fn restricted_environment() -> Vec<(OsString, OsString)> {
-    #[cfg(test)]
-    if let Ok(env) = TEST_CHILD_ENVIRONMENT.try_with(Clone::clone) {
+    if let Ok(env) = CHILD_ENVIRONMENT.try_with(Clone::clone) {
         return env;
     }
     crate::providers::child_environment()
@@ -510,13 +508,11 @@ where
         result = exchange(input, output) => result,
     };
     let tree = &mut child.tree;
-    #[cfg(test)]
     let observe_exit = ONE_TURN_EXIT.try_with(|_| ()).is_ok();
     let settled = wait_for_session_exit(
         stop,
         outcome.as_ref().ok().and_then(close_deadline),
         |limit| async move {
-            #[cfg(test)]
             if observe_exit {
                 let until = Instant::now() + limit;
                 if let Ok(code) = timeout_at(until, tree.wait()).await {
@@ -530,10 +526,8 @@ where
         },
     )
     .await;
-    #[cfg(test)]
     let _ = ONE_TURN_SETTLED.try_with(|exit| exit.set(settled));
-    #[cfg(not(test))]
-    let _ = settled;
+
     cleanup(&mut child).await;
     let sample = match timeout(GRACE, &mut drain).await {
         Ok(result) => result.unwrap_or_default(),
@@ -546,14 +540,12 @@ where
     outcome.map_err(|error| classify(error, &String::from_utf8_lossy(&sample)))
 }
 
-#[cfg(test)]
 tokio::task_local! {
     static ONE_TURN_EXIT: std::cell::Cell<Option<i32>>;
     static ONE_TURN_SETTLED: std::cell::Cell<bool>;
 }
 
 /// One-turn completion also requires a timely zero exit and settled descendants.
-#[cfg(test)]
 pub(crate) async fn with_one_turn_child<T, F, Fut>(
     spec: Spec,
     stop: &Stop,
@@ -579,7 +571,6 @@ where
 /// Run a session helper and judge its child: a zero exit status and settled
 /// descendants within the helper's close budget. The session's own result comes
 /// first; the verdict is separate so a caller can report it after a clean close.
-#[cfg(test)]
 pub(crate) async fn one_turn_exit<T>(
     stop: &Stop,
     session: impl Future<Output = Result<T>>,

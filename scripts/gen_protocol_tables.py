@@ -287,8 +287,22 @@ def run_mode() -> dict:
         ):
             raise ValueError(f"run evidence row {key} is unknown, duplicated or has no receipt")
         keys.add(key)
+    configured_keys = set()
+    for route in json.loads(RUN_EVIDENCE.read_text()).get("configured_routes", []):
+        key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
+        if (set(route) != {"feature", *ROUTE_KEYS, "receipt", "enabled", "status"}
+            or route["feature"] != "run_user_cli" or route["permissions"] != "user_cli"
+            or route["retention"] != "ephemeral" or route["provider"] not in domains["provider"]
+            or route["os"] not in domains["os"] or type(route["enabled"]) is not bool
+            or route["status"] not in ("PROVISIONAL", "PASS") or not route["receipt"].strip()
+            or (route["enabled"] and route["status"] != "PASS") or key in configured_keys):
+            raise ValueError("Invalid configured evidence row")
+        configured_keys.add(key)
+        if route["enabled"]:
+            keys.add(key)
+    domains["permissions"].append("user_cli") if "user_cli" not in domains["permissions"] else None
     order = {name: {value: index for index, value in enumerate(domains[name])} for name in ROUTE_KEYS}
-    order["feature"] = {name: index for index, name in enumerate(features)}
+    order["feature"] = {name: index for index, name in enumerate((*features, "run_user_cli"))}
     evidence = sorted(keys, key=lambda key: tuple(
         order[name][value] for name, value in zip(("feature", *ROUTE_KEYS), key)
     ))
@@ -345,6 +359,7 @@ def render_python(data: dict) -> str:
         else:
             body = ", ".join(json.dumps(item) for item in sorted(items))
             lines.extend(wrap(f"{name} = frozenset({{{body}}})"))
+    lines.append(f"CONFIGURED_RUN = {load('run')['x-configured-run']!r}")
     lines.append("# (kind, tool_call status or None): the frames a queue may drop.")
     rules = ", ".join(f"({json.dumps(kind)}, {json.dumps(status) if status else None})" for kind, status in data["DROPPABLE"])
     lines.append(f"DROPPABLE = frozenset({{{rules}}})")
@@ -418,6 +433,8 @@ def render_rust(data: dict) -> str:
         "",
     ]
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
+    for name, message in load("run")["x-configured-run"].items():
+        lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
     config = load("run")["x-approval-policy"]
     for name in ("invalid", "elevated", "unavailable"):
         lines.append(f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};")

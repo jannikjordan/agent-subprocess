@@ -40,7 +40,6 @@ pub(crate) async fn prepare(
 }
 
 /// Prepare the configured route after ordinary-source screening.
-#[cfg(test)]
 pub(crate) async fn prepare_configured(
     request: &OpenSession,
     stop: &Stop,
@@ -82,7 +81,6 @@ async fn prepare_with(
             .await
             .map_err(Error::into_failure)?;
     }
-    #[cfg(test)]
     if configured {
         installation
             .require_version(crate::compat::CODEX_CONFIGURED_MINIMUM, CONFIGURED_FEATURE)
@@ -94,6 +92,12 @@ async fn prepare_with(
         Provider::Codex,
         Provider::Codex.store(&environment, Path::new(&request.cwd)),
     );
+    #[cfg(test)]
+    let store = if configured && crate::session::one_turn::fixture_enabled() {
+        store.with_fixture_namespace(PathBuf::from(&request.cwd))
+    } else {
+        store
+    };
     let resume = request.resume.is_some();
     let implicit_home = !environment.iter().any(|(key, value)| {
         key == "CODEX_HOME" && value.to_str().is_some_and(|path| !path.is_empty())
@@ -130,7 +134,6 @@ struct NativeSession {
     title: Option<String>,
     ephemeral: bool,
     /// Screened ordinary sources, rechecked immediately before the App Server spawn.
-    #[cfg(test)]
     screen: Option<Arc<crate::user_cli::screen::Screen>>,
 }
 
@@ -168,7 +171,6 @@ impl Adapter for AppServer {
             title: request.title.clone(),
             ephemeral: request.ephemeral,
             // The transport task leaves the operation's task-local scope.
-            #[cfg(test)]
             screen: self
                 .configured
                 .then(crate::session::one_turn::screened)
@@ -212,7 +214,6 @@ impl AppServer {
             if let Some(home) = self.store.bound_path() {
                 env.push(("CODEX_HOME".into(), super::config_path(home)?.into()));
             }
-            #[cfg(test)]
             if let Some(screen) = &request.screen {
                 screen
                     .check_async(self.environment.iter().cloned().collect())
@@ -263,7 +264,6 @@ impl AppServer {
                 });
             // A configured answer also needs a zero exit and settled descendants. The
             // worker already consumed the close, so a failed verdict is reported here.
-            #[cfg(test)]
             let session = async {
                 if !self.configured {
                     return session.await;

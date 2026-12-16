@@ -97,22 +97,26 @@ impl Case {
         let (inbound, inbound_ready) = tokio::sync::oneshot::channel();
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
         let finished = count.clone();
-        let serve = crate::run_test_hooks::BEFORE_FINISHED.scope(
-            Box::new(move || finished.set(finished.get() + 1)),
-            FIXTURE.scope(
-                fixture,
-                crate::serve(|_, sender, _, stop| {
-                    assert!(ready.send(stop).is_ok());
-                    assert!(inbound.send(sender.clone()).is_ok());
-                    sender.try_send(Inbound::Run(request)).unwrap();
-                    for frame in extra {
-                        sender.try_send(frame).unwrap();
-                    }
-                    // Retain the reader until completion, without sending EOF.
-                    Ok((writer, move || drop(sender)))
-                }),
+        let evidence = vec![(request.provider, crate::platform::current().unwrap())];
+        let serve = Box::pin(crate::evidence::TEST_CONFIGURED_ROUTES.scope(
+            evidence,
+            crate::run_test_hooks::BEFORE_FINISHED.scope(
+                Box::new(move || finished.set(finished.get() + 1)),
+                FIXTURE.scope(
+                    fixture,
+                    crate::serve(|_, sender, _, stop| {
+                        assert!(ready.send(stop).is_ok());
+                        assert!(inbound.send(sender.clone()).is_ok());
+                        sender.try_send(Inbound::Run(request)).unwrap();
+                        for frame in extra {
+                            sender.try_send(frame).unwrap();
+                        }
+                        // Retain the reader until completion, without sending EOF.
+                        Ok((writer, move || drop(sender)))
+                    }),
+                ),
             ),
-        );
+        ));
         let observer = async {
             let stop = receive.await.unwrap();
             observe(output.clone(), stop, inbound_ready.await.unwrap()).await;
@@ -138,6 +142,55 @@ fn success() -> Vec<Value> {
         json!({"event":{"kind":"answer_snapshot","data":{"text":"Answer"}}}),
         json!({"finish":"completed"}),
     ]
+}
+
+/// Each installation has its own observations, so selection cannot hide an extra turn.
+fn candidate_pair(case: &Case, provider: &str, old: &str, scenario: &Path) -> Vec<PathBuf> {
+    let source: Value = serde_json::from_slice(&fs::read(scenario).unwrap()).unwrap();
+    ["a", "b"]
+        .into_iter()
+        .map(|slot| {
+            let root = case.root.path().join(slot);
+            fs::create_dir(&root).unwrap();
+            let executable = root.join(format!("{provider}.exe"));
+            fake_cli::executable::copy(crate::evidence::schema_fake_cli(), &executable).unwrap();
+            let mut script = source.clone();
+            script["observe"] = json!("candidate.jsonl");
+            if slot == "a" {
+                script["version"] = json!(old);
+            }
+            fs::write(
+                root.join(format!("{provider}.exe.scenario.json")),
+                script.to_string(),
+            )
+            .unwrap();
+            executable
+        })
+        .collect()
+}
+fn assert_only_second_candidate_inferred(case: &Case, provider: &str) {
+    for (slot, expected) in [("a", 0), ("b", 1)] {
+        let records =
+            fs::read_to_string(case.root.path().join(slot).join("candidate.jsonl")).unwrap();
+        let runs = records
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|r| {
+                let Some(argv) = r["argv"].as_array() else {
+                    return false;
+                };
+                if provider == "claude" {
+                    argv.iter().any(|a| a == "--print")
+                } else {
+                    argv.first().is_some_and(|a| a == "app-server") && argv.len() > 2
+                }
+            })
+            .count();
+        assert_eq!(
+            runs, expected,
+            "{provider} candidate {slot} inference count"
+        );
+    }
 }
 
 #[tokio::test]
@@ -779,6 +832,23 @@ mod claude_configured {
         update(&mut value);
         fs::write(path, value.to_string()).unwrap();
     }
+    #[tokio::test]
+    async fn configured_discovery_launches_only_the_qualified_candidate() {
+        let (case, mut request, fixture) = setup(None, None);
+        let candidates = candidate_pair(
+            &case,
+            "claude",
+            "2.1.347 (Claude Code)",
+            &case.root.path().join("native.json"),
+        );
+        request.executable = None;
+        let (result, _) = crate::operation::TEST_DISCOVERY_CANDIDATES
+            .scope(candidates, case.run(request, fixture))
+            .await;
+        assert_eq!(result["result"]["text"], "Answer", "{result}");
+        assert_only_second_candidate_inferred(&case, "claude");
+    }
+
     #[tokio::test]
     async fn uc_managed_model_omits_flag_even_when_equal() {
         for caller in [None, Some("managed-model")] {

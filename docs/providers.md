@@ -758,3 +758,7 @@ is classified from `codexErrorInfo`, a final `error` notification (retried ones
 are ignored) or its message, so limits report `quota_exceeded` without provider
 text. The run also needs a zero exit and settled descendants within the one-turn
 close budget. Native deltas stay off for ordinary configured runs.
+
+Configured one-turn runs for Claude and Codex implement the public wire and manual
+approval API, with every provider/OS cell disabled pending qualification. See
+[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

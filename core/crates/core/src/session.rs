@@ -1,7 +1,6 @@
 //! Interactive session lifecycle shared by provider adapters.
 
 pub(crate) mod approval;
-#[cfg(test)]
 pub(crate) mod one_turn;
 #[cfg(debug_assertions)]
 mod scripted;
@@ -949,7 +948,6 @@ async fn adapter(
     if let Some(path) = one_turn::adapter_path() {
         return Ok(Box::new(scripted::load(&path)?));
     }
-    #[cfg(test)]
     if one_turn::configured_codex() {
         return Ok(Box::new(
             codex_app_server::prepare_configured(request, stop, startup).await?,
@@ -975,7 +973,7 @@ async fn adapter(
             codex_app_server::prepare(request, stop, startup).await?,
         ));
     }
-    if claude_session::supported(provider) {
+    if (one_turn::active() && provider == Provider::Claude) || claude_session::supported(provider) {
         return Ok(Box::new(
             claude_session::prepare(request, stop, startup).await?,
         ));
@@ -997,7 +995,6 @@ pub(crate) async fn run(
 ) {
     let prepared = async {
         let request = OpenSession::parse(id.provider, frame.ok_or_else(invalid)?)?;
-        #[cfg(test)]
         let request = one_turn::bind_environment(request);
         let startup = deadline_after(request.startup, start);
         let (adapter, claim, modes) = {
@@ -1137,7 +1134,6 @@ pub(crate) async fn run(
         Ok(None) => (Ok(()), Value::Null),
         Err(error) => (Err(error), Value::Null),
     };
-    #[cfg(test)]
     if one_turn::complete(outcome.as_ref().err()) {
         return;
     }
@@ -1393,16 +1389,7 @@ impl<'a> Session<'a> {
             #[cfg(debug_assertions)]
             observations: transport.observations.clone(),
             commands: HashSet::new(),
-            pending_send: {
-                #[cfg(test)]
-                {
-                    one_turn::initial_send(writer)
-                }
-                #[cfg(not(test))]
-                {
-                    None
-                }
-            },
+            pending_send: one_turn::initial_send(writer),
             pending_mode: None,
             pending_title: None,
             title_control: transport.title_control,
@@ -1545,7 +1532,6 @@ impl<'a> Session<'a> {
     }
 
     fn emit(&self, kind: &str, turn: Option<u64>, data: Value, capacity: SessionCapacity) -> bool {
-        #[cfg(test)]
         if one_turn::active() {
             return one_turn::event(self.writer, self.event_frame(kind, turn, data), capacity);
         }
@@ -1567,6 +1553,9 @@ impl<'a> Session<'a> {
                 SessionCapacity::ConfirmedTitle(Arc::clone(&credit)),
             );
         }
+        if one_turn::active() && command.id.is_empty() {
+            return;
+        }
         write_command_result(self.writer, self.id, &command.id, credit, error);
         #[cfg(debug_assertions)]
         self.observations.send_if_modified(|state| {
@@ -1580,7 +1569,6 @@ impl<'a> Session<'a> {
         frame: Map<String, Value>,
         result: OwnedSemaphorePermit,
     ) -> Result<()> {
-        #[cfg(test)]
         if one_turn::active() && frame.get("type").and_then(Value::as_str) != Some("approval_reply")
         {
             return Err(invalid());
@@ -2158,7 +2146,6 @@ impl<'a> Session<'a> {
             }
             ProviderEvent::InputClosed => self.input_closed = true,
             ProviderEvent::Failed(error) => {
-                #[cfg(test)]
                 one_turn::complete(Some(&error));
                 // A native result may still arrive while the failed connection drains.
                 if stop.is_none()
@@ -2235,7 +2222,6 @@ impl<'a> Session<'a> {
                 return Ok(());
             }
         }
-        #[cfg(test)]
         if one_turn::active() {
             one_turn::restrict_request(&mut pending.request);
             if approval::offered_refusal(&pending.request.preview).is_none() {
@@ -2493,7 +2479,6 @@ impl<'a> Session<'a> {
             self.observations
                 .send_modify(|state| state.finished = turn.id);
         }
-        #[cfg(test)]
         if one_turn::active() {
             self.closing = true;
         }
@@ -2657,7 +2642,7 @@ mod tests {
                         session.pump(&mut events, &close, false).unwrap();
                         let card = session.writer.take_session_event().unwrap();
                         let choice = if (policy == "auto_approve") != forged { "allow" } else { "deny" };
-                        session.approval_reply(Command { id:"reply".into(), result:session.writer.command_slots_for_test() },
+                        session.approval_reply(Command { id:"reply".into(), result:session.writer.reserve_command_slot() },
                             json!({"request_id":card["data"]["request_id"],"decision":choice}).as_object().unwrap()).unwrap();
                         session.pump(&mut events, &close, false).unwrap();
                         if forged {
@@ -2696,7 +2681,7 @@ mod tests {
                             .as_object()
                             .unwrap()
                             .clone(),
-                            session.writer.command_slots_for_test(),
+                            session.writer.reserve_command_slot(),
                         )
                         .unwrap();
                     let result = session.writer.take_session_event().unwrap();
@@ -2774,7 +2759,7 @@ mod tests {
                         .approval_reply(
                             Command {
                                 id: "reply".into(),
-                                result: session.writer.command_slots_for_test(),
+                                result: session.writer.reserve_command_slot(),
                             },
                             json!({"request_id":card["data"]["request_id"],"decision":decision})
                                 .as_object()
@@ -2979,7 +2964,7 @@ mod tests {
                         kind.into(),
                         json!({"type":"approval_reply","request_id":review["data"]["review_id"],"decision":"allow"})
                             .as_object().unwrap().clone(),
-                        session.writer.command_slots_for_test(),
+                        session.writer.reserve_command_slot(),
                     ).unwrap();
                     session.pump(&mut events, &close, false).unwrap();
                     let refusal = session.writer.take_session_event().unwrap();
@@ -2991,7 +2976,7 @@ mod tests {
                     "grant".into(),
                     json!({"type":"approval_reply","request_id":request_id,"decision":"allow"})
                         .as_object().unwrap().clone(),
-                    session.writer.command_slots_for_test(),
+                    session.writer.reserve_command_slot(),
                 ).unwrap();
                 session.pump(&mut events, &close, false).unwrap();
                 let Ok(Control::Approval(dispatch)) = controls.try_recv() else {
@@ -3029,7 +3014,7 @@ mod tests {
                         .approval_reply(
                             Command {
                                 id: "grant".into(),
-                                result: session.writer.command_slots_for_test(),
+                                result: session.writer.reserve_command_slot(),
                             },
                             reply.as_object().unwrap(),
                         )
@@ -3137,7 +3122,7 @@ mod tests {
                         .approval_reply(
                             Command {
                                 id: "grant".into(),
-                                result: session.writer.command_slots_for_test(),
+                                result: session.writer.reserve_command_slot(),
                             },
                             json!({
                                 "request_id":issued["data"]["request_id"], "decision":"allow"
@@ -3237,7 +3222,7 @@ mod tests {
                         .approval_reply(
                             Command {
                                 id: decision.into(),
-                                result: session.writer.command_slots_for_test(),
+                                result: session.writer.reserve_command_slot(),
                             },
                             json!({"request_id":issued["data"]["request_id"], "decision":decision})
                                 .as_object()
@@ -3323,7 +3308,7 @@ mod tests {
                             .as_object()
                             .unwrap()
                             .clone(),
-                        session.writer.command_slots_for_test(),
+                        session.writer.reserve_command_slot(),
                     )
                     .unwrap();
                 session.pump(&mut events, &close, false).unwrap();
@@ -3396,7 +3381,7 @@ mod tests {
                     .approval_reply(
                         Command {
                             id: "deny".into(),
-                            result: session.writer.command_slots_for_test(),
+                            result: session.writer.reserve_command_slot(),
                         },
                         json!({"request_id":issued["data"]["request_id"], "decision":"deny"})
                             .as_object()

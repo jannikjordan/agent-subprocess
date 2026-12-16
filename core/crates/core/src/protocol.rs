@@ -21,6 +21,7 @@ pub const PROTOCOL: u32 = 1;
 /// The opt-in request features this core implements on the wire, sent in
 /// `hello`. An SDK sends an opt-in field only when its feature is listed.
 pub const FEATURES: &[&str] = &[
+    "run_user_cli",
     "session",
     "interactive",
     "interactive_permission_modes",
@@ -50,6 +51,8 @@ pub struct RunFrame {
     pub prompt: String,
     pub selection: ModelSelection,
     pub permissions: String,
+    pub(crate) workspace_trusted: bool,
+    pub(crate) approval_timeout_seconds: Option<f64>,
     pub(crate) selector_failure: Option<Box<Failure>>,
     pub deadline_seconds: f64,
     pub executable: Option<Vec<String>>,
@@ -176,9 +179,26 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     }
     if !matches!(
         frame.get("permissions").and_then(Value::as_str),
-        Some("prompt_only" | "workspace_read")
+        Some("prompt_only" | "workspace_read" | "user_cli")
     ) {
         return Some(invalid("permissions"));
+    }
+    if frame.get("permissions").and_then(Value::as_str) == Some("user_cli") {
+        if frame.get("workspace_trusted") != Some(&Value::Bool(true)) {
+            return Some(Failure::new(
+                "invalid_request",
+                crate::run_rules::CONFIGURED_CONSENT,
+            ));
+        }
+        if frame.get("approval_timeout_seconds").is_some_and(|x| {
+            !x.as_f64()
+                .is_some_and(|n| n.is_finite() && n > 0.0 && n <= 315360000.0)
+        }) {
+            return Some(Failure::new(
+                "invalid_request",
+                crate::run_rules::CONFIGURED_TIMEOUT,
+            ));
+        }
     }
     if persistent(frame).is_err() {
         return Some(invalid("session"));
@@ -199,7 +219,9 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
         return crate::session::approval::check_policy(Some(policy), "run", "", "ask", "ephemeral")
             .err();
     }
-    if let Some(timeout) = frame.get("approval_timeout_seconds") {
+    if let Some(timeout) = frame.get("approval_timeout_seconds")
+        && frame.get("permissions").and_then(Value::as_str) != Some("user_cli")
+    {
         return Some(
             if !timeout.as_f64().is_some_and(|x| x.is_finite() && x > 0.0) {
                 Failure::new(
@@ -224,7 +246,8 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
     };
-    let scoped = frame.contains_key("approval_policy")
+    let scoped = frame.get("permissions").and_then(Value::as_str) == Some("user_cli")
+        || frame.contains_key("approval_policy")
         || frame.contains_key("approval_timeout_seconds")
         || frame.contains_key("output_schema")
         || frame.contains_key("reports")
@@ -261,6 +284,10 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                     .ok_or(())?
                     .to_owned()
             },
+            workspace_trusted: frame.get("workspace_trusted") == Some(&Value::Bool(true)),
+            approval_timeout_seconds: frame
+                .get("approval_timeout_seconds")
+                .and_then(Value::as_f64),
             selector_failure: scoped
                 .then(|| run_selector_failure(frame))
                 .flatten()
@@ -605,6 +632,7 @@ const RUN: &[Field] = &[
     plain("effort"),
     // A numeric decode failure must not discard the feature presence or identity.
     payload("permissions"),
+    consent("workspace_trusted"),
     payload("deadline_seconds"),
     plain("executable"),
     payload("session"),
@@ -635,7 +663,8 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
     Inbound::InvalidRun {
         run_id,
         provider,
-        scoped: presence.contains_key("approval_policy")
+        scoped: presence.contains_key("workspace_trusted")
+            || presence.contains_key("approval_policy")
             || presence.contains_key("approval_timeout_seconds")
             || presence.contains_key("output_schema")
             || presence.contains_key("reports")
@@ -1058,8 +1087,8 @@ impl Writer {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn command_slots_for_test(&self) -> OwnedSemaphorePermit {
+    /// Reserve available control capacity before submitting an internal command.
+    pub(crate) fn reserve_command_slot(&self) -> OwnedSemaphorePermit {
         Arc::clone(&self.command_slots).try_acquire_owned().unwrap()
     }
 
@@ -1404,6 +1433,33 @@ mod tests {
     use crate::exact_json::{Payload, ReadError};
 
     #[test]
+    fn configured_consent_is_explicit_and_duplicate_aware() {
+        let prefix = r#"{"type":"run","run_id":"configured","provider":"claude","cwd":"/synthetic","prompt":"Synthetic","permissions":"user_cli","deadline_seconds":5"#;
+        for (consent, accepted) in [
+            ("", false),
+            (",\"workspace_trusted\":false", false),
+            (",\"workspace_trusted\":null", false),
+            (",\"workspace_trusted\":true", true),
+        ] {
+            let Inbound::Run(request) =
+                parse_frame(format!("{prefix}{consent}}}").as_bytes(), true)
+            else {
+                panic!("attributable request");
+            };
+            assert_eq!(request.workspace_trusted, accepted);
+            assert_eq!(request.selector_failure.is_none(), accepted);
+        }
+        assert!(matches!(
+            parse_frame(
+                format!("{prefix},\"workspace_trusted\":true,\"workspace_trusted\":true}}")
+                    .as_bytes(),
+                true
+            ),
+            Inbound::InvalidRun { .. }
+        ));
+    }
+
+    #[test]
     fn raw_request_projection_retains_attribution_and_rejects_repeated_payloads() {
         const FIELDS: &[Field] = &[
             plain("type"),
@@ -1535,7 +1591,7 @@ mod tests {
         assert!(writer.session_event(title("older"), SessionCapacity::TitleUpdate));
         assert_eq!(writer.take_session_event(), Some(Value::Null));
 
-        let credit = Arc::new(writer.command_slots_for_test());
+        let credit = Arc::new(writer.reserve_command_slot());
         let confirmed = title("confirmed");
         let receipt = json!({"kind":"command_result","data":{"command_id":"rename","outcome":"accepted","error":null}});
         assert!(writer.session_event(
@@ -1749,7 +1805,7 @@ mod tests {
             ),
             (
                 "permissions",
-                "Invalid permissions. Expected prompt_only or workspace_read.",
+                "Invalid permissions. Expected prompt_only, workspace_read or user_cli.",
             ),
             (
                 "session",

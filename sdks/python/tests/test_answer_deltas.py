@@ -146,7 +146,7 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         base = RunRequest('codex', '.', Prompt.text('Synthetic.'), answer_deltas=True)
         for fields, message in (
             ({'deadline_seconds': False}, 'The deadline must be a finite number of seconds above zero.'),
-            ({'permissions': None}, 'Invalid permissions. Expected prompt_only or workspace_read.'),
+            ({'permissions': None}, 'Invalid permissions. Expected prompt_only, workspace_read or user_cli.'),
             ({'session': None}, 'Invalid session. Expected ephemeral or persistent.'),
             ({'resume_session_id': False}, 'Invalid resume_session_id. Expected a lowercase UUID.'),
             ({'answer_deltas': 1}, 'Invalid answer_deltas. Expected a boolean.'),
