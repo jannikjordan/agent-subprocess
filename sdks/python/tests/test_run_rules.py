@@ -97,8 +97,7 @@ class EvaluatorTest(unittest.TestCase):
         self.assertEqual(refusal(mode), (
             "unsupported_setting",
             'Claude structured output (output_schema) cannot use permissions="workspace_read" on Windows. '
-            "Workspace reads require macOS. Requires a Claude build and worker advertising output_schema "
-            f"for prompt_only and fresh ephemeral. {SCHEMA_FRESH}",
+            f"Workspace reads require macOS. {SCHEMA_FRESH}",
         ))
 
     def test_a_route_without_evidence_is_unverified_with_a_verified_alternative(self):
