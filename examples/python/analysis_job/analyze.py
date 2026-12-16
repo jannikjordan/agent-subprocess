@@ -6,9 +6,15 @@ import json
 import sys
 from pathlib import Path
 
-from agent_subprocess import Client, Prompt, RunRequest
+from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
+SUMMARY_SCHEMA = {
+    "type": "object",
+    "properties": {"action": {"type": "string"}, "summary": {"type": "string"}},
+    "required": ["action", "summary"],
+    "additionalProperties": False,
+}
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -27,6 +33,12 @@ def parse_args() -> argparse.Namespace:
     shared.add_argument("--provider", choices=("codex", "claude"), required=True)
     shared.add_argument("--prompt-file", type=Path, default=EXAMPLE_DIR / "task.md")
     shared.add_argument("--cwd", type=Path, default=EXAMPLE_DIR)
+    shared.add_argument(
+        "--structured", action="store_true", help="Request a summary object"
+    )
+    shared.add_argument(
+        "--answer-deltas", action="store_true", help="Require native live text"
+    )
     shared.add_argument("--model", help="Provider model name or alias")
     shared.add_argument("--effort", help="Provider reasoning effort")
     shared.add_argument(
@@ -85,11 +97,17 @@ async def analyze(args: argparse.Namespace, client: Client) -> int:
         model=args.model,
         effort=args.effort,
         deadline_seconds=60,
+        output_schema=SUMMARY_SCHEMA if args.structured else None,
+        answer_deltas=args.answer_deltas,
     )
     if args.command == "stream":
         async with client.start(request) as session:
             async for event in session.events():
-                if event.kind in {"answer_delta", "answer_snapshot"} and event.text:
+                if (
+                    event.kind in {"answer_delta", "answer_snapshot"}
+                    and event.text
+                    and not args.structured
+                ):
                     print(f"{event.kind}: {event.text}", file=sys.stderr, flush=True)
                 elif event.kind == "activity" and event.activity:
                     print(event.activity, file=sys.stderr, flush=True)
@@ -104,7 +122,15 @@ async def analyze(args: argparse.Namespace, client: Client) -> int:
         detail = f"{error.code}: {error.message}" if error else result.status
         print(detail, file=sys.stderr)
         return 1
-    print(result.text)
+    if args.structured:
+        proposal = result.structured_output
+        # Schema validation checks shape. The application owns authorization.
+        if proposal is None or proposal.get("action") != "display":
+            print("Summary action is not authorized.", file=sys.stderr)
+            return 1
+        print(proposal["summary"])
+    else:
+        print(result.text)
     return 0
 
 
@@ -122,6 +148,9 @@ def main() -> int:
         return asyncio.run(
             analyze(args, Client(executables={args.provider: executable}))
         )
+    except RunSettingError as error:
+        print(f"{error.code}: {error.message}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 130
 

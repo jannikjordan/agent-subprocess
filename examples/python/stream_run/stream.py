@@ -30,6 +30,9 @@ def parse_args() -> argparse.Namespace:
     parser = ArgumentParser(prog="python stream.py")
     parser.add_argument("--provider", choices=("codex", "claude"), default="claude")
     parser.add_argument("--prompt", default=PROMPT, help="Prompt text, for --live")
+    parser.add_argument(
+        "--answer-deltas", action="store_true", help="Require native live text"
+    )
     parser.add_argument("--model", help="Provider model name or alias")
     parser.add_argument(
         "--live", action="store_true", help="Use the installed provider CLI and its login"
@@ -37,9 +40,17 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def describe_event(event: RunEvent) -> str:
+def describe_event(event: RunEvent, answer: str | None = None) -> str:
     """One line per event: its order, its kind and what it carries."""
-    detail = event.text if event.text is not None else event.activity
+    if event.kind == "report" and event.report is not None:
+        return f"{event.sequence:>2} report (unverified): {event.report.name} {dict(event.report.fields)!r}"
+    detail = (
+        answer
+        if answer is not None
+        else event.text
+        if event.text is not None
+        else event.activity
+    )
     line = f"{event.sequence:>2} {event.kind}"
     return line if detail is None else f"{line}: {detail!r}"
 
@@ -64,12 +75,24 @@ def show(line: str) -> None:
 async def stream(client: Client, request: RunRequest) -> RunResult:
     """Show every event and the result, also when the caller cancels."""
     session = None
+    answer = ""
     try:
         # Leaving this block cancels a run that is still active and waits for
         # its result.
         async with client.start(request) as session:
             async for event in session.events():
-                show(describe_event(event))
+                if event.kind == "answer_delta":
+                    answer += event.text or ""
+                elif event.kind == "answer_snapshot":
+                    answer = event.text or ""
+                show(
+                    describe_event(
+                        event,
+                        answer
+                        if event.kind in {"answer_delta", "answer_snapshot"}
+                        else None,
+                    )
+                )
             result = await session.wait()
     except asyncio.CancelledError:
         # On Ctrl-C, asyncio.run cancels this task. The session has settled by
@@ -93,6 +116,7 @@ def main() -> int:
         prompt=Prompt.text(args.prompt),
         model=args.model,
         deadline_seconds=60,
+        answer_deltas=args.answer_deltas,
     )
 
     try:
