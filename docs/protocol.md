@@ -530,6 +530,9 @@ core that implements it lists `interactive` in `hello.features`; the
 provider inventory says which providers support it. Restricted runs are
 unchanged.
 
+A peer advertising `interactive_event_credit` also supports the optional
+[event window and terminal command barrier](#negotiated-interactive-event-credit).
+
 1. The core writes `hello`; the SDK checks it and writes `open_session`.
 2. The core starts the provider, attests it and writes a `session` event.
 3. The SDK writes commands (`send`, `approval_reply`, `interrupt`,
@@ -841,13 +844,17 @@ next `send` starts the work.
 
 ### Backpressure, draining and order
 
+[Negotiated event credit](#negotiated-interactive-event-credit) changes stdout
+selection and SDK buffering. The provider backlog and cleanup bounds below
+apply in both modes; the queue-and-reserve SDK rules describe the legacy path.
+
 The core reads provider output at all times, also while the SDK does not
 read, so the provider's replies to control requests (an interrupt
 acknowledgement, a control response) are always read and acted on. It
 keeps two outbound lanes for the SDK and one writer that drains them:
 
-- The control lane holds `command_result` frames, the only frames with
-  priority: each is written ahead of queued events, after the frame being
+- The control lane holds `command_result` frames, the priority frames in
+  legacy mode: each is written ahead of queued events, after the frame being
   written. The core reserves a result slot before admitting each command
   and returns it after writing the result. It admits at most
   `session_queue_frames` ordinary commands ahead of their written results.
@@ -925,7 +932,7 @@ close before confirming the stdin cutoff, the session reports `provider_error`.
   deadline before reporting any unresolved write as lost.
 - `finished` is the last frame, written after cleanup.
 
-SDK side, the same rules in every SDK:
+Legacy SDK side, the same rules in every SDK:
 
 - Its public queue drops droppable kinds only, and its overflow is sticky
   until the next `turn_finished`; then it emits one `notice` with reason
@@ -1473,3 +1480,86 @@ either operation. A missing bit gives `core_error` without a request write.
 The bit grants no route eligibility. Qualified policy evidence is keyed by
 operation, provider, OS, mode, retention and policy value in
 `protocol/run-evidence.json`; no policy cells are currently enabled.
+
+
+## Negotiated interactive event credit
+
+A core lists `interactive_event_credit` in `hello.features`. An SDK opts in by
+adding `event_window: {"frames":512,"bytes":34603008}` to `open_session`.
+Both fields are required: frames is 1-512 and bytes is 33,554,432-34,603,008.
+Counts introduced by this extension require unsigned decimal integer tokens,
+without fractions or exponents. Duplicate recognized fields, missing fields,
+wrong types and arithmetic overflow are invalid. Unknown fields remain ignored.
+Invalid windows fail with `invalid_request` before provider launch. A valid
+window takes effect before startup output, including preparation failure.
+Without advertisement or selection, the complete legacy behavior applies and
+neither peer sends extension frames.
+
+Every non-droppable `session_event` except `command_result` consumes one frame
+and its exact encoded byte count, including LF and final sequence. The core
+reserves both atomically before writing and keeps an outstanding FIFO ledger.
+The window includes partial writes, pipe contents, decoded events and credit
+in transit. A blocked event stays at the FIFO head; receipts remain eligible.
+Sequence is assigned on selection, so intervening receipts can change the
+encoded size. Each legal core frame fits the minimum empty byte window.
+No queue lock is held during pipe I/O.
+
+On public consumption the SDK sends
+`{"type":"event_credit","session_ref":"s1","through":17}` through its sole
+stdin writer. The through value is 1 through unsigned 64-bit maximum and must
+name an outstanding credited event. It cumulatively acknowledges that exact
+FIFO prefix. Identity mismatch, unsolicited credit, duplicates, stale credit
+and future or noncredited sequences are invalid frames. Credit creates no
+command ID, receipt or event sequence. The core processes it before command
+admission. The SDK keeps only the latest unsent acknowledgement and services
+commands and credit fairly. Decoding stdout never waits for a credit write.
+
+The SDK uses one FIFO bounded by the negotiated counts. Droppable events use
+only spare capacity and consume no credit. Before accepting a credited arrival,
+it evicts enough droppable events, suppresses further affected updates and
+emits one local `stream_truncated` immediately after that turn's terminal.
+Local notices return no credit. Validated receipts settle waiters immediately
+and have an independent limit of 16,385 frames of 2,048 UTF-8 bytes each,
+including LF. Cancelling a waiter does not remove its public receipt. Iteration
+merges FIFO heads by wire sequence. Oversized rejected receipts replace only
+`error.message` with `The command was rejected.` after final sequence assignment.
+Identity, outcome, code and reason remain intact. A remaining violation is a
+core framing failure. SDKs reject oversized receipts before settling waiters.
+Confirmed title writes use 256 independent permits, reserved before native
+dispatch and released after writing titles. Saturation rejects the command
+with `cancelled/event_backlog_full`; command permits end after receipt writes.
+
+After provider settlement, command rejection, turn completion and cleanup, the
+core atomically seals receipt production. It finishes the current write,
+flushes queued receipts, then emits exactly one priority barrier:
+
+```json
+{"type":"commands_done","session_ref":"s1","provider":"codex","last_sequence":18,"ordinary_count":2,"close_id":null,"status":"failed","error_code":"provider_error"}
+```
+
+All fields are required. The barrier consumes no sequence. `last_sequence`
+is the preceding event sequence, 0 through unsigned 64-bit maximum.
+`ordinary_count` is the independently recorded admitted ordinary command
+prefix, including a command-limit rejection, from 0 through 16,385. `close_id`
+is the separately admitted priority close ID or null. Status and error code
+use the session enums; error is null exactly for `closed`. The SDK checks
+identity, sequence, the exact receipt set for that prefix and priority close,
+and terminal consistency. Unadmitted commands racing provider exit may remain
+unanswered; missing admitted receipts are errors. Successful explicit close
+requires its accepted receipt; idle closure needs none. Duplicate barriers,
+unsolicited barriers, receipts after the barrier and negotiated `finished`
+without a barrier are frame errors.
+
+On the barrier the SDK stops admission and policy submission, retires credit
+and settles unsent or unadmitted waiters with terminal failure or
+`session_closing`, preserving settled outcomes. The core permanently disables
+credit gating and drains remaining events in FIFO order, then writes `finished`
+last with matching status and error code. Valid acknowledgements already in
+transit can retire their outstanding ledger prefixes. No further stdin
+participation is required. EOF and ordinary provider exit preserve lossless
+events. During terminal reader backpressure the SDK pauses the ordinary exit
+watchdog, while an abandoned consumer retains the bounded stall failure.
+Explicit close or cancellation switches to counted draining even during that
+wait, merging discard accounting into one local `events_discarded` notice.
+Protected core frames and close grace remain unchanged. Malformed transport
+and unexpected stdout EOF retain the existing failure and cleanup behavior.

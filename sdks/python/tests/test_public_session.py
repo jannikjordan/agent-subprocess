@@ -159,6 +159,14 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(_core.CoreTransport, "_wait_flow", observe_wait))
         return waiting
 
+    def use_credited_queue(self, frames=1):
+        """Use a small credited FIFO to expose deterministic reader pressure."""
+        from agent_subprocess._session_queue import CreditedSessionQueue
+        class Queue(CreditedSessionQueue):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, frames=frames, **kwargs)
+        self.enterContext(patch.object(_session_api, "CreditedSessionQueue", Queue))
+
     async def test_old_core_refuses_open_without_writing(self):
         for features, mode, retention in (
             ((), "ask", "persistent"), (("interactive",), "auto_review", "persistent"),
@@ -887,6 +895,107 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
                     call.cancel()
                 await asyncio.gather(*calls, return_exceptions=True)
 
+
+    async def test_negotiated_reply_receipts_bypass_lossless_backlog(self):
+        self.use_credited_queue()
+        script = Script(features=("interactive", "interactive_event_credit"))
+        script.steps.append(_READ)
+        script.event("approval_request", "t1", request_id="manual", kind="command",
+                     decisions=["accept", "decline"], preview_complete=True,
+                     action={"command":"synthetic", "cwd":"/synthetic"})
+        script.steps.extend([_READ, _READ, _READ])  # credit, reply, interrupt
+        script.event("answer_snapshot", "t1", text="lossless message 0")
+        script.result("reply")
+        script.result("interrupt")
+        script.steps.append({"emit": {
+            "type":"commands_done", "session_ref":_REF, "provider":script.provider,
+            "last_sequence":script.sequence, "ordinary_count":2, "close_id":None,
+            "status":"closed", "error_code":None,
+        }})
+        for i in (1, 2):
+            script.event("answer_snapshot", "t1", text=f"lossless message {i}")
+        script.event("approval_resolved", "t1", request_id="manual", reason="answered", decision="decline")
+        script.finish()
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "reply", "interrupt")
+            events = []
+            async for event in session.events():
+                events.append(event)
+                if event.kind == "approval_request":
+                    reply = asyncio.create_task(session.reply(event.request_id, "decline"))
+                    interrupt = asyncio.create_task(session.interrupt())
+                    results = await asyncio.gather(reply, interrupt)
+                    self.assertEqual([result.outcome for result in results], ["accepted", "accepted"])
+            self.assertEqual([event.sequence for event in events[:-1]], list(range(1,8)))
+            self.assertEqual([event.text for event in events if event.kind == "answer_snapshot"],
+                             [f"lossless message {i}" for i in range(3)])
+            self.assertEqual(sum(event.kind == "approval_resolved" for event in events), 1)
+            self.assertEqual(events[-1].result.status, "closed")
+
+    async def test_close_and_cancel_wake_a_terminal_reader_wait(self):
+        self.use_credited_queue()
+        waiting = self.observe_reader_wait()
+        for action in ("close", "cancel"):
+            with self.subTest(action=action):
+                waiting.clear()
+                script = Script(features=("interactive", "interactive_event_credit"))
+                script.steps.append(_READ)
+                script.event("answer_snapshot", "t1", text="first")
+                script.steps.append({"emit": {
+                    "type":"commands_done", "session_ref":_REF, "provider":script.provider,
+                    "last_sequence":1, "ordinary_count":0, "close_id":None,
+                    "status":"closed", "error_code":None,
+                }})
+                script.event("answer_snapshot", "t1", text="second")
+                script.finish()
+                async with asyncio.timeout(_BUDGET):
+                    session = await self.open(script)
+                    await waiting.wait()
+                    if action == "close":
+                        with self.assertRaises(SessionError) as error:
+                            await session.close()
+                        self.assertEqual(error.exception.code, "session_closing")
+                    else:
+                        session._transport.cancel()
+                        await session._transport.result()
+                    events = await self.events(session)
+                    self.assertEqual([event.text for event in events if event.kind == "answer_snapshot"], ["first"])
+                    notices = [event for event in events if event.kind == "notice"]
+                    self.assertEqual(len(notices), 1)
+                    self.assertEqual((notices[0].reason, notices[0].count), ("events_discarded", 1))
+                    self.assertEqual(events[-1].kind, "finished")
+
+    async def test_terminal_policy_approval_backlog_preserves_lossless_output(self):
+        from agent_subprocess import _run_rules
+        self.use_credited_queue()
+        row = ("interactive", "claude", _run_rules.host_os(), "ask", "persistent", "auto_approve")
+        self.enterContext(patch.object(_protocol_tables, "POLICY_EVIDENCE", (row,)))
+        script = Script(features=("interactive", "interactive_event_credit", "approval_policy"))
+        script.steps.append(_READ)
+        script.event("answer_snapshot", "t1", text="first")
+        script.steps.append({"emit": {
+            "type":"commands_done", "session_ref":_REF, "provider":script.provider,
+            "last_sequence":1, "ordinary_count":0, "close_id":None,
+            "status":"failed", "error_code":"provider_error",
+        }})
+        script.event("approval_request", "t1", request_id="late", kind="command",
+                     decisions=["accept", "decline"], preview_complete=True,
+                     action={"command":"synthetic", "cwd":"/synthetic"})
+        script.event("answer_snapshot", "t1", text="last")
+        script.event("approval_resolved", "t1", request_id="late", reason="draining", decision="decline")
+        script.finish(status="failed", error={"code":"provider_error", "message":"Synthetic exit."})
+        waiting = self.observe_reader_wait()
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, approval_policy="auto_approve")
+            with patch.object(session._transport, "cancel", wraps=session._transport.cancel) as cancel:
+                await waiting.wait()
+                events = await self.events(session)
+                self.assertEqual([event.sequence for event in events[:-1]], [1,2,3,4])
+                self.assertEqual(events[-1].result.error.code, "provider_error")
+                self.assertFalse(any(event.kind == "notice" for event in events))
+                self.assertFalse(session._policy_tasks)
+                cancel.assert_not_called()
+                self.assertEqual([frame["type"] for frame in await self.writes(session)], ["open_session"])
 
     async def test_lossless_backlog_before_reply_receipt_fails_bounded_without_grant(self):
         self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=1)))

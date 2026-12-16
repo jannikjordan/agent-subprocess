@@ -1,0 +1,46 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A valid event window activates the barrier even when session preparation fails before provider launch.",
+  "operation": "frames",
+  "requires": [
+    "interactive_event_credit"
+  ],
+  "request": {
+    "frames": [
+      {
+        "type": "open_session",
+        "session_ref": "{session_ref}",
+        "provider": "codex",
+        "cwd": "{cwd}",
+        "permissions": "invalid",
+        "workspace_trusted": true,
+        "approval_mode": "ask",
+        "event_window": {
+          "frames": 1,
+          "bytes": 33554432
+        }
+      }
+    ]
+  },
+  "expect": {
+    "frames": [
+      {
+        "type": "commands_done",
+        "last_sequence": 0,
+        "ordinary_count": 0,
+        "close_id": null,
+        "status": "failed",
+        "error_code": "invalid_request"
+      }
+    ],
+    "finished": {
+      "type": "finished",
+      "session": {
+        "status": "failed",
+        "error": {
+          "code": "invalid_request"
+        }
+      }
+    }
+  }
+}

@@ -36,6 +36,10 @@
 
 ### Fixed
 
+- Prevent awaited interactive replies from stalling behind lossless event
+  backlogs by negotiating bounded event credit and a terminal command barrier.
+  Older cores and SDKs retain the legacy transport behavior.
+
 - Preserve native approval scope through adapter normalization and native dispatch.
   Run policy discovery now returns the same refusal as request preflight.
 

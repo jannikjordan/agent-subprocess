@@ -43,7 +43,7 @@ from typing import Any
 
 from ._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_events import SessionFailure, SessionResult
-from ._session_wire import SessionFrames, encode_open_session
+from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._wire import (
     CANCEL_FRAME,
     Finished,
@@ -250,8 +250,8 @@ class SessionOperation:
     request: SessionRequest
     executable: object = None
 
-    def frame(self) -> bytes:
-        return encode_open_session(self.session_ref, self.request, self.executable)
+    def frame(self) -> SessionOpenEncodings:
+        return prepare_open_session(self.session_ref, self.request, self.executable)
 
     def inbound(self) -> SessionFrames:
         return SessionFrames(
@@ -696,7 +696,7 @@ class _StartupEnded(Exception):
 @dataclass(frozen=True, slots=True)
 class _Prepared:
     core: Path
-    request: RequestFrame | bytes
+    request: RequestFrame | bytes | SessionOpenEncodings
     inbound: InboundFrames | SessionFrames
 
 
@@ -1093,6 +1093,7 @@ class CoreTransport:
         on_settled: Callable[[Finished], None] | None = None,
         session_sink: SessionSink | None = None,
         session_can_read: Callable[[], bool] | None = None,
+        session_negotiate: Callable[[bool], None] | None = None,
         trace=None,
     ):
         self._loop = asyncio.get_running_loop()
@@ -1104,6 +1105,7 @@ class CoreTransport:
         self._sink = sink
         self._on_settled = on_settled
         self._session_sink = session_sink
+        self._session_negotiate = session_negotiate
         self._session_can_read = session_can_read
         self._opening_hello: Hello | None = None
         self._session_hello: Hello | None = None
@@ -1131,7 +1133,7 @@ class CoreTransport:
         self._stdin: asyncio.WriteTransport | None = None
         # Built once the request is known to be valid: an invalid one fails before.
         self._inbound: InboundFrames | SessionFrames | None = None
-        self._request: RequestFrame | bytes | None = None
+        self._request: RequestFrame | bytes | SessionOpenEncodings | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
         self._inventory_hello: tuple[str, ...] = ()
@@ -1193,6 +1195,11 @@ class CoreTransport:
                 self._facts.reader_paused = False
                 self._facts.reader_resumed_at = self._now()
                 self._evaluate()
+
+    def session_command_sent(self, command_id: str, closing: bool) -> None:
+        """Record the command prefix for terminal barrier validation."""
+        assert isinstance(self._inbound, SessionFrames)
+        self._inbound.command_sent(command_id, closing)
 
     def session_progress(self) -> None:
         """Record public consumption or a resumed receipt waiter and wake the reader."""
@@ -1710,6 +1717,17 @@ class CoreTransport:
             if self._stdin_closed():
                 self._failed_session_open()
                 return
+            assert isinstance(self._request, SessionOpenEncodings)
+            enabled = "interactive_event_credit" in hello.features
+            selected = self._request.credited if enabled else self._request.legacy
+            if len(selected) > 8 * 1024 * 1024:
+                self.session_failed(WireError("invalid_request", "The session request is too large."))
+                return
+            self._request = selected
+            assert isinstance(self._inbound, SessionFrames)
+            self._inbound.select_credit(enabled)
+            if self._session_negotiate is not None:
+                self._session_negotiate(enabled)
             self._opening_hello = hello
         self._send_request(budget)
         if self._facts.cancelled_at is not None:

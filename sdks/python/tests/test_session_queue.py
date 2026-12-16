@@ -203,3 +203,82 @@ class SessionQueueTest(unittest.TestCase):
         self.assertIs(queue.pop(), notice)
         queue.finish()
         self.assertIsNone(queue.pop())
+
+
+class CreditedSessionQueueTest(unittest.TestCase):
+    def queue(self, *, frames=2, window_bytes=10):
+        from agent_subprocess._session_queue import CreditedSessionQueue
+        return CreditedSessionQueue("s1", "codex", frames=frames, window_bytes=window_bytes)
+
+    def frame(self, sequence, kind="answer_snapshot", turn_id="t1", **data):
+        return {**_event(kind, turn_id, **data), "sequence":sequence}
+
+    def test_receipts_have_independent_capacity_and_public_wire_order(self):
+        queue = self.queue(frames=1)
+        event = self.frame(1)
+        receipt = self.frame(2, "command_result", None, command_id="c1")
+        queue.offer(event, 10)
+        self.assertTrue(queue.can_read())
+        queue.offer(receipt, 2048)
+        self.assertIs(queue.pop(), event)
+        self.assertEqual(queue.consumed, 1)
+        queue.consumed = None
+        self.assertIs(queue.pop(), receipt)
+        self.assertIsNone(queue.consumed)
+
+    def test_byte_and_frame_overruns_are_independent(self):
+        for frames, first_size, second_size in [(1, 1, 1), (10, 1, 10)]:
+            with self.subTest(frames=frames):
+                queue = self.queue(frames=frames)
+                queue.offer(self.frame(1), first_size)
+                with self.assertRaises(WireError) as error:
+                    queue.offer(self.frame(2), second_size)
+                self.assertEqual(error.exception.code, "core_error")
+
+    def test_terminal_backpressure_resumes_without_credit(self):
+        queue = self.queue(frames=1)
+        first, second = self.frame(1), self.frame(2, "turn_finished")
+        queue.offer(first, 1)
+        queue.commands_done()
+        with self.assertRaises(WireError) as error:
+            queue.offer(second, 1)
+        self.assertEqual(error.exception.code, "consumer_stalled")
+        self.assertIs(queue.pop(), first)
+        self.assertIsNone(queue.consumed)
+        self.assertTrue(queue.offer(second, 1))
+        self.assertIs(queue.pop(), second)
+
+    def test_close_during_terminal_backpressure_counts_exact_discards(self):
+        queue = self.queue(frames=1)
+        queue.offer(self.frame(1), 1)
+        queue.commands_done()
+        queue.begin_cancel()
+        self.assertTrue(queue.offer(self.frame(2), 1))
+        queue.finish()
+        self.assertEqual(queue.pop()["sequence"], 1)
+        notice = queue.pop()
+        self.assertEqual(notice["data"], {"reason":"events_discarded", "count":1, "core_count":0, "sdk_count":1})
+        self.assertIsNone(queue.pop())
+
+    def test_evicts_multiple_droppable_updates_and_keeps_sticky_notice_order(self):
+        queue = self.queue(frames=3)
+        queue.offer(self.frame(1, "answer_delta", text="first"), 4)
+        queue.offer(self.frame(2, "answer_delta", text="second"), 4)
+        snapshot = self.frame(3)
+        queue.offer(snapshot, 9)
+        self.assertEqual(queue._used, 9)
+        queue.offer(self.frame(4, "answer_delta", text="suppressed"), 1)
+        self.assertIs(queue.pop(), snapshot)
+        terminal = self.frame(5, "turn_finished")
+        queue.offer(terminal, 1)
+        self.assertIs(queue.pop(), terminal)
+        notice = queue.pop()
+        self.assertEqual(notice["data"], {"reason":"stream_truncated"})
+        self.assertIsNone(notice["sequence"])
+        self.assertIsNone(queue.pop())
+
+    def test_oversized_receipt_is_rejected_before_public_storage(self):
+        queue = self.queue()
+        with self.assertRaises(WireError):
+            queue.offer(self.frame(1, "command_result", None, command_id="c1"), 2049)
+        self.assertFalse(queue._receipts)

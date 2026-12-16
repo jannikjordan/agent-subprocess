@@ -1672,6 +1672,13 @@ fn check_written(
     let mut accepted_sends = HashSet::new();
     let mut turns = HashSet::new();
     let mut active_turn = None;
+    let mut barrier: Option<&Value> = None;
+    let credited = operation["event_window"]["frames"]
+        .as_u64()
+        .is_some_and(|n| (1..=512).contains(&n))
+        && operation["event_window"]["bytes"]
+            .as_u64()
+            .is_some_and(|n| (33554432..=34603008).contains(&n));
     for (index, frame) in written.iter().enumerate() {
         let problems: Vec<String> = common::message_validator()
             .iter_errors(frame)
@@ -1680,11 +1687,12 @@ fn check_written(
         ensure!(problems.is_empty(), "invalid frame {frame}: {problems:?}");
         let kind = frame["type"].as_str().unwrap_or_default();
         ensure!(
-            kind == event || kind == "finished",
+            kind == event || kind == "finished" || (credited && kind == "commands_done"),
             "the core wrote a {kind} frame during {}",
             operation["type"].as_str().unwrap_or_default()
         );
         if frame["kind"] == "command_result" {
+            ensure!(barrier.is_none(), "receipt after command barrier");
             let data = &frame["data"];
             let command = data["command_id"].as_str().unwrap();
             let sent = sent
@@ -1732,7 +1740,27 @@ fn check_written(
             "{kind} provider {}",
             own["provider"]
         );
-        if kind == "finished" {
+        if kind == "commands_done" {
+            ensure!(barrier.is_none(), "duplicate command barrier");
+            ensure!(
+                frame["last_sequence"] == sequence,
+                "barrier sequence mismatch"
+            );
+            let count = frame["ordinary_count"].as_u64().unwrap() as usize;
+            let total = count + usize::from(!frame["close_id"].is_null());
+            ensure!(total == answered.len(), "barrier receipt count mismatch");
+            if let Some(id) = frame["close_id"].as_str() {
+                ensure!(answered.contains(id), "missing close receipt");
+            }
+            barrier = Some(frame);
+        } else if kind == "finished" {
+            if credited {
+                let done = barrier.ok_or("missing command barrier")?;
+                ensure!(
+                    done["status"] == own["status"] && done["error_code"] == own["error"]["code"],
+                    "terminal barrier mismatch"
+                );
+            }
             ensure!(
                 accepted_sends.is_empty(),
                 "accepted sends without turns: {accepted_sends:?}"

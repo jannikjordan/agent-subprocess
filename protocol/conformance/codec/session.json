@@ -835,6 +835,19 @@
           "expect": {"accept": false, "code": "core_error"}
         }
       ]
+    },
+    {
+      "name": "legacy core output cannot include a credit barrier",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
     }
   ]
 }

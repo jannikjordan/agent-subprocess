@@ -17,31 +17,64 @@
     "close_grace_seconds",
     "control_reserve_bytes",
     "session_queue_frames",
-    "rust_only_operations"
+    "rust_only_operations",
+    "event_window_frames",
+    "event_window_bytes",
+    "receipt_bytes",
+    "receipt_frames",
+    "title_permits"
   ],
   "properties": {
-    "$schema": {"type": "string"},
-    "slack_seconds": {"description": "Scheduling slack a runner adds to a bound.", "type": "number", "exclusiveMinimum": 0},
-    "epsilon_seconds": {"description": "Tolerance when two trace instants must coincide.", "type": "number", "exclusiveMinimum": 0},
-    "reap_bound_seconds": {"description": "Bound for an SDK to end a core it kills.", "type": "number", "exclusiveMinimum": 0},
+    "$schema": {
+      "type": "string"
+    },
+    "slack_seconds": {
+      "description": "Scheduling slack a runner adds to a bound.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "epsilon_seconds": {
+      "description": "Tolerance when two trace instants must coincide.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "reap_bound_seconds": {
+      "description": "Bound for an SDK to end a core it kills.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
     "close_bound_seconds": {
       "description": "Bound for the provider tree to end after host death or close.",
       "type": "number",
       "exclusiveMinimum": 0
     },
-    "run_deadline_seconds": {"description": "Default deadline of a run case.", "type": "number", "exclusiveMinimum": 0},
-    "inventory_deadline_seconds": {"description": "Default deadline of an inventory case.", "type": "number", "exclusiveMinimum": 0},
+    "run_deadline_seconds": {
+      "description": "Default deadline of a run case.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "inventory_deadline_seconds": {
+      "description": "Default deadline of an inventory case.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
     "discovery_roots": {
       "description": "Environment variables a runner points into the case directory (S4).",
       "type": "array",
       "uniqueItems": true,
-      "items": {"type": "string", "pattern": "^[A-Z0-9_]+$"}
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Z0-9_]+$"
+      }
     },
     "trace_names": {
       "description": "The runner trace vocabulary (S7).",
       "type": "array",
       "uniqueItems": true,
-      "items": {"type": "string", "pattern": "^[a-z_]+$"}
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z_]+$"
+      }
     },
     "close_grace_seconds": {
       "description": "Interactive: how long the core waits for a draining provider to exit, and to deliver queued events on close, before it stops the provider and counts the rest as discarded.",
@@ -62,7 +95,34 @@
       "description": "Case operations only the Rust harness runs, because no public SDK API produces them; SDK runners and the package smoke exclude them as host-excluded.",
       "type": "array",
       "uniqueItems": true,
-      "items": {"type": "string"}
+      "items": {
+        "type": "string"
+      }
+    },
+    "event_window_frames": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 512
+    },
+    "event_window_bytes": {
+      "type": "integer",
+      "minimum": 33554432,
+      "maximum": 34603008
+    },
+    "receipt_bytes": {
+      "type": "integer",
+      "minimum": 2048,
+      "maximum": 2048
+    },
+    "receipt_frames": {
+      "type": "integer",
+      "minimum": 16385,
+      "maximum": 16385
+    },
+    "title_permits": {
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 256
     }
   }
 }
