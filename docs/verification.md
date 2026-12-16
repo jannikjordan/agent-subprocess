@@ -474,7 +474,11 @@ one stdin prompt and preserve its exit status through cleanup. Cases cover
 screening before adapter loading, consent and route refusals, prompt and answer
 limits, native record limits, nonzero exit, blocked stdin, early EOF, descendants
 holding pipes, deadline interruption, ordinary overflow, protected approvals,
-accept-only native denial and extra input. Clean/configured ordering tests use
+accept-only native denial and extra input. File barriers hold the native child
+alive during interruption, approvals and saturation, and until after an answer
+is published before a nonzero exit. Cancellation uses the reader StopHandle and
+asserts the exact status and error code. Every case counts terminal publication.
+Clean/configured ordering tests use
 the same workspace and verify separate child environments in both orders and during overlap.
 
 The fixture injects trusted roots and a scripted adapter through task-local

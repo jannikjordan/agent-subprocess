@@ -2,8 +2,6 @@ use super::*;
 use crate::platform::TemporaryDirectory;
 use std::fs;
 
-const _BUDGET: Duration = Duration::from_secs(10);
-
 struct Case {
     root: TemporaryDirectory,
     cwd: PathBuf,
@@ -77,13 +75,32 @@ impl Case {
         fixture: Fixture,
         extra: Vec<Inbound>,
     ) -> (Value, Vec<Value>) {
+        self.run_controlled(request, fixture, extra, |_, _| std::future::ready(()))
+            .await
+    }
+    async fn run_controlled<F, Fut>(
+        &self,
+        request: RunFrame,
+        fixture: Fixture,
+        extra: Vec<Inbound>,
+        observe: F,
+    ) -> (Value, Vec<Value>)
+    where
+        F: FnOnce(Writer, crate::process::StopHandle) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         crate::process::start_test_spawner();
         let output = Writer::new();
         let writer = output.clone();
-        FIXTURE
-            .scope(
+        let (ready, receive) = tokio::sync::oneshot::channel();
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let finished = count.clone();
+        let serve = crate::run_test_hooks::BEFORE_FINISHED.scope(
+            Box::new(move || finished.set(finished.get() + 1)),
+            FIXTURE.scope(
                 fixture,
-                crate::serve(|_, sender, _, _| {
+                crate::serve(|_, sender, _, stop| {
+                    assert!(ready.send(stop).is_ok());
                     sender.try_send(Inbound::Run(request)).unwrap();
                     for frame in extra {
                         sender.try_send(frame).unwrap();
@@ -91,9 +108,19 @@ impl Case {
                     // Retain the reader until completion, without sending EOF.
                     Ok((writer, move || drop(sender)))
                 }),
-            )
-            .await;
+            ),
+        );
+        let observer = async {
+            observe(output.clone(), receive.await.unwrap()).await;
+        };
+        tokio::time::timeout(_BUDGET * 2, async {
+            tokio::join!(serve, observer);
+        })
+        .await
+        .expect("serve/observer barrier");
+        assert_eq!(count.get(), 1, "exactly one terminal publication");
         let result = output.take_finished_for_test().unwrap();
+        assert!(output.take_finished_for_test().is_none());
         let mut frames = Vec::new();
         // Inspect both ordinary and protected frames through the production encoder in later wire tests.
         while let Some(frame) = output.take_event_for_one_turn_test() {
@@ -367,27 +394,20 @@ async fn configured_pending_cards_resolve_without_reader_or_reply() {
 }
 
 #[tokio::test]
-async fn configured_extra_input_and_cancellation_cannot_send_another_prompt() {
-    for extra in [
-        Inbound::Cancel,
-        Inbound::Command(
-            "second".into(),
-            json!({"type":"send", "text":"Second prompt"})
-                .as_object()
-                .unwrap()
-                .clone(),
-        ),
-    ] {
-        let case = Case::new(success());
-        let (result, _) = case
-            .run_with_frames(case.request(), case.fixture(), vec![extra])
-            .await;
-        assert_ne!(result["result"]["status"], "succeeded", "{result}");
-        if let Ok(bytes) = fs::read(case.root.path().join("adapter-observed.json")) {
-            let report: Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(report["turns"].as_u64().unwrap() <= 1);
-        }
-    }
+async fn configured_malformed_input_is_invalid_request() {
+    let case = Case::new(success());
+    let extra = Inbound::Command(
+        "second".into(),
+        json!({"type":"send", "text":"Second prompt"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let (result, _) = case
+        .run_with_frames(case.request(), case.fixture(), vec![extra])
+        .await;
+    assert_eq!(result["result"]["status"], "failed");
+    assert_eq!(result["result"]["error"]["code"], "invalid_request");
 }
 
 #[tokio::test]
@@ -596,4 +616,120 @@ async fn configured_source_change_before_prompt_refuses_native_launch() {
     );
     assert!(!case.root.path().join("native-observed.jsonl").exists());
     assert!(case.root.path().join("cleanup-started").exists());
+}
+
+fn held_child(case: &Case, code: i32) {
+    fs::write(case.root.path().join("native.json"), json!({"run":{"steps":[
+        {"write_pid":"child-started"},{"wait_for_file":"release-child"},{"touch":"child-done"},{"exit":code}
+    ]}}).to_string()).unwrap();
+}
+async fn barrier(path: &Path) {
+    tokio::time::timeout(_BUDGET, async {
+        while !path.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("file barrier");
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_a_live_child_and_settles_once() {
+    let case = Case::new(vec![
+        json!({"await_file":"child-started"}),
+        json!({"await_interrupt":true}),
+        json!({"touch":"interrupt-observed"}),
+        json!({"await_close":true}),
+    ]);
+    held_child(&case, 0);
+    let (result, _) = case
+        .run_controlled(case.request(), case.fixture(), vec![], |_, stop| {
+            let case = &case;
+            async move {
+                barrier(&case.root.path().join("child-started")).await;
+                assert!(!case.root.path().join("child-done").exists());
+                stop.request(StopReason::Cancel);
+            }
+        })
+        .await;
+    assert_eq!(result["result"]["status"], "cancelled");
+    assert_eq!(result["result"]["error"]["code"], "cancelled");
+    assert!(case.root.path().join("interrupt-observed").exists());
+    assert!(case.root.path().join("cleanup-started").exists());
+    assert!(!case.root.path().join("child-done").exists());
+}
+
+#[tokio::test]
+async fn published_answer_does_not_hide_a_later_nonzero_exit() {
+    let mut turn = vec![json!({"await_file":"child-started"})];
+    turn.extend(success());
+    let case = Case::new(turn);
+    held_child(&case, 7);
+    let (result, _) = case
+        .run_controlled(case.request(), case.fixture(), vec![], |writer, _| {
+            let case = &case;
+            async move {
+                tokio::time::timeout(_BUDGET, async {
+                    loop {
+                        if writer
+                            .take_event_for_one_turn_test()
+                            .is_some_and(|e| e["kind"] == "answer_snapshot")
+                        {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("answer while child alive");
+                assert!(case.root.path().join("child-started").exists());
+                assert!(!case.root.path().join("child-done").exists());
+                fs::write(case.root.path().join("release-child"), "").unwrap();
+            }
+        })
+        .await;
+    assert_eq!(result["result"]["status"], "failed");
+    assert_eq!(result["result"]["error"]["code"], "provider_error");
+    assert!(case.root.path().join("child-done").exists());
+}
+
+#[tokio::test]
+async fn approvals_and_saturation_are_processed_while_native_child_is_alive() {
+    for count in [2, 260] {
+        let mut turn = vec![json!({"await_file":"child-started"})];
+        turn.extend((0..count).map(|i| card(&format!("live-{i}"))));
+        turn.extend(success());
+        let case = Case::new(turn);
+        held_child(&case, 0);
+        let (result, _) = case
+            .run_controlled(case.request(), case.fixture(), vec![], |writer, _| {
+                let case = &case;
+                async move {
+                    tokio::time::timeout(_BUDGET, async {
+                        loop {
+                            if writer
+                                .take_event_for_one_turn_test()
+                                .is_some_and(|e| e["kind"] == "approval_request")
+                            {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("approval while child alive");
+                    assert!(case.root.path().join("child-started").exists());
+                    assert!(!case.root.path().join("child-done").exists());
+                    if count == 2 {
+                        fs::write(case.root.path().join("release-child"), "").unwrap();
+                    }
+                }
+            })
+            .await;
+        assert_eq!(
+            result["result"]["status"],
+            if count == 2 { "succeeded" } else { "failed" }
+        );
+        assert!(case.root.path().join("cleanup-started").exists());
+    }
 }

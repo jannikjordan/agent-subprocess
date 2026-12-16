@@ -7,6 +7,8 @@ use crate::user_cli::screen::{self, Screen};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
+const _BUDGET: Duration = Duration::from_secs(10);
+
 /// Inputs supplied only by the typed `serve` fixture, never by wire fields or environment.
 pub(crate) struct Fixture {
     pub home: PathBuf,
@@ -166,6 +168,76 @@ pub(super) fn child_spec(request: &OpenSession) -> Option<Child> {
         screen: STATE.with(|state| state.borrow().screen.clone())?,
         environment: request.environment.iter().cloned().collect(),
     })
+}
+
+/// Retain the native task beyond scripted-reader teardown.
+#[derive(Clone)]
+pub(super) struct Native {
+    task: Arc<Mutex<Option<JoinHandle<Result<()>>>>>,
+    cancel: crate::process::StopHandle,
+    stop: Stop,
+}
+impl Native {
+    pub fn new() -> Self {
+        let (cancel, stop) = crate::process::stop_channel();
+        Self {
+            task: Arc::new(Mutex::new(None)),
+            cancel,
+            stop,
+        }
+    }
+    pub fn start(&self, child: Child, text: String, events: &ProviderEvents) {
+        let stop = self.stop.clone();
+        let outer = events.stop.clone();
+        let cancel = self.cancel.clone();
+        let failures = events.events.clone();
+        let gate = events.gate.clone();
+        *self.task.lock().unwrap() = Some(tokio::spawn(async move {
+            let run = native_child(child, &stop, &text);
+            tokio::pin!(run);
+            let result = tokio::select! {
+                biased;
+                () = outer.wait() => { cancel.request(StopReason::Cancel); run.await },
+                result = &mut run => result,
+            };
+            if let Err(failure) = &result {
+                gate.lock().unwrap().stop_grants(u64::MAX);
+                if failure.code != "cancelled" {
+                    let _ = failures.try_send(ProviderEvent::Failed(failure.clone()));
+                }
+            }
+            result
+        }));
+    }
+    pub fn interrupt(&self) {
+        self.cancel.request(StopReason::Cancel);
+    }
+    pub async fn finish(&self) -> Result<()> {
+        if STATE
+            .try_with(|state| !state.borrow().completed)
+            .unwrap_or(false)
+        {
+            self.interrupt();
+        }
+        let task = self.task.lock().unwrap().take();
+        match task {
+            Some(task) => task
+                .await
+                .map_err(|_| Failure::protocol("The native fixture task failed."))?,
+            None => Ok(()),
+        }
+    }
+}
+
+/// Await a fixture-owned file barrier within the same finite test budget.
+pub(super) async fn wait_file(path: &Path) -> Result<()> {
+    tokio::time::timeout(_BUDGET, async {
+        while !path.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| Failure::timeout())
 }
 
 /// The shared fake runner feeds exactly one prompt and retains the actual child exit.
