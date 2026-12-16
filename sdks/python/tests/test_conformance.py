@@ -656,7 +656,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         return executables
 
     @contextmanager
-    def confined_discovery(self, setup):
+    def confined_discovery(self, setup, real_home=False):
         """Confine the core's executable discovery to the case directory.
 
         The core inherits this environment: discovery roots and PATH point
@@ -669,8 +669,10 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         environment = confined_environment(dict(os.environ), setup, self.root, self.path_directories(setup))
         # Codex must recognize the real home boundary for fake workspaces under this checkout. The core reads
         # USERPROFILE on Windows: left confined, a real `.codex` above the temp dir would count as project config.
-        home = "USERPROFILE" if os.name == "nt" else "HOME"
-        environment[home] = os.environ.get(home, "")
+        # Sessions and inventories keep the confined home: they may read its stores.
+        if real_home and (os.name == "nt" or HOOK_PREFIX + "FIXTURE_CLI" in environment):
+            home = "USERPROFILE" if os.name == "nt" else "HOME"
+            environment[home] = os.environ.get(home, "")
         with patch.dict(os.environ, environment, clear=True):
             # The SDK resolves its core from this environment: it must be the proven one.
             started = resolve_core().resolve()
@@ -828,7 +830,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())
         code = (expect["result"].get("error") or {}).get("code")
-        with self.confined_discovery(setup):
+        with self.confined_discovery(setup, real_home=True):
             events, result = await self.drive(
                 client, request, case.get("control", {}), lambda: self.assert_released(locks),
                 setting_error=refused_opt_in(request, code),

@@ -611,7 +611,18 @@ impl Case<'_> {
                 home.join(".codex").into_os_string().into_string().unwrap(),
             ));
         }
-        confined_env(&self.root.path, self.path_directories(), &host_env)
+        let mut env = confined_env(&self.root.path, self.path_directories(), &host_env);
+        if cfg!(windows) && self.case["operation"] == "run" {
+            // Codex must recognize the real home boundary: with the home confined too, a real
+            // `.codex` above the temp directory would count as project configuration.
+            if let Some(real) = std::env::var_os("USERPROFILE") {
+                let real = real.into_string().unwrap();
+                env.iter_mut()
+                    .filter(|(key, _)| key == "USERPROFILE")
+                    .for_each(|(_, value)| *value = real.clone());
+            }
+        }
+        env
     }
 
     fn start_core(&self) -> Core {
