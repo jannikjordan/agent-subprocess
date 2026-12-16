@@ -1,6 +1,7 @@
 """One interactive session handle for all provider adapters."""
 
 import asyncio
+import json
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
@@ -18,7 +19,7 @@ from ._session_events import (
     SessionResult,
     public_event,
 )
-from ._session_queue import SessionQueue
+from ._session_queue import SessionQueue, CreditedSessionQueue
 from ._session_wire import check_permission_modes, encode_command, mode_acknowledgement
 from ._wire import Finished, WireError, _bad_frame
 
@@ -40,6 +41,9 @@ class _ReceiptDispatcher:
         self._failure: SessionFailure | None = None
         self._closing = False
         self._capacity = asyncio.Event()
+        self._credit: bytes | None = None
+        self._barrier = False
+        self._close_ids: set[str] = set()
 
     def __bool__(self) -> bool:
         return bool(self._pending)
@@ -69,23 +73,45 @@ class _ReceiptDispatcher:
         self._pending[command_id] = pending
         self._sizes[command_id] = len(frame)
         self._bytes += len(frame)
+        if closing:
+            self._close_ids.add(command_id)
         self._queued.append((command_id, frame))
         self._transport.flow_changed()
         if self._writer is None:
             self._writer = asyncio.create_task(self._write_commands())
         return pending
 
+    def acknowledge(self, session_ref: str, through: int) -> None:
+        """Coalesce consumption into a single unsent acknowledgement."""
+        if self._barrier or self._failure is not None:
+            return
+        self._credit = json.dumps({"type":"event_credit", "session_ref":session_ref, "through":through},
+                                  separators=(",", ":")).encode() + b"\n"
+        if self._writer is None:
+            self._writer = asyncio.create_task(self._write_commands())
+
+    def commands_done(self, failure: SessionFailure) -> None:
+        """Retire unadmitted waiters and pending credit after the barrier."""
+        self._barrier = True
+        self._credit = None
+        self.finish(failure)
+
     async def _write_commands(self) -> None:
         try:
-            while self._queued:
+            while self._queued or self._credit is not None:
                 if not await self._transport.session_writable():
                     await self._transport.result()
                     return
-                if self._failure is not None or not self._queued:
+                if self._failure is not None:
                     return
-                command_id, frame = self._queued.popleft()
-                self._sent.add(command_id)
-                self._transport.write_frame(frame)
+                if self._credit is not None:
+                    credit, self._credit = self._credit, None
+                    self._transport.write_frame(credit)
+                if self._queued:
+                    command_id, frame = self._queued.popleft()
+                    self._sent.add(command_id)
+                    self._transport.session_command_sent(command_id, command_id in self._close_ids)
+                    self._transport.write_frame(frame)
         except (OSError, RuntimeError):
             error = WireError("core_error", "The session command could not be written.")
             self.finish(SessionFailure(error.code, error.message))
@@ -152,9 +178,14 @@ class AssistantSession:
         self._transport = CoreTransport(
             core, SessionOperation(self._ref, request, executable), lambda frame: None,
             on_settled=self._settle, session_sink=self._on_frame,
+            session_negotiate=self._negotiate,
             session_can_read=lambda: self._queue.can_read(awaiting_result=self._policy is not None or bool(self._receipts) or bool(self._approvals)),
         )
         self._receipts = _ReceiptDispatcher(self._transport)
+
+    def _negotiate(self, credited: bool) -> None:
+        if credited:
+            self._queue = CreditedSessionQueue(self._ref, self._provider)
 
     async def _open(self) -> None:
         try:
@@ -175,6 +206,9 @@ class AssistantSession:
             frame = self._queue.pop()
             if frame is not None:
                 self._transport.session_progress()
+                if isinstance(self._queue, CreditedSessionQueue) and self._queue.consumed is not None:
+                    through, self._queue.consumed = self._queue.consumed, None
+                    self._receipts.acknowledge(self._ref, through)
                 yield public_event(frame)
             elif self._finished is not None:
                 yield SessionFinished(
@@ -228,6 +262,11 @@ class AssistantSession:
         """Close the session, await cleanup and return the core's command result."""
         if self._close is not None and self._finished is not None:
             raise SessionError(_CLOSING)
+        if self._close is None and isinstance(self._queue, CreditedSessionQueue) and self._receipts._barrier:
+            self._queue.begin_cancel()
+            self._transport.start_session_close()
+            await self._transport.result()
+            raise SessionError(self._finished.error if self._finished and self._finished.error else _CLOSING)
         if self._close is None:
             self._check_open()
             command_id = uuid4().hex
@@ -268,6 +307,8 @@ class AssistantSession:
             raise SessionError(_CLOSING)
         if self._finished is not None:
             raise SessionError(self._finished.error or _CLOSING)
+        if self._receipts.stopped:
+            raise SessionError(self._receipts._failure or _CLOSING)
 
     @staticmethod
     def _require_result(outcome: _Outcome) -> CommandResult:
@@ -300,6 +341,12 @@ class AssistantSession:
         return outcome
 
     async def _on_frame(self, frame: dict[str, Any], size: int) -> None:
+        if frame["type"] == "commands_done":
+            assert isinstance(self._queue, CreditedSessionQueue)
+            self._queue.commands_done()
+            self._fail_pending(SessionFailure(frame["error_code"], "The session has ended.") if frame["error_code"] else _CLOSING)
+            self._receipts.commands_done(self._receipts._failure or _CLOSING)
+            return
         kind = frame["kind"]
         if kind == "approval_request":
             self._approvals.add(frame["data"]["request_id"])
@@ -320,7 +367,7 @@ class AssistantSession:
             self._receipts.consume(result)
 
         def offer() -> bool:
-            if self._transport.session_cancelled or self._receipts.stopped:
+            if self._transport.session_cancelled or (self._receipts.stopped and not self._receipts._barrier):
                 self._queue.begin_cancel()
             if self._queue.offer(
                 frame, size, awaiting_result=self._policy is not None or bool(self._receipts) or bool(self._approvals),

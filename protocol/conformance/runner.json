@@ -17,9 +17,26 @@
     "HOMEBREW_PREFIX",
     "CODEX_INSTALL_DIR"
   ],
-  "trace_names": ["write", "cancel_write", "abort", "held", "released", "settle", "exited", "armed"],
+  "trace_names": [
+    "write",
+    "cancel_write",
+    "abort",
+    "held",
+    "released",
+    "settle",
+    "exited",
+    "armed"
+  ],
   "close_grace_seconds": 5.0,
   "control_reserve_bytes": 34603008,
   "session_queue_frames": 256,
-  "rust_only_operations": ["discover", "frames"]
+  "rust_only_operations": [
+    "discover",
+    "frames"
+  ],
+  "event_window_frames": 512,
+  "event_window_bytes": 34603008,
+  "receipt_bytes": 2048,
+  "receipt_frames": 16385,
+  "title_permits": 256
 }

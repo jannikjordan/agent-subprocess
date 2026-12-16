@@ -33,6 +33,10 @@ def _decoder(context):
         decoder = InboundFrames(context.get("run_id"), context.get("provider"))
     if context.get("start", "after_open") == "after_open":
         decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.5.0","features":["interactive"]}')
+    if operation == "session" and context.get("event_credit"):
+        decoder.select_credit(True)
+        for command in context.get("sent_commands", []):
+            decoder.command_sent(command["command_id"], command["closing"])
     return decoder
 
 

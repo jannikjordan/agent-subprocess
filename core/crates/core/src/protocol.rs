@@ -7,6 +7,7 @@ use crate::failure::Failure;
 use crate::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
 use crate::reports::TaskReport;
+use crate::run_rules::{EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, RECEIPT_BYTES, TITLE_PERMITS};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::value::RawValue;
@@ -23,6 +24,7 @@ pub const PROTOCOL: u32 = 1;
 pub const FEATURES: &[&str] = &[
     "session",
     "interactive",
+    "interactive_event_credit",
     "interactive_permission_modes",
     "interactive_ephemeral",
     crate::evidence::OUTPUT_SCHEMA,
@@ -83,6 +85,7 @@ pub enum Inbound {
     /// An empty map carries a rejected frame with a usable command ID.
     Command(String, Map<String, Value>),
     SessionOverflow,
+    EventCredit(String, u64),
     Cancel,
     /// A `run` frame that broke its schema but names a valid run and provider.
     InvalidRun {
@@ -374,6 +377,7 @@ struct Field {
 enum Projection {
     Value,
     Object(&'static [Field]),
+    StrictObject(&'static [Field]),
     Payload { unique: bool, format: PayloadFormat },
     Presence,
 }
@@ -455,7 +459,23 @@ impl<'de> Visitor<'de> for Members<'_> {
                 members.insert(key, Value::Null);
                 continue;
             }
+            if matches!(field.projection, Projection::StrictObject(_)) && members.contains_key(&key)
+            {
+                return Err(serde::de::Error::custom("repeated event window"));
+            }
             let value = match field.projection {
+                Projection::StrictObject(inner) => {
+                    let mut repeated = false;
+                    let object = access.next_value_seed(Members {
+                        fields: inner,
+                        repeated: Some(&mut repeated),
+                        presence_only: false,
+                    })?;
+                    if repeated {
+                        return Err(serde::de::Error::custom("repeated window member"));
+                    }
+                    Value::Object(object)
+                }
                 Projection::Value => access.next_value()?,
                 Projection::Object(inner) => Value::Object(access.next_value_seed(Members {
                     fields: inner,
@@ -508,7 +528,12 @@ fn members(text: &str, fields: &'static [Field]) -> Option<Map<String, Value>> {
 
 const HEADER: &[Field] = &[plain("type"), plain("run_id"), plain("provider")];
 const SESSION_IDENTITY: &[Field] = &[plain("session_ref"), plain("provider")];
+const WINDOW: &[Field] = &[plain("frames"), plain("bytes")];
 const OPEN_SESSION: &[Field] = &[
+    Field {
+        name: "event_window",
+        projection: Projection::StrictObject(WINDOW),
+    },
     plain("cwd"),
     plain("permissions"),
     consent("workspace_trusted"),
@@ -565,6 +590,23 @@ fn parse_session_frame(text: &str) -> Inbound {
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if kind == "event_credit" {
+        const FIELDS: &[Field] = &[plain("type"), plain("session_ref"), plain("through")];
+        let mut repeated = false;
+        return (Members {
+            fields: FIELDS,
+            repeated: Some(&mut repeated),
+            presence_only: false,
+        })
+        .read(text)
+        .filter(|_| !repeated)
+        .and_then(|frame| {
+            let id = frame.get("session_ref")?.as_str()?;
+            let through = frame.get("through")?.as_u64()?;
+            (is_wire_id(id) && through > 0).then(|| Inbound::EventCredit(id.to_owned(), through))
+        })
+        .unwrap_or(Inbound::Invalid);
+    }
     let fields = match kind {
         "cancel" if !repeated => return Inbound::Cancel,
         "send" => SEND,
@@ -712,6 +754,7 @@ pub fn spawn_reader(
     sender: mpsc::Sender<Inbound>,
     close: watch::Sender<Option<String>>,
     stop: StopHandle,
+    writer: Writer,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name("stdin".to_owned())
@@ -728,7 +771,17 @@ pub fn spawn_reader(
                     Ok(None) => Inbound::Eof,
                     Err(()) => Inbound::Invalid,
                 };
+                if let Inbound::OpenSession(id, Some(request)) = &frame {
+                    let _ = writer.configure_event_window(&id.run_id, request);
+                }
                 if session {
+                    if let Inbound::EventCredit(id, through) = &frame {
+                        if writer.acknowledge(id, *through).is_err() {
+                            stop.request(StopReason::Invalid);
+                            return;
+                        }
+                        continue;
+                    }
                     let reason = match frame {
                         Inbound::Cancel => Some(StopReason::Cancel),
                         Inbound::Eof => Some(StopReason::Eof),
@@ -786,6 +839,7 @@ pub fn spawn_reader(
 /// A frame waiting for the writer.
 enum Pending {
     Hello,
+    Barrier(Value),
     Session(Value, SessionCapacity),
     Event(RunEvent),
 }
@@ -914,7 +968,7 @@ pub(crate) enum SessionCapacity {
     TitleUpdate,
     DrainEvent,
     Command(Arc<OwnedSemaphorePermit>),
-    // The command's credit covers its confirmation until both frames are written.
+    // Confirmed titles have independent permits, released after their writes.
     ConfirmedTitle(Arc<OwnedSemaphorePermit>),
     // The turn's terminal permit also covers its one start frame.
     TurnStart,
@@ -922,8 +976,22 @@ pub(crate) enum SessionCapacity {
     ApprovalEnd(OwnedSemaphorePermit),
 }
 
+struct EventCredit {
+    session_ref: String,
+    frames: usize,
+    bytes: usize,
+    used: usize,
+    ledger: VecDeque<(u64, usize)>,
+    draining: bool,
+    blocked_since: Option<Instant>,
+}
+
 #[derive(Default)]
 struct Queue {
+    credit: Option<EventCredit>,
+    ordinary_count: usize,
+    close_id: Option<String>,
+    sealed: bool,
     frames: VecDeque<Pending>,
     commands: VecDeque<Pending>,
     discard_at: Option<Instant>,
@@ -974,6 +1042,56 @@ impl Queue {
                 json!({"reason": reason, "count": std::mem::take(&mut self.counts[index])});
             Some(Pending::Session(frame, SessionCapacity::Report))
         })
+    }
+
+    fn next_write(&mut self, sequence: u64) -> Option<Pending> {
+        if self.commands.is_empty()
+            && self.finished.is_some()
+            && self.credit.as_ref().is_some_and(|credit| !credit.draining)
+        {
+            self.credit.as_mut().unwrap().draining = true;
+            let Some(Finished::Other(finished)) = &self.finished else {
+                unreachable!()
+            };
+            let result = &finished["session"];
+            return Some(Pending::Barrier(json!({
+                "type":"commands_done", "session_ref":result["session_ref"],
+                "provider":result["provider"], "last_sequence":sequence,
+                "ordinary_count":self.ordinary_count, "close_id":self.close_id,
+                "status":result["status"], "error_code":result["error"]["code"],
+            })));
+        }
+        let pending = self.next()?;
+        if let Pending::Session(frame, capacity) = &pending
+            && frame["kind"] != "command_result"
+            && !droppable(frame)
+            && let Some(credit) = &mut self.credit
+            && !credit.draining
+        {
+            let mut encoded = frame.clone();
+            let Some(next_sequence) = sequence.checked_add(1) else {
+                self.closed = true;
+                return None;
+            };
+            encoded["sequence"] = json!(next_sequence);
+            let size = serde_json::to_vec(&encoded).ok()?.len() + 1;
+            if size > MAX_CORE_FRAME {
+                self.closed = true;
+                return None;
+            }
+            if credit.ledger.len() >= credit.frames || size > credit.bytes - credit.used {
+                credit.blocked_since.get_or_insert_with(Instant::now);
+                if matches!(capacity, SessionCapacity::Event) {
+                    self.session_events += 1;
+                }
+                self.frames.push_front(pending);
+                return None;
+            }
+            credit.used += size;
+            credit.ledger.push_back((sequence + 1, size));
+            credit.blocked_since = None;
+        }
+        Some(pending)
     }
 
     fn discard_after_grace(&mut self) {
@@ -1045,6 +1163,7 @@ pub struct Writer {
     turn_slots: Arc<Semaphore>,
     approval_slots: Arc<Semaphore>,
     close_slot: Arc<Semaphore>,
+    title_slots: Arc<Semaphore>,
 }
 
 impl Writer {
@@ -1055,7 +1174,99 @@ impl Writer {
             turn_slots: Arc::new(Semaphore::new(1)),
             approval_slots: Arc::new(Semaphore::new(WRITER_QUEUE)),
             close_slot: Arc::new(Semaphore::new(1)),
+            title_slots: Arc::new(Semaphore::new(TITLE_PERMITS)),
         }
+    }
+
+    /// Activate credit before publishing any session output.
+    pub(crate) fn configure_event_window(
+        &self,
+        id: &str,
+        request: &Map<String, Value>,
+    ) -> Result<(), ()> {
+        let Some(window) = request.get("event_window") else {
+            return Ok(());
+        };
+        let frames = window
+            .get("frames")
+            .and_then(Value::as_u64)
+            .filter(|n| (1..=EVENT_WINDOW_FRAMES as u64).contains(n))
+            .ok_or(())?;
+        let bytes = window
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .filter(|n| (MAX_CORE_FRAME as u64..=EVENT_WINDOW_BYTES as u64).contains(n))
+            .ok_or(())?;
+        self.with_queue(|queue| {
+            if queue.credit.is_none() {
+                queue.credit = Some(EventCredit {
+                    session_ref: id.to_owned(),
+                    frames: frames as usize,
+                    bytes: bytes as usize,
+                    used: 0,
+                    ledger: VecDeque::new(),
+                    draining: false,
+                    blocked_since: None,
+                });
+            }
+        });
+        Ok(())
+    }
+
+    /// Retire exactly the acknowledged FIFO prefix, independently of command admission.
+    fn acknowledge(&self, id: &str, through: u64) -> Result<(), ()> {
+        let mut result = Err(());
+        self.with_queue(|queue| {
+            let Some(credit) = &mut queue.credit else {
+                return;
+            };
+            if credit.session_ref != id {
+                return;
+            }
+            let Some(index) = credit.ledger.iter().position(|(seq, _)| *seq == through) else {
+                return;
+            };
+            for _ in 0..=index {
+                credit.used -= credit.ledger.pop_front().unwrap().1;
+            }
+            credit.blocked_since = None;
+            result = Ok(());
+        });
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_credit_for_test(&self, sequence: u64) -> bool {
+        self.shared.0.lock().unwrap().next_write(sequence).is_some()
+    }
+
+    pub(crate) fn credit_deadline(&self) -> Option<Instant> {
+        self.shared
+            .0
+            .lock()
+            .unwrap()
+            .credit
+            .as_ref()?
+            .blocked_since
+            .map(|at| at + std::time::Duration::from_secs(30))
+    }
+
+    pub(crate) fn admit_command(&self, id: &str, priority: bool) {
+        self.with_queue(|queue| {
+            if priority {
+                queue.close_id = Some(id.to_owned());
+            } else {
+                queue.ordinary_count += 1;
+            }
+        });
+    }
+
+    pub(crate) fn event_credit_enabled(&self) -> bool {
+        self.shared.0.lock().unwrap().credit.is_some()
+    }
+
+    pub(crate) fn title_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.title_slots).try_acquire_owned().ok()
     }
 
     #[cfg(test)]
@@ -1168,6 +1379,10 @@ impl Writer {
     pub(crate) fn session_event(&self, frame: Value, capacity: SessionCapacity) -> bool {
         let mut delivered = true;
         self.with_queue(|queue| {
+            if queue.sealed && matches!(capacity, SessionCapacity::Command(_)) {
+                delivered = false;
+                return;
+            }
             let capacity = match capacity {
                 SessionCapacity::TitleUpdate if queue.session_events < WRITER_QUEUE => {
                     SessionCapacity::Event
@@ -1215,6 +1430,7 @@ impl Writer {
 
     pub(crate) fn finish_session(&self, result: Value) {
         self.with_queue(|queue| {
+            queue.sealed = true;
             let frame = json!({ "type": "finished", "session": result });
             #[cfg(debug_assertions)]
             let frame = if let Some(complete) = queue.session_cleanup_complete {
@@ -1274,10 +1490,13 @@ fn write_frames(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
-                if let Some(pending) = queue.next() {
+                if let Some(pending) = queue.next_write(sequence) {
                     break (Some(pending), None);
                 }
-                if let Some(mut finished) = queue.finished.take() {
+                if queue.frames.is_empty()
+                    && queue.commands.is_empty()
+                    && let Some(mut finished) = queue.finished.take()
+                {
                     if let Finished::Run { truncated, .. } = &mut finished {
                         *truncated = queue.truncated;
                     }
@@ -1286,15 +1505,23 @@ fn write_frames(
                 if queue.closed {
                     return;
                 }
-                queue = ready
-                    .wait(queue)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                queue = if let Some(deadline) = queue.discard_at {
+                    ready
+                        .wait_timeout(queue, deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0
+                } else {
+                    ready
+                        .wait(queue)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                };
             }
         };
         let mut reservation = None;
         let mut command_credit = None;
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
+            (Some(Pending::Barrier(frame)), _) => frame,
             (Some(Pending::Session(mut frame, capacity)), _) => {
                 match capacity {
                     SessionCapacity::Command(permit) | SessionCapacity::ConfirmedTitle(permit) => {
@@ -1310,8 +1537,25 @@ fn write_frames(
                     }
                     _ => {}
                 }
-                sequence += 1;
+                let Some(next_sequence) = sequence.checked_add(1) else {
+                    return;
+                };
+                sequence = next_sequence;
                 frame["sequence"] = json!(sequence);
+                if frame["kind"] == "command_result" {
+                    let negotiated = shared.0.lock().unwrap().credit.is_some();
+                    if negotiated
+                        && serde_json::to_vec(&frame).map_or(true, |v| v.len() + 1 > RECEIPT_BYTES)
+                    {
+                        if frame["data"]["outcome"] == "rejected" {
+                            frame["data"]["error"]["message"] = json!("The command was rejected.");
+                        }
+                        if serde_json::to_vec(&frame).map_or(true, |v| v.len() + 1 > RECEIPT_BYTES)
+                        {
+                            return;
+                        }
+                    }
+                }
                 frame
             }
             (Some(Pending::Event(event)), _) => {
@@ -1322,7 +1566,10 @@ fn write_frames(
                 else {
                     continue;
                 };
-                sequence += 1;
+                let Some(next_sequence) = sequence.checked_add(1) else {
+                    return;
+                };
+                sequence = next_sequence;
                 // Serialize reports directly so exact decimal tokens never
                 // pass through the floating-point Value representation.
                 let frame = event.frame(&run, sequence);
@@ -1429,6 +1676,298 @@ mod tests {
         );
     }
 
+    #[test]
+    fn credit_reserves_exact_bytes_and_cumulative_prefix() {
+        let writer = Writer::new();
+        writer
+            .configure_event_window(
+                "s1",
+                json!({"event_window":{"frames":2,"bytes":33554432}})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        for _ in 0..3 {
+            writer.session_event(
+                json!({"kind":"answer_snapshot", "data":{"text":"x"}}),
+                SessionCapacity::Event,
+            );
+        }
+        {
+            let mut queue = writer.shared.0.lock().unwrap();
+            assert!(queue.next_write(8).is_some());
+            assert!(queue.next_write(9).is_some());
+            assert!(queue.next_write(10).is_none());
+            let credit = queue.credit.as_ref().unwrap();
+            assert_eq!(
+                credit.ledger.iter().map(|(_, size)| size).sum::<usize>(),
+                credit.used
+            );
+            let mut encoded = json!({"kind":"answer_snapshot", "data":{"text":"x"}, "sequence":9});
+            assert_eq!(
+                credit.ledger[0].1,
+                serde_json::to_vec(&encoded).unwrap().len() + 1
+            );
+            encoded["sequence"] = json!(10);
+            assert_eq!(
+                credit.ledger[1].1,
+                serde_json::to_vec(&encoded).unwrap().len() + 1
+            );
+        }
+        assert!(writer.acknowledge("wrong", 10).is_err());
+        assert!(writer.acknowledge("s1", 11).is_err());
+        writer.acknowledge("s1", 10).unwrap();
+        assert!(writer.acknowledge("s1", 9).is_err());
+        let mut queue = writer.shared.0.lock().unwrap();
+        assert_eq!(queue.credit.as_ref().unwrap().used, 0);
+        assert!(queue.next_write(10).is_some());
+    }
+
+    #[test]
+    fn byte_credit_barrier_and_title_reservations_are_independent() {
+        let writer = Writer::new();
+        writer
+            .configure_event_window(
+                "s1",
+                json!({"event_window":{"frames":512,"bytes":33554432}})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        // A maximum-sized outstanding frame independently exhausts bytes.
+        {
+            let mut queue = writer.shared.0.lock().unwrap();
+            let credit = queue.credit.as_mut().unwrap();
+            credit.used = 33554432;
+            credit.ledger.push_back((1, 33554432));
+        }
+        writer.session_event(json!({"kind":"turn_finished"}), SessionCapacity::Report);
+        assert!(writer.shared.0.lock().unwrap().next_write(1).is_none());
+        writer.admit_command("ordinary", false);
+        writer.admit_command("close", true);
+        writer.session_event(
+            json!({"kind":"command_result", "data":{"command_id":"ordinary"}}),
+            SessionCapacity::Command(Arc::new(writer.command_slots_for_test())),
+        );
+        assert!(writer.shared.0.lock().unwrap().next_write(1).is_some());
+        writer.finish_session(
+            json!({"session_ref":"s1","provider":"codex","status":"closed","error":null}),
+        );
+        {
+            let mut queue = writer.shared.0.lock().unwrap();
+            let Some(Pending::Barrier(barrier)) = queue.next_write(2) else {
+                panic!("barrier missing")
+            };
+            assert_eq!(barrier["last_sequence"], 2);
+            assert_eq!(barrier["ordinary_count"], 1);
+            assert_eq!(barrier["close_id"], "close");
+            assert!(queue.next_write(2).is_some());
+        }
+        let permits: Vec<_> = (0..256).map(|_| writer.title_slot().unwrap()).collect();
+        assert!(writer.title_slot().is_none());
+        drop(permits);
+        assert!(writer.title_slot().is_some());
+    }
+
+    #[test]
+    fn maximum_legal_frame_waits_for_byte_credit_and_oversize_fails() {
+        let writer = Writer::new();
+        writer
+            .configure_event_window(
+                "s1",
+                json!({"event_window":{"frames":512,"bytes":33554432}})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        writer.session_event(
+            json!({"kind":"answer_snapshot","data":{"text":"small"}}),
+            SessionCapacity::Event,
+        );
+        let mut frame = json!({"kind":"answer_snapshot","data":{"text":""},"sequence":2});
+        let overhead = serde_json::to_vec(&frame).unwrap().len() + 1;
+        frame["data"]["text"] = json!("x".repeat(MAX_CORE_FRAME - overhead));
+        writer.session_event(frame.clone(), SessionCapacity::Event);
+        {
+            let mut queue = writer.shared.0.lock().unwrap();
+            assert!(queue.next_write(0).is_some());
+            assert!(queue.next_write(1).is_none());
+        }
+        writer.acknowledge("s1", 1).unwrap();
+        assert!(writer.shared.0.lock().unwrap().next_write(1).is_some());
+        assert_eq!(
+            writer
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .credit
+                .as_ref()
+                .unwrap()
+                .used,
+            MAX_CORE_FRAME
+        );
+        writer.acknowledge("s1", 2).unwrap();
+        frame["data"]["text"].as_str().unwrap();
+        frame["data"]["text"] = json!("x".repeat(MAX_CORE_FRAME - overhead + 1));
+        writer.session_event(frame, SessionCapacity::Event);
+        let mut queue = writer.shared.0.lock().unwrap();
+        assert!(queue.next_write(2).is_none());
+        assert!(queue.closed);
+    }
+
+    #[test]
+    fn credit_and_window_require_strict_unsigned_unique_members() {
+        for text in [
+            r#"{"type":"event_credit","session_ref":"s1","through":1.0}"#,
+            r#"{"type":"event_credit","session_ref":"s1","through":1e0}"#,
+            r#"{"type":"event_credit","session_ref":"s1","through":1,"through":2}"#,
+            r#"{"type":"event_credit","session_ref":"s1","through":18446744073709551616}"#,
+            r#"{"type":"event_credit","session_ref":"s1","through":0}"#,
+        ] {
+            assert!(
+                matches!(parse_session_frame(text), Inbound::Invalid),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            parse_session_frame(
+                r#"{"type":"event_credit","session_ref":"s1","through":18446744073709551615,"unknown":0}"#
+            ),
+            Inbound::EventCredit(_, u64::MAX)
+        ));
+        let writer = Writer::new();
+        assert!(writer.acknowledge("s1", 1).is_err());
+        for window in [
+            json!({"frames":0,"bytes":33554432}),
+            json!({"frames":1,"bytes":33554431}),
+            json!({"frames":1}),
+            json!({"frames":1.0,"bytes":33554432}),
+        ] {
+            assert!(
+                writer
+                    .configure_event_window(
+                        "s1",
+                        json!({"event_window":window}).as_object().unwrap()
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            members(
+                r#"{"event_window":{"frames":1,"frames":2,"bytes":33554432}}"#,
+                OPEN_SESSION
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn partial_pipe_writes_publish_credit_and_receipts_precede_terminal_drain() {
+        struct Pipe {
+            bytes: Vec<u8>,
+            lines: std::sync::mpsc::Sender<Value>,
+            resume: std::sync::mpsc::Receiver<()>,
+        }
+        impl Write for Pipe {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let size = data.len().min(7);
+                self.bytes.extend_from_slice(&data[..size]);
+                if self.bytes.last() == Some(&b'\n') {
+                    self.lines
+                        .send(serde_json::from_slice(&self.bytes).unwrap())
+                        .unwrap();
+                    self.bytes.clear();
+                    self.resume
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+                Ok(size)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let writer = Writer::new();
+        writer
+            .configure_event_window(
+                "s1",
+                json!({"event_window":{"frames":1,"bytes":33554432}})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        writer.session_event(
+            json!({"kind":"answer_snapshot","data":{"text":"first"}}),
+            SessionCapacity::Event,
+        );
+        writer.session_event(
+            json!({"kind":"turn_finished","data":{"outcome":"completed"}}),
+            SessionCapacity::Report,
+        );
+        let (lines, receive) = std::sync::mpsc::channel();
+        let (resume, next) = std::sync::mpsc::channel();
+        let shared = writer.shared.clone();
+        let thread = std::thread::spawn(move || {
+            write_frames(
+                &mut Pipe {
+                    bytes: Vec::new(),
+                    lines,
+                    resume: next,
+                },
+                &shared,
+                &Mutex::new(None),
+            )
+        });
+        let read = || {
+            receive
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        };
+        let first = read();
+        assert_eq!(first["sequence"], 1);
+        // Acknowledgement can arrive before write_all returns from its final partial write.
+        writer.acknowledge("s1", 1).unwrap();
+        resume.send(()).unwrap();
+        let terminal = read();
+        assert_eq!(terminal["kind"], "turn_finished");
+        writer.admit_command("c1", false);
+        writer.session_event(json!({"kind":"command_result","data":{"command_id":"c1","outcome":"rejected","error":{"code":"invalid_request","message":"x".repeat(4096)}}}), SessionCapacity::Command(Arc::new(writer.command_slots_for_test())));
+        writer.session_event(
+            json!({"kind":"title"}),
+            SessionCapacity::ConfirmedTitle(Arc::new(writer.title_slot().unwrap())),
+        );
+        writer.session_event(json!({"kind":"approval_resolved"}), SessionCapacity::Event);
+        resume.send(()).unwrap();
+        let receipt = read();
+        assert_eq!(receipt["kind"], "command_result");
+        assert_eq!(receipt["sequence"], 3);
+        assert_eq!(
+            receipt["data"]["error"]["message"],
+            "The command was rejected."
+        );
+        assert_eq!(receipt["data"]["error"]["code"], "invalid_request");
+        assert_eq!(writer.command_slots.available_permits(), WRITER_QUEUE - 1);
+        writer.finish_session(
+            json!({"session_ref":"s1","provider":"codex","status":"closed","error":null}),
+        );
+        resume.send(()).unwrap();
+        let barrier = read();
+        assert_eq!(barrier["type"], "commands_done");
+        assert_eq!(writer.command_slots.available_permits(), WRITER_QUEUE);
+        assert_eq!(barrier["last_sequence"], 3);
+        resume.send(()).unwrap();
+        assert_eq!(read()["kind"], "title");
+        assert_eq!(writer.title_slots.available_permits(), TITLE_PERMITS - 1);
+        resume.send(()).unwrap();
+        assert_eq!(read()["kind"], "approval_resolved");
+        assert_eq!(writer.title_slots.available_permits(), TITLE_PERMITS);
+        resume.send(()).unwrap();
+        assert_eq!(read()["type"], "finished");
+        resume.send(()).unwrap();
+        thread.join().unwrap();
+    }
+
     fn kinds(writer: &Writer) -> (Vec<&'static str>, bool) {
         let (lock, _) = &*writer.shared;
         let mut queue = lock.lock().unwrap();
@@ -1436,6 +1975,7 @@ mod tests {
         while let Some(frame) = queue.next() {
             kinds.push(match frame {
                 Pending::Hello => "hello",
+                Pending::Barrier(_) => "commands_done",
                 Pending::Event(RunEvent::Plain(kind, _)) => kind.name(),
                 Pending::Event(RunEvent::Report(_)) => "report",
                 Pending::Session(..) => "session_event",

@@ -1232,6 +1232,7 @@
         "reports",
         "answer_deltas",
         "approval_policy",
+        "interactive_event_credit",
         "x_test_interactive",
         "x_test_interactive_control"
       ],

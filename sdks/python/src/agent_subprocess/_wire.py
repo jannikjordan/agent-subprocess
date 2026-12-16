@@ -775,6 +775,8 @@ class Field:
     inner: Inner | None = None
     content_limit: int | None = None
     counts_as_content: bool = False
+    unique: bool = False
+    unsigned: bool = False
     strict_descendants_only: bool = False
 
 
@@ -844,7 +846,10 @@ def _value(
         return builder.value, end
     if field.strict_descendants_only or text.startswith(("{", "["), pos):
         return _OPAQUE, _skip_value(text, pos)
-    return _scalar_value(text, pos)
+    value, end = _scalar_value(text, pos)
+    if field.unsigned and re.fullmatch(r"(?:0|[1-9][0-9]*)", text[pos:end]) is None:
+        raise _Syntax
+    return value, end
 
 
 def _expect(text: str, pos: int, *tokens: str) -> tuple[str, int]:
@@ -876,7 +881,7 @@ def _store(
     """Decode a known member into `members`, or skip an unknown one."""
     if field is None:
         return _skip_value(text, _skip_space(text, pos))
-    if isinstance(field.inner, ExactPayload) and key in members:
+    if (field.unique or isinstance(field.inner, ExactPayload)) and key in members:
         raise _Syntax
     _check_text(key)
     members[key], pos = _value(text, pos, field, budget)

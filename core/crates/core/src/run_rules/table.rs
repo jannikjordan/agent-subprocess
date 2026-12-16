@@ -3,6 +3,11 @@
 
 use super::{Feature, Rule, Route};
 
+pub(crate) const EVENT_WINDOW_FRAMES: usize = 512;
+pub(crate) const EVENT_WINDOW_BYTES: usize = 34603008;
+pub(crate) const RECEIPT_BYTES: usize = 2048;
+pub(crate) const RECEIPT_FRAMES: usize = 16385;
+pub(crate) const TITLE_PERMITS: usize = 256;
 pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = &["set_mode", "set_title"];
 pub(crate) const POLICY_INVALID: &str = "Invalid approval_policy. Expected auto_approve or auto_deny.";
 pub(crate) const POLICY_ELEVATED: &str = "Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.";

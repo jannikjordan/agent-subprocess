@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/event-credit.schema.json",
+  "title": "event-credit",
+  "type": "object",
+  "required": [
+    "type",
+    "session_ref",
+    "through"
+  ],
+  "properties": {
+    "type": {
+      "const": "event_credit"
+    },
+    "session_ref": {
+      "$ref": "common.schema.json#/$defs/wire_id"
+    },
+    "through": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    }
+  },
+  "description": "Negotiated cumulative event consumption. Strict unsigned integer token; no receipt or sequence. Unknown members ignored."
+}
