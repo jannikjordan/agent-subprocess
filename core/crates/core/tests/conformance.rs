@@ -612,9 +612,12 @@ impl Case<'_> {
             ));
         }
         let mut env = confined_env(&self.root.path, self.path_directories(), &host_env);
-        if cfg!(windows) && self.case["operation"] == "run" {
+        let runs_a_workspace = matches!(self.case["operation"].as_str(), Some("run" | "frames"));
+        if cfg!(windows) && runs_a_workspace && self.setup().get("path_executables").is_none() {
             // Codex must recognize the real home boundary: with the home confined too, a real
-            // `.codex` above the temp directory would count as project configuration.
+            // `.codex` above the temp directory would count as project configuration. A case that
+            // lays out PATH executables keeps the confined home: the real one would put its own
+            // candidates in discovery's way, which `check_confined` rejects.
             if let Some(real) = std::env::var_os("USERPROFILE") {
                 let real = real.into_string().unwrap();
                 env.iter_mut()
