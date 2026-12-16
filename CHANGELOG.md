@@ -42,8 +42,9 @@
 ### Fixed
 
 - Keep valid CLIs in discovery on slow hosts by restarting the post-exit
-  drain grace whenever a reader consumes output, and waiting for queued
-  reads after forced termination confirms that the contained tree is empty.
+  drain grace on output consumption and starting it only after unfinished
+  readers have observed no available output after exit. Silent external
+  pipe holders still get the bounded open-stream error.
 
 - Move Linux writer claims to `<account-home>/.agent-subprocess/claims` so
   persistent resume works with untouched 0775 `.local/state` ancestors.

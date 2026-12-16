@@ -706,6 +706,46 @@ fn a_silent_contained_descendant_does_not_wait_for_the_deadline() {
     assert_exits_cleanly(&mut core);
 }
 
+/// A quiet writer outside the provider group still gets the open-stream error.
+#[cfg(unix)]
+#[test]
+fn a_silent_setsid_descendant_keeps_the_idle_cutoff() {
+    struct Release(std::path::PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, b"");
+            let lock = self.0.with_file_name("escapee.lock");
+            let _ = eventually(PATIENCE, || !lock_held(&lock));
+        }
+    }
+    let harness = Harness::new("drain-escaped-quiet");
+    let release = Release(harness.path("release-escapee"));
+    let scenario = exiting_with_held_stdout(
+        vec![],
+        vec![
+            json!({"setsid":true}),
+            json!({"hold_lock":"escapee.lock"}),
+            json!({"touch":"escapee.ready"}),
+            json!({"wait_for_file":"release-escapee", "timeout_ms":60000}),
+        ],
+        false,
+    );
+    // The leader exits only after setsid and lock acquisition, not just fork.
+    let mut scenario = scenario;
+    let steps = scenario["run"]["steps"].as_array_mut().unwrap();
+    steps.insert(steps.len() - 1, json!({"wait_for_file":"escapee.ready"}));
+    let mut core = harness.launch(&[], None);
+    core.send(&harness.run_frame(&scenario, "Answer.", 60.0));
+    let (frame, _) = finished(&core, PATIENCE);
+    drop(release);
+    assert_eq!(
+        frame["result"]["error"]["code"], "protocol_error",
+        "{frame}"
+    );
+    assert_exits_cleanly(&mut core);
+    assert!(eventually(PATIENCE, || harness.released("escapee.lock")));
+}
+
 /// A live inherited pipe may restart the idle grace, but cannot extend the budget.
 #[test]
 fn a_slowly_writing_descendant_cannot_extend_the_drain_deadline() {

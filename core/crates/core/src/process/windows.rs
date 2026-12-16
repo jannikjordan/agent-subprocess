@@ -226,8 +226,13 @@ fn pipe(child_reads: bool) -> io::Result<(NamedPipeServer, Owned)> {
 
 #[cfg(test)]
 pub(crate) fn stdin_pipe_for_test() -> io::Result<(NamedPipeServer, std::fs::File, usize)> {
+    pipe_for_test(true)
+}
+
+#[cfg(test)]
+fn pipe_for_test(child_reads: bool) -> io::Result<(NamedPipeServer, std::fs::File, usize)> {
     use std::os::windows::io::FromRawHandle;
-    let (server, mut client) = pipe(true)?;
+    let (server, mut client) = pipe(child_reads)?;
     let handle = std::mem::replace(&mut client.0, ptr::null_mut());
     // SAFETY: the live client handle is now owned exclusively by the file.
     let client = unsafe { std::fs::File::from_raw_handle(handle) };
@@ -946,6 +951,56 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn duplicated_external_writer_keeps_the_idle_cutoff() {
+        use crate::process::{
+            GRACE, ObservedRead, ReadProgress, Reply, drain_until_idle, read_records, stop_channel,
+        };
+        use tokio::time::Instant;
+        let (reader, writer, _) = super::pipe_for_test(false).unwrap();
+        // File::try_clone duplicates the native handle in this unrelated process.
+        let external_writer = writer.try_clone().unwrap();
+        drop(writer);
+        let progress = ReadProgress::new();
+        progress
+            .draining
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        progress.observed(1, false, true);
+        let (_handle, stop) = stop_channel();
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let mut records = |_: &[u8]| Ok(Reply::Nothing);
+        let read = read_records(
+            Some(ObservedRead {
+                inner: reader,
+                progress: &progress,
+                index: 0,
+            }),
+            &mut records,
+            None,
+            true,
+            deadline,
+            Some(&progress),
+        );
+        tokio::pin!(read);
+        for _ in 0..2 {
+            progress.mark();
+            assert_eq!(
+                drain_until_idle(read.as_mut(), &progress, GRACE, &stop, deadline)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        assert!(Instant::now() < deadline);
+        drop(external_writer);
+        assert!(
+            !tokio::time::timeout_at(deadline, read)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+
     use super::{Spec, command_line, descends_from, environment_block, refuses_a_descendant};
     use std::collections::HashMap;
 
