@@ -79,8 +79,11 @@ Codex refuses ordinary `model_provider`, `model_providers` (the whole subtree),
 is enough, including false or empty values. Nonempty `profile`/`profiles`, includes
 and alternate loader selectors refuse without following them or enumerating home.
 Model and effort defaults are allowed when compatible with the caller's explicit
-selection; conflicting or non-string values refuse. Nonempty unqualified model aliases
-refuse because their model/tier cannot be established. Errors use fixed key labels
+selection; conflicting or non-string values refuse. Unused model aliases are
+allowed when an explicit or ordinary default model selects a different name.
+Aliases affecting that selected name refuse because native model/tier resolution
+is unqualified. Nonempty alias maps without an
+effective model, and malformed alias maps, also refuse. Errors use fixed key labels
 and remedies, never the source text or parser diagnostic.
 
 The Rust `toml` parser uses only `std` and `parse`, without serde. Before parsing,

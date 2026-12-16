@@ -20,13 +20,64 @@ fn unsafe_file() -> Failure {
     refusal(Provider::Codex, Refusal::Unsafe)
 }
 
-// Count lexical units before the parser allocates its token/event/tree vectors.
-// This is deliberately conservative: punctuation is charged as an entry too.
-// Quoted strings and comments do not contribute structural punctuation.
+#[derive(Clone, Copy)]
+struct Context {
+    depth: usize,
+    dots: usize,
+    value_depth: usize,
+    key: bool,
+    inline: bool,
+}
+impl Context {
+    const fn new(depth: usize, inline: bool) -> Self {
+        Self {
+            depth,
+            dots: 0,
+            value_depth: depth + 1,
+            key: inline,
+            inline,
+        }
+    }
+}
+
+// Only the lexical boundary is needed here; the TOML parser validates escapes/content.
+fn string_end(b: &[u8], start: usize) -> Result<usize> {
+    let quote = b[start];
+    let triple = b.get(start..start + 3) == Some(&[quote, quote, quote]);
+    let mut i = start + if triple { 3 } else { 1 };
+    while i < b.len() {
+        if quote == b'"' && b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b[i] == quote {
+            if !triple {
+                return Ok(i + 1);
+            }
+            let count = b[i..].iter().take_while(|&&c| c == quote).count();
+            if count >= 3 {
+                // Four/five closing quotes include one/two literal trailing quotes.
+                if count > 5 {
+                    return Err(unsafe_file());
+                }
+                return Ok(i + count);
+            }
+            i += count;
+        } else {
+            i += 1;
+        }
+    }
+    Err(unsafe_file())
+}
+
+// Count lexical units before allocation. Each container retains its own key path,
+// so siblings do not consume depth; a dotted parent still contributes to its value.
 fn budget(text: &str) -> Result<()> {
     let b = text.as_bytes();
-    let (mut i, mut units, mut brackets, mut dots, mut header_depth) = (0, 0, 0usize, 0, 0);
-    let (mut line_start, mut header) = (true, false);
+    let (mut i, mut units, mut level) = (0, 0, 0);
+    let mut context = Context::new(0, true);
+    let mut stack = [context; 32];
+    let (mut line_start, mut header, mut header_brackets) = (true, false, 0usize);
     while i < b.len() {
         let c = b[i];
         if c == b'#' {
@@ -36,16 +87,16 @@ fn budget(text: &str) -> Result<()> {
             continue;
         }
         if c.is_ascii_whitespace() {
-            if c == b'\n' && brackets == 0 {
-                dots = 0;
-                header = false;
+            if c == b'\n' && level == 0 && !header {
+                context = Context::new(context.depth, true);
                 line_start = true;
             }
             i += 1;
             continue;
         }
-        if line_start && brackets == 0 {
-            header = c == b'[';
+        if line_start && level == 0 && c == b'[' {
+            header = true;
+            context = Context::new(0, true);
         }
         line_start = false;
         units += 1;
@@ -54,45 +105,56 @@ fn budget(text: &str) -> Result<()> {
         }
         match c {
             b'\'' | b'"' => {
-                let triple = b.get(i..i + 3) == Some(&[c, c, c]);
-                i += if triple { 3 } else { 1 };
-                let mut closed = false;
-                while i < b.len() {
-                    if c == b'"' && b[i] == b'\\' {
-                        i += 2;
-                        continue;
+                i = string_end(b, i)?;
+            }
+            b'[' if header => {
+                header_brackets += 1;
+                i += 1;
+            }
+            b']' if header => {
+                header_brackets = header_brackets.saturating_sub(1);
+                if header_brackets == 0 {
+                    // Each header component can inherit an array-of-tables container.
+                    let depth = 2 * (context.dots + 1);
+                    if depth > 32 {
+                        return Err(unsafe_file());
                     }
-                    if b[i] == c && (!triple || b.get(i..i + 3) == Some(&[c, c, c])) {
-                        i += if triple { 3 } else { 1 };
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
+                    context = Context::new(depth, true);
+                    header = false;
                 }
-                if !closed {
-                    return Err(unsafe_file());
-                }
+                i += 1;
             }
             b'[' | b'{' => {
-                brackets += 1;
+                if level == stack.len() {
+                    return Err(unsafe_file());
+                }
+                stack[level] = context;
+                level += 1;
+                context = Context::new(context.value_depth, c == b'{');
                 i += 1;
             }
             b']' | b'}' => {
-                brackets = brackets.saturating_sub(1);
-                if header && brackets == 0 {
-                    // Each component can inherit an array-of-tables container.
-                    header_depth = 2 * (dots + 1);
-                    if header_depth > 32 {
-                        return Err(unsafe_file());
-                    }
+                if level == 0 {
+                    return Err(unsafe_file());
                 }
+                level -= 1;
+                context = stack[level];
                 i += 1;
             }
             b'.' => {
-                dots += 1;
+                if context.key {
+                    context.dots += 1;
+                }
                 i += 1;
             }
-            b'=' | b',' => {
+            b'=' => {
+                context.value_depth = context.depth + context.dots + 1;
+                context.dots = 0;
+                context.key = false;
+                i += 1;
+            }
+            b',' => {
+                context = Context::new(context.depth, context.inline);
                 i += 1;
             }
             _ => {
@@ -103,8 +165,12 @@ fn budget(text: &str) -> Result<()> {
                 }
             }
         }
-        // Header brackets are syntax, but charging them keeps the estimate conservative.
-        if brackets + dots + if header { 0 } else { header_depth } > 31 {
+        let depth = if context.key {
+            context.depth + context.dots + 1
+        } else {
+            context.value_depth
+        };
+        if depth > 32 {
             return Err(unsafe_file());
         }
     }
@@ -195,10 +261,21 @@ pub(crate) fn settings(bytes: &[u8], source: Source, selection: Selection<'_>) -
             }
         }
     }
-    // Alias resolution is not qualified, so it cannot establish the requested tier/model.
+    // Unused aliases cannot change an explicit canonical selection. Without a
+    // selected model, or when that model has an alias, native resolution is unqualified.
+    let selected = selection
+        .model
+        .or_else(|| get(table, "model").and_then(DeValue::as_str));
     for key in ["model_aliases", "model_alias"] {
-        if get(table, key).is_some_and(|v| !v.as_table().is_some_and(|t| t.is_empty())) {
-            return Err(risky(Provider::Codex, source, "model_aliases"));
+        if let Some(value) = get(table, key) {
+            let affects_selection = match value.as_table() {
+                Some(aliases) if aliases.is_empty() => false,
+                Some(aliases) => selected.is_none_or(|name| get(aliases, name).is_some()),
+                None => true,
+            };
+            if affects_selection {
+                return Err(risky(Provider::Codex, source, "model_aliases"));
+            }
         }
     }
     Ok(())

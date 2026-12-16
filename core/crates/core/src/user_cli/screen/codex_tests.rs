@@ -75,6 +75,10 @@ async fn each_codex_key_at_each_ordinary_location_refuses_before_child() {
                         f.write(system.join("managed_config.toml"), &data);
                         f.write(system.join("requirements.toml"), &data);
                     }
+                    if !managed {
+                        assert!(!system.join("managed_config.toml").exists());
+                        assert!(!system.join("requirements.toml").exists());
+                    }
                     f.write(&paths[layer], &data);
                     let error = match codex::discover(
                         &f.cwd,
@@ -102,6 +106,10 @@ async fn each_codex_key_at_each_ordinary_location_refuses_before_child() {
                         );
                     }
                     fs::remove_file(&paths[layer]).unwrap();
+                    if managed {
+                        fs::remove_file(system.join("managed_config.toml")).unwrap();
+                        fs::remove_file(system.join("requirements.toml")).unwrap();
+                    }
                 }
             }
             for key in codex::REDIRECTIONS
@@ -345,4 +353,92 @@ fn codex_ordinary_symlinks_are_refused() {
     fs::create_dir_all(&system).unwrap();
     std::os::unix::fs::symlink(f.home.join("safe.toml"), system.join("config.toml")).unwrap();
     assert!(discover(&f, &system).is_err());
+}
+
+#[test]
+fn sibling_dotted_keys_do_not_accumulate_depth() {
+    let siblings = (0..64)
+        .map(|i| format!("s{i}.command='fixture'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    settings(&format!("mcp_servers={{{siblings}}}")).unwrap();
+    let projects = (0..64)
+        .map(|i| format!("'/workspace/p{i}'.trust_level='trusted'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    settings(&format!("projects={{{projects}}}")).unwrap();
+    settings(&format!("x=[{{{siblings}}},{{{siblings}}}]")).unwrap();
+    // Parent dotted paths still contribute when entering a nested value.
+    assert!(
+        settings(&format!(
+            "{}x={}0{}",
+            "a.".repeat(16),
+            "[".repeat(17),
+            "]".repeat(17)
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn multiline_strings_allow_four_and_five_quote_endings() {
+    for quote in ['"', '\''] {
+        for count in [3, 4, 5] {
+            let q = quote.to_string();
+            settings(&format!(
+                "command={}ends with quotes{}",
+                q.repeat(3),
+                q.repeat(count)
+            ))
+            .unwrap();
+        }
+        let q = quote.to_string();
+        for count in [1, 2, 6, 7] {
+            assert!(settings(&format!("command={}bad{}", q.repeat(3), q.repeat(count))).is_err());
+        }
+    }
+}
+
+fn settings_with_model(text: &str, model: Option<&str>) -> Result<()> {
+    codex::settings(
+        text.as_bytes(),
+        Source::User,
+        Selection {
+            model,
+            effort: None,
+        },
+    )
+}
+
+#[test]
+fn aliases_allow_unused_entries() {
+    settings_with_model("model_aliases={unused='other'}", Some("synthetic")).unwrap();
+    settings_with_model("model_alias={unused={model='other'}}", Some("synthetic")).unwrap();
+    settings_with_model("model='synthetic'\nmodel_aliases={unused='other'}", None).unwrap();
+}
+
+#[test]
+fn aliases_refuse_unresolved_selection() {
+    for (text, model) in [
+        ("model_aliases={synthetic={}}", Some("synthetic")),
+        ("model_aliases={unused='other'}", None),
+    ] {
+        assert_eq!(
+            settings_with_model(text, model).unwrap_err(),
+            risky(Provider::Codex, Source::User, "model_aliases")
+        );
+    }
+}
+
+#[test]
+fn aliases_refuse_conflicting_selection() {
+    for (text, model) in [
+        ("model_aliases={synthetic='other'}", Some("synthetic")),
+        ("model='synthetic'\nmodel_aliases={synthetic='other'}", None),
+    ] {
+        assert_eq!(
+            settings_with_model(text, model).unwrap_err(),
+            risky(Provider::Codex, Source::User, "model_aliases")
+        );
+    }
 }
