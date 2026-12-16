@@ -1195,6 +1195,11 @@ class CoreTransport:
         """Retry the held frame without reading another until there is capacity."""
         await self._wait_flow(offer, reading=True)
 
+    def session_failed(self, error: WireError) -> None:
+        """Stop command dispatch and drain after bounded SDK control overflow."""
+        self._frame_error(error)
+        self.flow_changed()
+
     async def session_writable(self) -> bool:
         """Wait for the preceding write to flush, without waiting for its result."""
         await self._wait_flow(lambda: not self._request_pending or self._stdin_closed())

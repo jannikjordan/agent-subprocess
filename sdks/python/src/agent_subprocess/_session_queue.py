@@ -25,6 +25,8 @@ class SessionQueue:
     and whether any results are still awaited. On backpressure it keeps
     the current frame and retries it before reading another. A
     consumer_stalled error tells it to close stdin and drain under the watchdog.
+    A settled receipt must fail on exhausted control capacity, even when it
+    removed the last waiter, so it cannot block later control frames.
     """
 
     def __init__(
@@ -101,7 +103,7 @@ class SessionQueue:
             if kind == "turn_finished":
                 self._truncated.discard(turn_id)
             return True
-        if closing or awaiting_result:
+        if control:
             raise WireError("consumer_stalled", "The session consumer did not drain events.")
         return False
 

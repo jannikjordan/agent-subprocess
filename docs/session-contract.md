@@ -321,6 +321,22 @@ provider is ready. `SessionState` reports readiness and attestation, and
 `SessionFinished.result` is the authoritative terminal outcome. Handle
 `SessionError` around commands that may race startup or settlement.
 
+Python registers each command before scheduling its write. A bounded dispatcher
+serializes writes and consumes receipts before putting them in `events()`.
+Awaiting `reply()` inside iteration works, and commands also settle without an
+event iterator. Cancelling a command's waiter leaves the submitted command in
+flight; it does not withdraw a decision. EOF or terminal loss settles every
+outstanding waiter and clears pending cards.
+
+Pending commands and unresolved approval cards keep the reader using the
+bounded session control reserve, even when ordinary events fill the queue.
+Cards, receipts and resolutions retain their arrival order. If control capacity
+is exhausted, the SDK closes command input and reports `consumer_stalled`
+instead of waiting for public consumption. A receipt already consumed can
+still return its core outcome before that terminal failure. Always check the
+terminal result and clear displayed cards on terminal loss. Ordinary streaming
+backpressure and the existing chat approval timeout remain unchanged.
+
 Show the exact `ApprovalRequest.action` and the offered `decisions`.
 Send the user's choice through `reply` with that request's ID only while
 it is pending. Incomplete previews offer refusal decisions. Claude tool

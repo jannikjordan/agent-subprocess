@@ -85,7 +85,9 @@ class UnreadTurnsTest(unittest.TestCase):
         self.assertTrue(queue.can_read(awaiting_result=True))
         if overflow == "command_result":
             wire = result("c3")
-            self.assertFalse(queue.offer(decoder.accept(wire[:-1]), len(wire), settled_result=True))
+            with self.assertRaises(WireError) as error:
+                queue.offer(decoder.accept(wire[:-1]), len(wire), settled_result=True)
+            self.assertEqual(error.exception.code, "consumer_stalled")
         else:
             wire = terminal("t2") if overflow == "turn_finished" else snapshot("t2")
             with self.assertRaises(WireError) as error:

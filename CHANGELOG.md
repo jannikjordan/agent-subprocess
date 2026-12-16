@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Register interactive commands before waiting for a writable pipe and consume
+  their receipts independently of event iteration. Bound outstanding commands
+  and keep approval control frames moving through a full ordinary queue.
+  Exhausted control capacity fails with `consumer_stalled`; EOF and write
+  failures settle abandoned receipt waiters. Manual approval choices and chat
+  timeout semantics remain unchanged.
+
 - Recheck interactive approval decisions and exact permission scope at the
   native write boundary. Bound native refusal writes even when chat has no
   approval timer, and prevent further grants after a refusal write fails.

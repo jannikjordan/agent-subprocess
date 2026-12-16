@@ -593,3 +593,121 @@ class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([frame["type"] for frame in await self.writes(session)], [
                 "open_session", "close", "cancel",
             ])
+
+    async def test_manual_reply_without_iterator_preserves_receipt_and_one_resolution(self):
+        for provider in _protocol_tables.PROVIDERS:
+            for delayed in (False, True):
+                with self.subTest(provider=provider, delayed=delayed):
+                    script = Script(provider)
+                    script.steps.append(_READ)
+                    script.event(
+                        "approval_request", "t1", request_id="manual", kind="command",
+                        decisions=["accept", "decline"], preview_complete=True,
+                        action={"command": "synthetic", "cwd": "/synthetic"},
+                    )
+                    script.steps.append(_READ)
+                    if delayed:
+                        script.steps.extend([{"touch": "submitted"}, {
+                            "wait_for_file": "release", "timeout_ms": 15000,
+                        }])
+                    script.result("reply")
+                    script.event("approval_resolved", "t1", request_id="manual",
+                                 reason="answered", decision="accept")
+                    script.finish()
+                    async with asyncio.timeout(_BUDGET):
+                        session = await self.open(script, "reply")
+                        reply = asyncio.create_task(session.reply("manual", "accept"))
+                        if delayed:
+                            try:
+                                self.assertTrue(await wait_for_path(self.case / "submitted", _BUDGET))
+                                self.assertFalse(reply.done())
+                            finally:
+                                (self.case / "release").touch()
+                        self.assertEqual((await reply).outcome, "accepted")
+                        await session._transport.result()
+                        self.assertFalse(session._receipts)
+                        self.assertFalse(session._approvals)
+                        events = await self.events(session)
+                        self.assertEqual([event.kind for event in events], [
+                            "approval_request", "command_result", "approval_resolved", "finished",
+                        ])
+                        self.assertEqual(sum(event.kind == "approval_resolved" for event in events), 1)
+                        writes = await self.writes(session)
+                        self.assertEqual([frame["type"] for frame in writes], ["open_session", "approval_reply"])
+                        self.assertEqual(writes[-1]["decision"], "accept")
+
+    async def test_last_receipt_at_hard_capacity_fails_without_waiting_for_iterator(self):
+        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=1)))
+        script = Script()
+        script.steps.extend([_READ, _READ])
+        script.state()
+        script.event("answer_snapshot", "t1", text="reserve full")
+        script.result("reply")
+        script.steps.append(_EOF)
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "reply")
+            # Even the receipt which exhausts public capacity is consumed first.
+            self.assertEqual((await session.reply("manual", "deny")).outcome, "accepted")
+            finished = await session._transport.result()
+            self.assertEqual(finished.result.error.code, "consumer_stalled")
+            self.assertFalse(session._receipts)
+            events = await self.events(session)
+            self.assertEqual(events[-1].result.error.code, "consumer_stalled")
+            self.assertEqual([frame["type"] for frame in await self.writes(session)], [
+                "open_session", "approval_reply",
+            ])
+
+    async def test_eof_without_receipt_settles_reply_without_iterator(self):
+        script = Script()
+        script.steps.extend([_READ, _READ])
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script, "reply")
+            with self.assertRaises(SessionError) as error:
+                await session.reply("manual", "deny")
+            self.assertEqual(error.exception.code, "core_error")
+            self.assertFalse(session._receipts)
+            self.assertEqual([frame["type"] for frame in await self.writes(session)], [
+                "open_session", "approval_reply",
+            ])
+
+    async def test_unanswered_cards_protect_control_flow_until_bounded_overflow(self):
+        self.enterContext(patch.object(_session_api, "SessionQueue", partial(SessionQueue, frames=2)))
+        script = Script()
+        script.steps.append(_READ)
+        for request_id in ("manual-1", "manual-2"):
+            script.event(
+                "approval_request", "t1", request_id=request_id, kind="command",
+                decisions=["accept", "decline"], preview_complete=True,
+                action={"command": "synthetic", "cwd": "/synthetic"},
+            )
+        for i in range(3):
+            script.event("answer_snapshot", "t1", text=f"snapshot {i}")
+        script.steps.append(_EOF)
+        async with asyncio.timeout(3):
+            session = await self.open(script)
+            result = await session._transport.result()
+            self.assertEqual(result.result.error.code, "consumer_stalled")
+            self.assertFalse(session._approvals)
+            events = await self.events(session)
+            self.assertEqual([event.kind for event in events], [
+                "approval_request", "approval_request", "answer_snapshot", "answer_snapshot", "finished",
+            ])
+            self.assertEqual([frame["type"] for frame in await self.writes(session)], ["open_session"])
+
+    async def test_unresolved_request_ids_have_a_bound_independent_of_public_reads(self):
+        self.enterContext(patch.object(_session_api, "SESSION_QUEUE_FRAMES", 2))
+        script = Script()
+        script.steps.append(_READ)
+        for request_id in ("manual-1", "manual-2", "manual-3"):
+            script.event(
+                "approval_request", "t1", request_id=request_id, kind="command",
+                decisions=["accept", "decline"], preview_complete=True,
+                action={"command": "synthetic", "cwd": "/synthetic"},
+            )
+        script.steps.append(_EOF)
+        async with asyncio.timeout(_BUDGET):
+            session = await self.open(script)
+            result = await session._transport.result()
+            self.assertEqual(result.result.error.code, "consumer_stalled")
+            self.assertFalse(session._approvals)
+            self.assertEqual([frame["type"] for frame in await self.writes(session)], ["open_session"])
