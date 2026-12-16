@@ -25,7 +25,7 @@ SDK and build the core from that same checkout with a
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
-git checkout v0.5.1
+git checkout v0.6.0
 python -m pip install ./sdks/python
 cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 ```

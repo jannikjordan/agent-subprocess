@@ -69,7 +69,11 @@ unverified and never act on it without your own check. Reports drop with
 other live events when a queue overflows; the result stays
 authoritative. Excluded selections raise `RunSettingError` at operation
 entry as described above. Only fresh ephemeral `prompt_only` Codex
-runs on macOS are verified ([providers](providers.md#task-reports)).
+runs on macOS, Linux x64 and Windows 11 are verified.
+Claude Code task reports do not work and remain refused on every route
+([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
+[Provider evidence](providers.md#task-reports) and
+[inventory exception](providers.md#list-providers-and-usage).
 [Wire rules](protocol.md#task-reports)
 
 ## Answer deltas
@@ -368,8 +372,9 @@ policy above](#sessions).
 The library allows one writer per provider session ID and store for an OS
 user. It checks for a native Claude writer at resume when `claude agents`
 is available. A native writer started later can still overlap, so close
-one app before opening the other. Native Claude terminal handoff is not
-verified live.
+one app before opening the other. Claude terminal handoff passed in both
+directions with a workspace already trusted in the terminal UI.
+[Verified configuration and steps](verification.md#claude-code-terminal-handoff)
 
 ## Run and cancellation
 
@@ -492,8 +497,8 @@ fresh ephemeral `prompt_only` run. See
 
 `info.feature_status(permissions="prompt_only", session="ephemeral",
 resume=False, selected=())` returns an immutable tuple of `FeatureStatus`
-records for `output_schema` and `reports`, in that order. Each record has
-`name`, `available`, `code`, `message`, `minimum_version` and
+records for `output_schema`, `reports` and `answer_deltas`, in that order.
+Each record has `name`, `available`, `code`, `message`, `minimum_version` and
 `deferred_checks`. Each query checks one feature with any `selected` features
 against the same packaged rules as preflight. It starts no process.
 Availability describes static eligibility in this build. Installation,

@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
+
+### Upgrade: catch entry errors and coordinate Linux callers
+
+Consuming projects should catch `RunSettingError` at operation entry for
+schema, report and explicit delta requests. Linux upgrades must stop all
+library operations and switch callers together for the new writer-claim
+location. See the entries below for supported routes and migration details.
 
 ### Added
 
@@ -8,18 +15,19 @@
   Explicit live deltas work for Claude on macOS (`prompt_only` and
   `workspace_read`, fresh, persistent and resume), Linux and Windows
   (`prompt_only`, fresh, persistent and resume); other routes raise
-  `RunSettingError`, and clean Codex exec supplies snapshots, so Codex D is
-  always refused. `ProviderInfo.feature_status()` includes D and
-  combinations with schemas or reports. Default Claude streaming keeps its
+  `RunSettingError`. Clean Codex exec supplies snapshots, so explicit Codex
+  delta requests are always refused. `ProviderInfo.feature_status()` covers
+  deltas and combinations with schemas or reports. Default Claude streaming keeps its
   native text deltas.
 - Enable live-verified Linux x64 and Windows 11 routes: structured output
   for Claude and Codex and task reports for Codex, each fresh ephemeral
   `prompt_only`.
 
 - Add `ProviderInfo.feature_status()` and immutable `FeatureStatus` records
-  for static structured-output and task-report eligibility by run mode.
+  for static schema, report and delta eligibility by run mode.
   The projection uses the same rules as preflight without starting a process.
-- Refuse excluded schema or report selections with `RunSettingError` at operation entry,
+- Refuse excluded schema, report or delta selections with `RunSettingError`
+  at operation entry,
   before payload conversion, a handle or any core launch. Catch around
   `client.run`, `client.start` context entry or direct `Session` construction.
   Runtime refusals remain results returned by `wait()`.
@@ -31,8 +39,14 @@
 - Add `RunRequest.reports` with `ReportSpec` and `ReportType`, and typed
   `report` events carrying a `TaskReport`, for fresh ephemeral
   `prompt_only` Codex runs on macOS, verified with codex-cli 0.177.4.
-  Claude Code routes are not verified yet. Other reports requests raise
-  `RunSettingError` before any CLI starts.
+  Claude Code task reports do not work and remain refused on every route
+  ([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
+  Other report requests raise `RunSettingError` before any CLI starts.
+
+- Verify persistent Claude Code handoff from Python to the native terminal
+  UI and back, keeping the same native session ID without a fork. The
+  workspace must already be trusted in the terminal UI.
+  [Handoff evidence](docs/verification.md#claude-code-terminal-handoff)
 
 - The `analysis_job` and `stream_run` examples now refuse schema-valid
   results the application did not authorize, show task reports as

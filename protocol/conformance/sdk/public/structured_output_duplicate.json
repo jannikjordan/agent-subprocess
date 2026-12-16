@@ -13,7 +13,7 @@
     "scenario": {
       "stdin": "on_demand",
       "steps": [
-        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.5.1", "features": ["output_schema"]}},
+        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.6.0", "features": ["output_schema"]}},
         {"read_stdin": {"lines": 1}},
         {"emit_raw": "{\"type\":\"finished\",\"result\":{\"run_id\":\"{run_id}\",\"provider\":\"claude\",\"status\":\"succeeded\",\"text\":\"\",\"error\":null,\"structured_output\":{\"n\":1,\"\\u006e\":2}}}"}
       ]

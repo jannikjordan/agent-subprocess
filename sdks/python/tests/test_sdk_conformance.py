@@ -1196,7 +1196,7 @@ class PublicFixtureTest(_PublicRunCase):
             "operation": "run", "requires": ["answer_deltas"],
             "request": {"provider": "claude", "prompt": {"text": "Synthetic."}, "answer_deltas": True},
             "core": {"scenario": {"stdin": "on_demand", "steps": [
-                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.5.1", "features": ["answer_deltas"]}},
+                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.6.0", "features": ["answer_deltas"]}},
                 {"read_stdin": {"lines": 1}},
                 *[{"emit": {"type": "event", "run_id": "{run_id}", "provider": "claude",
                             "sequence": sequence, "kind": "answer_delta", "text": "."}}

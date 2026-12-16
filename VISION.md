@@ -131,9 +131,13 @@ belong to the consuming orchestrator.
 3. **Assistant and workflow features.** Version 0.5.0 added explicit resume
    and interactive sessions to the core and Python SDK. Version 0.5.1 added
    the elevated modes and ephemeral chat. Provider support for interactive
-   sessions is on only when its checks pass. Final JSON Schema output,
-   opt-in live task reports and live Codex text deltas for restricted runs
-   are still planned.
+   sessions is on only when its checks pass. Version 0.6.0 adds final JSON
+   Schema output, opt-in Codex task reports and explicit Claude answer deltas
+   on [verified routes](docs/providers.md#structured-output). Claude task
+   reports do not work and remain refused on every route (#142). Clean Codex
+   deltas and configured runs remain deferred. Persistent Claude terminal
+   handoff passed in both directions with a pre-trusted workspace:
+   [evidence](docs/verification.md#claude-code-terminal-handoff).
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
 4. **More languages.** Add the C# SDK, then the Node.js SDK. The first

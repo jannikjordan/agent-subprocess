@@ -72,6 +72,22 @@ conversation. To continue it, pass the saved `native_session_id` as
 `resume_session_id` on a new persistent request. Follow the
 [resume authorization rules](session-contract.md#sessions).
 
+## Structured results and task reports
+
+Use `RunRequest.output_schema` for a final object validated by the core,
+and check `result.structured_output` after success. Apply application
+validation and authorization before acting on that object. Use
+`RunRequest.reports` for model-reported milestones, which remain unverified
+claims. Claude task reports do not work and are refused on every route;
+Codex supports only the verified fresh ephemeral `prompt_only` routes.
+
+Catch `RunSettingError` around operation entry for schema, report and
+explicit delta requests. Check `ProviderInfo.feature_status()` before
+offering a selection, including feature combinations. See the
+[structured output](session-contract.md#structured-output),
+[task reports](session-contract.md#task-reports) and
+[answer delta](session-contract.md#answer-deltas) contracts for limits.
+
 ## Stream an assistant response
 
 Connect a personal assistant to the app's existing stream. Build the
@@ -252,8 +268,9 @@ working `flock`, with no cross-host guarantee.
 [Claim validation and recovery](protocol.md#session-writer-claims)
 
 Use the native resume command with the ID to hand off a persistent session.
-Codex terminal handoff passed a live check on CLI 0.175.0. Claude Code
-terminal handoff still needs a live check.
+Close the current writer before opening the other app. For Claude, the
+workspace must already be trusted in the terminal UI.
+[Verified handoff configurations](verification.md#interactive-release-evidence)
 [Titles and handoff contract](session-contract.md#closing-titles-and-resume)
 
 ## Run from an existing job queue
@@ -262,8 +279,9 @@ terminal handoff still needs a live check.
   session. Map the job and attempt IDs to the library's run ID. Native IDs
   are optional diagnostic metadata.
 - Deliver events through the app's job stream and store the result after
-  checking its terminal status. For a machine-readable handoff, parse and
-  validate the answer in the app before taking an action.
+  checking its terminal status. For a machine-readable handoff, request
+  `output_schema` on a supported route, then authorize the validated object
+  in the app before taking an action.
 - Route cancellation to the worker that owns the live session.
   Base retry decisions on the error and any side effects of the previous
   attempt. On worker loss, use the queue's reconciliation and retry policy.

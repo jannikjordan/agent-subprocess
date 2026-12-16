@@ -24,6 +24,9 @@ Rust does the work, and Python is the one SDK that ships today.
   Stop a run yourself or give it a deadline.
 - Pass instructions from a string or a UTF-8 file. Consume live events, or use
   one final result with a stable error code on failure.
+- Request a validated final object with `output_schema`, Codex milestones
+  with `reports`, or native Claude live text with `answer_deltas=True` on
+  [verified routes](docs/providers.md#structured-output).
 - Open an interactive Claude Code or Codex chat with multiple turns,
   streamed answers, tool and diff events, and approval requests.
   Choose `ask`, `accept_edits`, `plan`, `auto_review` or `full_access`.
@@ -40,17 +43,26 @@ Codex `full_access` disables Codex's sandbox.
 ✅ Python 3.11+ on macOS (Apple Silicon), Linux and Windows with no Python dependencies.
 CI and release smoke tests use macOS 26. Older macOS versions from 11.0
 may work without test coverage.
-Live provider checks ran on macOS. Check the [provider guide](docs/providers.md)
-for tested CLI versions and platform-specific permissions.
+Live provider checks cover recorded routes on macOS, Linux x64 and
+Windows 11. Check the [provider guide](docs/providers.md) for tested CLI
+versions and platform-specific permissions.
 
 
-Requests for structured output or task reports can raise `RunSettingError`
-at operation entry, before a handle, event or core process exists. Catch around `await client.run(...)`
-or the `async with client.start(...)` block, rather than only `wait()`.
+Requests for structured output, task reports or explicit answer deltas can
+raise `RunSettingError` at operation entry, before a handle, event or core
+process exists. Catch around `await client.run(...)` or the
+`async with client.start(...)` block.
 The error names the feature, why it is excluded and the settings or build
-that enables it. `ProviderInfo.feature_status(...)` checks static schema and report
-eligibility for a selected permission and session mode without a subprocess.
+that enables it. `ProviderInfo.feature_status(...)` checks static schema,
+report and delta eligibility for a selected permission and session mode without a subprocess.
 Installation and runtime checks still happen when a run starts.
+
+See the [structured output](docs/session-contract.md#structured-output),
+[task report](docs/session-contract.md#task-reports) and
+[answer delta](docs/session-contract.md#answer-deltas) contracts for
+combinations and limits. Claude task reports do not work and remain refused
+on every route ([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
+Clean Codex delta requests are also refused.
 
 ## How a run works
 
@@ -104,7 +116,7 @@ has the PowerShell version.
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
-git checkout v0.5.1
+git checkout v0.6.0
 python -m pip install ./sdks/python
 cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 export AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/release/agent-subprocess-core"
@@ -171,14 +183,13 @@ and resume against a fake Codex App Server.
 
 ## Roadmap
 
-1. Fix known bugs.
-2. Verify the providers live on Linux and Windows.
-3. Finish the Python SDK with final JSON Schema output, opt-in live task
-   reports and live Codex text deltas for restricted runs. Verify handoff
-   between the app and the native Claude Code terminal in a live check.
-4. Add the C# SDK.
-5. Add the Node.js SDK.
-6. Build tool integrations.
+Version 0.6.0 delivers Python workflow features on verified routes and
+records live Linux and Windows checks and Claude terminal handoff.
+Claude task reports, clean Codex deltas and configured runs remain deferred.
+
+1. Add the C# SDK.
+2. Add the Node.js SDK.
+3. Build tool integrations.
 
 The [architecture plan](docs/architecture.md#delivery-order) has the details.
 

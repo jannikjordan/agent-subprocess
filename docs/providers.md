@@ -46,8 +46,9 @@ responsibility.
 `workspace_read` is available
 on macOS. The `prompt_only` process runner also targets Windows and Linux.
 Use `Prompt.from_file(...)` on either OS to send the contents of a trusted
-task file. Local inference was exercised on macOS. Separate fixture runs
-check the OS-specific startup, pipes and process cleanup.
+task file. Live inference checks cover the
+[verified routes](#structured-output) on macOS, Linux x64 and Windows 11.
+Separate fixture runs check OS-specific startup, pipes and process cleanup.
 
 ## Codex
 
@@ -159,7 +160,7 @@ are planned.
 
 | Provider | CLI version | Live coverage |
 | --- | --- | --- |
-| Claude Code | `2.1.340` | Multiple turns, mode reports, host tool and question replies, interrupt and persistent resume with Haiku. |
+| Claude Code | `2.1.340` | Multiple turns, mode reports, host tool and question replies, interrupt and persistent resume with Haiku. Terminal UI handoff in both directions passed separately on `2.1.348`: [evidence and trust precondition](verification.md#claude-code-terminal-handoff). |
 | Codex | `0.177.0` | App Server startup, command and file approvals, and cold `ask` resume with a same-connection locality check before the first turn. [Live and fake resume evidence](verification.md#interactive-release-evidence) |
 | Claude Code | `2.1.346` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with Haiku. |
 | Codex | `0.177.4` | One file-writing turn each in `auto_review` and `full_access`, in an ephemeral chat, with `gpt-6-luna` at low effort. |
@@ -206,7 +207,7 @@ installation.
 | Linux | Native user installs, Linuxbrew, standard npm prefixes and standard system and user binary locations |
 | Windows | Native installer locations, WinGet links and recognized packages, and native payloads under standard npm prefixes |
 
-Version 0.5.1 publishes macOS cores and wheels for Apple Silicon only. On
+From version 0.5.1, macOS cores and wheels cover Apple Silicon only. On
 Intel macOS, the core no longer discovers native Codex binaries from the
 npm package. With a source-built core, use an absolute `executables`
 override to select the binary.
@@ -291,11 +292,13 @@ On December 15, 2026, fresh ephemeral `prompt_only` Codex runs passed
 on Apple Silicon macOS and Linux x64 (Debian 13) with codex-cli 0.177.4
 (`gpt-6-luna`, low effort), and on December 16, 2026 on Windows 11 with
 the same version. Every other route returns `unsupported_setting` for `reports`
-before any CLI starts. Claude Code routes are not verified yet: with
+before any CLI starts. Claude Code task reports do not work and remain
+refused on every route, tracked in
+[#142](https://github.com/jannikjordan/agent-subprocess/issues/142). With
 Claude Code 2.1.347 (`haiku`), the fresh ephemeral run did not emit the
 instructed report line, and the persistent run delivered its report after
-the final answer's completion. Claude resume stays off until the
-persistent step it starts from passes.
+the final answer's completion. These failures do not qualify any Claude
+report route, including resume.
 
 Each cell qualifies on its own with a local candidate build and the
 test-only timing observer (`sdks/python/tests/_report_timing.py`): a
@@ -338,9 +341,12 @@ that Codex applies the key without inference.
 Each entry describes the detected executable, its version, whether the
 CLI is compatible, sign-in status, and the plan when available.
 
-`features` includes `output_schema`, and for Claude `reports`, when the
-displayed executable has the required help for the verified fresh
-ephemeral `prompt_only` route.
+`features` includes `output_schema` and, for Claude, `answer_deltas` when
+the displayed executable has the required help for the verified fresh
+ephemeral `prompt_only` route. Neither provider lists `reports`: Claude has
+no passing route, and Codex inventory cannot establish that its instruction
+key works without inference. Use `feature_status()` for static Codex report
+eligibility, then let launch perform the deferred checks.
 Interactive discovery can select another compatible installation.
 A direct run checks the installation it selects.
 

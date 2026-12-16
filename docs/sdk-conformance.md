@@ -11,8 +11,8 @@ triggers, size limits, API differences and prompt files.
 - The [case schema](../protocol/schema/conformance-case.schema.json)
   allows `session`, `interactive`, `interactive_ephemeral`, `output_schema`,
   `reports`, `answer_deltas`, and the test-only interactive features
-  below in `requires`. The 0.5.1 core advertises
-  `interactive_permission_modes` in `hello.features`. The case schema
+  below in `requires`. The 0.6.0 core advertises these production features
+  and `interactive_permission_modes` in `hello.features`. The case schema
   excludes it from `requires`.
 - Provider inventory flags never appear in `requires`.
   `interactive_auto_review` and `interactive_full_access` indicate verified
@@ -49,7 +49,9 @@ negotiation without enabling production evidence. Exact error fixtures use
 `expect.result.error.message`; both runners compare the whole string,
 including punctuation. Claude D's fake route uses the existing confined debug
 fixture hook, the producer barrier and calibrated timing observer. The
-production evidence table has no D rows.
+production evidence table enables only the verified Claude routes listed
+in the [provider guide](providers.md#answer-deltas). Clean Codex delta
+requests and all Claude report requests remain refused.
 
 Observer calibration uses one locked sequence journal for native forwarding
 and public delivery. It runs with fine clock samples, 15.6 ms ticks and a
