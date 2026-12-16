@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMAS = ROOT / "protocol" / "schema"
 RUNNER = ROOT / "protocol" / "conformance" / "runner.json"
 RUN_EVIDENCE = ROOT / "protocol" / "run-evidence.json"
+CORE_FEATURES = ROOT / "protocol" / "conformance" / "core-features.json"
+# All files read during generation, including the schema that is also an output.
+INPUTS = (*sorted(SCHEMAS.glob("*.schema.json")), RUNNER, RUN_EVIDENCE, CORE_FEATURES)
 TARGETS = {
     "python": ROOT / "sdks/python/src/agent_subprocess/_protocol_tables.py",
     "rust": ROOT / "core/crates/core/src/run_rules/table.rs",
@@ -462,7 +465,7 @@ def render_rust(data: dict) -> str:
 
 def render_case_schema(_data: dict) -> str:
     """Use the hello feature manifest for both case schemas' requires vocabulary."""
-    features = json.loads((ROOT / "protocol/conformance/core-features.json").read_text())["debug"]
+    features = json.loads(CORE_FEATURES.read_text(encoding="utf-8"))["debug"]
     source = TARGETS["case_schema"].read_text(encoding="utf-8")
     values = ",\n".join("        " + json.dumps(name) for name in features)
     pattern = r'("feature": \{\n      "enum": \[\n).*?(\n      \])'

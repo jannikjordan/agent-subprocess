@@ -1,6 +1,7 @@
 """The generated wire tables match protocol/schema (SI2 drift test)."""
 
 import importlib.util
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -26,13 +27,23 @@ class ProtocolTablesTest(unittest.TestCase):
 
     def test_a_stale_table_fails_the_check(self):
         with tempfile.TemporaryDirectory() as directory:
-            stale = Path(directory) / "_protocol_tables.py"
-            text = generator.render_python(generator.tables())
-            stale.write_text(text.replace('"plan_accepted"', '"plan_done"'), encoding="utf-8")
-            with patch.dict(generator.TARGETS, {"python": stale}), redirect_stderr(StringIO()) as error:
-                with patch.object(generator, "ROOT", Path(directory)):
-                    self.assertEqual(generator.main(["check"]), 1)
-            self.assertIn("_protocol_tables.py", error.getvalue())
+            root = Path(directory)
+            targets = {name: root / path.relative_to(generator.ROOT) for name, path in generator.TARGETS.items()}
+            script = Path(generator.__file__)
+            for path in set(generator.INPUTS) | set(generator.TARGETS.values()) | {script}:
+                copied = root / path.relative_to(generator.ROOT)
+                copied.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, copied)
+            stale = targets["python"]
+            stale.write_text(stale.read_text(encoding="utf-8").replace('"plan_accepted"', '"plan_done"'), encoding="utf-8")
+            spec = importlib.util.spec_from_file_location("copied_generator", root / script.relative_to(generator.ROOT))
+            copied_generator = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(copied_generator)
+            with redirect_stderr(StringIO()) as error:
+                self.assertEqual(copied_generator.main(["check"]), 1)
+                self.assertIn("_protocol_tables.py", error.getvalue())
+                self.assertEqual(copied_generator.main(["write"]), 0)
+                self.assertEqual(copied_generator.main(["check"]), 0)
 
     def test_the_tables_carry_the_interactive_values(self):
         self.assertIn("plan_accepted", _protocol_tables.TURN_OUTCOMES)

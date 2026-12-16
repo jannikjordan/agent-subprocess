@@ -4,6 +4,8 @@ import asyncio
 import dataclasses
 import json
 import pickle
+import tempfile
+from pathlib import Path, PureWindowsPath
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +21,7 @@ from test_session_conformance import _BUDGET
 
 def card(kind="command", **overrides):
     data = dict(request_id="a1", kind=kind, preview_complete=True,
-                decisions=["accept", "decline"], action={"command": "echo test", "cwd": "/tmp"})
+                decisions=["accept", "decline"], action={"command": "echo test", "cwd": str(Path(tempfile.gettempdir()).resolve())})
     if kind == "tool":
         data.update(decisions=["allow", "deny"], action={"tool": "Read", "input": {"path": "a"}, "paths": ["a"]})
     elif kind == "file_change":
@@ -34,7 +36,7 @@ class PolicyTest(unittest.TestCase):
             data = card(kind)
             self.assertEqual(policy.decision("auto_approve", data), positive)
             self.assertEqual(policy.decision("auto_deny", data), data["decisions"][-1])
-            for field, value in (("network", {}), ("permissions", {}), ("rule", {}), ("grant_root", "/tmp"), ("unknown", True)):
+            for field, value in (("network", {}), ("permissions", {}), ("rule", {}), ("grant_root", str(Path(tempfile.gettempdir()).resolve())), ("unknown", True)):
                 changed = {**data, "action": {**data["action"], field: value}}
                 self.assertEqual(policy.decision("auto_approve", changed), data["decisions"][-1])
             for changed in ({**data, "preview_complete": False}, {**data, "truncated": True},
@@ -44,6 +46,16 @@ class PolicyTest(unittest.TestCase):
         self.assertIsNone(policy.eligible(card("file_change", action={"changes": [{}]})))
         self.assertEqual(policy.decision("auto_deny", card(decisions=["cancel"])), "cancel")
         self.assertIsNone(policy.decision("auto_deny", card(decisions=["accept"])))
+
+    def test_windows_command_paths_require_a_drive_or_unc_root(self):
+        with patch.object(policy, "Path", PureWindowsPath):
+            for cwd, absolute in ((r"C:\Temp", True), (r"\\server\share\Temp", True),
+                                  (r"C:Temp", False), (r"\Temp", False),
+                                  ("/tmp", False), ("relative", False)):
+                with self.subTest(cwd=cwd):
+                    data = card(action={"command": "echo test", "cwd": cwd})
+                    self.assertEqual(policy.decision("auto_approve", data), "accept" if absolute else "decline")
+                    self.assertEqual(policy.decision("auto_deny", data), "decline")
 
     def test_disabled_cells_and_invalid_policy_before_transport(self):
         for provider in ("codex", "claude"):
