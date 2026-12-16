@@ -681,3 +681,7 @@ does not determine the run status.
 Raw observations can contain prompts, paths or account information. Keep raw
 stderr and provider event payloads out of default diagnostics. Use synthetic
 fixtures for parser examples and tests.
+
+Configured one-shot runs remain unavailable. Their private
+[screening fixtures](configuration-screening.md) do not change clean or
+interactive request validation, launch behavior or error handling.

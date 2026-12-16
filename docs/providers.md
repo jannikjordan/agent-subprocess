@@ -685,3 +685,6 @@ hello bit declares policy vocabulary only. Policy fields exist on both Python
 requests, but every policy cell is currently unqualified and refused before launch.
 A cell needs its own operation, provider, OS, mode, retention and policy receipt;
 chat evidence cannot qualify a run. Run policies also need a configured manual route.
+
+The private [ordinary-source screening fixtures](configuration-screening.md)
+cover Claude settings. They do not qualify or enable configured runs.

@@ -11,6 +11,8 @@
 - Implement automatic one-use approval replies with independent SDK and core
   action checks, native scope filtering and a frozen-policy check at native write.
   Policy receipts use the existing bounded dispatcher without requiring an iterator.
+- Add private Claude ordinary-source screening fixtures with bounded JSON,
+  worktree discovery and settings drift checks. Configured runs remain disabled.
 
 - Add opt-in `list_providers(operation="run" | "interactive")` to collect
   candidate facts with extra help or fallback-version probes as needed. Default
