@@ -1017,8 +1017,6 @@ mod claude_configured {
                 };
                 let tool = if scope == "question" {
                     "AskUserQuestion"
-                } else if scope == "plan_exit" {
-                    "ExitPlanMode"
                 } else {
                     "Write"
                 };

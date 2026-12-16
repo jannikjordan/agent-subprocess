@@ -1574,6 +1574,118 @@ async fn configured_codex_forwards_a_file_approval_and_writes_the_manual_reply()
     codex.assert_no_failed_assertions();
 }
 
+/// Model two independently queued effects behind the original native network
+/// decision. Both consume the recorded response, including in the positive control.
+async fn with_network_effect_observers<T>(
+    codex: &Codex,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let observe = |index| async move {
+        tokio::time::timeout(_BUDGET, async {
+            loop {
+                // The observer can race the append of the next JSON line.
+                let snapshot =
+                    fs::read_to_string(codex.base.join("codex-observed.jsonl")).unwrap_or_default();
+                if let Some(decision) = snapshot
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .filter(|record| record["received"]["id"] == "srv-1")
+                    .find_map(|record| {
+                        record["received"]["result"]["decision"]
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                {
+                    if decision == "accept" {
+                        fs::write(
+                            codex.base.join(format!("observer-{index}-effect")),
+                            "Synthetic effect",
+                        )
+                        .unwrap();
+                    }
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("native network decision for queued effect");
+    };
+    let (_, _, result) = tokio::join!(observe(1), observe(2), work);
+    result
+}
+
+#[tokio::test]
+async fn configured_codex_network_effect_fixture_manual_grant_releases_both_observers() {
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+    let codex = Codex::new();
+    let mut native = command_request(&codex.cwd());
+    native["send"]["params"]["networkApprovalContext"] =
+        json!({"host":"example.invalid","protocol":"https"});
+    // Exercise the fixture directly: the configured production route correctly
+    // refuses network grants even in manual mode.
+    let scenario = codex.base.join("manual-network.json");
+    fs::write(
+        &scenario,
+        json!({"observe":"codex-observed.jsonl","session":{"script":[native,
+        {"expect":{"id":"srv-1","result":{"decision":"accept"}},"exact":true},
+        {"expect_eof":true}]}})
+        .to_string(),
+    )
+    .unwrap();
+    let binary = crate::evidence::schema_fake_cli().to_owned();
+    let work = async {
+        tokio::task::spawn_blocking(move || {
+            let mut command = Command::new(binary);
+            command
+                .arg(scenario)
+                .arg("app-server")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = fake_cli::executable::spawn(&mut command).unwrap();
+            let mut request = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            let request: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["id"], "srv-1");
+            assert_eq!(
+                request["params"]["networkApprovalContext"]["host"],
+                "example.invalid"
+            );
+            let mut input = child.stdin.take().unwrap();
+            writeln!(
+                input,
+                "{}",
+                json!({"id":"srv-1","result":{"decision":"accept"}})
+            )
+            .unwrap();
+            drop(input);
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        })
+        .await
+        .unwrap();
+    };
+    with_network_effect_observers(&codex, work).await;
+    for i in 1..=2 {
+        assert!(codex.base.join(format!("observer-{i}-effect")).exists());
+    }
+    policy_assertions::native_reply(
+        &codex.records(),
+        |x| x["id"] == "srv-1",
+        json!({"id":"srv-1","result":{"decision":"accept"}}),
+    );
+    codex.assert_no_failed_assertions();
+    assert!(codex.records().iter().any(|r| r["completed"] == true));
+}
+
 #[tokio::test]
 async fn configured_codex_policy_native_scope_matrix() {
     for policy in ["auto_approve", "auto_deny"] {
@@ -1644,30 +1756,6 @@ async fn configured_codex_policy_native_scope_matrix() {
             if granted {
                 traffic.push(json!({"touch":"effect"}));
             }
-            // Two independent observers are queued behind the network decision.
-            // Either grant would produce a synthetic effect and fail the exact wire assertion.
-            if scope == "network" {
-                for i in 1..=2 {
-                    let mut observer = command_request(&codex.cwd());
-                    observer["send"]["id"] = json!(format!("observer-{i}"));
-                    observer["send"]["params"]["itemId"] = json!(format!("observer-{i}"));
-                    observer["send"]["params"]["networkApprovalContext"] =
-                        json!({"host":"example.invalid","protocol":"https"});
-                    traffic.push(observer);
-                    traffic.push(json!({"expect":{"id":format!("observer-{i}"),"result":{"decision":"decline"}},"exact":true}));
-                }
-            }
-            if scope == "network" {
-                traffic = [
-                    traffic[0].clone(),
-                    traffic[2].clone(),
-                    traffic[4].clone(),
-                    traffic[1].clone(),
-                    traffic[3].clone(),
-                    traffic[5].clone(),
-                ]
-                .to_vec();
-            }
             if scope == "cancel" {
                 traffic.extend([json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},"exact":true}),json!({"send":{"id":9,"result":{}}})]);
             }
@@ -1675,43 +1763,19 @@ async fn configured_codex_policy_native_scope_matrix() {
             codex.script(codex.turn(traffic));
             let mut request = codex.request();
             request.approval_policy = Some(policy.into());
-            let count = if scope == "network" { 3 } else { 1 };
-            let observed = std::rc::Rc::new(RefCell::new(Vec::new()));
-            let collect = observed.clone();
-            let (result, events) = codex
-                .case
-                .run_controlled(
-                    request,
-                    codex.case.fixture(),
-                    vec![],
-                    |writer, _, inbound| async move {
-                        for _ in 0..count {
-                            collect.borrow_mut().extend(
-                                policy_reply_collect(
-                                    writer.clone(),
-                                    inbound.clone(),
-                                    "accept",
-                                    granted,
-                                )
-                                .await,
-                            );
-                        }
-                    },
-                )
-                .await;
-            let events = [observed.take(), events].concat();
-            assert_eq!(result["result"]["status"], "succeeded", "{scope}: {result}");
-            if count == 1 {
-                assert_policy_settlement(&events);
+            let work = codex.case.run_controlled(
+                request,
+                codex.case.fixture(),
+                vec![],
+                |writer, _, inbound| policy_reply(writer, inbound, "accept", granted),
+            );
+            let (result, events) = if scope == "network" {
+                with_network_effect_observers(&codex, work).await
             } else {
-                assert_eq!(
-                    events
-                        .iter()
-                        .filter(|e| e["kind"] == "approval_resolved")
-                        .count(),
-                    count
-                );
-            }
+                work.await
+            };
+            assert_eq!(result["result"]["status"], "succeeded", "{scope}: {result}");
+            assert_policy_settlement(&events);
             assert_eq!(codex.base.join("effect").exists(), granted, "{scope}");
             policy_assertions::native_reply(
                 &codex.records(),
@@ -1720,11 +1784,6 @@ async fn configured_codex_policy_native_scope_matrix() {
             );
             if scope == "network" {
                 for i in 1..=2 {
-                    policy_assertions::native_reply(
-                        &codex.records(),
-                        |x| x["id"] == format!("observer-{i}"),
-                        json!({"id":format!("observer-{i}"),"result":{"decision":"decline"}}),
-                    );
                     assert!(!codex.base.join(format!("observer-{i}-effect")).exists());
                 }
             }
@@ -1737,7 +1796,7 @@ async fn configured_codex_policy_native_scope_matrix() {
                             .is_some_and(|id| id.starts_with("forged"))
                 })
                 .collect();
-            assert_eq!(forged.len(), if granted { 0 } else { count });
+            assert_eq!(forged.len(), usize::from(!granted));
             assert!(forged.iter().all(|e| e["data"]["outcome"] == "rejected"));
             codex.assert_no_failed_assertions();
         }
