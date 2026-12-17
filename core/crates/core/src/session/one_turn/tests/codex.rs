@@ -1239,7 +1239,7 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
     let cases = [
         (
             "nonzero exit",
-            vec![json!({"exit":3})],
+            vec![json!({"sleep_ms":600}), json!({"exit":3})],
             "The CLI exited unsuccessfully after its answer.",
         ),
         (
@@ -1272,7 +1272,9 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
         let (result, _) = codex.run().await;
         assert_eq!(result["result"]["status"], "failed", "{name}: {result}");
         assert_eq!(result["result"]["error"]["message"], message, "{name}");
-        codex.script(codex.turn(answer("Again")));
+        let mut again_steps = codex.turn(answer("Again"));
+        again_steps.push(json!({"sleep_ms":600}));
+        codex.script(again_steps);
         let (again, _) = codex.run().await;
         assert_eq!(again["result"]["text"], "Again", "{name}: {again}");
     }
@@ -1462,8 +1464,8 @@ async fn configured_codex_validates_stdout_after_closing_input() {
     let request = json!({"send":{"id":"late","method":"item/tool/requestUserInput",
         "params":{"threadId":ID,"turnId":TURN,"itemId":"q1","questions":[]}}});
     let unfinished = "Codex App Server output did not end within the close budget.";
-    // The child is slower than the one close budget, then exits with zero.
-    let slow = json!({"sleep_ms":400});
+    // Keep stdout open beyond the close bound without relying on scheduling.
+    let slow = json!({"wait_for_file":"never-released", "timeout_ms":15000});
     let cases = [
         (
             "conflicting outcome",
@@ -1500,7 +1502,8 @@ async fn configured_codex_validates_stdout_after_closing_input() {
             vec![settings("never")],
             Some("Codex returned a different approval policy."),
         ),
-        ("delayed end", vec![slow.clone()], Some(unfinished)),
+        ("delayed end", vec![json!({"sleep_ms":600})], None),
+        ("never closes", vec![slow.clone()], Some(unfinished)),
         (
             "unfinished frame",
             vec![json!({"stdout":"{\"method\":"}), slow],
@@ -1509,6 +1512,7 @@ async fn configured_codex_validates_stdout_after_closing_input() {
         (
             "unchanged reports",
             vec![
+                json!({"sleep_ms":600}),
                 completed("completed"),
                 settings("on-request"),
                 account_updated(json!("chatgpt"), json!("plus")),

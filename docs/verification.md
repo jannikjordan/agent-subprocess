@@ -658,11 +658,17 @@ before probes. The fake's unreleased-file wait has its own ten-second timeout,
 starting later when the script reaches that step. The test requires the operation
 to time out and checks that the prompt was sent once.
 
-Two configured Codex tests have successful control cases that require normal
-process exit and output EOF within the production 250 ms one-turn close budget
-(`process::GRACE`). A loaded Windows run exceeded that budget; each test passed
-when rerun alone. The code still enforces the same shared deadline for stdout EOF,
-exit and descendant settlement. These results alone cannot distinguish scheduler
-or filesystem delays from delayed child cleanup. The loaded Windows rerun is
-needed to establish the remaining cause; no product bound or assertion was
-relaxed for those two tests.
+Two configured Codex tests exceeded the former 250 ms post-answer close budget
+under Windows load and passed when rerun alone (#193). One-turn close checks now
+allow two seconds, independently of the 250 ms cleanup and reader-idle grace.
+This gives the provider eight times the scheduling allowance while staying below
+the session's five-second close grace. Measuring from a provider close signal
+would not bound a provider that never sends that signal.
+
+Codex still shares one deadline for stdout EOF, zero exit and descendant
+settlement, capped by the session close deadline. Claude uses the same two-second
+exit and settlement allowance after stdout drain, capped by the run deadline.
+The two Codex tests delay successful close and nonzero exit by 600 ms, so restoring
+250 ms fails them. Unreleased-file waits exercise output that never closes,
+including an unfinished frame. Cleanup still confirms the entire tree is gone
+before reporting a result. Loaded Windows verification remains a separate check.

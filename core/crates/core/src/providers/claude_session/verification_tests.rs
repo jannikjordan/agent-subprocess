@@ -230,3 +230,65 @@ async fn macscreen_omitted_native_effort_is_not_attested() {
     assert_eq!(connection.effort, None);
     assert!(connection.observe_effort(&json!("low")).is_err());
 }
+
+/// Keep Close unavailable so EOF must be observed before the delayed exit status.
+#[tokio::test]
+async fn configured_stdout_eof_before_close_uses_the_delayed_exit_verdict() {
+    process::start_test_spawner();
+    for code in [7, 0] {
+        let directory = crate::platform::TemporaryDirectory::for_test();
+        let scenario = directory.path().join("eof.json");
+        std::fs::write(
+            &scenario,
+            json!({"session":{"script":[
+                {"close_stdout":true}, {"sleep_ms":600}, {"exit":code}
+            ]}})
+            .to_string(),
+        )
+        .unwrap();
+        let spec = process::Spec {
+            argv: vec![
+                crate::evidence::schema_fake_cli().into(),
+                scenario.into(),
+                "--input-format".into(),
+                "stream-json".into(),
+            ],
+            cwd: directory.path().to_owned(),
+            env: vec![],
+            label: "session",
+        };
+        let settings = settings();
+        let store = Store::new(Provider::Claude, None);
+        let (events, _received) = ProviderEvents::for_test();
+        let (_control, mut controls) = mpsc::channel(1);
+        let (_signal, stop) = process::stop_channel();
+        let result = process::with_one_turn_child(
+            spec,
+            &stop,
+            Instant::now() + CONTROL_TIMEOUT,
+            |input, output| async {
+                let mut connection =
+                    Connection::new(&settings, &events, &store, false, input, output);
+                // Seed the state after a validated successful turn. The control
+                // sender stays alive and never supplies Close.
+                connection.ready = true;
+                connection.attested = true;
+                connection.configured_turn.terminal = Some(json!({
+                    "type":"result", "subtype":"success", "is_error":false,
+                }));
+                connection.drive(&mut controls).await
+            },
+        )
+        .await;
+        if code == 0 {
+            assert!(matches!(result, Ok(Next::Close)));
+        } else {
+            let error = result.err().expect("nonzero exit fails").into_failure();
+            assert_eq!(error.code, "provider_error", "{error:?}");
+            assert_eq!(
+                error.message,
+                "The CLI exited unsuccessfully after its answer."
+            );
+        }
+    }
+}
