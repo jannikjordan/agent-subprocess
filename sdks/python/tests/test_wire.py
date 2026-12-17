@@ -1,6 +1,7 @@
 """The wire codec: encoding limits, bounded reading, order checks, conversion."""
 
 import decimal
+import _pydecimal
 import json
 import time
 import traceback
@@ -1922,6 +1923,43 @@ class RoundThreeTest(unittest.TestCase):
         "1e-" + "9" * 34,
         "1" + "0" * 40 + "e" + "9" * 40,
     )
+
+    def test_wire_decimal_bounds_are_independent_of_the_backend(self):
+        invalid = (
+            "1e9999999999999999999", "1e-999999999999999999999",
+            "10e999999999999999999", "1.0e-1999999999999999997",
+            "0e1000000000000000000", "0e-1999999999999999998",
+        )
+        for backend in (decimal, _pydecimal):
+            with mock.patch.multiple(
+                wire, decimal=backend, Decimal=backend.Decimal,
+                _QUIET=backend.Context(traps=[]),
+            ):
+                for number in invalid:
+                    with self.subTest(backend=backend.Decimal, number=number):
+                        # Exercise the JSON parse_float hook and public error,
+                        # including tiny values that would pass the percent range.
+                        stream, line = self.frames(number)["percent"]
+                        with self.assertRaises(WireError) as caught:
+                            stream.accept(line)
+                        self.assertEqual(caught.exception.code, "core_error")
+
+    def test_wire_decimal_boundaries_preserve_exact_values_on_both_backends(self):
+        valid = (
+            "1e999999999999999999", "1e-1999999999999999997",
+            "1.0e999999999999999999", "0e999999999999999999",
+            "0e-1999999999999999997", "1e309", "1e-999999999",
+        )
+        for backend in (decimal, _pydecimal):
+            with mock.patch.multiple(
+                wire, decimal=backend, Decimal=backend.Decimal,
+                _QUIET=backend.Context(traps=[]),
+            ):
+                for number in valid:
+                    with self.subTest(backend=backend.Decimal, number=number):
+                        value, end = wire._scalar_value(number, 0)
+                        self.assertEqual(end, len(number))
+                        self.assertEqual(value.as_tuple(), backend.Decimal(number).as_tuple())
 
     def frames(self, number: str) -> dict[str, tuple[InboundFrames, bytes]]:
         usage = (

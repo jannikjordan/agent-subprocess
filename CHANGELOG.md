@@ -8,7 +8,8 @@
   native patch-locality proof. Add schema-derived refusal tests and document
   manual approvals or `auto_deny` as alternatives. Native capture and the
   original shell-frame explanation are not established; #173 remains open.
-
+- Enforce the wire decimal range on every Python decimal backend, so builds
+  using the pure Python backend reject out-of-range core numbers too.
 - Centralize automatic approval eligibility in Rust with retained native scope
   evidence and explicit missing proofs. Python selects core-qualified one-use
   choices without inspecting commands, tools or paths. Automatic approval stays
