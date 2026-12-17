@@ -1,4 +1,6 @@
 name: Release checks
+# Dispatch run metadata may have no pull_requests entry.
+run-name: Release checks / PR ${{ github.event.pull_request.number || inputs.pr || 'none' }} / ${{ github.base_ref || inputs.base || 'unset' }}
 
 on:
   pull_request:

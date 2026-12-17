@@ -117,11 +117,78 @@ def latest_verdict(repo: str, sha: str, base: str) -> dict | None:
     return max(checks, key=lambda check: check["id"], default=None)
 
 
-def verdict_state(runs: list[dict], verdict: dict | None) -> str:
-    """Wait for an active suite before accepting any previous green verdict."""
+def relevant_runs(repo: str, pr: dict) -> list[dict]:
+    """Find Release checks runs for the same PR, SHA and main base."""
+    number, head = pr["number"], pr["head"]
+    title_prefix = "Release checks / PR "
+    title = f"{title_prefix}{number} / main"
+    runs = paged(repo, "actions/workflows/release-checks.yml/runs", "workflow_runs", head_sha=head["sha"])
+    matching = []
+    for run in runs:
+        if (
+            run["event"] not in ("pull_request", "workflow_dispatch")
+            or (run.get("head_repository") or {}).get("full_name") != repo
+            or run["head_sha"] != head["sha"] or run["head_branch"] != head["ref"]
+        ):
+            continue
+        named = run["display_title"] == title
+        if run["event"] == "workflow_dispatch":
+            if named:
+                matching.append(run)
+            continue
+        links = run["pull_requests"]
+        linked = any(
+            item["number"] == number and matches_head(item, "main", head["sha"])
+            for item in links
+        )
+        legacy = len(links) == 1 and not run["display_title"].startswith(title_prefix)
+        if (named and (not links or linked)) or (legacy and linked):
+            matching.append(run)
+    return matching
+
+
+def attempt_path(run: dict) -> str:
+    """Address the immutable attempt number even if the run is rerun."""
+    return f"actions/runs/{run['id']}/attempts/{run['run_attempt']}"
+
+
+def attempt_verdict(repo: str, run: dict, sha: str) -> str | None:
+    """Read the verdict check for this attempt alone."""
+    jobs = paged(repo, f"{attempt_path(run)}/jobs", "jobs")
+    verdicts = [job for job in jobs if job["name"] == "ci-ok (main)"]
+    if not verdicts:
+        return None
+    if len(verdicts) != 1:
+        return "ambiguous"
+    check_id = (verdicts[0]["check_run_url"] or "").rsplit("/", 1)[-1]
+    if not check_id.isdecimal():
+        return "invalid"
+    check = api(repo, f"check-runs/{check_id}")
+    if (
+        (check["app"] or {}).get("id") != ACTIONS_APP or check["head_sha"] != sha
+        or check["check_suite"]["id"] != run["check_suite_id"] or check["name"] != "ci-ok (main)"
+    ):
+        return "invalid"
+    return check["conclusion"] or "pending"
+
+
+def verdict_state(repo: str, runs: list[dict], sha: str) -> str:
+    """Use the newest relevant start, retaining the cancelled-rerun exception."""
     if any(run["status"] != "completed" for run in runs):
         return "pending"
-    return (verdict or {}).get("conclusion") or "pending"
+    candidates = runs.copy()
+    while candidates:
+        run = max(candidates, key=lambda item: (item.get("run_started_at") or item["created_at"], item["id"]))
+        candidates.remove(run)
+        verdict = attempt_verdict(repo, run, sha)
+        if verdict is not None:
+            return verdict
+        if run["conclusion"] != "cancelled":
+            return "missing"
+        # A cancelled attempt without a verdict can leave an older check intact.
+        if run["run_attempt"] > 1:
+            candidates.append(api(repo, attempt_path({**run, "run_attempt": run["run_attempt"] - 1})))
+    return "pending"
 
 
 def release_pr(repo: str, number: int, sha: str) -> dict:
@@ -140,7 +207,8 @@ def release_pr(repo: str, number: int, sha: str) -> dict:
 
 def approval_state(repo: str, number: int, sha: str, review_id: int) -> str:
     """Verify that the owner approval and CI still apply to this head."""
-    if release_pr(repo, number, sha)["merged"]:
+    pr = release_pr(repo, number, sha)
+    if pr["merged"]:
         return "merged"
     decisive = [
         review for review in paged(repo, f"pulls/{number}/reviews")
@@ -153,9 +221,11 @@ def approval_state(repo: str, number: int, sha: str, review_id: int) -> str:
     ) != (review_id, "APPROVED", "OWNER", sha):
         raise ValueError("The approval is no longer effective for this head.")
 
-    verdict = latest_verdict(repo, sha, "main")
-    runs = paged(repo, "actions/workflows/release-checks.yml/runs", "workflow_runs", head_sha=sha)
-    return verdict_state(runs, verdict)
+    runs = relevant_runs(repo, pr)
+    state = verdict_state(repo, runs, sha)
+    if state == "success" and relevant_runs(repo, pr) != runs:
+        return "pending"
+    return state
 
 
 def wait_for_approval(repo: str, number: int, sha: str, review_id: int) -> None:
@@ -177,7 +247,7 @@ def wait_for_approval(repo: str, number: int, sha: str, review_id: int) -> None:
 
 
 def merge_approved(repo: str, number: int, sha: str, review_id: int) -> None:
-    """Revalidate all merge evidence while holding the release lock."""
+    """Revalidate all merge evidence while holding the PR merge lock."""
     rules = paged(repo, "rules/branches/main")
     reviews = [rule["parameters"] for rule in rules if rule["type"] == "pull_request"]
     checks = [rule["parameters"] for rule in rules if rule["type"] == "required_status_checks"]

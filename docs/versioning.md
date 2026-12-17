@@ -155,8 +155,12 @@ GitHub applies the live target branch rules when merging.
 Changing a PR's base dispatches CI for its new target. Title and body edits
 leave the suite alone. CI deduplicates runs for the same PR, head and base.
 If a fork or its token prevents routing, a maintainer can dispatch from a
-same-repo ref at the exact PR head with `pr` and `base`. Only maintainers
-start reruns. Release waits for active suites on the approved head. A
+same-repo ref at the exact PR head. Send `pr` and include `base` if that
+ref's workflow declares it. If the workflow lacks a `pr` input, the router
+asks for a push so CI can start on the new base.
+
+Only maintainers start reruns. Release waits for active checks for the
+approved PR into main and reads the verdict from its latest suite. A
 cancelled rerun can leave an earlier green result in place on the same SHA.
 
 For the first release while **Open release PR** is still being registered

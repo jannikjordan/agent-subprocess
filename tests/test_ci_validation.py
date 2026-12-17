@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -50,19 +51,137 @@ class InventoryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing, ambiguous or unsuccessful"):
                 ci.verify_inventory(inventory, ci.required_jobs("main", False))
 
-    def test_active_suite_blocks_a_previous_green_verdict(self):
-        green = {"conclusion": "success"}
-        for status in ("queued", "pending", "waiting", "in_progress", "requested"):
-            with self.subTest(status=status):
-                self.assertEqual(ci.verdict_state([{"status": status}], green), "pending")
-        self.assertEqual(ci.verdict_state([{"status": "completed"}], green), "success")
-
     def test_stale_dispatch_is_rejected_before_fetching_ci_evidence(self):
         with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=OLDER):
             with patch.object(ci, "api") as api:
                 with self.assertRaisesRegex(ValueError, "Dispatch tested"):
                     ci.verify_ci(REPO, 17, "main", MAIN, 77)
                 api.assert_not_called()
+
+
+def release_pr():
+    return {
+        "number": 17,
+        "head": {"sha": MAIN, "ref": "release/1.2.3", "repo": {"full_name": REPO}},
+        "base": {"ref": "main"},
+        "merged": False,
+    }
+
+
+def suite(run_id, start, **updates):
+    return {
+        "id": run_id,
+        "run_attempt": 1,
+        "run_started_at": f"2026-12-17T22:{start:02}:00Z",
+        "check_suite_id": run_id + 100,
+        "status": "completed",
+        "conclusion": "success",
+        "event": "pull_request",
+        "head_repository": {"full_name": REPO},
+        "head_branch": "release/1.2.3",
+        "head_sha": MAIN,
+        "pull_requests": [release_pr()],
+        "display_title": "Release checks / PR 17 / main",
+        **updates,
+    }
+
+
+class ApprovalTest(unittest.TestCase):
+    def test_matches_the_triggering_pr_and_base_on_shared_heads(self):
+        main = suite(1, 1)
+        manual = suite(2, 2, event="workflow_dispatch", pull_requests=[])
+        legacy = suite(3, 3, display_title="Older release workflow")
+        fork = suite(4, 4, status="queued", head_repository={"full_name": "fork/repo"})
+        other = suite(5, 5, status="queued", display_title="Release checks / PR 21 / main")
+        dev = suite(6, 6, status="queued", display_title="Release checks / PR 17 / dev")
+        ambiguous = suite(7, 7, display_title="Ambiguous", pull_requests=[release_pr(), {"number": 21}])
+        legacy_dispatch = suite(8, 8, event="workflow_dispatch", display_title="Older dispatch")
+        other_link = suite(9, 9, status="queued", pull_requests=[{**release_pr(), "number": 21}])
+        dev_link = suite(10, 10, status="queued", pull_requests=[{**release_pr(), "base": {"ref": "dev"}}])
+        with patch.object(ci, "paged", return_value=[
+            fork, other, dev, ambiguous, main, manual, legacy, legacy_dispatch, other_link, dev_link,
+        ]):
+            self.assertEqual(ci.relevant_runs(REPO, release_pr()), [main, manual, legacy])
+
+    def test_active_suite_blocks_a_previous_green_verdict(self):
+        for status in ("queued", "pending", "waiting", "in_progress", "requested"):
+            with self.subTest(status=status), patch.object(ci, "attempt_verdict") as verdict:
+                runs = [suite(1, 1), suite(2, 2, status=status)]
+                self.assertEqual(ci.verdict_state(REPO, runs, MAIN), "pending")
+                verdict.assert_not_called()
+
+    def test_latest_start_uses_its_own_verdict_even_with_an_earlier_green(self):
+        earlier_green = suite(2, 1)
+        latest_red = suite(1, 2, conclusion="failure")
+        jobs = [{"name": "ci-ok (main)", "check_run_url": "https://api.github.com/check-runs/57"}]
+        with (
+            patch.object(ci, "paged", return_value=jobs) as paged,
+            patch.object(ci, "api", return_value={
+                "name": "ci-ok (main)", "app": {"id": 15368}, "head_sha": MAIN,
+                "check_suite": {"id": 101}, "conclusion": "failure",
+            }) as api,
+        ):
+            self.assertEqual(ci.verdict_state(REPO, [earlier_green, latest_red], MAIN), "failure")
+        paged.assert_called_once_with(REPO, "actions/runs/1/attempts/1/jobs", "jobs")
+        api.assert_called_once_with(REPO, "check-runs/57")
+
+    def test_missing_completed_verdict_never_uses_an_earlier_green(self):
+        with patch.object(ci, "attempt_verdict", side_effect=[None, "success"]) as verdict:
+            self.assertEqual(ci.verdict_state(REPO, [suite(1, 1), suite(2, 2)], MAIN), "missing")
+            self.assertEqual(verdict.call_count, 1)
+
+    def test_cancelled_rerun_without_a_verdict_can_use_the_previous_green(self):
+        previous = suite(1, 1)
+        cancelled = suite(1, 3, run_attempt=2, conclusion="cancelled")
+        with (
+            patch.object(ci, "attempt_verdict", side_effect=[None, "success"]) as verdict,
+            patch.object(ci, "api", return_value=previous) as api,
+        ):
+            self.assertEqual(ci.verdict_state(REPO, [cancelled], MAIN), "success")
+        api.assert_called_once_with(REPO, "actions/runs/1/attempts/1")
+        self.assertEqual([call.args[1] for call in verdict.call_args_list], [cancelled, previous])
+
+    def test_cancelled_rerun_does_not_skip_an_intervening_failed_suite(self):
+        cancelled = suite(1, 3, run_attempt=2, conclusion="cancelled")
+        with (
+            patch.object(ci, "attempt_verdict", side_effect=[None, "failure"]) as verdict,
+            patch.object(ci, "api", return_value=suite(1, 1)),
+        ):
+            self.assertEqual(ci.verdict_state(REPO, [cancelled, suite(2, 2)], MAIN), "failure")
+        self.assertEqual(verdict.call_args.args[1]["id"], 2)
+
+    def test_approval_rechecks_the_suite_after_reading_green_verdict(self):
+        approval = {"id": 8, "state": "APPROVED", "author_association": "OWNER",
+                    "commit_id": MAIN, "user": {"login": "jannikjordan"}}
+        with (
+            patch.object(ci, "release_pr", return_value=release_pr()),
+            patch.object(ci, "paged", return_value=[approval]),
+            patch.object(ci, "relevant_runs", side_effect=[[suite(1, 1)], [suite(2, 2, conclusion="failure")]]),
+            patch.object(ci, "attempt_verdict", return_value="success"),
+        ):
+            self.assertEqual(ci.approval_state(REPO, 17, MAIN, 8), "pending")
+
+
+@unittest.skipUnless(shutil.which("ruby"), "workflow input detection uses Ruby on the runner")
+class RetargetInputTest(unittest.TestCase):
+    def test_inspects_the_head_dispatch_input_declarations(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        router = (workflows / "retarget-release-checks.yml").read_text("utf-8")
+        # Run the same parser shipped inside the metadata-only routing job.
+        parser = router.split("ruby -rpsych -e '", 1)[1].split("'", 1)[0]
+        for yaml, expected in (
+            ((workflows / "release-checks.yml").read_text("utf-8"), "pr-base"),
+            ('"on": {workflow_dispatch: {inputs: {pr: {type: string}}}}', "pr"),
+            ("on: {workflow_dispatch: {inputs: {base: {type: string}}}}", "none"),
+            ("on: {workflow_dispatch: null, workflow_call: {inputs: {pr: {type: string}}}}", "none"),
+            ("on: [pull_request, workflow_dispatch]", "none"),
+            ("on: pull_request", "none"),
+        ):
+            with self.subTest(expected=expected, workflow=yaml[:96]):
+                response = subprocess.run(
+                    ["ruby", "-rpsych", "-e", parser], input=yaml, text=True, capture_output=True, check=True,
+                )
+                self.assertEqual(response.stdout.strip(), expected)
 
 
 class SyncTest(unittest.TestCase):
