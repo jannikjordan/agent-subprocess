@@ -9,6 +9,11 @@ on:
       pr:
         description: Pull request number
         type: string
+      base:
+        description: Expected PR base (main or dev)
+        type: choice
+        options: [unset, dev, main]
+        default: unset
       open_release:
         description: Open a release PR from this release branch during bootstrap
         type: boolean
@@ -18,7 +23,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-checks-${{ github.event.pull_request.number || inputs.pr || github.ref }}
+  group: >-
+    release-checks-${{ github.event.pull_request.number || inputs.pr || github.ref }}-${{
+    github.event.pull_request.head.sha || github.sha }}-${{ github.base_ref || inputs.base || 'unset' }}
   cancel-in-progress: true
 
 jobs:
@@ -49,7 +56,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number || inputs.pr }}
-          EVENT_BASE: ${{ github.base_ref }}
+          EVENT_BASE: ${{ github.base_ref || inputs.base }}
           EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -60,7 +67,7 @@ jobs:
             base_sha=$EVENT_BASE_SHA
             head_sha=$EVENT_HEAD_SHA
           else
-            base=$(jq -er '.base.ref' <<< "$live")
+            base=$EVENT_BASE
             base_sha=$(jq -er '.base.sha' <<< "$live")
             head_sha=$GITHUB_SHA
           fi
@@ -163,13 +170,7 @@ jobs:
           NODE: ${{ steps.changes.outputs.node }}
           DOTNET: ${{ steps.changes.outputs.dotnet }}
           PACKAGING: ${{ steps.changes.outputs.packaging }}
-        run: |
-          for flag in "node=$NODE" "dotnet=$DOTNET" "packaging=$PACKAGING"; do
-            case "${flag#*=}" in
-              true | false) ;;
-              *) echo "Classifier flag ${flag%%=*} is '${flag#*=}', not true or false." >&2; exit 1 ;;
-            esac
-          done
+        run: python scripts/ci_validation.py classifier
 
   # The base revision decides whether a dev candidate needs packaging.
   classify:
@@ -178,6 +179,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      node: ${{ steps.changes.outputs.node }}
+      dotnet: ${{ steps.changes.outputs.dotnet }}
       packaging: ${{ steps.changes.outputs.packaging }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -198,7 +201,7 @@ jobs:
           # The bootstrap base may predate the new forced-packaging rules.
           merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
           forced=false
-          git diff --quiet --no-renames "$merge_base" "$HEAD_SHA" -- .github/ scripts/ci_changes.py ||
+          git diff --quiet --no-renames "$merge_base" "$HEAD_SHA" -- .github/ scripts/ci_changes.py scripts/ci_validation.py ||
             { [[ $? == 1 ]] || exit 1; forced=true; }
           if [[ "$forced" == true ]]; then
             python "$base_tree/scripts/ci_changes.py" --all --github-output
@@ -213,13 +216,7 @@ jobs:
           NODE: ${{ steps.changes.outputs.node }}
           DOTNET: ${{ steps.changes.outputs.dotnet }}
           PACKAGING: ${{ steps.changes.outputs.packaging }}
-        run: |
-          for flag in "node=$NODE" "dotnet=$DOTNET" "packaging=$PACKAGING"; do
-            case "${flag#*=}" in
-              true | false) ;;
-              *) echo "Classifier flag ${flag%%=*} is '${flag#*=}', not true or false." >&2; exit 1 ;;
-            esac
-          done
+        run: python scripts/ci_validation.py classifier
 
   # The release pipeline itself: release cores, wheels and the packaged
   # smoke on every target, without uploading a release.
@@ -227,92 +224,70 @@ jobs:
     name: Build artifacts
     needs: [candidate, classify]
     if: >-
-      needs.candidate.outputs.base == 'main' ||
-      needs.classify.outputs.packaging == 'true'
+      !cancelled() && needs.candidate.result == 'success' &&
+      (needs.candidate.outputs.base == 'main' ||
+       (needs.classify.result == 'success' && needs.classify.outputs.packaging == 'true'))
     uses: ./.github/workflows/build-artifacts.yml
     with:
       ref: ${{ github.sha }}
 
-  # Keep the legacy context required during rollout. It also waits for
-  # required artifacts while the legacy Dependabot path can still arm merges.
+  # Both required contexts use the same inventory decision during rollout.
   artifacts-gate:
     name: Artifacts gate
-    needs: [candidate, classify, artifacts]
-    if: always() && (github.event_name != 'workflow_dispatch' || !inputs.open_release)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    env:
-      BASE: ${{ needs.candidate.outputs.base }}
-      PACKAGING: ${{ needs.classify.outputs.packaging }}
-      CLASSIFY: ${{ needs.classify.result }}
-      ARTIFACTS: ${{ needs.artifacts.result }}
-    steps:
-      - name: Require packaging when selected
-        run: |
-          [[ "$CLASSIFY" == success ]]
-          if [[ "$BASE" == main || "$PACKAGING" == true ]]; then
-            [[ "$ARTIFACTS" == success ]]
-          else
-            [[ "$BASE" == dev && "$PACKAGING" == false && "$ARTIFACTS" == skipped ]]
-          fi
-
-  verdict:
-    name: ci-ok (${{ needs.candidate.outputs.base || github.base_ref || 'unresolved' }})
-    needs: [candidate, fixtures, classify, artifacts-gate, artifacts]
+    needs: [candidate, fixtures, classify, artifacts]
     if: always() && (github.event_name != 'workflow_dispatch' || !inputs.open_release)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
       pull-requests: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
       - name: Verify the live PR and required jobs
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number || inputs.pr }}
           BASE: ${{ needs.candidate.outputs.base }}
           HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
+          NODE: ${{ needs.classify.outputs.node }}
+          DOTNET: ${{ needs.classify.outputs.dotnet }}
           PACKAGING: ${{ needs.classify.outputs.packaging }}
-          RESOLVED: ${{ needs.candidate.result }}
+          CANDIDATE: ${{ needs.candidate.result }}
           FIXTURES: ${{ needs.fixtures.result }}
-          GATE: ${{ needs.artifacts-gate.result }}
+          CLASSIFY: ${{ needs.classify.result }}
           ARTIFACTS: ${{ needs.artifacts.result }}
-        run: |
-          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
-          live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
-          if ! jq -e --arg base "$BASE" --arg sha "$HEAD_SHA" '
-            .state == "open" and .base.ref == $base and .head.sha == $sha
-          ' <<< "$live" > /dev/null; then
-            echo "Stale verdict. Expected $BASE at $HEAD_SHA. Live base/head:"
-            jq -r '[.base.ref, .head.sha] | join(" ")' <<< "$live"
-            exit 1
-          fi
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$HEAD_SHA" != "$GITHUB_SHA" ]]; then
-            echo "Dispatch tested $GITHUB_SHA, but the live PR head is $HEAD_SHA." >&2
-            exit 1
-          fi
+        run: python scripts/ci_validation.py verify-ci --pr "$PR" --base "$BASE" --sha "$HEAD_SHA"
 
-          [[ "$RESOLVED" == success && "$FIXTURES" == success && "$GATE" == success ]]
-          expected=('Artifacts gate')
-          for os in ubuntu-24.04 windows-2025 macos-26; do
-            expected+=("Offline fixtures ($os)" "Offline fixtures ($os, Python 3.15)")
-          done
-          if [[ "$BASE" == main || "$PACKAGING" == true ]]; then
-            [[ "$ARTIFACTS" == success ]]
-            expected+=('Build artifacts / Python wheels and sdist')
-            for target in aarch64-apple-darwin {aarch64,x86_64}-unknown-linux-musl {aarch64,x86_64}-pc-windows-msvc; do
-              expected+=("Build artifacts / Core ($target)" "Build artifacts / Smoke ($target)")
-            done
-          else
-            [[ "$BASE" == dev && "$PACKAGING" == false && "$ARTIFACTS" == skipped ]]
-          fi
-          jobs=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100")
-          for job in "${expected[@]}"; do
-            if ! jq -e --arg name "$job" '
-              [.[].jobs[] | select(.name == $name) | .conclusion] == ["success"]
-            ' <<< "$jobs" > /dev/null; then
-              echo "Required job missing, ambiguous or unsuccessful: $job" >&2
-              exit 1
-            fi
-          done
+  verdict:
+    name: ci-ok (${{ needs.candidate.outputs.base || github.base_ref || inputs.base || 'unresolved' }})
+    needs: [candidate, artifacts-gate]
+    if: always() && (github.event_name != 'workflow_dispatch' || !inputs.open_release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Require the verified CI inventory
+        env:
+          GATE: ${{ needs.artifacts-gate.result }}
+        run: test "$GATE" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Confirm the validated inventory still applies to the PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+          BASE: ${{ needs.candidate.outputs.base }}
+          HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
+        run: python scripts/ci_validation.py verify-pr --pr "$PR" --base "$BASE" --sha "$HEAD_SHA"

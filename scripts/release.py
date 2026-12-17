@@ -109,9 +109,12 @@ def current_metadata(dry_run: bool, main_sha: str | None) -> dict[str, str] | No
     if dry_run:
         return rehearsal_metadata()
     event = os.environ.get("GITHUB_EVENT_NAME")
-    if event == "workflow_dispatch":
-        raise ValueError("Manual runs are dry runs.")
-    if event not in {"push", "pull_request_review"}:
+    if event == "workflow_dispatch" and (
+        os.environ.get("GITHUB_WORKFLOW") != "Release"
+        or os.environ.get("GITHUB_REF") != "refs/heads/main"
+    ):
+        raise ValueError("Direct Publish release dispatches are dry runs.")
+    if event not in {"push", "pull_request_review", "workflow_dispatch"}:
         raise ValueError("Publication requires a Release workflow event.")
     if not main_sha or not COMMIT.fullmatch(main_sha) or main_sha != git("rev-parse", "HEAD"):
         raise ValueError("The checkout must match the pinned main commit.")

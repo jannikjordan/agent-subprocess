@@ -20,6 +20,7 @@ SDK_COMMON = (
     "scripts/package.py",
     "scripts/release.py",
     "scripts/ci_changes.py",
+    "scripts/ci_validation.py",
     ".github/workflows/**",
 )
 # Each flag is true when any changed path matches one of its patterns.
@@ -36,7 +37,7 @@ FLAGS = {
     ),
     "packaging": (
         "scripts/package.py", "scripts/release.py", "scripts/build-requirements.txt",
-        ".github/**", "scripts/ci_changes.py",
+        ".github/**", "scripts/ci_changes.py", "scripts/ci_validation.py",
         "core/Cargo.toml", "core/Cargo.lock",
         "sdks/python/pyproject.toml", "sdks/python/supported-features.json",
         "sdks/node/package.json", "sdks/node/package-lock.json", "sdks/node/supported-features.json",

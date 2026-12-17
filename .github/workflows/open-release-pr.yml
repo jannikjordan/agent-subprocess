@@ -57,4 +57,4 @@ jobs:
           fi
           gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$number/requested_reviewers" \
             -f 'reviewers[]=jannikjordan' --silent
-          gh workflow run release-checks.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f pr="$number"
+          gh workflow run release-checks.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f pr="$number" -f base=main

@@ -1,7 +1,7 @@
 name: Publish release
 
-# Release owns the concurrency group. Manual runs rehearse their selected
-# ref with read-only permissions and do not enter the publication job.
+# Release owns the concurrency group. A direct dispatch rehearses the selected
+# ref with read-only permissions. Release can also be dispatched to repair main.
 on:
   workflow_call:
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || 'refs/heads/main' }}
+          ref: ${{ github.workflow == 'Publish release' && github.sha || 'refs/heads/main' }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -32,10 +32,11 @@ jobs:
       - name: Select the main snapshot or rehearse the selected ref
         id: metadata
         env:
-          GH_TOKEN: ${{ github.event_name != 'workflow_dispatch' && github.token || '' }}
+          GH_TOKEN: ${{ github.workflow == 'Release' && github.token || '' }}
+          REHEARSAL: ${{ github.workflow == 'Publish release' }}
         run: |
           args=(prepare --plan "$RUNNER_TEMP/release.json" --output "$GITHUB_OUTPUT")
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+          if [[ "$REHEARSAL" == true ]]; then
             args+=(--dry-run)
           else
             sha=$(git rev-list --first-parent -1 HEAD)
@@ -88,12 +89,12 @@ jobs:
           python scripts/package.py assets --cores "$RUNNER_TEMP/cores"
           --python "$RUNNER_TEMP/python" --out "$RUNNER_TEMP/assets"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: github.event_name == 'workflow_dispatch'
+        if: github.workflow == 'Publish release'
         with:
           name: release-plan
           path: ${{ runner.temp }}
       - name: Rehearse the release
-        if: github.event_name == 'workflow_dispatch'
+        if: github.workflow == 'Publish release'
         run: python scripts/release.py publish --plan "$RUNNER_TEMP/release.json" --assets "$RUNNER_TEMP/assets" --dry-run
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -105,7 +106,7 @@ jobs:
 
   publish:
     needs: [plan, assets]
-    if: github.event_name != 'workflow_dispatch'
+    if: github.workflow == 'Release'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

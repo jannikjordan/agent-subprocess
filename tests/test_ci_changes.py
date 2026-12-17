@@ -26,6 +26,7 @@ TABLE = (
     ("sdks/python/tests/_binaries.py", SDKS),
     ("sdks/python/tests/public_api_snapshot.json", SDKS),
     ("scripts/ci_changes.py", {**SDKS, "packaging": True}),
+    ("scripts/ci_validation.py", {**SDKS, "packaging": True}),
     (".github/workflows/windows-tests.yml", {**SDKS, "packaging": True}),
     (".github/dependabot.yml", {**NONE, "packaging": True}),
     (".github/CODEOWNERS", {**NONE, "packaging": True}),

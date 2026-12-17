@@ -31,4 +31,5 @@ jobs:
             exit 1
           fi
           ref=$(jq -er '.head.ref' <<< "$live")
-          gh workflow run release-checks.yml --repo "$GITHUB_REPOSITORY" --ref "$ref" -f pr="$PR"
+          base=$(jq -er '.base.ref' <<< "$live")
+          gh workflow run release-checks.yml --repo "$GITHUB_REPOSITORY" --ref "$ref" -f pr="$PR" -f base="$base"

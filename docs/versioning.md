@@ -153,10 +153,11 @@ repository trusts its collaborators and reviews their automation changes.
 GitHub applies the live target branch rules when merging.
 
 Changing a PR's base dispatches CI for its new target. Title and body edits
-leave the suite alone. If a fork or its token prevents routing, a maintainer
-can dispatch against a same-repo ref at the exact PR head. A cancelled
-rerun can leave an earlier green result in place on the same SHA. Only
-maintainers start reruns.
+leave the suite alone. CI deduplicates runs for the same PR, head and base.
+If a fork or its token prevents routing, a maintainer can dispatch from a
+same-repo ref at the exact PR head with `pr` and `base`. Only maintainers
+start reruns. Release waits for active suites on the approved head. A
+cancelled rerun can leave an earlier green result in place on the same SHA.
 
 For the first release while **Open release PR** is still being registered
 on main, run the existing **Release checks** workflow at the updated
@@ -168,7 +169,7 @@ gh workflow run release-checks.yml --ref release/X.Y.Z -f open_release=true
 ```
 
 If the bot PR is already open and lacks a check, dispatch once from its
-updated release branch with `-f pr=NUMBER`. Keep the legacy checks until the
+updated release branch with `-f pr=NUMBER -f base=main`. Keep the legacy checks until the
 new requirements have passed on both branches. The Orchestrator clears
 armed auto-merge on open main PRs as soon as the bootstrap lands and applies
 the code owner rules before automatic main merges start.
@@ -177,7 +178,11 @@ the code owner rules before automatic main merges start.
 
 Rerun the failed **Release** run to reconcile main and dev after an
 interrupted merge. If the approved head has already merged into main, the
-merge step is skipped and reconciliation still runs.
+merge step is skipped and reconciliation still runs. When an eligible
+owner review fails to complete publication or sync, a recovery workflow
+dispatches **Release** on main. A maintainer can also dispatch **Release**
+on main to reconcile it. This dispatch can publish and sync. Use
+**Publish release** for a write-free rehearsal.
 
 For an interrupted upload, use **Re-run failed jobs** while the original
 `release-plan` and `release-assets` artifacts are retained. The job uses

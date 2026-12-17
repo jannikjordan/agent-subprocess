@@ -456,6 +456,19 @@ class ReleaseTest(unittest.TestCase):
             release.publish(self.plan, self.assets, main_sha=AFTER)
         self.github.assert_not_called()
 
+    def test_only_a_main_release_dispatch_can_reconcile(self):
+        for workflow, ref in (("Publish release", "main"), ("Release", "dev"), ("Release", "main")):
+            with self.subTest(workflow=workflow, ref=ref), patch.dict(
+                os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_WORKFLOW=workflow,
+                GITHUB_REF=f"refs/heads/{ref}",
+            ):
+                if (workflow, ref) == ("Release", "main"):
+                    metadata = release.current_metadata(False, AFTER)
+                    self.assertEqual(metadata["commit"], AFTER)
+                else:
+                    with self.assertRaisesRegex(ValueError, "dry runs"):
+                        release.current_metadata(False, AFTER)
+
     def test_rehearsal_falls_back_to_unreleased_notes(self):
         os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
         self.set_version("HEAD", "0.2.2")
