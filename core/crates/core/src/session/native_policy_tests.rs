@@ -64,7 +64,6 @@ fn script(provider: Provider, cwd: &Path, home: &Path) -> Value {
         json!({"touch":"native-interrupted"}),
         // Withhold both acknowledgement and completion until the core closes stdin.
         json!({"expect_eof":true}),
-        json!({"touch":"native-eof"}),
     ]);
     json!({"version":version,"observe":"observations.jsonl","session":{"script":steps}})
 }
@@ -211,15 +210,7 @@ async fn stalled(provider: Provider) {
         .collect();
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0]["data"]["outcome"], "failed");
-    let records = eof_records(root.path(), wall).await;
-    let records: Vec<Value> = records
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert!(
-        records.iter().any(|r| r["completed"] == true),
-        "{records:?}"
-    );
+    let records = eof_records(root.path()).await;
     let interrupts: Vec<_> = records
         .iter()
         .filter(|r| {
@@ -240,38 +231,58 @@ async fn codex_native_stalled_interruption_uses_virtual_time() {
     stalled(Provider::Codex).await;
 }
 
-/// Wait for the fake's acknowledgement before reading its EOF effects.
-async fn eof_records(root: &Path, wall: std::time::Instant) -> String {
-    // Session completion closes stdin, but the OS may schedule the fake later.
-    // Its completed record acknowledges every script step, including the EOF marker.
+/// Wait for native stdin EOF evidence, independent of later script completion.
+async fn eof_records(root: &Path) -> Vec<Value> {
+    let started = Instant::now();
+    // Cleanup may kill the fake after its reader records EOF but before the
+    // script resumes or completes. Only the reader's observation is required.
     let records = loop {
-        let records = fs::read_to_string(root.join("observations.jsonl")).unwrap();
-        if records.lines().any(|line| {
-            serde_json::from_str::<Value>(line).is_ok_and(|record| record["completed"] == true)
-        }) {
+        let source = fs::read_to_string(root.join("observations.jsonl")).unwrap();
+        // Observer publishes whole snapshots atomically, even if cleanup kills a writer.
+        let records: Vec<Value> = source
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if records.iter().any(|record| record["stdin_eof"] == true) {
             break records;
         }
         assert!(
-            wall.elapsed() < Duration::from_secs(10),
-            "native fixture did not acknowledge EOF: {records}"
+            started.elapsed() < Duration::from_secs(10),
+            "native fixture did not acknowledge EOF: {records:?}"
         );
         tokio::task::yield_now().await;
     };
-    assert!(root.join("native-eof").exists());
+    assert!(records.iter().any(|record| record["stdin_eof"] == true));
     records
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn native_eof_assertion_waits_for_acknowledgement() {
     let root = TemporaryDirectory::for_test();
     let observations = root.path().join("observations.jsonl");
     fs::write(&observations, b"").unwrap();
-    let reader = eof_records(root.path(), std::time::Instant::now());
+    let setup_started = Instant::now();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert!(setup_started.elapsed() > Duration::from_secs(10));
+    let reader = eof_records(root.path());
     let fake = async {
-        // Force the reader to encounter pending evidence before the fake finishes.
+        // Evidence can arrive after setup consumed an entire wait budget.
         tokio::task::yield_now().await;
-        fs::write(root.path().join("native-eof"), b"").unwrap();
-        fs::write(&observations, b"{\"completed\":true}\n").unwrap();
+        // Model termination after the reader observed EOF: no marker or completion.
+        fs::write(&observations, b"{\"stdin_eof\":true}\n").unwrap();
     };
     tokio::join!(reader, fake);
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "native fixture did not acknowledge EOF")]
+async fn native_eof_wait_still_requires_evidence_within_its_own_bound() {
+    let root = TemporaryDirectory::for_test();
+    fs::write(root.path().join("observations.jsonl"), b"").unwrap();
+    let reader = eof_records(root.path());
+    let expire = async {
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(11)).await;
+    };
+    tokio::join!(reader, expire);
 }
