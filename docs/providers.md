@@ -792,3 +792,8 @@ records Darwin system paths, Claude structural validation, effort-cap refusals,
 run-time team/model-switch overrides and Codex native tier preferences.
 These mappings need installed-version live qualification before enabling an OS
 cell. Offline fixtures do not establish native override effectiveness.
+
+Automatic approval scope is evaluated only in Rust using retained native
+evidence. Missing proof leaves requests ineligible, including allowlisted Claude
+file tools until their target and effect scope is qualified. See the
+[approval policy contract](session-contract.md#optional-approval-policies).

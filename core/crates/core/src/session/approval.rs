@@ -1,5 +1,8 @@
 //! Approval identities and reply validation shared by all session adapters.
 
+mod scope;
+pub(crate) use scope::Evidence;
+
 use super::{Command, Result, identifier, invalid};
 use crate::failure::Failure;
 use crate::protocol::is_wire_id;
@@ -23,6 +26,7 @@ impl Key {
 
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(crate) struct Request {
+    pub evidence: Option<Evidence>,
     pub key: Key,
     // The adapter provides structured action data and marks missing evidence.
     pub preview: Value,
@@ -207,6 +211,7 @@ pub(crate) fn over_preview_cap(value: &Value) -> bool {
 
 impl Request {
     pub fn discard_action(&mut self) {
+        self.evidence = None;
         self.preview = serde_json::json!({"kind":self.preview["kind"]});
     }
 
@@ -295,7 +300,7 @@ impl Pending {
 /// The immutable decision scope retained until a native write settles.
 pub(crate) struct Live {
     pub key: Key,
-    preview: Value,
+    request: Request,
     policy: Option<String>,
 }
 
@@ -303,6 +308,7 @@ impl Live {
     /// Capture the native scope before a reply enters the control queue.
     pub fn with_policy(request: &Request, policy: Option<String>) -> Self {
         let mut copy = Request {
+            evidence: request.evidence.clone(),
             key: request.key.clone(),
             preview: request.preview.clone(),
             credit: None,
@@ -314,15 +320,15 @@ impl Live {
             copy.discard_action();
         }
         Self {
-            key: copy.key,
-            preview: copy.preview,
+            key: copy.key.clone(),
+            request: copy,
             policy,
         }
     }
 
     /// Choose the adapter's native denial independently of offered grants.
     pub fn refusal(&self) -> &'static str {
-        policy(&self.preview["kind"]).0
+        policy(&self.request.preview["kind"]).0
     }
 
     /// Apply the same decision validation at submission and native dispatch.
@@ -331,13 +337,13 @@ impl Live {
             return false;
         }
         if self.policy.as_deref().is_some_and(|policy| {
-            policy_decision(policy, &self.preview) != Some(reply.decision.as_str())
+            policy_decision(policy, &self.request) != Some(reply.decision.as_str())
         }) {
             return false;
         }
         let mut frame = reply.fields.clone();
         frame.insert("decision".into(), Value::String(reply.decision.clone()));
-        validate_reply(&self.key, &self.preview, &frame).is_ok_and(|validated| {
+        validate_reply(&self.key, &self.request.preview, &frame).is_ok_and(|validated| {
             validated.decision == reply.decision && validated.fields == reply.fields
         })
     }
@@ -501,6 +507,7 @@ fn action_shapes_and_staged_decisions() {
 #[cfg(test)]
 fn test_request(kind: &str, decision: &str, action: Value) -> Request {
     Request {
+        evidence: None,
         key: Key {
             instance: 0,
             generation: 1,
@@ -590,6 +597,7 @@ fn incomplete_previews_strip_approval_decisions() {
         ),
     ] {
         let mut request = Request {
+            evidence: None,
             key: Key {
                 instance: 0,
                 generation: 1,
@@ -643,75 +651,27 @@ pub(crate) fn offered_refusal(preview: &Value) -> Option<&'static str> {
     })
 }
 
-fn automatic_choice(preview: &Value) -> Option<&'static str> {
-    if preview["preview_complete"] != true
-        || preview["truncated"] == true
-        || preview["_automatic_scope"] == false
-        || offered_refusal(preview).is_none()
-    {
-        return None;
-    }
-    let action = preview["action"].as_object()?;
-    let closed = |keys: &[&str]| action.keys().all(|key| keys.contains(&key.as_str()));
-    let choice = match preview["kind"].as_str()? {
-        "tool"
-            if closed(&["tool", "input", "paths"])
-                && action
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .is_some_and(|x| !x.is_empty())
-                && action.get("input").is_some_and(Value::is_object)
-                && action
-                    .get("paths")
-                    .is_some_and(|v| array(v, Value::is_string)) =>
-        {
-            "allow"
-        }
-        "command"
-            if closed(&["command", "cwd", "reason", "command_actions"])
-                && action
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|x| !x.trim().is_empty())
-                && action
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .is_some_and(|x| std::path::Path::new(x).is_absolute()) =>
-        {
-            "accept"
-        }
-        "file_change"
-            if closed(&["changes", "grant_root", "reason"])
-                && action.get("grant_root") == Some(&Value::Null)
-                && action
-                    .get("changes")
-                    .and_then(Value::as_array)
-                    .is_some_and(|x| !x.is_empty()) =>
-        {
-            "accept"
-        }
-        _ => return None,
-    };
-    preview["decisions"]
-        .as_array()?
-        .iter()
-        .any(|x| x == choice)
-        .then_some(choice)
-}
-
 /// The sole choice a standing policy can submit for an immutable preview.
-pub(crate) fn policy_decision<'a>(policy: &str, preview: &'a Value) -> Option<&'a str> {
+pub(crate) fn policy_decision<'a>(policy: &str, request: &'a Request) -> Option<&'a str> {
     (policy == "auto_approve")
-        .then(|| automatic_choice(preview))
+        .then(|| scope::evaluate(request))
         .flatten()
-        .or_else(|| offered_refusal(preview))
+        .or_else(|| offered_refusal(&request.preview))
 }
 
 impl Request {
+    /// Bind native evidence to the allocated operation instance.
+    pub(crate) fn bind_instance(&mut self, instance: u64) {
+        self.key.instance = instance;
+        if let Some(evidence) = &mut self.evidence {
+            evidence.bind_instance(instance);
+        }
+    }
+
     /// Filter choices using the retained original native-scope verdict.
     pub(crate) fn restrict_policy(&mut self, policy: &str) {
         let eligible = (policy == "auto_approve")
-            .then(|| automatic_choice(&self.preview))
+            .then(|| scope::evaluate(self))
             .flatten();
         if let Some(choices) = self.preview["decisions"].as_array_mut() {
             choices.retain(|x| {
@@ -743,8 +703,12 @@ fn policy_requires_one_use_scope_at_submission_and_native_write() {
     ] {
         let refusal = if kind == "tool" { "deny" } else { "decline" };
         let preview = json!({"kind":kind,"preview_complete":true,"decisions":[positive,refusal],"action":action});
-        assert_eq!(policy_decision("auto_approve", &preview), Some(positive));
-        assert_eq!(policy_decision("auto_deny", &preview), Some(refusal));
+        let mut qualified = test_request(kind, positive, action.clone());
+        qualified.key.item = Some("i".into());
+        qualified.preview = preview.clone();
+        scope::qualify(&mut qualified);
+        assert_eq!(policy_decision("auto_approve", &qualified), Some(positive));
+        assert_eq!(policy_decision("auto_deny", &qualified), Some(refusal));
         for variant in [
             "normal",
             "network",
@@ -756,7 +720,9 @@ fn policy_requires_one_use_scope_at_submission_and_native_write() {
             "accept_only",
         ] {
             let mut request = test_request(kind, positive, action.clone());
+            request.key.item = Some("i".into());
             request.preview = preview.clone();
+            scope::qualify(&mut request);
             match variant {
                 "network" => {
                     request.preview["action"]["network"] =
@@ -764,7 +730,7 @@ fn policy_requires_one_use_scope_at_submission_and_native_write() {
                 }
                 "root" => request.preview["action"]["grant_root"] = json!("/root"),
                 "unknown" => request.preview["action"]["extra"] = json!(true),
-                "hidden" => request.preview["_automatic_scope"] = json!(false),
+                "hidden" => request.evidence = None,
                 "truncated" => request.preview["truncated"] = json!(true),
                 "incomplete" => request.preview["preview_complete"] = json!(false),
                 "accept_only" => request.preview["decisions"] = json!([positive]),
@@ -772,6 +738,7 @@ fn policy_requires_one_use_scope_at_submission_and_native_write() {
             }
             for policy in ["auto_approve", "auto_deny"] {
                 let mut copy = Request {
+                    evidence: request.evidence.clone(),
                     key: request.key.clone(),
                     preview: request.preview.clone(),
                     credit: None,
@@ -869,4 +836,10 @@ pub(crate) fn policy_fixture(_frame: &Map<String, Value>) -> bool {
         return std::path::Path::new(scenario).parent() == Some(std::path::Path::new(&root));
     }
     false
+}
+
+#[cfg(test)]
+pub(crate) fn qualify_test(request: &mut Request) {
+    request.key.item = Some("test-item".into());
+    scope::qualify(request);
 }

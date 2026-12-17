@@ -777,6 +777,7 @@ async fn configured_accept_only_is_natively_denied_without_a_card() {
 fn configured_scope_keeps_native_refusal_and_removes_lasting_grants() {
     for unsafe_scope in [false, true] {
         let mut request = approval::Request {
+            evidence: None,
             key: approval::Key {
                 instance: 0,
                 generation: 1,
@@ -1235,7 +1236,7 @@ mod claude_configured {
                 } else {
                     "Write"
                 };
-                let granted = policy == "auto_approve" && scope == "single";
+                let granted = false; // File-effect qualification belongs to AA-C.
                 let payload = if granted {
                     json!({"behavior":"allow","updatedInput":input})
                 } else {
@@ -2317,11 +2318,8 @@ async fn queued_policy_change(
             break e;
         }
     };
-    let choice = if policy == "auto_approve" {
-        positive
-    } else {
-        approval::offered_refusal(&card["data"]).unwrap()
-    };
+    let choice = approval::offered_refusal(&card["data"]).unwrap();
+    let _ = (policy, positive);
     let reply =
         json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":choice});
     inbound
@@ -2393,3 +2391,6 @@ async fn stalled_policy_cancel(case: &Case, mut request: RunFrame, fixture: Fixt
     assert_eq!(result["result"]["status"], "cancelled", "{result}");
     assert!(case.root.path().join("policy-eof").exists());
 }
+
+mod auto_approve_claude;
+mod auto_approve_codex;

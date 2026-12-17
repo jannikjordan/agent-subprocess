@@ -349,11 +349,20 @@ manual replies. It consumes receipts without a public iterator. The core never
 creates a positive reply. It rechecks the offered decision, frozen policy,
 unchanged action and scope at the native write boundary. A positive automatic
 reply requires a complete current local preview, an offered refusal and a
-one-use Claude tool input, Codex command or exact root-free patch. Network
-approvals, extra permissions, amendments, lasting grants, questions, plan exits
-and unknown scope are intended to be refused. Auto-approve remains disabled because
-the scope checks have not qualified on real requests, as described above. Native scope is checked
-before projecting choices onto the public card.
+one-use choice. Rust retains the native frame and typed evidence bound to the
+operation instance, provider generation, thread, turn, request, item and action
+revision. Missing proof prevents automatic approval. The same evaluator filters
+public choices, validates SDK replies and authorizes the final native write.
+Python selects an offered one-use choice or refusal without interpreting tools,
+commands or paths.
+
+The closed prospective action set is Codex commands and root-free patches, and
+Claude `Read`, `Write` and `Edit`. Each still requires provider-qualified execution
+and effect scope. Network approvals, extra permissions, amendments, lasting
+grants, questions, plan exits and unknown scope receive an offered refusal.
+All auto-approve cells remain disabled pending provider qualification. Policy
+controls apply only to forwarded requests. They do not isolate inherited hooks,
+plugins, MCP servers or actions the CLI permits without asking.
 
 Auto-deny and ineligible auto-approve choose offered `deny`, then `decline`,
 then `cancel`. Without an offered safe refusal, the core uses native denial or
