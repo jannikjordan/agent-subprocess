@@ -58,7 +58,7 @@ impl Case {
         // S2a's typed serve seam is the only way past the public configured refusal.
         let Inbound::Run(mut request) = crate::protocol::parse_frame(json!({
             "type":"run", "run_id":"configured", "provider":"claude", "cwd":self.cwd,
-            "prompt":"Synthetic\n\"escaped\"", "permissions":"prompt_only", "deadline_seconds":_BUDGET.as_secs_f64(),
+            "prompt":"Synthetic\n\"escaped\"", "permissions":"prompt_only", "deadline_seconds":FIXTURE_BUDGET.as_secs_f64(),
         }).to_string().as_bytes(), true) else { panic!("run frame"); };
         request.permissions = "user_cli".into();
         request.executable = Some(vec![
@@ -126,7 +126,7 @@ impl Case {
             let stop = receive.await.unwrap();
             observe(output.clone(), stop, inbound_ready.await.unwrap()).await;
         };
-        tokio::time::timeout((_BUDGET * 2).max(CONTROL_TIMEOUT * 2), async {
+        tokio::time::timeout((FIXTURE_BUDGET * 2).max(CONTROL_TIMEOUT * 2), async {
             tokio::join!(serve, observer);
         })
         .await
@@ -175,7 +175,7 @@ async fn wire_run_mode(
     });
     let provider = request.provider;
     let frame = json!({"type":"run","run_id":request.run_id,"provider":provider.name(),"cwd":request.cwd,
-        "prompt":request.prompt,"permissions":"user_cli","workspace_trusted":true,"deadline_seconds":10,
+        "prompt":request.prompt,"permissions":"user_cli","workspace_trusted":true,"deadline_seconds":request.deadline_seconds,
         "event_window":{"frames":1,"bytes":33554432}, "answer_deltas":request.answer_deltas,
         "model":request.selection.model,"effort":request.selection.effort,"executable":request.executable});
     let marker = case.root.path().join("wire-startup");
@@ -213,9 +213,7 @@ async fn wire_run_mode(
         assert_eq!(receive.recv().await.unwrap()["type"], "hello");
         writeln!(send, "{frame}").unwrap();
         if cancel_start {
-            while !marker.exists() {
-                tokio::task::yield_now().await;
-            }
+            barrier(&marker).await;
             writeln!(send, "{{\"type\":\"cancel\"}}").unwrap();
         }
         let mut barrier = false;
@@ -260,9 +258,10 @@ async fn wire_run_mode(
         assert!(barrier, "negotiated run must seal commands");
         frames
     };
-    let (code, frames) = tokio::time::timeout(_BUDGET * 3, async { tokio::join!(serve, observer) })
-        .await
-        .expect("wire transport settled");
+    let (code, frames) =
+        tokio::time::timeout(FIXTURE_BUDGET * 3, async { tokio::join!(serve, observer) })
+            .await
+            .expect("wire transport settled");
     assert_eq!(code, 0);
     collector.join().unwrap();
     assert_eq!(frames.iter().filter(|f| f["type"] == "finished").count(), 1);
@@ -524,7 +523,7 @@ async fn configured_deadline_interrupts_stalled_script_and_cleans_up() {
         json!({"await_close":true}),
     ]);
     let mut request = case.request();
-    request.deadline_seconds = _BUDGET.as_secs_f64() / 20.0;
+    request.deadline_seconds = 0.5;
     let (result, _) = case.run(request, case.fixture()).await;
     assert_eq!(result["result"]["status"], "timed_out", "{result}");
     assert!(case.root.path().join("cleanup-started").exists());
@@ -686,7 +685,7 @@ async fn configured_blocked_input_early_eof_and_descendants_settle() {
         )
         .unwrap();
         let mut request = case.request();
-        request.deadline_seconds = _BUDGET.as_secs_f64() / 20.0;
+        request.deadline_seconds = 0.5;
         request.prompt = "x".repeat(TEXT_LIMIT);
         let (result, _) = case.run(request, case.fixture()).await;
         assert_ne!(result["result"]["status"], "succeeded", "{result}");
@@ -868,13 +867,7 @@ fn held_child(case: &Case, code: i32) {
     ]}}).to_string()).unwrap();
 }
 async fn barrier(path: &Path) {
-    tokio::time::timeout(_BUDGET, async {
-        while !path.exists() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("file barrier");
+    wait_file(path).await.expect("file barrier");
 }
 
 #[tokio::test]
@@ -913,16 +906,14 @@ async fn published_answer_does_not_hide_a_later_nonzero_exit() {
         .run_controlled(case.request(), case.fixture(), vec![], |writer, _, _| {
             let case = &case;
             async move {
-                tokio::time::timeout(_BUDGET, async {
-                    loop {
-                        if writer
-                            .take_event_for_one_turn_test()
-                            .is_some_and(|e| e["kind"] == "answer_snapshot")
-                        {
-                            break;
-                        }
-                        tokio::task::yield_now().await;
+                poll_fixture(|| {
+                    if writer
+                        .take_event_for_one_turn_test()
+                        .is_some_and(|e| e["kind"] == "answer_snapshot")
+                    {
+                        return Some(());
                     }
+                    None
                 })
                 .await
                 .expect("answer while child alive");
@@ -949,16 +940,14 @@ async fn approvals_and_saturation_are_processed_while_native_child_is_alive() {
             .run_controlled(case.request(), case.fixture(), vec![], |writer, _, _| {
                 let case = &case;
                 async move {
-                    tokio::time::timeout(_BUDGET, async {
-                        loop {
-                            if writer
-                                .take_event_for_one_turn_test()
-                                .is_some_and(|e| e["kind"] == "approval_request")
-                            {
-                                break;
-                            }
-                            tokio::task::yield_now().await;
+                    poll_fixture(|| {
+                        if writer
+                            .take_event_for_one_turn_test()
+                            .is_some_and(|e| e["kind"] == "approval_request")
+                        {
+                            return Some(());
                         }
+                        None
                     })
                     .await
                     .expect("approval while child alive");
@@ -1143,13 +1132,7 @@ mod claude_configured {
             });
             let (result, events) = case.run_controlled(request, fixture, vec![], |writer, _, inbound| async move {
                 if mismatch { return; }
-                let card = tokio::time::timeout(_BUDGET, async {
-                    loop {
-                        if let Some(event) = writer.take_event_for_one_turn_test()
-                            && event["kind"] == "approval_request" { break event; }
-                        tokio::task::yield_now().await;
-                    }
-                }).await.unwrap();
+                let card = poll_fixture(|| writer.take_event_for_one_turn_test().filter(|event| event["kind"] == "approval_request")).await.unwrap();
                 let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"deny"});
                 inbound.try_send(Inbound::Command("held-reply".into(), reply.as_object().unwrap().clone())).unwrap();
             }).await;
@@ -1726,9 +1709,8 @@ mod claude_configured {
     #[tokio::test]
     async fn uc_policy_drift_and_cancellation_stop_a_live_child() {
         for kind in ["cancel", "file", "fragment", "status", "model", "session"] {
-            let (case, mut request, fixture) =
+            let (case, request, fixture) =
                 setup(None, Some(json!({"model":"claude-managed-model"})));
-            request.deadline_seconds = 2.0;
             fs::create_dir(case.home.join("managed-settings.d")).unwrap();
             edit(&case, |v| {
                 let steps = v["session"]["script"].as_array_mut().unwrap();
@@ -1799,16 +1781,14 @@ mod claude_configured {
             .run_controlled(request, fixture, vec![], |writer, _, _| {
                 let case = &case;
                 async move {
-                    tokio::time::timeout(_BUDGET, async {
-                        loop {
-                            if let Some(event) = writer.take_event_for_one_turn_test() {
-                                if event["kind"] == "answer_snapshot" {
-                                    break;
-                                }
-                                assert_ne!(event["kind"], "approval_request", "{event}");
+                    poll_fixture(|| {
+                        if let Some(event) = writer.take_event_for_one_turn_test() {
+                            if event["kind"] == "answer_snapshot" {
+                                return Some(());
                             }
-                            tokio::task::yield_now().await;
+                            assert_ne!(event["kind"], "approval_request", "{event}");
                         }
+                        None
                     })
                     .await
                     .expect("verified answer before active approval");
@@ -1842,17 +1822,22 @@ mod claude_configured {
     #[tokio::test]
     async fn uc_deadline_stops_missing_init_and_retry_without_replaying() {
         for startup in [true, false] {
-            let (case, mut request, fixture) = setup(None, None);
-            // The deadline includes version/help/auth probes and native startup.
-            // A subsecond budget can expire before any user frame under load,
-            // which does not exercise the missing-init or retry wait below.
-            request.deadline_seconds = _BUDGET.as_secs_f64();
+            let (case, request, fixture) = setup(None, None);
             edit(&case, |v| {
                 let steps = v["session"]["script"].as_array_mut().unwrap();
-                steps.truncate(if startup { 2 } else { 4 });
+                steps.truncate(if startup { 3 } else { 4 });
+                steps.push(json!({"touch":"deadline-ready"}));
                 steps.push(json!({"wait_for_file":"never-released"}));
             });
-            let (result, _) = case.run(request, fixture).await;
+            let (result, _) = case
+                .run_controlled(request, fixture, vec![], |_, _, _| async {
+                    barrier(&case.root.path().join("deadline-ready")).await;
+                    // Start the deadline assertion only after the native wait exists.
+                    tokio::time::pause();
+                    tokio::time::advance(FIXTURE_BUDGET).await;
+                    tokio::time::resume();
+                })
+                .await;
             assert_eq!(result["result"]["status"], "timed_out", "{result}");
             assert_eq!(
                 records(&case)
@@ -2065,16 +2050,14 @@ async fn policy_reply_collect(
     granted: bool,
 ) -> Vec<Value> {
     let mut consumed = Vec::new();
-    let card = tokio::time::timeout(_BUDGET, async {
-        loop {
-            if let Some(e) = writer.take_event_for_one_turn_test() {
-                if e["kind"] == "approval_request" {
-                    break e;
-                }
-                consumed.push(e);
+    let card = poll_fixture(|| {
+        if let Some(e) = writer.take_event_for_one_turn_test() {
+            if e["kind"] == "approval_request" {
+                return Some(e);
             }
-            tokio::task::yield_now().await;
+            consumed.push(e);
         }
+        None
     })
     .await
     .expect("policy card");
@@ -2323,16 +2306,9 @@ async fn queued_policy_change(
     replacement: bool,
 ) {
     let next = |writer: Writer| async move {
-        tokio::time::timeout(_BUDGET, async {
-            loop {
-                if let Some(e) = writer.take_event_for_one_turn_test() {
-                    break e;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap()
+        poll_fixture(|| writer.take_event_for_one_turn_test())
+            .await
+            .unwrap()
     };
     let card = loop {
         let e = next(writer.clone()).await;
@@ -2360,7 +2336,7 @@ async fn queued_policy_change(
         ))
         .await
         .unwrap();
-    tokio::time::timeout(_BUDGET, hold.entered.notified())
+    tokio::time::timeout(FIXTURE_BUDGET, hold.entered.notified())
         .await
         .unwrap();
     fs::write(&release, "").unwrap();
@@ -2393,7 +2369,7 @@ async fn queued_policy_change(
             ))
             .await
             .unwrap();
-        tokio::time::timeout(_BUDGET, hold.entered.notified())
+        tokio::time::timeout(FIXTURE_BUDGET, hold.entered.notified())
             .await
             .unwrap();
         hold.resume.notify_one();
@@ -2401,8 +2377,7 @@ async fn queued_policy_change(
     fs::write(release.parent().unwrap().join("stale-checked"), "").unwrap();
 }
 
-async fn stalled_policy_cancel(case: &Case, mut request: RunFrame, fixture: Fixture) {
-    request.deadline_seconds = 120.0;
+async fn stalled_policy_cancel(case: &Case, request: RunFrame, fixture: Fixture) {
     let (result, _) = case
         .run_controlled(request, fixture, vec![], |_, stop, _| async move {
             wait_file(&case.root.path().join("policy-running"))

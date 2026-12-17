@@ -9,7 +9,7 @@ async fn codex_auto_approve_disabled_raw_wire_never_loads_adapter() {
             "type":"run", "run_id":"configured", "provider":"codex",
             "cwd":case.cwd, "prompt":"Synthetic", "permissions":"user_cli",
             "workspace_trusted":true, "approval_policy":"auto_approve",
-            "deadline_seconds":10
+            "deadline_seconds":FIXTURE_BUDGET.as_secs_f64()
         })
         .to_string()
         .as_bytes(),
