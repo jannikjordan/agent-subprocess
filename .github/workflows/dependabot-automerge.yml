@@ -1,0 +1,43 @@
+name: Dependabot auto-merge
+
+# Pattern from
+# https://docs.github.com/en/code-security/dependabot/working-with-dependabot/automating-dependabot-with-github-actions
+# It runs on pull_request, never pull_request_target, so a Dependabot pull
+# request runs the workflow from its own head with a read-only fork-style
+# token and the job's explicit permissions below.
+on:
+  pull_request:
+    branches: [dev, main]
+
+permissions: {}
+
+jobs:
+  automerge:
+    name: Enable auto-merge
+    # Both the actor and the author must be Dependabot: a person who pushes
+    # to a Dependabot branch changes the actor and gets no auto-merge.
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      DO_NOT_TRACK: '1'
+    steps:
+      - name: Read the update metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      # Every update type merges, majors included: the required checks are
+      # the gate. --auto waits for them, so a failing pull request stays open.
+      - name: Enable auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DEPENDENCIES: ${{ steps.metadata.outputs.dependency-names }}
+        run: |
+          echo "Auto-merge for ${DEPENDENCIES} (${UPDATE_TYPE})" >> "$GITHUB_STEP_SUMMARY"
+          gh pr merge --auto --merge "$PR_URL"

@@ -398,6 +398,7 @@ impl Script {
                         item: data["call_id"].as_str().map(str::to_owned),
                     };
                     ProviderEvent::Approval(approval::Request {
+                        evidence: None,
                         key,
                         preview: data.clone(),
                         credit: None,

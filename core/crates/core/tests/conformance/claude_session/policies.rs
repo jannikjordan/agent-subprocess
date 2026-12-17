@@ -67,23 +67,14 @@ fn policy_native_scope_and_incomplete_refusal_only_have_no_unoffered_grants() {
             if scope == "question" {
                 request = send(json!({"$template":"claude.ask_user_question"}));
             }
-            let granted = scope == "single" && policy == "auto_approve";
-            let decision = if granted { "allow" } else { "deny" };
-            let mut body = vec![
-                request,
-                if granted {
-                    response(TOOL, json!({"behavior":"allow","updatedInput":input}))
-                } else {
-                    deny(TOOL)
-                },
-            ];
-            if granted {
-                body.push(json!({"touch":"effect"}));
-            }
+            // Absolute file_path and content do not prove native target interpretation
+            // or bounded file effects. AA-C supplies those proofs.
+            let decision = "deny";
+            let mut body = vec![request, deny(TOOL)];
             body.extend([json!({"touch":"native-settled"}), result()]);
             let mut core = start(&work, policy, body);
             let card = until(&core, |f| f["kind"] == "approval_request");
-            policy_assertions::choice(&card, "allow", granted);
+            policy_assertions::choice(&card, "allow", false);
             if scope == "incomplete" {
                 assert_eq!(card["data"]["decisions"], json!(["deny", "cancel"]));
                 assert_eq!(card["data"]["preview_complete"], false);
@@ -103,7 +94,7 @@ fn policy_native_scope_and_incomplete_refusal_only_have_no_unoffered_grants() {
                 settled.observe(f, &card, "decision", Some(decision), false, &[&card])
             });
             settled.assert_once();
-            native(&work, &input, granted);
+            native(&work, &input, false);
         }
     }
 }
@@ -131,16 +122,7 @@ fn policy_changed_native_input_retires_queued_reply_without_effect() {
             ],
         );
         let card = until(&core, |f| f["kind"] == "approval_request");
-        reply(
-            &mut core,
-            &card,
-            "queued",
-            if policy == "auto_approve" {
-                "allow"
-            } else {
-                "deny"
-            },
-        );
+        reply(&mut core, &card, "queued", "deny");
         work.wait("exited");
         work.touch("change-input");
         let mut old = Settlement::default();

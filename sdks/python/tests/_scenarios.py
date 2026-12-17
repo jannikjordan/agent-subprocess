@@ -1,13 +1,14 @@
 """Fake CLI scenarios, sidecar installs and observations shared by the runners."""
 
 import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
+from unittest.mock import patch
 import json
 import os
 import shutil
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
 from pathlib import Path
 from typing import TextIO
 
@@ -64,30 +65,6 @@ def workspace_directory(**kwargs) -> tempfile.TemporaryDirectory:
         except OSError:
             continue
     raise OSError("No writable temporary directory without .codex ancestors.")
-
-
-@contextmanager
-def scratch_directory(parent: Path, release_seconds: float = 5.0):
-    """A temporary directory under `parent` that holds a copied executable.
-
-    The SDK reports a run before the OS lets go of the core's image, and
-    Windows refuses to delete a running image (WinError 5) until the exiting
-    process is gone: about 0.1 s on a slow disk. The removal therefore
-    retries for `release_seconds` instead of racing that exit.
-    """
-    directory = Path(tempfile.mkdtemp(dir=parent))
-    try:
-        yield directory
-    finally:
-        give_up = time.monotonic() + release_seconds
-        while True:
-            try:
-                shutil.rmtree(directory)
-                break
-            except PermissionError:
-                if time.monotonic() > give_up:
-                    raise
-                time.sleep(0.05)
 
 
 def _open_windows_observation_fd(path: str, flags: int) -> int:
@@ -189,3 +166,66 @@ async def wait_until(condition, bound: float) -> bool:
 async def wait_for_path(path: Path, bound: float) -> bool:
     """Wait until `path` exists; False once `bound` seconds passed."""
     return await wait_until(path.exists, bound)
+
+
+class ScopedCoreTestMixin:
+    """Reap test cores before removing their executable or observation files."""
+
+    async def asyncSetUp(self):
+        """Track public transports for the lifetime of an async test."""
+        from agent_subprocess import _client, _session_api
+
+        self.enterContext(patch.object(_client, "CoreTransport", self.scoped_transport))
+        self.enterContext(patch.object(_session_api, "CoreTransport", self.scoped_transport))
+
+    def scoped_transport(self, *args, **kwargs):
+        """Retain the fixture until its core and pipe handles have closed."""
+        from agent_subprocess import _core
+
+        transport = _core.CoreTransport(*args, **kwargs)
+        self.addAsyncCleanup(transport.closed)
+        return transport
+
+    @asynccontextmanager
+    async def case_directory(self, **kwargs):
+        """Finish this case's cleanup before deleting its private workspace."""
+        with workspace_directory(**kwargs) as directory:
+            root = Path(directory).resolve()
+            with patch.object(self, "root", root, create=True):
+                async with self.core_scope():
+                    yield root
+
+    @asynccontextmanager
+    async def core_scope(self):
+        """Drain this group's transports before reusing its fixture files."""
+        cleanup = AsyncExitStack()
+        try:
+            with patch.object(self, "addAsyncCleanup", cleanup.push_async_callback):
+                yield
+        finally:
+            # Shielding alone lets the caller unwind while cleanup still runs.
+            # Retain and join the task before a containing directory can exit.
+            async def close():
+                try:
+                    await cleanup.aclose()
+                except BaseException as error:
+                    # Carry the error back to the owner, including cancellation.
+                    # A cancelled shield may otherwise log it as unobserved.
+                    return error
+                return None
+
+            closing = asyncio.create_task(close())
+            cancelled = None
+            while True:
+                try:
+                    await asyncio.shield(closing)
+                    break
+                except asyncio.CancelledError as error:
+                    cancelled = error
+                    if closing.done():
+                        break
+            cleanup_error = closing.result()
+            if cleanup_error is not None:
+                raise cleanup_error
+            if cancelled is not None:
+                raise cancelled

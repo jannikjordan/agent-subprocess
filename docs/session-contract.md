@@ -310,12 +310,16 @@ with `unsupported_setting`.
 Both request types accept keyword-only `approval_policy=None`, `"auto_approve"`
 or `"auto_deny"`. Omission preserves manual chat behavior. Configured ephemeral
 runs enable `auto_deny` for Claude and Codex on macOS, Linux and Windows.
-Interactive policy cells remain disabled. `auto_approve` is disabled on
-every OS: Codex auto-grants were never observed; patch requests omit environment,
-while the shell trigger remains unconfirmed
-([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)); Claude requests
-lack the network marker needed to refuse network tools
-([#174](https://github.com/jannikjordan/agent-subprocess/issues/174)).
+Claude configured `auto_approve` is enabled on these OS, qualified with Claude
+Code 2.1.351 and Haiku. Interactive policy cells remain disabled; Codex configured
+`auto_approve` remains disabled. Disabled-cell errors and
+`ProviderInfo.feature_status()` use the same provider and OS cell:
+
+> auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.
+
+OS labels are `macOS`, `Linux` and `Windows`. Codex configured auto-approve
+reports `missing native patch-locality proof`
+([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)).
 A disabled cell raises `SessionError` at chat open or `RunSettingError` at run entry
 with `unsupported_setting`, before transport allocation or provider launch.
 `approval_timeout_seconds=None` is also present on run requests, with positive
@@ -342,18 +346,40 @@ request = SessionRequest(
 
 Native allow rules, preauthorized tools, hooks and MCP can act without a host
 request. Neither manual mode nor auto-deny confines them. Workspace consent
-is still required. Auto-approve can execute arbitrary code.
+is still required. Tools already allowed by the user's setup run without a card
+and never reach the policy.
 
 For a qualified policy, the SDK submits one ordinary reply and rejects competing
 manual replies. It consumes receipts without a public iterator. The core never
 creates a positive reply. It rechecks the offered decision, frozen policy,
 unchanged action and scope at the native write boundary. A positive automatic
 reply requires a complete current local preview, an offered refusal and a
-one-use Claude tool input, Codex command or exact root-free patch. Network
-approvals, extra permissions, amendments, lasting grants, questions, plan exits
-and unknown scope are intended to be refused. Auto-approve remains disabled because
-the scope checks have not qualified on real requests, as described above. Native scope is checked
-before projecting choices onto the public card.
+one-use choice. Rust retains the native frame and typed evidence bound to the
+operation instance, provider generation, thread, turn, request, item and action
+revision. Missing proof prevents automatic approval. The same evaluator filters
+public choices, validates SDK replies and authorizes the final native write.
+Python selects an offered one-use choice or refusal without interpreting tools,
+commands or paths.
+
+Claude's closed action set is one-use `Read`, `Write` and `Edit` on regular files
+inside the canonical workspace, with absolute native paths and closed documented
+inputs. Only `Write` may create a file, and its workspace parent directory must
+already exist. Bash, WebFetch, NotebookEdit, MCP and all other tools are refused.
+Outside-workspace paths, symlink targets, nonregular or protected files, multiply
+linked modification targets, Windows special path forms and unknown request or
+input fields are refused. Known outer metadata is ignored; blocked paths must
+resolve to the same target. Permission suggestions never become rules or native
+permission updates. Questions, plan exits and lasting grants receive refusal.
+
+Static file-type, identity and link-count exclusions apply even in an unchanged
+workspace. Identity rechecks followed by native reopening are non-atomic
+observations under the caller's trusted stable-workspace boundary. They provide
+no isolation against concurrent filesystem changes. Policy controls apply only
+to forwarded requests and do not isolate inherited hooks, plugins, MCP servers
+or actions the CLI permits without asking.
+
+Codex commands and root-free patches still require qualified execution scope;
+Codex auto-approve cells remain disabled pending native patch-locality proof.
 
 Auto-deny and ineligible auto-approve choose offered `deny`, then `decline`,
 then `cancel`. Without an offered safe refusal, the core uses native denial or
@@ -580,6 +606,12 @@ directions with a workspace already trusted in the terminal UI.
   output. A pipe that never completes its read reaches the deadline rather
   than a grace timeout. Established interactive sessions use separate close
   and stderr-drain bounds.
+- Configured one-turn close checks allow two seconds for provider scheduling
+  after the answer. Codex shares that bound across stdout EOF, zero exit and
+  descendant settlement, capped by the session close deadline. Claude gets the
+  same exit and settlement allowance after stdout drain, capped by the run
+  deadline. Exceeding the close bound is a `protocol_error`; cleanup must still
+  confirm the provider tree has stopped before completion is reported.
 - The core continually drains provider stdout and stderr, and the SDK
   drains the core. A client waiting
   without reading events can still finish. If the queue fills at 128 pending
@@ -670,7 +702,11 @@ Expected codes include `cli_missing`, `invalid_request`,
 `protocol_error`, `core_error`, `timeout`, `cancelled` and, for resumed
 sessions only, `session_not_found` and `session_busy`. `core_error`
 covers a missing core, a protocol failure, a missed watchdog, or a store
-resolution or writer claim setup failure.
+resolution or writer claim setup failure. A missing Codex home on a fresh
+operation returns `auth_check_failed` with instructions to check `CODEX_HOME`
+and run `codex login` in the same environment. This also applies to ephemeral
+configured runs, which retain store identity and SQLite locality checks. A
+missing store on resume remains `session_not_found`.
 
 On Linux, claims use `<account-home>/.agent-subprocess/claims` from the OS
 account database, independently of `HOME` and XDG variables. Ancestry from `/`
@@ -702,5 +738,6 @@ interactive request validation, launch behavior or error handling.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Auto-approve remains disabled for both providers. See
+Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
+remains disabled. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

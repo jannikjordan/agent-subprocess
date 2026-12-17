@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from _binaries import fake_cli, fake_core, real_core
-from _scenarios import ANSWER, READ_PROMPT, codex_scenario, write_scenario, workspace_directory, install_sidecar, read_observations
+from _scenarios import ScopedCoreTestMixin, ANSWER, READ_PROMPT, codex_scenario, write_scenario, workspace_directory, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunRequest, _client, _core, _protocol_tables, _run_rules
 
 # Run imports in a fresh interpreter, so the frozen SDK cannot reuse current modules.
@@ -45,7 +45,7 @@ def artifact(name):
     return path
 
 
-class ConfiguredVersionTest(unittest.IsolatedAsyncioTestCase):
+class ConfiguredVersionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(workspace_directory())).resolve()
         self.scenario = self.root / 'provider.json'
@@ -101,7 +101,8 @@ class ConfiguredVersionTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}):
             client = Client(executables={'codex': self.argv, 'claude': self.argv})
             if baseline:
-                result = await client.run(RunRequest('codex', self.root, Prompt.text('Synthetic')))
+                async with self.core_scope():
+                    result = await client.run(RunRequest('codex', self.root, Prompt.text('Synthetic')))
                 self.assertEqual(result.status, 'succeeded', result.error)
                 self.observed.unlink(missing_ok=True)
                 (self.root / "core.jsonl").unlink(missing_ok=True)
@@ -113,7 +114,8 @@ class ConfiguredVersionTest(unittest.IsolatedAsyncioTestCase):
                     writes.append(frame)
                     return original(owner, frame)
                 with patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence), patch.object(_core.CoreTransport, '_write', observe):
-                    result = await client.run(RunRequest(provider, self.root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True))
+                    async with self.core_scope():
+                        result = await client.run(RunRequest(provider, self.root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True))
                 self.assertEqual(result.error.code, 'core_error')
                 self.assertEqual(writes, [], 'incompatible core stdin was touched')
                 self.no_launches()
@@ -125,13 +127,32 @@ class ConfiguredVersionTest(unittest.IsolatedAsyncioTestCase):
         # Ordinary configured manual runs require only run_user_cli. A2 and D2b
         # bits cannot become implicit dependencies of this compatibility gate.
         for bits in ([], ['interactive', 'approval_policy', 'answer_deltas']):
-            binary = self.root / ('scripted.exe' if os.name == 'nt' else 'scripted')
-            install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
-                {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=bits)},
-                {'read_stdin': {'lines': 1}},
-                {'emit': dict(type='finished', result=dict(run_id='baseline', provider='codex', status='succeeded', text='Ready.', error=None))},
-            ]}, 'core.jsonl')
-            with patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='baseline')):
-                await self.check_current(binary)
-            records = read_observations(self.root / 'core.jsonl')
-            self.assertFalse(any(row['event'] == 'read' and row['hex'] for row in records))
+            async with self.case_directory():
+                binary = self.root / ('scripted.exe' if os.name == 'nt' else 'scripted')
+                install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
+                    {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=bits)},
+                    {'read_stdin': {'lines': 1}},
+                    {'emit': dict(type='finished', result=dict(run_id='baseline', provider='codex', status='succeeded', text='Ready.', error=None))},
+                    # Exit publishes another observation snapshot after finished.
+                    {'sleep_ms': 100},
+                ]}, 'core.jsonl')
+                transports = []
+                unlink = Path.unlink
+
+                def track(*args, **kwargs):
+                    transport = self.scoped_transport(*args, **kwargs)
+                    transports.append(transport)
+                    return transport
+
+                def reset(path, *args, **kwargs):
+                    if path == self.root / 'core.jsonl':
+                        self.assertTrue(transports[0]._cleaned.done(),
+                                        'baseline writer still owns the observation log')
+                    return unlink(path, *args, **kwargs)
+
+                with patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='baseline')), patch.object(
+                    _client, 'CoreTransport', track
+                ), patch.object(Path, 'unlink', reset):
+                    await self.check_current(binary)
+                records = read_observations(self.root / 'core.jsonl')
+                self.assertFalse(any(row['event'] == 'read' and row['hex'] for row in records))

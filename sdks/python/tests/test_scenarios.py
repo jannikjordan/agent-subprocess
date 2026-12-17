@@ -1,5 +1,6 @@
 """Verify that fixture observation readers can coexist with atomic replacement."""
 
+import asyncio
 import json
 import os
 import subprocess
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from _binaries import fake_cli
-from _scenarios import CODEX_VERSION, open_observations, read_observations, workspace_directory, write_scenario
+from _scenarios import ScopedCoreTestMixin, CODEX_VERSION, open_observations, read_observations, workspace_directory, write_scenario
 
 
 class WorkspaceDirectoryTest(unittest.TestCase):
@@ -68,3 +69,50 @@ class ObservationReaderTest(unittest.TestCase):
                 fresh = read_observations(log)
                 self.assertEqual(fresh[:1], first)
                 self.assertEqual(len(fresh), 2)
+
+
+class ScopedCleanupTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
+    async def test_cancellation_waits_for_closure_before_removing_directory(self):
+        for cleanup_error in (False, True):
+            with self.subTest(cleanup_error=cleanup_error):
+                started = asyncio.Event()
+                released = asyncio.get_running_loop().create_future()
+                roots = []
+                closed = []
+
+                async def close():
+                    started.set()
+                    await asyncio.shield(released)
+                    self.assertTrue(roots[0].is_dir())
+                    closed.append(True)
+                    if cleanup_error:
+                        raise RuntimeError("injected cleanup failure")
+
+                async def run():
+                    async with self.case_directory() as root:
+                        roots.append(root)
+                        self.scoped_transport()
+
+                with patch('agent_subprocess._core.CoreTransport', return_value=SimpleNamespace(closed=close)):
+                    worker = asyncio.create_task(run())
+                    try:
+                        await asyncio.wait_for(started.wait(), 5)
+                        worker.cancel()
+                        await asyncio.sleep(0)
+                        await asyncio.sleep(0)
+                        self.assertTrue(roots[0].is_dir())
+                        self.assertFalse(worker.done())
+                        self.assertEqual(closed, [])
+                        # A second cancellation must not interrupt the retained cleanup.
+                        worker.cancel()
+                        await asyncio.sleep(0)
+                        released.set_result(None)
+                        expected = RuntimeError if cleanup_error else asyncio.CancelledError
+                        with self.assertRaises(expected):
+                            await worker
+                        self.assertEqual(closed, [True])
+                        self.assertFalse(roots[0].exists())
+                    finally:
+                        if not released.done():
+                            released.set_result(None)
+                        await asyncio.gather(worker, return_exceptions=True)

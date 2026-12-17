@@ -483,6 +483,7 @@ async fn queue_file_approval(
     let (events, mut rx) = ProviderEvents::for_test();
     events
         .send(ProviderEvent::Approval(approval::Request {
+            evidence: None,
             key: approval::Key {
                 instance: 0,
                 generation: 1,

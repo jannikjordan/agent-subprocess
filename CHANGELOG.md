@@ -2,6 +2,67 @@
 
 ## Unreleased
 
+## 0.8.0
+
+Released 2026-12-17.
+
+### Added
+
+- Claude configured ephemeral runs support `approval_policy="auto_approve"`
+  on macOS, Linux and Windows. The policy can grant one use of a forwarded
+  `Read`, `Write` or `Edit` request for an eligible file inside the workspace.
+  `Write` and `Edit` passed live checks with Claude Code 2.1.351 and Haiku.
+  Fixtures cover forwarded `Read` requests. Other forwarded requests are
+  refused. Native allow rules, hooks and plugins can act outside this approval
+  flow. Use a trusted workspace and keep it stable during the run.
+  [File-tool scope](https://github.com/jannikjordan/agent-subprocess/blob/v0.8.0/docs/configured-runs.md#optional-approval-policies)
+
+### Changed
+
+- Claude auto-approve requires the 0.8.0 core. Update the Python SDK and any
+  separately installed core together. Call `list_providers(operation="run")`
+  and use `ProviderInfo.feature_status()` with `operation="run"`,
+  `permissions="user_cli"` and `session="ephemeral"`. Check the returned
+  `auto_approve` feature before setting `approval_policy="auto_approve"`.
+  With the 0.8.0 SDK and the 0.7.0 core, discovery can report the policy as
+  available. The core refuses the request after SDK preflight and returns a
+  `RunResult` with `status == "failed"` and `error.code == "unsupported_setting"`.
+  Catch `RunSettingError` at run entry for unsupported selections. Interactive
+  approval policies remain unavailable.
+- Codex configured auto-approve is unavailable on macOS, Linux and Windows.
+  Discovery and run preflight now give the same reason, missing native
+  patch-locality proof. Continue to handle approvals manually or use
+  `auto_deny` on a qualified worker. [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173)
+- The core now decides which native approval requests qualify for automatic
+  grants. The Python SDK selects from the one-use choices the core offers and
+  requires an offered refusal. SDKs implementing the approval protocol should
+  use those choices without inferring eligibility from action previews.
+- Configured runs still require workspace and CLI setup consent through
+  `workspace_trusted=True`. Codex also requires the CLI to already trust the
+  workspace. Claude task reports remain unavailable in every mode.
+  [Workspace trust](https://github.com/jannikjordan/agent-subprocess/issues/175)
+  [Claude task reports](https://github.com/jannikjordan/agent-subprocess/issues/142)
+- Offline CI checks the Python SDK on Python 3.11 and 3.15.
+
+### Fixed
+
+- Required CLI version checks for configured runs and ephemeral chat now use
+  the operation or startup deadline. They preserve timeout, cancellation and
+  launch errors. Optional inventory keeps its five-second version probe and
+  uses that probe's result for configured discovery without a second check.
+- When a Codex store lookup fails because the home is missing, fresh operations
+  now return `auth_check_failed` with sign-in instructions, including for
+  ephemeral configured runs. Resume returns `session_not_found` for that
+  store lookup failure.
+- Configured one-turn close checks allow up to two seconds after the answer,
+  within the existing deadline, for provider exit and cleanup.
+- Configured Claude runs wait for pending writer verification and deferred
+  frames when stdout closes early. If a valid completed turn closes stdout
+  before the runner requests close, the process exit still determines whether
+  the run can succeed.
+- The Python SDK enforces wire decimal limits on both standard-library
+  decimal backends, including the pure Python implementation.
+
 ## 0.7.0
 
 Released 2026-12-17.

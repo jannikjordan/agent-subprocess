@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from _binaries import fake_core
-from _scenarios import install_sidecar, read_observations, wait_for_path, workspace_directory
+from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, wait_for_path, workspace_directory
 from agent_subprocess import (
     ApprovalRequest,
     ApprovalReviewCompleted,
@@ -111,7 +111,7 @@ class PublicEventTest(unittest.TestCase):
             self.assertNotIn(key, repr(event))
 
 
-class PublicSessionTest(unittest.IsolatedAsyncioTestCase):
+class PublicSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.binary = fake_core()
         self.root = Path(self.enterContext(workspace_directory())).resolve()

@@ -96,7 +96,7 @@ BOMs, duplicate decoded keys, repeated/conflicting tables and dotted/quoted alia
 that redefine a key refuse. Parsing never uses recovery.
 
 Screening adds no CLI invocation and never invokes `--print-startup-config`. The
-private configured adapter launches `app-server --listen stdio:// --strict-config`
+configured adapter launches `app-server --listen stdio:// --strict-config`
 without `--profile`, binds the screened store and rechecks these sources right
 before the App Server starts. Its deprecated `-c` pins are the set qualified in
 stage A for Codex 0.178.0, so older installations are refused before launch;

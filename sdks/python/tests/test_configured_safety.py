@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from _binaries import fake_cli, fake_core, real_core
-from _scenarios import install_sidecar, workspace_directory
+from _scenarios import ScopedCoreTestMixin, install_sidecar
 from agent_subprocess import (
     Client,
     RunRequest,
@@ -25,7 +25,7 @@ from agent_subprocess._wire import WireError
 from test_configured_run import RUN, control
 
 
-class ConfiguredSafetyTest(unittest.IsolatedAsyncioTestCase):
+class ConfiguredSafetyTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_invalid_window_wire_refuses_before_launch(self):
         windows = [
             {"frames": 0, "bytes": 33554432},
@@ -36,7 +36,7 @@ class ConfiguredSafetyTest(unittest.IsolatedAsyncioTestCase):
             {"bytes": 33554432},
             {},
         ]
-        with workspace_directory() as directory:
+        async with self.case_directory() as directory:
             root = Path(directory).resolve()
             scenario = root / "never.json"
             scenario.write_text(json.dumps({"observe": "provider.jsonl"}))
@@ -83,7 +83,7 @@ class ConfiguredSafetyTest(unittest.IsolatedAsyncioTestCase):
         await self.cancel_drain(deltas=True)
 
     async def cancel_drain(self, *, deltas):
-        with workspace_directory() as directory:
+        async with self.case_directory() as directory:
             root = Path(directory).resolve()
             binary = root / ("core.exe" if os.name == "nt" else "core")
 

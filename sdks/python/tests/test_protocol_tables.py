@@ -1,6 +1,7 @@
 """The generated wire tables match protocol/schema (SI2 drift test)."""
 
 import importlib.util
+import json
 import shutil
 import tempfile
 import unittest
@@ -24,6 +25,41 @@ SPEC.loader.exec_module(generator)
 class ProtocolTablesTest(unittest.TestCase):
     def test_the_packaged_tables_equal_the_schemas(self):
         self.assertEqual(generator.main(["check"]), 0)
+
+    def test_disabled_policy_reasons_are_closed_and_generated_for_both_languages(self):
+        rows = generator.policy_tables()[1]
+        namespace = {}
+        data = generator.tables()
+        exec(generator.render_python(data), namespace)
+        rust = generator.render_rust(data)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({row[:6] for row in rows}, {
+            ('run', 'codex', os_name, 'ask', 'ephemeral', 'auto_approve')
+            for os_name in ('darwin', 'linux', 'win32')})
+        self.assertEqual(namespace["POLICY_DISABLED"], _protocol_tables.POLICY_DISABLED)
+        for row in rows:
+            self.assertEqual(namespace["POLICY_DISABLED"][row[:6]], row[6])
+            self.assertIn("(" + ", ".join(map(generator.rust_str, row)) + ")", rust)
+        original = json.loads(generator.RUN_EVIDENCE.read_text())
+        for mutation in ("missing", "unknown", "wrong_provider", "enabled", "duplicate"):
+            changed = deepcopy(original)
+            row = next(r for r in changed["policy_routes"] if r["policy"] == "auto_approve" and r["provider"] == "codex")
+            if mutation == "missing":
+                del row["qualified_reason"]
+            elif mutation == "unknown":
+                row["qualified_reason"] = "unreviewed explanation"
+            elif mutation == "wrong_provider":
+                row["qualified_reason"] = ("missing native patch-locality proof" if row["provider"] == "claude"
+                                           else "file-tool scope qualification incomplete")
+            elif mutation == "enabled":
+                row.update(enabled=True, status="PASS")
+            else:
+                changed["policy_routes"].append(deepcopy(row))
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                evidence = Path(directory) / "evidence.json"
+                evidence.write_text(json.dumps(changed))
+                with patch.object(generator, "RUN_EVIDENCE", evidence), self.assertRaises(ValueError):
+                    generator.policy_tables()
 
     def test_a_stale_table_fails_the_check(self):
         with tempfile.TemporaryDirectory() as directory:

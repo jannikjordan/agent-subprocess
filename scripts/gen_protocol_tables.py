@@ -372,6 +372,7 @@ def render_python(data: dict) -> str:
     lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
+    lines.append(f"POLICY_DISABLED = {dict((row[:6], row[6]) for row in policy_tables()[1])!r}")
     run = data["RUN_MODE"]
     lines.append("# Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).")
     lines.append(f"RUN_LABELS = {run['labels']!r}")
@@ -390,11 +391,25 @@ def render_python(data: dict) -> str:
 
 
 def policy_evidence() -> tuple:
-    """Validate policy rows independently from ordinary run qualification."""
+    """Return enabled policy cells after validating every policy row."""
+    return policy_tables()[0]
+
+
+def policy_tables() -> tuple:
+    """Validate enabled cells and closed disabled reasons from the same registry."""
     config = load("run")["x-approval-policy"]
     if any(load(name)["properties"]["approval_policy"].get("enum") != config["values"]
            for name in ("run", "open-session")):
         raise ValueError("Policy selector domains disagree")
+    reasons = config["qualified_reasons"]
+    if (set(reasons) != {"claude", "codex"} or any(
+            not isinstance(values, list) or not values or len(set(values)) != len(values)
+            or any(not isinstance(value, str) or not value.strip() for value in values)
+            for values in reasons.values())
+            or placeholders(config["unavailable_configured"]) != {"provider", "os", "qualified_reason"}):
+        raise ValueError("Invalid closed approval policy reasons or message template")
+    labels = load("run")["x-run-mode-rules"]["labels"]
+    disabled = []
     keys = ("operation", "provider", "os", "mode", "retention", "policy")
     domains = (("run", "interactive"), ("claude", "codex"), ("darwin", "linux", "win32"),
                ("ask", "accept_edits", "plan"), ("ephemeral", "persistent", "resume"),
@@ -406,7 +421,8 @@ def policy_evidence() -> tuple:
         if row["feature"] != "approval_policy":
             continue
         provisional = "enabled" in row or "status" in row
-        if (set(row) != {"feature", "receipt", *keys, *(("enabled", "status") if provisional else ())}
+        needs_reason = row.get("enabled") is False and row.get("operation") == "run" and row.get("policy") == "auto_approve"
+        if (set(row) != {"feature", "receipt", *keys, *(("enabled", "status") if provisional else ()), *(("qualified_reason",) if needs_reason else ())}
             or not isinstance(row["receipt"], str) or not row["receipt"].strip()
             or any(row[key] not in domain for key, domain in zip(keys, domains))):
             raise ValueError("Invalid approval policy evidence row")
@@ -419,13 +435,20 @@ def policy_evidence() -> tuple:
                 or (row["enabled"] and row["status"] != "PASS")):
                 raise ValueError("Invalid policy qualification status")
             if not row["enabled"]:
+                if needs_reason:
+                    reason = row["qualified_reason"]
+                    if reason not in reasons[row["provider"]]:
+                        raise ValueError("Unknown approval policy qualification reason")
+                    message = config["unavailable_configured"].format(
+                        provider=labels["provider"][row["provider"]], os=labels["os"][row["os"]], qualified_reason=reason)
+                    disabled.append((*value, message))
                 continue
         if row["operation"] == "run":
             manual = ("run_user_cli", row["provider"], row["os"], "user_cli", "ephemeral")
             if row["mode"] != "ask" or row["retention"] != "ephemeral" or manual not in run_mode()["evidence"]:
                 raise ValueError("Run policy evidence requires a configured manual route (U3)")
         rows.append(value)
-    return tuple(sorted(rows))
+    return tuple(sorted(rows)), tuple(sorted(disabled))
 
 
 def rust_str(text: str) -> str:
@@ -461,6 +484,8 @@ def render_rust(data: dict) -> str:
         lines.append(f"pub(crate) const POLICY_{name.upper()}: &[&str] = {rust_strs(config[name])};")
     rows = ", ".join("(" + ", ".join(map(rust_str, row)) + ")" for row in policy_evidence())
     lines.append(f"pub(crate) const POLICY_EVIDENCE: &[(&str, &str, &str, &str, &str, &str)] = &[{rows}];")
+    disabled = ", ".join("(" + ", ".join(map(rust_str, row)) + ")" for row in policy_tables()[1])
+    lines.append(f"pub(crate) const POLICY_DISABLED: &[(&str, &str, &str, &str, &str, &str, &str)] = &[{disabled}];")
     for key in ROUTE_KEYS:
         pairs = ", ".join(f"({rust_str(name)}, {rust_str(label)})" for name, label in run["labels"][key].items())
         lines.append(f"pub(super) const {key.upper()}_LABELS: &[(&str, &str)] = &[{pairs}];")

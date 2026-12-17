@@ -26,7 +26,11 @@ to the limits below and the versions recorded in the linked details.
 | [Run resume by session ID](#codex) [3] | S | S | S | N | S | N |
 | [Interactive resume by session ID](#interactive-compatibility) | S | S | N | N | N | N |
 | [Ephemeral interactive chat](#interactive-compatibility) [4] | S | S | N | N | N | N |
-| [Run answer deltas (`answer_deltas=True`)](#answer-deltas) [5] | S | R | S | R | S | R |
+| [Clean run answer deltas (`answer_deltas=True`)](#answer-deltas) [5] | S | R | S | R | S | R |
+| [Configured ephemeral run and manual approvals](configured-runs.md) [9] | S | S | S | S | S | S |
+| [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
+| [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
+| [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Structured output](#structured-output) [6] | S | S | S | S | S | S |
 | [Task reports](#task-reports) [6] | R | S | R | S | R | S |
 | [SDK to CLI TUI and back](#interactive-compatibility) [7] | S | S | N | N | N | N |
@@ -64,6 +68,10 @@ to the limits below and the versions recorded in the linked details.
    `bypassPermissions`. Codex `auto_review` uses its `workspace-write`
    sandbox; `full_access` disables its sandbox.
    [Mode evidence](verification.md#interactive-release-evidence)
+9. Configured runs use `permissions="user_cli"`, `session="ephemeral"` and
+   explicit workspace consent. Codex requires existing native workspace trust.
+   Claude auto-approve applies to eligible workspace `Read`, `Write` and
+   `Edit` requests. Interactive approval policies remain unavailable.
 
 ## Compatibility checks
 
@@ -73,6 +81,16 @@ Before the account check and the prompt, each operation probes the binary:
   after its other checks, for at most 5 seconds.
   `ProviderInfo.version` is null when the probe times out or returns an
   unrecognized banner. Inventory accepts prerelease and build suffixes.
+- Required version checks for configured runs and ephemeral chat use the
+  remaining operation or startup deadline, including CLI startup. A slow
+  launch is not limited by the five-second inventory metadata budget.
+  Timeout, cancellation and launch errors retain their own error codes.
+  Unusable output and versions below the required floor remain
+  `unsupported_setting` refusals before any prompt.
+- Optional inventory evaluates configured floors from that same metadata
+  reply, including a missing reply, without starting another version probe.
+  Successful version output is shared by full command arguments within one
+  operation. Failed probes are not cached.
 - Ephemeral chat checks the CLI version before opening a session.
   [Minimum versions and banner requirements](session-contract.md#interactive-sessions)
 - Every option the operation is about to pass must be declared in the `Options:`
@@ -284,7 +302,7 @@ plan, and keeps returned identities and diagnostics out of results.
 | --- | --- |
 | `auth_required` | Sign in through `codex login` or `claude auth login` on this worker. |
 | `subscription_required` | Select an account with a supported subscription in the CLI. An API key or free account is insufficient. |
-| `auth_check_failed` | The CLI returned an unreadable account status. Check the installed binary and try again. |
+| `auth_check_failed` | The CLI returned an unreadable account status, or the Codex home is missing. Check the installed binary. For a missing home, check `CODEX_HOME` and run `codex login` with the same environment to initialize Codex and sign in. |
 
 The check is a snapshot. Quota, workspace policy and concurrent sign-in
 changes still affect what the provider accepts when a job starts.
@@ -686,15 +704,32 @@ are ignored; malformed known facts fail decoding.
 
 Configured one-shot runs (`operation="run", permissions="user_cli"`), native deltas
 and `auto_deny` are enabled for both providers on macOS, Linux and Windows.
-`auto_approve` remains disabled for both providers, and interactive
-policy cells remain disabled. See [policy qualification and reasons](configured-runs.md#optional-approval-policies).
+Claude configured `auto_approve` is enabled on those OS, qualified with Claude
+Code 2.1.351 and Haiku. It grants one-use `Read`, `Write` and `Edit` for regular
+workspace files using absolute native paths. New files require `Write` and an
+existing workspace directory. Other tools (including Bash, WebFetch, NotebookEdit
+and MCP), outside-workspace paths, nonregular or protected targets, multiply
+linked modification targets, Windows special path forms and unknown request or
+input fields are refused. Interactive policy cells remain disabled.
+
+These checks assume a trusted stable workspace. Static file-type and identity
+exclusions apply independently of concurrency; rechecking identities before the
+CLI reopens a path provides no isolation against concurrent filesystem changes.
+Tools already allowed by the user's setup execute without a card and never
+reach the policy. See the [complete file-tool scope](configured-runs.md#optional-approval-policies).
+
+Codex configured `auto_approve` is unavailable on
+every OS because of missing native patch-locality proof. Omit `approval_policy`
+and handle approvals with `events()` and `reply()`, or use `auto_deny` on a
+qualified worker. Native request capture (X1) and the original shell-frame
+explanation (X2) are not established; #173 remains open. See
+[policy qualification and reasons](configured-runs.md#optional-approval-policies).
 The `approval_policy` hello bit declares vocabulary only.
 A cell needs its own operation, provider, OS, mode, retention and policy receipt;
 chat evidence cannot qualify a run. Run policies also need a configured manual route.
 
-The [ordinary-source screening checks](configuration-screening.md) cover Claude
-and Codex settings. Offline fixtures exercise the checks independently of
-live route qualification.
+The private [ordinary-source screening fixtures](configuration-screening.md)
+cover Claude settings. They do not qualify or enable configured runs.
 
 The configured one-turn lifecycle is enabled on qualified routes and also exercised through typed Rust test fixtures.
 It reuses the session driver for approvals, interruption and drain, screens
@@ -741,8 +776,8 @@ retention, platform or native-delta claim.
 
 ### Private Codex configured adapter
 
-The Codex configured adapter serves qualified public one-turn runs and typed
-fixtures. It requires Codex CLI 0.178.0 or newer and launches `app-server --listen stdio://
+Configured one-shot runs are enabled on macOS, Linux and Windows. The Codex
+adapter requires Codex CLI 0.178.0 or newer and launches `app-server --listen stdio://
 --strict-config` with the stage-A qualified `-c` pins (routing, telemetry, remote
 control, model discovery, fast modes and both permission-request features off),
 without `--profile`. Screening is rechecked immediately before the App Server
@@ -750,9 +785,9 @@ starts. On one connection it requires the experimental API, a subscription
 account from `account/read`, requirements that leave approval scopes visible,
 existing native trust (read before and after the thread opens) and the shared
 store and SQLite containment. The guarded `thread/start` omits cwd and asks for
-an ephemeral read-only thread with on-request user review and no service-tier
-override. The reply must report the canonical cwd and roots, exactly `readOnly` with
-`networkAccess=false`, no permission profile, provider `openai`, a null or bounded native service tier,
+an ephemeral read-only thread with on-request user review. The reply must report
+the canonical cwd and roots, exactly `readOnly` with `networkAccess=false`,
+no permission profile, provider `openai`, a null or bounded native service tier,
 the requested model and effort, well-formed instruction sources, an ephemeral
 thread with a null path and one local environment. Any failure ends the run
 before the prompt. An `account/updated` report other than the proven mode and
@@ -765,16 +800,22 @@ exec, published once after a successful `turn/completed`. The ended turn keeps
 that authority until stdout ends: another outcome or a changed or new assistant
 item fails the run, and a request after stdin closed fails it too. Account and
 settings reports keep their checks after stdin closes. Stdout must end within
-the one close deadline that also bounds the exit and settlement check. A failed turn
+the shared two-second close deadline that also bounds the exit and settlement
+check, capped by the session close deadline. A failed turn
 is classified from `codexErrorInfo`, a final `error` notification (retried ones
 are ignored) or its message, so limits report `quota_exceeded` without provider
 text. The run also needs a zero exit and settled descendants within the one-turn
-close budget. Snapshots remain the default; `answer_deltas=True` requests the
-separately qualified native delta route.
+close budget. Native deltas stay off for ordinary configured Codex runs.
+
+Claude uses the same two-second exit and settlement allowance after its stdout
+drain, capped by the run deadline. If stdout EOF arrives after a validated
+successful turn but before the close request, the run still waits for the exit
+verdict. A nonzero exit within the bound reports `provider_error`.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Auto-approve remains disabled for both providers. See
+Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
+remains disabled. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
 
 ### Configured preference screening
@@ -784,3 +825,8 @@ records Darwin system paths, Claude structural validation, effort-cap refusals,
 run-time team/model-switch overrides and Codex native tier preferences.
 These mappings need installed-version live qualification before enabling an OS
 cell. Offline fixtures do not establish native override effectiveness.
+
+Automatic approval scope is evaluated only in Rust using retained native
+evidence. Missing proof leaves individual requests ineligible even when their
+provider's policy cell is qualified. See the
+[approval policy contract](session-contract.md#optional-approval-policies).

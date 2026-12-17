@@ -405,8 +405,8 @@ def ipc_predicate(marker, pid, authenticated, *, provider_trace=False):
 def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, deadline=None):
     """Read unified-log events in a separate process and emit a verdict only."""
     predicate = ipc_predicate(marker, pid, authenticated, provider_trace=provider_trace)
-    local_deadline = time.monotonic() + IPC_QUERY_SECONDS
-    deadline = min(deadline, local_deadline) if deadline is not None else local_deadline
+    # The supervisor supplies the remaining campaign or dedicated host-check budget.
+    deadline = deadline if deadline is not None else time.monotonic() + IPC_QUERY_SECONDS
     seen = IpcEvidence()
     while True:
         events = log_events(start, end, "--predicate", predicate, deadline=deadline, query_timeout=None)

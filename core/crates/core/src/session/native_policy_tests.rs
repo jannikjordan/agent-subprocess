@@ -64,7 +64,6 @@ fn script(provider: Provider, cwd: &Path, home: &Path) -> Value {
         json!({"touch":"native-interrupted"}),
         // Withhold both acknowledgement and completion until the core closes stdin.
         json!({"expect_eof":true}),
-        json!({"touch":"native-eof"}),
     ]);
     json!({"version":version,"observe":"observations.jsonl","session":{"script":steps}})
 }
@@ -83,6 +82,7 @@ async fn stalled(provider: Provider) {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
     }
+    let cleanup_scope = crate::process::test_cleanup::Scope::new(&cwd);
     let scenario = root.path().join("scenario.json");
     fs::write(&scenario, script(provider, &cwd, &home).to_string()).unwrap();
     let mut environment =
@@ -135,14 +135,13 @@ async fn stalled(provider: Provider) {
         home.clone(),
         run_open(id, Ok(request), &writer, frames, close, &stop, started),
     );
+    let publication_lock = Mutex::new(None);
     let caller = async {
         let (mut sent, mut interrupted, mut advanced, mut attested) = (false, false, false, false);
         loop {
-            assert!(
-                wall.elapsed() < Duration::from_secs(10),
-                "native fixture stalled: {observed:?}; records: {:?}",
-                fs::read_to_string(root.path().join("observations.jsonl"))
-            );
+            if wall.elapsed() > Duration::from_secs(30) {
+                return false;
+            }
             while let Some(frame) = writer.take_session_event() {
                 attested |= frame["kind"] == "session" && frame["data"]["state"] == "attested";
                 if !sent && frame["kind"] == "session" {
@@ -173,6 +172,15 @@ async fn stalled(provider: Provider) {
             if !advanced && root.path().join("native-interrupted").exists() {
                 // Freeze only after native startup and interrupt delivery. This keeps
                 // filesystem and subprocess startup independent of the control clock.
+                if provider == Provider::Codex {
+                    let lock = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(root.path().join(".fake-observations/lock"))
+                        .unwrap();
+                    lock.lock().unwrap();
+                    *publication_lock.lock().unwrap() = Some(lock);
+                }
                 assert_eq!(CONTROL_TIMEOUT, Duration::from_secs(30));
                 tokio::time::pause();
                 let frozen = Instant::now();
@@ -188,12 +196,45 @@ async fn stalled(provider: Provider) {
                     terminal["session"]["error"]["code"], "provider_error",
                     "{terminal}"
                 );
-                break;
+                return true;
             }
             tokio::task::yield_now().await;
         }
     };
-    tokio::join!(driver, caller);
+    let observer = async {
+        let entering = std::time::Instant::now();
+        let entered = loop {
+            if cleanup_scope
+                .gate
+                .arrived
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                break true;
+            }
+            if entering.elapsed() >= Duration::from_secs(30) {
+                break false;
+            }
+            tokio::task::yield_now().await;
+        };
+        // Codex publication is blocked through the entire 250 ms settlement grace.
+        drop(publication_lock.lock().unwrap().take());
+        let records = if entered {
+            eof_records(root.path()).await
+        } else {
+            None
+        };
+        cleanup_scope.gate.release.notify_one();
+        records
+    };
+    let (_, caller_finished, records) = tokio::join!(driver, caller, observer);
+    assert!(caller_finished, "native fixture stalled: {observed:?}");
+    assert!(
+        !cleanup_scope
+            .gate
+            .expired
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    let records = records.expect("native fixture did not acknowledge EOF");
     for (command, outcome) in [("send", "accepted"), ("interrupt", "rejected")] {
         let receipts: Vec<_> = observed
             .iter()
@@ -211,16 +252,6 @@ async fn stalled(provider: Provider) {
         .collect();
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0]["data"]["outcome"], "failed");
-    assert!(root.path().join("native-eof").exists());
-    let records = fs::read_to_string(root.path().join("observations.jsonl")).unwrap();
-    let records: Vec<Value> = records
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert!(
-        records.iter().any(|r| r["completed"] == true),
-        "{records:?}"
-    );
     let interrupts: Vec<_> = records
         .iter()
         .filter(|r| {
@@ -239,4 +270,77 @@ async fn claude_native_stalled_interruption_uses_virtual_time() {
 #[tokio::test]
 async fn codex_native_stalled_interruption_uses_virtual_time() {
     stalled(Provider::Codex).await;
+}
+
+/// Wait for native stdin EOF evidence, independent of later script completion.
+async fn eof_records(root: &Path) -> Option<Vec<Value>> {
+    let started = Instant::now();
+    // Cleanup may kill the fake after its reader records EOF but before the
+    // script resumes or completes. Only the reader's observation is required.
+    let records = loop {
+        let source = fs::read_to_string(root.join("observations.jsonl")).unwrap();
+        // Observer publishes whole snapshots atomically, even if cleanup kills a writer.
+        let records: Vec<Value> = source
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if records.iter().any(|record| record["stdin_eof"] == true) {
+            break records;
+        }
+        if started.elapsed() >= crate::process::test_cleanup::BOUND {
+            return None;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert!(records.iter().any(|record| record["stdin_eof"] == true));
+    Some(records)
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_eof_assertion_waits_for_acknowledgement() {
+    let root = TemporaryDirectory::for_test();
+    let observations = root.path().join("observations.jsonl");
+    fs::write(&observations, b"").unwrap();
+    let setup_started = Instant::now();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert!(setup_started.elapsed() > Duration::from_secs(10));
+    let reader = eof_records(root.path());
+    let fake = async {
+        // Evidence can arrive after setup consumed an entire wait budget.
+        tokio::task::yield_now().await;
+        // Model termination after the reader observed EOF: no marker or completion.
+        fs::write(&observations, b"{\"stdin_eof\":true}\n").unwrap();
+    };
+    let (records, ()) = tokio::join!(reader, fake);
+    assert!(records.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_eof_wait_still_requires_evidence_within_its_own_bound() {
+    let root = TemporaryDirectory::for_test();
+    fs::write(root.path().join("observations.jsonl"), b"").unwrap();
+    let reader = eof_records(root.path());
+    let expire = async {
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(11)).await;
+    };
+    let (records, ()) = tokio::join!(reader, expire);
+    assert!(records.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_cleanup_gate_expires_without_eof() {
+    let root = TemporaryDirectory::for_test();
+    let scope = crate::process::test_cleanup::Scope::new(root.path());
+    let cleanup = async {
+        scope.gate.wait().await;
+        fs::write(root.path().join("cleanup-released"), b"").unwrap();
+    };
+    let expire = async {
+        scope.gate.entered.notified().await;
+        tokio::time::advance(crate::process::test_cleanup::BOUND + Duration::from_secs(1)).await;
+    };
+    tokio::join!(cleanup, expire);
+    assert!(scope.gate.expired.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(root.path().join("cleanup-released").exists());
 }

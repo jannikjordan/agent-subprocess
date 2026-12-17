@@ -16,6 +16,25 @@ pub(crate) use table::{
     POLICY_UNAVAILABLE, POLICY_VALUES, RECEIPT_BYTES, RECEIPT_FRAMES, TITLE_PERMITS,
 };
 
+/// Use the same generated disabled-cell text for discovery and request failures.
+pub(crate) fn policy_unavailable(
+    operation: &str,
+    provider: &str,
+    os: &str,
+    mode: &str,
+    retention: &str,
+    policy: &str,
+) -> &'static str {
+    table::POLICY_DISABLED
+        .iter()
+        .find_map(|&(op, p, platform, m, keep, choice, message)| {
+            ((op, p, platform, m, keep, choice)
+                == (operation, provider, os, mode, retention, policy))
+                .then_some(message)
+        })
+        .unwrap_or(POLICY_UNAVAILABLE)
+}
+
 /// (feature, provider, os, permissions, retention) of one verified route.
 pub(crate) type Route = (
     &'static str,
@@ -649,5 +668,75 @@ mod tests {
             .map(Retention::name)
         );
         assert!(table::RULES.last().is_some_and(|rule| rule.fallback));
+    }
+}
+
+#[cfg(test)]
+mod policy_disabled_tests {
+    #[test]
+    fn disabled_policy_wording_matches_each_provider_and_os_cell() {
+        for (provider, label, reason) in [
+            ("codex", "Codex", "missing native patch-locality proof"),
+            (
+                "claude",
+                "Claude",
+                "file-tool scope qualification incomplete",
+            ),
+        ] {
+            for (os, os_label) in [
+                ("darwin", "macOS"),
+                ("linux", "Linux"),
+                ("win32", "Windows"),
+            ] {
+                if provider == "codex" {
+                    let expected = format!(
+                        "auto_approve is unavailable for configured {label} runs on {os_label}: {reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy=\"auto_deny\" on a qualified worker."
+                    );
+                    assert_eq!(
+                        super::policy_unavailable(
+                            "run",
+                            provider,
+                            os,
+                            "ask",
+                            "ephemeral",
+                            "auto_approve"
+                        ),
+                        expected
+                    );
+                    if os == crate::platform::current().unwrap().name() {
+                        let failure = crate::session::approval::check_policy(
+                            Some(&serde_json::json!("auto_approve")),
+                            "run",
+                            provider,
+                            "ask",
+                            "ephemeral",
+                        )
+                        .unwrap_err();
+                        assert_eq!(failure.code, "unsupported_setting");
+                        assert_eq!(failure.message, expected);
+                    }
+                } else {
+                    assert!(super::POLICY_EVIDENCE.contains(&(
+                        "run",
+                        provider,
+                        os,
+                        "ask",
+                        "ephemeral",
+                        "auto_approve"
+                    )));
+                }
+                assert_eq!(
+                    super::policy_unavailable(
+                        "interactive",
+                        provider,
+                        os,
+                        "ask",
+                        "ephemeral",
+                        "auto_approve"
+                    ),
+                    super::POLICY_UNAVAILABLE
+                );
+            }
+        }
     }
 }

@@ -7,6 +7,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _scenarios import ScopedCoreTestMixin
+
 from agent_subprocess import Prompt, RunRequest, RunSettingError
 from agent_subprocess import _client, _protocol_tables as tables, _run_rules
 from agent_subprocess._session_events import SessionError
@@ -90,35 +92,40 @@ class ConfiguredPolicyTest(unittest.TestCase):
                          {(p, o, c) for p in ('claude', 'codex') for o in ('darwin', 'linux', 'win32')
                           for c in ('auto_approve', 'auto_deny')})
         for row in rows:
-            enabled = row['policy'] == 'auto_deny'
+            enabled = row['policy'] == 'auto_deny' or row['provider'] == 'claude'
             self.assertEqual((row['status'], row['enabled']), ('PASS', True) if enabled else ('PROVISIONAL', False))
             if row['policy'] == 'auto_approve':
-                self.assertIn('#173' if row['provider'] == 'codex' else '#174', row['receipt'])
+                self.assertIn('#173' if row['provider'] == 'codex' else 'live AA-C', row['receipt'])
         for row in (*data['configured_routes'], *rows):
             row.update(status='PROVISIONAL', enabled=False)
+            if row.get('policy') == 'auto_approve' and row['provider'] == 'claude':
+                row['qualified_reason'] = 'file-tool scope qualification incomplete'
+        disabled = next(row for row in rows if row['provider'] == 'codex' and row['policy'] == 'auto_approve')
+        manual = next(row for row in data['configured_routes'] if row['provider'] == 'codex' and row['os'] == disabled['os'])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'evidence.json'
             with patch.object(generator, 'RUN_EVIDENCE', path):
                 path.write_text(json.dumps(data))
                 self.assertFalse(generator.policy_evidence())
-                rows[0]['enabled'] = True
+                disabled['enabled'] = True
+                disabled.pop('qualified_reason')
                 path.write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
                     generator.policy_evidence()
-                rows[0]['status'] = 'PASS'
+                disabled['status'] = 'PASS'
                 path.write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
                     generator.policy_evidence()
-                data['configured_routes'][0].update(enabled=True, status='PASS')
+                manual.update(enabled=True, status='PASS')
                 path.write_text(json.dumps(data))
-                self.assertEqual(generator.policy_evidence(), (('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_approve'),))
-                rows.append(dict(rows[0]))
+                self.assertEqual(generator.policy_evidence(), (('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_approve'),))
+                rows.append(dict(disabled))
                 path.write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
                     generator.policy_evidence()
 
 
-class ConfiguredPolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
+class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     def session(self, provider, choice, credited):
         evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
         policy = (('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', choice),)
@@ -167,6 +174,8 @@ class ConfiguredPolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                         refusal = data['decisions'][-1]
                         if variant == 'excluded':
                             data['action']['network'] = {}
+                            # The core removes positive choices before SDK dispatch.
+                            data['decisions'] = [refusal]
                         elif variant == 'refusal_only':
                             data['decisions'] = [refusal]
                         elif variant == 'accept_only':
@@ -189,7 +198,7 @@ class ConfiguredPolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
         from agent_subprocess import Client, _core
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
-                with workspace_directory() as directory:
+                async with self.case_directory() as directory:
                     root = Path(directory).resolve()
                     binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [

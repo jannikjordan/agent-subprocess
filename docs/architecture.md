@@ -1,14 +1,8 @@
 # Multi-language architecture plan
 
-Version 0.6.0 adds validated final objects, Codex task reports and explicit
-Claude answer deltas to the Rust core and Python SDK on verified routes.
-Claude task reports remain refused on every route, and clean Codex runs
-provide snapshots. Version 0.7.0 adds configured ephemeral runs, native deltas
-and auto-deny for both providers on macOS, Linux and Windows, operation-aware discovery
-and negotiated event credit. Auto-approve remains disabled (#173, #174);
-configured Codex needs an already trusted workspace (#175).
-The [provider guide](providers.md) records the route
-limits and live Linux and Windows evidence. The
+Version 0.8.0 adds bounded Claude file-tool approval to configured ephemeral
+runs on macOS, Linux and Windows. The [provider guide](providers.md) records
+the limits for configured runs, clean runs and interactive sessions. The
 [delivery order](#delivery-order) puts C# before Node.js.
 The [vision](../VISION.md) states the goals.
 
@@ -400,7 +394,8 @@ The Python package lives in `sdks/python/src/agent_subprocess`.
   runner: `unittest` for Python. The planned runners are `node:test` and
   xUnit.
 - CI runs the core and the Python SDK on macOS 26 (Apple Silicon), Windows
-  and Linux with Python 3.11. A later SDK adds its own runtime versions.
+  and Linux with Python 3.11 and 3.15.
+  Build and publish jobs use 3.11. A later SDK adds its own runtime versions.
   Offline coverage on an OS is reported separately from live provider evidence.
 - Live checks stay opt-in on an authorized host and record the installed CLI
   versions. Claude Code text deltas and snapshots stay in parity coverage.
@@ -440,14 +435,15 @@ Each phase is one or more PRs into `dev` with independent review.
 8. **Linux and Windows verification.** Live workflow checks are recorded
    alongside macOS results in the [provider guide](providers.md). Evidence
    applies only to the tested routes.
-9. **Python workflow features (0.6.0 and 0.7.0).** Final JSON Schema output, opt-in
+9. **Python workflow features (0.6.0).** Final JSON Schema output, opt-in
    Codex task reports and explicit Claude answer deltas on verified routes.
    Claude task reports remain refused on every route (#142). Clean Codex
-   deltas remain deferred. Version 0.7.0 enables configured ordinary runs,
-   native deltas and auto-deny for both providers on macOS, Linux and Windows. Auto-approve
-   remains disabled (#173, #174). Configured Codex needs an already trusted
-   workspace (#175). Native Claude Code terminal
-   handoff passed in both directions with a pre-trusted workspace:
+   runs provide snapshots. Version 0.7.0 added configured ephemeral runs,
+   native deltas and `auto_deny` for both providers on macOS, Linux and Windows.
+   Version 0.8.0 adds configured Claude `auto_approve` for eligible workspace
+   file tools on those OSes. Codex auto-approve remains disabled.
+   Native Claude Code terminal handoff passed in both directions with a
+   pre-trusted workspace.
    [evidence](verification.md#claude-code-terminal-handoff).
 10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a
     session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,

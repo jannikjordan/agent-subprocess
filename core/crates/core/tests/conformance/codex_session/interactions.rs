@@ -1567,17 +1567,12 @@ fn policy_native_scope_has_no_grants_or_effects() {
                 }
                 _ => {}
             }
-            let decision = if scope == "single" && policy == "auto_approve" {
-                "accept"
-            } else if scope == "cancel" {
+            let decision = if scope == "cancel" {
                 "cancel"
             } else {
                 "decline"
             };
             before.extend([native, response(json!(0), json!({"decision":decision}))]);
-            if decision == "accept" {
-                before.push(json!({"touch":"effect"}));
-            }
             before.push(json!({"touch":"native-settled"}));
             if scope == "cancel" {
                 before.push(expect(json!({"id":8,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}})));
@@ -1586,11 +1581,7 @@ fn policy_native_scope_has_no_grants_or_effects() {
             before.push(completed());
             let mut core = policy_turn(&work, policy, before);
             let card = event(&core, "approval_request");
-            policy_assertions::choice(
-                &card,
-                "accept",
-                scope == "single" && policy == "auto_approve",
-            );
+            policy_assertions::choice(&card, "accept", false);
             reply(&mut core, &card, "decision", decision, None);
             let mut settled = Settlement::default();
             read_until(&core, |frame| {
@@ -1600,7 +1591,7 @@ fn policy_native_scope_has_no_grants_or_effects() {
             settled.assert_once();
             work.wait("native-settled");
             close(core);
-            assert_eq!(work.root.path.join("effect").exists(), decision == "accept");
+            assert!(!work.root.path.join("effect").exists());
             policy_assertions::native_reply(
                 &work.records(),
                 |x| x["id"] == 0 && x.get("result").is_some(),
@@ -1646,20 +1637,10 @@ fn policy_changed_patch_retires_queued_reply_without_effect() {
                 .as_array()
                 .unwrap()
                 .contains(&json!("accept")),
-            policy == "auto_approve",
+            false,
             "{card}"
         );
-        reply(
-            &mut core,
-            &card,
-            "queued",
-            if policy == "auto_approve" {
-                "accept"
-            } else {
-                "decline"
-            },
-            None,
-        );
+        reply(&mut core, &card, "queued", "decline", None);
         work.wait("exited");
         work.touch("change-patch");
         withdrawn_while_queued(&core, &card);

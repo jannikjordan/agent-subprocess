@@ -3,17 +3,16 @@
 The library implements configured runs for Claude and Codex through the same
 `Client.start()` and `Client.run()` entry points as clean runs. Live-qualified
 ordinary runs, native deltas and `auto_deny` are enabled for Claude and Codex on
-macOS, Linux and Windows. A wire feature advertises implemented vocabulary,
-not permission
-to launch an unqualified route. Check the returned provider's
+macOS, Linux and Windows. Route eligibility is checked separately from wire
+feature negotiation. Check the returned provider's
 `feature_status(operation="run", permissions="user_cli")` before offering it.
 
 The enabled cells cover ordinary ephemeral configured runs, native answer deltas
-and `auto_deny`:
+and `auto_deny`; Claude also enables bounded `auto_approve`:
 
 | Provider | macOS (`darwin`) | Linux | Windows (`win32`) | `auto_approve` |
 | --- | --- | --- | --- | --- |
-| Claude | Enabled | Enabled | Enabled | Disabled ([#174](https://github.com/jannikjordan/agent-subprocess/issues/174)) |
+| Claude | Enabled | Enabled | Enabled | Enabled: bounded file tools |
 | Codex | Enabled | Enabled | Enabled | Disabled ([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)) |
 
 Request `permissions="user_cli"`, `workspace_trusted=True` and
@@ -28,14 +27,13 @@ retries are bounded by cancellation and the run deadline.
 Ordinary snapshots and explicit native answer deltas have independent
 qualification. Set `answer_deltas=True` only when the configured delta cell for
 that provider and OS is verified. Persistent runs, resume, output schemas and
-reports are refused before provider launch. Only the separately qualified
-`auto_deny` policy is enabled on macOS, Linux and Windows. No request is replayed
-using a weaker profile or a different provider.
+reports are refused before provider launch. Each automatic approval policy
+requires its own qualification in addition to the ordinary run route.
+An unsupported selection fails under the requested profile and provider.
 
 Codex configured runs require a workspace the CLI already trusts.
-`workspace_trusted=True` acknowledges the workspace in the application; it does
-not establish native CLI trust. The library writes no trust entry. Review trust
-in Codex before starting the run. [Issue #175](https://github.com/jannikjordan/agent-subprocess/issues/175).
+`workspace_trusted=True` records application consent. Establish native trust
+in Codex before starting the run. [Issue #175](https://github.com/jannikjordan/agent-subprocess/issues/175)
 
 ## Manual approvals
 
@@ -202,14 +200,55 @@ Policy qualification is separate from the manual route. Both providers enable
 `auto_deny` on macOS, Linux and Windows. The tested CLIs were Claude Code 2.1.348
 and codex-cli 0.178.0 on 2026-12-16. `protocol/run-evidence.json` is the qualification source.
 
-`auto_approve` ships disabled on every OS for both providers:
+Claude `auto_approve` is enabled on macOS, Linux and Windows, qualified with
+Claude Code 2.1.351 and Haiku on 2026-12-17. It offers one-use approval only for
+`Read`, `Write` and `Edit` with closed documented inputs and absolute native
+paths to regular files inside the canonical workspace. `Write` may create a
+file only in an existing workspace directory. Relative paths, symlink targets,
+nonregular or protected targets, and multiply linked modification targets are
+refused. Windows namespaces, alternate data streams, reserved device names,
+trailing-dot/space aliases and other unqualified path forms are refused.
 
-- Codex: observed, never granted. Patch requests carry no environment
-  ([source](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server/src/bespoke_event_handling.rs#L654-L669));
-  the shell trigger is unconfirmed. [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173).
-- Claude approval requests carry no network marker. Network tools were granted
-  during qualification, so the promised network refusal was not established.
-  [Issue #174](https://github.com/jannikjordan/agent-subprocess/issues/174).
+Claude `auto_approve` requires the 0.8.0 core. Update the Python SDK and any
+separately installed core together. With the 0.8.0 SDK and the 0.7.0 core,
+discovery can report the policy as available. The request passes SDK preflight,
+then the core refuses it. `Client.run()` and `Session.wait()` return
+a `RunResult` with `status == "failed"` and `error.code == "unsupported_setting"`.
+
+Every other forwarded tool, including Bash, WebFetch, NotebookEdit and MCP,
+is refused, as are questions, plan exits and unknown request or input fields.
+Known outer metadata is ignored; any blocked path must resolve to the input's
+target. The reply contains the retained original input and grants one use;
+it never adds permission rules or forwards permission suggestions.
+
+The caller must keep the workspace trusted and stable. File type, identity,
+link-count and protected-source checks refuse static exclusions even when the
+workspace does not change. Identity rechecks followed by the CLI reopening a
+file are non-atomic observations, so they provide no isolation against concurrent
+filesystem changes. Tools the user's own setup already allows run without an
+approval card and never reach this policy. Inherited hooks and plugins also
+remain outside this approval boundary.
+
+Codex `auto_approve` remains disabled on macOS, Linux and Windows because of
+missing native patch-locality proof. Installed 0.178.0 schemas omit environment
+identity on patch approvals; continuous locality is not established. Native
+request capture (X1) and the original shell-frame explanation (X2) require a
+signed-in live run. [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173)
+remains open.
+
+For Codex, omit `approval_policy` and handle approvals with `events()` and
+`reply()`, or select `approval_policy="auto_deny"` on a qualified worker. No
+switch or CLI version is established as enabling automatic approval. Discovery
+and preflight report the cell's qualification reason ("missing native
+patch-locality proof") in the shared disabled-cell wording of the
+[session contract](session-contract.md); it describes the missing
+qualification, not an enabled route.
+See [the refusal evidence and remaining gaps](verification.md#codex-auto-approve-disabled-outcome).
+
+The core owns automatic action eligibility and retains native evidence through
+submission. Missing execution or file-effect proof removes positive choices.
+The Python dispatcher selects only core-qualified one-use choices or an offered
+refusal. Claude file-tool qualification uses this shared contract.
 
 Setting a policy does not bypass workspace consent, the ephemeral-only route,
 or refusals for schemas, reports and unqualified delta routes.
@@ -224,8 +263,9 @@ request = RunRequest(
 )
 ```
 
-This example is accepted on qualified macOS, Linux and Windows workers. A disabled
-policy cell raises `RunSettingError` (`unsupported_setting`) before transport allocation.
+This example is accepted on qualified macOS, Linux and Windows workers. When the
+SDK rejects a policy cell at preflight, it raises `RunSettingError`
+(`unsupported_setting`) before allocating the transport.
 The refusal says to omit `approval_policy` and handle approvals with `events()`
 and `reply()`. The manual route still needs its own qualification. A worker
 missing the `approval_policy` hello bit returns `core_error` with the remedy
@@ -234,11 +274,11 @@ credit support cannot substitute for the policy bit. Omitting the policy keeps
 manual runs independent of that bit.
 
 Automatic decisions use the same evaluator and native scope checks as chat.
-Auto-approve can execute arbitrary code and remains disabled for the qualification
-failures above. Its intended automatic scope covers complete one-use local actions
-with an offered refusal; the Claude network boundary has not been established.
-Auto-deny
-chooses an offered refusal. An accept-only request receives native denial or
+Claude auto-approve covers the bounded file-tool scope above, with an offered
+refusal for every eligible request. Codex auto-approve remains disabled pending
+locality proof. The policy controls forwarded requests; native allow rules can
+permit other actions without a card.
+Auto-deny chooses an offered refusal. An accept-only request receives native denial or
 bounded interruption, never an automatic grant. Elevated modes remain rejected
 for configured runs.
 

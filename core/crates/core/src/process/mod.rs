@@ -22,6 +22,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
+#[cfg(test)]
+pub(crate) mod test_cleanup;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -45,6 +48,9 @@ pub const MAX_RECORD: usize = 1_048_576;
 const STDERR_SAMPLE: usize = 65_536;
 /// Cleanup grace and the reader idle window between polite and forced stops.
 pub const GRACE: Duration = Duration::from_millis(250);
+/// Allow scheduling delay after an answer without spending the full session close
+/// grace. EOF, zero exit and descendant settlement must still finish in this bound.
+pub(crate) const ONE_TURN_CLOSE: Duration = Duration::from_secs(2);
 /// After this long without confirmation, cleanup retries less often.
 const BACKOFF_AFTER: Duration = Duration::from_secs(2);
 const SLOW_POLL: Duration = Duration::from_millis(100);
@@ -493,6 +499,8 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    #[cfg(test)]
+    let cleanup_gate = test_cleanup::get(&spec.cwd);
     let mut child = start_child(spec, stop, startup).await?;
     let input = child.stdin.take().expect("the spawner supplies stdin");
     let output = child.stdout.take().expect("the spawner supplies stdout");
@@ -528,6 +536,11 @@ where
     .await;
     let _ = ONE_TURN_SETTLED.try_with(|exit| exit.set(settled));
 
+    // Native EOF tests must observe publication before destructive cleanup can kill its writer.
+    #[cfg(test)]
+    if let Some(gate) = cleanup_gate {
+        gate.wait().await;
+    }
     cleanup(&mut child).await;
     let sample = match timeout(GRACE, &mut drain).await {
         Ok(result) => result.unwrap_or_default(),
@@ -561,7 +574,7 @@ where
         stop,
         deadline,
         |input, output| async move { before_stop(exchange(input, output), stop, deadline).await? },
-        |_| Some(deadline.min(Instant::now() + GRACE)),
+        |_| Some(deadline.min(Instant::now() + ONE_TURN_CLOSE)),
         |error, _| error,
     );
     let (value, verdict) = one_turn_exit(stop, session).await?;
@@ -1454,6 +1467,31 @@ mod tests {
                 tokio::time::advance(close_deadline - Instant::now() + POLL).await;
             }
             assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(settles));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_turn_exit_wait_is_bounded_and_respects_an_earlier_deadline() {
+        use super::{GRACE, ONE_TURN_CLOSE, wait_for_session_exit};
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+
+        for budget in [GRACE / 2, ONE_TURN_CLOSE] {
+            let (_signal, stop) = stop_channel();
+            let start = Instant::now();
+            let waiting = wait_for_session_exit(&stop, Some(start + budget), |_| {
+                std::future::pending::<bool>()
+            });
+            tokio::pin!(waiting);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            tokio::time::advance(budget - Duration::from_millis(1)).await;
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert_eq!(waiting.as_mut().poll(&mut cx), Poll::Ready(false));
+            assert_eq!(Instant::now() - start, budget);
         }
     }
 

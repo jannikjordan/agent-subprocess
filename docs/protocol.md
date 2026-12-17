@@ -211,7 +211,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.7.0","features":["run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","approval_policy"]}
+{"type":"hello","protocol":1,"core_version":"0.8.0","features":["run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","approval_policy"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -386,6 +386,11 @@ override the core runs discovery on its own trusted environment.
   `window_minutes` range up to 18446744073709551615. A reader rejects a
   larger value, and the schemas carry the same maximum. JSON numbers that
   equal an integer, such as `1.0`, are accepted for these fields.
+- Decoded core numbers must have a stored decimal exponent of at least
+  -1999999999999999997 and an adjusted exponent of at most
+  999999999999999999 (stored exponent plus significant digit count minus
+  one). These bounds apply before removing trailing zeros, including to
+  zero, independently of the Python decimal backend or caller context.
 - If stdin closes before the operation message arrives, the core starts
   nothing and exits without `finished`.
 
@@ -552,7 +557,7 @@ A peer advertising `interactive_event_credit` also supports the optional
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.7.0","features":["run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","approval_policy"]}
+{"type":"hello","protocol":1,"core_version":"0.8.0","features":["run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","approval_policy"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -1008,7 +1013,7 @@ rejected `command_result`.
 | `permission_denied` | The host denied access, the workspace has project Codex configuration, or the provider exposed or used a tool outside the profile. |
 | `auth_required` | The CLI is not signed in. |
 | `subscription_required` | The account is not a supported subscription. |
-| `auth_check_failed` | The CLI returned an unreadable account status. |
+| `auth_check_failed` | The CLI returned an unreadable account status, or the Codex home is missing (check `CODEX_HOME` and run `codex login`). |
 | `quota_exceeded` | The provider reported a usage or rate limit. |
 | `provider_error` | The provider reported a failure, or the host could not run or contain the CLI. |
 | `protocol_error` | The provider CLI broke its output contract, including record and answer caps. |
@@ -1479,14 +1484,11 @@ omit an unset policy and require this bit before sending an explicit policy in
 either operation. A missing bit gives `core_error` without a request write.
 The bit grants no route eligibility. Qualified policy evidence is keyed by
 operation, provider, OS, mode, retention and policy value in
-`protocol/run-evidence.json`; configured `auto_deny` is enabled for both providers
-on macOS, Linux and Windows. All auto-approve and interactive
-policy cells remain disabled. See [policy qualification](configured-runs.md#optional-approval-policies).
-
-Configured one-turn runs for Claude and Codex implement the public wire and manual
-approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Auto-approve remains disabled for both providers. See
-[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
+`protocol/run-evidence.json`. Both providers support configured `auto_deny`
+on macOS, Linux and Windows. On those systems, Claude also supports configured
+`auto_approve` for eligible workspace `Read`, `Write` and `Edit` requests.
+Codex configured auto-approve and interactive policies remain disabled.
+[Policy qualification](configured-runs.md#optional-approval-policies)
 
 ## Negotiated interactive event credit
 

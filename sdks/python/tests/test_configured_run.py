@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from _binaries import fake_core
-from _scenarios import install_sidecar, workspace_directory
+from _scenarios import ScopedCoreTestMixin, install_sidecar
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
 from agent_subprocess import _client, _core, _protocol_tables, _run_rules
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
@@ -43,7 +43,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
                 for provider in ('claude', 'codex'):
                     for settings in ({}, dict(answer_deltas=True), dict(approval_policy='auto_deny'), dict(approval_policy='auto_approve')):
                         request = self.request(provider, **settings)
-                        enabled = settings.get('approval_policy') != 'auto_approve'
+                        enabled = provider == 'claude' or settings.get('approval_policy') != 'auto_approve'
                         if enabled:
                             _run_rules.preflight(request)
                         else:
@@ -54,7 +54,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
                                 self.assertIn('answer_deltas=True', error.exception.message)
                                 self.assertIn('unverified', error.exception.message)
                             else:
-                                message = (_protocol_tables.APPROVAL_POLICY['unavailable'] if 'approval_policy' in settings else _run_rules.CONFIGURED_UNAVAILABLE)
+                                message = (_protocol_tables.POLICY_DISABLED[('run', provider, system, 'ask', 'ephemeral', settings['approval_policy'])] if 'approval_policy' in settings else _run_rules.CONFIGURED_UNAVAILABLE)
                                 self.assertEqual(error.exception.message, message)
 
     def test_consent_precedes_evidence_and_excluded_settings(self):
@@ -121,11 +121,11 @@ class ConfiguredSelectionTest(unittest.TestCase):
                     generator.run_mode()
 
 
-class ConfiguredPublicRunTest(unittest.IsolatedAsyncioTestCase):
+class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_workspace_trust_remedy_survives_run_wire(self):
         message = ('Codex user configuration requires an already trusted workspace. '
                    'Review workspace trust in Codex before requesting permissions="user_cli".')
-        with workspace_directory() as directory:
+        async with self.case_directory() as directory:
             root = Path(directory).resolve()
             binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
             install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
@@ -149,54 +149,56 @@ class ConfiguredPublicRunTest(unittest.IsolatedAsyncioTestCase):
 
     async def reply_case(self, credited):
         for provider in ('claude', 'codex'):
-            with self.subTest(provider=provider), workspace_directory() as directory:
-                root = Path(directory).resolve()
-                binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
-                steps = [
-                    {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', *(['interactive_event_credit'] if credited else [])])},
-                    {'read_stdin': {'lines': 1}},
-                    {'emit': control(provider, 1, 'approval_request', request_id='a1', kind='tool', decisions=['allow', 'deny'], preview_complete=True, action={'tool': 'Write', 'input': {}, 'paths': []})},
-                    {'read_stdin': {'lines': 1}},
-                    {'emit': control(provider, 2, 'approval_resolved', request_id='a1', reason='answered', decision='allow')},
-                    {'emit': control(provider, 3, 'command_result', command_id='reply', outcome='accepted', error=None)},
-                    {'emit': dict(type='event', run_id=RUN, provider=provider, sequence=4, kind='answer_snapshot', text='Answer')},
-                    {'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider, status='succeeded', text='Answer', error=None))},
-                ]
-                if credited:
-                    steps[3]['read_stdin']['lines'] = 2
-                    steps.insert(6, {'emit': dict(type='commands_done', session_ref=RUN, provider=provider, last_sequence=3, ordinary_count=1, close_id=None, status='closed', error_code=None)})
-                install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
-                evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
-                ids = iter([RUN, 'reply'])
-                with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence), patch.object(_client.uuid, 'uuid4', side_effect=lambda: SimpleNamespace(hex=next(ids))):
-                    request = RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)
-                    async with Client().start(request) as run:
-                        events = []
-                        async with asyncio.timeout(15):
-                            async for event in run.events():
-                                events.append(event.kind)
-                                if event.kind == 'approval_request':
-                                    receipt = await run.reply(event.request_id, 'allow')
-                                    self.assertEqual(receipt.outcome, 'accepted')
-                            result = await run.wait()
-                        self.assertEqual(result.status, 'succeeded', result.error)
-                        self.assertEqual(events, ['approval_request', 'approval_resolved', 'command_result', 'answer_snapshot', 'finished'])
+            with self.subTest(provider=provider):
+                async with self.case_directory() as directory:
+                    root = Path(directory).resolve()
+                    binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
+                    steps = [
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', *(['interactive_event_credit'] if credited else [])])},
+                        {'read_stdin': {'lines': 1}},
+                        {'emit': control(provider, 1, 'approval_request', request_id='a1', kind='tool', decisions=['allow', 'deny'], preview_complete=True, action={'tool': 'Write', 'input': {}, 'paths': []})},
+                        {'read_stdin': {'lines': 1}},
+                        {'emit': control(provider, 2, 'approval_resolved', request_id='a1', reason='answered', decision='allow')},
+                        {'emit': control(provider, 3, 'command_result', command_id='reply', outcome='accepted', error=None)},
+                        {'emit': dict(type='event', run_id=RUN, provider=provider, sequence=4, kind='answer_snapshot', text='Answer')},
+                        {'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider, status='succeeded', text='Answer', error=None))},
+                    ]
+                    if credited:
+                        steps[3]['read_stdin']['lines'] = 2
+                        steps.insert(6, {'emit': dict(type='commands_done', session_ref=RUN, provider=provider, last_sequence=3, ordinary_count=1, close_id=None, status='closed', error_code=None)})
+                    install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
+                    evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
+                    ids = iter([RUN, 'reply'])
+                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence), patch.object(_client.uuid, 'uuid4', side_effect=lambda: SimpleNamespace(hex=next(ids))):
+                        request = RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)
+                        async with Client().start(request) as run:
+                            events = []
+                            async with asyncio.timeout(15):
+                                async for event in run.events():
+                                    events.append(event.kind)
+                                    if event.kind == 'approval_request':
+                                        receipt = await run.reply(event.request_id, 'allow')
+                                        self.assertEqual(receipt.outcome, 'accepted')
+                                result = await run.wait()
+                            self.assertEqual(result.status, 'succeeded', result.error)
+                            self.assertEqual(events, ['approval_request', 'approval_resolved', 'command_result', 'answer_snapshot', 'finished'])
 
     async def test_missing_run_bit_leaves_core_stdin_untouched(self):
         from _scenarios import read_observations
         for provider in ('claude', 'codex'):
-            with self.subTest(provider=provider), workspace_directory() as directory:
-                root = Path(directory).resolve()
-                binary = root / ('old-core.exe' if os.name == 'nt' else 'old-core')
-                install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
-                    {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['interactive'])},
-                    {'read_stdin': {}},
-                ]}, 'observed.jsonl')
-                evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
-                with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence):
-                    async with Client().start(RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)) as run:
-                        result = await run.wait()
-                        await run._transport.closed()
-                    self.assertEqual(result.error.code, 'core_error')
-                    records = read_observations(root / 'observed.jsonl')
-                    self.assertEqual(b''.join(bytes.fromhex(item['hex']) for item in records if item['event'] == 'read'), b'')
+            with self.subTest(provider=provider):
+                async with self.case_directory() as directory:
+                    root = Path(directory).resolve()
+                    binary = root / ('old-core.exe' if os.name == 'nt' else 'old-core')
+                    install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['interactive'])},
+                        {'read_stdin': {}},
+                    ]}, 'observed.jsonl')
+                    evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
+                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence):
+                        async with Client().start(RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)) as run:
+                            result = await run.wait()
+                            await run._transport.closed()
+                        self.assertEqual(result.error.code, 'core_error')
+                        records = read_observations(root / 'observed.jsonl')
+                        self.assertEqual(b''.join(bytes.fromhex(item['hex']) for item in records if item['event'] == 'read'), b'')

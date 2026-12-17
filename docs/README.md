@@ -16,8 +16,7 @@ your Python SDK and core setup before signing in to a provider.
 | Require native live text | [Answer deltas and current refusals](session-contract.md#answer-deltas) |
 | Look up request fields, events and error codes | [Python session contract](session-contract.md) |
 | Check CLI versions, installation paths or permission modes | [Provider compatibility](providers.md) |
-| Run one turn with the user's own CLI setup | [Configured runs, approvals and support matrix](configured-runs.md) |
-| Understand configured-run screening checks | [Configuration screening](configuration-screening.md) |
+| Run one turn with native CLI settings or choose an approval policy | [Configured runs](configured-runs.md) and [configuration screening](configuration-screening.md) |
 | Test a change or a consuming project | [Verification](verification.md) |
 | Pin a revision, report a bug or prepare a release | [Versions and issues](versioning.md) |
 | Embed Claude Code or Codex as an interactive chat | [Embedding guide](integration.md#embed-an-interactive-chat) and [offline console example](../examples/python/assistant_sidebar/README.md) |
@@ -44,8 +43,3 @@ your Python SDK and core setup before signing in to a provider.
    result before using the answer and keep account data out of logs and issues.
 
 [Project vision](../VISION.md) · [Maintenance instructions](../AGENTS.md)
-
-Configured one-turn runs for Claude and Codex implement the public wire and manual
-approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Auto-approve remains disabled for both providers. See
-[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

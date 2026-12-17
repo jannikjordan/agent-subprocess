@@ -27,17 +27,12 @@ process exists. Catch around `await client.run(...)` or the
 `async with client.start(...)` block.
 The error names the feature, why it is excluded and the settings or build
 that enables it. `ProviderInfo.feature_status(...)` checks static schema,
-report and delta eligibility for a selected permission and session mode without
-a subprocess.
-Use `list_providers(operation="run")` or `operation="interactive"` for
-operation-specific discovery, then pass the same `operation` to `feature_status()`.
+report and delta eligibility for a selected permission and session mode without a subprocess.
 Installation and runtime checks still happen when a run starts.
 `RunRequest.answer_deltas` defaults to `False`. Explicit `True` works for the
 Claude routes with live evidence (macOS `prompt_only` and `workspace_read`,
-Linux and Windows `prompt_only`) and for both providers' configured ephemeral
-`user_cli` runs on macOS, Linux and Windows. Clean Codex supplies snapshots and
-refuses explicit deltas. Default Claude streaming is unchanged.
-[Delta contract](../../docs/session-contract.md#answer-deltas)
+Linux and Windows `prompt_only`) and is unavailable for clean Codex. Default Claude
+streaming is unchanged. [Delta contract](../../docs/session-contract.md#answer-deltas)
 
 See the [structured output](../../docs/session-contract.md#structured-output)
 and [task report](../../docs/session-contract.md#task-reports) contracts for
@@ -50,14 +45,10 @@ Python 3.11 or newer, no Python dependencies. Release wheels cover macOS
 (Apple Silicon), Linux (x64 and arm64), and Windows (x64 and arm64). The
 [MIT license](LICENSE) applies.
 
-Version 0.7.0 enables configured ephemeral one-turn runs for Claude and Codex
-on macOS, Linux and Windows, including native deltas, manual approvals through
-`Session.reply()` and `approval_policy="auto_deny"`. Set
-`permissions="user_cli"` and `workspace_trusted=True` after acknowledging the
-workspace and its native CLI setup. This profile adds no isolation.
-`auto_approve` remains disabled for [Codex (#173)](https://github.com/jannikjordan/agent-subprocess/issues/173)
-and [Claude (#174)](https://github.com/jannikjordan/agent-subprocess/issues/174).
-Codex must [already trust the workspace (#175)](https://github.com/jannikjordan/agent-subprocess/issues/175);
-the library writes no trust entry. Configured persistent runs, resume, schemas
-and task reports remain refused. See [configured runs](../../docs/configured-runs.md)
-for consent, discovery, receipts and refusal remedies.
+Configured ephemeral runs support manual approvals, native answer deltas and
+`auto_deny` for Claude and Codex on macOS, Linux and Windows. Claude also
+supports `auto_approve` for eligible workspace file tools. Codex requires a
+workspace the CLI already trusts and supports manual approvals or `auto_deny`.
+Check eligibility with `list_providers(operation="run")` and
+`ProviderInfo.feature_status(operation="run", permissions="user_cli")`.
+[Configured run requirements](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/configured-runs.md)

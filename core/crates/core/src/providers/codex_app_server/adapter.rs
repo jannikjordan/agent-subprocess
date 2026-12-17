@@ -1268,6 +1268,7 @@ impl<'a> Connection<'a> {
         let preview = kind.preview(&params, turn.patches.get(item), self.command_scope_visible);
         let item = item.to_owned();
         let mut request = approval::Request {
+            evidence: None,
             key: approval::Key {
                 instance: 0,
                 generation: self.generation,
@@ -1278,6 +1279,9 @@ impl<'a> Connection<'a> {
             preview,
             credit: None,
         };
+        request.evidence = (!approval::over_preview_cap(&params)).then(|| {
+            approval::Evidence::decode("codex", &request.key, params.clone(), &request.preview)
+        });
         request.normalize()?;
         self.events.retain_live(self.generation, &mut self.pending);
         self.pending.insert(key, Pending { id, item, kind });
@@ -1489,7 +1493,7 @@ fn turn_id(value: &Value) -> Result<&str> {
 /// Configured runs settle within the one-turn close budget, so the exit and
 /// settlement verdict lands before the session's own drain deadline.
 fn one_turn_close(events: &ProviderEvents) -> Instant {
-    let budget = Instant::now() + process::GRACE;
+    let budget = Instant::now() + process::ONE_TURN_CLOSE;
     events
         .graceful_close_deadline()
         .map_or(budget, |until| until.min(budget))

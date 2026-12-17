@@ -92,11 +92,10 @@ The caller validates workspace paths, decides which users can start jobs and
 filters what they can see. Treat user input and model output as data at that
 boundary.
 
-Interactive sessions use a second access profile, `user_cli`,
-for interactive sessions and qualified configured one-turn runs. The CLI loads the user's own configuration, as it
-does when run in that folder: settings, instruction files, skills, hooks, MCP
-servers and plugins. It acts with the permissions of the chosen approval mode
-and sends the app any manual approval requests from the CLI. This profile
+Interactive sessions and qualified configured one-turn runs use the `user_cli`
+access profile. The CLI loads the user's settings, instruction files, skills,
+hooks, MCP servers and plugins. It acts with the permissions of the chosen
+approval mode and forwards manual approval requests to the app. This profile
 adds no sandbox. It differs from a terminal start in
 documented ways: the app, not a trust dialog, acknowledges workspace trust;
 telemetry is off; and the CLI gets only an allowlisted environment plus the
@@ -130,17 +129,16 @@ belong to the consuming orchestrator.
 3. **Assistant and workflow features.** Version 0.5.0 added explicit resume
    and interactive sessions to the core and Python SDK. Version 0.5.1 added
    the elevated modes and ephemeral chat. Provider support for interactive
-   sessions is on only when its checks pass. Version 0.6.0 adds final JSON
+   sessions is on only when its checks pass. Version 0.6.0 added final JSON
    Schema output, opt-in Codex task reports and explicit Claude answer deltas
    on [verified routes](docs/providers.md#structured-output). Claude task
    reports do not work and remain refused on every route (#142). Clean Codex
-   deltas remain deferred. Version 0.7.0 adds configured ordinary runs, native
-   deltas, operation-aware discovery and approval policies. Configured runs
-   and auto-deny are enabled for both providers on macOS, Linux and Windows;
-   auto-approve remains disabled for Codex (#173) and Claude (#174).
-   Configured Codex needs an already trusted workspace (#175); the library
-   records no trust entry. Persistent Claude terminal
-   handoff passed in both directions with a pre-trusted workspace:
+   deltas remain deferred. Version 0.7.0 added configured ephemeral runs,
+   native deltas and `auto_deny` for both providers on macOS, Linux and Windows.
+   Version 0.8.0 adds configured Claude `auto_approve` for eligible workspace
+   file tools on those platforms. Codex auto-approve remains disabled.
+   Persistent Claude terminal handoff passed in both directions with a
+   pre-trusted workspace.
    [evidence](docs/verification.md#claude-code-terminal-handoff).
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.

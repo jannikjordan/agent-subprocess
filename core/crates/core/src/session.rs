@@ -164,25 +164,37 @@ impl OpenSession {
         {
             return Err(invalid());
         }
+        let policy_operation = if one_turn::active() {
+            "run"
+        } else {
+            "interactive"
+        };
+        let policy_retention = if resume.is_some() {
+            "resume"
+        } else if ephemeral {
+            "ephemeral"
+        } else {
+            "persistent"
+        };
         let approval_policy = approval::check_policy(
             frame.get("approval_policy"),
-            if one_turn::active() {
-                "run"
-            } else {
-                "interactive"
-            },
+            policy_operation,
             provider.name(),
             mode,
-            if resume.is_some() {
-                "resume"
-            } else if ephemeral {
-                "ephemeral"
-            } else {
-                "persistent"
-            },
+            policy_retention,
         )
         .or_else(|failure| {
-            if failure.message == crate::run_rules::POLICY_UNAVAILABLE
+            if failure.message
+                == crate::run_rules::policy_unavailable(
+                    policy_operation,
+                    provider.name(),
+                    crate::platform::current()
+                        .map(|os| os.name())
+                        .unwrap_or("unknown"),
+                    mode,
+                    policy_retention,
+                    frame["approval_policy"].as_str().unwrap_or(""),
+                )
                 && (approval::policy_fixture(&frame) || one_turn::fixture_enabled())
             {
                 Ok(frame["approval_policy"].as_str().map(str::to_owned))
@@ -392,10 +404,15 @@ pub(crate) struct ProviderEvents {
 impl ProviderEvents {
     #[cfg(test)]
     pub(crate) fn for_test() -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {
+        Self::for_test_with_store(Store::new(Provider::Claude, None))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_store(store: Store) -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
         let provider = Self {
             test_hold: None,
-            claim: Arc::new(WriterClaim::new(Store::new(Provider::Claude, None), None)),
+            claim: Arc::new(WriterClaim::new(store, None)),
             events,
             gate: Arc::new(Mutex::new(ProviderState::default())),
             approvals: Arc::new(Semaphore::new(4)),
@@ -442,7 +459,7 @@ impl ProviderEvents {
                         })?,
                 );
                 state.next_instance += 1;
-                request.key.instance = state.next_instance;
+                request.bind_instance(state.next_instance);
                 state
                     .live
                     .retain(|live| !live.key.same_native(&request.key));
@@ -2344,7 +2361,7 @@ impl<'a> Session<'a> {
                 .approval_policy
                 .as_deref()
                 .is_some_and(|policy| {
-                    approval::policy_decision(policy, &self.approvals[index].request.preview)
+                    approval::policy_decision(policy, &self.approvals[index].request)
                         != Some(reply.decision.as_str())
                 })
             {
@@ -2857,7 +2874,9 @@ mod tests {
                     |mut session, mut controls, provider, mut events, _| {
                         runtime().block_on(async {
                         let (_, close) = watch::channel(None);
-                        provider.send(ProviderEvent::Approval(request("native"))).await.unwrap();
+                        let mut native = request("native");
+                        approval::qualify_test(&mut native);
+                        provider.send(ProviderEvent::Approval(native)).await.unwrap();
                         session.pump(&mut events, &close, false).unwrap();
                         let card = session.writer.take_session_event().unwrap();
                         let choice = if (policy == "auto_approve") != forged { "allow" } else { "deny" };
@@ -2883,6 +2902,101 @@ mod tests {
                     },
                 );
             }
+        }
+    }
+
+    #[test]
+    fn positive_waiting_for_writer_is_invalidated_before_submission() {
+        for change in [
+            "replacement",
+            "action",
+            "mode",
+            "attestation",
+            "expiry",
+            "cancel",
+            "terminal",
+        ] {
+            with_policy_turn(
+                Some("auto_approve"),
+                |mut session, mut controls, provider, mut events, stop| {
+                    runtime().block_on(async {
+                        let (_, close) = watch::channel(None);
+                        let mut native = request("native");
+                        approval::qualify_test(&mut native);
+                        provider
+                            .send(ProviderEvent::Approval(native))
+                            .await
+                            .unwrap();
+                        session.pump(&mut events, &close, false).unwrap();
+                        let card = session.writer.take_session_event().unwrap();
+                        session
+                            .approval_reply(
+                                Command {
+                                    id: "reply".into(),
+                                    result: session.writer.reserve_command_slot(),
+                                },
+                                json!({"request_id":card["data"]["request_id"],"decision":"allow"})
+                                    .as_object()
+                                    .unwrap(),
+                            )
+                            .unwrap();
+                        session.pump(&mut events, &close, false).unwrap();
+                        let Control::Approval(mut dispatch) = controls.try_recv().unwrap() else {
+                            panic!("expected reply")
+                        };
+                        if change == "expiry" {
+                            dispatch.deadline = Some(Instant::now() + Duration::from_secs(60));
+                        }
+                        let ready = std::cell::Cell::new(false);
+                        let grants = std::cell::Cell::new(0);
+                        let mut waiting =
+                            Box::pin(provider.dispatch_when_written(dispatch, |_, step| {
+                                if let ApprovalWrite::Reply(reply) = step {
+                                    if !ready.get() {
+                                        return Poll::Pending;
+                                    }
+                                    grants
+                                        .set(grants.get() + usize::from(reply.decision == "allow"));
+                                }
+                                Poll::Ready(Ok(()))
+                            }));
+                        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+                        match change {
+                            "replacement" | "action" => {
+                                let mut replacement = request("native");
+                                if change == "action" {
+                                    replacement.preview["action"]["input"] =
+                                        json!({"file_path":"different"});
+                                }
+                                approval::qualify_test(&mut replacement);
+                                provider
+                                    .send(ProviderEvent::Approval(replacement))
+                                    .await
+                                    .unwrap();
+                            }
+                            "mode" | "attestation" => provider.stop_grants(u64::MAX),
+                            "expiry" => {
+                                tokio::time::pause();
+                                tokio::time::advance(Duration::from_secs(61)).await;
+                            }
+                            "cancel" => {
+                                stop.request(StopReason::Cancel);
+                            }
+                            "terminal" => {
+                                provider.send(ProviderEvent::Interrupted(1)).await.unwrap()
+                            }
+                            _ => unreachable!(),
+                        }
+                        ready.set(true);
+                        tokio::time::timeout(Duration::from_secs(2), waiting)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(grants.get(), 0, "{change}");
+                    });
+                },
+            );
         }
     }
 
@@ -3129,6 +3243,7 @@ mod tests {
 
     fn request(name: &str) -> approval::Request {
         approval::Request {
+            evidence: None,
             key: approval::Key {
                 instance: 0,
                 generation: 1,

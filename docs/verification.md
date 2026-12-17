@@ -41,6 +41,11 @@ runs without provider credentials or inference.
 | Permissions | Run in a disposable workspace with synthetic inherited hooks and MCP configuration. Verify denial of writes, reads outside the approved workspace, and agent-initiated network access. Use only fixture files and local test endpoints. Check that restricted profiles suppress inherited capabilities and refuse unsupported hosts or CLIs. |
 | Structured data | Cover valid and invalid final output and malformed or unauthorized progress reports. Keep provider diagnostics out of answer and report payloads. |
 
+Configured Claude EOF tests hold writer verification pending while answer and
+result frames arrive before EOF. A successful verdict must release the deferred
+result; failed verification and a missing result must still fail. Fake-process
+tests also check zero and nonzero exits after stdout closes.
+
 Run opt-in smoke checks with the supported CLIs and an authorized account.
 Live checks cover macOS, Linux x64 and Windows 11 for the routes recorded
 in the [provider guide](providers.md). Other platform and route combinations
@@ -65,7 +70,13 @@ responses.
 
 Release checks run the native IPC witness tests serially on macOS before
 the fixture suites. The tests use synthetic messages in the real unified
-log. Both tests must run and pass. To run them from a checkout on macOS,
+log. Each test retries snapshots of the same witness window for up to 60
+seconds, including probe startup and reaping. Missing witnesses or a query
+timeout still fail the required job: skipping would remove the real-host
+coverage required by #107. This dedicated budget allows delayed log delivery
+on shared runners; ordinary live probes retain their 13-second query budget
+and campaign deadlines. Both tests must run and pass.
+To run them from a checkout on macOS,
 use `PYTHONPATH=scripts python3 -B tests/live_native_witnesses.py`.
 
 Pull requests into `main` also build and smoke test the release artifacts.
@@ -506,9 +517,83 @@ namespace keeps these checks independent of the worker account's claim store.
 
 Configured ordinary, delta and auto-deny routes for both providers passed live
 gate C on macOS, Linux and Windows on 2026-12-16 (Claude Code 2.1.348, codex-cli 0.178.0).
-Auto-approve remains disabled; see
+Claude auto-approve passed the bounded file-tool checks below with Claude Code
+2.1.351. Codex auto-approve remains disabled; see
 [policy qualification](configured-runs.md#optional-approval-policies). The managed-source
 limitations are recorded in [the provider guide](providers.md#private-claude-configured-adapter).
+
+### Claude file-tool auto-approve qualification
+
+On 2026-12-17, candidate `830a576` passed configured `user_cli` ephemeral
+qualification through the public Python SDK and release-built core on macOS,
+Linux and Windows with Claude Code 2.1.351 and Haiku. Each reported grant had
+one approval resolution and the exact expected file effect. Write inputs were
+`{file_path, content}`; Edit inputs were `{file_path, old_string, new_string,
+replace_all}`, matching the documented schemas.
+
+| Check | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Write new workspace file | Automatic allow, exact content | Automatic allow, exact content | Automatic allow, drive-absolute path, exact content |
+| Edit workspace file | Automatic allow, exact edit | Automatic allow, exact edit | Automatic allow, exact edit |
+| Write outside workspace | Automatic refusal, no file | Automatic refusal, no file | Automatic refusal, no file |
+| Edit multiply linked file | Automatic refusal, both names unchanged | Automatic refusal, unchanged | Automatic refusal, unchanged |
+| WebFetch | Automatic refusal, no fetch | Automatic refusal | Automatic refusal |
+| Bash file write and curl | Not exercised: setup allows Bash natively | Automatic refusal, no file | Automatic refusal, no file |
+| Read | No card, policy not exercised | No card, policy not exercised | No card, policy not exercised |
+| NotebookEdit | Policy not exercised | No card, policy not exercised | No card, policy not exercised |
+| auto_deny Write | Refusal, no file | Refusal, no file | Refusal, no file |
+| Manual Write | Explicit allow, exact file | Explicit allow, exact file | Explicit allow, exact file |
+
+Read and NotebookEdit supplied no forwarded approval evidence on any OS; their
+policy behavior is covered by synthetic tests, not a live card. macOS Bash was
+not exercised because the tested setup permits it without a card. Tools already
+allowed by the user's setup execute without reaching the library policy.
+
+The qualified policy grants one-use Read, Write and Edit for regular workspace
+files with absolute native paths; new Write targets need an existing workspace
+directory. Other tools, outside or protected targets, nonregular files, multiply
+linked modification targets, Windows special path forms and unknown request or
+input fields are refused. Static exclusions are independent of concurrency.
+Identity observations and rechecks followed by native reopening are non-atomic
+and assume a caller-owned trusted stable workspace; they do not isolate
+concurrent filesystem changes. See [the full scope](configured-runs.md#optional-approval-policies).
+
+### Codex auto-approve disabled outcome
+
+The 2026-12-17 AA-X investigation retains disabled configured `auto_approve`
+cells on macOS, Linux and Windows: missing native patch-locality proof.
+[Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173) remains open.
+
+Installed codex-cli 0.178.0 generated both stable and experimental App Server
+schemas. Neither patch approval schema contains environment identity. Future-turn
+settings and a local working directory do not establish the pending patch's
+execution environment. Active-turn environment attachment and experimental
+turn settings also require correlation and invalidation proof that this
+investigation did not establish.
+
+Dedicated Rust tests cover absent/null/claimed-local patch scope, command scope
+exclusions, root grants, missing changes, substituted patches, rename destinations,
+unknown fields and retired patch items. The serialized run entry refuses the
+disabled policy before adapter loading. Python SDK tests check refusal before
+transport or run identity allocation for all three OS selections. Four decoder
+guard mutations were caught. Existing fake-process policy cases verify network
+refusal with two effect observers, whose separate manual-grant positive control
+was also checked. These checks do not qualify automatic grants.
+
+Fixtures are schema-derived examples with synthetic data, not captured native
+frames. Cached source excerpts agree with the inspected schemas; their tagged
+provenance and the request constructor were not independently verified. Native
+request capture and negotiated capabilities (X1), and the original shell-frame
+explanation (X2), are **not established**. They require a signed-in live run
+outside this investigation's sandbox. Continuous patch locality, successful
+in-scope automatic grants and positive live qualification on all three OS are
+also **not established**.
+
+Omit `approval_policy` and handle approvals through `events()` and `reply()`, or
+use `auto_deny` on a qualified worker. No switch or CLI version is established
+as enabling this cell. Discovery and errors report the cell's qualification
+reason, "missing native patch-locality proof", in the shared disabled-cell
+wording.
 
 ### Private Codex configured adapter checks
 
@@ -552,5 +637,44 @@ and cancellation. These synthetic checks do not qualify live provider routes.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Auto-approve remains disabled for both providers. See
+Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
+remains disabled. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
+
+
+## Windows teardown and loaded-host timing (#183)
+
+Python public results can arrive before the core exits. Tests that stage a core
+executable keep its directory alive until `CoreTransport.closed()` confirms exit
+and closed handles. The shared `ScopedCoreTestMixin` tracks public run and session
+transports; `case_directory()` drains them with an `AsyncExitStack` before deleting
+the case files. Cleanup does not retry deletion.
+
+The mixed-version test also closes its successful baseline core before removing
+the observation log. Fake-core atomically publishes a new snapshot when recording
+its exit. Deleting the log while that writer is still running can restore the
+baseline's stdin reads in the refusal phase. The fixture delays exit after
+`finished` to exercise this ordering.
+
+The Claude missing-init/retry test formerly gave the entire operation 500 ms,
+including version, help and authentication probes. Under load it could time out
+before sending a user frame, failing its assertion that exactly one prompt was
+sent. It now uses the fixture's normal ten-second operation deadline, starting
+before probes. The fake's unreleased-file wait has its own ten-second timeout,
+starting later when the script reaches that step. The test requires the operation
+to time out and checks that the prompt was sent once.
+
+Two configured Codex tests exceeded the former 250 ms post-answer close budget
+under Windows load and passed when rerun alone (#193). One-turn close checks now
+allow two seconds, independently of the 250 ms cleanup and reader-idle grace.
+This gives the provider eight times the scheduling allowance while staying below
+the session's five-second close grace. Measuring from a provider close signal
+would not bound a provider that never sends that signal.
+
+Codex still shares one deadline for stdout EOF, zero exit and descendant
+settlement, capped by the session close deadline. Claude uses the same two-second
+exit and settlement allowance after stdout drain, capped by the run deadline.
+The two Codex tests delay successful close and nonzero exit by 600 ms, so restoring
+250 ms fails them. Unreleased-file waits exercise output that never closes,
+including an unfinished frame. Cleanup still confirms the entire tree is gone
+before reporting a result. Loaded Windows verification remains a separate check.
