@@ -118,11 +118,31 @@ pub(super) fn deny(id: &str, message: Option<&str>, interrupt: bool) -> Value {
 }
 
 pub(super) struct Approval {
+    closed_request: bool,
     pub(super) input: Option<Arc<Value>>,
     pub(super) request: Request,
 }
 
 impl Approval {
+    /// Attach observations only to the retained original input of a closed native request.
+    pub(super) fn qualify(&mut self, context: &super::file_scope::Context<'_>) {
+        if !self.closed_request {
+            return;
+        }
+        let Some(input) = self.input.as_deref() else {
+            return;
+        };
+        let Some(tool) = self.request.preview["action"]["tool"].as_str() else {
+            return;
+        };
+        let Some(proof) = super::file_scope::qualify(tool, input, context) else {
+            return;
+        };
+        if let Some(evidence) = self.request.evidence.take() {
+            self.request.evidence = Some(evidence.with_qualification(proof));
+        }
+    }
+
     /// Normalize before retaining native input so a refusal-only request holds no action.
     pub(super) fn new(
         generation: u64,
@@ -131,6 +151,15 @@ impl Approval {
         data: &mut Value,
         tool: &str,
     ) -> Result<Self> {
+        let closed_request = data.as_object().is_some_and(|object| {
+            object.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "subtype" | "tool_name" | "input" | "tool_use_id"
+                )
+            }) && data["subtype"] == "can_use_tool"
+                && data["tool_name"] == tool
+        });
         let item = id(&data["tool_use_id"])?.to_owned();
         let native = (!over_preview_cap(data)).then(|| data.clone());
         let input = data["input"].take();
@@ -174,7 +203,11 @@ impl Approval {
         request.normalize()?;
         let input = (kind != "plan_exit" && request.preview["preview_complete"] == true)
             .then(|| Arc::new(input));
-        Ok(Self { request, input })
+        Ok(Self {
+            request,
+            input,
+            closed_request,
+        })
     }
 }
 
