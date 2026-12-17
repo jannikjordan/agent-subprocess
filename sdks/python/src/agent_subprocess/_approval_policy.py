@@ -1,6 +1,5 @@
-"""Frozen approval policies and closed automatic action checks."""
+"""Frozen approval policies and core-qualified choice selection."""
 
-from pathlib import Path
 from . import _protocol_tables as tables
 
 
@@ -10,28 +9,11 @@ def refusal(data: dict) -> str | None:
 
 
 def eligible(data: dict) -> str | None:
-    """Require a complete one-use action with no extra authority."""
-    if not data["preview_complete"] or data.get("truncated") or refusal(data) is None:
+    """Select the sole one-use choice qualified and offered by the core."""
+    if refusal(data) is None:
         return None
-    action, kind = data["action"], data["kind"]
-    fields = set(action)
-    if kind == "tool":
-        valid = (fields == {"tool", "input", "paths"} and bool(action["tool"])
-                 and isinstance(action["input"], dict))
-        choice = "allow"
-    elif kind == "command":
-        cwd = action.get("cwd", "")
-        valid = ({"command", "cwd"} <= fields <= {"command", "cwd", "reason", "command_actions"}
-                 and bool(action["command"].strip())
-                 and Path(cwd).is_absolute())
-        choice = "accept"
-    elif kind == "file_change":
-        valid = ({"changes", "grant_root"} <= fields <= {"changes", "grant_root", "reason"} and action["grant_root"] is None
-                 and bool(action["changes"]))
-        choice = "accept"
-    else:
-        return None
-    return choice if valid and choice in data["decisions"] else None
+    choices = [choice for choice in ("allow", "accept") if choice in data["decisions"]]
+    return choices[0] if len(choices) == 1 else None
 
 
 def decision(policy: str, data: dict) -> str | None:

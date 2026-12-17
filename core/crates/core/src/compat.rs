@@ -243,12 +243,13 @@ fn metadata<T>(probe: Result<Option<T>>, stopped: bool) -> Result<Option<T>> {
 
 type HelpKey = (Vec<OsString>, Vec<String>);
 type HelpProbe = Arc<OnceCell<Option<Help>>>;
+type VersionProbe = Arc<tokio::sync::Mutex<Option<Vec<u8>>>>;
 
 /// Scoped to one operation. Searches reuse successful help probes by argv and scope.
 #[derive(Clone, Default)]
 pub(crate) struct HelpCache(
     Arc<Mutex<HashMap<HelpKey, HelpProbe>>>,
-    Arc<Mutex<HashMap<Vec<OsString>, Arc<OnceCell<Vec<u8>>>>>>,
+    Arc<Mutex<HashMap<Vec<OsString>, VersionProbe>>>,
 );
 
 impl HelpCache {
@@ -261,6 +262,47 @@ impl HelpCache {
                 .or_default(),
         )
     }
+}
+
+/// Optional inventory facts, retained even when the version probe failed.
+pub(crate) struct VersionFacts {
+    provider: Provider,
+    output: Vec<u8>,
+}
+
+impl VersionFacts {
+    pub(crate) fn version(&self) -> Option<String> {
+        inventory_version(self.provider, &self.output).map(str::to_owned)
+    }
+
+    pub(crate) fn configured_failure(&self) -> Option<Failure> {
+        version_failure(
+            self.provider,
+            &self.output,
+            configured_minimum(self.provider),
+            CONFIGURED_FEATURE,
+        )
+    }
+}
+
+pub(crate) const CONFIGURED_FEATURE: &str = "user configuration (permissions=\"user_cli\")";
+
+pub(crate) fn configured_minimum(provider: Provider) -> [u32; 3] {
+    match provider {
+        Provider::Claude => CLAUDE_CONFIGURED_MINIMUM,
+        Provider::Codex => CODEX_CONFIGURED_MINIMUM,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VersionPolicy {
+    Optional,
+    Required,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static VERSION_CAPTURE: Box<dyn Fn(Instant) -> Result<Option<Vec<u8>>>>;
 }
 
 /// A candidate CLI and its help-based capability checks.
@@ -349,22 +391,24 @@ impl<'a> Installation<'a> {
         self.deadline = self.deadline.checked_sub(reserve).unwrap_or(self.deadline);
     }
 
-    /// The version metadata, or None when the probe does not deliver it.
-    pub async fn read_version(&self) -> Result<Option<String>> {
-        let output = self.probe_version().await?;
-        Ok(inventory_version(self.provider, &output).map(str::to_owned))
+    /// Read optional metadata once for every inventory floor check.
+    pub(crate) async fn version_facts(&self) -> Result<VersionFacts> {
+        Ok(VersionFacts {
+            provider: self.provider,
+            output: self.probe_version(VersionPolicy::Optional).await?,
+        })
     }
 
     /// Bind inventory metadata and the session floor to the same version reply.
     pub(crate) async fn session_version_facts(&self) -> Result<(Option<String>, Option<Failure>)> {
-        let output = self.probe_version().await?;
+        let output = self.probe_version(VersionPolicy::Optional).await?;
         Ok((
             inventory_version(self.provider, &output).map(str::to_owned),
             ephemeral_version_failure(self.provider, &output),
         ))
     }
 
-    async fn probe_version(&self) -> Result<Vec<u8>> {
+    async fn probe_version(&self, policy: VersionPolicy) -> Result<Vec<u8>> {
         let probe = Arc::clone(
             self.help
                 .1
@@ -373,22 +417,33 @@ impl<'a> Installation<'a> {
                 .entry(self.argv.clone())
                 .or_default(),
         );
-        probe
-            .get_or_try_init(|| self.read_version_output())
-            .await
-            .cloned()
-    }
-
-    async fn read_version_output(&self) -> Result<Vec<u8>> {
-        let args = ["--version".to_owned()];
-        let deadline = self.deadline.min(Instant::now() + VERSION_TIME);
-        let probe = self.capture(&args, MAX_VERSION_BYTES, deadline).await;
-        Ok(metadata(probe, self.stop.is_set())?.unwrap_or_default())
+        let mut cached = probe.lock().await;
+        if let Some(output) = cached.as_ref() {
+            return Ok(output.clone());
+        }
+        let deadline = match policy {
+            VersionPolicy::Optional => self.deadline.min(Instant::now() + VERSION_TIME),
+            VersionPolicy::Required => self.deadline,
+        };
+        let capture = self
+            .capture(&["--version".to_owned()], MAX_VERSION_BYTES, deadline)
+            .await;
+        let output = match policy {
+            VersionPolicy::Optional => metadata(capture, self.stop.is_set())?,
+            VersionPolicy::Required => capture?,
+        };
+        // A failed optional probe must not poison a later required qualification.
+        if let Some(output) = output {
+            *cached = Some(output.clone());
+            Ok(output)
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     /// Require a stable CLI release at or above the verified minimum.
     pub(crate) async fn require_ephemeral_session_version(&self) -> Result<()> {
-        let output = self.probe_version().await?;
+        let output = self.probe_version(VersionPolicy::Required).await?;
         if let Some(failure) = ephemeral_version_failure(self.provider, &output) {
             return Err(failure.into());
         }
@@ -397,7 +452,7 @@ impl<'a> Installation<'a> {
 
     /// Require a stable installed version at or above a qualified floor.
     pub(crate) async fn require_version(&self, minimum: [u32; 3], feature: &str) -> Result<()> {
-        let output = self.probe_version().await?;
+        let output = self.probe_version(VersionPolicy::Required).await?;
         if let Some(failure) = version_failure(self.provider, &output, minimum, feature) {
             return Err(failure.into());
         }
@@ -420,6 +475,12 @@ impl<'a> Installation<'a> {
         limit: usize,
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>> {
+        #[cfg(test)]
+        if args == ["--version"] {
+            if let Ok(result) = VERSION_CAPTURE.try_with(|capture| capture(deadline)) {
+                return result;
+            }
+        }
         let mut output = Vec::new();
         let mut collect = |record: &[u8]| {
             if output.len() + record.len() > limit {
@@ -462,6 +523,141 @@ impl<'a> Installation<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn version_probe_policy_and_failed_cache() {
+        let root = crate::platform::TemporaryDirectory::for_test();
+        let (_handle, stop) = crate::process::stop_channel();
+        let now = Instant::now();
+        let optional_deadline = now + VERSION_TIME;
+        let deadline = now + Duration::from_secs(12);
+        let installation = Installation::new(
+            Provider::Codex,
+            vec!["fake".into()],
+            root.path(),
+            &stop,
+            deadline,
+            HelpCache::default(),
+        );
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = calls.clone();
+        VERSION_CAPTURE
+            .scope(
+                Box::new(move |at| {
+                    let count = seen.get();
+                    seen.set(count + 1);
+                    if count == 0 {
+                        assert_eq!(at, optional_deadline, "optional metadata stays bounded");
+                        Err(Failure::timeout().into())
+                    } else {
+                        assert_eq!(
+                            at, deadline,
+                            "required qualification uses the operation deadline"
+                        );
+                        Ok(Some(b"codex-cli 0.178.0\n".to_vec()))
+                    }
+                }),
+                async {
+                    let facts = installation.version_facts().await.unwrap();
+                    assert!(facts.version().is_none());
+                    assert!(facts.configured_failure().is_some());
+                    installation
+                        .require_version(CODEX_CONFIGURED_MINIMUM, CONFIGURED_FEATURE)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        installation
+                            .version_facts()
+                            .await
+                            .unwrap()
+                            .version()
+                            .as_deref(),
+                        Some("codex-cli 0.178.0")
+                    );
+                    installation
+                        .require_ephemeral_session_version()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        calls.get(),
+                        2,
+                        "failure is not cached; successful bytes are shared"
+                    );
+                },
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn version_probe_required_errors_remain_typed() {
+        let root = crate::platform::TemporaryDirectory::for_test();
+        let (_handle, stop) = crate::process::stop_channel();
+        for code in ["timeout", "cancelled", "cli_missing", "permission_denied"] {
+            let installation = Installation::new(
+                Provider::Codex,
+                vec!["fake".into()],
+                root.path(),
+                &stop,
+                Instant::now() + Duration::from_secs(12),
+                HelpCache::default(),
+            );
+            VERSION_CAPTURE
+                .scope(
+                    Box::new(move |_| Err(Failure::new(code, "Synthetic failure.").into())),
+                    async {
+                        let error = installation
+                            .require_version(CODEX_CONFIGURED_MINIMUM, CONFIGURED_FEATURE)
+                            .await
+                            .unwrap_err();
+                        assert!(matches!(error, Error::Fail(failure) if failure.code == code));
+                    },
+                )
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn version_probe_unusable_output_refuses_without_a_prompt() {
+        crate::process::start_test_spawner();
+        let root = crate::platform::TemporaryDirectory::for_test();
+        let (_handle, stop) = crate::process::stop_channel();
+        for banner in [
+            serde_json::Value::Null,
+            serde_json::json!("unknown"),
+            serde_json::json!("x".repeat(MAX_VERSION_BYTES + 1)),
+        ] {
+            let scenario = root.path().join("version.json");
+            std::fs::write(
+                &scenario,
+                serde_json::json!({"version":banner,"observe":"seen.jsonl"}).to_string(),
+            )
+            .unwrap();
+            let observed = root.path().join("seen.jsonl");
+            let _ = std::fs::remove_file(&observed);
+            let installation = Installation::new(
+                Provider::Codex,
+                vec![
+                    crate::evidence::schema_fake_cli().into(),
+                    scenario.into_os_string(),
+                ],
+                root.path(),
+                &stop,
+                Instant::now() + Duration::from_secs(15),
+                HelpCache::default(),
+            );
+            let error = installation
+                .require_version(CODEX_CONFIGURED_MINIMUM, CONFIGURED_FEATURE)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::Fail(failure) if failure.code == "unsupported_setting"));
+            let records = std::fs::read_to_string(observed).unwrap();
+            assert_eq!(records.lines().count(), 1);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&records).unwrap()["kind"],
+                "version"
+            );
+        }
+    }
 
     const CODEX_HELP: &str = "Run Codex\n\nUsage: codex exec\n\nCommands:\n  --not-a-command\n\n\
         Options:\n  -c, --config <key=value>\n          Pass `--in-description`\n\n          \

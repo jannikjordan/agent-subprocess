@@ -22,7 +22,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -35,13 +35,13 @@ from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run
 from _run_fixture_rules import HOOK_PREFIX, fixture_preflight
 from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
-from _scenarios import install_fake, install_sidecar, read_observations, scratch_directory, with_run_id, workspace_directory
+from _scenarios import install_fake, install_sidecar, read_observations, with_run_id, workspace_directory
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
 from agent_subprocess import (
     Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
     SessionError, SessionFailure,
 )
-from agent_subprocess import _client, _wire, _run_rules
+from agent_subprocess import _core, _client, _wire, _run_rules
 from agent_subprocess._core import CORE_PATH_VARIABLE, resolve_core
 
 # The release smoke and this runner must classify the same wire-only cases.
@@ -385,6 +385,21 @@ class _CaseMixin:
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 
+    @asynccontextmanager
+    async def case_directory(self):
+        """Finish this case's async cleanup before removing its directory."""
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            with patch.object(self, "root", Path(directory)):
+                async with AsyncExitStack() as cleanup:
+                    with patch.object(self, "addAsyncCleanup", cleanup.push_async_callback):
+                        yield self.root
+
+    def scoped_transport(self, *args, **kwargs):
+        """Keep the directory until the transport has reaped its core."""
+        transport = _core.CoreTransport(*args, **kwargs)
+        self.addAsyncCleanup(transport.closed)
+        return transport
+
     def assert_released(self, locks):
         """Check, without a grace period, that no process holds the case's locks."""
         for relative in locks:
@@ -513,23 +528,65 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
 
     async def test_exact_run_preserves_wire_and_result(self):
         for expected in (PAYLOAD, MUTATED):
-            with self.subTest(expected=expected), scratch_directory(self.root) as root:
+            with self.subTest(expected=expected):
+                async with self.case_directory() as root:
+                    binary = root / ("fake-core.exe" if os.name == "nt" else "fake-core")
+                    case = exact_run_case(expected)
+                    scenario = with_run_id(case["core"]["scenario"], "fixture-run")
+                    install_sidecar(fake_core(), binary, scenario, "core.jsonl")
+                    with (
+                        patch.object(_client, "CoreTransport", self.scoped_transport),
+                        patch(f"{__name__}.real_core", return_value=binary.resolve()),
+                        patch.object(_client.uuid, "uuid4", return_value=types.SimpleNamespace(hex="fixture-run")),
+                        patch.dict(os.environ, {CORE_PATH_VARIABLE: str(binary)}),
+                    ):
+                        if expected == PAYLOAD:
+                            await self.check(case)
+                        else:
+                            with self.assertRaisesRegex(AssertionError, "structured_output exact values"):
+                                await self.check(case)
+                    assert_exact_request(self, read_observations(root / "core.jsonl"))
+
+    async def test_case_directory_waits_for_a_core_after_finished(self):
+        transports = []
+        released = []
+
+        def start(*args, **kwargs):
+            transport = self.scoped_transport(*args, **kwargs)
+            transports.append(transport)
+            return transport
+
+        try:
+            async with self.case_directory() as root:
+                case = exact_run_case(PAYLOAD)
+                steps = case["core"]["scenario"]["steps"]
+                steps.append({"wait_for_file": "release"})
                 binary = root / ("fake-core.exe" if os.name == "nt" else "fake-core")
-                case = exact_run_case(expected)
-                scenario = with_run_id(case["core"]["scenario"], "fixture-run")
-                install_sidecar(fake_core(), binary, scenario, "core.jsonl")
+                install_sidecar(fake_core(), binary, with_run_id(case["core"]["scenario"], "fixture-run"), "core.jsonl")
                 with (
-                    patch.object(self, "root", root),
-                    patch(f"{__name__}.real_core", return_value=binary.resolve()),
+                    patch.object(_client, "CoreTransport", start),
                     patch.object(_client.uuid, "uuid4", return_value=types.SimpleNamespace(hex="fixture-run")),
                     patch.dict(os.environ, {CORE_PATH_VARIABLE: str(binary)}),
+                    patch.object(_client, "preflight", functools.partial(fixture_preflight, fake_core=True)),
                 ):
-                    if expected == PAYLOAD:
-                        await self.check(case)
-                    else:
-                        with self.assertRaisesRegex(AssertionError, "structured_output exact values"):
-                            await self.check(case)
-                assert_exact_request(self, read_observations(root / "core.jsonl"))
+                    request = RunRequest("codex", root, Prompt.text("Synthetic."), **exact_schema_fields(case["request"]))
+                    result = await Client().run(request)
+                self.assertEqual(result.status, "succeeded", result)
+                self.assertFalse(transports[0]._cleaned.done(), "the barrier must hold the core alive")
+
+                async def release():
+                    self.assertTrue(root.is_dir(), "the fixture directory was removed before cleanup")
+                    (root / "release").touch()
+                    released.append(True)
+
+                self.addAsyncCleanup(release)
+            self.assertEqual(released, [True])
+            self.assertTrue(transports[0]._cleaned.done(), "the directory outlived its core")
+            self.assertFalse(root.exists())
+        finally:
+            for transport in transports:
+                transport._kill("test cleanup")
+                await transport.closed()
 
     async def test_exact_run_fixture_is_portable(self):
         for host in ("linux", "win32"):

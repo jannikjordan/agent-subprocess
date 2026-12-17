@@ -73,6 +73,16 @@ Before the account check and the prompt, each operation probes the binary:
   after its other checks, for at most 5 seconds.
   `ProviderInfo.version` is null when the probe times out or returns an
   unrecognized banner. Inventory accepts prerelease and build suffixes.
+- Required version checks for configured runs and ephemeral chat use the
+  remaining operation or startup deadline, including CLI startup. A slow
+  launch is not limited by the five-second inventory metadata budget.
+  Timeout, cancellation and launch errors retain their own error codes.
+  Unusable output and versions below the required floor remain
+  `unsupported_setting` refusals before any prompt.
+- Optional inventory evaluates configured floors from that same metadata
+  reply, including a missing reply, without starting another version probe.
+  Successful version output is shared by full command arguments within one
+  operation. Failed probes are not cached.
 - Ephemeral chat checks the CLI version before opening a session.
   [Minimum versions and banner requirements](session-contract.md#interactive-sessions)
 - Every option the operation is about to pass must be declared in the `Options:`
@@ -782,3 +792,8 @@ records Darwin system paths, Claude structural validation, effort-cap refusals,
 run-time team/model-switch overrides and Codex native tier preferences.
 These mappings need installed-version live qualification before enabling an OS
 cell. Offline fixtures do not establish native override effectiveness.
+
+Automatic approval scope is evaluated only in Rust using retained native
+evidence. Missing proof leaves requests ineligible, including allowlisted Claude
+file tools until their target and effect scope is qualified. See the
+[approval policy contract](session-contract.md#optional-approval-policies).

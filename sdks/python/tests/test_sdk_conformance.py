@@ -758,11 +758,10 @@ class ExactSdkFixtureTest(_TransportCase):
 
     async def test_exact_run_preserves_wire_and_result(self):
         for result, schema in ((PAYLOAD, PAYLOAD), (MUTATED, PAYLOAD), (PAYLOAD, MUTATED)):
-            with self.subTest(result=result, schema=schema), tempfile.TemporaryDirectory(dir=self.root) as directory:
-                root = Path(directory)
-                case = exact_run_case(result)
-                case["expect"]["sdk_frame"] = {"type": "run", "fields": {}, "output_schema_json": schema}
-                with patch.object(self, "root", root):
+            with self.subTest(result=result, schema=schema):
+                async with self.case_directory() as root:
+                    case = exact_run_case(result)
+                    case["expect"]["sdk_frame"] = {"type": "run", "fields": {}, "output_schema_json": schema}
                     if result == schema == PAYLOAD:
                         await self.check(case)
                     else:
@@ -1134,18 +1133,16 @@ class PublicFixtureTest(_PublicRunCase):
 
     async def test_exact_run_preserves_wire_and_result(self):
         for expected in (PAYLOAD, MUTATED):
-            with self.subTest(expected=expected), tempfile.TemporaryDirectory(dir=self.root) as directory:
-                root = Path(directory)
-                case = exact_run_case(expected)
-                case["expect"]["events"] = {"kinds": ["finished"]}
-                with patch.object(self, "root", root):
+            with self.subTest(expected=expected):
+                async with self.case_directory() as root:
+                    case = exact_run_case(expected)
+                    case["expect"]["events"] = {"kinds": ["finished"]}
                     if expected == PAYLOAD:
                         await self.check(case)
                     else:
                         with self.assertRaisesRegex(AssertionError, "structured_output exact values"):
                             await self.check(case)
                     assert_exact_request(self, self.observed())
-                    await self.abandon(self.worker)
 
     async def test_exact_vectors_on_the_public_terminal_path(self):
         vectors = exact_vectors()
