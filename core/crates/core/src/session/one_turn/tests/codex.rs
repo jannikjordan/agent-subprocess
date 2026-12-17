@@ -1032,7 +1032,7 @@ async fn configured_codex_forwards_a_command_approval_and_writes_the_manual_repl
         let (result, events) = codex
         .case
         .run_controlled(codex.request(), codex.case.fixture(), vec![], |writer, _, inbound| async move {
-            let card = tokio::time::timeout(_BUDGET, async {
+            let card = tokio::time::timeout(FIXTURE_BUDGET, async {
                 loop {
                     if let Some(event) = writer.take_event_for_one_turn_test()
                         && event["kind"] == "approval_request"
@@ -1165,6 +1165,72 @@ fn account_updated(auth: Value, plan: Value) -> Value {
     )
 }
 
+/// A slow startup must not replace the intended failure with a run timeout.
+#[tokio::test]
+async fn configured_codex_failure_verdicts_survive_slow_startup() {
+    for kind in ["attestation", "nonzero exit", "open stdout"] {
+        let codex = Codex::new();
+        let mut steps = vec![
+            json!({"touch":"startup-blocked"}),
+            json!({"wait_for_file":"startup-release", "timeout_ms":FIXTURE_BUDGET.as_millis() as u64}),
+        ];
+        let expected = match kind {
+            "attestation" => {
+                let mut opened = codex.opened();
+                opened["approvalPolicy"] = json!("never");
+                let mut ready = codex.ready(opened);
+                let reply = ready
+                    .iter()
+                    .position(|step| step["send"]["id"] == 5)
+                    .unwrap();
+                ready.truncate(reply + 1);
+                steps.extend(ready);
+                steps.push(json!({"expect_eof":true}));
+                "Codex returned a different approval policy."
+            }
+            "nonzero exit" => {
+                steps.extend(codex.turn(answer("Answer")));
+                steps.push(json!({"exit":3}));
+                "The CLI exited unsuccessfully after its answer."
+            }
+            _ => {
+                steps.extend(codex.turn(answer("Answer")));
+                steps.push(json!({"wait_for_file":"never-released", "timeout_ms":FIXTURE_BUDGET.as_millis() as u64}));
+                "Codex App Server output did not end within the close budget."
+            }
+        };
+        codex.script(steps);
+        let (result, _) = codex
+            .case
+            .run_controlled(
+                codex.request(),
+                codex.case.fixture(),
+                vec![],
+                |_, _, _| async {
+                    wait_file(&codex.base.join("startup-blocked"))
+                        .await
+                        .unwrap();
+                    // The native child is gated, so only the core clock moves. This
+                    // exceeds the old run deadline without a real eleven-second sleep.
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(11)).await;
+                    tokio::time::resume();
+                    fs::write(codex.base.join("startup-release"), []).unwrap();
+                },
+            )
+            .await;
+        assert_eq!(result["result"]["status"], "failed", "{kind}: {result}");
+        assert_eq!(
+            result["result"]["error"]["message"], expected,
+            "{kind}: {result}"
+        );
+        if kind == "attestation" {
+            assert!(!codex.methods().contains(&"turn/start".to_owned()));
+        }
+        codex.assert_no_failed_assertions();
+    }
+}
+
 /// After a valid answer the App Server must still exit with zero and leave no
 /// descendants; each failure releases the store for the next run.
 #[tokio::test]
@@ -1292,7 +1358,7 @@ async fn configured_codex_revokes_a_pending_approval_on_an_account_change() {
         .case
         .run_controlled(codex.request(), codex.case.fixture(), vec![], |writer, _, inbound| async move {
             // Accept only after the card was resolved by the account change.
-            let card = tokio::time::timeout(_BUDGET, async {
+            let card = tokio::time::timeout(FIXTURE_BUDGET, async {
                 let mut card = None;
                 loop {
                     match writer.take_event_for_one_turn_test() {
@@ -1512,7 +1578,7 @@ async fn configured_codex_keeps_the_ended_turn_while_an_interrupt_is_pending() {
                 codex.case.fixture(),
                 vec![],
                 |writer, _, inbound| async move {
-                    tokio::time::timeout(_BUDGET, async {
+                    tokio::time::timeout(FIXTURE_BUDGET, async {
                         while writer
                             .take_event_for_one_turn_test()
                             .is_none_or(|event| event["kind"] != "approval_request")
@@ -1684,7 +1750,7 @@ async fn configured_codex_forwards_a_file_approval_and_writes_the_manual_reply()
     let (result, _) = codex
         .case
         .run_controlled(codex.request(), codex.case.fixture(), vec![], |writer, _, inbound| async move {
-            let card = tokio::time::timeout(_BUDGET, async {
+            let card = tokio::time::timeout(FIXTURE_BUDGET, async {
                 loop {
                     if let Some(event) = writer.take_event_for_one_turn_test()
                         && event["kind"] == "approval_request"
@@ -1715,7 +1781,7 @@ async fn with_network_effect_observers<T>(
     work: impl std::future::Future<Output = T>,
 ) -> T {
     let observe = |index| async move {
-        tokio::time::timeout(_BUDGET, async {
+        tokio::time::timeout(FIXTURE_BUDGET, async {
             loop {
                 // The observer can race the append of the next JSON line.
                 let snapshot =

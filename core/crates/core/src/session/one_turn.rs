@@ -7,7 +7,9 @@ use crate::user_cli::screen::{self, Screen};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-const _BUDGET: Duration = Duration::from_secs(10);
+// Ordinary fixture outcomes must survive slow subprocess startup under load.
+#[cfg(test)]
+const FIXTURE_BUDGET: Duration = Duration::from_secs(300);
 
 /// Inputs supplied only by the typed `serve` fixture, never by wire fields or environment.
 #[cfg(test)]
@@ -71,7 +73,7 @@ pub(crate) async fn selection_scope<T>(
 ) -> T {
     STATE
         .scope(
-            RefCell::new(State::new(provider, None, Instant::now() + _BUDGET)),
+            RefCell::new(State::new(provider, None, Instant::now() + FIXTURE_BUDGET)),
             work,
         )
         .await
@@ -334,7 +336,7 @@ impl Native {
 /// Await a fixture-owned file barrier within the same finite test budget.
 #[cfg(test)]
 pub(super) async fn wait_file(path: &Path) -> Result<()> {
-    tokio::time::timeout(_BUDGET, async {
+    tokio::time::timeout(FIXTURE_BUDGET, async {
         while !path.exists() {
             tokio::task::yield_now().await;
         }

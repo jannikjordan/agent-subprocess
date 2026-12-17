@@ -9,7 +9,7 @@ fn claude_auto_approve_raw_wire_requires_workspace_consent() {
             json!({
                 "type":"run", "run_id":"configured", "provider":"claude",
                 "cwd":case.cwd, "prompt":"Synthetic", "permissions":"user_cli",
-                "workspace_trusted":trusted, "approval_policy":"auto_approve", "deadline_seconds":10
+                "workspace_trusted":trusted, "approval_policy":"auto_approve", "deadline_seconds":FIXTURE_BUDGET.as_secs_f64()
             })
             .to_string()
             .as_bytes(),
