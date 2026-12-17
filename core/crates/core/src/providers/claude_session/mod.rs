@@ -806,7 +806,11 @@ impl<'a> Connection<'a> {
         }
         let mut changed = self.events.approval_changes();
         let mut closing = false;
+        let mut stdout_ended = false;
         loop {
+            if stdout_ended && self.verification.is_none() {
+                return self.stdout_closed().await;
+            }
             if closing && self.events.close_input(|| {}).await? {
                 self.writer.finish().await?;
                 if self.settings.configured.is_some() {
@@ -887,25 +891,17 @@ impl<'a> Connection<'a> {
                 () = sleep_until(rename_by.unwrap_or_else(Instant::now)), if rename_by.is_some() => {
                     self.fail(Failure::new("provider_error", "Claude did not confirm the title change.").into()).await?;
                 }
-                frame = self.reader.next() => {
+                frame = self.reader.next(), if !stdout_ended => {
                     let Some(frame) = frame.map_err(read_failure)? else {
-                        if self.settings.configured.is_some()
-                            && !self.failed && self.attested
-                            && self.turn.is_none() && self.verification.is_none()
-                            && self.configured_turn.failure.is_none()
-                            && self.configured_turn.terminal.as_ref().is_some_and(|frame|
-                                frame["subtype"] == "success" && frame["is_error"] == false)
+                        if self.settings.configured.is_some() && !self.failed
+                            && self.verification.is_some()
                         {
-                            // EOF can beat the worker's Close after a completed turn.
-                            // Use the bounded exit verdict instead of a connection error.
-                            self.writer.finish().await?;
-                            return Ok(Next::Close);
+                            // Terminal frames may still be deferred behind the bounded
+                            // writer check. Remember EOF without accepting an unverified answer.
+                            stdout_ended = true;
+                            continue;
                         }
-                        if self.failed {
-                            // Stdout EOF leaves stdin writable for queued refusals.
-                            self.writer.finish().await?;
-                        }
-                        return Err(connection_closed().into());
+                        return self.stdout_closed().await;
                     };
                     if let Err(error) = self.receive(frame, closing).await {
                         self.fail(error).await?;
@@ -919,6 +915,31 @@ impl<'a> Connection<'a> {
                 }
             }
         }
+    }
+
+    async fn stdout_closed(self) -> Result<Next> {
+        if self.settings.configured.is_some()
+            && !self.failed
+            && self.attested
+            && self.turn.is_none()
+            && self.verification.is_none()
+            && self.configured_turn.failure.is_none()
+            && self
+                .configured_turn
+                .terminal
+                .as_ref()
+                .is_some_and(|frame| frame["subtype"] == "success" && frame["is_error"] == false)
+        {
+            // EOF can beat the worker's Close after a completed turn.
+            // Use the bounded exit verdict instead of a connection error.
+            self.writer.finish().await?;
+            return Ok(Next::Close);
+        }
+        if self.failed {
+            // Stdout EOF leaves stdin writable for queued refusals.
+            self.writer.finish().await?;
+        }
+        Err(connection_closed().into())
     }
 
     fn queue_input(&mut self, input: Input, stage: &'static str, timer: &str) {
