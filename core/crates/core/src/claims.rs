@@ -107,7 +107,7 @@ impl Store {
                     self.binding.get_or_init(|| binding);
                 }
                 Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(resolve_error(error, resume)),
+                Err(error) => return Err(resolve_error(error, self.provider, resume)),
             }
         }
         Ok(())
@@ -166,7 +166,7 @@ impl Store {
 
     fn resolve(&self, resume: bool) -> Result<Binding, Failure> {
         let path = self.path.as_deref().ok_or_else(store_error)?;
-        resolve_path(path).map_err(|error| resolve_error(error, resume))
+        resolve_path(path).map_err(|error| resolve_error(error, self.provider, resume))
     }
 
     /// Acquire a writer claim off the runtime, within the caller's budget.
@@ -284,11 +284,16 @@ fn resolve_path(path: &Path) -> io::Result<Binding> {
     Ok(Binding { path, identity })
 }
 
-fn resolve_error(error: io::Error, resume: bool) -> Failure {
+fn resolve_error(error: io::Error, provider: Provider, resume: bool) -> Failure {
     if resume && error.kind() == io::ErrorKind::NotFound {
         Failure::new(
             "session_not_found",
             "The provider's session store does not exist.",
+        )
+    } else if provider == Provider::Codex && error.kind() == io::ErrorKind::NotFound {
+        Failure::new(
+            "auth_check_failed",
+            "Codex home does not exist. Check CODEX_HOME, then run codex login with the same environment to initialize Codex and sign in before retrying.",
         )
     } else {
         store_error()
@@ -380,6 +385,26 @@ fn claim_key(provider: Provider, store: &Identity, id: &str) -> String {
 mod tests {
     use super::*;
     use std::{fs, process::Command};
+
+    #[test]
+    fn missing_store_error_preserves_resume_and_other_failures() {
+        for provider in [Provider::Codex, Provider::Claude] {
+            for resume in [false, true] {
+                for kind in [
+                    io::ErrorKind::NotFound,
+                    io::ErrorKind::PermissionDenied,
+                    io::ErrorKind::NotADirectory,
+                ] {
+                    let expected = match (kind, resume, provider) {
+                        (io::ErrorKind::NotFound, true, _) => "session_not_found",
+                        (io::ErrorKind::NotFound, false, Provider::Codex) => "auth_check_failed",
+                        _ => "core_error",
+                    };
+                    assert_eq!(resolve_error(kind.into(), provider, resume).code, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn production_namespace_probe() {

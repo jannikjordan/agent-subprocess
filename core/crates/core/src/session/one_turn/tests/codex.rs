@@ -39,6 +39,71 @@ fn configured_fixture_pins_codex_store_independently_of_profile() {
     store.verify_reported(&expected).unwrap();
 }
 
+/// Keep setup failures actionable without dropping the store identity checks.
+#[tokio::test]
+async fn configured_codex_missing_home_reports_setup_failure() {
+    for persistent in [false, true] {
+        // Windows derives implicit home from the real account, so its fixture
+        // must select the synthetic store explicitly through CODEX_HOME.
+        #[cfg(windows)]
+        let homes = [false];
+        #[cfg(not(windows))]
+        let homes = [false, true];
+        for implicit in homes {
+            for signed_out in [false, true] {
+                let codex = Codex::new();
+                // Build from a canonical parent, including Windows verbatim paths.
+                let home = codex.case.home.join(".codex");
+                let account = if signed_out {
+                    json!({"account":null,"requiresOpenaiAuth":true})
+                } else {
+                    Codex::account()
+                };
+                let mut steps = codex.preflight(account, Value::Null, codex.trusted());
+                steps.truncate(5);
+                steps.push(json!({"expect_eof":true}));
+                codex.script(steps);
+                fs::remove_dir(&home).unwrap();
+                let mut fixture = codex.case.fixture();
+                if implicit {
+                    fixture
+                        .environment
+                        .remove(std::ffi::OsStr::new("CODEX_HOME"));
+                }
+                let mut request = codex.request();
+                request.persistent = persistent;
+                let (result, _) = codex.case.run(request, fixture).await;
+                let error = &result["result"]["error"];
+                let expected = if persistent {
+                    "unsupported_setting"
+                } else if implicit && signed_out {
+                    "auth_required"
+                } else {
+                    "auth_check_failed"
+                };
+                assert_eq!(
+                    error["code"], expected,
+                    "persistent={persistent}, implicit={implicit}, signed_out={signed_out}: {result}"
+                );
+                if expected == "auth_check_failed" {
+                    assert!(error["message"].as_str().unwrap().contains("CODEX_HOME"));
+                    assert!(error["message"].as_str().unwrap().contains("codex login"));
+                }
+                assert!(
+                    !home.exists(),
+                    "the core must not initialize provider state"
+                );
+                assert!(!codex.methods().contains(&"thread/start".to_owned()));
+                if persistent {
+                    assert!(error["message"].as_str().unwrap().contains("ephemeral"));
+                }
+                assert_eq!(codex.sessions(), usize::from(implicit && !persistent));
+                codex.assert_no_failed_assertions();
+            }
+        }
+    }
+}
+
 /// The qualified 0.178.0 launch: strict config plus routing, telemetry and capability pins.
 fn argv() -> Value {
     let mut argv = vec![

@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Report a missing Codex home as `auth_check_failed` with setup instructions,
+  including for ephemeral configured runs, while retaining store attestation.
+
 - Report the provider and OS qualification reason for disabled configured
   `auto_approve` cells consistently in discovery, Rust and Python errors.
 - Retain disabled Codex configured `auto_approve` on every OS because of missing
