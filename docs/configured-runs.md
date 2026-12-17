@@ -3,9 +3,8 @@
 The library implements configured runs for Claude and Codex through the same
 `Client.start()` and `Client.run()` entry points as clean runs. Live-qualified
 ordinary runs, native deltas and `auto_deny` are enabled for Claude and Codex on
-macOS, Linux and Windows. A wire feature advertises implemented vocabulary,
-not permission
-to launch an unqualified route. Check the returned provider's
+macOS, Linux and Windows. Route eligibility is checked separately from wire
+feature negotiation. Check the returned provider's
 `feature_status(operation="run", permissions="user_cli")` before offering it.
 
 The enabled cells cover ordinary ephemeral configured runs, native answer deltas
@@ -28,14 +27,13 @@ retries are bounded by cancellation and the run deadline.
 Ordinary snapshots and explicit native answer deltas have independent
 qualification. Set `answer_deltas=True` only when the configured delta cell for
 that provider and OS is verified. Persistent runs, resume, output schemas and
-reports are refused before provider launch. Only the separately qualified
-`auto_deny` policy is enabled on macOS, Linux and Windows. No request is replayed
-using a weaker profile or a different provider.
+reports are refused before provider launch. Each automatic approval policy
+requires its own qualification in addition to the ordinary run route.
+An unsupported selection fails under the requested profile and provider.
 
 Codex configured runs require a workspace the CLI already trusts.
-`workspace_trusted=True` acknowledges the workspace in the application; it does
-not establish native CLI trust. The library writes no trust entry. Review trust
-in Codex before starting the run. [Issue #175](https://github.com/jannikjordan/agent-subprocess/issues/175).
+`workspace_trusted=True` records application consent. Establish native trust
+in Codex before starting the run. [Issue #175](https://github.com/jannikjordan/agent-subprocess/issues/175)
 
 ## Manual approvals
 
@@ -211,6 +209,12 @@ nonregular or protected targets, and multiply linked modification targets are
 refused. Windows namespaces, alternate data streams, reserved device names,
 trailing-dot/space aliases and other unqualified path forms are refused.
 
+Claude `auto_approve` requires the 0.8.0 core. Update the Python SDK and any
+separately installed core together. With the 0.8.0 SDK and the 0.7.0 core,
+discovery can report the policy as available. The request passes SDK preflight,
+then the core refuses it. `Client.run()` and `Session.wait()` return
+a `RunResult` with `status == "failed"` and `error.code == "unsupported_setting"`.
+
 Every other forwarded tool, including Bash, WebFetch, NotebookEdit and MCP,
 is refused, as are questions, plan exits and unknown request or input fields.
 Known outer metadata is ignored; any blocked path must resolve to the input's
@@ -259,8 +263,9 @@ request = RunRequest(
 )
 ```
 
-This example is accepted on qualified macOS, Linux and Windows workers. A disabled
-policy cell raises `RunSettingError` (`unsupported_setting`) before transport allocation.
+This example is accepted on qualified macOS, Linux and Windows workers. When the
+SDK rejects a policy cell at preflight, it raises `RunSettingError`
+(`unsupported_setting`) before allocating the transport.
 The refusal says to omit `approval_policy` and handle approvals with `events()`
 and `reply()`. The manual route still needs its own qualification. A worker
 missing the `approval_policy` hello bit returns `core_error` with the remedy

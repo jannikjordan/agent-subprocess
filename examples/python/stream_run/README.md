@@ -130,10 +130,8 @@ python examples/python/stream_run/stream.py --configured
 
 This prints the public `ProviderInfo.feature_status()` checks, then uses a
 labelled in-memory fixture to show a card, `run.reply()`, its receipt and the
-same receipt on the event stream. No CLI starts and no file is written.
-Configured provider/OS cells are disabled in this build. The fixture lets you
-try the display without changing those gates; it does not verify the SDK's
-configured transport or any provider behavior.
+same receipt on the event stream. The fixture runs without a CLI or the
+SDK transport and leaves the previewed file untouched.
 
 This console has no approval handler, so it replies with the offered refusal.
 The shared flow also refuses missing, late and unrecognized handler answers.
@@ -145,6 +143,8 @@ an existing workspace and its configuration:
 ```sh
 python examples/python/stream_run/stream.py --configured --live --model haiku --cwd /path/to/workspace --workspace-trusted
 ```
+
+With `--provider codex`, use a workspace Codex already trusts.
 
 The feature checks print the reason and enabling settings when a selection
 is unavailable, including `--answer-deltas`. Eligibility never grants workspace

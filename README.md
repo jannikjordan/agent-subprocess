@@ -67,6 +67,11 @@ Support varies by feature and run mode. See the
 routes, refusals and unverified combinations, and the
 [platform notes](docs/versioning.md#install-a-release-wheel) for OS limits.
 
+Configured ephemeral runs support manual approvals, native answer deltas
+and `auto_deny` for both providers on macOS, Linux and Windows. Claude also
+supports `auto_approve` for eligible workspace file tools. Codex configured
+`auto_approve` remains disabled. [Configured run requirements](docs/configured-runs.md)
+
 ## Install
 
 To use the Python SDK, download the wheel for your platform from
@@ -114,8 +119,3 @@ For a check without provider access, try the
 [MIT](LICENSE) covers the project code and documentation.
 Each provider's terms govern access to its service:
 [personal use and terms](docs/integration.md#personal-use).
-
-Configured one-turn runs for Claude and Codex implement the public wire and manual
-approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Auto-approve remains disabled for both providers. See
-[configured runs](docs/configured-runs.md) for consent, discovery, receipts and refusal remedies.
