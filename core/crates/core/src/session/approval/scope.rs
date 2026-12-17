@@ -1,11 +1,13 @@
 //! Retained native evidence. Decoding evidence never grants permission.
 
+use super::filesystem::PathEvidence;
 use super::{Key, Request, offered_refusal};
 use serde_json::Value;
 
 /// Absence is distinct from a native false, null or empty value.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub(crate) enum Proof<T> {
+    #[default]
     Missing,
     Proven(T),
 }
@@ -19,6 +21,23 @@ pub(crate) enum Action {
     ClaudeWrite,
     ClaudeEdit,
     Unknown,
+}
+
+/// Provider-decoded qualification, never populated from public reply JSON.
+/// Missing is the default for every obligation. Adapters must qualify native target
+/// interpretation, creation behavior and execution scope before supplying true.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[allow(dead_code)]
+pub(crate) struct Qualification {
+    pub thread: Proof<String>,
+    pub native_turn: Proof<String>,
+    pub mode: Proof<String>,
+    pub attestation: Proof<u64>,
+    pub action_revision: Proof<u64>,
+    pub closed_schema: Proof<bool>,
+    pub local_execution: Proof<bool>,
+    pub bounded_effects: Proof<bool>,
+    pub paths: Vec<PathEvidence>,
 }
 
 /// Immutable observations, not a policy verdict. Provider qualification must
@@ -35,9 +54,11 @@ pub(crate) struct Evidence {
     displayed_action: Value,
     mode: Proof<String>,
     attestation: Proof<u64>,
+    action_revision: Proof<u64>,
     closed_schema: Proof<bool>,
     local_execution: Proof<bool>,
     bounded_effects: Proof<bool>,
+    paths: Vec<PathEvidence>,
 }
 
 impl Evidence {
@@ -72,10 +93,28 @@ impl Evidence {
             native,
             mode: Proof::Missing,
             attestation: Proof::Missing,
+            action_revision: Proof::Missing,
             closed_schema: Proof::Missing,
             local_execution: Proof::Missing,
             bounded_effects: Proof::Missing,
+            paths: Vec::new(),
         }
+    }
+
+    /// Consume decoded evidence and attach immutable provider-native qualification.
+    /// This does not bypass the evaluator or enable a provider policy cell.
+    #[allow(dead_code)] // Consumed by separately owned provider bundles.
+    pub(crate) fn with_qualification(mut self, proof: Qualification) -> Self {
+        self.thread = proof.thread;
+        self.native_turn = proof.native_turn;
+        self.mode = proof.mode;
+        self.attestation = proof.attestation;
+        self.action_revision = proof.action_revision;
+        self.closed_schema = proof.closed_schema;
+        self.local_execution = proof.local_execution;
+        self.bounded_effects = proof.bounded_effects;
+        self.paths = proof.paths;
+        self
     }
 
     /// Bind the core-assigned operation instance before publication, once only.
@@ -92,8 +131,10 @@ impl Evidence {
 pub(super) fn evaluate(request: &Request) -> Option<&'static str> {
     let evidence = request.evidence.as_ref()?;
     let preview = &request.preview;
-    if evidence.key != request.key
+    if evidence.paths.iter().any(|p| p.revalidate().is_err())
+        || evidence.key != request.key
         || evidence.revision == 0
+        || !matches!(evidence.action_revision, Proof::Proven(r) if r > 0)
         || !matches!(&evidence.thread, Proof::Proven(s) if !s.is_empty())
         || !matches!(&evidence.native_turn, Proof::Proven(s) if !s.is_empty())
         || request.key.item.as_ref().is_none_or(|s| s.is_empty())
@@ -168,6 +209,7 @@ pub(super) fn qualify(request: &mut Request) {
     e.native_turn = Proof::Proven("u".into());
     e.mode = Proof::Proven("ask".into());
     e.attestation = Proof::Proven(request.key.generation);
+    e.action_revision = Proof::Proven(1);
     e.closed_schema = Proof::Proven(true);
     e.local_execution = Proof::Proven(true);
     e.bounded_effects = Proof::Proven(true);
@@ -192,6 +234,54 @@ mod tests {
     }
 
     #[test]
+    fn production_construction_defaults_missing_and_rechecks_held_native_write() {
+        use super::super::filesystem::Workspace;
+        use crate::platform::TemporaryDirectory;
+        let temp = TemporaryDirectory::for_test();
+        let workspace = Workspace::retain(temp.path()).unwrap();
+        let path = temp.path().join("file");
+        std::fs::write(&path, "old").unwrap();
+        let mut r = qualified();
+        r.preview["action"]["input"]["file_path"] = json!(path);
+        r.preview["action"]["paths"] = json!([path]);
+        let native = serde_json::json!({"native":"retained"});
+        let decoded = Evidence::decode("claude", &r.key, native.clone(), &r.preview);
+        r.evidence = Some(decoded.clone().with_qualification(Qualification::default()));
+        assert_eq!(evaluate(&r), None);
+        r.evidence = Some(decoded.with_qualification(Qualification {
+            thread: Proof::Proven("thread".into()),
+            native_turn: Proof::Proven("turn".into()),
+            mode: Proof::Proven("ask".into()),
+            attestation: Proof::Proven(r.key.generation),
+            action_revision: Proof::Proven(2),
+            closed_schema: Proof::Proven(true),
+            local_execution: Proof::Proven(true),
+            bounded_effects: Proof::Proven(true),
+            paths: vec![workspace.resolve(&path).unwrap()],
+        }));
+        assert_eq!(r.evidence.as_ref().unwrap().native, native);
+        assert_eq!(evaluate(&r), Some("allow"));
+        let live = super::super::Live::with_policy(&r, Some("auto_approve".into()));
+        let reply = r.reply("allow", None);
+        assert!(
+            live.accepts(&reply),
+            "preview={} eligibility={:?}",
+            live.request.preview,
+            evaluate(&live.request)
+        );
+        std::fs::write(&path, "changed").unwrap();
+        assert_eq!(evaluate(&r), None);
+        assert!(!live.accepts(&reply));
+        r.restrict_policy("auto_approve");
+        assert!(
+            !r.preview["decisions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("allow"))
+        );
+    }
+
+    #[test]
     fn every_scope_guard_removes_positive_at_all_three_boundaries() {
         for guard in [
             "missing",
@@ -203,6 +293,7 @@ mod tests {
             "thread",
             "native_turn",
             "revision",
+            "action_revision",
             "mode",
             "attestation",
             "schema",
@@ -232,6 +323,7 @@ mod tests {
                 }
                 "thread" => r.evidence.as_mut().unwrap().thread = Proof::Missing,
                 "native_turn" => r.evidence.as_mut().unwrap().native_turn = Proof::Missing,
+                "action_revision" => r.evidence.as_mut().unwrap().action_revision = Proof::Missing,
                 "revision" => r.evidence.as_mut().unwrap().revision = 0,
                 "mode" => r.evidence.as_mut().unwrap().mode = Proof::Proven("full_access".into()),
                 "attestation" => r.evidence.as_mut().unwrap().attestation = Proof::Missing,

@@ -7,11 +7,12 @@ mod digest;
 #[cfg(test)]
 mod tests;
 
+use super::filesystem::{Identity, alias, identity, open, resolve_nearest};
 use crate::{failure::Failure, platform::Environment, providers::Provider};
 use std::{
     collections::HashSet,
     ffi::OsStr,
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -95,74 +96,6 @@ pub(crate) fn risky(provider: Provider, source: Source, key: &str) -> Failure {
             source.name()
         ),
     )
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Identity(Vec<u8>);
-fn identity(file: &File) -> std::io::Result<Identity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        Ok(Identity(
-            [meta.dev().to_le_bytes(), meta.ino().to_le_bytes()].concat(),
-        ))
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-        };
-        let mut info = FILE_ID_INFO::default();
-        // SAFETY: FileIdInfo writes FILE_ID_INFO into the live output buffer.
-        if unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileIdInfo,
-                (&mut info as *mut FILE_ID_INFO).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Identity(
-            [
-                info.VolumeSerialNumber.to_le_bytes().as_slice(),
-                &info.FileId.Identifier,
-            ]
-            .concat(),
-        ))
-    }
-}
-
-fn alias(meta: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
-fn open(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Open the reparse point itself, including directory handles.
-        options.custom_flags(0x00200000 | 0x02000000);
-    }
-    options.open(path)
 }
 
 // Resolve Git's explicit relative pointers while rejecting aliases along the route.
@@ -484,6 +417,23 @@ impl Screen {
         }
         Ok(())
     }
+    /// Revalidate the retained source inventory with its original launch environment.
+    pub(crate) fn recheck_retained(&self) -> Result<()> {
+        self.recheck(&self.environment)
+    }
+
+    /// Match screened source paths and identities, including absent sources and aliases.
+    /// Call recheck first so an old source inventory cannot qualify a new target.
+    pub(crate) fn protects(&self, path: &Path, id: Option<&Identity>) -> bool {
+        self.witnesses.iter().filter(|w| !w.directory).any(|w| {
+            w.path == path
+                || resolve_nearest(&w.path)
+                    .ok()
+                    .is_some_and(|r| r.target == path)
+                || id.is_some_and(|id| w.stamp.as_ref().is_some_and(|s| &s.id == id))
+        })
+    }
+
     /// Keep filesystem reads and hashing off the lifecycle executor.
     pub(crate) async fn check_async(&self, environment: Environment) -> Result<()> {
         let screen = self.clone();

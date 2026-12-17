@@ -102,6 +102,7 @@ class ConfiguredPolicyTest(unittest.TestCase):
                 path.write_text(json.dumps(data))
                 self.assertFalse(generator.policy_evidence())
                 rows[0]['enabled'] = True
+                rows[0].pop('qualified_reason')
                 path.write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
                     generator.policy_evidence()

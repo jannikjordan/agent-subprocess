@@ -164,25 +164,37 @@ impl OpenSession {
         {
             return Err(invalid());
         }
+        let policy_operation = if one_turn::active() {
+            "run"
+        } else {
+            "interactive"
+        };
+        let policy_retention = if resume.is_some() {
+            "resume"
+        } else if ephemeral {
+            "ephemeral"
+        } else {
+            "persistent"
+        };
         let approval_policy = approval::check_policy(
             frame.get("approval_policy"),
-            if one_turn::active() {
-                "run"
-            } else {
-                "interactive"
-            },
+            policy_operation,
             provider.name(),
             mode,
-            if resume.is_some() {
-                "resume"
-            } else if ephemeral {
-                "ephemeral"
-            } else {
-                "persistent"
-            },
+            policy_retention,
         )
         .or_else(|failure| {
-            if failure.message == crate::run_rules::POLICY_UNAVAILABLE
+            if failure.message
+                == crate::run_rules::policy_unavailable(
+                    policy_operation,
+                    provider.name(),
+                    crate::platform::current()
+                        .map(|os| os.name())
+                        .unwrap_or("unknown"),
+                    mode,
+                    policy_retention,
+                    frame["approval_policy"].as_str().unwrap_or(""),
+                )
                 && (approval::policy_fixture(&frame) || one_turn::fixture_enabled())
             {
                 Ok(frame["approval_policy"].as_str().map(str::to_owned))

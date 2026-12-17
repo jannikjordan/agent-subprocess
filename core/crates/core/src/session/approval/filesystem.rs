@@ -1,0 +1,293 @@
+//! Retained filesystem observations. These are not provider qualification or isolation.
+#![allow(dead_code)] // Provider bundles consume this interface without enabling policy cells.
+
+use crate::user_cli::{
+    filesystem::{Identity, alias},
+    screen::Screen,
+};
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+    time::SystemTime,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unsupported {
+    PathForm,
+    Metadata,
+    OutsideWorkspace,
+    NonRegular,
+    ProtectedSource,
+    Changed,
+}
+
+type Result<T> = std::result::Result<T, Unsupported>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Observation {
+    path: PathBuf,
+    resolved: PathBuf,
+    id: Identity,
+    links: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+    directory: bool,
+    symlink: bool,
+}
+
+/// The core retains a canonical workspace instead of accepting a new base per request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Workspace(PathBuf);
+impl Workspace {
+    /// Retain the canonical directory once, at operation startup.
+    pub(crate) fn retain(path: &Path) -> Result<Self> {
+        let canonical = fs::canonicalize(path).map_err(|_| Unsupported::Metadata)?;
+        if !fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
+            return Err(Unsupported::NonRegular);
+        }
+        Ok(Self(canonical))
+    }
+
+    /// Resolve a native absolute path and retain every existing ancestor identity.
+    /// Missing suffixes are observations only; native creation semantics need qualification.
+    pub(crate) fn resolve(&self, native: &Path) -> Result<PathEvidence> {
+        validate_native_path(native)?;
+        #[cfg(windows)]
+        {
+            // Reparse behavior has no qualification yet. Refuse before following it.
+            let mut prefix = PathBuf::new();
+            for component in native.components() {
+                prefix.push(component.as_os_str());
+                if matches!(component, Component::Prefix(_)) {
+                    continue;
+                }
+                match fs::symlink_metadata(&prefix) {
+                    Ok(meta) if alias(&meta) => return Err(Unsupported::PathForm),
+                    Ok(_) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => return Err(Unsupported::Metadata),
+                }
+            }
+        }
+        let resolution = crate::user_cli::filesystem::resolve_nearest(native)
+            .map_err(|_| Unsupported::Metadata)?;
+        let resolved = resolution.target;
+        let nearest = resolution.canonical_existing;
+        let existing = resolution.existing;
+        let exists = resolution.exists;
+        if !resolved.starts_with(&self.0) {
+            return Err(Unsupported::OutsideWorkspace);
+        }
+        let mut observations = Vec::new();
+        // Observe both names used by native reopening and the resolved directory chain.
+        for path in existing.ancestors().chain(nearest.ancestors()) {
+            if !observations.iter().any(|o: &Observation| o.path == path) {
+                observations.push(observe(path)?);
+            }
+        }
+        let target = &observations[0];
+        if exists && target.directory {
+            return Err(Unsupported::NonRegular);
+        }
+        if !exists && !target.directory {
+            return Err(Unsupported::NonRegular);
+        }
+        Ok(PathEvidence {
+            workspace: self.clone(),
+            native: native.into(),
+            resolved,
+            nearest_parent: nearest,
+            exists,
+            observations,
+            protection: None,
+        })
+    }
+}
+
+/// Retain the same screened inventory, not a second list of protected paths.
+#[derive(Clone)]
+struct Protection(std::sync::Arc<Screen>);
+impl std::fmt::Debug for Protection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScreenedSources")
+    }
+}
+impl PartialEq for Protection {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Protection {}
+
+/// An immutable snapshot rechecked by the shared evaluator before native submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PathEvidence {
+    workspace: Workspace,
+    native: PathBuf,
+    resolved: PathBuf,
+    nearest_parent: PathBuf,
+    exists: bool,
+    observations: Vec<Observation>,
+    protection: Option<Protection>,
+}
+impl PathEvidence {
+    /// Resolved target, including the missing suffix for new files.
+    pub(crate) fn resolved(&self) -> &Path {
+        &self.resolved
+    }
+    /// Nearest existing target or parent. Missing suffixes do not prove creation safety.
+    pub(crate) fn nearest_existing(&self) -> &Path {
+        &self.nearest_parent
+    }
+    /// Whether the original target existed as a regular file.
+    pub(crate) fn exists(&self) -> bool {
+        self.exists
+    }
+    /// Existing regular-file link count, absent for a new target.
+    pub(crate) fn link_count(&self) -> Option<u64> {
+        self.exists.then_some(self.observations[0].links)
+    }
+    /// Existing regular-file native identity, absent for a new target.
+    pub(crate) fn identity(&self) -> Option<&Identity> {
+        self.exists.then_some(&self.observations[0].id)
+    }
+    /// Compare both screened paths and IDs. The source inventory remains owned by Screen.
+    pub(crate) fn protected_by(&self, screen: &Screen) -> bool {
+        screen.protects(self.resolved(), self.identity())
+    }
+    /// Attach the existing screened source inventory and reject protected aliases.
+    /// Retained source stability and protection are checked again by the evaluator.
+    pub(crate) fn excluding_screened(mut self, screen: &Screen) -> Result<Self> {
+        screen
+            .recheck_retained()
+            .map_err(|_| Unsupported::Changed)?;
+        if self.protected_by(screen) {
+            return Err(Unsupported::ProtectedSource);
+        }
+        self.protection = Some(Protection(std::sync::Arc::new(screen.clone())));
+        Ok(self)
+    }
+    /// Re-resolve the original native spelling and compare target and ancestor observations.
+    /// Native reopening remains non-atomic and requires a trusted stable workspace.
+    pub(crate) fn revalidate(&self) -> Result<()> {
+        if let Some(protection) = &self.protection {
+            protection
+                .0
+                .recheck_retained()
+                .map_err(|_| Unsupported::Changed)?;
+            if self.protected_by(&protection.0) {
+                return Err(Unsupported::ProtectedSource);
+            }
+        }
+        let mut expected = self.clone();
+        expected.protection = None;
+        let current = self.workspace.resolve(&self.native)?;
+        if current != expected {
+            return Err(Unsupported::Changed);
+        }
+        Ok(())
+    }
+}
+
+fn observe(path: &Path) -> Result<Observation> {
+    let lexical = fs::symlink_metadata(path).map_err(|_| Unsupported::Metadata)?;
+    let resolved = fs::canonicalize(path).map_err(|_| Unsupported::Metadata)?;
+    let meta = fs::metadata(&resolved).map_err(|_| Unsupported::Metadata)?;
+    // Never open a FIFO, socket or device to discover its type or identity.
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(Unsupported::NonRegular);
+    }
+    #[cfg(unix)]
+    let (id, links) = {
+        use std::os::unix::fs::MetadataExt;
+        (Identity::from_metadata(&meta), meta.nlink())
+    };
+    #[cfg(windows)]
+    let (id, links) = {
+        use crate::user_cli::filesystem::{identity, open};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // Resolve first; shared open refuses following a substituted reparse point.
+        let file = open(&resolved).map_err(|_| Unsupported::Metadata)?;
+        let current = file.metadata().map_err(|_| Unsupported::Metadata)?;
+        if alias(&current)
+            || current.is_dir() != meta.is_dir()
+            || (!current.is_dir() && !current.is_file())
+        {
+            return Err(Unsupported::Metadata);
+        }
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the live file handle and output buffer are valid for this call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(Unsupported::Metadata);
+        }
+        (
+            identity(&file).map_err(|_| Unsupported::Metadata)?,
+            u64::from(info.nNumberOfLinks),
+        )
+    };
+    Ok(Observation {
+        path: path.into(),
+        resolved,
+        id,
+        links: if meta.is_dir() { 0 } else { links },
+        // Directory content changes are not file identity changes.
+        len: if meta.is_dir() { 0 } else { meta.len() },
+        modified: if meta.is_dir() {
+            None
+        } else {
+            Some(meta.modified().map_err(|_| Unsupported::Metadata)?)
+        },
+        directory: meta.is_dir(),
+        symlink: alias(&lexical),
+    })
+}
+
+/// Refuse unqualified native spellings before filesystem access.
+pub(crate) fn validate_native_path(path: &Path) -> Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(Unsupported::PathForm);
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let spelling = path.to_str().ok_or(Unsupported::PathForm)?;
+        if spelling.split(['/', '\\']).any(|s| matches!(s, "." | "..")) {
+            return Err(Unsupported::PathForm);
+        }
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        {
+            return Err(Unsupported::PathForm);
+        }
+        for component in path.components() {
+            if let Component::Normal(name) = component {
+                let name = name.to_str().ok_or(Unsupported::PathForm)?;
+                let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+                let reserved = matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                ) || ["COM", "LPT"].iter().any(|p| {
+                    stem.strip_prefix(p).is_some_and(|s| {
+                        matches!(
+                            s,
+                            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                        )
+                    })
+                });
+                if reserved || name.ends_with(['.', ' ']) || name.contains([':', '\0']) {
+                    return Err(Unsupported::PathForm);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

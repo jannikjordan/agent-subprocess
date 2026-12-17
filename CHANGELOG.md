@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Report the provider and OS qualification reason for disabled configured
+  `auto_approve` cells consistently in discovery, Rust and Python errors.
+
 - Centralize automatic approval eligibility in Rust with retained native scope
   evidence and explicit missing proofs. Python selects core-qualified one-use
   choices without inspecting commands, tools or paths. Automatic approval stays

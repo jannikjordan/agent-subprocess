@@ -310,11 +310,16 @@ with `unsupported_setting`.
 Both request types accept keyword-only `approval_policy=None`, `"auto_approve"`
 or `"auto_deny"`. Omission preserves manual chat behavior. Configured ephemeral
 runs enable `auto_deny` for Claude and Codex on macOS, Linux and Windows.
-Interactive policy cells remain disabled. `auto_approve` is disabled on
-every OS: Codex auto-grants were never observed; patch requests omit environment,
-while the shell trigger remains unconfirmed
-([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)); Claude requests
-lack the network marker needed to refuse network tools
+Interactive policy cells remain disabled. Configured `auto_approve` is disabled on
+every OS. Its error message and `ProviderInfo.feature_status()` use the same
+provider and OS cell:
+
+> auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.
+
+The provider labels are `Codex` and `Claude`; OS labels are `macOS`, `Linux` and
+`Windows`. The closed qualification reasons are `missing native patch-locality proof`
+for Codex ([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)) and
+`file-tool scope qualification incomplete` for Claude
 ([#174](https://github.com/jannikjordan/agent-subprocess/issues/174)).
 A disabled cell raises `SessionError` at chat open or `RunSettingError` at run entry
 with `unsupported_setting`, before transport allocation or provider launch.

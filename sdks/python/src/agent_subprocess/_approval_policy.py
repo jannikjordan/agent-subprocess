@@ -33,5 +33,5 @@ def check(policy, *, operation, provider, mode, retention, os=None):
         return "unsupported_setting", config["elevated"]
     row = (operation, provider, host_os() if os is None else os, mode, retention, policy)
     if row not in tables.POLICY_EVIDENCE:
-        return "unsupported_setting", config["unavailable"]
+        return "unsupported_setting", tables.POLICY_DISABLED.get(row, config["unavailable"])
     return None

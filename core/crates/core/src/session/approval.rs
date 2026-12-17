@@ -1,7 +1,9 @@
 //! Approval identities and reply validation shared by all session adapters.
 
+pub(crate) mod filesystem;
 mod scope;
-pub(crate) use scope::Evidence;
+#[allow(unused_imports)]
+pub(crate) use scope::{Evidence, Proof, Qualification};
 
 use super::{Command, Result, identifier, invalid};
 use crate::failure::Failure;
@@ -637,7 +639,10 @@ pub(crate) fn check_policy(
         .map(|os| os.name())
         .unwrap_or("unknown");
     if !POLICY_EVIDENCE.contains(&(operation, provider, os, mode, retention, policy)) {
-        return Err(Failure::new("unsupported_setting", POLICY_UNAVAILABLE));
+        return Err(Failure::new(
+            "unsupported_setting",
+            policy_unavailable(operation, provider, os, mode, retention, policy),
+        ));
     }
     Ok(Some(policy.to_owned()))
 }
@@ -805,7 +810,14 @@ fn policy_cells_follow_evidence_and_elevated_modes_refuse() {
                             if matches!(mode, "auto_review" | "full_access") {
                                 crate::run_rules::POLICY_ELEVATED
                             } else {
-                                crate::run_rules::POLICY_UNAVAILABLE
+                                crate::run_rules::policy_unavailable(
+                                    operation,
+                                    provider,
+                                    crate::platform::current().unwrap().name(),
+                                    mode,
+                                    retention,
+                                    policy,
+                                )
                             }
                         );
                     }

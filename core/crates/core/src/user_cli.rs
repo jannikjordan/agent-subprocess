@@ -1,5 +1,6 @@
 //! Child environment shared by the restricted and user CLI launch profiles.
 
+pub(crate) mod filesystem;
 pub(crate) mod screen;
 
 use crate::failure::Failure;
