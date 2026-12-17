@@ -211,8 +211,7 @@ async fn stalled(provider: Provider) {
         .collect();
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0]["data"]["outcome"], "failed");
-    assert!(root.path().join("native-eof").exists());
-    let records = fs::read_to_string(root.path().join("observations.jsonl")).unwrap();
+    let records = eof_records(root.path(), wall).await;
     let records: Vec<Value> = records
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -239,4 +238,40 @@ async fn claude_native_stalled_interruption_uses_virtual_time() {
 #[tokio::test]
 async fn codex_native_stalled_interruption_uses_virtual_time() {
     stalled(Provider::Codex).await;
+}
+
+/// Wait for the fake's acknowledgement before reading its EOF effects.
+async fn eof_records(root: &Path, wall: std::time::Instant) -> String {
+    // Session completion closes stdin, but the OS may schedule the fake later.
+    // Its completed record acknowledges every script step, including the EOF marker.
+    let records = loop {
+        let records = fs::read_to_string(root.join("observations.jsonl")).unwrap();
+        if records.lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|record| record["completed"] == true)
+        }) {
+            break records;
+        }
+        assert!(
+            wall.elapsed() < Duration::from_secs(10),
+            "native fixture did not acknowledge EOF: {records}"
+        );
+        tokio::task::yield_now().await;
+    };
+    assert!(root.join("native-eof").exists());
+    records
+}
+
+#[tokio::test]
+async fn native_eof_assertion_waits_for_acknowledgement() {
+    let root = TemporaryDirectory::for_test();
+    let observations = root.path().join("observations.jsonl");
+    fs::write(&observations, b"").unwrap();
+    let reader = eof_records(root.path(), std::time::Instant::now());
+    let fake = async {
+        // Force the reader to encounter pending evidence before the fake finishes.
+        tokio::task::yield_now().await;
+        fs::write(root.path().join("native-eof"), b"").unwrap();
+        fs::write(&observations, b"{\"completed\":true}\n").unwrap();
+    };
+    tokio::join!(reader, fake);
 }

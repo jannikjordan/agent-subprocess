@@ -192,13 +192,13 @@ def begin_ipc(*, deadline=None, start_deadline=None):
     return audit
 
 
-def observe_ipc(window, pid, *, auth=False, provider_trace=False):
+def observe_ipc(window, pid, *, auth=False, provider_trace=False, probe_timeout=IPC_PROBE_TIMEOUT):
     """Return only exact IPC names and the auth-activity verdict for the full window."""
     window.emit("end")
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
     incomplete = "The Keychain or trust IPC diagnostics were incomplete."
     now = time.monotonic()
-    probe_deadline = now + IPC_PROBE_TIMEOUT
+    probe_deadline = now + probe_timeout
     if window.deadline is not None:
         probe_deadline = min(probe_deadline, window.deadline)
     query_deadline = probe_deadline - IPC_PROBE_GRACE_SECONDS

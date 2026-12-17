@@ -65,7 +65,13 @@ responses.
 
 Release checks run the native IPC witness tests serially on macOS before
 the fixture suites. The tests use synthetic messages in the real unified
-log. Both tests must run and pass. To run them from a checkout on macOS,
+log. Each test retries snapshots of the same witness window for up to 60
+seconds, including probe startup and reaping. Missing witnesses or a query
+timeout still fail the required job: skipping would remove the real-host
+coverage required by #107. This dedicated budget allows delayed log delivery
+on shared runners; ordinary live probes retain their 13-second query budget
+and campaign deadlines. Both tests must run and pass.
+To run them from a checkout on macOS,
 use `PYTHONPATH=scripts python3 -B tests/live_native_witnesses.py`.
 
 Pull requests into `main` also build and smoke test the release artifacts.
