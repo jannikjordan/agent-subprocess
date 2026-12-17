@@ -7,7 +7,7 @@ workspace and needs no provider account.
 
 ## Run offline
 
-Install the 0.6.0 platform wheel or follow the
+Install the v0.8.0 platform wheel or follow the
 [checkout setup](../analysis_job/README.md#set-up-a-checkout).
 From the repository root, run:
 
@@ -78,10 +78,8 @@ python examples/python/assistant_sidebar/sidebar.py run --handle-approvals
 ```
 
 Both commands print actual static feature eligibility and use a labelled
-in-memory fixture for the cards and receipts. No provider starts and the
-previewed file is never written. This demonstrates the console flow while
-configured provider/OS cells remain disabled; it does not qualify a real
-configured route or test the SDK transport.
+in-memory fixture for the cards and receipts. The fixture runs without a CLI
+or the SDK transport and leaves the previewed file untouched.
 
 Without a handler the card is denied immediately. With `--handle-approvals`,
 type the displayed positive decision exactly to approve that action. Enter,
@@ -93,7 +91,8 @@ The console distinguishes the approval resolution from the reply receipt.
 A receipt saying `accepted` means the reply command was accepted. The same
 receipt also appears on the stream. A rejected reply cancels the run.
 
-To request a real configured turn, acknowledge the workspace and CLI setup:
+To request a real configured turn, choose a workspace Codex already trusts
+and acknowledge its CLI setup:
 
 ```sh
 python examples/python/assistant_sidebar/sidebar.py run --live --cwd /path/to/workspace --workspace-trusted --handle-approvals --prompt "Suggest a notes update"

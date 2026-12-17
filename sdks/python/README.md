@@ -45,6 +45,10 @@ Python 3.11 or newer, no Python dependencies. Release wheels cover macOS
 (Apple Silicon), Linux (x64 and arm64), and Windows (x64 and arm64). The
 [MIT license](LICENSE) applies.
 
-Configured one-turn runs for Claude and Codex implement the public wire and manual
-approval API, with every provider/OS cell disabled pending qualification. See
-[configured runs](../../docs/configured-runs.md) for consent, discovery, receipts and refusal remedies.
+Configured ephemeral runs support manual approvals, native answer deltas and
+`auto_deny` for Claude and Codex on macOS, Linux and Windows. Claude also
+supports `auto_approve` for eligible workspace file tools. Codex requires a
+workspace the CLI already trusts and supports manual approvals or `auto_deny`.
+Check eligibility with `list_providers(operation="run")` and
+`ProviderInfo.feature_status(operation="run", permissions="user_cli")`.
+[Configured run requirements](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/configured-runs.md)
