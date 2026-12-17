@@ -73,6 +73,16 @@ Before the account check and the prompt, each operation probes the binary:
   after its other checks, for at most 5 seconds.
   `ProviderInfo.version` is null when the probe times out or returns an
   unrecognized banner. Inventory accepts prerelease and build suffixes.
+- Required version checks for configured runs and ephemeral chat use the
+  remaining operation or startup deadline, including CLI startup. A slow
+  launch is not limited by the five-second inventory metadata budget.
+  Timeout, cancellation and launch errors retain their own error codes.
+  Unusable output and versions below the required floor remain
+  `unsupported_setting` refusals before any prompt.
+- Optional inventory evaluates configured floors from that same metadata
+  reply, including a missing reply, without starting another version probe.
+  Successful version output is shared by full command arguments within one
+  operation. Failed probes are not cached.
 - Ephemeral chat checks the CLI version before opening a session.
   [Minimum versions and banner requirements](session-contract.md#interactive-sessions)
 - Every option the operation is about to pass must be declared in the `Options:`

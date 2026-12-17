@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Use the caller's deadline for required CLI version qualification instead of
+  the optional five-second inventory cap. Preserve timeout, cancellation and
+  launch errors, share successful version replies, and keep failed optional
+  probes from triggering another inventory qualification probe.
+- Await fake-core cleanup before removing exact-value test directories on
+  Windows and Linux, without retrying directory deletion.
+
 - Screen Codex's Darwin system configuration through the fixed OS path while
   retaining user-path symlink refusals. Accept ordinary model, effort and tier
   preferences without clearing the tier on either native request.

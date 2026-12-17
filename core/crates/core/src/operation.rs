@@ -202,11 +202,8 @@ fn without_compatible<T>(incompatible: Option<T>, error: Option<std::io::Error>)
 async fn configured_version(provider: Provider, installation: &Installation<'_>) -> Result<()> {
     installation
         .require_version(
-            match provider {
-                Provider::Claude => crate::compat::CLAUDE_CONFIGURED_MINIMUM,
-                Provider::Codex => crate::compat::CODEX_CONFIGURED_MINIMUM,
-            },
-            "user configuration (permissions=\"user_cli\")",
+            crate::compat::configured_minimum(provider),
+            crate::compat::CONFIGURED_FEATURE,
         )
         .await
 }
@@ -1108,7 +1105,8 @@ async fn probe_provider(
                 deadline,
             )
             .await;
-            info.version = installation.read_version().await?;
+            let version_facts = installation.version_facts().await?;
+            info.version = version_facts.version();
             if operation != Some("run") {
                 return outcome;
             }
@@ -1145,13 +1143,9 @@ async fn probe_provider(
                     };
                     match installation.missing(&[&launch]).await? {
                         Some(problem) => Some(problem),
-                        None => match configured_version(provider, &installation).await {
-                            Ok(()) => None,
-                            Err(Error::Fail(failure)) if failure.code == "unsupported_setting" => {
-                                Some(failure.message)
-                            }
-                            Err(error) => return Err(error),
-                        },
+                        None => version_facts
+                            .configured_failure()
+                            .map(|failure| failure.message),
                     }
                 } else {
                     Some(evidence::CONFIGURED_UNAVAILABLE.to_owned())
@@ -1636,6 +1630,27 @@ mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn version_probe_run_inventory_does_not_repeat_optional_failure() {
+        crate::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let (_handle, stop) = crate::process::stop_channel();
+        let platform = platform::current().unwrap();
+        let binary = inventory_candidate(root.path(), "inventory", "2.1.351 (Claude Code)", &[]);
+        let argv = [binary.to_str().unwrap().to_owned()];
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = calls.clone();
+        crate::compat::VERSION_CAPTURE.scope(Box::new(move |_| {
+            seen.set(seen.get() + 1);
+            Err(Failure::timeout().into())
+        }), evidence::TEST_CONFIGURED_ROUTES.scope(vec![(Provider::Claude, platform)], async {
+            let info = provider_info_for(Provider::Claude, Some(&argv), false, Some("run"), &stop, Instant::now() + Duration::from_secs(15)).await;
+            assert!(info.version.is_none());
+            assert!(info.to_json()["feature_checks"]["run"]["route_checks"]["user_cli/ephemeral"].is_string());
+            assert_eq!(calls.get(), 1, "inventory must not retry optional metadata as required qualification");
+        })).await;
+    }
+
     struct PrivateSelector<'a> {
         provider: Provider,
         platform: Platform,
@@ -1675,14 +1690,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let version = candidate.read_version().await.unwrap().unwrap_or_default();
-                if candidate.compatible()
-                    && crate::compat::meets_ephemeral_minimum(
-                        self.provider,
-                        version.as_bytes(),
-                        self.floor,
-                    )
-                {
+                let qualified = candidate
+                    .require_version(self.floor, "synthetic configured route")
+                    .await
+                    .is_ok();
+                if candidate.compatible() && qualified {
                     return Some(path);
                 }
             }
