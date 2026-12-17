@@ -1013,7 +1013,7 @@ rejected `command_result`.
 | `permission_denied` | The host denied access, the workspace has project Codex configuration, or the provider exposed or used a tool outside the profile. |
 | `auth_required` | The CLI is not signed in. |
 | `subscription_required` | The account is not a supported subscription. |
-| `auth_check_failed` | The CLI returned an unreadable account status. |
+| `auth_check_failed` | The CLI returned an unreadable account status, or the Codex home is missing (check `CODEX_HOME` and run `codex login`). |
 | `quota_exceeded` | The provider reported a usage or rate limit. |
 | `provider_error` | The provider reported a failure, or the host could not run or contain the CLI. |
 | `protocol_error` | The provider CLI broke its output contract, including record and answer caps. |
