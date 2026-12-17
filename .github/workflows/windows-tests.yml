@@ -10,9 +10,15 @@ permissions:
 
 jobs:
   fixtures:
+    # The 3.11 job keeps the name "fixtures"; the 3.15 job is "fixtures (Python 3.15)".
+    name: fixtures${{ matrix.python != '3.11' && format(' (Python {0})', matrix.python) || '' }}
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-windows-tests'
     runs-on: windows-2025
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.15']
     env:
       DO_NOT_TRACK: '1'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
@@ -27,7 +33,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: ${{ matrix.python }}
       # The tests build the debug core and the fakes through _binaries.py.
       - name: Select the stable Rust toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
