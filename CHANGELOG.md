@@ -15,15 +15,18 @@ Released 2026-12-17.
   Fixtures cover forwarded `Read` requests. Other forwarded requests are
   refused. Native allow rules, hooks and plugins can act outside this approval
   flow. Use a trusted workspace and keep it stable during the run.
-  [File-tool scope](docs/configured-runs.md#optional-approval-policies)
+  [File-tool scope](https://github.com/jannikjordan/agent-subprocess/blob/v0.8.0/docs/configured-runs.md#optional-approval-policies)
 
 ### Changed
 
-- To offer Claude auto-approve, update the Python SDK and any separately
-  installed core together. Call `list_providers(operation="run")` and use
-  `ProviderInfo.feature_status()` with `operation="run"`,
+- Claude auto-approve requires the 0.8.0 core. Update the Python SDK and any
+  separately installed core together. Call `list_providers(operation="run")`
+  and use `ProviderInfo.feature_status()` with `operation="run"`,
   `permissions="user_cli"` and `session="ephemeral"`. Check the returned
   `auto_approve` feature before setting `approval_policy="auto_approve"`.
+  With the 0.8.0 SDK and the 0.7.0 core, discovery can report the policy as
+  available. The core refuses the request after SDK preflight and returns a
+  `RunResult` with `status == "failed"` and `error.code == "unsupported_setting"`.
   Catch `RunSettingError` at run entry for unsupported selections. Interactive
   approval policies remain unavailable.
 - Codex configured auto-approve is unavailable on macOS, Linux and Windows.
@@ -47,8 +50,9 @@ Released 2026-12-17.
   the operation or startup deadline. They preserve timeout, cancellation and
   launch errors. Optional inventory keeps its five-second version probe and
   uses that probe's result for configured discovery without a second check.
-- A missing Codex home now returns `auth_check_failed` with sign-in instructions,
-  including for ephemeral configured runs. Store checks still apply.
+- Fresh Codex operations now return `auth_check_failed` with sign-in instructions
+  when the Codex home is missing, including for ephemeral configured runs.
+  Resume still returns `session_not_found` in this case. Store checks still apply.
 - Configured one-turn close checks allow up to two seconds after the answer,
   within the existing deadline, for provider exit and cleanup.
 - Configured Claude runs wait for pending writer verification and deferred
