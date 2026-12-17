@@ -510,6 +510,42 @@ Auto-approve remains disabled; see
 [policy qualification](configured-runs.md#optional-approval-policies). The managed-source
 limitations are recorded in [the provider guide](providers.md#private-claude-configured-adapter).
 
+### Codex auto-approve disabled outcome
+
+The 2026-12-17 AA-X investigation retains disabled configured `auto_approve`
+cells on macOS, Linux and Windows: missing native patch-locality proof.
+[Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173) remains open.
+
+Installed codex-cli 0.178.0 generated both stable and experimental App Server
+schemas. Neither patch approval schema contains environment identity. Future-turn
+settings and a local working directory do not establish the pending patch's
+execution environment. Active-turn environment attachment and experimental
+turn settings also require correlation and invalidation proof that this
+investigation did not establish.
+
+Dedicated Rust tests cover absent/null/claimed-local patch scope, command scope
+exclusions, root grants, missing changes, substituted patches, rename destinations,
+unknown fields and retired patch items. The serialized run entry refuses the
+disabled policy before adapter loading. Python SDK tests check refusal before
+transport or run identity allocation for all three OS selections. Four decoder
+guard mutations were caught. Existing fake-process policy cases verify network
+refusal with two effect observers, whose separate manual-grant positive control
+was also checked. These checks do not qualify automatic grants.
+
+Fixtures are schema-derived examples with synthetic data, not captured native
+frames. Cached source excerpts agree with the inspected schemas; their tagged
+provenance and the request constructor were not independently verified. Native
+request capture and negotiated capabilities (X1), and the original shell-frame
+explanation (X2), are **not established**. They require a signed-in live run
+outside this investigation's sandbox. Continuous patch locality, successful
+in-scope automatic grants and positive live qualification on all three OS are
+also **not established**.
+
+Omit `approval_policy` and handle approvals through `events()` and `reply()`, or
+use `auto_deny` on a qualified worker. No switch or CLI version is established
+as enabling this cell. The shared generic policy-unavailable message remains
+unchanged.
+
 ### Private Codex configured adapter checks
 
 The Codex configured adapter runs through the same fixtures with the scripted
