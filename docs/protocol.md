@@ -386,6 +386,11 @@ override the core runs discovery on its own trusted environment.
   `window_minutes` range up to 18446744073709551615. A reader rejects a
   larger value, and the schemas carry the same maximum. JSON numbers that
   equal an integer, such as `1.0`, are accepted for these fields.
+- Decoded core numbers must have a stored decimal exponent of at least
+  -1999999999999999997 and an adjusted exponent of at most
+  999999999999999999 (stored exponent plus significant digit count minus
+  one). These bounds apply before removing trailing zeros, including to
+  zero, independently of the Python decimal backend or caller context.
 - If stdin closes before the operation message arrives, the core starts
   nothing and exits without `finished`.
 
