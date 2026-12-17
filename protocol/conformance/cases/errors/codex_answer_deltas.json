@@ -5,6 +5,6 @@
   "setup": {"codex_config_in_parent": true},
   "request": {"provider": "codex", "prompt": {"text": "Synthetic."}, "answer_deltas": true},
   "expect": {"result": {"status": "failed", "text": null, "error": {"code": "unsupported_setting",
-    "message": "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"prompt_only\". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches. Requires a Codex build and worker advertising run_user_cli_answer_deltas for user_cli and fresh ephemeral. Only after approving the workspace and CLI setup, use permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True)."}},
+    "message": "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"prompt_only\". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches. Only after approving the workspace and CLI setup, use permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True)."}},
     "events": {"kinds": ["finished"]}, "observed": {"codex": {"invocations": []}}}
 }

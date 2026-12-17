@@ -28,6 +28,8 @@ mod codex_session;
 mod common;
 #[path = "conformance/fixture_allocation.rs"]
 mod fixture_allocation;
+#[path = "conformance/policy_assertions.rs"]
+mod policy_assertions;
 #[path = "conformance/run_producer_barrier.rs"]
 mod run_producer_barrier;
 
@@ -1458,12 +1460,15 @@ impl Case<'_> {
 
     fn inventory(&self) -> Outcome {
         let request = &self.case["request"];
-        let frame = json!({
+        let mut frame = json!({
             "type": "list_providers",
             "include_usage": request.get("include_usage").unwrap_or(&json!(false)),
             "deadline_seconds": request.get("deadline_seconds").unwrap_or(&json!(inventory_deadline())),
             "executables": self.executables(),
         });
+        if let Some(operation) = request.get("operation") {
+            frame["operation"] = operation.clone();
+        }
         let mut core = self.start_core();
         core.send(&frame);
         let limit = Duration::from_secs_f64(frame["deadline_seconds"].as_f64().unwrap()) + GIVE_UP;
@@ -1669,6 +1674,13 @@ fn check_written(
     let mut accepted_sends = HashSet::new();
     let mut turns = HashSet::new();
     let mut active_turn = None;
+    let mut barrier: Option<&Value> = None;
+    let credited = operation["event_window"]["frames"]
+        .as_u64()
+        .is_some_and(|n| (1..=512).contains(&n))
+        && operation["event_window"]["bytes"]
+            .as_u64()
+            .is_some_and(|n| (33554432..=34603008).contains(&n));
     for (index, frame) in written.iter().enumerate() {
         let problems: Vec<String> = common::message_validator()
             .iter_errors(frame)
@@ -1677,11 +1689,12 @@ fn check_written(
         ensure!(problems.is_empty(), "invalid frame {frame}: {problems:?}");
         let kind = frame["type"].as_str().unwrap_or_default();
         ensure!(
-            kind == event || kind == "finished",
+            kind == event || kind == "finished" || (credited && kind == "commands_done"),
             "the core wrote a {kind} frame during {}",
             operation["type"].as_str().unwrap_or_default()
         );
         if frame["kind"] == "command_result" {
+            ensure!(barrier.is_none(), "receipt after command barrier");
             let data = &frame["data"];
             let command = data["command_id"].as_str().unwrap();
             let sent = sent
@@ -1729,7 +1742,27 @@ fn check_written(
             "{kind} provider {}",
             own["provider"]
         );
-        if kind == "finished" {
+        if kind == "commands_done" {
+            ensure!(barrier.is_none(), "duplicate command barrier");
+            ensure!(
+                frame["last_sequence"] == sequence,
+                "barrier sequence mismatch"
+            );
+            let count = frame["ordinary_count"].as_u64().unwrap() as usize;
+            let total = count + usize::from(!frame["close_id"].is_null());
+            ensure!(total == answered.len(), "barrier receipt count mismatch");
+            if let Some(id) = frame["close_id"].as_str() {
+                ensure!(answered.contains(id), "missing close receipt");
+            }
+            barrier = Some(frame);
+        } else if kind == "finished" {
+            if credited {
+                let done = barrier.ok_or("missing command barrier")?;
+                ensure!(
+                    done["status"] == own["status"] && done["error_code"] == own["error"]["code"],
+                    "terminal barrier mismatch"
+                );
+            }
             ensure!(
                 accepted_sends.is_empty(),
                 "accepted sends without turns: {accepted_sends:?}"

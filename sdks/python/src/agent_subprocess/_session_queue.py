@@ -4,7 +4,8 @@ from collections import deque
 from typing import Any
 
 from ._models import Provider
-from ._protocol_tables import CONTROL_RESERVE_BYTES, DROPPABLE, SESSION_QUEUE_FRAMES
+from ._protocol_tables import (CONTROL_RESERVE_BYTES, DROPPABLE, SESSION_QUEUE_FRAMES,
+                               EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES, RECEIPT_FRAMES, RECEIPT_BYTES)
 from ._wire import WireError, _bad_frame
 
 _Event = dict[str, Any]
@@ -13,6 +14,8 @@ _PROTECTED = {"command_result", "turn_finished"}
 
 def _droppable(event: _Event) -> bool:
     kind = event["kind"]
+    if event.get("type") == "event":
+        return False
     return (kind, None) in DROPPABLE or (kind, event["data"].get("status")) in DROPPABLE
 
 
@@ -25,6 +28,8 @@ class SessionQueue:
     and whether any results are still awaited. On backpressure it keeps
     the current frame and retries it before reading another. A
     consumer_stalled error tells it to close stdin and drain under the watchdog.
+    A settled receipt must fail on exhausted control capacity, even when it
+    removed the last waiter, so it cannot block later control frames.
     """
 
     def __init__(
@@ -90,18 +95,18 @@ class SessionQueue:
 
         control = closing or awaiting_result or settled_result
         if len(self._ready) < self._frames or (
-            control and self._reserve_fits(self._reserve, self._reserve_bytes, wire_bytes)
+            control and not _droppable(event) and self._reserve_fits(self._reserve, self._reserve_bytes, wire_bytes)
         ):
             self._append(event, wire_bytes)
             return True
-        if (not control or not _droppable(event)) and self._offer_overflow(event, wire_bytes):
+        if self._offer_overflow(event, wire_bytes):
             return True
         if self._close_ack or (closing and kind not in _PROTECTED):
             self._sdk_discarded += 1
             if kind == "turn_finished":
                 self._truncated.discard(turn_id)
             return True
-        if closing or awaiting_result:
+        if control:
             raise WireError("consumer_stalled", "The session consumer did not drain events.")
         return False
 
@@ -127,9 +132,9 @@ class SessionQueue:
 
     def _offer_overflow(self, event: _Event, wire_bytes: int) -> bool:
         first = next((queued for queued in self._ready if _droppable(queued)), None)
-        if first is None:
-            return False
         evict = not _droppable(event)
+        if first is None and evict:
+            return False
         turn_id = (first if evict else event)["turn_id"]
         if evict:
             # The first droppable frame is the gap. Suppress later updates
@@ -184,3 +189,115 @@ class SessionQueue:
             "turn_id": turn_id,
             "data": {"reason": reason, **data},
         }
+
+
+class CreditedSessionQueue(SessionQueue):
+    """One byte-bounded FIFO plus an independently bounded receipt lane."""
+
+    def __init__(self, session_ref: str, provider: Provider, *, frames: int = EVENT_WINDOW_FRAMES,
+                 window_bytes: int = EVENT_WINDOW_BYTES):
+        super().__init__(session_ref, provider, frames=frames)
+        self._window_bytes = window_bytes
+        self._fifo: deque[tuple[_Event, int]] = deque()
+        self._receipts: deque[_Event] = deque()
+        self._used = 0
+        self._receipt_count = 0
+        self._terminal_drain = False
+        self.consumed: int | None = None
+
+    def can_read(self, *, awaiting_result: bool = False) -> bool:
+        """Receipt decoding never depends on public event consumption."""
+        return not self._finished
+
+    def commands_done(self) -> None:
+        """Allow bounded reader backpressure after every receipt has settled."""
+        self._terminal_drain = True
+        if self._closing:
+            self._close_ack = True
+
+    def _fits(self, size: int) -> bool:
+        return len(self._fifo) < self._frames and self._used + size <= self._window_bytes
+
+    def _truncate(self, turn_id: str) -> None:
+        if turn_id not in self._truncated and len(self._truncated) >= self._frames + 1:
+            raise _bad_frame("The core sent overlapping truncated turns.")
+        self._truncated.add(turn_id)
+        self._fifo = deque((event, size) for event, size in self._fifo
+                           if not (_droppable(event) and event["turn_id"] == turn_id))
+        self._used = sum(size for _, size in self._fifo)
+
+    def offer(self, event: _Event, wire_bytes: int, *, awaiting_result: bool = False,
+              settled_result: bool = False) -> bool:
+        """Accept reserved lossless arrivals and evict optional updates first."""
+        kind, data, turn_id = event["kind"], event["data"], event["turn_id"]
+        if kind == "command_result":
+            if self._receipt_count >= RECEIPT_FRAMES or wire_bytes > RECEIPT_BYTES:
+                raise _bad_frame("The command receipt reserve is exhausted.")
+            self._receipt_count += 1
+            self._receipts.append(event)
+            if data["command_id"] == self._close_id:
+                self._close_ack = True
+            return True
+        if self._closing and kind == "notice" and data["reason"] == "events_discarded":
+            self._core_discarded += data["count"]
+            return True
+        if _droppable(event) and turn_id in self._truncated:
+            return True
+        if not self._fits(wire_bytes) and _droppable(event):
+            self._truncate(turn_id)
+            return True
+        while not self._fits(wire_bytes):
+            victim = next((frame for frame, _ in self._fifo if _droppable(frame)), None)
+            if victim is None:
+                if self._closing and kind in _PROTECTED:
+                    discard = next((index for index in range(len(self._fifo) - 1, -1, -1)
+                                    if self._fifo[index][0]["kind"] not in _PROTECTED), None)
+                    if discard is not None:
+                        _, size = self._fifo[discard]
+                        del self._fifo[discard]
+                        self._used -= size
+                        self._sdk_discarded += 1
+                        continue
+                if self._close_ack or (self._closing and kind not in _PROTECTED):
+                    self._sdk_discarded += 1
+                    if kind == "turn_finished":
+                        self._truncated.discard(turn_id)
+                    return True
+                if not self._terminal_drain:
+                    raise _bad_frame("The core exceeded its negotiated event window.")
+                raise WireError("consumer_stalled", "The session consumer did not drain events.")
+            self._truncate(victim["turn_id"])
+        self._fifo.append((event, wire_bytes))
+        self._used += wire_bytes
+        return True
+
+    def peek(self) -> _Event | None:
+        """Inspect the next delivery without returning credit or retiring accounting."""
+        if self._turn_notice is not None:
+            return self._turn_notice
+        if self._receipts and (not self._fifo or self._receipts[0]["sequence"] < self._fifo[0][0]["sequence"]):
+            return self._receipts[0]
+        if self._fifo:
+            return self._fifo[0][0]
+        if self._finished and (self._core_discarded or self._sdk_discarded):
+            return self._notice("events_discarded", None, count=self._core_discarded+self._sdk_discarded,
+                core_count=self._core_discarded, sdk_count=self._sdk_discarded)
+        return None
+
+    def pop(self) -> _Event | None:
+        """Merge lane heads by wire sequence and return credit only on delivery."""
+        if self._turn_notice is not None:
+            notice, self._turn_notice = self._turn_notice, None
+            return notice
+        if self._receipts and self.peek() is self._receipts[0]:
+            return self._receipts.popleft()
+        if self._fifo:
+            event, size = self._fifo.popleft()
+            self._used -= size
+            if not self._terminal_drain and not _droppable(event):
+                self.consumed = event["sequence"]
+            if event["kind"] == "turn_finished" and event["turn_id"] in self._truncated:
+                self._truncated.remove(event["turn_id"])
+                self._turn_notice = self._notice("stream_truncated", event["turn_id"])
+            return event
+        return super().pop()

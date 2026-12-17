@@ -490,7 +490,8 @@ async fn queue_file_approval(
                 request: "native".into(),
                 item: None,
             },
-            preview: json!({"kind":"file_change"}),
+            preview: json!({"kind":"file_change","preview_complete":true,"decisions":["accept","decline"],
+                "action":{"changes":[{"path":"notes","kind":"update","diff":"patch"}],"grant_root":null}}),
             credit: None,
         }))
         .await
@@ -510,7 +511,6 @@ async fn queue_file_approval(
                     credit: request.credit,
                 },
                 reason: "answered",
-                refusal: "decline",
                 deadline,
             },
             Some(Pending {

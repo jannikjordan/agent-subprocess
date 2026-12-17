@@ -155,8 +155,8 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
     async def test_selector_domains_and_first_error_precede_poison_payloads(self):
         cases = [
             ({"deadline_seconds": True, "permissions": "private-value"}, "The deadline must be a finite number of seconds above zero."),
-            ({"permissions": "private-value", "session": "private-value"}, "Invalid permissions. Expected prompt_only or workspace_read."),
-            ({"permissions": None}, "Invalid permissions. Expected prompt_only or workspace_read."),
+            ({"permissions": "private-value", "session": "private-value"}, "Invalid permissions. Expected prompt_only, workspace_read or user_cli."),
+            ({"permissions": None}, "Invalid permissions. Expected prompt_only, workspace_read or user_cli."),
             ({"session": None, "resume_session_id": "private-value"}, "Invalid session. Expected ephemeral or persistent."),
             ({"resume_session_id": False}, "Invalid resume_session_id. Expected a lowercase UUID."),
             ({"resume_session_id": ID}, 'resume_session_id requires session="persistent". Remove resume_session_id to start fresh.'),
@@ -241,7 +241,7 @@ class WireTest(unittest.IsolatedAsyncioTestCase):
     async def test_overflowing_numeric_selectors_keep_their_attributed_error(self):
         expected = {
             "deadline_seconds": "The deadline must be a finite number of seconds above zero.",
-            "permissions": "Invalid permissions. Expected prompt_only or workspace_read.",
+            "permissions": "Invalid permissions. Expected prompt_only, workspace_read or user_cli.",
             "session": "Invalid session. Expected ephemeral or persistent.",
             "resume_session_id": "Invalid resume_session_id. Expected a lowercase UUID.",
         }
@@ -306,7 +306,7 @@ class WireTest(unittest.IsolatedAsyncioTestCase):
         fields = {"output_schema": {}, "reports": {}}
         for selector, value, message in (
             ("deadline_seconds", False, "The deadline must be a finite number of seconds above zero."),
-            ("permissions", "private-value", "Invalid permissions. Expected prompt_only or workspace_read."),
+            ("permissions", "private-value", "Invalid permissions. Expected prompt_only, workspace_read or user_cli."),
             ("session", None, "Invalid session. Expected ephemeral or persistent."),
             ("resume_session_id", None, "Invalid resume_session_id. Expected a lowercase UUID."),
             ("resume_session_id", ID, 'resume_session_id requires session="persistent". Remove resume_session_id to start fresh.'),

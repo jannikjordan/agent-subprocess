@@ -1,0 +1,473 @@
+{
+  "$schema": "../../schema/codec-vectors.schema.json",
+  "description": "Mandatory negotiated event credit terminal and receipt validation for every SDK on Windows, macOS and Linux. sent_commands records actual stdin transmission order before inputs are decoded.",
+  "context": {
+    "operation": "session",
+    "session_ref": "s1",
+    "provider": "claude",
+    "event_credit": true,
+    "sent_commands": [
+      {
+        "command_id": "c1",
+        "closing": false
+      },
+      {
+        "command_id": "c2",
+        "closing": false
+      }
+    ]
+  },
+  "vectors": [
+    {
+      "name": "terminal barrier permits an unadmitted command cutoff",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":null}}",
+          "expect": {
+            "accept": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "missing barrier",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":null}}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "missing admitted receipt",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":1,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "extra receipt outside cutoff",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"accepted\",\"error\":null}}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":1,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "valid receipt and matching barrier",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"accepted\",\"error\":null}}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":1,\"ordinary_count\":1,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"closed\",\"error\":null,\"native_session_id\":null}}",
+          "expect": {
+            "accept": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "receipt after barrier",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"accepted\",\"error\":null}}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "duplicate receipt",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"accepted\",\"error\":null}}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":2,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"accepted\",\"error\":null}}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "duplicate barrier",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "terminal mismatch",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"finished\",\"session\":{\"session_ref\":\"s1\",\"provider\":\"claude\",\"status\":\"failed\",\"error\":{\"code\":\"provider_error\",\"message\":\"Synthetic.\"},\"native_session_id\":null}}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "invalid barrier ordinary_count 2",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":2,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "invalid barrier ordinary_count 16386",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":16386,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "invalid barrier ordinary_count 1.0",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":1.0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "invalid barrier last_sequence 1",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":1,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "invalid barrier last_sequence 1.0",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":1.0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "invalid barrier close_id unknown",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":\"unknown\",\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "invalid barrier session_ref wrong",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"wrong\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "invalid barrier status failed",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"failed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "invalid barrier error_code provider_error",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":\"provider_error\"}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "repeated barrier member",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null,\"ordinary_count\":0}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "exponent barrier member",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0e0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "negative zero is not unsigned",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":-0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "missing required barrier session_ref",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "missing required barrier provider",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "missing required barrier last_sequence",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "missing required barrier ordinary_count",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "missing required barrier close_id",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"status\":\"closed\",\"error_code\":null}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "missing required barrier status",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"error_code\":null}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "missing required barrier error_code",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"closed\"}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "invalid error code {}",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"failed\",\"error_code\":{}}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "invalid error code []",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"failed\",\"error_code\":[]}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "invalid error code True",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"failed\",\"error_code\":true}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "invalid error code 0",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"failed\",\"error_code\":0}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "invalid error code output_invalid",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"failed\",\"error_code\":\"output_invalid\"}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
+      "name": "receipt is outside admitted prefix",
+      "direction": "inbound",
+      "frames": [
+        {
+          "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c2\",\"outcome\":\"accepted\",\"error\":null}}",
+          "expect": {
+            "accept": true
+          }
+        },
+        {
+          "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":1,\"ordinary_count\":1,\"close_id\":null,\"status\":\"closed\",\"error_code\":null}",
+          "expect": {
+            "accept": false,
+            "code": "core_error"
+          }
+        }
+      ]
+    },
+    {
+      "name": "oversized receipt cannot settle a waiter",
+      "direction": "inbound",
+      "input": "{\"type\":\"session_event\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"sequence\":1,\"kind\":\"command_result\",\"turn_id\":null,\"data\":{\"command_id\":\"c1\",\"outcome\":\"rejected\",\"error\":{\"code\":\"invalid_request\",\"message\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    }
+  ]
+}

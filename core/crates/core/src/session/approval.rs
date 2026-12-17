@@ -39,7 +39,6 @@ pub(crate) struct Reply {
 pub(crate) struct Dispatch {
     pub reply: Reply,
     pub reason: &'static str,
-    pub refusal: &'static str,
     pub deadline: Option<tokio::time::Instant>,
 }
 
@@ -289,71 +288,133 @@ pub(super) fn rejected(reason: &'static str) -> Failure {
 
 impl Pending {
     pub fn validate_reply(&self, frame: &Map<String, Value>) -> Result<Reply> {
-        let preview = &self.request.preview;
-        let decision = identifier(frame.get("decision").ok_or_else(invalid)?)?;
-        if !policy(&preview["kind"]).1.contains(&decision) {
-            return Err(rejected("wrong_kind"));
+        validate_reply(&self.request.key, &self.request.preview, frame)
+    }
+}
+
+/// The immutable decision scope retained until a native write settles.
+pub(crate) struct Live {
+    pub key: Key,
+    preview: Value,
+    policy: Option<String>,
+}
+
+impl Live {
+    /// Capture the native scope before a reply enters the control queue.
+    pub fn with_policy(request: &Request, policy: Option<String>) -> Self {
+        let mut copy = Request {
+            key: request.key.clone(),
+            preview: request.preview.clone(),
+            credit: None,
+        };
+        if let Some(policy) = policy.as_deref() {
+            copy.restrict_policy(policy);
         }
-        if !preview["decisions"]
-            .as_array()
-            .is_some_and(|values| values.iter().any(|value| value == decision))
+        if copy.normalize().is_err() {
+            copy.discard_action();
+        }
+        Self {
+            key: copy.key,
+            preview: copy.preview,
+            policy,
+        }
+    }
+
+    /// Choose the adapter's native denial independently of offered grants.
+    pub fn refusal(&self) -> &'static str {
+        policy(&self.preview["kind"]).0
+    }
+
+    /// Apply the same decision validation at submission and native dispatch.
+    pub fn accepts(&self, reply: &Reply) -> bool {
+        if reply.key != self.key {
+            return false;
+        }
+        if self.policy.as_deref().is_some_and(|policy| {
+            policy_decision(policy, &self.preview) != Some(reply.decision.as_str())
+        }) {
+            return false;
+        }
+        let mut frame = reply.fields.clone();
+        frame.insert("decision".into(), Value::String(reply.decision.clone()));
+        validate_reply(&self.key, &self.preview, &frame).is_ok_and(|validated| {
+            validated.decision == reply.decision && validated.fields == reply.fields
+        })
+    }
+}
+
+fn validate_reply(key: &Key, preview: &Value, frame: &Map<String, Value>) -> Result<Reply> {
+    let decision = identifier(frame.get("decision").ok_or_else(invalid)?)?;
+    if !policy(&preview["kind"]).1.contains(&decision) {
+        return Err(rejected("wrong_kind"));
+    }
+    if !preview["decisions"]
+        .as_array()
+        .is_some_and(|values| values.iter().any(|value| value == decision))
+    {
+        return Err(rejected("decision_not_offered"));
+    }
+    let permitted = match decision {
+        "deny" | "decline" => Some("message"),
+        "answer" => Some("answers"),
+        "accept" if preview["kind"] == "plan_exit" => Some("next_mode"),
+        _ => None,
+    };
+    for field in ["message", "answers", "next_mode"] {
+        if permitted != Some(field) && frame.contains_key(field) {
+            return Err(rejected("field_not_allowed"));
+        }
+    }
+    match permitted {
+        Some("next_mode")
+            if !preview["action"]["next_modes"]
+                .as_array()
+                .is_some_and(|modes| {
+                    frame
+                        .get("next_mode")
+                        .is_some_and(|mode| modes.contains(mode))
+                }) =>
         {
             return Err(rejected("decision_not_offered"));
         }
-        let permitted = match decision {
-            "deny" | "decline" => Some("message"),
-            "answer" => Some("answers"),
-            "accept" if preview["kind"] == "plan_exit" => Some("next_mode"),
-            _ => None,
-        };
-        for field in ["message", "answers", "next_mode"] {
-            if permitted != Some(field) && frame.contains_key(field) {
+        Some("message")
+            if frame
+                .get("message")
+                .is_some_and(|message| !message.is_string()) =>
+        {
+            return Err(invalid());
+        }
+        Some("answers") => {
+            let answers = frame
+                .get("answers")
+                .and_then(Value::as_object)
+                .ok_or_else(invalid)?;
+            let ids = question_ids(&preview["action"]["questions"]).ok_or_else(invalid)?;
+            if answers.len() != ids.len()
+                || answers
+                    .iter()
+                    .any(|(id, answer)| !ids.contains(id.as_str()) || !answer.is_string())
+            {
                 return Err(rejected("field_not_allowed"));
             }
         }
-        match permitted {
-            Some("next_mode")
-                if !preview["action"]["next_modes"]
-                    .as_array()
-                    .is_some_and(|modes| {
-                        frame
-                            .get("next_mode")
-                            .is_some_and(|mode| modes.contains(mode))
-                    }) =>
-            {
-                return Err(rejected("decision_not_offered"));
-            }
-            Some("message")
-                if frame
-                    .get("message")
-                    .is_some_and(|message| !message.is_string()) =>
-            {
-                return Err(invalid());
-            }
-            Some("answers") => {
-                let answers = frame
-                    .get("answers")
-                    .and_then(Value::as_object)
-                    .ok_or_else(invalid)?;
-                let ids = question_ids(&preview["action"]["questions"]).ok_or_else(invalid)?;
-                if answers.len() != ids.len()
-                    || answers
-                        .iter()
-                        .any(|(id, answer)| !ids.contains(id.as_str()) || !answer.is_string())
-                {
-                    return Err(rejected("field_not_allowed"));
-                }
-            }
-            _ => {}
-        }
-        let field = if decision == "grant" {
-            // Only dispatch a copy of the exact scope the app approved.
-            Some(("permissions", &preview["action"]["permissions"]))
-        } else {
-            permitted.and_then(|key| frame.get(key).map(|value| (key, value)))
-        };
-        Ok(self.request.reply(decision, field))
+        _ => {}
     }
+    let field = if decision == "grant" {
+        // Only dispatch a copy of the exact scope the app approved.
+        Some(("permissions", &preview["action"]["permissions"]))
+    } else {
+        permitted.and_then(|key| frame.get(key).map(|value| (key, value)))
+    };
+    Ok(Reply {
+        key: key.clone(),
+        decision: decision.to_owned(),
+        fields: field
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.clone()))
+            .collect(),
+        credit: None,
+    })
 }
 
 impl Reply {
@@ -545,4 +606,267 @@ fn incomplete_previews_strip_approval_decisions() {
         assert_eq!(request.preview["decisions"], json!(["decline", "cancel"]));
         assert_eq!(request.preview["truncated"] == true, truncated);
     }
+}
+
+/// Refuse unqualified policy cells before discovery or provider startup.
+pub(crate) fn check_policy(
+    value: Option<&Value>,
+    operation: &str,
+    provider: &str,
+    mode: &str,
+    retention: &str,
+) -> Result<Option<String>> {
+    use crate::run_rules::*;
+    let Some(value) = value else { return Ok(None) };
+    let policy = value
+        .as_str()
+        .filter(|x| POLICY_VALUES.contains(x))
+        .ok_or_else(|| Failure::new("invalid_request", POLICY_INVALID))?;
+    if !POLICY_MODES.contains(&mode) {
+        return Err(Failure::new("unsupported_setting", POLICY_ELEVATED));
+    }
+    let os = crate::platform::current()
+        .map(|os| os.name())
+        .unwrap_or("unknown");
+    if !POLICY_EVIDENCE.contains(&(operation, provider, os, mode, retention, policy)) {
+        return Err(Failure::new("unsupported_setting", POLICY_UNAVAILABLE));
+    }
+    Ok(Some(policy.to_owned()))
+}
+
+/// Select only an offered refusal, never an invented cancellation.
+pub(crate) fn offered_refusal(preview: &Value) -> Option<&'static str> {
+    ["deny", "decline", "cancel"].into_iter().find(|choice| {
+        preview["decisions"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|x| x == choice))
+    })
+}
+
+fn automatic_choice(preview: &Value) -> Option<&'static str> {
+    if preview["preview_complete"] != true
+        || preview["truncated"] == true
+        || preview["_automatic_scope"] == false
+        || offered_refusal(preview).is_none()
+    {
+        return None;
+    }
+    let action = preview["action"].as_object()?;
+    let closed = |keys: &[&str]| action.keys().all(|key| keys.contains(&key.as_str()));
+    let choice = match preview["kind"].as_str()? {
+        "tool"
+            if closed(&["tool", "input", "paths"])
+                && action
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .is_some_and(|x| !x.is_empty())
+                && action.get("input").is_some_and(Value::is_object)
+                && action
+                    .get("paths")
+                    .is_some_and(|v| array(v, Value::is_string)) =>
+        {
+            "allow"
+        }
+        "command"
+            if closed(&["command", "cwd", "reason", "command_actions"])
+                && action
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|x| !x.trim().is_empty())
+                && action
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .is_some_and(|x| std::path::Path::new(x).is_absolute()) =>
+        {
+            "accept"
+        }
+        "file_change"
+            if closed(&["changes", "grant_root", "reason"])
+                && action.get("grant_root") == Some(&Value::Null)
+                && action
+                    .get("changes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|x| !x.is_empty()) =>
+        {
+            "accept"
+        }
+        _ => return None,
+    };
+    preview["decisions"]
+        .as_array()?
+        .iter()
+        .any(|x| x == choice)
+        .then_some(choice)
+}
+
+/// The sole choice a standing policy can submit for an immutable preview.
+pub(crate) fn policy_decision<'a>(policy: &str, preview: &'a Value) -> Option<&'a str> {
+    (policy == "auto_approve")
+        .then(|| automatic_choice(preview))
+        .flatten()
+        .or_else(|| offered_refusal(preview))
+}
+
+impl Request {
+    /// Filter choices using the retained original native-scope verdict.
+    pub(crate) fn restrict_policy(&mut self, policy: &str) {
+        let eligible = (policy == "auto_approve")
+            .then(|| automatic_choice(&self.preview))
+            .flatten();
+        if let Some(choices) = self.preview["decisions"].as_array_mut() {
+            choices.retain(|x| {
+                matches!(x.as_str(), Some("deny" | "decline" | "cancel")) || x.as_str() == eligible
+            });
+        }
+    }
+}
+
+#[test]
+fn policy_requires_one_use_scope_at_submission_and_native_write() {
+    use serde_json::json;
+    for (kind, action, positive) in [
+        (
+            "command",
+            json!({"command":"echo test","cwd":std::env::temp_dir()}),
+            "accept",
+        ),
+        (
+            "file_change",
+            json!({"changes":[{"path":"a","kind":"update","diff":"patch"}],"grant_root":null}),
+            "accept",
+        ),
+        (
+            "tool",
+            json!({"tool":"Read","input":{"path":"a"},"paths":["a"]}),
+            "allow",
+        ),
+    ] {
+        let refusal = if kind == "tool" { "deny" } else { "decline" };
+        let preview = json!({"kind":kind,"preview_complete":true,"decisions":[positive,refusal],"action":action});
+        assert_eq!(policy_decision("auto_approve", &preview), Some(positive));
+        assert_eq!(policy_decision("auto_deny", &preview), Some(refusal));
+        for variant in [
+            "normal",
+            "network",
+            "root",
+            "unknown",
+            "hidden",
+            "truncated",
+            "incomplete",
+            "accept_only",
+        ] {
+            let mut request = test_request(kind, positive, action.clone());
+            request.preview = preview.clone();
+            match variant {
+                "network" => {
+                    request.preview["action"]["network"] =
+                        json!({"host":"example.invalid","protocol":"https"})
+                }
+                "root" => request.preview["action"]["grant_root"] = json!("/root"),
+                "unknown" => request.preview["action"]["extra"] = json!(true),
+                "hidden" => request.preview["_automatic_scope"] = json!(false),
+                "truncated" => request.preview["truncated"] = json!(true),
+                "incomplete" => request.preview["preview_complete"] = json!(false),
+                "accept_only" => request.preview["decisions"] = json!([positive]),
+                _ => {}
+            }
+            for policy in ["auto_approve", "auto_deny"] {
+                let mut copy = Request {
+                    key: request.key.clone(),
+                    preview: request.preview.clone(),
+                    credit: None,
+                };
+                let live = Live::with_policy(&copy, Some(policy.to_owned()));
+                copy.restrict_policy(policy);
+                let reply = copy.reply(positive, None);
+                assert_eq!(
+                    live.accepts(&reply),
+                    variant == "normal" && policy == "auto_approve",
+                    "{kind}/{variant}/{policy}"
+                );
+                if variant == "normal" && policy == "auto_approve" {
+                    let mut stale = copy.reply(positive, None);
+                    stale.key.turn += 1;
+                    assert!(!live.accepts(&stale));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn policy_cells_follow_evidence_and_elevated_modes_refuse() {
+    use serde_json::json;
+    for provider in ["claude", "codex"] {
+        for operation in ["run", "interactive"] {
+            for mode in ["ask", "accept_edits", "plan", "auto_review", "full_access"] {
+                for retention in ["ephemeral", "persistent", "resume"] {
+                    for policy in ["auto_approve", "auto_deny"] {
+                        let enabled = crate::run_rules::POLICY_EVIDENCE.contains(&(
+                            operation,
+                            provider,
+                            crate::platform::current().unwrap().name(),
+                            mode,
+                            retention,
+                            policy,
+                        ));
+                        if enabled {
+                            assert_eq!(
+                                check_policy(
+                                    Some(&json!(policy)),
+                                    operation,
+                                    provider,
+                                    mode,
+                                    retention
+                                )
+                                .unwrap(),
+                                Some(policy.to_owned())
+                            );
+                            continue;
+                        }
+                        let failure = check_policy(
+                            Some(&json!(policy)),
+                            operation,
+                            provider,
+                            mode,
+                            retention,
+                        )
+                        .unwrap_err();
+                        assert_eq!(failure.code, "unsupported_setting");
+                        assert_eq!(
+                            failure.message,
+                            if matches!(mode, "auto_review" | "full_access") {
+                                crate::run_rules::POLICY_ELEVATED
+                            } else {
+                                crate::run_rules::POLICY_UNAVAILABLE
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for invalid in [json!(null), json!(false), json!("allow"), json!([])] {
+        assert_eq!(
+            check_policy(Some(&invalid), "interactive", "codex", "ask", "persistent")
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+}
+
+/// Reuse the confined fake-CLI evidence hook without qualifying installed CLIs.
+pub(crate) fn policy_fixture(_frame: &Map<String, Value>) -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(argv) = _frame["executable"].as_array()
+        && let [binary, scenario] = argv.as_slice()
+        && let (Some(binary), Some(scenario)) = (binary.as_str(), scenario.as_str())
+        && crate::hooks::get("AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI").as_deref()
+            == Some(std::ffi::OsStr::new(binary))
+        && let Some(root) = crate::hooks::get(crate::hooks::CONFINE)
+    {
+        return std::path::Path::new(scenario).parent() == Some(std::path::Path::new(&root));
+    }
+    false
 }

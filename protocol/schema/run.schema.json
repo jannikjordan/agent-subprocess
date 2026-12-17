@@ -4,11 +4,25 @@
   "title": "run",
   "description": "SDK to core. Starts one provider run. The core validates the values and answers invalid settings with a failed result.",
   "$comment": "x-run-mode-rules is the one ordered table of run-mode exclusions. Each SDK and the core evaluate it before any CLI launch; scripts/gen_protocol_tables.py generates their copies. Every matching rule contributes its reason in table order, a fallback rule only when no earlier rule matched. Per feature, label names it in a list, subject names it as the singular subject of a reason that names one feature, and keep and omit spell its remedy clauses. A future alternative names a build for a profile outside the current vocabulary; it never enables a route. Static eligibility per route comes from protocol/run-evidence.json.",
+  "x-configured-run": {
+    "policy_route": "Run approval policies require permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".",
+  "unavailable": "Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\".",
+  "consent": "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.",
+  "shape": "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.",
+  "timeout": "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years."
+},
+  "x-approval-policy": {
+    "values": ["auto_approve", "auto_deny"],
+    "modes": ["ask", "accept_edits", "plan"],
+    "invalid": "Invalid approval_policy. Expected auto_approve or auto_deny.",
+    "elevated": "Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.",
+    "unavailable": "Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply()."
+  },
   "x-run-mode-rules": {
     "labels": {
       "provider": {"claude": "Claude", "codex": "Codex"},
       "os": {"darwin": "macOS", "linux": "Linux", "win32": "Windows"},
-      "permissions": {"prompt_only": "prompt_only", "workspace_read": "workspace_read"},
+      "permissions": {"prompt_only": "prompt_only", "workspace_read": "workspace_read", "user_cli": "user_cli"},
       "retention": {"ephemeral": "fresh ephemeral", "persistent": "fresh persistent", "resume": "persistent resume"}
     },
     "features": [
@@ -21,9 +35,11 @@
        "future": {"codex": "Requires a Codex build and worker advertising run_user_cli_answer_deltas for user_cli and fresh ephemeral. Only after approving the workspace and CLI setup, use permissions=\"user_cli\", workspace_trusted=True, session=\"ephemeral\", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True)."}}
     ],
     "rules": [
+      {"id": "configured_features", "when": {"permissions": ["user_cli"], "features": ["output_schema", "reports"]}, "code": "unsupported_setting",
+       "reason": "{provider} {features} require clean permissions in this build. Configured runs support ordinary text and separately verified native answer deltas."},
       {"id": "combined", "when": {"min_features": 2}, "code": "unsupported_setting",
        "reason": "{provider} cannot combine {features} in one run."},
-      {"id": "codex_answer_deltas", "when": {"provider": ["codex"], "features": ["answer_deltas"]}, "code": "unsupported_setting",
+      {"id": "codex_answer_deltas", "when": {"provider": ["codex"], "permissions": ["prompt_only", "workspace_read"], "features": ["answer_deltas"]}, "code": "unsupported_setting",
        "reason": "Codex live answer deltas (answer_deltas=True) are unavailable with permissions=\"{permissions}\". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches."},
       {"id": "codex_reports_retention", "when": {"provider": ["codex"], "features": ["reports"], "retention": ["persistent", "resume"]}, "code": "unsupported_setting",
        "reason": "Codex task reports (reports) require fresh ephemeral exec instructions."},
@@ -38,7 +54,7 @@
       "retention_pair": "resume_session_id requires session=\"persistent\". Remove resume_session_id to start fresh."
     },
     "selector_domains": {
-      "permissions": "prompt_only or workspace_read",
+      "permissions": "prompt_only, workspace_read or user_cli",
       "session": "ephemeral or persistent",
       "resume_session_id": "a lowercase UUID",
       "answer_deltas": "a boolean"
@@ -62,6 +78,10 @@
     "deadline_seconds"
   ],
   "properties": {
+    "event_window": {"$ref": "open-session.schema.json#/properties/event_window"},
+    "workspace_trusted": {"type": "boolean", "description": "Required true for user_cli. Acknowledges workspace and CLI setup."},
+    "approval_policy": {"type": "string", "enum": ["auto_approve", "auto_deny"]},
+    "approval_timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
     "type": {
       "const": "run"
     },

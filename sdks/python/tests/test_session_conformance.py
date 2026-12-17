@@ -17,7 +17,8 @@ from _session_cases import ADAPTER_HOOK, adapter_handoff
 from test_conformance import confined_environment
 
 from agent_subprocess import Client, SessionRequest, _session_api
-from agent_subprocess._session_queue import SessionQueue
+from agent_subprocess._session_queue import SessionQueue, CreditedSessionQueue
+from agent_subprocess import _protocol_tables
 from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
 from agent_subprocess._wire import WireError
 
@@ -85,7 +86,9 @@ class UnreadTurnsTest(unittest.TestCase):
         self.assertTrue(queue.can_read(awaiting_result=True))
         if overflow == "command_result":
             wire = result("c3")
-            self.assertFalse(queue.offer(decoder.accept(wire[:-1]), len(wire), settled_result=True))
+            with self.assertRaises(WireError) as error:
+                queue.offer(decoder.accept(wire[:-1]), len(wire), settled_result=True)
+            self.assertEqual(error.exception.code, "consumer_stalled")
         else:
             wire = terminal("t2") if overflow == "turn_finished" else snapshot("t2")
             with self.assertRaises(WireError) as error:
@@ -116,22 +119,21 @@ class CloseWithoutConsumerTest(unittest.IsolatedAsyncioTestCase):
         environment["AGENT_SUBPROCESS_CORE_PATH"] = str(debug_core())
         saturated = asyncio.Event()
 
-        class PressureQueue(SessionQueue):
+        class PressureQueue(CreditedSessionQueue):
             def __init__(self, session_ref, provider):
-                # The large snapshots cannot use the reserve during close.
-                super().__init__(session_ref, provider, frames=3, reserve_bytes=4096)
+                super().__init__(session_ref, provider, frames=3)
 
-            def can_read(self, *, awaiting_result=False):
-                ready = super().can_read(awaiting_result=awaiting_result)
-                if not ready:
+            def offer(self, event, wire_bytes, **options):
+                accepted = super().offer(event, wire_bytes, **options)
+                if len(self._fifo) == 3:
                     saturated.set()
-                return ready
+                return accepted
 
         session = None
         try:
             with patch.dict(os.environ, environment, clear=True), patch.object(
-                _session_api, "SessionQueue", PressureQueue,
-            ):
+                _session_api, "CreditedSessionQueue", PressureQueue,
+            ), patch.object(_protocol_tables, "EVENT_WINDOW_FRAMES", 3):
                 async with asyncio.timeout(_BUDGET):
                     session = await Client(executables={_PROVIDER: executable}).open_session(
                         SessionRequest(_PROVIDER, workspace, workspace_trusted=True),

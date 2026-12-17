@@ -43,13 +43,14 @@ from typing import Any
 
 from ._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_events import SessionFailure, SessionResult
-from ._session_wire import SessionFrames, encode_open_session
+from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._wire import (
     CANCEL_FRAME,
     Finished,
     Hello,
     InboundFrames,
     LineReader,
+    MissingCoreFeature,
     WireError,
     encode_list_providers,
     prepare_run,
@@ -223,13 +224,14 @@ class InventoryOperation:
     include_usage: bool
     deadline_seconds: float
     executables: Mapping | None = None
+    operation: str | None = None
 
     @property
     def budget(self) -> object:
         return self.deadline_seconds
 
     def frame(self, seconds: float) -> bytes:
-        return encode_list_providers(self.include_usage, seconds, self.executables)
+        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation)
 
     def inbound(self) -> InboundFrames:
         return InboundFrames()
@@ -249,13 +251,13 @@ class SessionOperation:
     request: SessionRequest
     executable: object = None
 
-    def frame(self) -> bytes:
-        return encode_open_session(self.session_ref, self.request, self.executable)
+    def frame(self) -> SessionOpenEncodings:
+        return prepare_open_session(self.session_ref, self.request, self.executable)
 
     def inbound(self) -> SessionFrames:
         return SessionFrames(
             self.session_ref, self.request.provider, approval_mode=self.request.approval_mode,
-            ephemeral=self.request.session == "ephemeral",
+            ephemeral=self.request.session == "ephemeral", policy=self.request.approval_policy is not None,
         )
 
     def failure(self, error: RunError) -> Finished:
@@ -695,7 +697,7 @@ class _StartupEnded(Exception):
 @dataclass(frozen=True, slots=True)
 class _Prepared:
     core: Path
-    request: RequestFrame | bytes
+    request: RequestFrame | bytes | SessionOpenEncodings
     inbound: InboundFrames | SessionFrames
 
 
@@ -1092,6 +1094,7 @@ class CoreTransport:
         on_settled: Callable[[Finished], None] | None = None,
         session_sink: SessionSink | None = None,
         session_can_read: Callable[[], bool] | None = None,
+        session_negotiate: Callable[[bool], None] | None = None,
         trace=None,
     ):
         self._loop = asyncio.get_running_loop()
@@ -1103,10 +1106,12 @@ class CoreTransport:
         self._sink = sink
         self._on_settled = on_settled
         self._session_sink = session_sink
+        self._session_negotiate = session_negotiate
         self._session_can_read = session_can_read
         self._opening_hello: Hello | None = None
         self._session_hello: Hello | None = None
         self._flow = asyncio.Event()
+        self._session_progress = 0
         self._watchdog_seconds = watchdog_seconds
         self._trace = trace
         self._facts = Facts()
@@ -1129,9 +1134,10 @@ class CoreTransport:
         self._stdin: asyncio.WriteTransport | None = None
         # Built once the request is known to be valid: an invalid one fails before.
         self._inbound: InboundFrames | SessionFrames | None = None
-        self._request: RequestFrame | bytes | None = None
+        self._request: RequestFrame | bytes | SessionOpenEncodings | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
+        self._inventory_hello: tuple[str, ...] = ()
         self._greeted = False
         self._request_pending = False
         self._gave_up_stdin = False
@@ -1191,9 +1197,53 @@ class CoreTransport:
                 self._facts.reader_resumed_at = self._now()
                 self._evaluate()
 
+    def session_command_sent(self, command_id: str, closing: bool) -> None:
+        """Record the command prefix for terminal barrier validation."""
+        assert isinstance(self._inbound, (SessionFrames, InboundFrames))
+        self._inbound.command_sent(command_id, closing)
+
+    def session_progress(self) -> None:
+        """Record public consumption or a resumed receipt waiter and wake the reader."""
+        self._session_progress += 1
+        self.flow_changed()
+
     async def session_offer(self, offer: Callable[[], bool]) -> None:
-        """Retry the held frame without reading another until there is capacity."""
-        await self._wait_flow(offer, reading=True)
+        """Hold a full control frame until progress, cancellation or the stall bound."""
+        progress = self._session_progress
+        deadline: float | None = None
+        timer: asyncio.TimerHandle | None = None
+
+        def ready() -> bool:
+            nonlocal progress, deadline, timer
+            now = self._loop.time()
+            if progress != self._session_progress:
+                progress = self._session_progress
+                deadline = None
+            try:
+                return offer()
+            except WireError as error:
+                if error.code != "consumer_stalled":
+                    raise
+                if deadline is None:
+                    deadline = now + self._watchdog_seconds
+                if now >= deadline:
+                    raise
+                if timer is None or timer.when() != deadline:
+                    if timer is not None:
+                        timer.cancel()
+                    timer = self._loop.call_at(deadline, self.flow_changed)
+                return False
+
+        try:
+            await self._wait_flow(ready, reading=True)
+        finally:
+            if timer is not None:
+                timer.cancel()
+
+    def session_failed(self, error: WireError) -> None:
+        """Stop command dispatch and drain after bounded SDK control overflow."""
+        self._frame_error(error)
+        self.flow_changed()
 
     async def session_writable(self) -> bool:
         """Wait for the preceding write to flush, without waiting for its result."""
@@ -1658,14 +1708,40 @@ class CoreTransport:
         # Authorized only before the deadline; nothing runs before the write.
         budget = decide(self._facts, self._loop.time(), self._watchdog_seconds).budget
         self._greeted = True
+        if isinstance(self._operation, InventoryOperation):
+            self._inventory_hello = tuple(hello.features)
         if budget is None:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
             return
+        if isinstance(self._operation, RunOperation) and self._operation.request.permissions == "user_cli":
+            enabled = "interactive_event_credit" in hello.features
+            assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
+            if enabled:
+                from ._protocol_tables import EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES
+                import json
+                self._request.data[-2:] = b',"event_window":' + json.dumps({"frames":EVENT_WINDOW_FRAMES,"bytes":EVENT_WINDOW_BYTES}, separators=(",",":")).encode() + b'}\n'
+                if len(self._request) > 8 * 1024 * 1024:
+                    self.session_failed(WireError("invalid_request", "The run request is too large."))
+                    return
+            self._inbound.select_credit(enabled)
+            if self._session_negotiate is not None:
+                self._session_negotiate(enabled)
         if isinstance(self._operation, SessionOperation):
             if self._stdin_closed():
                 self._failed_session_open()
                 return
+            assert isinstance(self._request, SessionOpenEncodings)
+            enabled = "interactive_event_credit" in hello.features
+            selected = self._request.credited if enabled else self._request.legacy
+            if len(selected) > 8 * 1024 * 1024:
+                self.session_failed(WireError("invalid_request", "The session request is too large."))
+                return
+            self._request = selected
+            assert isinstance(self._inbound, SessionFrames)
+            self._inbound.select_credit(enabled)
+            if self._session_negotiate is not None:
+                self._session_negotiate(enabled)
             self._opening_hello = hello
         self._send_request(budget)
         if self._facts.cancelled_at is not None:
@@ -1774,7 +1850,6 @@ class CoreTransport:
             self._on_hello(frame)
             return
         if isinstance(frame, dict):
-            assert isinstance(self._operation, SessionOperation)
             if frame["type"] != "finished":
                 assert self._session_sink is not None
                 self._evaluate()
@@ -1782,12 +1857,25 @@ class CoreTransport:
                     await self._session_sink(frame, len(line) + 1)
                 return
             frame = self._operation.finished(frame)
+        if (isinstance(frame, RunEvent) and frame.kind == "answer_delta"
+                and isinstance(self._operation, RunOperation) and self._operation.request.permissions == "user_cli"):
+            assert self._session_sink is not None
+            self._evaluate()
+            if not self._settled.done():
+                await self._session_sink({"type":"event", "session_ref":frame.run_id,
+                    "provider":frame.provider, "sequence":frame.sequence, "turn_id":None,
+                    "kind":frame.kind, "data":{"text":frame.text}}, len(line) + 1)
+            return
         if not isinstance(frame, Finished):
             # Validation may have crossed the deadline or the watchdog.
             self._evaluate()
             if not self._settled.done():
                 self._sink(frame)
             return
+        if isinstance(self._operation, InventoryOperation):
+            for entry in frame.result:
+                object.__setattr__(entry, "_hello_features", self._inventory_hello)
+                object.__setattr__(entry, "_requested_operation", self._operation.operation)
         self._facts.finished = frame
         self._evaluate()
         if self._settled.done() and self._settled.result() is frame:
@@ -1800,7 +1888,7 @@ class CoreTransport:
         if not self._greeted:
             cause = (
                 RunError(error.code, error.message)
-                if isinstance(self._operation, SessionOperation) and error.code == "unsupported_setting"
+                if isinstance(error, MissingCoreFeature) or (isinstance(self._operation, SessionOperation) and error.code == "unsupported_setting")
                 else _HANDSHAKE_FAILED
             )
             self._fail_handshake(cause)

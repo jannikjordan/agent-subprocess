@@ -10,10 +10,10 @@ triggers, size limits, API differences and prompt files.
 
 - The [case schema](../protocol/schema/conformance-case.schema.json)
   allows `session`, `interactive`, `interactive_ephemeral`, `output_schema`,
-  `reports`, `answer_deltas`, and the test-only interactive features
-  below in `requires`. The 0.6.0 core advertises these production features
-  and `interactive_permission_modes` in `hello.features`. The case schema
-  excludes it from `requires`.
+  `reports`, `answer_deltas`, `run_user_cli`, `approval_policy`,
+  `interactive_event_credit`, `interactive_permission_modes`, and the test-only
+  interactive features below in `requires`. The 0.7.0 core advertises these
+  production features in `hello.features`.
 - Provider inventory flags never appear in `requires`.
   `interactive_auto_review` and `interactive_full_access` indicate verified
   modes for a specific provider. The SDK uses the wire feature
@@ -355,3 +355,13 @@ the sampled pipe prefix and the rest of one in-flight ordinary frame.
 The debug writer records whether adapter cleanup completed at publication.
 The Python test checks that record and the provider lock on receipt, then
 drains the public queue and checks the combined discard notice.
+
+
+The S8 codec vectors in `protocol/conformance/codec/event-credit.json` are
+mandatory for Python, C# and Node.js on all three supported operating systems.
+A context with `event_credit: true` selects the negotiated extension after
+hello and open. `sent_commands` records command IDs and the priority-close flag
+in actual stdin transmission order before inbound frames are decoded. These
+vectors require exact prefix and receipt-set validation, strict counts and
+terminal barrier consistency. The legacy session vectors require rejection
+of an unsolicited barrier.

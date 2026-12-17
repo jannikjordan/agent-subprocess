@@ -1,6 +1,6 @@
 [package]
 name = "agent-subprocess-core"
-version = "0.6.0"
+version = "0.7.0"
 description = "Runs the official Codex and Claude Code CLIs for the Agent Subprocess SDKs over a JSON-lines protocol"
 edition.workspace = true
 rust-version.workspace = true
@@ -22,6 +22,7 @@ schema-fixtures = []
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "io-util"] }
+toml = { workspace = true, features = ["std", "parse"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

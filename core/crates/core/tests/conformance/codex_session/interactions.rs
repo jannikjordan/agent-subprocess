@@ -1,3 +1,4 @@
+use super::super::policy_assertions::{self, Settlement};
 use super::*;
 
 #[path = "fidelity.rs"]
@@ -436,7 +437,10 @@ fn codex_legacy_command_uses_native_defaults_for_omitted_and_null_decisions() {
     for case in ["omitted", "null"] {
         let approval = event(&core, "approval_request");
         assert_eq!(approval["data"]["preview_complete"], true, "{case}");
-        assert_eq!(approval["data"]["decisions"], json!(["accept", "cancel"]));
+        assert_eq!(
+            approval["data"]["decisions"],
+            json!(["accept", "decline", "cancel"])
+        );
         let session = format!("{case}-session");
         reply(&mut core, &approval, &session, "accept_for_session", None);
         result(&core, &session, Some("invalid_request"));
@@ -1496,4 +1500,185 @@ fn codex_titles_set_at_open_and_mid_turn_and_report_provider_updates() {
         json!({"title":null,"title_source":"unknown"})
     );
     close(core);
+}
+
+fn policy_turn(work: &Workspace, policy: &str, body: Vec<Value>) -> Core {
+    let mut steps = open_trusted(work, attested(work, false));
+    steps.push(turn_start(7, TEXT));
+    steps.extend(body);
+    let mut core = work.start(&script(steps), json!({"approval_policy":policy}));
+    await_mode(&core, "ask");
+    send(&mut core, "send", TEXT);
+    result(&core, "send", None);
+    core
+}
+
+fn policy_workspace() -> Workspace {
+    let mut work = Workspace::new();
+    work.env.push((
+        "AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI".into(),
+        crate::common::fake_cli().as_os_str().into(),
+    ));
+    work
+}
+
+#[test]
+fn policy_native_scope_has_no_grants_or_effects() {
+    if hooks_ignored() {
+        return;
+    }
+    for policy in ["auto_approve", "auto_deny"] {
+        for scope in [
+            "single",
+            "network",
+            "permissions",
+            "root",
+            "amendment",
+            "network_amendment",
+            "choice",
+            "cancel",
+        ] {
+            let work = policy_workspace();
+            let mut native =
+                command_request(&work, json!(0), json!(["accept", "decline", "cancel"]));
+            let mut before = vec![start_response()];
+            match scope {
+                "network" => {
+                    native["send"]["params"]["networkApprovalContext"] =
+                        json!({"host":"example.invalid","protocol":"https"})
+                }
+                "permissions" => {
+                    native["send"]["params"]["additionalPermissions"] = json!({"network":{}})
+                }
+                "amendment" => {
+                    native["send"]["params"]["proposedExecpolicyAmendment"] = json!(["echo"])
+                }
+                "network_amendment" => {
+                    native["send"]["params"]["proposedNetworkPolicyAmendments"] =
+                        json!([{"host":"example.invalid","action":"allow"}])
+                }
+                "choice" => {
+                    native["send"]["params"]["availableDecisions"] = json!(["accept", "decline", {"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo"]}}])
+                }
+                "cancel" => native["send"]["params"]["availableDecisions"] = json!(["cancel"]),
+                "root" => {
+                    before.push(json!({"send":{"$template":"codex.file_change_started"}}));
+                    native = json!({"send":{"$template":"codex.file_change_approval", "params":{"grantRoot":work.cwd,"environmentId":"local"}}});
+                }
+                _ => {}
+            }
+            let decision = if scope == "single" && policy == "auto_approve" {
+                "accept"
+            } else if scope == "cancel" {
+                "cancel"
+            } else {
+                "decline"
+            };
+            before.extend([native, response(json!(0), json!({"decision":decision}))]);
+            if decision == "accept" {
+                before.push(json!({"touch":"effect"}));
+            }
+            before.push(json!({"touch":"native-settled"}));
+            if scope == "cancel" {
+                before.push(expect(json!({"id":8,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN_ID}})));
+                before.push(json!({"send":{"id":8,"result":{}}}));
+            }
+            before.push(completed());
+            let mut core = policy_turn(&work, policy, before);
+            let card = event(&core, "approval_request");
+            policy_assertions::choice(
+                &card,
+                "accept",
+                scope == "single" && policy == "auto_approve",
+            );
+            reply(&mut core, &card, "decision", decision, None);
+            let mut settled = Settlement::default();
+            read_until(&core, |frame| {
+                settled.observe(frame, &card, "decision", Some(decision), false, &[&card]);
+                settled.complete()
+            });
+            settled.assert_once();
+            work.wait("native-settled");
+            close(core);
+            assert_eq!(work.root.path.join("effect").exists(), decision == "accept");
+            policy_assertions::native_reply(
+                &work.records(),
+                |x| x["id"] == 0 && x.get("result").is_some(),
+                json!({"id":0,"result":{"decision":decision}}),
+            );
+        }
+    }
+}
+
+#[test]
+fn policy_changed_patch_retires_queued_reply_without_effect() {
+    if hooks_ignored() {
+        return;
+    }
+    for policy in ["auto_approve", "auto_deny"] {
+        let mut work = policy_workspace();
+        hold_writer(&mut work);
+        let mut core = policy_turn(
+            &work,
+            policy,
+            vec![
+                start_response(),
+                json!({"send":{"$template":"codex.file_change_started"}}),
+                request(
+                    json!(0),
+                    FILE,
+                    json!({"grantRoot":null,"environmentId":"local"}),
+                ),
+                json!({"wait_for_file":"change-patch"}),
+                note(
+                    "item/fileChange/patchUpdated",
+                    json!({"itemId":"item-1","changes":[{"path":work.cwd.join("different.txt"),"kind":{"type":"add"},"diff":"New contents"}]}),
+                ),
+                response(json!(0), json!({"decision":"decline"})),
+                json!({"touch":"native-settled"}),
+                json!({"wait_for_file":"stale-checked"}),
+                completed(),
+            ],
+        );
+        let card = event(&core, "approval_request");
+        assert_eq!(
+            card["data"]["decisions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("accept")),
+            policy == "auto_approve",
+            "{card}"
+        );
+        reply(
+            &mut core,
+            &card,
+            "queued",
+            if policy == "auto_approve" {
+                "accept"
+            } else {
+                "decline"
+            },
+            None,
+        );
+        work.wait("exited");
+        work.touch("change-patch");
+        withdrawn_while_queued(&core, &card);
+        work.touch("resume");
+        work.touch("stale-checked");
+        read_until(&core, |frame| {
+            assert_ne!(frame["kind"], "approval_resolved");
+            frame["kind"] == "turn_finished"
+        });
+        work.wait("native-settled");
+        close(core);
+        assert!(!work.root.path.join("effect").exists());
+        assert_eq!(
+            work.records()
+                .iter()
+                .filter(|x| x["received"]["id"] == 0
+                    && x["received"]["result"]["decision"] == "decline")
+                .count(),
+            1
+        );
+    }
 }

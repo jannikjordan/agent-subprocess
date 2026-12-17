@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -296,4 +297,21 @@ pub fn write_bytes(output: &mut impl Write, data: &[u8], chunk: Option<usize>) -
 
 pub fn write_json(output: &mut impl Write, value: &Value) {
     write_bytes(output, format!("{value}\n").as_bytes(), None);
+}
+
+/// The argument that makes a fake CLI run as a grandchild of another one.
+pub const GRANDCHILD_FLAG: &str = "--fake-cli-grandchild";
+
+/// Start a copy of this binary that shares stdout and stderr, as a CLI's helper would.
+pub fn spawn_grandchild(base: &Path, steps: &Value) -> Result<(), String> {
+    let executable =
+        std::env::current_exe().map_err(|error| format!("locate fake-cli: {error}"))?;
+    Command::new(executable)
+        .arg(GRANDCHILD_FLAG)
+        .arg(base)
+        .arg(steps.to_string())
+        .stdin(Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|error| format!("spawn grandchild: {error}"))
 }

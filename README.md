@@ -23,6 +23,14 @@ requested permissions.
 - Continue a saved session in the CLI's own terminal UI and back.
 - Check installation, CLI compatibility and sign-in before sending a prompt.
 
+Version 0.7.0 adds [configured one-turn runs](docs/configured-runs.md) using
+`permissions="user_cli"` and the user's own CLI setup. Ordinary runs, native
+answer deltas and `auto_deny` work for both providers on macOS, Linux and Windows.
+`auto_approve` remains disabled for [Codex (#173)](https://github.com/jannikjordan/agent-subprocess/issues/173)
+and [Claude (#174)](https://github.com/jannikjordan/agent-subprocess/issues/174).
+Configured Codex requires an [already trusted workspace (#175)](https://github.com/jannikjordan/agent-subprocess/issues/175).
+The application must acknowledge workspace trust; this profile adds no isolation.
+
 ## Run a prompt with Python
 
 ```python

@@ -1,5 +1,7 @@
 //! Child environment shared by the restricted and user CLI launch profiles.
 
+pub(crate) mod screen;
+
 use crate::failure::Failure;
 use crate::platform::{self, Environment};
 use std::collections::HashSet;

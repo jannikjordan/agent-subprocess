@@ -78,6 +78,12 @@ python examples/python/stream_run/stream.py --live --model haiku
 
 ## Test
 
+Run `python scripts/check_examples.py --verbose` for the full example suite.
+The runner resolves the schema validator through the SDK fixture helper,
+using `AGENT_SUBPROCESS_FAKE_CORE` or building the fixtures offline with Rust.
+For the standalone commands below, set `AGENT_SUBPROCESS_FAKE_CORE` to the
+built `fake-core` binary first. Missing schema validation fails the suite.
+
 ```sh
 python -m unittest discover -s examples/python/stream_run
 ```
@@ -115,3 +121,39 @@ eligibility of that selection. Availability does not establish installation,
 authentication or runtime success. See the [session
 contract](../../../docs/session-contract.md) for report limits and excluded
 feature combinations.
+
+## Try configured runs
+
+```sh
+python examples/python/stream_run/stream.py --configured
+```
+
+This prints the public `ProviderInfo.feature_status()` checks, then uses a
+labelled in-memory fixture to show a card, `run.reply()`, its receipt and the
+same receipt on the event stream. No CLI starts and no file is written.
+Configured ordinary runs, deltas and `auto_deny` are enabled for both providers
+on macOS, Linux and Windows. This fixture demonstrates display behavior; it
+does not verify the SDK's configured transport or any provider behavior. See the
+[configured-run support matrix](../../../docs/configured-runs.md) for limits
+and workspace trust.
+
+This console has no approval handler, so it replies with the offered refusal.
+The shared flow also refuses missing, late and unrecognized handler answers.
+The sidebar example shows how to attach an input handler.
+
+To request your own CLI setup, explicitly select live mode and acknowledge
+an existing workspace and its configuration:
+
+```sh
+python examples/python/stream_run/stream.py --configured --live --model haiku --cwd /path/to/workspace --workspace-trusted
+```
+
+The feature checks print the reason and enabling settings when a selection
+is unavailable, including `--answer-deltas`. Eligibility never grants workspace
+consent. An unavailable live selection exits without starting the run and
+without retrying under another permission profile. Inventory can probe the
+installed CLI; it does not perform inference.
+
+See [configured runs](../../../docs/configured-runs.md) for the trust boundary,
+qualification, manual approvals and typed errors. The example uses ordinary
+text with ephemeral retention and leaves automatic approval policies unset.

@@ -86,7 +86,7 @@ fn start_stdio(
 ) -> io::Result<(Writer, impl FnOnce())> {
     let (writer, output) = Writer::start(identity)?;
     process::start_spawner(tokio::runtime::Handle::current())?;
-    protocol::spawn_reader(sender, close, stop)?;
+    protocol::spawn_reader(sender, close, stop, writer.clone())?;
     // A stalled reader keeps the core here until the SDK watchdog closes its pipe.
     Ok((writer, move || {
         let _ = output.join();
@@ -132,12 +132,35 @@ async fn dispatch(
     // The SDK debits the time it spent before writing the request.
     let start = Instant::now();
     let first = match first {
-        Inbound::OpenSession(id, request) => {
+        Inbound::OpenSession(id, mut request) => {
+            if request
+                .as_ref()
+                .is_some_and(|request| writer.configure_event_window(&id.run_id, request).is_err())
+            {
+                request = None;
+            }
             session::run(id, request, writer, frames, close, &stop, start).await;
             return 0;
         }
         other => other,
     };
+    if let Inbound::Run(request) = &first {
+        *identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunIdentity {
+            run_id: request.run_id.clone(),
+            provider: request.provider,
+        });
+    }
+    if let Inbound::Run(request) = &first
+        && request.permissions == "user_cli"
+    {
+        if let Inbound::Run(request) = first {
+            session::one_turn::run(request, writer, frames, close, &stop, start).await;
+            return 0;
+        }
+        unreachable!();
+    }
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             match frame {
@@ -148,12 +171,6 @@ async fn dispatch(
     });
     match first {
         Inbound::Run(request) => {
-            *identity
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunIdentity {
-                run_id: request.run_id.clone(),
-                provider: request.provider,
-            });
             let deadline = operation::deadline_after(request.deadline_seconds, start);
             let outcome = operation::run(request, writer, &stop, deadline).await;
             // The run still owns resources the provider may be reading.

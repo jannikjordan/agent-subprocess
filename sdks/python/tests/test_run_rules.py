@@ -32,7 +32,7 @@ REPORTS_FRESH = (
 DOMAINS = {
     "provider": ("claude", "codex"),
     "os": ("darwin", "linux", "win32"),
-    "permissions": ("prompt_only", "workspace_read"),
+    "permissions": ("prompt_only", "workspace_read", "user_cli"),
     "retention": ("ephemeral", "persistent", "resume"),
 }
 
@@ -70,6 +70,8 @@ class EvaluatorTest(unittest.TestCase):
         evidence = _protocol_tables.RUN_EVIDENCE
         for row in evidence:
             feature, provider, os_name, permissions, retention = row
+            if feature == "run_user_cli":
+                continue  # Manual route gating is checked by configured preflight tests.
             mode = RunMode(provider, os_name, permissions, retention, (feature,))
             with self.subTest(mode=mode), patch.object(_protocol_tables, "RUN_EVIDENCE", evidence - {row}):
                 code, message = refusal(mode)
@@ -139,7 +141,7 @@ class EvaluatorTest(unittest.TestCase):
         """Replay each rendered alternative as a request: it passes unless it names a build,
         and it names a build only when the fallback profile fails too."""
         wording = {feature["name"]: feature for feature in _protocol_tables.RUN_FEATURES}
-        pattern = re.compile(r'(Requires a [^.]+\. )?For [^,]+, use permissions="(\w+)", workspace_trusted=False, session="ephemeral", '
+        pattern = re.compile(r'(Requires a [^.]+\. )?For [^,]+, use permissions="(\w+)", workspace_trusted=(False|True), session="ephemeral", '
                              r"omit resume_session_id, (.+?)\.(?= |$)")
         for eligible in (None, lambda *_: True, lambda *_: False,
                          lambda feature, mode: mode.provider == "codex" and verified(feature, mode)):
@@ -152,8 +154,12 @@ class EvaluatorTest(unittest.TestCase):
                     current = tuple(feature for feature in mode.requested() if mode.provider not in wording[feature]["future"])
                     self.assertEqual(len(alternatives), len(current))
                     for feature in set(mode.requested()) - set(current):
-                        self.assertIn(wording[feature]["future"][mode.provider], found[1])
-                    for (build, permissions, clauses), feature in zip(alternatives, current):
+                        future = wording[feature]["future"][mode.provider]
+                        configured = RunMode(mode.provider, mode.os, "user_cli", "ephemeral", (feature,))
+                        qualified = (refusal(configured) if eligible is None else refusal(configured, eligible)) is None
+                        self.assertIn(future.split(". ", 1)[1] if qualified else future, found[1])
+                        self.assertEqual(future in found[1], not qualified)
+                    for (build, permissions, trusted, clauses), feature in zip(alternatives, current):
                         kept = tuple(name for name in FEATURES if wording[name]["keep"] in clauses)
                         self.assertEqual(kept, (feature,))
                         omitted = tuple(name for name in FEATURES if wording[name]["omit"] in clauses)
@@ -164,12 +170,17 @@ class EvaluatorTest(unittest.TestCase):
                         sample = {"type": "object", "properties": {"ok": {"type": "boolean"}},
                                   "required": ["ok"], "additionalProperties": False} if feature == "output_schema" else True if feature == "answer_deltas" else ReportSpec((ReportType("done", {"ok": "boolean"}),))
                         request = RunRequest(replay.provider, ".", Prompt.text("Synthetic."),
-                                             permissions=replay.permissions, **{feature: sample})
+                                             permissions=replay.permissions, workspace_trusted=trusted == "True", **{feature: sample})
                         if build:
                             with self.assertRaises(RunSettingError):
                                 preflight(request, os=replay.os, eligible=verified if eligible is None else eligible)
                         else:
-                            preflight(request, os=replay.os, eligible=verified if eligible is None else eligible)
+                            rows = _protocol_tables.RUN_EVIDENCE
+                            if permissions == "user_cli":
+                                rows = rows | {(name, replay.provider, replay.os, permissions, "ephemeral")
+                                               for name in (feature, "run_user_cli")}
+                            with patch.object(_protocol_tables, "RUN_EVIDENCE", rows), patch("agent_subprocess._run_rules.host_os", return_value=replay.os):
+                                preflight(request, os=replay.os, eligible=verified if eligible is None else eligible)
                         if build:
                             fallback = RunMode(mode.provider, mode.os, "prompt_only", "ephemeral", kept)
                             again = refusal(fallback) if eligible is None else refusal(fallback, eligible)
@@ -180,7 +191,8 @@ class EvaluatorTest(unittest.TestCase):
     def test_the_rules_match_the_packaged_tables(self):
         self.assertEqual(FEATURES, ("output_schema", "reports", "answer_deltas"))
         self.assertEqual({key: tuple(labels) for key, labels in _protocol_tables.RUN_LABELS.items()}, DOMAINS)
-        routes = json.loads(generator.RUN_EVIDENCE.read_text(encoding="utf-8"))["routes"]
+        data = json.loads(generator.RUN_EVIDENCE.read_text(encoding="utf-8"))
+        routes = data["routes"] + [row for row in data["configured_routes"] if row["enabled"]]
         self.assertEqual(_protocol_tables.RUN_EVIDENCE, {
             tuple(row[key] for key in ("feature", *DOMAINS)) for row in routes
         })
@@ -230,7 +242,7 @@ class GeneratorTest(unittest.TestCase):
             "min_features not an int": lambda table: table["rules"][0]["when"].update(min_features=True),
             "duplicate rule under a new id": lambda table: table["rules"].insert(1, deepcopy(table["rules"][1]) | {
                 "id": "again"}),
-            "subject for several features": lambda table: table["rules"][3].update(
+            "subject for several features": lambda table: next(rule for rule in table["rules"] if rule["id"] == "workspace_read_os").update(
                 reason="{provider} {subject} cannot use {os}."),
             "feature without a subject": lambda table: table["features"][1].pop("subject"),
             "foreign remedy clause": lambda table: table["features"][1].update(omit="omit output_schema"),
@@ -286,7 +298,7 @@ class GeneratorTest(unittest.TestCase):
         for message in messages.values():
             self.assertIn(json.dumps(message), rust)
         with patch.object(_protocol_tables, "RUN_VALIDATION_MESSAGES", messages, create=True):
-            self.assertEqual(invalid_selector("permissions"), ("invalid_request", "permissions has domain prompt_only or workspace_read."))
+            self.assertEqual(invalid_selector("permissions"), ("invalid_request", "permissions has domain prompt_only, workspace_read or user_cli."))
             self.assertEqual(selection("prompt_only", "ephemeral", "00000000-0000-0000-0000-000000000000"),
                              ("invalid_request", "A persistent session is required for resume."))
             with self.assertRaises(_wire.WireError) as caught:

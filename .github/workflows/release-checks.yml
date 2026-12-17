@@ -55,6 +55,10 @@ jobs:
       - name: Core tests
         working-directory: core
         run: cargo test --locked -- --show-output
+      - name: Darwin configuration root on the real filesystem
+        if: runner.os == 'macOS'
+        working-directory: core
+        run: cargo test --locked macscreen_darwin_real_filesystem -- --nocapture
       # The SDK and example tests start the debug core, as a deployment's
       # override would, and the fakes; the manifest is the core's identity.
       - name: Build the fixtures

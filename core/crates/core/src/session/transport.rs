@@ -128,6 +128,17 @@ impl Input for crate::process::ChildInput {
     }
 }
 
+// Capture the same pre-write hold used by subprocess fixtures without changing
+// process-global hook variables in concurrent in-process tests.
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_APPROVAL_HOLD: std::sync::Arc<ApprovalHold>; }
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ApprovalHold {
+    pub entered: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
 impl Writer {
     /// Start writing queued frames independently of provider stdout.
     pub(crate) fn new(
@@ -151,6 +162,11 @@ impl Writer {
                         write_turn_start(&mut output, &line, &events, turn, revoked).await?;
                     }
                     Outbound::Approval(events, dispatch, encode_reply) => {
+                        #[cfg(test)]
+                        if let Some(hold) = &events.test_hold {
+                            hold.entered.notify_one();
+                            hold.resume.notified().await;
+                        }
                         write_approval(
                             &mut output,
                             &events,
@@ -596,7 +612,8 @@ mod tests {
                     request: "native".into(),
                     item: None,
                 },
-                preview: json!({"kind":"tool"}),
+                preview: json!({"kind":"tool","preview_complete":true,"decisions":["allow","deny"],
+                    "action":{"tool":"Write","input":{},"paths":[]}}),
                 credit: None,
             }))
             .await
@@ -617,7 +634,6 @@ mod tests {
                         credit: request.credit,
                     },
                     reason: "answered",
-                    refusal: "deny",
                     deadline: None,
                 },
                 |reply| Some(json!({"decision": reply.decision})),

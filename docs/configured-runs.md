@@ -1,0 +1,265 @@
+# Configured one-turn runs
+
+The library implements configured runs for Claude and Codex through the same
+`Client.start()` and `Client.run()` entry points as clean runs. Live-qualified
+ordinary runs, native deltas and `auto_deny` are enabled for Claude and Codex on
+macOS, Linux and Windows. A wire feature advertises implemented vocabulary,
+not permission
+to launch an unqualified route. Check the returned provider's
+`feature_status(operation="run", permissions="user_cli")` before offering it.
+
+The enabled cells cover ordinary ephemeral configured runs, native answer deltas
+and `auto_deny`:
+
+| Provider | macOS (`darwin`) | Linux | Windows (`win32`) | `auto_approve` |
+| --- | --- | --- | --- | --- |
+| Claude | Enabled | Enabled | Enabled | Disabled ([#174](https://github.com/jannikjordan/agent-subprocess/issues/174)) |
+| Codex | Enabled | Enabled | Enabled | Disabled ([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)) |
+
+Request `permissions="user_cli"`, `workspace_trusted=True` and
+`session="ephemeral"` only after acknowledging the workspace and its CLI setup.
+The default remains `permissions="prompt_only"`. Configured runs load the native
+CLI setup and add no isolation. Instructions, hooks, plugins and tool servers can
+cause external effects. Native account spending settings, including paid overage,
+remain the account owner's choice. API-key authentication and other inference
+providers are refused. Provider rate limits remain classified failures; native
+retries are bounded by cancellation and the run deadline.
+
+Ordinary snapshots and explicit native answer deltas have independent
+qualification. Set `answer_deltas=True` only when the configured delta cell for
+that provider and OS is verified. Persistent runs, resume, output schemas and
+reports are refused before provider launch. Only the separately qualified
+`auto_deny` policy is enabled on macOS, Linux and Windows. No request is replayed
+using a weaker profile or a different provider.
+
+Codex configured runs require a workspace the CLI already trusts.
+`workspace_trusted=True` acknowledges the workspace in the application; it does
+not establish native CLI trust. The library writes no trust entry. Review trust
+in Codex before starting the run. [Issue #175](https://github.com/jannikjordan/agent-subprocess/issues/175).
+
+## Manual approvals
+
+Use `Client.start()` and iterate `run.events()`. Configured runs also deliver
+`ApprovalRequest`, `ApprovalResolved` and `CommandResult` events. Their
+`session_ref` equals the run's `run_id`. Answer an offered decision with
+`await run.reply(card.request_id, decision)`. The returned `CommandResult` is
+settled independently of event consumption, so awaiting it inside iteration is
+supported. Receipts remain visible on the stream. Display only the decisions
+actually offered on the card. Grants lasting beyond the turn and unverified
+native scopes are excluded.
+
+Set `approval_timeout_seconds` to a positive finite duration within ten years.
+The run deadline bounds the operation, including approvals and cleanup. Without
+a reply, the core denies the request or interrupts a native request that cannot
+be denied directly. `Client.run()` does not supply an approval handler. Control
+buffer exhaustion fails closed with `consumer_stalled`; cancellation settles
+pending reply waiters and ends with one terminal run result.
+
+## Compatibility and refusals
+
+Ordinary configured runs require the `run_user_cli` hello bit. Configured
+`answer_deltas=True` requires both `run_user_cli` and `answer_deltas`; neither
+`interactive` nor `approval_policy` is required. Current SDKs refuse a core missing a required bit with
+`core_error` before writing the request. Upgrade the SDK and bundled core
+together. Earlier SDKs sending bare `permissions="user_cli"` are refused with
+`invalid_request`, including when no schema, reports or deltas were requested.
+
+Catch `RunSettingError` around context entry or `Client.run()`. Missing consent
+returns `invalid_request` with this remedy:
+
+> Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.
+
+An unqualified provider/OS cell returns `unsupported_setting`:
+
+> Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True, session="ephemeral".
+
+Required help and minimum stable CLI versions are checked independently of chat:
+Claude Code 2.1.348 and Codex CLI 0.178.0. An explicit incompatible executable
+fails without fallback. Automatic discovery can select a later compatible
+installation. Inventory keeps the base installation's executable and version;
+a configured failure never borrows a chat candidate's evidence.
+
+`protocol/run-evidence.json` holds the qualification cells. Enabling one requires
+both `status="PASS"` and `enabled=true`, followed by regenerating protocol tables.
+A configured `answer_deltas` row also requires an enabled `run_user_cli` row for
+the same provider and OS. All six configured delta cells passed native timing
+and gate C checks. An ordinary snapshot qualification does not qualify deltas.
+Synthetic evidence in tests does not qualify a real account or host. See
+[provider verification](providers.md) and [the session contract](session-contract.md).
+
+## Reproducing mixed-version checks
+
+`sdks/python/tests/test_configured_versions.py` accepts external frozen artifacts:
+
+- `AGENT_SUBPROCESS_FROZEN_060_SDK`: the `sdks/python/src` directory extracted
+  from v0.6.0, with its adjacent `pyproject.toml`.
+- `AGENT_SUBPROCESS_PRIOR_CORE`: the native core binary built from v0.6.0.
+- `AGENT_SUBPROCESS_CORE_PATH`: the candidate core binary under test.
+
+Run `PYTHONPATH=sdks/python/src:sdks/python/tests python3 -m unittest test_configured_versions -v`. The fixture helpers use the local fake
+CLI and fake core; `AGENT_SUBPROCESS_FAKE_CLI` and `AGENT_SUBPROCESS_FAKE_CORE`
+can name prebuilt binaries. Artifact-dependent tests skip with the missing
+variable's name when unset. A supplied invalid path fails. The raw-wire and
+scripted missing-bit checks run independently of frozen artifacts.
+
+The checks run the frozen SDK in a separate interpreter against the candidate,
+including clean execution, inventory and missing-consent refusals for both
+providers. They also check current Python against the actual prior core and
+scripted missing capabilities. Refusals require zero provider launches;
+missing-capability handshakes must leave core stdin untouched. Artifacts remain
+outside the repository and no account or live provider is used.
+
+Configured runs use the bounded control reader for replies and immediate startup
+cancellation. Streamed run events retain the same run identity through either
+launch route. Protected control traffic has its own queue allowance and preserves
+all 128 ordinary event slots. Excluded schemas, reports and unqualified deltas use the shared
+feature-specific refusal rules, including required build names and exact remedies.
+Workspace consent is checked before feature payloads are read.
+
+Raw-wire callers keep stdin open through the terminal result. Closing it during
+startup signals cancellation, just as an explicit cancel frame does.
+
+Invalid event-window bounds or missing members return `invalid_request` before
+provider launch. Cancelling during terminal control backpressure uses the shared
+counted drain: discarded controls and configured deltas are omitted from delivery
+and summarized once in an `events_discarded` notice with core and SDK counts.
+
+## Native delta qualification
+
+Configured deltas forward native text only. They never split a completed
+snapshot into chunks. The final result comes from the authoritative snapshot;
+ordinary configured snapshots remain usable when delta qualification fails.
+
+The candidate core's typed fixture runs the public Python SDK against fake native
+providers through a byte relay. Public iteration records each delta in the causal
+journal before releasing that item's completion. Both providers must agree with
+the snapshot, finish within the deadline, and cancel separately after a delta.
+Run `configured_deltas_public_python_native_barrier` in the core test suite;
+`AGENT_SUBPROCESS_TEST_PYTHON` can select the Python interpreter. Python tests
+also check the four hello-bit combinations and credit return. Configured delta events share the
+bounded event-credit lane with approvals. The consumer returns credit when it
+iterates them. A full lane fails closed rather than inventing or merging text.
+
+Real qualification reuses the causal observer in
+`sdks/python/tests/_report_timing.py`. Its journal orders public delivery against
+native receipt of the same answer item's completion on one monotonic clock.
+Clock samples alone, tied observations, commentary alone and a snapshot arriving
+after completion do not prove native streaming. Gate C must repeat the public
+Python timing and cancel checks on each candidate before enabling its cell.
+
+## Startup checks and result metadata
+
+Claude sends the prompt after the correlated initialize response confirms manual
+mode. The first `system/init` normally follows that prompt. Until its model,
+account source, workspace and writer checks pass, the core withholds all answer
+deltas, snapshots, tool cards and results. A mismatch interrupts the native turn
+and returns the existing typed failure. The startup/control deadline bounds the
+wait. A CLI that emits init before the prompt remains supported.
+Tool-use frames and native user frames carrying tool results wait in the same
+bounded queue, preserving their order. Only system and control traffic bypass
+verification. Queue exhaustion fails closed.
+
+The C16 file-managed model guard still omits `--model` for an authoritative
+managed selection and refuses a conflicting caller selection before launch.
+Effective-model verification happens at init, after prompt dispatch. The CLI
+resolves bare lowercase aliases such as `haiku`; the core matches them to the
+reported `claude-haiku-...` family. Requested full IDs require exact equality.
+Decorated aliases and other unknown shapes fail closed. Existing identifier
+validation can reject malformed requests before launch.
+
+Init tool and connector names are informational bounded strings, including spaces,
+dots and Unicode. Unused plugin, slash-command, agent and skill metadata and extra
+unknown members do not select behavior. Invalid init metadata names the failing
+field in the error message without including its contents.
+
+Codex command cards use chat's native decision mapping: `accept` permits the
+command, `decline` denies it and lets the turn continue, and `cancel` ends the
+turn with a cancelled result. For a denial, select the offered `decline` choice;
+when native offers only `accept` and `cancel`, refusal uses `cancel` and ends the
+turn. The shared chat refusal selector follows this same order. Persistent grants are removed. A missing native
+`environmentId` does not prevent manual review of an otherwise complete card.
+Automatic policies retain their separate scope checks.
+The mapping was checked against the installed 0.178.0 generated App Server schema
+and [native approval definitions](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/protocol/src/approvals.rs).
+
+An untrusted Codex workspace returns `unsupported_setting` with the workspace
+trust remedy in its message. Run errors carry code and message; session-only
+`reason` details are omitted at the configured-run boundary.
+
+`RunResult.actual_model` reports the observed model. This API has no separate
+account, route or service-tier result fields. Account and route checks are
+internal launch/turn checks; qualification receipts record what is observable.
+
+## Optional approval policies
+
+Configured runs accept `approval_policy="auto_approve"` or
+`approval_policy="auto_deny"` and a positive finite
+`approval_timeout_seconds` of at most ten years. Omit the policy for manual
+cards. The default approval bound is 30 seconds, capped by the run deadline;
+an explicit approval bound is also capped by that deadline. No reply means deny.
+
+Policy qualification is separate from the manual route. Both providers enable
+`auto_deny` on macOS, Linux and Windows. The tested CLIs were Claude Code 2.1.348
+and codex-cli 0.178.0 on 2026-12-16. `protocol/run-evidence.json` is the qualification source.
+
+`auto_approve` ships disabled on every OS for both providers:
+
+- Codex: observed, never granted. Patch requests carry no environment
+  ([source](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server/src/bespoke_event_handling.rs#L654-L669));
+  the shell trigger is unconfirmed. [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173).
+- Claude approval requests carry no network marker. Network tools were granted
+  during qualification, so the promised network refusal was not established.
+  [Issue #174](https://github.com/jannikjordan/agent-subprocess/issues/174).
+
+Setting a policy does not bypass workspace consent, the ephemeral-only route,
+or refusals for schemas, reports and unqualified delta routes.
+
+On a qualified worker, select the policy explicitly:
+
+```python
+request = RunRequest(
+    "codex", workspace, Prompt.text("Inspect the workspace"),
+    permissions="user_cli", workspace_trusted=True, session="ephemeral",
+    approval_policy="auto_deny", approval_timeout_seconds=30,
+)
+```
+
+This example is accepted on qualified macOS, Linux and Windows workers. A disabled
+policy cell raises `RunSettingError` (`unsupported_setting`) before transport allocation.
+The refusal says to omit `approval_policy` and handle approvals with `events()`
+and `reply()`. The manual route still needs its own qualification. A worker
+missing the `approval_policy` hello bit returns `core_error` with the remedy
+`Upgrade the SDK and bundled core together.` The manual `run_user_cli` bit and
+credit support cannot substitute for the policy bit. Omitting the policy keeps
+manual runs independent of that bit.
+
+Automatic decisions use the same evaluator and native scope checks as chat.
+Auto-approve can execute arbitrary code and remains disabled for the qualification
+failures above. Its intended automatic scope covers complete one-use local actions
+with an offered refusal; the Claude network boundary has not been established.
+Auto-deny
+chooses an offered refusal. An accept-only request receives native denial or
+bounded interruption, never an automatic grant. Elevated modes remain rejected
+for configured runs.
+
+The SDK submits each decision through the shared receipt dispatcher and settles
+it without an event iterator. Manual replies while a policy is active are
+rejected. Receipts and approval resolutions remain observable in `events()`;
+queue saturation fails closed. Native rules, hooks and MCP can act without a
+host approval request, so auto-deny provides no isolation for those actions.
+
+## User preferences on configured runs
+
+Configured runs accept ordinary service-tier, effort and display preferences.
+Explicit model and effort requests override ordinary defaults and remain subject
+to effective-selection checks. Claude effort caps that could lower a caller's
+explicit effort refuse before launch. Missing native effort metadata remains
+unknown. Claude disables agent teams and automatic main-model switching with a
+per-run overlay; Codex retains its qualified fast-feature pins. See
+[configuration screening](configuration-screening.md#ordinary-preferences-and-validation)
+for Claude guarantee-field validation and the exact env allowlist.
+
+Native permission rules, hooks, plugins and tool servers can act without a host
+approval card. Ephemeral main-session history does not suppress memory, cache or
+extension side effects. Service-tier preferences can use account credits; this
+profile adds no spending cap. These changes do not qualify any new OS cell.

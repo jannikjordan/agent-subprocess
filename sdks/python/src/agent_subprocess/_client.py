@@ -9,9 +9,11 @@ cleanup belong to the core.
 
 import asyncio
 import uuid
+from dataclasses import replace
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from . import _protocol_tables
 from ._run_rules import preflight
@@ -20,11 +22,22 @@ from ._models import (
     EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, RunSettingError,
     SessionRequest, TaskReport,
 )
-from ._session_api import AssistantSession
+from ._session_api import AssistantSession, _ReceiptDispatcher, offer_session_event
+from ._session_events import CommandResult, SessionError, SessionFailure, SessionEvent, public_event
+from ._session_wire import encode_command
+from ._session_queue import CreditedSessionQueue
+from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
 from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
 _Executable = str | Path | tuple[str | Path, ...]
+
+
+def _public_run_control(frame: dict) -> RunEvent | SessionEvent:
+    """Preserve run delta types through both credited and legacy delivery."""
+    if frame["type"] == "event":
+        return RunEvent(frame["session_ref"], frame["provider"], frame["sequence"], "answer_delta", frame["data"]["text"])
+    return public_event(frame)
 
 
 class Session:
@@ -42,27 +55,143 @@ class Session:
         core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
-        self._queue: asyncio.Queue[RunEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + 2)
+        self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2)
+        self._available = asyncio.Event()
+        self._control_bytes = 0
+        self._control_sizes: dict[int, int] = {}
+        self._configured = request.permissions == "user_cli"
+        self._policy = request.approval_policy
+        self._policy_tasks: set[asyncio.Task] = set()
+        self._approvals: set[str] = set()
+        self._credited_queue = None
         self._sequence = 0
         self._consumer = False
         self._overflow = False
+        self._ordinary = 0
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
         self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
+        self._receipts = None
         self._transport = CoreTransport(
             core,
             RunOperation(self.run_id, request, executable),
             self._on_frame,
             on_settled=self._publish,
+            **({"session_sink": self._on_control, "session_negotiate": self._negotiate} if self._configured else {}),
         )
+        if self._configured:
+            self._receipts = _ReceiptDispatcher(self._transport)
 
-    async def events(self) -> AsyncIterator[RunEvent]:
+    def _negotiate(self, credited: bool) -> None:
+        if credited:
+            self._credited_queue = CreditedSessionQueue(self.run_id, self._provider)
+
+    async def reply(self, request_id: str, decision: str, message: str | None = None,
+                    answers: Mapping[str, str] | None = None, next_mode: str | None = None) -> CommandResult:
+        """Reply to a pending configured run approval and await its receipt."""
+        if self._policy is not None:
+            raise SessionError(SessionFailure("invalid_request", "Manual replies are unavailable while approval_policy is active."))
+        return await self._reply(request_id, decision, message, answers, next_mode)
+
+    async def _reply(self, request_id, decision, message=None, answers=None, next_mode=None):
+        if not self._configured or self._result.done():
+            raise SessionError(SessionFailure("session_closing", "The run is closing or has closed."))
+        command_id = uuid.uuid4().hex
+        try:
+            frame = encode_command("approval_reply", command_id, request_id=request_id, decision=decision,
+                **{key: value for key, value in {"message": message, "answers": answers if not isinstance(answers, Mapping) else dict(answers), "next_mode": next_mode}.items() if value is not None})
+        except WireError as error:
+            raise SessionError(SessionFailure(error.code, error.message)) from None
+        assert self._receipts is not None
+        pending = await self._receipts.register(command_id, frame)
+        outcome = await asyncio.shield(pending)
+        self._transport.session_progress()
+        return AssistantSession._require_result(outcome)
+
+    async def _on_control(self, frame: dict, size: int) -> None:
+        assert self._receipts is not None
+        if frame["type"] == "commands_done":
+            assert self._credited_queue is not None
+            self._credited_queue.commands_done()
+            for task in self._policy_tasks:
+                task.cancel()
+            self._receipts.commands_done(SessionFailure(frame["error_code"], "The run has ended.") if frame["error_code"] else SessionFailure("session_closing", "The run has ended."))
+            return
+        event = _public_run_control(frame)
+        if frame["kind"] == "approval_request":
+            request_id = frame["data"]["request_id"]
+            if request_id in self._approvals:
+                raise WireError("protocol_error", "Duplicate run approval request.")
+            self._approvals.add(request_id)
+            if len(self._approvals) > SESSION_QUEUE_FRAMES or len(self._policy_tasks) >= SESSION_QUEUE_FRAMES:
+                raise WireError("consumer_stalled", "The run approval reserve is exhausted.")
+            if self._policy is not None and not self._receipts._barrier:
+                task = asyncio.create_task(self._apply_policy(frame["data"]))
+                self._policy_tasks.add(task)
+                task.add_done_callback(self._policy_tasks.discard)
+        elif frame["kind"] == "approval_resolved":
+            self._approvals.discard(frame["data"]["request_id"])
+        if isinstance(event, CommandResult):
+            self._receipts.consume(event)
+        if self._credited_queue is not None:
+            self._sequence += 1
+            frame = {**frame, "_run_sequence": self._sequence}
+            await offer_session_event(self._transport, self._credited_queue, self._receipts, frame, size,
+                awaiting_result=self._policy is not None or bool(self._receipts) or bool(self._approvals),
+                settled_result=isinstance(event, CommandResult) or frame["kind"] == "approval_resolved")
+            self._available.set()
+            return
+        elif len(self._control_sizes) >= SESSION_QUEUE_FRAMES or self._control_bytes + size > CONTROL_RESERVE_BYTES:
+            raise WireError("consumer_stalled", "The run approval reserve is exhausted.")
+        self._sequence += 1
+        event = replace(event, sequence=self._sequence)
+        self._control_sizes[id(event)] = size
+        self._control_bytes += size
+        self._queue.put_nowait(event)
+        self._available.set()
+
+    async def _apply_policy(self, data: dict) -> None:
+        from ._approval_policy import decision
+        choice = decision(self._policy, data)
+        try:
+            if choice is not None:
+                result = await self._reply(data["request_id"], choice)
+                if result.outcome != "rejected":
+                    return
+            self._transport.cancel()
+        except SessionError:
+            self._transport.cancel()
+
+    async def events(self) -> AsyncIterator[RunEvent | SessionEvent]:
         """Read queued events, through the single terminal event."""
         if self._consumer:
             raise RuntimeError("A session supports one event iterator.")
         self._consumer = True
+        public_sequence = 0
         while True:
-            event = await self._queue.get()
+            control = self._credited_queue.peek() if self._credited_queue is not None else None
+            ordinary = self._queue._queue[0] if not self._queue.empty() else None
+            if control is not None and (ordinary is None or control.get("_run_sequence", self._sequence) <= ordinary.sequence):
+                raw = self._credited_queue.pop()
+                event = _public_run_control(raw)
+                if self._credited_queue.consumed is not None:
+                    through, self._credited_queue.consumed = self._credited_queue.consumed, None
+                    self._receipts.acknowledge(self.run_id, through)
+            elif ordinary is not None:
+                event = self._queue.get_nowait()
+                size = self._control_sizes.pop(id(event), None)
+                if size is None:
+                    self._ordinary -= 1
+                else:
+                    self._control_bytes -= size
+            else:
+                self._available.clear()
+                await self._available.wait()
+                continue
+            if event.sequence is not None:
+                public_sequence += 1
+                event = replace(event, sequence=public_sequence)
+            self._transport.session_progress()
             yield event
             if event.kind == "finished":
                 return
@@ -97,10 +226,12 @@ class Session:
         required: bool = False,
     ) -> None:
         """Queue an event under the public sequence; past the bound only required ones."""
-        if not required and (self._overflow or self._queue.qsize() >= _BUFFERED_EVENTS):
+        if not required and (self._overflow or self._ordinary >= _BUFFERED_EVENTS):
             self._overflow = True
             return
+        self._available.set()
         self._sequence += 1
+        self._ordinary += 1
         self._queue.put_nowait(
             RunEvent(
                 self.run_id, self._provider, self._sequence, kind, text, activity, result,
@@ -111,10 +242,17 @@ class Session:
     def _publish(self, finished: Finished) -> None:
         result = finished.result
         assert isinstance(result, RunResult)
+        if self._credited_queue is not None:
+            self._credited_queue.finish()
         # The core's own overflow and the queue's merge into one activity.
         if self._overflow or finished.truncated:
             self._emit("activity", activity="stream_truncated", required=True)
         self._emit("finished", result=result, required=True)
+        if self._receipts is not None:
+            self._receipts.finish(SessionFailure("session_closing", "The run is closing or has closed."))
+        self._approvals.clear()
+        for task in self._policy_tasks:
+            task.cancel()
         self._result.set_result(finished)
 
 
@@ -140,16 +278,19 @@ class Client:
         self._core = configured_core()
 
     async def list_providers(
-        self, *, include_usage: bool = False, deadline_seconds: float = 15
+        self, *, include_usage: bool = False, deadline_seconds: float = 15,
+        operation: Literal["run", "interactive"] | None = None
     ) -> tuple[ProviderInfo, ProviderInfo]:
-        """Read installation and account snapshots for Codex and Claude without inference."""
+        """Read provider snapshots without inference; operation opts into extra capability probes."""
+        if operation is not None and operation not in ("run", "interactive"):
+            raise ValueError("operation must be run or interactive.")
         if type(include_usage) is not bool:
             raise ValueError("include_usage must be a boolean.")
         try:
             _deadline(deadline_seconds)
         except WireError as error:
             raise ValueError(error.message) from None
-        operation = InventoryOperation(include_usage, deadline_seconds, self._executables)
+        operation = InventoryOperation(include_usage, deadline_seconds, self._executables, operation)
         transport = CoreTransport(self._core, operation, lambda frame: None)
         try:
             finished = await transport.result()

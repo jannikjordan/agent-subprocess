@@ -1,5 +1,6 @@
 //! Codex App Server transport and interactive session adapter.
 
+use super::CODEX_ROUTING_CONFIG;
 use super::{CODEX_COMMON_CONFIG, Launch, codex_app_server_stdio, config_path};
 use crate::failure::Failure;
 use crate::platform;
@@ -7,6 +8,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 mod adapter;
+mod answer;
 mod approvals;
 mod events;
 mod reviews;
@@ -18,6 +20,7 @@ pub(crate) mod rpc;
 mod store;
 pub(crate) mod trust;
 pub(crate) use adapter::prepare;
+pub(crate) use adapter::prepare_configured;
 
 const SETTINGS_UPDATED: &str = "thread/settings/updated";
 
@@ -27,6 +30,23 @@ pub(crate) fn launch() -> Launch {
         .into_iter()
         .flat_map(|setting| ["-c".to_owned(), setting.to_owned()]);
     codex_app_server_stdio(args)
+}
+
+/// Configured runs load ordinary sources, so they add only the stage-A qualified
+/// pins for Codex 0.178.0: `--strict-config`, routing, telemetry and capability
+/// controls. `-c` is deprecated on App Server, so `compat` requires that floor.
+pub(crate) fn configured_launch() -> Launch {
+    let pins = CODEX_ROUTING_CONFIG
+        .into_iter()
+        .chain(CODEX_COMMON_CONFIG)
+        .chain([
+            "features.remote_control=false",
+            "features.api_key_model_discovery=false",
+            "features.fast_mode=false",
+            "features.ultrafast_mode=false",
+        ])
+        .flat_map(|setting| ["-c".to_owned(), setting.to_owned()]);
+    codex_app_server_stdio(std::iter::once("--strict-config".to_owned()).chain(pins))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,6 +175,9 @@ pub(crate) enum AttestationRefusal {
     Profile,
     Locality,
     ActionApproval,
+    ModelProvider,
+    ServiceTier,
+    InstructionSources,
 }
 
 impl AttestationRefusal {
@@ -197,6 +220,18 @@ impl AttestationRefusal {
                 "unsupported_setting",
                 "Codex requested an action approval in full access mode.",
             ),
+            Self::ModelProvider => (
+                "subscription_required",
+                "Codex selected a model provider other than the subscription route.",
+            ),
+            Self::ServiceTier => (
+                "unsupported_setting",
+                "Codex selected a service tier the caller did not request.",
+            ),
+            Self::InstructionSources => (
+                "protocol_error",
+                "Codex returned invalid instruction sources.",
+            ),
         };
         Failure::new(code, message)
     }
@@ -207,6 +242,7 @@ struct ThreadSettings {
     cwd: String,
     mode: PermissionMode,
     resume_id: Option<String>,
+    configured: bool,
 }
 
 impl ThreadSettings {
@@ -220,6 +256,15 @@ impl ThreadSettings {
             cwd: config_path(canonical_cwd)?.to_owned(),
             mode,
             resume_id: resume_id.map(str::to_owned),
+            configured: false,
+        })
+    }
+
+    /// A fresh read-only thread with user review and no plan collaboration mode.
+    pub(crate) fn configured(canonical_cwd: &Path) -> Result<Self, Failure> {
+        Ok(Self {
+            configured: true,
+            ..Self::new(canonical_cwd, PermissionMode::Plan, None)?
         })
     }
 
@@ -270,6 +315,35 @@ impl ThreadSettings {
         if !matches_roots(&result["runtimeWorkspaceRoots"], cwd) {
             return Err(AttestationRefusal::Roots);
         }
+        if self.configured {
+            Self::attest_configured(result)?;
+        }
+        Ok(())
+    }
+
+    /// Verify the subscription provider, native tier shape and instruction sources.
+    /// Preferences do not change the provider/account route. Sources stay private.
+    fn attest_configured(result: &Value) -> Result<(), AttestationRefusal> {
+        // Codex 0.178.0 always serializes both providers.
+        if result["modelProvider"] != "openai" || result["thread"]["modelProvider"] != "openai" {
+            return Err(AttestationRefusal::ModelProvider);
+        }
+        if !result.get("serviceTier").is_some_and(|v| {
+            v.is_null()
+                || v.as_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() <= 128 && super::is_token(s))
+        }) {
+            return Err(AttestationRefusal::ServiceTier);
+        }
+        let sources = result["instructionSources"].as_array();
+        if !sources.is_some_and(|sources| {
+            sources.len() <= 256
+                && sources
+                    .iter()
+                    .all(|source| source.as_str().is_some_and(|path| !path.is_empty()))
+        }) {
+            return Err(AttestationRefusal::InstructionSources);
+        }
         Ok(())
     }
 
@@ -289,7 +363,15 @@ impl ThreadSettings {
         if settings["approvalsReviewer"].as_str() != Some(reviewer) {
             return Err(AttestationRefusal::ApprovalsReviewer);
         }
-        if !sandbox.attests(&settings[sandbox_field], cwd) {
+        if !sandbox.attests(&settings[sandbox_field], cwd)
+            // The shared checker accepts an omitted network flag and extra read-only
+            // fields for old sessions. Configured runs require exactly the type and a
+            // stated network flag, whose value (false) the shared checker verifies.
+            || self.configured
+                && settings[sandbox_field]
+                    .as_object()
+                    .is_none_or(|fields| fields.len() != 2 || !fields.contains_key("networkAccess"))
+        {
             return Err(AttestationRefusal::Sandbox);
         }
         if settings.get("activePermissionProfile") != Some(&Value::Null) {

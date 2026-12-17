@@ -12,7 +12,7 @@ Provider = Literal["codex", "claude"]
 AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknown"]
 UsageStatus = Literal["not_requested", "available", "unavailable"]
 RateLimitKind = Literal["session", "weekly"]
-Permission = Literal["prompt_only", "workspace_read"]
+Permission = Literal["prompt_only", "workspace_read", "user_cli"]
 SessionMode = Literal["ephemeral", "persistent"]
 RunStatus = Literal["succeeded", "failed", "timed_out", "cancelled"]
 EventKind = Literal[
@@ -153,6 +153,11 @@ class RunRequest(_ModelSelection, _RunInput):
     Pass `output_schema` to request a final object validated against a
     supported JSON Schema, or `reports` to receive typed milestone events.
     Use `answer_deltas=True` to require verified native live text.
+    Configured ordinary text uses `permissions="user_cli"` with keyword-only
+    `workspace_trusted=True`, acknowledging the workspace and native CLI setup.
+    Only qualified ephemeral routes can launch. Optional approval policies and
+    native deltas require their own qualification; request deltas explicitly with
+    answer_deltas=True. Use events and reply for manual cards.
     An excluded schema, report or delta selection raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
@@ -165,6 +170,10 @@ class RunRequest(_ModelSelection, _RunInput):
     output_schema: Mapping[str, object] | None = field(default=None, repr=False)
     reports: ReportSpec | None = field(default=None, repr=False)
     answer_deltas: bool = False
+    approval_policy: Literal["auto_approve", "auto_deny"] | None = field(default=None, kw_only=True)
+    approval_timeout_seconds: float | None = field(default=None, kw_only=True)
+
+    workspace_trusted: bool = field(default=False, kw_only=True)
 
     __setstate__ = _restore_slots
 
@@ -186,6 +195,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     trust_workspace: bool | None = None
     acknowledge_unrestricted: bool = False
     session: SessionMode = "persistent"
+    approval_policy: Literal["auto_approve", "auto_deny"] | None = None
 
     __setstate__ = _restore_slots
 
@@ -232,7 +242,7 @@ class RateLimitWindow:
 
 @dataclass(frozen=True, slots=True)
 class FeatureStatus:
-    """Static eligibility for one run feature, independent of installed CLI checks."""
+    """Eligibility for one feature, with remaining launch checks listed separately."""
 
     name: str
     available: bool
@@ -257,18 +267,32 @@ class ProviderInfo:
     error: RunError | None = None
     features: tuple[str, ...] = ()
 
+    _hello_features: tuple[str, ...] = field(default=(), repr=False, compare=False, init=False)
+    _feature_checks: tuple = field(default=(), repr=False, compare=False, init=False)
+    _requested_operation: str | None = field(default=None, repr=False, compare=False, init=False)
+
+    __setstate__ = _restore_slots
+
     def feature_status(
-        self, *, permissions: Permission = "prompt_only", session: SessionMode = "ephemeral",
+        self, *, permissions: Permission | Literal["user_cli"] = "prompt_only", session: SessionMode | None = None,
         resume: bool = False, selected: tuple[str, ...] = (),
+        operation: Literal["run", "interactive"] | None = None, approval_mode: str = "ask",
     ) -> tuple[FeatureStatus, ...]:
-        """Check schema, report and delta eligibility from packaged rules, without launching a process.
+        """Check feature eligibility without launching a process.
 
-        Each feature is checked together with `selected`. Availability describes
-        this build's static rules, not installation, authentication or runtime
-        success. Those checks remain deferred to the core when the run starts.
+        Omit operation for the legacy static schema, report and delta rules.
+        Explicit run or interactive queries use this inventory's worker and
+        candidate facts. Interactive defaults to user_cli, persistent and ask. Each feature
+        is checked together with selected. Availability means eligible to
+        request, with deferred_checks still required at launch. Workspace trust
+        is a launch prerequisite and is never authorized by discovery.
         """
-        from ._run_rules import FEATURES, RunMode, host_os, refusal, selection
+        from ._run_rules import FEATURES, RunMode, host_os, refusal, selection, operation_status
 
+        if operation is not None:
+            return operation_status(self, operation, permissions, session, resume, selected, approval_mode)
+
+        session = "ephemeral" if session is None else session
         if type(resume) is not bool:
             raise ValueError("resume must be a boolean.")
         failed = selection(permissions, session, "00000000-0000-0000-0000-000000000000" if resume else None)

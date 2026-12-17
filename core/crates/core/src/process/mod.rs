@@ -187,8 +187,7 @@ pub(crate) fn map_argument_size_error(error: Error) -> Error {
 tokio::task_local! {
     /// Guard every launch in an opt-in run, including its help and account probes.
     pub(crate) static CHECK_RUN_ARGUMENTS: ();
-    #[cfg(test)]
-    pub(crate) static TEST_CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
+    pub(crate) static CHILD_ENVIRONMENT: Vec<(OsString, OsString)>;
     #[cfg(test)]
     pub(crate) static TEST_RECORD_PAUSE: std::cell::RefCell<Vec<Duration>>;
     #[cfg(test)]
@@ -387,8 +386,7 @@ pub async fn run_child(
 
 /// Snapshot used by both the restricted process and its native store lookup.
 pub(crate) fn restricted_environment() -> Vec<(OsString, OsString)> {
-    #[cfg(test)]
-    if let Ok(env) = TEST_CHILD_ENVIRONMENT.try_with(Clone::clone) {
+    if let Ok(env) = CHILD_ENVIRONMENT.try_with(Clone::clone) {
         return env;
     }
     crate::providers::child_environment()
@@ -510,12 +508,26 @@ where
         result = exchange(input, output) => result,
     };
     let tree = &mut child.tree;
-    wait_for_session_exit(
+    let observe_exit = ONE_TURN_EXIT.try_with(|_| ()).is_ok();
+    let settled = wait_for_session_exit(
         stop,
         outcome.as_ref().ok().and_then(close_deadline),
-        move |limit| tree.wait_settled(limit),
+        |limit| async move {
+            if observe_exit {
+                let until = Instant::now() + limit;
+                if let Ok(code) = timeout_at(until, tree.wait()).await {
+                    let _ = ONE_TURN_EXIT.try_with(|exit| exit.set(Some(code)));
+                }
+                return tree
+                    .wait_settled(until.saturating_duration_since(Instant::now()))
+                    .await;
+            }
+            tree.wait_settled(limit).await
+        },
     )
     .await;
+    let _ = ONE_TURN_SETTLED.try_with(|exit| exit.set(settled));
+
     cleanup(&mut child).await;
     let sample = match timeout(GRACE, &mut drain).await {
         Ok(result) => result.unwrap_or_default(),
@@ -526,6 +538,70 @@ where
         }
     };
     outcome.map_err(|error| classify(error, &String::from_utf8_lossy(&sample)))
+}
+
+tokio::task_local! {
+    static ONE_TURN_EXIT: std::cell::Cell<Option<i32>>;
+    static ONE_TURN_SETTLED: std::cell::Cell<bool>;
+}
+
+/// One-turn completion also requires a timely zero exit and settled descendants.
+pub(crate) async fn with_one_turn_child<T, F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    deadline: Instant,
+    exchange: F,
+) -> Result<T>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let session = with_session_child_diagnostics(
+        spec,
+        stop,
+        deadline,
+        |input, output| async move { before_stop(exchange(input, output), stop, deadline).await? },
+        |_| Some(deadline.min(Instant::now() + GRACE)),
+        |error, _| error,
+    );
+    let (value, verdict) = one_turn_exit(stop, session).await?;
+    verdict.map(|()| value)
+}
+
+/// Run a session helper and judge its child: a zero exit status and settled
+/// descendants within the helper's close budget. The session's own result comes
+/// first; the verdict is separate so a caller can report it after a clean close.
+pub(crate) async fn one_turn_exit<T>(
+    stop: &Stop,
+    session: impl Future<Output = Result<T>>,
+) -> Result<(T, Result<()>)> {
+    ONE_TURN_EXIT
+        .scope(
+            std::cell::Cell::new(None),
+            ONE_TURN_SETTLED.scope(std::cell::Cell::new(false), async {
+                let value = session.await?;
+                let verdict = if stop.is_set() {
+                    Err(Failure::cancelled())
+                } else if !ONE_TURN_SETTLED.with(|settled| settled.get()) {
+                    Err(Failure::protocol(
+                        "The CLI did not exit and settle within the close budget.",
+                    ))
+                } else {
+                    match ONE_TURN_EXIT.with(|exit| exit.get()) {
+                        Some(0) => Ok(()),
+                        Some(_) => Err(Failure::new(
+                            "provider_error",
+                            "The CLI exited unsuccessfully after its answer.",
+                        )),
+                        None => Err(Failure::protocol(
+                            "The CLI ended without an observed exit status.",
+                        )),
+                    }
+                };
+                Ok((value, verdict.map_err(Into::into)))
+            }),
+        )
+        .await
 }
 
 async fn wait_for_session_exit<Fut: Future<Output = bool>>(

@@ -3,6 +3,8 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/common.schema.json",
   "title": "Shared protocol definitions",
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
+  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage"],
+  "x-persistent-session-commands": ["set_mode", "set_title"],
   "$defs": {
     "provider": {
       "enum": [
@@ -343,6 +345,14 @@
           "uniqueItems": true,
           "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
         },
+        "feature_checks": {
+          "description": "Privacy-safe facts from separate run and interactive candidate selections. No extra executable paths or raw output.",
+          "type": "object",
+          "properties": {
+            "run": {"$ref": "#/$defs/run_candidate_checks"},
+            "interactive": {"$ref": "#/$defs/interactive_candidate_checks"}
+          }
+        },
         "auth_status": {
           "enum": [
             "signed_in",
@@ -376,6 +386,41 @@
             }
           }
         }
+      }
+    },
+    "candidate_checks": {
+      "type": "object",
+      "required": ["source", "version", "compatible", "problem", "evidence", "deferred"],
+      "properties": {
+        "source": {"type": "string", "pattern": "^(base|fallback)$"},
+        "version": {"$ref": "#/$defs/optional_string"},
+        "compatible": {"type": "boolean"},
+        "problem": {"$ref": "#/$defs/optional_string"},
+        "deferred": {"type": "array", "items": {"type": "string"}},
+        "probe_error": {"$ref": "#/$defs/optional_error"},
+        "route_checks": {"type": "object", "additionalProperties": {"$ref": "#/$defs/optional_string"}}
+      }
+    },
+    "run_candidate_checks": {
+      "allOf": [{"$ref": "#/$defs/candidate_checks"}],
+      "required": ["capabilities", "session"],
+      "properties": {
+        "source": {"type": "string", "pattern": "^base$"},
+        "capabilities": {"type": "object", "additionalProperties": {"$ref": "#/$defs/optional_string"}},
+        "session": {"type": "boolean"},
+        "evidence": {"type": "array", "items": {
+          "description": "Feature, permission profile and retention on this worker's run transport and OS.",
+          "type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "string"}
+        }}
+      }
+    },
+    "interactive_candidate_checks": {
+      "allOf": [{"$ref": "#/$defs/candidate_checks"}],
+      "required": ["minimum_version", "ephemeral_error"],
+      "properties": {
+        "minimum_version": {"$ref": "#/$defs/optional_string"},
+        "ephemeral_error": {"$ref": "#/$defs/optional_error"},
+        "evidence": {"type": "array", "items": {"type": "string"}}
       }
     },
     "sdk_activity": {

@@ -199,6 +199,7 @@ class SidebarTest(unittest.TestCase):
             output, error = process.communicate(timeout=TIMEOUT)
         self.assertEqual(process.returncode, 1, output + error)
         self.assertIn("[Session] failed (", output)
+        self.assertEqual(error, "")
 
     @unittest.skipIf(
         os.name == "nt", "The test needs a signal to just the console process."
@@ -215,6 +216,7 @@ class SidebarTest(unittest.TestCase):
             output, error = process.communicate(timeout=TIMEOUT)
             self.assertEqual(process.returncode, 130, output + error)
             self.assertIn("[Session] interrupted", output)
+            self.assertEqual(error, "")
         self.assertIn({"decision": "decline"}, self.records())
         with self.assertRaises(ProcessLookupError):
             os.kill(provider_pid, 0)

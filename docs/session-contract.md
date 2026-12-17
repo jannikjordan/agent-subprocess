@@ -57,6 +57,12 @@ failures remain failed results with one terminal event. `Session.wait()`
 returns that result. Bare legacy requests retain their existing result path.
 [Provider availability](providers.md#structured-output)
 
+On Linux, Codex also needs a private schema-file base outside the workspace
+on ext4, btrfs, xfs or tmpfs. If temporary storage is on OverlayFS and no
+safe fallback works, `wait()` returns `provider_error` with the cause and
+fix: mount a tmpfs for `TMPDIR` or set `TMPDIR` to a native volume.
+[Storage permissions and identity checks](providers.md#linux-schema-file-storage)
+
 ## Task reports
 
 Set `RunRequest.reports=ReportSpec((ReportType("checks_finished",
@@ -88,9 +94,11 @@ Claude D is verified for the routes listed in
 `RunSettingError` with the unverified route and required build. Clean Codex D
 raises it for both permission profiles and every retention mode: isolated
 exec sends snapshots, and Codex CLI 0.177.4 App Server lacks the isolation
-switches. Its remedy names the future `run_user_cli_answer_deltas`
-capability and workspace consent parameters. Configured runs remain
-unavailable in this API. Do not retry with those parameters automatically.
+switches. On an unqualified host its remedy names the required
+`run_user_cli_answer_deltas` build and workspace consent parameters. On a host
+with verified configured deltas the remedy keeps the consent parameters and
+omits that build prerequisite. Configured ordinary text and native deltas have
+separate qualification cells, enabled on macOS, Linux and Windows. Do not retry with those parameters automatically.
 [Provider evidence](providers.md#answer-deltas)
 
 `False` preserves default streaming and is omitted on the wire. Claude
@@ -297,6 +305,69 @@ In `full_access`, the app can answer questions. If Codex requests an action
 approval for the active turn, the core declines it and ends the session
 with `unsupported_setting`.
 
+### Optional approval policies
+
+Both request types accept keyword-only `approval_policy=None`, `"auto_approve"`
+or `"auto_deny"`. Omission preserves manual chat behavior. Configured ephemeral
+runs enable `auto_deny` for Claude and Codex on macOS, Linux and Windows.
+Interactive policy cells remain disabled. `auto_approve` is disabled on
+every OS: Codex auto-grants were never observed; patch requests omit environment,
+while the shell trigger remains unconfirmed
+([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)); Claude requests
+lack the network marker needed to refuse network tools
+([#174](https://github.com/jannikjordan/agent-subprocess/issues/174)).
+A disabled cell raises `SessionError` at chat open or `RunSettingError` at run entry
+with `unsupported_setting`, before transport allocation or provider launch.
+`approval_timeout_seconds=None` is also present on run requests, with positive
+finite overrides for configured runs, with or without a policy.
+The `approval_policy` hello bit declares vocabulary, not qualification or permission.
+
+Qualification is separate for each operation, provider, OS, approval mode,
+retention and policy value. Policies require `ask`, `accept_edits` or `plan`.
+Opening an elevated mode with a policy, or switching an active policy into
+`auto_review` or `full_access`, is refused. No fallback removes the policy.
+
+Check availability before showing a policy option. This example keeps manual
+approvals until the selected policy cell has evidence:
+
+```python
+checks = provider.feature_status(operation="interactive", approval_mode="ask")
+auto_deny = next(item for item in checks if item.name == "auto_deny")
+request = SessionRequest(
+    "codex", workspace, workspace_trusted=True, approval_mode="ask",
+    approval_timeout_seconds=30,
+    approval_policy="auto_deny" if auto_deny.available else None,
+)
+```
+
+Native allow rules, preauthorized tools, hooks and MCP can act without a host
+request. Neither manual mode nor auto-deny confines them. Workspace consent
+is still required. Auto-approve can execute arbitrary code.
+
+For a qualified policy, the SDK submits one ordinary reply and rejects competing
+manual replies. It consumes receipts without a public iterator. The core never
+creates a positive reply. It rechecks the offered decision, frozen policy,
+unchanged action and scope at the native write boundary. A positive automatic
+reply requires a complete current local preview, an offered refusal and a
+one-use Claude tool input, Codex command or exact root-free patch. Network
+approvals, extra permissions, amendments, lasting grants, questions, plan exits
+and unknown scope are intended to be refused. Auto-approve remains disabled because
+the scope checks have not qualified on real requests, as described above. Native scope is checked
+before projecting choices onto the public card.
+
+Auto-deny and ineligible auto-approve choose offered `deny`, then `decline`,
+then `cancel`. Without an offered safe refusal, the core uses native denial or
+interrupts the exact turn under the existing control timeout, even without a
+chat approval timer. A missing or rejected SDK policy reply cancels the exchange.
+Pending IDs are invalidated when their action changes or the turn stops.
+
+Configured ephemeral runs use the same policy evaluator and native scope checks.
+Their `ask` policy cells require separate qualification for each provider, OS and
+policy value, plus a qualified manual route. The SDK consumes policy receipts
+without an iterator and rejects competing manual run replies. See
+[configured run policies](configured-runs.md#optional-approval-policies) for
+request settings, bounds and mixed-version refusals.
+
 ### Turns and approvals
 
 Use one `events()` iterator for the entire session. Wait for `TurnFinished`
@@ -314,6 +385,45 @@ with a `code` and possible `reason`. Opening the handle does not imply the
 provider is ready. `SessionState` reports readiness and attestation, and
 `SessionFinished.result` is the authoritative terminal outcome. Handle
 `SessionError` around commands that may race startup or settlement.
+
+Python waits asynchronously for command admission, then registers each command
+before scheduling its write. A bounded dispatcher serializes writes and consumes
+receipts before putting them in `events()`. Admission waits are cancellable;
+close or terminal loss settles callers still waiting for admission.
+With a core advertising `interactive_event_credit`, Python negotiates an event
+window before opening the session. Awaiting `reply()` inside iteration can then
+settle even when lossless events fill the window. Receipts have their own bounded
+storage and are decoded continuously. Cancellation of a command waiter leaves
+its submitted command and public result in flight.
+
+The negotiated FIFO holds at most 512 events and 34,603,008 encoded bytes,
+including each line feed. Every non-droppable event except a command receipt
+uses credit. Consuming an event returns its credit. Optional deltas and tool
+updates use unused capacity and may be evicted with one `stream_truncated`
+notice after the affected turn ends. Snapshots remain distinct finished
+messages and are never coalesced. Up to 16,385 public command receipts, each
+at most 2,048 encoded bytes, have independent storage. Public iteration merges
+receipts and events in wire sequence order.
+
+The core sends a `commands_done` barrier after cleanup and every admitted
+command's receipt. Python then settles unadmitted command waiters and stops
+submitting decisions. Remaining lossless events drain in order before the
+terminal result, with bounded reader backpressure. An abandoned consumer can
+still fail with `consumer_stalled` after 30 seconds without progress. Explicit
+close and cancellation use counted draining and report discarded events.
+Provider failures, withdrawn approvals and the core's event backlog bound
+still apply. Always check command outcomes and the terminal result, and clear
+pending approval cards on terminal loss. Automatic policies fail closed if
+credit pressure persists for 30 seconds; they never grant an action to free
+capacity.
+
+Without feature advertisement or an event window, both peers use the legacy
+path and send no extension frames. The legacy SDK queue and control reserve
+are each bounded by 256 frames, and the reserve also has a byte cap. If an
+iterator awaits a reply behind a larger lossless burst, the reader cannot
+reach the receipt. After 30 seconds without progress it reports
+`consumer_stalled`. With an older peer, consume events concurrently with the
+reply, then inspect its result from a separate task.
 
 Show the exact `ApprovalRequest.action` and the offered `decisions`.
 Send the user's choice through `reply` with that request's ID only while
@@ -340,6 +450,21 @@ requests permission to write beneath that root for the rest of the native
 process. Show this scope alongside the patch before asking for `accept`.
 The core omits `accept_for_session` for this request. Permission grants,
 when offered, cover the displayed permissions for the current turn.
+
+The core retains the normalized decision scope independently of the queued
+reply and checks it again at each native write attempt. Reusing an ID or
+changing a queued decision, reply fields or permission scope cannot authorize
+a different action. Withdrawal, turn completion and cancellation invalidate
+pending grants before they reach provider stdin.
+
+A native refusal can be sent even when the displayed choices contain only
+acceptance or cancellation. This does not add a choice to the card or authorize
+an unoffered cancellation. Refusal writes have a 30-second control budget.
+If the write stalls, the core cancels it and closes the exchange within the
+five-second close grace period, then stops the provider. An expired approval
+retains its shorter, one-second refusal-write budget. These bounds apply even when `approval_timeout_seconds` is omitted;
+manual chat still waits for the caller's decision until another lifecycle
+limit ends the wait.
 
 ### Closing, titles and resume
 
@@ -570,3 +695,12 @@ does not determine the run status.
 Raw observations can contain prompts, paths or account information. Keep raw
 stderr and provider event payloads out of default diagnostics. Use synthetic
 fixtures for parser examples and tests.
+
+Configured one-shot runs are enabled on macOS, Linux and Windows. Their private
+[screening fixtures](configuration-screening.md) do not change clean or
+interactive request validation, launch behavior or error handling.
+
+Configured one-turn runs for Claude and Codex implement the public wire and manual
+approval API on macOS, Linux and Windows, including native deltas and auto-deny.
+Auto-approve remains disabled for both providers. See
+[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

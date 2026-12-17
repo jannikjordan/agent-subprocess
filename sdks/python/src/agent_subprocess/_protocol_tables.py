@@ -76,16 +76,27 @@ ERROR_REASONS_BY_CODE = {
 INVENTORY_PROVIDERS = ("codex", "claude",)
 SESSION_QUEUE_FRAMES = 256
 CONTROL_RESERVE_BYTES = 34603008
+EVENT_WINDOW_FRAMES = 512
+EVENT_WINDOW_BYTES = 34603008
+RECEIPT_BYTES = 2048
+RECEIPT_FRAMES = 16385
+TITLE_PERMITS = 256
+CONFIGURED_RUN = {'policy_route': 'Run approval policies require permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'unavailable': 'Configured runs are unverified for this provider and OS. Use a worker with verified run_user_cli support and permissions="user_cli", workspace_trusted=True, session="ephemeral".', 'consent': 'Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.', 'shape': 'Configured runs require session="ephemeral", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.', 'timeout': 'Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.'}
 # (kind, tool_call status or None): the frames a queue may drop.
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})
+PERSISTENT_SESSION_COMMANDS = ('set_mode', 'set_title')
+DISCOVERY_FEATURES = ('text', 'workspace_read', 'user_cli', 'output_schema', 'reports', 'answer_deltas', 'persistent', 'resume', 'approval_forwarding', 'timeout', 'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan', 'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage')
+APPROVAL_POLICY = {'values': ['auto_approve', 'auto_deny'], 'modes': ['ask', 'accept_edits', 'plan'], 'invalid': 'Invalid approval_policy. Expected auto_approve or auto_deny.', 'elevated': 'Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.', 'unavailable': 'Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply().'}
+POLICY_EVIDENCE = (('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'win32', 'ask', 'ephemeral', 'auto_deny'))
 # Run-mode rules and evidence (x-run-mode-rules, protocol/run-evidence.json).
-RUN_LABELS = {'provider': {'claude': 'Claude', 'codex': 'Codex'}, 'os': {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}, 'permissions': {'prompt_only': 'prompt_only', 'workspace_read': 'workspace_read'}, 'retention': {'ephemeral': 'fresh ephemeral', 'persistent': 'fresh persistent', 'resume': 'persistent resume'}}
-RUN_SELECTOR_DOMAINS = {'permissions': 'prompt_only or workspace_read', 'session': 'ephemeral or persistent', 'resume_session_id': 'a lowercase UUID', 'answer_deltas': 'a boolean'}
+RUN_LABELS = {'provider': {'claude': 'Claude', 'codex': 'Codex'}, 'os': {'darwin': 'macOS', 'linux': 'Linux', 'win32': 'Windows'}, 'permissions': {'prompt_only': 'prompt_only', 'workspace_read': 'workspace_read', 'user_cli': 'user_cli'}, 'retention': {'ephemeral': 'fresh ephemeral', 'persistent': 'fresh persistent', 'resume': 'persistent resume'}}
+RUN_SELECTOR_DOMAINS = {'permissions': 'prompt_only, workspace_read or user_cli', 'session': 'ephemeral or persistent', 'resume_session_id': 'a lowercase UUID', 'answer_deltas': 'a boolean'}
 RUN_VALIDATION_MESSAGES = {'deadline': 'The deadline must be a finite number of seconds above zero.', 'selector': 'Invalid {parameter}. Expected {domain}.', 'retention_pair': 'resume_session_id requires session="persistent". Remove resume_session_id to start fresh.'}
 RUN_FEATURES = ({'keep': 'keep output_schema', 'label': 'structured output (output_schema)', 'name': 'output_schema', 'omit': 'omit output_schema', 'subject': 'structured output (output_schema)', 'future': {}}, {'keep': 'keep reports', 'label': 'task reports (reports)', 'name': 'reports', 'omit': 'omit reports', 'subject': 'task reporting (reports)', 'future': {}}, {'keep': 'answer_deltas=True', 'label': 'live answer deltas (answer_deltas=True)', 'name': 'answer_deltas', 'omit': 'answer_deltas=False', 'subject': 'live answer streaming (answer_deltas=True)', 'future': {'codex': 'Requires a Codex build and worker advertising run_user_cli_answer_deltas for user_cli and fresh ephemeral. Only after approving the workspace and CLI setup, use permissions="user_cli", workspace_trusted=True, session="ephemeral", omit resume_session_id, omit output_schema, omit reports, answer_deltas=True, omit approval_policy, omit approval_timeout_seconds for live answer deltas (answer_deltas=True).'}})
 RUN_RULES = (
+    {'id': 'configured_features', 'provider': (), 'os': (), 'permissions': ('user_cli',), 'retention': (), 'features': ('output_schema', 'reports'), 'min_features': 0, 'fallback': False, 'code': 'unsupported_setting', 'reason': '{provider} {features} require clean permissions in this build. Configured runs support ordinary text and separately verified native answer deltas.'},
     {'id': 'combined', 'provider': (), 'os': (), 'permissions': (), 'retention': (), 'features': (), 'min_features': 2, 'fallback': False, 'code': 'unsupported_setting', 'reason': '{provider} cannot combine {features} in one run.'},
-    {'id': 'codex_answer_deltas', 'provider': ('codex',), 'os': (), 'permissions': (), 'retention': (), 'features': ('answer_deltas',), 'min_features': 0, 'fallback': False, 'code': 'unsupported_setting', 'reason': 'Codex live answer deltas (answer_deltas=True) are unavailable with permissions="{permissions}". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches.'},
+    {'id': 'codex_answer_deltas', 'provider': ('codex',), 'os': (), 'permissions': ('prompt_only', 'workspace_read'), 'retention': (), 'features': ('answer_deltas',), 'min_features': 0, 'fallback': False, 'code': 'unsupported_setting', 'reason': 'Codex live answer deltas (answer_deltas=True) are unavailable with permissions="{permissions}". Isolated exec sends snapshots. Codex CLI 0.177.4 App Server lacks the isolation switches.'},
     {'id': 'codex_reports_retention', 'provider': ('codex',), 'os': (), 'permissions': (), 'retention': ('persistent', 'resume'), 'features': ('reports',), 'min_features': 0, 'fallback': False, 'code': 'unsupported_setting', 'reason': 'Codex task reports (reports) require fresh ephemeral exec instructions.'},
     {'id': 'workspace_read_os', 'provider': (), 'os': ('linux', 'win32'), 'permissions': ('workspace_read',), 'retention': (), 'features': (), 'min_features': 0, 'fallback': False, 'code': 'unsupported_setting', 'reason': '{provider} {features} cannot use permissions="workspace_read" on {os}. Workspace reads require macOS.'},
     {'id': 'unverified', 'provider': (), 'os': (), 'permissions': (), 'retention': (), 'features': (), 'min_features': 0, 'fallback': True, 'code': 'unsupported_setting', 'reason': '{provider} {subject} is unverified for permissions="{permissions}" with {retention} on {os} in this build.'},
@@ -108,10 +119,22 @@ RUN_EVIDENCE = frozenset({
     ('answer_deltas', 'claude', 'darwin', 'workspace_read', 'ephemeral'),
     ('answer_deltas', 'claude', 'darwin', 'workspace_read', 'persistent'),
     ('answer_deltas', 'claude', 'darwin', 'workspace_read', 'resume'),
+    ('answer_deltas', 'claude', 'darwin', 'user_cli', 'ephemeral'),
     ('answer_deltas', 'claude', 'linux', 'prompt_only', 'ephemeral'),
     ('answer_deltas', 'claude', 'linux', 'prompt_only', 'persistent'),
     ('answer_deltas', 'claude', 'linux', 'prompt_only', 'resume'),
+    ('answer_deltas', 'claude', 'linux', 'user_cli', 'ephemeral'),
     ('answer_deltas', 'claude', 'win32', 'prompt_only', 'ephemeral'),
     ('answer_deltas', 'claude', 'win32', 'prompt_only', 'persistent'),
     ('answer_deltas', 'claude', 'win32', 'prompt_only', 'resume'),
+    ('answer_deltas', 'claude', 'win32', 'user_cli', 'ephemeral'),
+    ('answer_deltas', 'codex', 'darwin', 'user_cli', 'ephemeral'),
+    ('answer_deltas', 'codex', 'linux', 'user_cli', 'ephemeral'),
+    ('answer_deltas', 'codex', 'win32', 'user_cli', 'ephemeral'),
+    ('run_user_cli', 'claude', 'darwin', 'user_cli', 'ephemeral'),
+    ('run_user_cli', 'claude', 'linux', 'user_cli', 'ephemeral'),
+    ('run_user_cli', 'claude', 'win32', 'user_cli', 'ephemeral'),
+    ('run_user_cli', 'codex', 'darwin', 'user_cli', 'ephemeral'),
+    ('run_user_cli', 'codex', 'linux', 'user_cli', 'ephemeral'),
+    ('run_user_cli', 'codex', 'win32', 'user_cli', 'ephemeral'),
 })

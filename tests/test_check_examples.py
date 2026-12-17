@@ -13,6 +13,10 @@ from unittest.mock import patch
 
 from scripts import check_examples
 
+SDK_TESTS = check_examples.REPOSITORY / "sdks" / "python" / "tests"
+sys.path.insert(0, str(SDK_TESTS))
+import _binaries  # noqa: E402
+
 
 def clean_directory() -> tempfile.TemporaryDirectory:
     """A scratch root the checker itself accepts.
@@ -25,6 +29,31 @@ def clean_directory() -> tempfile.TemporaryDirectory:
 
 
 class ExampleCheckerTest(unittest.TestCase):
+    def test_schema_validator_uses_sdk_resolution_offline_before_staging(self):
+        home = Path.home()
+        path = Path(__file__).resolve()
+
+        def resolve():
+            self.assertEqual(os.environ["CARGO_NET_OFFLINE"], "true")
+            self.assertEqual(Path.home(), home)
+            return path
+
+        with patch.object(_binaries, "fake_core", side_effect=resolve) as resolver:
+            self.assertEqual(check_examples.resolve_fake_core(), path)
+            resolver.assert_called_once_with()
+
+    def test_missing_schema_validator_fails_instead_of_skipping(self):
+        with (
+            patch.object(_binaries, "fake_core", side_effect=_binaries.FixtureMissing("install Rust or set AGENT_SUBPROCESS_FAKE_CORE")),
+            patch.object(sys, "argv", ["check_examples.py"]),
+            patch.object(check_examples, "load") as load,
+            redirect_stderr(io.StringIO()) as output,
+        ):
+            self.assertEqual(check_examples.main(), 1)
+        self.assertIn("Example schema checks require fake-core", output.getvalue())
+        self.assertIn("AGENT_SUBPROCESS_FAKE_CORE", output.getvalue())
+        load.assert_not_called()
+
     def test_examples_can_stage_below_a_traversal_only_parent(self):
         listdir = os.listdir
         with clean_directory() as temporary:
@@ -70,6 +99,7 @@ class ExampleCheckerTest(unittest.TestCase):
             def load(examples):
                 self.assertTrue(examples.is_relative_to(usable))
                 self.assertEqual(Path.home(), examples.parents[1])
+                self.assertEqual(os.environ["AGENT_SUBPROCESS_FAKE_CORE"], str(Path(__file__).resolve()))
                 return unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])
 
             for first, attempted in ((unsafe, [usable]), (denied, [denied, usable])):
@@ -80,6 +110,7 @@ class ExampleCheckerTest(unittest.TestCase):
                     patch.dict(os.environ, environment),
                     patch.object(sys, "argv", ["check_examples.py"]),
                     patch.object(check_examples, "load", side_effect=load),
+                    patch.object(check_examples, "resolve_fake_core", return_value=Path(__file__).resolve()),
                     patch.object(tempfile, "TemporaryDirectory", side_effect=create_stage) as staging,
                     redirect_stderr(io.StringIO()),
                 ):
@@ -98,6 +129,12 @@ class ExampleCheckerTest(unittest.TestCase):
             script.parent.mkdir()
             shutil.copyfile(checker, script)
             (checkout / "protocol" / "conformance" / "help").mkdir(parents=True)
+            resolver = checkout / "sdks" / "python" / "tests" / "_binaries.py"
+            resolver.parent.mkdir(parents=True)
+            resolver.write_text(
+                "from pathlib import Path\ndef fake_core(): return Path(__file__).resolve()\n",
+                encoding="utf-8",
+            )
             fixture = checkout / "examples" / "python" / "fixture"
             fixture.mkdir(parents=True)
             (fixture / "test_example.py").write_text('''

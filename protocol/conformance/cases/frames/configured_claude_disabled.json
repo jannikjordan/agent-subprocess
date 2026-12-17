@@ -1,0 +1,45 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Configured claude auto_approve remains unqualified and refuses before provider launch.",
+  "requires": [
+    "run_user_cli",
+    "approval_policy"
+  ],
+  "operation": "frames",
+  "request": {
+    "frames": [
+      {
+        "type": "run",
+        "run_id": "{run_id}",
+        "provider": "claude",
+        "cwd": "{cwd}",
+        "prompt": "Synthetic",
+        "permissions": "user_cli",
+        "deadline_seconds": 5,
+        "workspace_trusted": true,
+        "approval_policy": "auto_approve"
+      }
+    ]
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.348 (Claude Code)"
+    }
+  },
+  "expect": {
+    "finished": {
+      "type": "finished",
+      "result": {
+        "status": "failed",
+        "error": {
+          "code": "unsupported_setting"
+        }
+      }
+    },
+    "observed": {
+      "claude": {
+        "invocations": []
+      }
+    }
+  }
+}

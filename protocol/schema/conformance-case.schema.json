@@ -1023,6 +1023,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "operation": {"type": "string", "pattern": "^(run|interactive)$"},
         "include_usage": {
           "type": "boolean"
         },
@@ -1223,12 +1224,16 @@
     },
     "feature": {
       "enum": [
-        "output_schema",
+        "run_user_cli",
         "session",
+        "interactive",
+        "interactive_event_credit",
+        "interactive_permission_modes",
+        "interactive_ephemeral",
+        "output_schema",
         "reports",
         "answer_deltas",
-        "interactive",
-        "interactive_ephemeral",
+        "approval_policy",
         "x_test_interactive",
         "x_test_interactive_control"
       ],

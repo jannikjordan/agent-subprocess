@@ -60,6 +60,17 @@ fn schemas_are_valid_2020_12() {
 }
 
 #[test]
+fn case_features_match_the_hello_manifest() {
+    let root = repository();
+    let manifest = read_json(&root.join("protocol/conformance/core-features.json"));
+    let schema = read_json(&root.join("protocol/schema/conformance-case.schema.json"));
+    assert_eq!(
+        schema["$defs"]["feature"]["enum"], manifest["debug"],
+        "Run python scripts/gen_protocol_tables.py write after changing hello features"
+    );
+}
+
+#[test]
 fn conformance_cases_match_the_schema() {
     let registry = registry();
     let validator = validator(&registry, "conformance-case.schema.json");
@@ -987,6 +998,8 @@ struct ReferenceCodec<'a> {
     sequence: i128,
     finished: bool,
     integers: ExactIntegers,
+    barrier: Option<Value>,
+    receipts: BTreeMap<String, bool>,
 }
 
 impl ReferenceCodec<'_> {
@@ -1002,6 +1015,33 @@ impl ReferenceCodec<'_> {
         let mut integers = Vec::new();
         if self.context["operation"] == "session" && cap == INBOUND_CAP {
             let raw: &RawValue = serde_json::from_str(text).map_err(|error| error.to_string())?;
+            if raw_string(raw, "type").as_deref() == Some("commands_done") {
+                let mut seen = std::collections::BTreeSet::new();
+                for (raw_key, value) in raw_members(raw) {
+                    let key: String =
+                        serde_json::from_str(raw_key).map_err(|error| error.to_string())?;
+                    if [
+                        "type",
+                        "session_ref",
+                        "provider",
+                        "last_sequence",
+                        "ordinary_count",
+                        "close_id",
+                        "status",
+                        "error_code",
+                    ]
+                    .contains(&key.as_str())
+                        && !seen.insert(key.to_owned())
+                    {
+                        return Err("repeated barrier member".into());
+                    }
+                    if ["last_sequence", "ordinary_count"].contains(&key.as_str())
+                        && !value.get().bytes().all(|byte| byte.is_ascii_digit())
+                    {
+                        return Err("barrier count is not unsigned".into());
+                    }
+                }
+            }
             if raw_string(raw, "type").as_deref() == Some("session_event") {
                 let kind = raw_string(raw, "kind").unwrap_or_default();
                 (projected, integers) = normalize_session_integers(
@@ -1041,7 +1081,48 @@ impl ReferenceCodec<'_> {
         let identity = |node: &Value| {
             id.is_empty() || (node[id] == context[id] && node["provider"] == context["provider"])
         };
+        let credited = context["event_credit"] == true;
         match kind {
+            "commands_done" if member == "session" && credited && identity(&frame) => {
+                let count = frame["ordinary_count"]
+                    .as_u64()
+                    .ok_or("invalid receipt count")? as usize;
+                let commands = context["sent_commands"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let ordinary: Vec<_> = commands
+                    .iter()
+                    .filter(|command| command["closing"] == false)
+                    .collect();
+                let mut expected = std::collections::BTreeSet::new();
+                if count > ordinary.len()
+                    || self.barrier.is_some()
+                    || frame["last_sequence"].as_u64().map(i128::from) != Some(self.sequence)
+                {
+                    return Err("invalid barrier prefix".into());
+                }
+                expected.extend(
+                    ordinary[..count]
+                        .iter()
+                        .map(|command| command["command_id"].as_str().unwrap()),
+                );
+                if let Some(close) = frame["close_id"].as_str() {
+                    if !commands
+                        .iter()
+                        .any(|command| command["closing"] == true && command["command_id"] == close)
+                        || (frame["status"] == "closed" && self.receipts.get(close) != Some(&true))
+                    {
+                        return Err("invalid close receipt".into());
+                    }
+                    expected.insert(close);
+                }
+                if expected != self.receipts.keys().map(String::as_str).collect() {
+                    return Err("barrier receipt set mismatch".into());
+                }
+                self.barrier = Some(frame.clone());
+                Ok(frame)
+            }
             "finished" if frame.get(member).is_some() && identity(&frame[member]) => {
                 if member == "result"
                     && matches!(
@@ -1051,10 +1132,34 @@ impl ReferenceCodec<'_> {
                 {
                     return Err("resume error without a resume request".into());
                 }
+                if credited {
+                    let done = self.barrier.as_ref().ok_or("missing barrier")?;
+                    if done["status"] != frame[member]["status"]
+                        || done["error_code"] != frame[member]["error"]["code"]
+                    {
+                        return Err("terminal barrier mismatch".into());
+                    }
+                }
                 self.finished = true;
                 Ok(frame)
             }
             "session_event" if member == "session" && identity(&frame) => {
+                if credited && frame["kind"] == "command_result" {
+                    let id = frame["data"]["command_id"].as_str().unwrap();
+                    if bytes.len() + 1 > 2048
+                        || self.barrier.is_some()
+                        || self.receipts.contains_key(id)
+                        || !context["sent_commands"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|command| command["command_id"] == id)
+                    {
+                        return Err("invalid negotiated receipt".into());
+                    }
+                    self.receipts
+                        .insert(id.to_owned(), frame["data"]["outcome"] == "accepted");
+                }
                 self.integers = integers;
                 let sequence = self.integers.iter().find(|(path, _)| path == "sequence");
                 if sequence.map(|(_, value)| *value) != Some(self.sequence + 1) {
@@ -1115,6 +1220,8 @@ fn codec_vectors_match_their_schema_and_the_reference_codec() {
                 sequence: 0,
                 finished: false,
                 integers: Vec::new(),
+                barrier: None,
+                receipts: BTreeMap::new(),
             };
             let steps = vector["frames"]
                 .as_array()

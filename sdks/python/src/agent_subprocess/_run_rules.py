@@ -44,7 +44,10 @@ Eligible = Callable[[str, RunMode], bool]
 
 def verified(feature: str, mode: RunMode) -> bool:
     """Whether the packaged evidence has a passing receipt for this route."""
-    return (feature, *(getattr(mode, key) for key in _ROUTE_KEYS)) in _tables.RUN_EVIDENCE
+    route = tuple(getattr(mode, key) for key in _ROUTE_KEYS)
+    return (feature, *route) in _tables.RUN_EVIDENCE and (
+        mode.permissions != "user_cli" or ("run_user_cli", *route) in _tables.RUN_EVIDENCE
+    )
 
 
 def refusal(mode: RunMode, eligible: Eligible = verified) -> tuple[str, str] | None:
@@ -85,13 +88,16 @@ def _alternative(feature: str, mode: RunMode, eligible: Eligible) -> str:
     it qualifies, else the fallback profile. Without evidence for either, the
     text names the build it needs instead of a local switch."""
     if future := _FEATURES[feature]["future"].get(mode.provider):
+        target = replace(mode, permissions="user_cli", retention="ephemeral", features=(feature,))
+        if not _reasons(target, eligible):
+            return future.split(". ", 1)[1]
         return future
     remedy = _tables.RUN_REMEDY
     target = replace(mode, retention=remedy["retention"], features=(feature,))
     if _reasons(target, eligible):
         target = replace(target, permissions=remedy["fallback_permissions"])
     settings = [
-        *(clause.format(permissions=target.permissions) for clause in remedy["settings"]),
+        *(clause.format(permissions=target.permissions).replace("workspace_trusted=False", "workspace_trusted=True" if target.permissions == "user_cli" else "workspace_trusted=False") for clause in remedy["settings"]),
         *(_FEATURES[name]["keep" if name == feature else "omit"] for name in FEATURES),
     ]
     text = remedy["alternative"].format(feature=_FEATURES[feature]["label"], settings=", ".join(settings))
@@ -154,7 +160,12 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
     features = tuple(name for name in FEATURES if (
         request.answer_deltas is True if name == "answer_deltas" else getattr(request, name) is not None
     ))
-    if not features and request.answer_deltas is False:
+    if request.permissions == "user_cli":
+        failed = configured_failure(request)
+        if failed:
+            raise RunSettingError(*failed)
+        return
+    if not features and request.answer_deltas is False and request.approval_policy is None and request.approval_timeout_seconds is None:
         return
     try:
         _provider(request.provider)
@@ -163,9 +174,265 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
     except WireError as error:
         raise RunSettingError(error.code, error.message) from None
     failed = selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas)
+    if failed:
+        raise RunSettingError(*failed)
+    if request.approval_policy is not None or request.approval_timeout_seconds is not None:
+        from ._approval_policy import check
+        if request.approval_timeout_seconds is not None:
+            try:
+                _deadline(request.approval_timeout_seconds)
+            except WireError:
+                raise RunSettingError("invalid_request", "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero.") from None
+        failed = check(request.approval_policy, operation="run", provider=request.provider,
+                       mode="ask", retention="resume" if request.resume_session_id else request.session)
+        if failed:
+            raise RunSettingError(*failed)
+        if request.approval_policy is not None:
+            raise RunSettingError("unsupported_setting", _tables.CONFIGURED_RUN["policy_route"])
+        raise RunSettingError("unsupported_setting", "Run approval bounds require a configured manual route. Omit approval_timeout_seconds.")
     if failed is None:
         mode = RunMode(request.provider, host_os() if os is None else os, request.permissions,
                        "resume" if request.resume_session_id is not None else request.session, features)
         failed = refusal(mode, eligible)
     if failed:
         raise RunSettingError(*failed)
+
+
+def freeze_facts(raw: dict) -> tuple:
+    """Decode only known inventory facts into immutable key/value tuples."""
+    if "feature_checks" not in raw:
+        return ()
+    checks = raw["feature_checks"]
+    if type(checks) is not dict:
+        raise ValueError()
+    result = []
+    for operation in ("run", "interactive"):
+        if operation not in checks:
+            continue
+        facts = checks[operation]
+        if type(facts) is not dict:
+            raise ValueError()
+        required = ("source", "version", "compatible", "problem", "evidence", "deferred")
+        if any(key not in facts for key in required):
+            raise ValueError()
+        if facts["source"] not in ("base", "fallback") or type(facts["compatible"]) is not bool:
+            raise ValueError()
+        for key in ("version", "problem", "minimum_version"):
+            if facts.get(key) is not None and type(facts[key]) is not str:
+                raise ValueError()
+        for key in ("evidence", "deferred"):
+            if type(facts[key]) is not list:
+                raise ValueError()
+        if any(type(x) is not str for x in facts["deferred"]):
+            raise ValueError()
+        parsed = {key: facts[key] for key in required if key not in ("evidence", "deferred")}
+        parsed["deferred"] = tuple(facts["deferred"])
+        if operation == "run":
+            if facts["source"] != "base" or facts["version"] != raw["version"] or facts["compatible"] != raw["compatible"]:
+                raise ValueError()
+            rows = facts["evidence"]
+            if any(type(row) is not list or len(row) != 3 or any(type(x) is not str for x in row) for row in rows):
+                raise ValueError()
+            caps = facts.get("capabilities")
+            if type(caps) is not dict or type(facts.get("session")) is not bool:
+                raise ValueError()
+            if any(value is not None and type(value) is not str for key, value in caps.items() if key in (*FEATURES, "persistent", "resume")):
+                raise ValueError()
+            parsed.update(evidence=tuple(map(tuple, rows)), session=facts["session"],
+                          capabilities=tuple((key, value) for key, value in caps.items() if key in (*FEATURES, "persistent", "resume")))
+        else:
+            if any(key not in facts for key in ("minimum_version", "ephemeral_error")):
+                raise ValueError()
+            if type(facts["minimum_version"]) is not str or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", facts["minimum_version"]):
+                raise ValueError()
+            if any(type(x) is not str for x in facts["evidence"]):
+                raise ValueError()
+            if facts["source"] == "base" and facts["version"] != raw["version"]:
+                raise ValueError()
+            error = facts.get("ephemeral_error")
+            if error is not None and (type(error) is not dict or error.get("code") != "unsupported_setting" or type(error.get("message")) is not str):
+                raise ValueError()
+            parsed.update(evidence=tuple(facts["evidence"]), minimum_version=facts.get("minimum_version"),
+                          ephemeral_error=None if error is None else (error["code"], error["message"]))
+        routes = facts.get("route_checks", {})
+        if type(routes) is not dict or any(type(key) is not str or (value is not None and type(value) is not str) for key, value in routes.items()):
+            raise ValueError()
+        parsed["route_checks"] = tuple(routes.items())
+        error = facts.get("probe_error")
+        if error is not None:
+            if type(error) is not dict or error.get("code") not in _tables.ERROR_CODES or type(error.get("message")) is not str:
+                raise ValueError()
+            parsed["probe_error"] = (error["code"], error["message"])
+        result.append((operation, tuple(parsed.items())))
+    return tuple(result)
+
+
+def operation_status(info, operation, permissions, session, resume, selected, approval_mode):
+    """Project one inventory's facts, without probing or authorizing a launch."""
+    from ._models import FeatureStatus
+
+    registry = _tables.DISCOVERY_FEATURES
+    if operation not in ("run", "interactive"):
+        raise ValueError("operation must be run or interactive.")
+    session = ("persistent" if operation == "interactive" else "ephemeral") if session is None else session
+    if type(resume) is not bool or session not in ("ephemeral", "persistent") or (resume and session != "persistent"):
+        raise ValueError("Invalid session or resume selector.")
+    if permissions not in ("prompt_only", "workspace_read", "user_cli"):
+        raise ValueError("Invalid permissions selector.")
+    if approval_mode not in _tables.APPROVAL_MODES:
+        raise ValueError("Invalid approval_mode selector.")
+    if type(selected) is not tuple or any(type(x) is not str or x not in registry for x in selected):
+        raise ValueError("selected must be a tuple of registered feature names.")
+    # The legacy default argument is translated to chat's own default only here.
+    if operation == "interactive" and permissions == "prompt_only":
+        permissions = "user_cli"
+    facts = dict(dict(getattr(info, "_feature_checks", ())).get(operation, ()))
+    hello = getattr(info, "_hello_features", ())
+    label = _label("provider", info.provider)
+    retention = "resume" if resume else session
+
+    def evaluate(names):
+        profile = "user_cli" if permissions == "user_cli" or "user_cli" in names else "workspace_read" if "workspace_read" in names else permissions
+        keep = "resume" if "resume" in names else "persistent" if "persistent" in names else retention
+        opts = tuple(x for x in FEATURES if x in names)
+        if operation == "run":
+            for policy in (x for x in names if x in ("auto_approve", "auto_deny")):
+                from ._approval_policy import check
+                failed = selection(profile, "persistent" if keep == "resume" else keep, None)
+                if failed is None:
+                    failed = check(policy, operation="run", provider=info.provider, mode="ask", retention=keep)
+                if failed:
+                    return failed
+                if profile != "user_cli":
+                    return "unsupported_setting", _tables.CONFIGURED_RUN["policy_route"]
+            mode = RunMode(info.provider, host_os(), profile, keep, opts)
+            if opts and (failed := refusal(mode)):
+                return failed
+            if profile == "user_cli":
+                if keep != "ephemeral" or any(x in names for x in ("workspace_read", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage")):
+                    return "unsupported_setting", _tables.CONFIGURED_RUN["shape"]
+                if ("run_user_cli", info.provider, host_os(), "user_cli", "ephemeral") not in _tables.RUN_EVIDENCE:
+                    return "unsupported_setting", CONFIGURED_UNAVAILABLE
+            if profile == "workspace_read" and host_os() != "darwin":
+                return "unsupported_setting", 'workspace_read requires a verified macOS worker. Use permissions="prompt_only".'
+            if profile != "user_cli" and any(x in names for x in ("approval_forwarding", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage")):
+                return "unsupported_setting", "This feature is unavailable for run. Use operation=\"interactive\" for chat features."
+        else:
+            if profile != "user_cli":
+                return "unsupported_setting", 'Interactive sessions require permissions="user_cli" and workspace_trusted=True.'
+            if keep == "ephemeral" and any(name in _tables.PERSISTENT_SESSION_COMMANDS for name in names):
+                return "unsupported_setting", 'This control requires session="persistent". Use session="persistent" to change the mode or title.'
+            if opts or "workspace_read" in names:
+                return "unsupported_setting", "Run-only features are unavailable for interactive sessions. Use operation=\"run\"."
+            if any(x in names for x in ("auto_approve", "auto_deny")):
+                from ._approval_policy import check
+                for policy in (x for x in names if x in ("auto_approve", "auto_deny")):
+                    failed = check(policy, operation=operation, provider=info.provider, mode=approval_mode, retention=keep)
+                    if failed:
+                        return failed
+                if "approval_policy" not in hello:
+                    return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
+        if operation == "run" and any(x in names for x in ("auto_approve", "auto_deny")) and "approval_policy" not in hello:
+            return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
+        bits = [*(opts if operation == "run" else ("interactive",))]
+        if operation == "run" and profile == "user_cli":
+            bits.append("run_user_cli")
+        if keep != "ephemeral":
+            bits.append("session" if operation == "run" else "interactive")
+        if operation == "interactive" and keep == "ephemeral":
+            bits.append("interactive_ephemeral")
+        modes = tuple(x for x in ("auto_review", "full_access") if x in names or approval_mode == x)
+        if modes and operation == "interactive":
+            bits.append("interactive_permission_modes")
+        for bit in bits:
+            if bit not in hello:
+                return "core_error", f"{label} {names[-1]} needs a worker advertising {bit}. Upgrade the SDK and bundled core together."
+        if not facts:
+            if getattr(info, "_requested_operation", None) == operation:
+                return "core_error", f"{label} {operation} needs a worker advertising feature_checks. Upgrade the SDK and bundled core together."
+            return "unsupported_setting", f'{label} {operation} surface was not probed. Call list_providers(operation="{operation}") and query the returned inventory.' 
+        if facts.get("probe_error"):
+            return facts["probe_error"]
+        if operation == "run":
+            if profile == "user_cli" and ("run_user_cli", "user_cli", "ephemeral") not in facts["evidence"]:
+                return "unsupported_setting", CONFIGURED_UNAVAILABLE
+            for opt in opts:
+                if (opt, profile, keep) not in facts["evidence"]:
+                    return "unsupported_setting", f"Use a worker with verified {opt} for {label} {profile} and {keep}."
+            if keep != "ephemeral" and not facts["session"]:
+                return "unsupported_setting", "Use a worker with verified session support."
+        elif "interactive" not in facts["evidence"] or any(f"interactive_{mode}" not in facts["evidence"] for mode in modes):
+            return "unsupported_setting", "Use a worker with verified interactive mode support."
+        if info.executable is None:
+            return "cli_missing", f"Install {label} CLI or select it with Client(executables=...)."
+        if operation == "interactive" and not facts["compatible"]:
+            return "unsupported_setting", facts["problem"] or f"Select a compatible {label} CLI with Client(executables=...)."
+        routes = dict(facts.get("route_checks", ()))
+        key = f"{profile}/{keep}"
+        if key not in routes:
+            return "core_error", f"{label} {names[-1]} needs a worker advertising feature_checks. Upgrade the SDK and bundled core together."
+        if routes[key] is not None:
+            return "unsupported_setting", routes[key]
+        if operation == "run":
+            for opt in opts:
+                opt_key = f"{key}/{opt}"
+                if opt_key not in routes:
+                    return "core_error", f"{label} {names[-1]} needs a worker advertising feature_checks. Upgrade the SDK and bundled core together."
+                if routes[opt_key] is not None:
+                    return "unsupported_setting", routes[opt_key]
+        elif keep == "ephemeral" and facts.get("ephemeral_error"):
+            return facts["ephemeral_error"]
+        return None
+
+    checks = []
+    for name in registry:
+        failed = evaluate((*selected, name))
+        deferred = () if failed else tuple(facts["deferred"])
+        message = failed[1] if failed else None
+        if not failed and operation == "run" and info.provider == "codex" and "reports" in (*selected, name):
+            deferred += ("developer_instructions",)
+            message = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch."
+        checks.append(FeatureStatus(name, failed is None, failed[0] if failed else None, message,
+                                    facts.get("minimum_version") if operation == "interactive" and retention == "ephemeral" else None,
+                                    deferred))
+    return tuple(checks)
+
+
+CONFIGURED_UNAVAILABLE = _tables.CONFIGURED_RUN["unavailable"]
+
+
+def configured_failure(request):
+    """The configured manual route is distinct from clean feature evidence."""
+    from ._wire import WireError, _deadline, _provider, _working_directory
+    try:
+        _provider(request.provider)
+        _working_directory(request.cwd)
+        _deadline(request.deadline_seconds)
+    except WireError as error:
+        return error.code, error.message
+    if request.workspace_trusted is not True:
+        return "invalid_request", _tables.CONFIGURED_RUN["consent"]
+    if request.approval_timeout_seconds is not None:
+        try:
+            _deadline(request.approval_timeout_seconds)
+            if request.approval_timeout_seconds > 315360000:
+                raise ValueError()
+        except (WireError, ValueError):
+            return "invalid_request", _tables.CONFIGURED_RUN["timeout"]
+    if request.approval_policy is not None:
+        from ._approval_policy import check
+        failed = check(request.approval_policy, operation="run", provider=request.provider, mode="ask", retention=request.session)
+        if failed:
+            return failed
+    failed = selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas)
+    if failed:
+        return failed
+    features = tuple(name for name in FEATURES if (request.answer_deltas is True if name == "answer_deltas" else getattr(request, name) is not None))
+    failed = refusal(RunMode(request.provider, host_os(), "user_cli", "resume" if request.resume_session_id else request.session, features))
+    if failed:
+        return failed
+    if request.session != "ephemeral" or request.resume_session_id is not None:
+        return "unsupported_setting", _tables.CONFIGURED_RUN["shape"]
+    if ("run_user_cli", request.provider, host_os(), "user_cli", "ephemeral") not in _tables.RUN_EVIDENCE:
+        return "unsupported_setting", CONFIGURED_UNAVAILABLE
+    return None

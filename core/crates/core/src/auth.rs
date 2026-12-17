@@ -395,31 +395,8 @@ impl ControlProbe for CodexAccountRead {
         if request_id != 2 || !self.initialized || self.plan.is_some() {
             return Err(unverified());
         }
-        let Some(Value::Bool(requires_auth)) = result.get("requiresOpenaiAuth") else {
-            return Err(unverified());
-        };
-        let Some(account) = result.get("account") else {
-            return Err(unverified());
-        };
-        if !requires_auth {
-            return Err(subscription_required());
-        }
-        if account.is_null() {
-            return Err(signed_out(Provider::Codex));
-        }
-        let Some(account_type) = account.get("type").and_then(Value::as_str) else {
-            return Err(unverified());
-        };
-        if account_type != "chatgpt" {
-            return Err(subscription_required());
-        }
-        let Some(plan) = account.get("planType").and_then(Value::as_str) else {
-            return Err(unverified());
-        };
-        if !plan_supported(plan, &CODEX_PLANS) {
-            return Err(subscription_required());
-        }
-        self.plan = Some(plan.to_lowercase());
+        let plan = codex_account_plan(result)?;
+        self.plan = Some(plan);
         if self.include_usage {
             return Ok(Reply::Send(rpc(&[
                 json!({ "id": 3, "method": "account/rateLimits/read" }),
@@ -427,6 +404,38 @@ impl ControlProbe for CodexAccountRead {
         }
         Ok(Reply::Close)
     }
+}
+
+/// Accept only a signed-in subscription account from an `account/read` result.
+/// The restricted probe and the configured App Server connection share this rule.
+pub(crate) fn codex_account_plan(
+    result: &Map<String, Value>,
+) -> std::result::Result<String, Failure> {
+    let Some(Value::Bool(requires_auth)) = result.get("requiresOpenaiAuth") else {
+        return Err(unverified());
+    };
+    let Some(account) = result.get("account") else {
+        return Err(unverified());
+    };
+    if !requires_auth {
+        return Err(subscription_required());
+    }
+    if account.is_null() {
+        return Err(signed_out(Provider::Codex));
+    }
+    let Some(account_type) = account.get("type").and_then(Value::as_str) else {
+        return Err(unverified());
+    };
+    if account_type != "chatgpt" {
+        return Err(subscription_required());
+    }
+    let Some(plan) = account.get("planType").and_then(Value::as_str) else {
+        return Err(unverified());
+    };
+    if !plan_supported(plan, &CODEX_PLANS) {
+        return Err(subscription_required());
+    }
+    Ok(plan.to_lowercase())
 }
 
 /// Run a control probe. A rejected answer closes stdin, so the child can
@@ -588,7 +597,19 @@ async fn check_claude(
         status.extend_from_slice(record);
         Ok(Reply::Nothing)
     };
-    let status_command = command(argv, claude_status_launch().argv());
+    #[cfg(test)]
+    let status_launch = if crate::session::one_turn::claude_policy().is_some() {
+        {
+            let mut launch = claude_status_launch();
+            launch.globals.clear();
+            launch
+        }
+    } else {
+        claude_status_launch()
+    };
+    #[cfg(not(test))]
+    let status_launch = claude_status_launch();
+    let status_command = command(argv, status_launch.argv());
     let invocation = Invocation {
         argv: &status_command,
         cwd,
@@ -700,4 +721,16 @@ mod tests {
         assert!(window(LimitKind::Session, Some(&json!(true)), None).is_none());
         assert!(window(LimitKind::Session, Some(&json!(0)), None).is_some());
     }
+}
+
+/// Configured auth and inference must share this exact environment binding.
+pub(crate) fn configured_environment(
+    source: &crate::platform::Environment,
+) -> std::result::Result<crate::platform::Environment, Failure> {
+    let mut environment: crate::platform::Environment =
+        crate::user_cli::launch_environment(source, &[])?
+            .into_iter()
+            .collect();
+    environment.remove(std::ffi::OsStr::new("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"));
+    Ok(environment)
 }

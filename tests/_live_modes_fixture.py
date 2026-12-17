@@ -130,7 +130,7 @@ def keep(run, broker, port, deadline, stubborn):
 def drain(stream, kept):
     """Drain fixture stderr without letting a diagnostic grow with child output."""
     with stream:
-        while chunk := stream.read1(4096):
+        while chunk := os.read(stream.fileno(), 4096):
             kept.extend(chunk[:max(0, 2048 - len(kept))])
 
 

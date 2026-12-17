@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from _binaries import needs_debug_core
 from _process_fixture import ProcessHandle, eventually, lock_held
 from _scenarios import CODEX_ACCOUNT, install_fake, launches, observations, wait_for_path, write_scenario
-from _session_cases import BOUND
+from _session_cases import BOUND, legacy_event_stream
 from agent_subprocess import (
     AnswerDelta, AnswerSnapshot, ApprovalRequest, ApprovalResolved, ApprovalReviewCompleted,
     ApprovalReviewStarted, Client, SessionFailure, SessionFinished,
@@ -1093,7 +1093,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             {"touch": done}, codex_completed("interrupted"), mode=mode,
         )
         async with self.client("codex", scenario) as client:
-            with patch("agent_subprocess._session_api.SessionQueue", ObservedQueue):
+            with legacy_event_stream(), patch("agent_subprocess._session_api.SessionQueue", ObservedQueue):
                 session = await self.open(client, "codex", approval_mode=mode)
             async with session:
                 events = session.events()
@@ -1150,7 +1150,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         lock, pid_file = "saturated-provider.lock", "saturated-provider.pid"
         scenario["session"]["before"] = [{"hold_lock": lock}, {"write_pid": pid_file}]
         async with self.client("codex", scenario) as client:
-            with patch("agent_subprocess._session_api.SessionQueue", ObservedQueue):
+            with legacy_event_stream(), patch("agent_subprocess._session_api.SessionQueue", ObservedQueue):
                 session = await self.open(client, "codex")
             async with session:
                 events = session.events()
