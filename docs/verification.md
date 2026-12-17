@@ -41,6 +41,11 @@ runs without provider credentials or inference.
 | Permissions | Run in a disposable workspace with synthetic inherited hooks and MCP configuration. Verify denial of writes, reads outside the approved workspace, and agent-initiated network access. Use only fixture files and local test endpoints. Check that restricted profiles suppress inherited capabilities and refuse unsupported hosts or CLIs. |
 | Structured data | Cover valid and invalid final output and malformed or unauthorized progress reports. Keep provider diagnostics out of answer and report payloads. |
 
+Configured Claude EOF tests hold writer verification pending while answer and
+result frames arrive before EOF. A successful verdict must release the deferred
+result; failed verification and a missing result must still fail. Fake-process
+tests also check zero and nonzero exits after stdout closes.
+
 Run opt-in smoke checks with the supported CLIs and an authorized account.
 Live checks cover macOS, Linux x64 and Windows 11 for the routes recorded
 in the [provider guide](providers.md). Other platform and route combinations

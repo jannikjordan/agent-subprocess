@@ -5,7 +5,8 @@
 ### Fixed
 
 - Preserve the configured Claude exit verdict when stdout closes after a
-  successful turn before the session worker requests close.
+  successful turn before the session worker requests close. Wait for pending
+  writer verification and deferred result frames before judging EOF.
 
 - Allow two seconds for one-turn post-answer close checks, so scheduling delays
   above 250 ms do not fail configured runs. Keep deadline caps, stdout validation,

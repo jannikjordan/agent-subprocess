@@ -404,10 +404,15 @@ pub(crate) struct ProviderEvents {
 impl ProviderEvents {
     #[cfg(test)]
     pub(crate) fn for_test() -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {
+        Self::for_test_with_store(Store::new(Provider::Claude, None))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_store(store: Store) -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
         let provider = Self {
             test_hold: None,
-            claim: Arc::new(WriterClaim::new(Store::new(Provider::Claude, None), None)),
+            claim: Arc::new(WriterClaim::new(store, None)),
             events,
             gate: Arc::new(Mutex::new(ProviderState::default())),
             approvals: Arc::new(Semaphore::new(4)),
