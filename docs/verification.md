@@ -628,3 +628,34 @@ approval API on macOS, Linux and Windows, including native deltas and auto-deny.
 Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
 remains disabled. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
+
+
+## Windows teardown and loaded-host timing (#183)
+
+Python public results can arrive before the core exits. Tests that stage a core
+executable keep its directory alive until `CoreTransport.closed()` confirms exit
+and closed handles. The shared `ScopedCoreTestMixin` tracks public run and session
+transports; `case_directory()` drains them with an `AsyncExitStack` before deleting
+the case files. Cleanup does not retry deletion.
+
+The mixed-version test also closes its successful baseline core before removing
+the observation log. Fake-core atomically publishes a new snapshot when recording
+its exit. Deleting the log while that writer is still running can restore the
+baseline's stdin reads in the refusal phase. The fixture delays exit after
+`finished` to exercise this ordering.
+
+The Claude missing-init/retry test formerly gave the entire operation 500 ms,
+including version, help and authentication probes. Under load it could time out
+before sending a user frame, failing its assertion that exactly one prompt was
+sent. It now uses the fixture's normal ten-second operation deadline. Its fake
+still waits indefinitely for an unreleased file, so the test exercises deadline
+termination and checks that the prompt was sent once.
+
+Two configured Codex tests have successful control cases that require normal
+process exit and output EOF within the production 250 ms one-turn close budget
+(`process::GRACE`). A loaded Windows run exceeded that budget; each test passed
+when rerun alone. The code still enforces the same shared deadline for stdout EOF,
+exit and descendant settlement. These results alone cannot distinguish scheduler
+or filesystem delays from delayed child cleanup. The loaded Windows rerun is
+needed to establish the remaining cause; no product bound or assertion was
+relaxed for those two tests.

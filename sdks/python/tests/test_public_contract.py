@@ -21,6 +21,7 @@ from unittest.mock import patch
 from _binaries import fake_cli, fake_core
 from _process_fixture import RELEASE_BOUND
 from _scenarios import (
+    ScopedCoreTestMixin,
     ANSWER,
     READ_PROMPT,
     codex_scenario,
@@ -128,7 +129,7 @@ class ReportTypesTest(unittest.TestCase):
             self.assertNotIn("passed", repr(value))
 
 
-class _FakeCodexTest(unittest.IsolatedAsyncioTestCase):
+class _FakeCodexTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     """A temporary workspace and a fake Codex that runs the given steps."""
 
     def setUp(self):
@@ -525,9 +526,9 @@ class SessionBehaviorTest(_FakeCodexTest):
         self.assertEqual(contexts, [])
 
 
-class InventoryTypeTest(unittest.IsolatedAsyncioTestCase):
+class InventoryTypeTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_list_providers_returns_provider_info_for_both_providers_in_order(self):
-        with workspace_directory() as directory:
+        async with self.case_directory() as directory:
             root = Path(directory).resolve()
             signed_in = {
                 "codex": codex_scenario(),

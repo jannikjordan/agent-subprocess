@@ -7,6 +7,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _scenarios import ScopedCoreTestMixin
+
 from agent_subprocess import Prompt, RunRequest, RunSettingError
 from agent_subprocess import _client, _protocol_tables as tables, _run_rules
 from agent_subprocess._session_events import SessionError
@@ -123,7 +125,7 @@ class ConfiguredPolicyTest(unittest.TestCase):
                     generator.policy_evidence()
 
 
-class ConfiguredPolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
+class ConfiguredPolicyDispatcherTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     def session(self, provider, choice, credited):
         evidence = (('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral'),)
         policy = (('run', provider, _run_rules.host_os(), 'ask', 'ephemeral', choice),)
@@ -196,7 +198,7 @@ class ConfiguredPolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
         from agent_subprocess import Client, _core
         for provider in ('claude', 'codex'):
             for choice in ('auto_approve', 'auto_deny'):
-                with workspace_directory() as directory:
+                async with self.case_directory() as directory:
                     root = Path(directory).resolve()
                     binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [

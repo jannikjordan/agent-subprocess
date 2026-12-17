@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from _binaries import fake_cli, fake_core, real_core
-from _scenarios import install_sidecar, workspace_directory
+from _scenarios import ScopedCoreTestMixin, install_sidecar
 from agent_subprocess import (
     Client,
     Session,
@@ -48,9 +48,9 @@ CASES = (
 )
 
 
-class ConfiguredReviewTest(unittest.IsolatedAsyncioTestCase):
+class ConfiguredReviewTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_exact_refusals_across_public_entries_discovery_and_wire(self):
-        with workspace_directory() as directory:
+        async with self.case_directory() as directory:
             root = Path(directory).resolve()
             scenario = root / "never.json"
             scenario.write_text(json.dumps({"observe": "provider.jsonl"}))
@@ -140,110 +140,111 @@ class ConfiguredReviewTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_controls_preserve_all_ordinary_slots_and_overflow_notice(self):
         for count in (128, 129):
-            with self.subTest(count=count), workspace_directory() as directory:
-                root = Path(directory).resolve()
-                binary = root / ("core.exe" if os.name == "nt" else "core")
-                steps = [
-                    {
-                        "emit": dict(
-                            type="hello",
-                            protocol=1,
-                            core_version="0.6.0",
-                            features=["run_user_cli"],
-                        )
-                    },
-                    {"read_stdin": {"lines": 1}},
-                ]
-                steps += [
-                    {
-                        "emit": control(
-                            "codex",
-                            i + 1,
-                            "approval_request",
-                            request_id=f"a{i}",
-                            kind="tool",
-                            decisions=["deny"],
-                            preview_complete=True,
-                            action={"tool": "Write", "input": {}, "paths": []},
-                        )
-                    }
-                    for i in range(128)
-                ]
-                steps += [
-                    {
-                        "emit": dict(
-                            type="event",
-                            run_id=RUN,
-                            provider="codex",
-                            sequence=129 + i,
-                            kind="answer_snapshot",
-                            text=str(i),
-                        )
-                    }
-                    for i in range(count)
-                ]
-                steps += [
-                    {
-                        "emit": dict(
-                            type="finished",
-                            result=dict(
+            with self.subTest(count=count):
+                async with self.case_directory() as directory:
+                    root = Path(directory).resolve()
+                    binary = root / ("core.exe" if os.name == "nt" else "core")
+                    steps = [
+                        {
+                            "emit": dict(
+                                type="hello",
+                                protocol=1,
+                                core_version="0.6.0",
+                                features=["run_user_cli"],
+                            )
+                        },
+                        {"read_stdin": {"lines": 1}},
+                    ]
+                    steps += [
+                        {
+                            "emit": control(
+                                "codex",
+                                i + 1,
+                                "approval_request",
+                                request_id=f"a{i}",
+                                kind="tool",
+                                decisions=["deny"],
+                                preview_complete=True,
+                                action={"tool": "Write", "input": {}, "paths": []},
+                            )
+                        }
+                        for i in range(128)
+                    ]
+                    steps += [
+                        {
+                            "emit": dict(
+                                type="event",
                                 run_id=RUN,
                                 provider="codex",
-                                status="succeeded",
-                                text="Answer",
-                                error=None,
-                            ),
-                        )
-                    }
-                ]
-                install_sidecar(
-                    fake_core(),
-                    binary,
-                    {"stdin": "on_demand", "steps": steps},
-                    "core.jsonl",
-                )
-                evidence = frozenset(
-                    {
-                        (
-                            "run_user_cli",
-                            "codex",
-                            _run_rules.host_os(),
-                            "user_cli",
-                            "ephemeral",
-                        )
-                    }
-                )
-                with (
-                    patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
-                    patch.object(_protocol_tables, "RUN_EVIDENCE", evidence),
-                    patch.object(
-                        _client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)
-                    ),
-                ):
-                    async with Client().start(
-                        RunRequest(
-                            "codex",
-                            root,
-                            Prompt.text("Synthetic"),
-                            permissions="user_cli",
-                            workspace_trusted=True,
-                        )
-                    ) as run:
-                        result = await run.wait()
-                        self.assertEqual(result.status, "succeeded", result.error)
-                        events = [e async for e in run.events()]
-                        self.assertEqual(
-                            sum(e.kind == "approval_request" for e in events), 128
-                        )
-                        self.assertEqual(
-                            [e.text for e in events if e.kind == "answer_snapshot"],
-                            list(map(str, range(128))),
-                        )
-                        self.assertEqual(
-                            sum(
-                                getattr(e, "activity", None) == "stream_truncated"
-                                for e in events
-                            ),
-                            int(count > 128),
-                        )
-                        self.assertEqual(run._ordinary, 0)
+                                sequence=129 + i,
+                                kind="answer_snapshot",
+                                text=str(i),
+                            )
+                        }
+                        for i in range(count)
+                    ]
+                    steps += [
+                        {
+                            "emit": dict(
+                                type="finished",
+                                result=dict(
+                                    run_id=RUN,
+                                    provider="codex",
+                                    status="succeeded",
+                                    text="Answer",
+                                    error=None,
+                                ),
+                            )
+                        }
+                    ]
+                    install_sidecar(
+                        fake_core(),
+                        binary,
+                        {"stdin": "on_demand", "steps": steps},
+                        "core.jsonl",
+                    )
+                    evidence = frozenset(
+                        {
+                            (
+                                "run_user_cli",
+                                "codex",
+                                _run_rules.host_os(),
+                                "user_cli",
+                                "ephemeral",
+                            )
+                        }
+                    )
+                    with (
+                        patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
+                        patch.object(_protocol_tables, "RUN_EVIDENCE", evidence),
+                        patch.object(
+                            _client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)
+                        ),
+                    ):
+                        async with Client().start(
+                            RunRequest(
+                                "codex",
+                                root,
+                                Prompt.text("Synthetic"),
+                                permissions="user_cli",
+                                workspace_trusted=True,
+                            )
+                        ) as run:
+                            result = await run.wait()
+                            self.assertEqual(result.status, "succeeded", result.error)
+                            events = [e async for e in run.events()]
+                            self.assertEqual(
+                                sum(e.kind == "approval_request" for e in events), 128
+                            )
+                            self.assertEqual(
+                                [e.text for e in events if e.kind == "answer_snapshot"],
+                                list(map(str, range(128))),
+                            )
+                            self.assertEqual(
+                                sum(
+                                    getattr(e, "activity", None) == "stream_truncated"
+                                    for e in events
+                                ),
+                                int(count > 128),
+                            )
+                            self.assertEqual(run._ordinary, 0)

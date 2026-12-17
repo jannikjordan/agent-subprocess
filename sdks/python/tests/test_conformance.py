@@ -22,7 +22,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -35,7 +35,7 @@ from _exact_run_fixture import MUTATED, PAYLOAD, assert_exact_request, exact_run
 from _run_fixture_rules import HOOK_PREFIX, fixture_preflight
 from _process_fixture import lock_byte
 from _repository import CASES, CORE_FEATURES, PACKAGE_SCRIPT, REPOSITORY, RUNNER, SUPPORTED_FEATURES_FILE
-from _scenarios import install_fake, install_sidecar, read_observations, with_run_id, workspace_directory
+from _scenarios import ScopedCoreTestMixin, install_fake, install_sidecar, read_observations, with_run_id, workspace_directory
 from _session_cases import ADAPTER_HOOK, SessionScript, adapter_handoff
 from agent_subprocess import (
     Client, CommandResult, Prompt, ReportSpec, ReportType, RunEvent, RunRequest, RunResult, RunSettingError,
@@ -375,7 +375,7 @@ def provider_view(info, fake: Path, root: Path) -> dict:
     }
 
 
-class _CaseMixin:
+class _CaseMixin(ScopedCoreTestMixin):
     """Shared temporary directory and assertions for one case."""
 
     def setUp(self):
@@ -384,21 +384,6 @@ class _CaseMixin:
         temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
-
-    @asynccontextmanager
-    async def case_directory(self):
-        """Finish this case's async cleanup before removing its directory."""
-        with tempfile.TemporaryDirectory(dir=self.root) as directory:
-            with patch.object(self, "root", Path(directory)):
-                async with AsyncExitStack() as cleanup:
-                    with patch.object(self, "addAsyncCleanup", cleanup.push_async_callback):
-                        yield self.root
-
-    def scoped_transport(self, *args, **kwargs):
-        """Keep the directory until the transport has reaped its core."""
-        transport = _core.CoreTransport(*args, **kwargs)
-        self.addAsyncCleanup(transport.closed)
-        return transport
 
     def assert_released(self, locks):
         """Check, without a grace period, that no process holds the case's locks."""
@@ -662,7 +647,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             "fake": {provider: {"account": {"result": account}, "run": run}},
             "expect": {"result": result, "observed": {provider: observed}},
         }
-        with tempfile.TemporaryDirectory(dir=self.root) as directory, patch.object(self, "root", Path(directory)):
+        async with self.case_directory():
             await self.check(case)
 
     @needs_debug_core
@@ -701,7 +686,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             "fake": {provider: {"account": {"result": FIXTURE_ACCOUNTS[provider]}, "run": run}},
             "expect": expect,
         }
-        with tempfile.TemporaryDirectory(dir=self.root) as directory, patch.object(self, "root", Path(directory)):
+        async with self.case_directory():
             await self.check(case)
 
     async def check(self, case):

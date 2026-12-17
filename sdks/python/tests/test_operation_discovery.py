@@ -7,6 +7,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+from _scenarios import ScopedCoreTestMixin
+
 from agent_subprocess import ProviderInfo, Client
 from agent_subprocess._wire import _provider_info, WireError
 from test_wire import info
@@ -159,7 +161,7 @@ class OperationDiscoveryTest(unittest.TestCase):
             stream.accept(duplicate.encode())
 
 
-class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
+class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_overlapping_inventories_keep_their_own_hello_after_settlement(self):
         # Exercise the actual transport frame reader with two scripted core processes.
         import os
@@ -167,7 +169,7 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
         from agent_subprocess import _core, _client
         from _binaries import fake_core
         from _scenarios import install_sidecar
-        with tempfile.TemporaryDirectory() as directory:
+        async with self.case_directory() as directory:
             binaries = []
             for i, bits in enumerate((BITS, tuple(x for x in BITS if x != 'reports'), BITS)):
                 root = Path(directory, str(i))
@@ -207,7 +209,7 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
         from _binaries import real_core
         from _scenarios import install_fake, codex_scenario, workspace_directory, launches
         real_core()
-        with workspace_directory() as directory:
+        async with self.case_directory() as directory:
             root = Path(directory).resolve()
             client = Client(executables={
                 'codex': install_fake(root, 'codex', codex_scenario()),
@@ -227,7 +229,7 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
         from _binaries import real_core
         from _scenarios import install_fake, codex_scenario, workspace_directory, launches
         real_core()
-        with workspace_directory() as directory:
+        async with self.case_directory() as directory:
             root = Path(directory).resolve()
             client = Client(executables={
                 'codex': install_fake(root, 'codex', codex_scenario()),
@@ -252,7 +254,7 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
         from _binaries import real_core
         from _scenarios import install_fake, codex_scenario, workspace_directory
         real_core()
-        with workspace_directory() as directory:
+        async with self.case_directory() as directory:
             root = Path(directory).resolve()
             client = Client(executables={
                 'codex': install_fake(root, 'codex', codex_scenario()),
@@ -279,7 +281,7 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
         for failure in ('slow_help', 'timeout', 'cli_missing'):
             if failure == 'cli_missing' and os.name == 'nt':
                 continue  # Running executables cannot be removed on Windows.
-            with workspace_directory() as directory:
+            async with self.case_directory() as directory:
                 root = Path(directory).resolve()
                 binary = root / ('codex.exe' if os.name == 'nt' else 'codex')
                 scenario = codex_scenario()
@@ -305,7 +307,7 @@ class HelloCaptureTest(unittest.IsolatedAsyncioTestCase):
         from _binaries import real_core
         from _scenarios import codex_scenario, install_fake, workspace_directory
         real_core()
-        with workspace_directory() as directory:
+        async with self.case_directory() as directory:
             root = Path(directory).resolve()
             scenario = codex_scenario()
             scenario['account']['result'] = {'account': None, 'requiresOpenaiAuth': True}
