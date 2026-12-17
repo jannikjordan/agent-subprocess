@@ -524,11 +524,13 @@ impl<'a> Installation<'a> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn version_probe_policy_and_failed_cache() {
         let root = crate::platform::TemporaryDirectory::for_test();
         let (_handle, stop) = crate::process::stop_channel();
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let now = Instant::now();
+        let optional_deadline = now + VERSION_TIME;
+        let deadline = now + Duration::from_secs(12);
         let installation = Installation::new(
             Provider::Codex,
             vec!["fake".into()],
@@ -545,10 +547,7 @@ mod tests {
                     let count = seen.get();
                     seen.set(count + 1);
                     if count == 0 {
-                        assert!(
-                            at < deadline - Duration::from_secs(6),
-                            "optional metadata stays bounded"
-                        );
+                        assert_eq!(at, optional_deadline, "optional metadata stays bounded");
                         Err(Failure::timeout().into())
                     } else {
                         assert_eq!(
