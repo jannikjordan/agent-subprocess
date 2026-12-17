@@ -606,6 +606,12 @@ directions with a workspace already trusted in the terminal UI.
   output. A pipe that never completes its read reaches the deadline rather
   than a grace timeout. Established interactive sessions use separate close
   and stderr-drain bounds.
+- Configured one-turn close checks allow two seconds for provider scheduling
+  after the answer. Codex shares that bound across stdout EOF, zero exit and
+  descendant settlement, capped by the session close deadline. Claude gets the
+  same exit and settlement allowance after stdout drain, capped by the run
+  deadline. Exceeding the close bound is a `protocol_error`; cleanup must still
+  confirm the provider tree has stopped before completion is reported.
 - The core continually drains provider stdout and stderr, and the SDK
   drains the core. A client waiting
   without reading events can still finish. If the queue fills at 128 pending

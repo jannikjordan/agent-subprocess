@@ -889,6 +889,18 @@ impl<'a> Connection<'a> {
                 }
                 frame = self.reader.next() => {
                     let Some(frame) = frame.map_err(read_failure)? else {
+                        if self.settings.configured.is_some()
+                            && !self.failed && self.attested
+                            && self.turn.is_none() && self.verification.is_none()
+                            && self.configured_turn.failure.is_none()
+                            && self.configured_turn.terminal.as_ref().is_some_and(|frame|
+                                frame["subtype"] == "success" && frame["is_error"] == false)
+                        {
+                            // EOF can beat the worker's Close after a completed turn.
+                            // Use the bounded exit verdict instead of a connection error.
+                            self.writer.finish().await?;
+                            return Ok(Next::Close);
+                        }
                         if self.failed {
                             // Stdout EOF leaves stdin writable for queued refusals.
                             self.writer.finish().await?;
