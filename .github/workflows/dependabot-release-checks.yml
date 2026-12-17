@@ -1,0 +1,120 @@
+name: Dependabot release checks completed
+
+on:
+  workflow_run:
+    workflows: [Release checks]
+    types: [completed]
+
+permissions: {}
+
+env:
+  DO_NOT_TRACK: '1'
+  GH_PROMPT_DISABLED: '1'
+
+jobs:
+  resolve:
+    name: Resolve Dependabot checks
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.pr.outputs.pr }}
+      base: ${{ steps.pr.outputs.base }}
+    steps:
+      - name: Match the source run to one live Dependabot PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ACTOR: ${{ github.event.workflow_run.actor.login }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_REPO" == "$GITHUB_REPOSITORY" && "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 0
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-checks.yml" --jq .id)
+          [[ "$WORKFLOW" == "$id" ]] || exit 0
+          prs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f "head=${GITHUB_REPOSITORY_OWNER}:$BRANCH")
+          selection=$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg sha "$SHA" --arg actor "$RUN_ACTOR" '
+            [ .[] | select(.head.repo.full_name == $repo and .head.sha == $sha and
+              .user.login == "dependabot[bot]" and
+              (.base.ref == "main" or (.base.ref == "dev" and $actor == "dependabot[bot]"))) ]
+            | select(length == 1) | .[] | "pr=\(.number)\nbase=\(.base.ref)"
+          ' <<< "$prs") || exit 0
+          printf '%s\n' "$selection" >> "$GITHUB_OUTPUT"
+
+  notify:
+    name: Notify the owner on green main checks
+    needs: resolve
+    if: needs.resolve.outputs.base == 'main'
+    concurrency:
+      group: dependabot-green-${{ needs.resolve.outputs.pr }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      checks: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ needs.resolve.outputs.pr }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      SUITE: ${{ github.event.workflow_run.check_suite_id }}
+    steps:
+      - name: Comment once for the current green head
+        run: |
+          set -euo pipefail
+          marker="<!-- dependabot-main-green:$SHA -->"
+          comments=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100")
+          if jq -e --arg marker "$marker" '
+            any(.[][]; .user.login == "github-actions[bot]" and (.body | contains($marker)))
+          ' <<< "$comments" > /dev/null; then exit 0; fi
+
+          checks=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=ci-ok%20%28main%29&app_id=15368&filter=all&per_page=100")
+          jq -e --argjson suite "$SUITE" '
+            [.[].check_runs[]] | max_by(.id) | .conclusion == "success" and .check_suite.id == $suite
+          ' <<< "$checks" > /dev/null || exit 0
+          live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$SHA" '
+            .state == "open" and .base.ref == "main" and .head.repo.full_name == $repo and
+            .head.sha == $sha and .user.login == "dependabot[bot]"
+          ' <<< "$live" > /dev/null || exit 0
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
+            --body "$(printf '%s\n\n%s' '@jannikjordan checks green, approve to merge. If the approval workflow cannot merge, merge manually after approval and required checks pass.' "$marker")"
+
+  automerge:
+    name: Auto-merge green Dependabot version updates
+    needs: resolve
+    if: needs.resolve.outputs.base == 'dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      checks: read
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ needs.resolve.outputs.pr }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      SUITE: ${{ github.event.workflow_run.check_suite_id }}
+    steps:
+      - name: Merge the green dev head
+        run: |
+          set -euo pipefail
+          checks=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=ci-ok%20%28dev%29&app_id=15368&filter=all&per_page=100")
+          jq -e --argjson suite "$SUITE" '
+            [.[].check_runs[]] | max_by(.id) | .conclusion == "success" and .check_suite.id == $suite
+          ' <<< "$checks" > /dev/null || exit 0
+          live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$SHA" '
+            .state == "open" and .base.ref == "dev" and .head.repo.full_name == $repo and
+            .head.sha == $sha and .user.login == "dependabot[bot]"
+          ' <<< "$live" > /dev/null || exit 0
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --auto --merge --match-head-commit "$SHA"

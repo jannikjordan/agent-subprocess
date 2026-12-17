@@ -7,8 +7,9 @@ name: Dependabot auto-merge
 # token and the job's explicit permissions below.
 on:
   pull_request:
-    branches: [dev, main]
+    branches: [dev]
 
+# Keep this dev path until the Release checks completion consumer is live on main.
 permissions: {}
 
 jobs:
@@ -35,9 +36,16 @@ jobs:
       - name: Enable auto-merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
           UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
           DEPENDENCIES: ${{ steps.metadata.outputs.dependency-names }}
         run: |
+          set -euo pipefail
           echo "Auto-merge for ${DEPENDENCIES} (${UPDATE_TYPE})" >> "$GITHUB_STEP_SUMMARY"
-          gh pr merge --auto --merge "$PR_URL"
+          live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$SHA" '
+            .state == "open" and .base.ref == "dev" and .head.repo.full_name == $repo and
+            .head.sha == $sha and .user.login == "dependabot[bot]"
+          ' <<< "$live" > /dev/null || exit 0
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --auto --merge --match-head-commit "$SHA"
