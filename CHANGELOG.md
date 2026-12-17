@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Enforce the wire decimal range on every Python decimal backend, so builds
+  using the pure Python backend reject out-of-range core numbers too.
 - Use the caller's deadline for required CLI version qualification instead of
   the optional five-second inventory cap. Preserve timeout, cancellation and
   launch errors, share successful version replies, and keep failed optional
