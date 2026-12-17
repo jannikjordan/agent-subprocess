@@ -692,8 +692,9 @@ The `approval_policy` hello bit declares vocabulary only.
 A cell needs its own operation, provider, OS, mode, retention and policy receipt;
 chat evidence cannot qualify a run. Run policies also need a configured manual route.
 
-The private [ordinary-source screening fixtures](configuration-screening.md)
-cover Claude settings. They do not qualify or enable configured runs.
+The [ordinary-source screening checks](configuration-screening.md) cover Claude
+and Codex settings. Offline fixtures exercise the checks independently of
+live route qualification.
 
 The configured one-turn lifecycle is enabled on qualified routes and also exercised through typed Rust test fixtures.
 It reuses the session driver for approvals, interruption and drain, screens
@@ -740,8 +741,8 @@ retention, platform or native-delta claim.
 
 ### Private Codex configured adapter
 
-The Codex configured adapter is reachable only through these fixtures. It requires
-Codex CLI 0.178.0 or newer and launches `app-server --listen stdio://
+The Codex configured adapter serves qualified public one-turn runs and typed
+fixtures. It requires Codex CLI 0.178.0 or newer and launches `app-server --listen stdio://
 --strict-config` with the stage-A qualified `-c` pins (routing, telemetry, remote
 control, model discovery, fast modes and both permission-request features off),
 without `--profile`. Screening is rechecked immediately before the App Server
@@ -749,9 +750,9 @@ starts. On one connection it requires the experimental API, a subscription
 account from `account/read`, requirements that leave approval scopes visible,
 existing native trust (read before and after the thread opens) and the shared
 store and SQLite containment. The guarded `thread/start` omits cwd and asks for
-an ephemeral read-only thread with on-request user review and a cleared service
-tier. The reply must report the canonical cwd and roots, exactly `readOnly` with
-`networkAccess=false`, no permission profile, provider `openai`, no service tier,
+an ephemeral read-only thread with on-request user review and no service-tier
+override. The reply must report the canonical cwd and roots, exactly `readOnly` with
+`networkAccess=false`, no permission profile, provider `openai`, a null or bounded native service tier,
 the requested model and effort, well-formed instruction sources, an ephemeral
 thread with a null path and one local environment. Any failure ends the run
 before the prompt. An `account/updated` report other than the proven mode and
@@ -768,7 +769,8 @@ the one close deadline that also bounds the exit and settlement check. A failed 
 is classified from `codexErrorInfo`, a final `error` notification (retried ones
 are ignored) or its message, so limits report `quota_exceeded` without provider
 text. The run also needs a zero exit and settled descendants within the one-turn
-close budget. Native deltas stay off for ordinary configured runs.
+close budget. Snapshots remain the default; `answer_deltas=True` requests the
+separately qualified native delta route.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.

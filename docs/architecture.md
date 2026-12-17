@@ -3,7 +3,11 @@
 Version 0.6.0 adds validated final objects, Codex task reports and explicit
 Claude answer deltas to the Rust core and Python SDK on verified routes.
 Claude task reports remain refused on every route, and clean Codex runs
-provide snapshots. The [provider guide](providers.md) records the route
+provide snapshots. Version 0.7.0 adds configured ephemeral runs, native deltas
+and auto-deny for both providers on macOS, Linux and Windows, operation-aware discovery
+and negotiated event credit. Auto-approve remains disabled (#173, #174);
+configured Codex needs an already trusted workspace (#175).
+The [provider guide](providers.md) records the route
 limits and live Linux and Windows evidence. The
 [delivery order](#delivery-order) puts C# before Node.js.
 The [vision](../VISION.md) states the goals.
@@ -436,11 +440,13 @@ Each phase is one or more PRs into `dev` with independent review.
 8. **Linux and Windows verification.** Live workflow checks are recorded
    alongside macOS results in the [provider guide](providers.md). Evidence
    applies only to the tested routes.
-9. **Python workflow features (0.6.0).** Final JSON Schema output, opt-in
+9. **Python workflow features (0.6.0 and 0.7.0).** Final JSON Schema output, opt-in
    Codex task reports and explicit Claude answer deltas on verified routes.
    Claude task reports remain refused on every route (#142). Clean Codex
-   deltas remain deferred. Configured run APIs are implemented with all
-   provider/OS cells disabled pending qualification. Native Claude Code terminal
+   deltas remain deferred. Version 0.7.0 enables configured ordinary runs,
+   native deltas and auto-deny for both providers on macOS, Linux and Windows. Auto-approve
+   remains disabled (#173, #174). Configured Codex needs an already trusted
+   workspace (#175). Native Claude Code terminal
    handoff passed in both directions with a pre-trusted workspace:
    [evidence](verification.md#claude-code-terminal-handoff).
 10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a

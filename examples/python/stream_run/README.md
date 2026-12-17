@@ -131,9 +131,11 @@ python examples/python/stream_run/stream.py --configured
 This prints the public `ProviderInfo.feature_status()` checks, then uses a
 labelled in-memory fixture to show a card, `run.reply()`, its receipt and the
 same receipt on the event stream. No CLI starts and no file is written.
-Configured provider/OS cells are disabled in this build. The fixture lets you
-try the display without changing those gates; it does not verify the SDK's
-configured transport or any provider behavior.
+Configured ordinary runs, deltas and `auto_deny` are enabled for both providers
+on macOS, Linux and Windows. This fixture demonstrates display behavior; it
+does not verify the SDK's configured transport or any provider behavior. See the
+[configured-run support matrix](../../../docs/configured-runs.md) for limits
+and workspace trust.
 
 This console has no approval handler, so it replies with the offered refusal.
 The shared flow also refuses missing, late and unrecognized handler answers.

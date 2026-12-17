@@ -134,9 +134,12 @@ belong to the consuming orchestrator.
    Schema output, opt-in Codex task reports and explicit Claude answer deltas
    on [verified routes](docs/providers.md#structured-output). Claude task
    reports do not work and remain refused on every route (#142). Clean Codex
-   deltas remain deferred. Configured ordinary runs, deltas and auto-deny are
-   enabled for both providers on macOS, Linux and Windows;
-   auto-approve remains disabled. Persistent Claude terminal
+   deltas remain deferred. Version 0.7.0 adds configured ordinary runs, native
+   deltas, operation-aware discovery and approval policies. Configured runs
+   and auto-deny are enabled for both providers on macOS, Linux and Windows;
+   auto-approve remains disabled for Codex (#173) and Claude (#174).
+   Configured Codex needs an already trusted workspace (#175); the library
+   records no trust entry. Persistent Claude terminal
    handoff passed in both directions with a pre-trusted workspace:
    [evidence](docs/verification.md#claude-code-terminal-handoff).
    Prove the same package can drive an app's streamed assistant and a

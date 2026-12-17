@@ -7,7 +7,7 @@ workspace and needs no provider account.
 
 ## Run offline
 
-Install the 0.6.0 platform wheel or follow the
+Install the 0.7.0 platform wheel or follow the
 [checkout setup](../analysis_job/README.md#set-up-a-checkout).
 From the repository root, run:
 
@@ -79,9 +79,11 @@ python examples/python/assistant_sidebar/sidebar.py run --handle-approvals
 
 Both commands print actual static feature eligibility and use a labelled
 in-memory fixture for the cards and receipts. No provider starts and the
-previewed file is never written. This demonstrates the console flow while
-configured provider/OS cells remain disabled; it does not qualify a real
-configured route or test the SDK transport.
+previewed file is never written. This demonstrates the console flow; it does
+not test the SDK transport.
+Real configured ordinary runs, deltas and `auto_deny` are enabled for both
+providers on macOS, Linux and Windows. See the [configured-run support
+matrix](../../../docs/configured-runs.md) for limits and workspace trust.
 
 Without a handler the card is denied immediately. With `--handle-approvals`,
 type the displayed positive decision exactly to approve that action. Enter,
