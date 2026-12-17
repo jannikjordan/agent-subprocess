@@ -1019,8 +1019,11 @@ async fn configured_codex_forwards_a_command_approval_and_writes_the_manual_repl
             json!({"expect":{"id":"srv-1","result":{"decision":decision}},"exact":true}),
         ];
         if decision == "cancel" {
-            traffic.push(completed("interrupted"));
+            // A native completion can retire the turn before the cancel receipt
+            // schedules its interrupt. Wait for that request before ending the
+            // turn, while still completing before the interrupt acknowledgement.
             traffic.push(json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},"exact":true}));
+            traffic.push(completed("interrupted"));
             traffic.push(json!({"send":{"id":9,"result":{}}}));
         } else {
             if decision == "accept" {
