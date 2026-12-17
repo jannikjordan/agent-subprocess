@@ -800,7 +800,9 @@ text. The run also needs a zero exit and settled descendants within the one-turn
 close budget. Native deltas stay off for ordinary configured Codex runs.
 
 Claude uses the same two-second exit and settlement allowance after its stdout
-drain, capped by the run deadline.
+drain, capped by the run deadline. If stdout EOF arrives after a validated
+successful turn but before the close request, the run still waits for the exit
+verdict. A nonzero exit within the bound reports `provider_error`.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
