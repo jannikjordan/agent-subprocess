@@ -292,3 +292,97 @@ async fn configured_stdout_eof_before_close_uses_the_delayed_exit_verdict() {
         }
     }
 }
+
+#[tokio::test]
+async fn stdout_eof_waits_for_writer_verification_and_deferred_result() {
+    for kind in ["success", "writer_failure", "missing_result"] {
+        let settings = settings();
+        let store = Store::new(Provider::Claude, None);
+        let (events, mut received) = ProviderEvents::for_test();
+        let (input, _peer) = input_pipe();
+        let assistant = json!({"type":"assistant","session_id":ID,
+            "message":{"model":"claude-managed-model","content":[{"type":"text","text":"Answer"}]}});
+        let terminal = json!({"type":"result","session_id":ID,"subtype":"success",
+            "is_error":false,"uuid":"result"});
+        let wire = if kind == "missing_result" {
+            format!("{assistant}\n")
+        } else {
+            format!("{assistant}\n{terminal}\n")
+        };
+        let mut connection = Connection::new(
+            &settings,
+            &events,
+            &store,
+            false,
+            input,
+            Box::new(std::io::Cursor::new(wire.into_bytes())),
+        );
+        connection.native_id = Some(ID.into());
+        connection.model = Some("claude-managed-model".into());
+        connection.ready = true;
+        connection.attested = true;
+        connection.turn = Some(Turn {
+            id: 1,
+            prompt_id: "prompt-1".into(),
+            interrupt: None,
+            interrupt_ack: false,
+            outcome: None,
+        });
+        connection.configured_turn.prompt = Some("prompt-1".into());
+        let release = pending_verification(&mut connection);
+        let (_control, mut controls) = mpsc::channel(1);
+        let mut drive = Box::pin(connection.drive(&mut controls));
+        // Every stdout frame and EOF is already readable. Poll the driver until
+        // it must wait for the verdict, with no scheduler or subprocess timing.
+        tokio::select! {
+            biased;
+            result = &mut drive => panic!("{kind}: exited before writer verdict: {}", result.is_ok()),
+            () = std::future::ready(()) => {},
+        }
+        assert!(
+            received.try_recv().is_err(),
+            "published before writer verdict"
+        );
+        let failure = Failure::new("unsupported_setting", "Writer verification failed.");
+        release
+            .send(if kind == "writer_failure" {
+                Err(failure.clone().into())
+            } else {
+                Ok(())
+            })
+            .unwrap();
+        let result = tokio::time::timeout(CONTROL_TIMEOUT, drive).await.unwrap();
+        if kind == "success" {
+            assert!(
+                matches!(result, Ok(Next::Close)),
+                "{:?}",
+                result.as_ref().err()
+            );
+        } else {
+            assert!(result.is_err(), "{kind}");
+        }
+        let mut attested = false;
+        let mut finished = false;
+        let mut failed = false;
+        while let Ok(event) = received.try_recv() {
+            match event {
+                ProviderEvent::Attested(_, _) => attested = true,
+                ProviderEvent::Finished(1, "completed") => finished = true,
+                ProviderEvent::Failed(error) => {
+                    assert_eq!(error, failure);
+                    failed = true;
+                }
+                ProviderEvent::Event(_, _, _) if kind == "writer_failure" => {
+                    panic!("published after failed verification")
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !attested,
+            "an already attested connection needs no new claim"
+        );
+        assert_eq!(finished, kind == "success");
+        assert_eq!(failed, kind == "writer_failure");
+    }
+}
