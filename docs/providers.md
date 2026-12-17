@@ -696,8 +696,21 @@ are ignored; malformed known facts fail decoding.
 
 Configured one-shot runs (`operation="run", permissions="user_cli"`), native deltas
 and `auto_deny` are enabled for both providers on macOS, Linux and Windows.
-`auto_approve` remains disabled for both providers, and interactive
-policy cells remain disabled. Codex configured `auto_approve` is unavailable on
+Claude configured `auto_approve` is enabled on those OS, qualified with Claude
+Code 2.1.351 and Haiku. It grants one-use `Read`, `Write` and `Edit` for regular
+workspace files using absolute native paths. New files require `Write` and an
+existing workspace directory. Other tools (including Bash, WebFetch, NotebookEdit
+and MCP), outside-workspace paths, nonregular or protected targets, multiply
+linked modification targets, Windows special path forms and unknown request or
+input fields are refused. Interactive policy cells remain disabled.
+
+These checks assume a trusted stable workspace. Static file-type and identity
+exclusions apply independently of concurrency; rechecking identities before the
+CLI reopens a path provides no isolation against concurrent filesystem changes.
+Tools already allowed by the user's setup execute without a card and never
+reach the policy. See the [complete file-tool scope](configured-runs.md#optional-approval-policies).
+
+Codex configured `auto_approve` is unavailable on
 every OS because of missing native patch-locality proof. Omit `approval_policy`
 and handle approvals with `events()` and `reply()`, or use `auto_deny` on a
 qualified worker. Native request capture (X1) and the original shell-frame
@@ -787,7 +800,8 @@ close budget. Native deltas stay off for ordinary configured runs.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Auto-approve remains disabled for both providers. See
+Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
+remains disabled. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
 
 ### Configured preference screening
@@ -799,6 +813,6 @@ These mappings need installed-version live qualification before enabling an OS
 cell. Offline fixtures do not establish native override effectiveness.
 
 Automatic approval scope is evaluated only in Rust using retained native
-evidence. Missing proof leaves requests ineligible, including allowlisted Claude
-file tools until their target and effect scope is qualified. See the
+evidence. Missing proof leaves individual requests ineligible even when their
+provider's policy cell is qualified. See the
 [approval policy contract](session-contract.md#optional-approval-policies).

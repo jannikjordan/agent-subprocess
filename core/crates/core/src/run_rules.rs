@@ -688,31 +688,42 @@ mod policy_disabled_tests {
                 ("linux", "Linux"),
                 ("win32", "Windows"),
             ] {
-                let expected = format!(
-                    "auto_approve is unavailable for configured {label} runs on {os_label}: {reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy=\"auto_deny\" on a qualified worker."
-                );
-                assert_eq!(
-                    super::policy_unavailable(
+                if provider == "codex" {
+                    let expected = format!(
+                        "auto_approve is unavailable for configured {label} runs on {os_label}: {reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy=\"auto_deny\" on a qualified worker."
+                    );
+                    assert_eq!(
+                        super::policy_unavailable(
+                            "run",
+                            provider,
+                            os,
+                            "ask",
+                            "ephemeral",
+                            "auto_approve"
+                        ),
+                        expected
+                    );
+                    if os == crate::platform::current().unwrap().name() {
+                        let failure = crate::session::approval::check_policy(
+                            Some(&serde_json::json!("auto_approve")),
+                            "run",
+                            provider,
+                            "ask",
+                            "ephemeral",
+                        )
+                        .unwrap_err();
+                        assert_eq!(failure.code, "unsupported_setting");
+                        assert_eq!(failure.message, expected);
+                    }
+                } else {
+                    assert!(super::POLICY_EVIDENCE.contains(&(
                         "run",
                         provider,
                         os,
                         "ask",
                         "ephemeral",
                         "auto_approve"
-                    ),
-                    expected
-                );
-                if os == crate::platform::current().unwrap().name() {
-                    let failure = crate::session::approval::check_policy(
-                        Some(&serde_json::json!("auto_approve")),
-                        "run",
-                        provider,
-                        "ask",
-                        "ephemeral",
-                    )
-                    .unwrap_err();
-                    assert_eq!(failure.code, "unsupported_setting");
-                    assert_eq!(failure.message, expected);
+                    )));
                 }
                 assert_eq!(
                     super::policy_unavailable(

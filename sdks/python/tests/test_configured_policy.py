@@ -90,30 +90,34 @@ class ConfiguredPolicyTest(unittest.TestCase):
                          {(p, o, c) for p in ('claude', 'codex') for o in ('darwin', 'linux', 'win32')
                           for c in ('auto_approve', 'auto_deny')})
         for row in rows:
-            enabled = row['policy'] == 'auto_deny'
+            enabled = row['policy'] == 'auto_deny' or row['provider'] == 'claude'
             self.assertEqual((row['status'], row['enabled']), ('PASS', True) if enabled else ('PROVISIONAL', False))
             if row['policy'] == 'auto_approve':
-                self.assertIn('#173' if row['provider'] == 'codex' else '#174', row['receipt'])
+                self.assertIn('#173' if row['provider'] == 'codex' else 'live AA-C', row['receipt'])
         for row in (*data['configured_routes'], *rows):
             row.update(status='PROVISIONAL', enabled=False)
+            if row.get('policy') == 'auto_approve' and row['provider'] == 'claude':
+                row['qualified_reason'] = 'file-tool scope qualification incomplete'
+        disabled = next(row for row in rows if row['provider'] == 'codex' and row['policy'] == 'auto_approve')
+        manual = next(row for row in data['configured_routes'] if row['provider'] == 'codex' and row['os'] == disabled['os'])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'evidence.json'
             with patch.object(generator, 'RUN_EVIDENCE', path):
                 path.write_text(json.dumps(data))
                 self.assertFalse(generator.policy_evidence())
-                rows[0]['enabled'] = True
-                rows[0].pop('qualified_reason')
+                disabled['enabled'] = True
+                disabled.pop('qualified_reason')
                 path.write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
                     generator.policy_evidence()
-                rows[0]['status'] = 'PASS'
+                disabled['status'] = 'PASS'
                 path.write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
                     generator.policy_evidence()
-                data['configured_routes'][0].update(enabled=True, status='PASS')
+                manual.update(enabled=True, status='PASS')
                 path.write_text(json.dumps(data))
-                self.assertEqual(generator.policy_evidence(), (('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_approve'),))
-                rows.append(dict(rows[0]))
+                self.assertEqual(generator.policy_evidence(), (('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_approve'),))
+                rows.append(dict(disabled))
                 path.write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
                     generator.policy_evidence()
