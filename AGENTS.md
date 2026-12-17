@@ -61,6 +61,11 @@ and reviews.
    Verify relevant failure cases alongside the success path. Report any
    unrun live checks and keep credentials and transcripts out of Git.
    Use only Haiku for live Claude Code tests. Select it explicitly.
+   Never pin Codex or Claude Code CLI versions: no exact versions, build
+   lists or upper bounds. The CLIs release several times a day. Gate a
+   feature on a minimum version at most, and protect newer versions with
+   runtime checks of the actual behavior that fail closed. Plans or reviews
+   that ask for pinning are overruled by this rule.
 3. Get independent diff review before integration. Use at most three
    review rounds per plan or diff. The first round is a full sweep that
    reports every finding at once. Later rounds verify the fixes and report
