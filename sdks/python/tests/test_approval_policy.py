@@ -31,6 +31,26 @@ def card(kind="command", **overrides):
 
 
 class PolicyTest(unittest.TestCase):
+    def test_disabled_run_messages_match_discovery_and_typed_errors_per_cell(self):
+        from agent_subprocess import ProviderInfo
+        for provider, label, reason in (("codex", "Codex", "missing native patch-locality proof"),
+                                        ("claude", "Claude", "file-tool scope qualification incomplete")):
+            for os_name, os_label in (("darwin", "macOS"), ("linux", "Linux"), ("win32", "Windows")):
+                expected = (f"auto_approve is unavailable for configured {label} runs on {os_label}: {reason}. "
+                            'Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.')
+                with self.subTest(provider=provider, os=os_name), patch.object(_run_rules, "host_os", return_value=os_name):
+                    self.assertEqual(policy.check("auto_approve", operation="run", provider=provider,
+                        mode="ask", retention="ephemeral"), ("unsupported_setting", expected))
+                    request = RunRequest(provider, ".", Prompt.text("test"), permissions="user_cli",
+                                         workspace_trusted=True, approval_policy="auto_approve")
+                    with self.assertRaises(RunSettingError) as caught:
+                        _run_rules.preflight(request)
+                    self.assertEqual((caught.exception.code, caught.exception.message), ("unsupported_setting", expected))
+                    status = next(s for s in ProviderInfo(provider).feature_status(operation="run", permissions="user_cli")
+                                  if s.name == "auto_approve")
+                    self.assertFalse(status.available)
+                    self.assertEqual((status.code, status.message), ("unsupported_setting", expected))
+
     def test_core_choices_are_the_only_action_authority(self):
         for kind, positive in (("command", "accept"), ("file_change", "accept"), ("tool", "allow")):
             data = card(kind)

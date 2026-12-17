@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Report the provider and OS qualification reason for disabled configured
+  `auto_approve` cells consistently in discovery, Rust and Python errors.
 - Retain disabled Codex configured `auto_approve` on every OS because of missing
   native patch-locality proof. Add schema-derived refusal tests and document
   manual approvals or `auto_deny` as alternatives. Native capture and the

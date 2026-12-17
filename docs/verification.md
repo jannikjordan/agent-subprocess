@@ -543,8 +543,9 @@ also **not established**.
 
 Omit `approval_policy` and handle approvals through `events()` and `reply()`, or
 use `auto_deny` on a qualified worker. No switch or CLI version is established
-as enabling this cell. The shared generic policy-unavailable message remains
-unchanged.
+as enabling this cell. Discovery and errors report the cell's qualification
+reason, "missing native patch-locality proof", in the shared disabled-cell
+wording.
 
 ### Private Codex configured adapter checks
 

@@ -16,6 +16,8 @@
     "modes": ["ask", "accept_edits", "plan"],
     "invalid": "Invalid approval_policy. Expected auto_approve or auto_deny.",
     "elevated": "Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.",
+    "qualified_reasons": {"codex": ["missing native patch-locality proof"], "claude": ["file-tool scope qualification incomplete"]},
+    "unavailable_configured": "auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy=\"auto_deny\" on a qualified worker.",
     "unavailable": "Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply()."
   },
   "x-run-mode-rules": {

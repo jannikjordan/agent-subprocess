@@ -54,7 +54,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
                                 self.assertIn('answer_deltas=True', error.exception.message)
                                 self.assertIn('unverified', error.exception.message)
                             else:
-                                message = (_protocol_tables.APPROVAL_POLICY['unavailable'] if 'approval_policy' in settings else _run_rules.CONFIGURED_UNAVAILABLE)
+                                message = (_protocol_tables.POLICY_DISABLED[('run', provider, system, 'ask', 'ephemeral', settings['approval_policy'])] if 'approval_policy' in settings else _run_rules.CONFIGURED_UNAVAILABLE)
                                 self.assertEqual(error.exception.message, message)
 
     def test_consent_precedes_evidence_and_excluded_settings(self):

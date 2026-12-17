@@ -217,8 +217,10 @@ and codex-cli 0.178.0 on 2026-12-16. `protocol/run-evidence.json` is the qualifi
 For Codex, omit `approval_policy` and handle approvals with `events()` and
 `reply()`, or select `approval_policy="auto_deny"` on a qualified worker. No
 switch or CLI version is established as enabling automatic approval. Discovery
-and preflight currently return the shared generic policy-unavailable message;
-the reason above describes the missing qualification, not an enabled route.
+and preflight report the cell's qualification reason ("missing native
+patch-locality proof") in the shared disabled-cell wording of the
+[session contract](session-contract.md); it describes the missing
+qualification, not an enabled route.
 See [the refusal evidence and remaining gaps](verification.md#codex-auto-approve-disabled-outcome).
 
 The core owns automatic action eligibility and retains native evidence through
