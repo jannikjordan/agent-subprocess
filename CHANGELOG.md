@@ -6,6 +6,11 @@
 
 - Enforce the wire decimal range on every Python decimal backend, so builds
   using the pure Python backend reject out-of-range core numbers too.
+- Centralize automatic approval eligibility in Rust with retained native scope
+  evidence and explicit missing proofs. Python selects core-qualified one-use
+  choices without inspecting commands, tools or paths. Automatic approval stays
+  disabled for both providers pending scope qualification.
+
 - Use the caller's deadline for required CLI version qualification instead of
   the optional five-second inventory cap. Preserve timeout, cancellation and
   launch errors, share successful version replies, and keep failed optional

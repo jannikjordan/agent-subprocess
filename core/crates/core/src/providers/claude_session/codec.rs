@@ -132,6 +132,7 @@ impl Approval {
         tool: &str,
     ) -> Result<Self> {
         let item = id(&data["tool_use_id"])?.to_owned();
+        let native = (!over_preview_cap(data)).then(|| data.clone());
         let input = data["input"].take();
         let truncated = over_preview_cap(&input);
         let (kind, decisions) = if tool == "AskUserQuestion" {
@@ -148,6 +149,7 @@ impl Approval {
             action(kind, tool, &input)
         };
         let mut request = Request {
+            evidence: None,
             key: Key {
                 generation,
                 turn,
@@ -161,6 +163,14 @@ impl Approval {
             }),
             credit: None,
         };
+        request.evidence = native.map(|native| {
+            crate::session::approval::Evidence::decode(
+                "claude",
+                &request.key,
+                native,
+                &request.preview,
+            )
+        });
         request.normalize()?;
         let input = (kind != "plan_exit" && request.preview["preview_complete"] == true)
             .then(|| Arc::new(input));

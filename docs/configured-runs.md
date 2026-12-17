@@ -211,6 +211,11 @@ and codex-cli 0.178.0 on 2026-12-16. `protocol/run-evidence.json` is the qualifi
   during qualification, so the promised network refusal was not established.
   [Issue #174](https://github.com/jannikjordan/agent-subprocess/issues/174).
 
+The core owns automatic action eligibility and retains native evidence through
+submission. Missing execution or file-effect proof removes positive choices.
+The Python dispatcher selects only core-qualified one-use choices or an offered
+refusal. This shared contract enables no auto-approve cells.
+
 Setting a policy does not bypass workspace consent, the ephemeral-only route,
 or refusals for schemas, reports and unqualified delta routes.
 

@@ -5,7 +5,7 @@ import dataclasses
 import json
 import pickle
 import tempfile
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -31,31 +31,22 @@ def card(kind="command", **overrides):
 
 
 class PolicyTest(unittest.TestCase):
-    def test_complete_single_actions_and_closed_scope(self):
+    def test_core_choices_are_the_only_action_authority(self):
         for kind, positive in (("command", "accept"), ("file_change", "accept"), ("tool", "allow")):
             data = card(kind)
             self.assertEqual(policy.decision("auto_approve", data), positive)
             self.assertEqual(policy.decision("auto_deny", data), data["decisions"][-1])
-            for field, value in (("network", {}), ("permissions", {}), ("rule", {}), ("grant_root", str(Path(tempfile.gettempdir()).resolve())), ("unknown", True)):
-                changed = {**data, "action": {**data["action"], field: value}}
-                self.assertEqual(policy.decision("auto_approve", changed), data["decisions"][-1])
-            for changed in ({**data, "preview_complete": False}, {**data, "truncated": True},
-                            {**data, "decisions": [positive]}):
-                self.assertNotEqual(policy.decision("auto_approve", changed), positive)
-        self.assertIsNone(policy.eligible(card(action={"command": "x", "cwd": "relative"})))
-        self.assertIsNone(policy.eligible(card("file_change", action={"changes": [{}]})))
+            # Python does not reinterpret an action the core already qualified.
+            changed = {**data, "action": {"opaque": True}}
+            self.assertEqual(policy.decision("auto_approve", changed), positive)
+            changed = {**data, "decisions": [data["decisions"][-1]]}
+            self.assertEqual(policy.decision("auto_approve", changed), data["decisions"][-1])
+            self.assertIsNone(policy.eligible({**data, "decisions": [positive]}))
+        for choices in (["allow_for_session", "deny"], ["accept_for_session", "decline"],
+                        ["answer", "deny"], ["grant", "deny"], ["allow", "accept", "deny"]):
+            self.assertIsNone(policy.eligible(card(decisions=choices)))
         self.assertEqual(policy.decision("auto_deny", card(decisions=["cancel"])), "cancel")
         self.assertIsNone(policy.decision("auto_deny", card(decisions=["accept"])))
-
-    def test_windows_command_paths_require_a_drive_or_unc_root(self):
-        with patch.object(policy, "Path", PureWindowsPath):
-            for cwd, absolute in ((r"C:\Temp", True), (r"\\server\share\Temp", True),
-                                  (r"C:Temp", False), (r"\Temp", False),
-                                  ("/tmp", False), ("relative", False)):
-                with self.subTest(cwd=cwd):
-                    data = card(action={"command": "echo test", "cwd": cwd})
-                    self.assertEqual(policy.decision("auto_approve", data), "accept" if absolute else "decline")
-                    self.assertEqual(policy.decision("auto_deny", data), "decline")
 
     def test_disabled_cells_and_invalid_policy_before_transport(self):
         for provider in ("codex", "claude"):
