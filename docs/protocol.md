@@ -1107,8 +1107,9 @@ with one engine. Its required `script` consumes stdin frames in wire order:
 with `exact`), and fails the run on anything else except frames a `defer`
 pattern names, which stay queued for later steps (Claude queues a user frame
 sent during a turn). `capture` keeps values by JSON pointer, `send` writes a
-frame, `expect_eof` waits for stdin to close, and `stop_reading` stops
-reading so the writer's pipe fills. Frames may use `$var`, `$concat` and
+frame, `expect_eof` waits for stdin to close, `stop_reading` stops
+reading so the writer's pipe fills, and `spawn` starts a grandchild that
+shares the output pipes, as in run steps. Frames may use `$var`, `$concat` and
 `$template`, the frame shapes recorded from Claude Code 2.1.340 and
 codex-cli 0.175.0 in `core/crates/fake-cli/src/templates.json`, adjusted by
 a JSON merge patch. After the script the fake waits `eof_timeout_ms` for
@@ -1478,8 +1479,14 @@ omit an unset policy and require this bit before sending an explicit policy in
 either operation. A missing bit gives `core_error` without a request write.
 The bit grants no route eligibility. Qualified policy evidence is keyed by
 operation, provider, OS, mode, retention and policy value in
-`protocol/run-evidence.json`; no policy cells are currently enabled.
+`protocol/run-evidence.json`; configured `auto_deny` is enabled for both providers
+on macOS, Linux and Windows. All auto-approve and interactive
+policy cells remain disabled. See [policy qualification](configured-runs.md#optional-approval-policies).
 
+Configured one-turn runs for Claude and Codex implement the public wire and manual
+approval API on macOS, Linux and Windows, including native deltas and auto-deny.
+Auto-approve remains disabled for both providers. See
+[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
 
 ## Negotiated interactive event credit
 
@@ -1562,3 +1569,16 @@ Explicit close or cancellation switches to counted draining even during that
 wait, merging discard accounting into one local `events_discarded` notice.
 Protected core frames and close grace remain unchanged. Malformed transport
 and unexpected stdout EOF retain the existing failure and cleanup behavior.
+
+Configured `run` requests also select `interactive_event_credit` with the same
+optional `event_window`. Credits identify the run through `session_ref=run_id`.
+The bounded control reader accepts credit grants independently of approval replies;
+other interactive commands remain invalid for a one-turn run. Approval events use
+the shared event window and receipts use the independent command reserve.
+Ordinary run events retain their existing lossy 128-event SDK allowance.
+
+Configured runs seal commands with the same `commands_done` barrier before draining
+remaining events. A successful run uses `closed` in this control barrier and
+`succeeded` in its final run result; the SDK validates their equivalent outcomes.
+Failed run barriers carry the final error code. Older cores without the advertised
+credit capability keep the legacy configured control path.

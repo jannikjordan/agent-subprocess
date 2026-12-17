@@ -78,7 +78,9 @@ def cases(os_name, eligible=_run_rules.verified):
                            f'with {retained} on {os_label} in this build.')
         for name in names:
             if provider == 'codex' and name == 'answer_deltas':
-                reasons.append(CODEX_D)
+                configured = _run_rules.RunMode(provider, os_name, 'user_cli', 'ephemeral', (name,))
+                qualified = all(eligible(feature, configured) for feature in ('run_user_cli', name))
+                reasons.append(CODEX_D.split('. ', 1)[1] if qualified else CODEX_D)
                 continue
             reasons.append(expected_alternative(name, provider, os_name,
                                                 {'output_schema': S, 'reports': T, 'answer_deltas': D}[name],
@@ -89,6 +91,20 @@ def cases(os_name, eligible=_run_rules.verified):
 class RefusalTest(unittest.IsolatedAsyncioTestCase):
     assert_entry_failure = _preflight_tests.EntryTest.assert_entry_failure
     wire = _preflight_tests.WireTest.wire
+
+    async def test_process_conformance_delta_remedy_matches_all_worker_oses(self):
+        path = Path(__file__).resolve().parents[3] / 'protocol/conformance/cases/errors/codex_answer_deltas.json'
+        case = json.loads(path.read_text())
+        self.assertNotIn('tags', case)
+        wire = case['request']
+        request = RunRequest(wire['provider'], '.', Prompt.text(wire['prompt']['text']),
+                             answer_deltas=wire['answer_deltas'])
+        for host in ('darwin', 'linux', 'win32'):
+            with self.subTest(host=host), patch.object(_run_rules, 'host_os', return_value=host):
+                with self.assertRaises(RunSettingError) as caught:
+                    _run_rules.preflight(request)
+                self.assertEqual({'code': caught.exception.code, 'message': caught.exception.message},
+                                 case['expect']['result']['error'])
 
     async def test_every_clean_d_selection_and_overlap_on_three_entry_paths(self):
         for os_name in ('darwin', 'linux', 'win32'):
@@ -146,7 +162,7 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         base = RunRequest('codex', '.', Prompt.text('Synthetic.'), answer_deltas=True)
         for fields, message in (
             ({'deadline_seconds': False}, 'The deadline must be a finite number of seconds above zero.'),
-            ({'permissions': None}, 'Invalid permissions. Expected prompt_only or workspace_read.'),
+            ({'permissions': None}, 'Invalid permissions. Expected prompt_only, workspace_read or user_cli.'),
             ({'session': None}, 'Invalid session. Expected ephemeral or persistent.'),
             ({'resume_session_id': False}, 'Invalid resume_session_id. Expected a lowercase UUID.'),
             ({'answer_deltas': 1}, 'Invalid answer_deltas. Expected a boolean.'),

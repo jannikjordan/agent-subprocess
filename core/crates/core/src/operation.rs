@@ -134,6 +134,9 @@ async fn select_installation<'a>(
         let argv = command(&[binary.into_os_string()], &executable[1..]);
         let mut installation = candidate(argv);
         installation.check(launches).await?;
+        if crate::session::one_turn::active() {
+            configured_version(provider, &installation).await?;
+        }
         return Ok(installation);
     }
     let mut first_incompatible = None;
@@ -165,6 +168,15 @@ async fn select_installation<'a>(
             }
             Err(error) => return Err(error),
         }
+        if installation.compatible() && crate::session::one_turn::active() {
+            match configured_version(provider, &installation).await {
+                Ok(()) => {}
+                Err(Error::Fail(failure)) if failure.code == "unsupported_setting" => {
+                    installation.problem = Some(failure.message)
+                }
+                Err(error) => return Err(error),
+            }
+        }
         if installation.compatible() {
             return Ok(installation);
         }
@@ -184,6 +196,19 @@ fn without_compatible<T>(incompatible: Option<T>, error: Option<std::io::Error>)
         )
         .into()),
     }
+}
+
+/// A configured route has its own floor, independent of chat support.
+async fn configured_version(provider: Provider, installation: &Installation<'_>) -> Result<()> {
+    installation
+        .require_version(
+            match provider {
+                Provider::Claude => crate::compat::CLAUDE_CONFIGURED_MINIMUM,
+                Provider::Codex => crate::compat::CODEX_CONFIGURED_MINIMUM,
+            },
+            "user configuration (permissions=\"user_cli\")",
+        )
+        .await
 }
 
 /// The private directory the probes of `provider` run in. Codex settings
@@ -232,6 +257,46 @@ fn run_mode_refusal(
             .name(),
         features,
     };
+    run_feature_refusal(mode, provider, platform, executable)
+}
+
+/// Refuse configured feature selections before decoding their payloads.
+pub(crate) fn configured_feature_refusal(request: &RunFrame) -> Option<Failure> {
+    let features: Vec<_> = [
+        (request.output_schema.is_some(), "output_schema"),
+        (request.reports.is_some(), "reports"),
+        (request.answer_deltas, "answer_deltas"),
+    ]
+    .into_iter()
+    .filter_map(|(present, name)| present.then_some(name))
+    .collect();
+    let platform = check_platform().ok()?;
+    run_feature_refusal(
+        crate::run_rules::RunMode {
+            provider: request.provider.name(),
+            os: platform.name(),
+            permissions: "user_cli",
+            retention: if request.resume_session_id.is_some() {
+                "resume"
+            } else if request.persistent {
+                "persistent"
+            } else {
+                "ephemeral"
+            },
+            features: &features,
+        },
+        request.provider,
+        platform,
+        request.executable.as_deref(),
+    )
+}
+
+fn run_feature_refusal(
+    mode: crate::run_rules::RunMode<'_>,
+    provider: Provider,
+    platform: Platform,
+    executable: Option<&[String]>,
+) -> Option<Failure> {
     crate::run_rules::refusal(mode, &|feature, target| {
         let opt_in = RunOptIn::ALL
             .into_iter()
@@ -240,6 +305,11 @@ fn run_mode_refusal(
         let permission = match target.permissions {
             "prompt_only" => Permission::PromptOnly,
             "workspace_read" => Permission::WorkspaceRead,
+            "user_cli" => {
+                return feature == "answer_deltas"
+                    && target.retention == "ephemeral"
+                    && evidence::configured_deltas(provider, platform);
+            }
             _ => unreachable!("generated permissions"),
         };
         let session = match target.retention {
@@ -617,7 +687,10 @@ async fn execute(
     check_executable(request.executable.as_deref())?;
     let selection = match &opt_in {
         Some((selection, _)) => *selection,
-        None => select_run(&settings, false)?,
+        None => match crate::providers::RunLaunch::select(request, false)? {
+            crate::providers::RunLaunch::Restricted(permission, session) => (permission, session),
+            crate::providers::RunLaunch::Configured => return Err(Failure::invalid_frame().into()),
+        },
     };
     let (_, session) = selection;
     let mut run = run_launch(&settings, &cwd, selection)?;
@@ -1065,6 +1138,29 @@ async fn probe_provider(
                         }
                     }
                 }
+                let configured = if evidence::configured(provider, platform) {
+                    let launch = match provider {
+                        Provider::Claude => claude_session::configured_requirements(),
+                        Provider::Codex => codex_app_server::configured_launch(),
+                    };
+                    match installation.missing(&[&launch]).await? {
+                        Some(problem) => Some(problem),
+                        None => match configured_version(provider, &installation).await {
+                            Ok(()) => None,
+                            Err(Error::Fail(failure)) if failure.code == "unsupported_setting" => {
+                                Some(failure.message)
+                            }
+                            Err(error) => return Err(error),
+                        },
+                    }
+                } else {
+                    Some(evidence::CONFIGURED_UNAVAILABLE.to_owned())
+                };
+                if evidence::configured_deltas(provider, platform) {
+                    route_checks
+                        .insert("user_cli/ephemeral/answer_deltas".into(), json!(configured));
+                }
+                route_checks.insert("user_cli/ephemeral".into(), json!(configured));
                 Ok(json!({"route_checks": route_checks}))
             }
             .await;
@@ -1595,6 +1691,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_configured_discovery_uses_the_provider_floor_and_flags() {
+        crate::process::start_test_spawner();
+        for provider in [Provider::Claude, Provider::Codex] {
+            let platform = platform::current().unwrap();
+            let root = platform::TemporaryDirectory::for_test();
+            let (_handle, stop) = crate::process::stop_channel();
+            let (old, floor, newer, missing) = match provider {
+                Provider::Claude => (
+                    "2.1.347 (Claude Code)",
+                    "2.1.348 (Claude Code)",
+                    "2.1.349 (Claude Code)",
+                    "--permission-prompts",
+                ),
+                Provider::Codex => (
+                    "codex-cli 0.177.9",
+                    "codex-cli 0.178.0",
+                    "codex-cli 0.178.1",
+                    "--strict-config",
+                ),
+            };
+            let launch = match provider {
+                Provider::Claude => claude_session::configured_requirements(),
+                Provider::Codex => codex_app_server::configured_launch(),
+            };
+            for (index, (b_version, omitted, success)) in [
+                (floor, false, true),
+                (newer, false, true),
+                ("unknown", false, false),
+                (floor, true, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let a = inventory_candidate(root.path(), &format!("a{index}"), old, &[]);
+                let missing_flags = [missing];
+                let b = inventory_candidate(
+                    root.path(),
+                    &format!("b{index}"),
+                    b_version,
+                    if omitted { &missing_flags } else { &[] },
+                );
+                // The fake CLI chooses the native vocabulary from its executable name.
+                let rename = |path: PathBuf| {
+                    if provider == Provider::Claude {
+                        return path;
+                    }
+                    let target = path.with_file_name("codex.exe");
+                    std::fs::rename(&path, &target).unwrap();
+                    std::fs::rename(
+                        path.with_file_name("claude.exe.scenario.json"),
+                        target.with_file_name("codex.exe.scenario.json"),
+                    )
+                    .unwrap();
+                    target
+                };
+                let a = rename(a);
+                let b = rename(b);
+                if index == 0 {
+                    TEST_DISCOVERY_CANDIDATES.scope(vec![a.clone(), b.clone()], evidence::TEST_CONFIGURED_ROUTES.scope(vec![(provider, platform)], async {
+                        let info = provider_info(provider, None, false, &stop, Instant::now()+Duration::from_secs(15)).await;
+                        assert_eq!(info.executable.as_deref(), a.to_str());
+                        assert_eq!(info.version.as_deref(), Some(old));
+                        let facts = info.to_json();
+                        assert_eq!(facts["feature_checks"]["run"]["source"], "base");
+                        assert!(facts["feature_checks"]["run"]["route_checks"]["user_cli/ephemeral"].is_string(), "base candidate cannot borrow B's configured floor: {facts}");
+                    })).await;
+                }
+                for candidates in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+                    TEST_DISCOVERY_CANDIDATES.scope(candidates, crate::session::one_turn::selection_scope(provider, async {
+                        let selected = find_installation(provider, platform, None, &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await.unwrap();
+                        assert_eq!(selected.compatible(), success, "{}", selected.problem.unwrap_or_default());
+                        if success { assert_eq!(Path::new(&selected.argv[0]), b); }
+                        let explicit = [a.to_str().unwrap().to_owned()];
+                        let rejected = find_installation(provider, platform, Some(&explicit), &[&launch], root.path(), &stop, Instant::now()+Duration::from_secs(15)).await;
+                        assert!(matches!(rejected, Err(Error::Fail(failure)) if failure.code == "unsupported_setting"));
+                    })).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn private_configured_selection_uses_its_own_floor_and_help() {
         // Future configured routes remain private synthetic selectors. They do
         // not activate worker evidence, inference or any public feature name.
@@ -1691,7 +1869,16 @@ mod tests {
                             retention: route.retention.name(),
                             features: &features,
                         },
-                        &|_, _| true,
+                        &|feature, mode| {
+                            mode.permissions != "user_cli"
+                                || crate::run_rules::EVIDENCE.contains(&(
+                                    feature,
+                                    mode.provider,
+                                    mode.os,
+                                    mode.permissions,
+                                    mode.retention,
+                                ))
+                        },
                     );
                     let refusal = |executable| {
                         run_mode_refusal(&features, provider, platform, selection, executable)
@@ -1872,6 +2059,10 @@ mod schema_tests {
         });
         std::fs::write(&scenario_path, scenario.to_string()).unwrap();
         let request = RunFrame {
+            event_window: None,
+            workspace_trusted: false,
+            approval_timeout_seconds: None,
+            approval_policy: None,
             run_id: "schema-wire".to_owned(),
             provider,
             cwd: cwd.to_str().unwrap().to_owned(),

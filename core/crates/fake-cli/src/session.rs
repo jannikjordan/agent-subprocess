@@ -277,6 +277,13 @@ impl Session<'_> {
             self.wait_for_eof(timeout(step)?)?;
         } else if step.contains_key("close_stdout") {
             stdio::close(&[Stream::Stdout]).map_err(|error| format!("close_stdout: {error}"))?;
+        } else if let Some(spawn) = step.get("spawn") {
+            // A helper that keeps the output pipes open after the session exits.
+            let steps = spawn
+                .get("steps")
+                .cloned()
+                .unwrap_or(Value::Array(Vec::new()));
+            crate::steps::spawn_grandchild(self.base, &steps)?;
         } else if step.contains_key("stop_reading") {
             self.stop_reading.store(true, Ordering::SeqCst);
             self.observer.record(json!({ "stopped_reading": true }))?;

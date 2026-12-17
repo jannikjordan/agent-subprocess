@@ -363,6 +363,12 @@ Without the variable, the test tries `/tmp` and skips if it is not OverlayFS.
 
 ## Answer deltas
 
+Configured Claude and Codex native deltas are implemented through the shared
+one-turn driver. Their macOS, Linux and Windows rows are live-qualified and enabled.
+They require separate timing and gate C qualification in addition to the ordinary
+configured route. No new permission mode or isolation claim is introduced.
+See [configured runs](configured-runs.md#native-delta-qualification).
+
 On December 16, 2026, explicit `answer_deltas=True` passed for Claude
 Code with `haiku` on Apple Silicon macOS (Claude Code 2.1.347) for
 `prompt_only` and `workspace_read`, each with a fresh ephemeral run, a
@@ -678,13 +684,101 @@ its refusal names the detected stable version or says it could not be verified.
 Older cores keep ordinary inventory and static checks. Unknown optional facts
 are ignored; malformed known facts fail decoding.
 
-Configured one-shot runs (`operation="run", permissions="user_cli"`) and
-`auto_approve` / `auto_deny` policies remain unavailable. No configured run,
-policy qualification is implied by these inventory names. The `approval_policy`
-hello bit declares policy vocabulary only. Policy fields exist on both Python
-requests, but every policy cell is currently unqualified and refused before launch.
+Configured one-shot runs (`operation="run", permissions="user_cli"`), native deltas
+and `auto_deny` are enabled for both providers on macOS, Linux and Windows.
+`auto_approve` remains disabled for both providers, and interactive
+policy cells remain disabled. See [policy qualification and reasons](configured-runs.md#optional-approval-policies).
+The `approval_policy` hello bit declares vocabulary only.
 A cell needs its own operation, provider, OS, mode, retention and policy receipt;
 chat evidence cannot qualify a run. Run policies also need a configured manual route.
 
 The private [ordinary-source screening fixtures](configuration-screening.md)
 cover Claude settings. They do not qualify or enable configured runs.
+
+The configured one-turn lifecycle is enabled on qualified routes and also exercised through typed Rust test fixtures.
+It reuses the session driver for approvals, interruption and drain, screens
+Claude and Codex settings before adapter preparation, and checks configuration
+stability until cleanup completes. No provider, feature bit or evidence cell is
+enabled by these fixtures. Public activation and qualification remain separate
+for each provider.
+
+### Private Claude configured adapter
+
+Configured one-shot runs are enabled on macOS, Linux and Windows. The private adapter tests
+use auth status for subscription and first-party account checks, followed by a
+correlated initialize response before sending the prompt. Claude emits
+`system/init` after the first user frame. The core withholds answer deltas,
+snapshots, tool cards and results until init and writer verification pass.
+A mismatch interrupts the native turn and fails before publishing its answers.
+The existing control deadline bounds this wait; early init remains supported.
+The init must report the expected model, workspace, manual mode, session ID,
+tool and MCP arrays, and `apiKeySource="none"`. Missing or contradictory startup
+data refuses the run. The same checks apply to later init and mode reports.
+
+The file-managed model guard reads `model` from the system
+`managed-settings.json`, then visible `*.json` fragments in
+`managed-settings.d` in alphabetical order. A later model replaces an earlier
+one. A matching or omitted caller selection leaves `--model` absent; a different
+caller selection refuses before any CLI launch. A bare lowercase caller alias
+can match a canonical managed ID from the same model family. Init attestation
+uses that same family matcher; full requested IDs must match exactly. Other managed keys, including model environment variables, model
+lists and overrides, are left to Claude and can cause an effective-model
+mismatch refusal. [Managed file locations and fragments](https://code.claude.com/docs/en/managed-settings)
+
+This guard does not read server-managed settings, macOS MDM preferences or
+Windows registry policy. A caller `--model` can override model choices from
+those sources. The guard therefore does not promise authority preservation for
+those sources. Windows uses the Program Files known folder, never the legacy
+ProgramData path. File and fragment membership changes stop the operation;
+these checks are observations, not an atomic filesystem snapshot.
+
+Account-authorized credits and overage can be consumed during a turn. Native
+quota failures are reported without a library retry, prompt replay, account
+switch or billing action. Cancellation cannot undo already authorized charges.
+These private tests qualify no public evidence cell and make no live account,
+retention, platform or native-delta claim.
+
+### Private Codex configured adapter
+
+The Codex configured adapter is reachable only through these fixtures. It requires
+Codex CLI 0.178.0 or newer and launches `app-server --listen stdio://
+--strict-config` with the stage-A qualified `-c` pins (routing, telemetry, remote
+control, model discovery, fast modes and both permission-request features off),
+without `--profile`. Screening is rechecked immediately before the App Server
+starts. On one connection it requires the experimental API, a subscription
+account from `account/read`, requirements that leave approval scopes visible,
+existing native trust (read before and after the thread opens) and the shared
+store and SQLite containment. The guarded `thread/start` omits cwd and asks for
+an ephemeral read-only thread with on-request user review and a cleared service
+tier. The reply must report the canonical cwd and roots, exactly `readOnly` with
+`networkAccess=false`, no permission profile, provider `openai`, no service tier,
+the requested model and effort, well-formed instruction sources, an ephemeral
+thread with a null path and one local environment. Any failure ends the run
+before the prompt. An `account/updated` report other than the proven mode and
+plan, or a completed login, fails the run like settings drift: pending approvals
+are denied and an active turn is interrupted. The single turn forwards only
+command and file approvals with turn-only choices; questions, permission
+requests, elicitations and unknown requests are refused natively. The answer is
+the one final assistant item of the acknowledged turn under the same rule as
+exec, published once after a successful `turn/completed`. The ended turn keeps
+that authority until stdout ends: another outcome or a changed or new assistant
+item fails the run, and a request after stdin closed fails it too. Account and
+settings reports keep their checks after stdin closes. Stdout must end within
+the one close deadline that also bounds the exit and settlement check. A failed turn
+is classified from `codexErrorInfo`, a final `error` notification (retried ones
+are ignored) or its message, so limits report `quota_exceeded` without provider
+text. The run also needs a zero exit and settled descendants within the one-turn
+close budget. Native deltas stay off for ordinary configured runs.
+
+Configured one-turn runs for Claude and Codex implement the public wire and manual
+approval API on macOS, Linux and Windows, including native deltas and auto-deny.
+Auto-approve remains disabled for both providers. See
+[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
+
+### Configured preference screening
+
+The [configuration screening contract](configuration-screening.md#ordinary-preferences-and-validation)
+records Darwin system paths, Claude structural validation, effort-cap refusals,
+run-time team/model-switch overrides and Codex native tier preferences.
+These mappings need installed-version live qualification before enabling an OS
+cell. Offline fixtures do not establish native override effectiveness.

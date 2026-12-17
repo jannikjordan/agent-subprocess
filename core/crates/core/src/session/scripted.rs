@@ -28,6 +28,10 @@ pub(super) struct Script {
     mark_cleanup: bool,
     replies: Vec<Value>,
     interrupted: bool,
+    #[cfg(test)]
+    one_turn_child: Option<super::one_turn::Child>,
+    #[cfg(test)]
+    native: super::one_turn::Native,
 }
 
 #[derive(Default)]
@@ -149,6 +153,10 @@ pub(super) fn load(path: &Path) -> Result<Script> {
         mark_cleanup: script.get("mark_cleanup").and_then(Value::as_bool) == Some(true),
         replies: Vec::new(),
         interrupted: false,
+        #[cfg(test)]
+        one_turn_child: None,
+        #[cfg(test)]
+        native: super::one_turn::Native::new(),
     })
 }
 
@@ -163,6 +171,10 @@ impl Adapter for Script {
         events: ProviderEvents,
         _startup: Instant,
     ) -> Transport {
+        #[cfg(test)]
+        {
+            self.one_turn_child = super::one_turn::child_spec(request);
+        }
         self.report = json!({
             "native_session_id": request.resume, "state": "attested", "approval_mode": request.mode,
             "model": request.selection.model, "cwd": request.cwd, "title": request.title,
@@ -220,7 +232,12 @@ impl Adapter for Script {
                 let _ = task.await;
             }
         });
-        let cleanup = (self.mark_cleanup || process_cleanup.is_some()).then(|| {
+        #[cfg(test)]
+        let native = self.one_turn_child.as_ref().map(|_| self.native.clone());
+        let needs_cleanup = self.mark_cleanup || process_cleanup.is_some();
+        #[cfg(test)]
+        let needs_cleanup = needs_cleanup || native.is_some();
+        let cleanup = needs_cleanup.then(|| {
             let marker = self.mark_cleanup.then(|| self.path("cleanup-started"));
             async move {
                 // Release the wire reader after drain, before waiting for the
@@ -230,6 +247,10 @@ impl Adapter for Script {
                 });
                 if let Some(cleanup) = process_cleanup {
                     cleanup.await;
+                }
+                #[cfg(test)]
+                if let Some(native) = native {
+                    return marked.and(native.finish().await);
                 }
                 marked
             }
@@ -267,6 +288,10 @@ impl Script {
         while let Some(control) = controls.recv().await {
             match control {
                 Control::Send { turn, text } => {
+                    #[cfg(test)]
+                    if let Some(child) = self.one_turn_child.take() {
+                        self.native.start(child, text.clone(), events);
+                    }
                     drop(text);
                     self.turns_started += 1;
                     self.record()?;
@@ -492,6 +517,12 @@ impl Script {
                     sleep(Duration::from_millis(data.as_u64().ok_or_else(bad_script)?)).await;
                     continue;
                 }
+                #[cfg(test)]
+                "await_file" => {
+                    super::one_turn::wait_file(&self.path(data.as_str().ok_or_else(bad_script)?)?)
+                        .await?;
+                    continue;
+                }
                 "touch" => {
                     let path = self.path(data.as_str().ok_or_else(bad_script)?)?;
                     hooks::touch(&path).map_err(|_| bad_script())?;
@@ -543,6 +574,10 @@ impl Script {
     }
 
     fn record(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.interrupted {
+            self.native.interrupt();
+        }
         fs::write(self.path("adapter-observed.json")?, json!({
             "turns": self.turns_started, "replies": self.replies, "interrupted": self.interrupted,
         }).to_string()).map_err(|_| bad_script())

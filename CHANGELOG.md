@@ -2,15 +2,70 @@
 
 ## Unreleased
 
+### Fixed
+
+- Screen Codex's Darwin system configuration through the fixed OS path while
+  retaining user-path symlink refusals. Accept ordinary model, effort and tier
+  preferences without clearing the tier on either native request.
+- Validate Claude guarantee fields before launch, retain native preferences and
+  permission-rule handling, allow safe environment preferences, disable teams and
+  model switching for configured runs, and refuse applicable effort caps that could
+  downgrade an explicit caller selection.
+  Keep omitted native effort metadata unknown.
+
+- Accept Claude model aliases against their canonical init model family in
+  configured runs, while preserving full-ID and family mismatch refusals.
+- Accept bounded display names in Claude init metadata and identify malformed
+  init fields without exposing their values.
+
+- Fix configured Claude startup ordering, retain answer frames until init checks pass,
+  and interrupt turns on model or account mismatches.
+- Preserve manual Codex command acceptance and denial with native approval requests,
+  and classify interrupted configured turns as cancelled.
+- Keep configured-run errors within the run wire schema so workspace trust remedies
+  reach Python callers.
+
+- Reject invalid configured event windows before provider launch using the shared
+  validator. Release terminal control backpressure on cancellation through the
+  shared counted drain, without retaining discarded controls in the public queue.
+
 ### Added
+
+- Enable live-qualified configured ordinary runs, native deltas and `auto_deny`
+  for Claude Code 2.1.348 and codex-cli 0.178.0 on macOS, Linux and Windows.
+  Keep `auto_approve` disabled: Codex auto-grants were not qualified (#173),
+  and Claude network tools were granted (#174).
+
+- Connect configured run approval policies to the shared evaluator, native scope
+  checks and receipt dispatcher for both providers. Configured auto-deny is enabled
+  on macOS, Linux and Windows; other policy cells remain provisional and disabled.
+  Validate approval bounds and preserve manual-route and mixed-version checks when a policy is selected.
+
+- Implement opt-in native answer deltas for configured Claude and Codex runs,
+  with independent provider/OS qualification, both required hello bits, bounded
+  event credit and snapshot-based final results. All six configured delta cells
+  are live-qualified. Ordinary
+  configured snapshot eligibility remains independent.
+
+- Add the `run_user_cli` wire capability, keyword-only `workspace_trusted`
+  acknowledgement, configured discovery and `Session.reply()` using the shared
+  manual receipt dispatcher. Claude and Codex reuse their configured adapters.
+  macOS, Linux and Windows ordinary, delta and auto-deny cells are live-qualified.
+  Clean runs remain the default.
 
 - Add keyword-only `approval_policy` to both requests and
   `approval_timeout_seconds` to run requests. The policy vocabulary is negotiated
-  independently of interactive support. All policy cells remain unqualified and
-  fail before launch; configured runs still require separate activation.
+  independently of interactive support. Disabled policy cells fail before launch;
+  configured runs require their own qualification.
 - Implement automatic one-use approval replies with independent SDK and core
   action checks, native scope filtering and a frozen-policy check at native write.
   Policy receipts use the existing bounded dispatcher without requiring an iterator.
+- Add the private Codex configured App Server adapter behind the one-turn test
+  fixtures: screened startup with a 0.178.0 floor, same-connection account,
+  requirement and trust checks, strict thread attestation before the prompt,
+  account drift handling, command and file approvals only, the shared
+  final-item rule kept through stdout EOF, classified limits, and exit and
+  settlement checks. Configured runs remain disabled.
 - Add private Codex ordinary-source screening fixtures with bounded TOML,
   cross-platform source discovery and shared stability checks. Configured runs
   remain disabled.
@@ -26,7 +81,8 @@
   candidate and worker capabilities, with version remedies and deferred
   launch checks. Chat queries default to persistent sessions and exclude
   mode/title changes for ephemeral sessions. Calls without `operation` keep the static S/T/D behavior.
-  Configured one-shot runs and automatic approval policies remain unavailable.
+  Configured one-shot runs and auto-deny are enabled on macOS, Linux and Windows;
+  auto-approve remains disabled.
 
 ### Fixed
 

@@ -101,7 +101,8 @@
       "kind": "literal",
       "values": [
         "prompt_only",
-        "workspace_read"
+        "workspace_read",
+        "user_cli"
       ]
     },
     "Prompt": {
@@ -147,7 +148,7 @@
       "methods": {
         "feature_status": {
           "kind": "function",
-          "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read'] | Literal['user_cli'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] | None = None, resume: bool = False, selected: tuple[str, ...] = (), operation: Literal['run', 'interactive'] | None = None, approval_mode: str = 'ask') -> tuple[agent_subprocess.FeatureStatus, ...]",
+          "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] | Literal['user_cli'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] | None = None, resume: bool = False, selected: tuple[str, ...] = (), operation: Literal['run', 'interactive'] | None = None, approval_mode: str = 'ask') -> tuple[agent_subprocess.FeatureStatus, ...]",
           "doc": "Check feature eligibility without launching a process.\n\nOmit operation for the legacy static schema, report and delta rules.\nExplicit run or interactive queries use this inventory's worker and\ncandidate facts. Interactive defaults to user_cli, persistent and ask. Each feature\nis checked together with selected. Availability means eligible to\nrequest, with deferred_checks still required at launch. Workspace trust\nis a launch prerequisite and is never authorized by discovery."
         }
       },
@@ -492,12 +493,12 @@
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nAn excluded schema, report or delta selection raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
+      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nAn excluded schema, report or delta selection raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False) -> None",
         "fields": [
           {
             "name": "provider",
@@ -536,7 +537,7 @@
           },
           {
             "name": "permissions",
-            "type": "Literal['prompt_only', 'workspace_read']",
+            "type": "Literal['prompt_only', 'workspace_read', 'user_cli']",
             "default": "'prompt_only'",
             "default_factory": false,
             "repr": true
@@ -594,6 +595,13 @@
             "name": "approval_timeout_seconds",
             "type": "float | None",
             "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "workspace_trusted",
+            "type": "bool",
+            "default": "False",
             "default_factory": false,
             "repr": true
           }
@@ -716,8 +724,13 @@
         },
         "events": {
           "kind": "async generator",
-          "signature": "(self) -> collections.abc.AsyncIterator[agent_subprocess.RunEvent]",
+          "signature": "(self) -> collections.abc.AsyncIterator[agent_subprocess.RunEvent | agent_subprocess.SessionEvent]",
           "doc": "Read queued events, through the single terminal event."
+        },
+        "reply": {
+          "kind": "coroutine",
+          "signature": "(self, request_id: str, decision: str, message: str | None = None, answers: collections.abc.Mapping[str, str] | None = None, next_mode: str | None = None) -> agent_subprocess.CommandResult",
+          "doc": "Reply to a pending configured run approval and await its receipt."
         },
         "wait": {
           "kind": "coroutine",

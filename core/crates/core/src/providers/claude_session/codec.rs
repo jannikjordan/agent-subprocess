@@ -10,6 +10,13 @@ pub(super) fn invalid() -> Failure {
     Failure::protocol("Claude returned an invalid session frame.")
 }
 
+/// Name only a fixed parser field, never native field contents.
+pub(super) fn invalid_field(field: &'static str) -> Failure {
+    Failure::protocol(&format!(
+        "Claude returned an invalid session frame ({field})."
+    ))
+}
+
 pub(super) fn id(value: &Value) -> Result<&str> {
     value
         .as_str()

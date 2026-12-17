@@ -10,9 +10,10 @@ mod table;
 
 use crate::failure::Failure;
 pub(crate) use table::{
-    EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, EVIDENCE, PERSISTENT_SESSION_COMMANDS,
-    POLICY_ELEVATED, POLICY_EVIDENCE, POLICY_INVALID, POLICY_MODES, POLICY_UNAVAILABLE,
-    POLICY_VALUES, RECEIPT_BYTES, RECEIPT_FRAMES, TITLE_PERMITS,
+    CONFIGURED_CONSENT, CONFIGURED_POLICY_ROUTE, CONFIGURED_SHAPE, CONFIGURED_TIMEOUT,
+    CONFIGURED_UNAVAILABLE, EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, EVIDENCE,
+    PERSISTENT_SESSION_COMMANDS, POLICY_ELEVATED, POLICY_EVIDENCE, POLICY_INVALID, POLICY_MODES,
+    POLICY_UNAVAILABLE, POLICY_VALUES, RECEIPT_BYTES, RECEIPT_FRAMES, TITLE_PERMITS,
 };
 
 /// (feature, provider, os, permissions, retention) of one verified route.
@@ -148,6 +149,20 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
         .iter()
         .find(|(provider, _)| *provider == mode.provider)
     {
+        let only = [feature];
+        let target = RunMode {
+            permissions: "user_cli",
+            retention: "ephemeral",
+            features: &only,
+            ..mode
+        };
+        if reasons(target, eligible).is_empty() {
+            return text
+                .split_once(". ")
+                .expect("future build prerequisite")
+                .1
+                .to_owned();
+        }
         return (*text).to_owned();
     }
     let only = [feature];
@@ -163,7 +178,16 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
     }
     let mut settings: Vec<String> = table::SETTINGS
         .iter()
-        .map(|clause| clause.replace("{permissions}", target.permissions))
+        .map(|clause| {
+            clause.replace("{permissions}", target.permissions).replace(
+                "workspace_trusted=False",
+                if target.permissions == "user_cli" {
+                    "workspace_trusted=True"
+                } else {
+                    "workspace_trusted=False"
+                },
+            )
+        })
         .collect();
     settings.extend(table::FEATURES.iter().map(|entry| {
         let clause = if entry.name == feature {
@@ -275,7 +299,7 @@ mod tests {
         );
         assert_eq!(
             invalid_selector("permissions").message,
-            "Invalid permissions. Expected prompt_only or workspace_read."
+            "Invalid permissions. Expected prompt_only, workspace_read or user_cli."
         );
         assert_eq!(
             validation_failure("retention_pair").message,
@@ -286,6 +310,9 @@ mod tests {
     #[test]
     fn verified_routes_and_plain_runs_pass() {
         for &(feature, provider, os, permissions, retention) in EVIDENCE {
+            if feature == "run_user_cli" {
+                continue; // Manual route gating has its own configured evidence tests.
+            }
             let features = [feature];
             let selection = mode(provider, os, permissions, retention, &features);
             assert!(check(selection, &packaged).is_none());
@@ -405,7 +432,7 @@ mod tests {
                     if profile == "workspace_read" && os != "darwin" {
                         expected.push_str(&format!("Codex live answer deltas (answer_deltas=True) cannot use permissions=\"workspace_read\" on {label}. Workspace reads require macOS. "));
                     }
-                    expected.push_str(remedy);
+                    expected.push_str(remedy.split_once(". ").unwrap().1);
                     // Even arbitrary test evidence cannot lift an inherent exclusion.
                     assert_eq!(
                         check(selection, &|_, _| true),
@@ -606,7 +633,11 @@ mod tests {
         );
         assert_eq!(
             names(table::PERMISSIONS_LABELS),
-            [Permission::PromptOnly, Permission::WorkspaceRead].map(Permission::name)
+            [
+                Permission::PromptOnly.name(),
+                Permission::WorkspaceRead.name(),
+                "user_cli"
+            ]
         );
         assert_eq!(
             names(table::RETENTION_LABELS),

@@ -44,3 +44,7 @@ routes and are absent from provider inventory; use `feature_status()`.
 Python 3.11 or newer, no Python dependencies. Release wheels cover macOS
 (Apple Silicon), Linux (x64 and arm64), and Windows (x64 and arm64). The
 [MIT license](LICENSE) applies.
+
+Configured one-turn runs for Claude and Codex implement the public wire and manual
+approval API, with every provider/OS cell disabled pending qualification. See
+[configured runs](../../docs/configured-runs.md) for consent, discovery, receipts and refusal remedies.

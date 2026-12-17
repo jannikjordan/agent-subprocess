@@ -50,6 +50,7 @@ from ._wire import (
     Hello,
     InboundFrames,
     LineReader,
+    MissingCoreFeature,
     WireError,
     encode_list_providers,
     prepare_run,
@@ -1198,7 +1199,7 @@ class CoreTransport:
 
     def session_command_sent(self, command_id: str, closing: bool) -> None:
         """Record the command prefix for terminal barrier validation."""
-        assert isinstance(self._inbound, SessionFrames)
+        assert isinstance(self._inbound, (SessionFrames, InboundFrames))
         self._inbound.command_sent(command_id, closing)
 
     def session_progress(self) -> None:
@@ -1713,6 +1714,19 @@ class CoreTransport:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
             return
+        if isinstance(self._operation, RunOperation) and self._operation.request.permissions == "user_cli":
+            enabled = "interactive_event_credit" in hello.features
+            assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
+            if enabled:
+                from ._protocol_tables import EVENT_WINDOW_FRAMES, EVENT_WINDOW_BYTES
+                import json
+                self._request.data[-2:] = b',"event_window":' + json.dumps({"frames":EVENT_WINDOW_FRAMES,"bytes":EVENT_WINDOW_BYTES}, separators=(",",":")).encode() + b'}\n'
+                if len(self._request) > 8 * 1024 * 1024:
+                    self.session_failed(WireError("invalid_request", "The run request is too large."))
+                    return
+            self._inbound.select_credit(enabled)
+            if self._session_negotiate is not None:
+                self._session_negotiate(enabled)
         if isinstance(self._operation, SessionOperation):
             if self._stdin_closed():
                 self._failed_session_open()
@@ -1836,7 +1850,6 @@ class CoreTransport:
             self._on_hello(frame)
             return
         if isinstance(frame, dict):
-            assert isinstance(self._operation, SessionOperation)
             if frame["type"] != "finished":
                 assert self._session_sink is not None
                 self._evaluate()
@@ -1844,6 +1857,15 @@ class CoreTransport:
                     await self._session_sink(frame, len(line) + 1)
                 return
             frame = self._operation.finished(frame)
+        if (isinstance(frame, RunEvent) and frame.kind == "answer_delta"
+                and isinstance(self._operation, RunOperation) and self._operation.request.permissions == "user_cli"):
+            assert self._session_sink is not None
+            self._evaluate()
+            if not self._settled.done():
+                await self._session_sink({"type":"event", "session_ref":frame.run_id,
+                    "provider":frame.provider, "sequence":frame.sequence, "turn_id":None,
+                    "kind":frame.kind, "data":{"text":frame.text}}, len(line) + 1)
+            return
         if not isinstance(frame, Finished):
             # Validation may have crossed the deadline or the watchdog.
             self._evaluate()
@@ -1866,7 +1888,7 @@ class CoreTransport:
         if not self._greeted:
             cause = (
                 RunError(error.code, error.message)
-                if isinstance(self._operation, SessionOperation) and error.code == "unsupported_setting"
+                if isinstance(error, MissingCoreFeature) or (isinstance(self._operation, SessionOperation) and error.code == "unsupported_setting")
                 else _HANDSHAKE_FAILED
             )
             self._fail_handshake(cause)

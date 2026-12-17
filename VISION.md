@@ -93,7 +93,7 @@ filters what they can see. Treat user input and model output as data at that
 boundary.
 
 Interactive sessions use a second access profile, `user_cli`,
-only for that operation. The CLI loads the user's own configuration, as it
+for interactive sessions and qualified configured one-turn runs. The CLI loads the user's own configuration, as it
 does when run in that folder: settings, instruction files, skills, hooks, MCP
 servers and plugins. It acts with the permissions of the chosen approval mode
 and sends the app any manual approval requests from the CLI. This profile
@@ -134,7 +134,9 @@ belong to the consuming orchestrator.
    Schema output, opt-in Codex task reports and explicit Claude answer deltas
    on [verified routes](docs/providers.md#structured-output). Claude task
    reports do not work and remain refused on every route (#142). Clean Codex
-   deltas and configured runs remain deferred. Persistent Claude terminal
+   deltas remain deferred. Configured ordinary runs, deltas and auto-deny are
+   enabled for both providers on macOS, Linux and Windows;
+   auto-approve remains disabled. Persistent Claude terminal
    handoff passed in both directions with a pre-trusted workspace:
    [evidence](docs/verification.md#claude-code-terminal-handoff).
    Prove the same package can drive an app's streamed assistant and a

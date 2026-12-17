@@ -77,14 +77,30 @@ def staging_directory() -> tempfile.TemporaryDirectory:
     raise OSError("No writable temporary directory outside the checkout with configuration-free ancestors.")
 
 
+def resolve_fake_core() -> Path:
+    """Resolve the schema validator before replacing the host's home and temp."""
+    sys.path.insert(0, str(REPOSITORY / "sdks" / "python" / "tests"))
+    try:
+        from _binaries import fake_core
+
+        try:
+            with patch.dict(os.environ, {"CARGO_NET_OFFLINE": "true"}):
+                return fake_core()
+        except unittest.SkipTest as error:
+            raise RuntimeError(f"Example schema checks require fake-core: {error}") from error
+    finally:
+        sys.path.pop(0)
+
+
 def main() -> int:
     """Run the example tests and return a CLI exit code."""
     parser = ArgumentParser(prog="check_examples.py")
     parser.add_argument("--verbose", action="store_true", help="name every test")
     args = parser.parse_args()
     try:
+        validator = resolve_fake_core()
         staging = staging_directory()
-    except OSError as error:
+    except (OSError, RuntimeError) as error:
         print(error, file=sys.stderr)
         return 1
     with staging as temporary:
@@ -93,6 +109,14 @@ def main() -> int:
         shutil.copytree(REPOSITORY / EXAMPLES, examples, ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(REPOSITORY / FAKE_HELP, root / FAKE_HELP)
         environment = dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TMP", "TEMP"), str(root))
+        # Tests launch examples from scratch workspaces. Keep a checkout SDK
+        # importable when the caller supplied a relative PYTHONPATH.
+        if "PYTHONPATH" in os.environ:
+            environment["PYTHONPATH"] = os.pathsep.join(
+                str(Path(part or os.curdir).resolve())
+                for part in os.environ["PYTHONPATH"].split(os.pathsep)
+            )
+        environment["AGENT_SUBPROCESS_FAKE_CORE"] = str(validator)
         environment.update(CODEX_HOME=str(root / ".codex"), CLAUDE_CONFIG_DIR=str(root / ".claude"))
         with patch.dict(os.environ, environment):
             try:

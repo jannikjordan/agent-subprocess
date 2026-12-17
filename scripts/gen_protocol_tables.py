@@ -287,8 +287,27 @@ def run_mode() -> dict:
         ):
             raise ValueError(f"run evidence row {key} is unknown, duplicated or has no receipt")
         keys.add(key)
+    configured_keys = set()
+    for route in json.loads(RUN_EVIDENCE.read_text()).get("configured_routes", []):
+        key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
+        if (set(route) != {"feature", *ROUTE_KEYS, "receipt", "enabled", "status"}
+            or route["feature"] not in ("run_user_cli", "answer_deltas") or route["permissions"] != "user_cli"
+            or route["retention"] != "ephemeral" or route["provider"] not in domains["provider"]
+            or route["os"] not in domains["os"] or type(route["enabled"]) is not bool
+            or route["status"] not in ("PROVISIONAL", "PASS") or not route["receipt"].strip()
+            or (route["enabled"] and route["status"] != "PASS") or key in configured_keys):
+            raise ValueError("Invalid configured evidence row")
+        configured_keys.add(key)
+        if route["enabled"]:
+            keys.add(key)
+    for feature, provider, os_name, permissions, retention in keys:
+        if permissions == "user_cli" and feature == "answer_deltas" and (
+            "run_user_cli", provider, os_name, permissions, retention
+        ) not in keys:
+            raise ValueError("Configured deltas require the ordinary configured route")
+    domains["permissions"].append("user_cli") if "user_cli" not in domains["permissions"] else None
     order = {name: {value: index for index, value in enumerate(domains[name])} for name in ROUTE_KEYS}
-    order["feature"] = {name: index for index, name in enumerate(features)}
+    order["feature"] = {name: index for index, name in enumerate((*features, "run_user_cli"))}
     evidence = sorted(keys, key=lambda key: tuple(
         order[name][value] for name, value in zip(("feature", *ROUTE_KEYS), key)
     ))
@@ -345,6 +364,7 @@ def render_python(data: dict) -> str:
         else:
             body = ", ".join(json.dumps(item) for item in sorted(items))
             lines.extend(wrap(f"{name} = frozenset({{{body}}})"))
+    lines.append(f"CONFIGURED_RUN = {load('run')['x-configured-run']!r}")
     lines.append("# (kind, tool_call status or None): the frames a queue may drop.")
     rules = ", ".join(f"({json.dumps(kind)}, {json.dumps(status) if status else None})" for kind, status in data["DROPPABLE"])
     lines.append(f"DROPPABLE = frozenset({{{rules}}})")
@@ -380,18 +400,30 @@ def policy_evidence() -> tuple:
                ("ask", "accept_edits", "plan"), ("ephemeral", "persistent", "resume"),
                tuple(load("run")["x-approval-policy"]["values"]))
     rows = []
-    for row in json.loads(RUN_EVIDENCE.read_text())["routes"]:
+    evidence = json.loads(RUN_EVIDENCE.read_text())
+    seen = set()
+    for row in [*evidence["routes"], *evidence.get("policy_routes", [])]:
         if row["feature"] != "approval_policy":
             continue
-        if (set(row) != {"feature", "receipt", *keys}
+        provisional = "enabled" in row or "status" in row
+        if (set(row) != {"feature", "receipt", *keys, *(("enabled", "status") if provisional else ())}
             or not isinstance(row["receipt"], str) or not row["receipt"].strip()
             or any(row[key] not in domain for key, domain in zip(keys, domains))):
             raise ValueError("Invalid approval policy evidence row")
         value = tuple(row[key] for key in keys)
-        if value in rows:
+        if value in seen:
             raise ValueError("Duplicate approval policy evidence row")
+        seen.add(value)
+        if provisional:
+            if (type(row["enabled"]) is not bool or row["status"] not in ("PROVISIONAL", "PASS")
+                or (row["enabled"] and row["status"] != "PASS")):
+                raise ValueError("Invalid policy qualification status")
+            if not row["enabled"]:
+                continue
         if row["operation"] == "run":
-            raise ValueError("Run policy evidence requires a configured manual route (U3)")
+            manual = ("run_user_cli", row["provider"], row["os"], "user_cli", "ephemeral")
+            if row["mode"] != "ask" or row["retention"] != "ephemeral" or manual not in run_mode()["evidence"]:
+                raise ValueError("Run policy evidence requires a configured manual route (U3)")
         rows.append(value)
     return tuple(sorted(rows))
 
@@ -420,6 +452,8 @@ def render_rust(data: dict) -> str:
     for name in ("EVENT_WINDOW_FRAMES", "EVENT_WINDOW_BYTES", "RECEIPT_BYTES", "RECEIPT_FRAMES", "TITLE_PERMITS"):
         lines.append(f"pub(crate) const {name}: usize = {data[name]};")
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
+    for name, message in load("run")["x-configured-run"].items():
+        lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
     config = load("run")["x-approval-policy"]
     for name in ("invalid", "elevated", "unavailable"):
         lines.append(f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};")

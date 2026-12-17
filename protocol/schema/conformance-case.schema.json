@@ -1224,6 +1224,7 @@
     },
     "feature": {
       "enum": [
+        "run_user_cli",
         "session",
         "interactive",
         "interactive_event_credit",

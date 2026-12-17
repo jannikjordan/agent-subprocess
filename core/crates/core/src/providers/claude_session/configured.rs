@@ -1,0 +1,338 @@
+//! Configured Claude model attestation and informational init metadata checks.
+
+use super::*;
+use crate::user_cli::screen::Screen;
+
+const UNRESOLVED: &str = "Claude user configuration could not establish the administrator-managed model before launch. Use a worker that can resolve the applicable managed policy; no CLI was launched.";
+const CONFLICT: &str = "Claude user configuration selects an administrator-managed model that conflicts with model. Omit model or request the same verified managed model; no CLI was launched.";
+
+/// The CLI resolves aliases itself and reports the canonical ID in system/init.
+/// Full IDs require equality; bare lowercase aliases match only their own family.
+pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
+    if let Some(id) = requested.strip_prefix("claude-") {
+        return !id.is_empty() && super::super::is_token(requested) && requested == reported;
+    }
+    let Some((family, rest)) = reported
+        .strip_prefix("claude-")
+        .and_then(|v| v.split_once('-'))
+    else {
+        return false;
+    };
+    !requested.is_empty()
+        && requested.bytes().all(|c| c.is_ascii_lowercase())
+        && requested == family
+        && !rest.is_empty()
+        && super::super::is_token(reported)
+}
+
+/// Model identifiers are bounded and quoted so diagnostics cannot inject log lines.
+pub(super) fn model_mismatch(requested: &str, reported: &str) -> Failure {
+    let requested: String = requested.chars().take(200).collect();
+    let reported: String = reported.chars().take(200).collect();
+    Failure::new(
+        "unsupported_setting",
+        format!(
+            "Claude reported model {reported:?}, which differs from requested model {requested:?}."
+        ),
+    )
+}
+
+/// Init tools and connectors are informational here, not executable identifiers.
+pub(super) fn init_metadata(frame: &Value) -> Result<()> {
+    let display = |v: &Value| v.as_str().is_some_and(|s| s.len() <= 4096);
+    let list = |field: &'static str| {
+        frame[field]
+            .as_array()
+            .filter(|items| items.len() <= 4096)
+            .ok_or_else(|| {
+                codec::invalid_field(if field == "tools" {
+                    "system/init.tools"
+                } else {
+                    "system/init.mcp_servers"
+                })
+            })
+    };
+    if !list("tools")?.iter().all(display) {
+        return Err(codec::invalid_field("system/init.tools[]").into());
+    }
+    for server in list("mcp_servers")? {
+        if !server.is_object() {
+            return Err(codec::invalid_field("system/init.mcp_servers[]").into());
+        }
+        if !display(&server["name"]) {
+            return Err(codec::invalid_field("system/init.mcp_servers[].name").into());
+        }
+        if !display(&server["status"]) {
+            return Err(codec::invalid_field("system/init.mcp_servers[].status").into());
+        }
+    }
+    if frame["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| matches!(v.as_str(), Some("TeamCreate" | "TeamDelete")))
+    {
+        return Err(Failure::new(
+            "unsupported_setting",
+            "Claude configured runs require agent teams to be disabled.",
+        )
+        .into());
+    }
+    // Plugins, slash commands, agents and skills are unused metadata. Unknown
+    // fields are ignored, with their total size bounded by the native frame reader.
+    Ok(())
+}
+
+/// The private fixture may substitute the system directory, never a wire field.
+#[derive(Clone, Default)]
+pub(crate) struct Sources(pub Option<PathBuf>);
+
+impl Sources {
+    /// Resolve file policy without trusting a caller-supplied Windows environment variable.
+    fn root(&self) -> Option<PathBuf> {
+        if let Some(root) = &self.0 {
+            return Some(root.clone());
+        }
+        #[cfg(windows)]
+        {
+            crate::platform::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)
+                .map(|p| p.join("ClaudeCode"))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Some("/Library/Application Support/ClaudeCode".into())
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            Some("/etc/claude-code".into())
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Policy {
+    pub model: Option<String>,
+    pub screen: Arc<Screen>,
+    environment: Vec<(OsString, OsString)>,
+}
+
+impl Policy {
+    /// Read only the model selection, with bounded duplicate-aware parsing and witnesses.
+    pub(crate) fn resolve(
+        screen: &mut Screen,
+        sources: &Sources,
+        selection: &ModelSelection,
+        environment: &crate::platform::Environment,
+    ) -> std::result::Result<Option<String>, Failure> {
+        let unresolved = || Failure::new("unsupported_setting", UNRESOLVED);
+        let source_failure = |failure: Failure| {
+            if failure.code == "timeout" {
+                failure
+            } else {
+                unresolved()
+            }
+        };
+        let root = sources.root().ok_or_else(unresolved)?;
+        let mut paths = vec![root.join("managed-settings.json")];
+        paths.extend(
+            screen
+                .json_directory(&root.join("managed-settings.d"))
+                .map_err(source_failure)?,
+        );
+        let mut model = None;
+        for path in paths {
+            if let Some(bytes) = screen.read(&path).map_err(source_failure)? {
+                let object =
+                    crate::user_cli::screen::claude::parse(&bytes).map_err(source_failure)?;
+                crate::user_cli::screen::claude::effort_caps(
+                    &object,
+                    selection.model.as_deref(),
+                    selection.effort.as_deref(),
+                    crate::user_cli::screen::Source::System,
+                )?;
+                if let Some(value) = object.get("model") {
+                    model = Some(
+                        value
+                            .as_str()
+                            .filter(|s| super::super::is_token(s))
+                            .ok_or_else(unresolved)?
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        if model.as_ref().is_some_and(|model| {
+            selection
+                .model
+                .as_ref()
+                .is_some_and(|caller| caller != model && !model_matches(caller, model))
+        }) {
+            return Err(Failure::new("unsupported_setting", CONFLICT));
+        }
+        screen.recheck(environment)?;
+        Ok(model)
+    }
+
+    pub(crate) fn new(
+        model: Option<String>,
+        screen: Arc<Screen>,
+        environment: &crate::platform::Environment,
+    ) -> Self {
+        Self {
+            model,
+            screen,
+            environment: environment.clone().into_iter().collect(),
+        }
+    }
+    pub(crate) async fn check(&self) -> Result<()> {
+        self.screen
+            .check_async(self.environment.clone().into_iter().collect())
+            .await?;
+        Ok(())
+    }
+    pub(crate) fn selection(&self, caller: &ModelSelection) -> ModelSelection {
+        ModelSelection {
+            model: if self.model.is_some() {
+                None
+            } else {
+                caller.model.clone()
+            },
+            effort: caller.effort.clone(),
+        }
+    }
+    pub(crate) fn model(&self, value: &Value, selection: &ModelSelection) -> Result<()> {
+        let actual = value.as_str().unwrap_or("<invalid>");
+        if !model_matches(actual, actual) {
+            return Err(model_mismatch(
+                self.model
+                    .as_deref()
+                    .or(selection.model.as_deref())
+                    .unwrap_or("<default>"),
+                actual,
+            )
+            .into());
+        }
+        if let Some(requested) = self.model.as_ref().or(selection.model.as_ref())
+            && !model_matches(requested, actual)
+        {
+            return Err(model_mismatch(requested, actual).into());
+        }
+        Ok(())
+    }
+}
+
+/// Retain the single turn's authority through EOF, after the session driver ends the turn.
+#[derive(Default)]
+pub(super) struct Turn {
+    pub prompt: Option<String>,
+    pub terminal: Option<Value>,
+    pub failure: Option<Failure>,
+}
+
+/// Structured assistant errors outrank later prose or a nominal successful result.
+pub(super) fn assistant_error(value: &Value) -> Option<Failure> {
+    if value.is_null() {
+        return None;
+    }
+    let (code, message) = match value.as_str() {
+        Some("rate_limit" | "billing_error") => (
+            "quota_exceeded",
+            "The provider reported a usage or rate limit.",
+        ),
+        Some("authentication_failed") => {
+            ("auth_required", "Sign in with claude auth login and retry.")
+        }
+        Some("oauth_org_not_allowed" | "cloud_credential_error") => (
+            "subscription_required",
+            "Sign in to the provider CLI with a supported subscription.",
+        ),
+        _ => ("provider_error", "Claude reported an assistant error."),
+    };
+    Some(Failure::new(code, message))
+}
+
+impl Turn {
+    /// Check authority before dispatch, including records received after turn completion.
+    pub fn observe(
+        &mut self,
+        frame: &Value,
+        native: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<bool> {
+        if !matches!(frame["type"].as_str(), Some("assistant" | "result")) {
+            return Ok(false);
+        }
+        if !frame["parent_tool_use_id"].is_null() || !frame["agent_id"].is_null() {
+            return Ok(true);
+        }
+        if frame["type"] == "result" {
+            if frame["session_id"].as_str() != native
+                || self
+                    .prompt
+                    .as_deref()
+                    .is_none_or(|id| codec::prompt_match(frame, id) == Some(false))
+            {
+                return Err(codec::invalid().into());
+            }
+            if let Some(previous) = &self.terminal {
+                if previous == frame {
+                    return Ok(true);
+                }
+                return Err(
+                    Failure::protocol("Claude reported contradictory terminal results.").into(),
+                );
+            }
+            self.terminal = Some(frame.clone());
+        } else if frame["session_id"].as_str() == native
+            && self
+                .prompt
+                .as_deref()
+                .is_some_and(|id| codec::prompt_match(frame, id) != Some(false))
+        {
+            if let Some(failure) = assistant_error(&frame["error"]) {
+                return Err(failure.into());
+            }
+            if frame["message"]["model"] != "<synthetic>"
+                && !model
+                    .zip(frame["message"]["model"].as_str())
+                    .is_some_and(|(requested, reported)| model_matches(requested, reported))
+            {
+                return Err(model_mismatch(
+                    model.unwrap_or("<missing>"),
+                    frame["message"]["model"].as_str().unwrap_or("<invalid>"),
+                )
+                .into());
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Check bounded shutdown output after stdin closes, before accepting the child exit.
+pub(super) async fn drain(
+    reader: &mut transport::Reader<BufReader<ChildOutput>, Value>,
+    state: &mut Turn,
+    native: Option<&str>,
+    model: Option<&str>,
+    deadline: Instant,
+) -> Result<()> {
+    let mut bytes = 0;
+    let mut frames = 0;
+    let drained = timeout_at(deadline, async {
+        while let Some(frame) = reader.next().await.map_err(read_failure)? {
+            bytes += frame.to_string().len();
+            frames += 1;
+            if frames > CONTROL_QUEUE || bytes > 4 * 1024 * 1024 {
+                return Err(codec::invalid().into());
+            }
+            state.observe(&frame, native, model)?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err(Failure::timeout().into()));
+    if let Some(failure) = &state.failure {
+        return Err(failure.clone().into());
+    }
+    drained
+}

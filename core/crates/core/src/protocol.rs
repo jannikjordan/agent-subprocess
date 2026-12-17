@@ -22,6 +22,7 @@ pub const PROTOCOL: u32 = 1;
 /// The opt-in request features this core implements on the wire, sent in
 /// `hello`. An SDK sends an opt-in field only when its feature is listed.
 pub const FEATURES: &[&str] = &[
+    "run_user_cli",
     "session",
     "interactive",
     "interactive_event_credit",
@@ -52,6 +53,10 @@ pub struct RunFrame {
     pub prompt: String,
     pub selection: ModelSelection,
     pub permissions: String,
+    pub(crate) event_window: Option<Value>,
+    pub(crate) workspace_trusted: bool,
+    pub(crate) approval_timeout_seconds: Option<f64>,
+    pub(crate) approval_policy: Option<String>,
     pub(crate) selector_failure: Option<Box<Failure>>,
     pub deadline_seconds: f64,
     pub executable: Option<Vec<String>>,
@@ -179,9 +184,26 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     }
     if !matches!(
         frame.get("permissions").and_then(Value::as_str),
-        Some("prompt_only" | "workspace_read")
+        Some("prompt_only" | "workspace_read" | "user_cli")
     ) {
         return Some(invalid("permissions"));
+    }
+    if frame.get("permissions").and_then(Value::as_str) == Some("user_cli") {
+        if frame.get("workspace_trusted") != Some(&Value::Bool(true)) {
+            return Some(Failure::new(
+                "invalid_request",
+                crate::run_rules::CONFIGURED_CONSENT,
+            ));
+        }
+        if frame.get("approval_timeout_seconds").is_some_and(|x| {
+            !x.as_f64()
+                .is_some_and(|n| n.is_finite() && n > 0.0 && n <= 315360000.0)
+        }) {
+            return Some(Failure::new(
+                "invalid_request",
+                crate::run_rules::CONFIGURED_TIMEOUT,
+            ));
+        }
     }
     if persistent(frame).is_err() {
         return Some(invalid("session"));
@@ -199,10 +221,32 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
         return Some(invalid("answer_deltas"));
     }
     if let Some(policy) = frame.get("approval_policy") {
-        return crate::session::approval::check_policy(Some(policy), "run", "", "ask", "ephemeral")
-            .err();
+        let provider = frame
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let retention = if frame.contains_key("resume_session_id") {
+            "resume"
+        } else if persistent(frame) == Ok(true) {
+            "persistent"
+        } else {
+            "ephemeral"
+        };
+        if let Err(failure) =
+            crate::session::approval::check_policy(Some(policy), "run", provider, "ask", retention)
+        {
+            return Some(failure);
+        }
+        if frame.get("permissions").and_then(Value::as_str) != Some("user_cli") {
+            return Some(Failure::new(
+                "unsupported_setting",
+                crate::run_rules::CONFIGURED_POLICY_ROUTE,
+            ));
+        }
     }
-    if let Some(timeout) = frame.get("approval_timeout_seconds") {
+    if let Some(timeout) = frame.get("approval_timeout_seconds")
+        && frame.get("permissions").and_then(Value::as_str) != Some("user_cli")
+    {
         return Some(
             if !timeout.as_f64().is_some_and(|x| x.is_finite() && x > 0.0) {
                 Failure::new(
@@ -227,7 +271,8 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
     };
-    let scoped = frame.contains_key("approval_policy")
+    let scoped = frame.get("permissions").and_then(Value::as_str) == Some("user_cli")
+        || frame.contains_key("approval_policy")
         || frame.contains_key("approval_timeout_seconds")
         || frame.contains_key("output_schema")
         || frame.contains_key("reports")
@@ -264,6 +309,15 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                     .ok_or(())?
                     .to_owned()
             },
+            event_window: frame.get("event_window").cloned(),
+            workspace_trusted: frame.get("workspace_trusted") == Some(&Value::Bool(true)),
+            approval_policy: frame
+                .get("approval_policy")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            approval_timeout_seconds: frame
+                .get("approval_timeout_seconds")
+                .and_then(Value::as_f64),
             selector_failure: scoped
                 .then(|| run_selector_failure(frame))
                 .flatten()
@@ -638,6 +692,10 @@ fn parse_session_frame(text: &str) -> Inbound {
     Inbound::Command(id, frame)
 }
 const RUN: &[Field] = &[
+    Field {
+        name: "event_window",
+        projection: Projection::StrictObject(WINDOW),
+    },
     plain("type"),
     plain("run_id"),
     plain("provider"),
@@ -647,6 +705,7 @@ const RUN: &[Field] = &[
     plain("effort"),
     // A numeric decode failure must not discard the feature presence or identity.
     payload("permissions"),
+    consent("workspace_trusted"),
     payload("deadline_seconds"),
     plain("executable"),
     payload("session"),
@@ -677,7 +736,8 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
     Inbound::InvalidRun {
         run_id,
         provider,
-        scoped: presence.contains_key("approval_policy")
+        scoped: presence.contains_key("workspace_trusted")
+            || presence.contains_key("approval_policy")
             || presence.contains_key("approval_timeout_seconds")
             || presence.contains_key("output_schema")
             || presence.contains_key("reports")
@@ -746,6 +806,21 @@ pub fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, ()> {
     Ok(Some(line))
 }
 
+/// Validate the same negotiated bounds for activation and request admission.
+pub(crate) fn validate_event_window(window: &Value) -> Result<(usize, usize), ()> {
+    let frames = window
+        .get("frames")
+        .and_then(Value::as_u64)
+        .filter(|n| (1..=EVENT_WINDOW_FRAMES as u64).contains(n))
+        .ok_or(())?;
+    let bytes = window
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .filter(|n| (MAX_CORE_FRAME as u64..=EVENT_WINDOW_BYTES as u64).contains(n))
+        .ok_or(())?;
+    Ok((frames as usize, bytes as usize))
+}
+
 /// Read SDK frames on a dedicated thread and forward them in order.
 ///
 /// After the first invalid frame or EOF the reader stops: later bytes have
@@ -761,79 +836,116 @@ pub fn spawn_reader(
         .spawn(move || {
             let stdin = io::stdin();
             let mut input = stdin.lock();
-            let mut first = true;
-            let mut session = false;
-            let mut overflow = false;
-            loop {
-                let frame = match read_line(&mut input) {
-                    Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
-                    Ok(Some(line)) => parse_frame(&line, first),
-                    Ok(None) => Inbound::Eof,
-                    Err(()) => Inbound::Invalid,
+            read_frames(&mut input, sender, close, stop, writer);
+        })
+        .map(drop)
+}
+
+/// Shared bounded parser for stdin and pipe-based transport tests.
+pub(crate) fn read_frames(
+    input: &mut impl BufRead,
+    sender: mpsc::Sender<Inbound>,
+    close: watch::Sender<Option<String>>,
+    stop: StopHandle,
+    writer: Writer,
+) {
+    let mut first = true;
+    let mut session = false;
+    let mut configured = false;
+    let mut overflow = false;
+    loop {
+        let mut frame = match read_line(input) {
+            Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
+            Ok(Some(line)) => parse_frame(&line, first),
+            Ok(None) => Inbound::Eof,
+            Err(()) => Inbound::Invalid,
+        };
+        if first {
+            let selection = match &frame {
+                Inbound::OpenSession(id, Some(request)) => {
+                    Some((&id.run_id, request.get("event_window")))
+                }
+                Inbound::Run(request) if request.permissions == "user_cli" => {
+                    Some((&request.run_id, request.event_window.as_ref()))
+                }
+                _ => None,
+            };
+            if let Some((id, Some(window))) = selection {
+                let request = json!({"event_window":window});
+                if writer
+                    .configure_event_window(id, request.as_object().unwrap())
+                    .is_err()
+                    && let Inbound::Run(request) = &mut frame
+                {
+                    request.selector_failure = Some(Box::new(Failure::invalid_frame()));
+                }
+            }
+        }
+        if session {
+            if let Inbound::EventCredit(id, through) = &frame {
+                if writer.acknowledge(id, *through).is_err() {
+                    stop.request(StopReason::Invalid);
+                    return;
+                }
+                continue;
+            }
+            if configured
+                && matches!(&frame, Inbound::Command(_, command) if command.get("type").and_then(Value::as_str) != Some("approval_reply"))
+            {
+                stop.request(StopReason::Invalid);
+                return;
+            }
+            let reason = match frame {
+                Inbound::Cancel => Some(StopReason::Cancel),
+                Inbound::Eof => Some(StopReason::Eof),
+                Inbound::Invalid => Some(StopReason::Invalid),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                stop.request(reason);
+                return;
+            }
+            if let Inbound::Command(id, command) = &frame
+                && command.get("type").and_then(Value::as_str) == Some("close")
+                && close.send_if_modified(|first| {
+                    if first.is_some() {
+                        return false;
+                    }
+                    *first = Some(id.clone());
+                    true
+                })
+            {
+                continue;
+            }
+            // This is the sole producer. The final slot is reserved
+            // for the overflow marker, so neither write can block.
+            if !overflow {
+                overflow = sender.capacity() == 1;
+                let queued = if overflow {
+                    Inbound::SessionOverflow
+                } else {
+                    frame
                 };
-                if let Inbound::OpenSession(id, Some(request)) = &frame {
-                    let _ = writer.configure_event_window(&id.run_id, request);
-                }
-                if session {
-                    if let Inbound::EventCredit(id, through) = &frame {
-                        if writer.acknowledge(id, *through).is_err() {
-                            stop.request(StopReason::Invalid);
-                            return;
-                        }
-                        continue;
-                    }
-                    let reason = match frame {
-                        Inbound::Cancel => Some(StopReason::Cancel),
-                        Inbound::Eof => Some(StopReason::Eof),
-                        Inbound::Invalid => Some(StopReason::Invalid),
-                        _ => None,
-                    };
-                    if let Some(reason) = reason {
-                        stop.request(reason);
-                        return;
-                    }
-                    if let Inbound::Command(id, command) = &frame
-                        && command.get("type").and_then(Value::as_str) == Some("close")
-                        && close.send_if_modified(|first| {
-                            if first.is_some() {
-                                return false;
-                            }
-                            *first = Some(id.clone());
-                            true
-                        })
-                    {
-                        continue;
-                    }
-                    // This is the sole producer. The final slot is reserved
-                    // for the overflow marker, so neither write can block.
-                    if !overflow {
-                        overflow = sender.capacity() == 1;
-                        let queued = if overflow {
-                            Inbound::SessionOverflow
-                        } else {
-                            frame
-                        };
-                        if sender.try_send(queued).is_err() {
-                            return;
-                        }
-                    }
-                    continue;
-                }
-                first = false;
-                session |= matches!(frame, Inbound::OpenSession(..));
-                let last = matches!(
-                    frame,
-                    Inbound::Eof
-                        | Inbound::Invalid
-                        | Inbound::InvalidRun { .. }
-                        | Inbound::InvalidInventory
-                );
-                if sender.blocking_send(frame).is_err() || last {
+                if sender.try_send(queued).is_err() {
                     return;
                 }
             }
-        })
-        .map(drop)
+            continue;
+        }
+        first = false;
+        configured = matches!(&frame, Inbound::Run(request) if request.permissions == "user_cli");
+        session |= matches!(frame, Inbound::OpenSession(..)) || configured;
+        let last = matches!(
+            frame,
+            Inbound::Eof
+                | Inbound::Invalid
+                | Inbound::InvalidRun { .. }
+                | Inbound::InvalidInventory
+        );
+        if sender.blocking_send(frame).is_err() || last {
+            return;
+        }
+    }
 }
 
 /// A frame waiting for the writer.
@@ -1050,10 +1162,12 @@ impl Queue {
             && self.credit.as_ref().is_some_and(|credit| !credit.draining)
         {
             self.credit.as_mut().unwrap().draining = true;
-            let Some(Finished::Other(finished)) = &self.finished else {
-                unreachable!()
+            let result = match self.finished.as_ref().unwrap() {
+                Finished::Other(finished) => finished["session"].clone(),
+                Finished::Run { result, .. } => {
+                    json!({"session_ref":result.run_id,"provider":result.provider,"status":if result.status == "succeeded" { "closed" } else { result.status },"error":result.error})
+                }
             };
-            let result = &finished["session"];
             return Some(Pending::Barrier(json!({
                 "type":"commands_done", "session_ref":result["session_ref"],
                 "provider":result["provider"], "last_sequence":sequence,
@@ -1127,14 +1241,15 @@ impl Queue {
         self.notice.get_or_insert_with(|| {
             json!({
                 "type": "session_event", "kind": "notice", "turn_id": null,
-                "session_ref": frame["session_ref"], "provider": frame["provider"]
+                "session_ref": frame.get("session_ref").or_else(|| frame.get("run_id")), "provider": frame["provider"]
             })
         });
     }
 }
 
 fn droppable(frame: &Value) -> bool {
-    droppable_kind(frame["kind"].as_str().unwrap_or_default(), &frame["data"])
+    frame["type"] != "event"
+        && droppable_kind(frame["kind"].as_str().unwrap_or_default(), &frame["data"])
 }
 
 pub(crate) fn droppable_kind(kind: &str, data: &Value) -> bool {
@@ -1187,22 +1302,13 @@ impl Writer {
         let Some(window) = request.get("event_window") else {
             return Ok(());
         };
-        let frames = window
-            .get("frames")
-            .and_then(Value::as_u64)
-            .filter(|n| (1..=EVENT_WINDOW_FRAMES as u64).contains(n))
-            .ok_or(())?;
-        let bytes = window
-            .get("bytes")
-            .and_then(Value::as_u64)
-            .filter(|n| (MAX_CORE_FRAME as u64..=EVENT_WINDOW_BYTES as u64).contains(n))
-            .ok_or(())?;
+        let (frames, bytes) = validate_event_window(window)?;
         self.with_queue(|queue| {
             if queue.credit.is_none() {
                 queue.credit = Some(EventCredit {
                     session_ref: id.to_owned(),
-                    frames: frames as usize,
-                    bytes: bytes as usize,
+                    frames,
+                    bytes,
                     used: 0,
                     ledger: VecDeque::new(),
                     draining: false,
@@ -1281,9 +1387,14 @@ impl Writer {
         Arc::clone(&self.title_slots).try_acquire_owned().ok()
     }
 
+    /// Reserve capacity for the internal one-turn prompt.
+    pub(crate) fn reserve_command_slot(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.command_slots).try_acquire_owned().unwrap()
+    }
+
     #[cfg(test)]
     pub(crate) fn command_slots_for_test(&self) -> OwnedSemaphorePermit {
-        Arc::clone(&self.command_slots).try_acquire_owned().unwrap()
+        self.reserve_command_slot()
     }
 
     #[cfg(test)]
@@ -1291,6 +1402,17 @@ impl Writer {
         match self.shared.0.lock().unwrap().next()? {
             Pending::Session(frame, _) => Some(frame),
             _ => panic!("expected session event"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_event_for_one_turn_test(&self) -> Option<Value> {
+        match self.shared.0.lock().unwrap().next()? {
+            Pending::Event(RunEvent::Plain(kind, text)) => {
+                Some(json!({"kind":kind.name(),"text":text}))
+            }
+            Pending::Session(frame, _) => Some(frame),
+            _ => None,
         }
     }
 
@@ -1403,7 +1525,9 @@ impl Writer {
             };
             match capacity {
                 SessionCapacity::Event if queue.session_events == WRITER_QUEUE => {
-                    queue.count(&frame, droppable(&frame));
+                    if frame["type"] != "event" {
+                        queue.count(&frame, droppable(&frame));
+                    }
                     delivered = droppable(&frame);
                     return;
                 }
@@ -1650,6 +1774,33 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
 mod tests {
     use super::*;
     use crate::exact_json::{Payload, ReadError};
+
+    #[test]
+    fn configured_consent_is_explicit_and_duplicate_aware() {
+        let prefix = r#"{"type":"run","run_id":"configured","provider":"claude","cwd":"/synthetic","prompt":"Synthetic","permissions":"user_cli","deadline_seconds":5"#;
+        for (consent, accepted) in [
+            ("", false),
+            (",\"workspace_trusted\":false", false),
+            (",\"workspace_trusted\":null", false),
+            (",\"workspace_trusted\":true", true),
+        ] {
+            let Inbound::Run(request) =
+                parse_frame(format!("{prefix}{consent}}}").as_bytes(), true)
+            else {
+                panic!("attributable request");
+            };
+            assert_eq!(request.workspace_trusted, accepted);
+            assert_eq!(request.selector_failure.is_none(), accepted);
+        }
+        assert!(matches!(
+            parse_frame(
+                format!("{prefix},\"workspace_trusted\":true,\"workspace_trusted\":true}}")
+                    .as_bytes(),
+                true
+            ),
+            Inbound::InvalidRun { .. }
+        ));
+    }
 
     #[test]
     fn raw_request_projection_retains_attribution_and_rejects_repeated_payloads() {
@@ -2076,7 +2227,7 @@ mod tests {
         assert!(writer.session_event(title("older"), SessionCapacity::TitleUpdate));
         assert_eq!(writer.take_session_event(), Some(Value::Null));
 
-        let credit = Arc::new(writer.command_slots_for_test());
+        let credit = Arc::new(writer.reserve_command_slot());
         let confirmed = title("confirmed");
         let receipt = json!({"kind":"command_result","data":{"command_id":"rename","outcome":"accepted","error":null}});
         assert!(writer.session_event(
@@ -2265,6 +2416,46 @@ mod tests {
         ));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn configured_delta_grace_notice_keeps_identity_and_cancelled_result() {
+        let writer = idle_writer();
+        for _ in 0..2 {
+            assert!(writer.session_event(
+                json!({"type":"event","run_id":"configured",
+                "provider":"codex","kind":"answer_delta","text":"partial"}),
+                SessionCapacity::Event
+            ));
+        }
+        writer.discard_session_events_after(Instant::now() + std::time::Duration::from_secs(5));
+        writer.finish_run(RunResult {
+            run_id: "configured".into(),
+            provider: "codex",
+            status: "cancelled",
+            text: None,
+            error: Some(json!({"code":"cancelled","message":"Cancelled."})),
+            native_session_id: None,
+            actual_model: None,
+            usage: None,
+            structured_output: None,
+        });
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        let mut queue = writer.shared.0.lock().unwrap();
+        let Some(Pending::Session(notice, _)) = queue.next() else {
+            panic!("discard notice");
+        };
+        assert_eq!(notice["session_ref"], "configured");
+        assert_eq!(notice["provider"], "codex");
+        assert_eq!(notice["kind"], "notice");
+        assert_eq!(
+            notice["data"],
+            json!({"reason":"events_discarded","count":2})
+        );
+        assert!(queue.next().is_none());
+        let terminal = serde_json::to_value(queue.finished.as_ref().unwrap()).unwrap();
+        assert_eq!(terminal["result"]["status"], "cancelled");
+        assert_eq!(terminal["result"]["run_id"], "configured");
+    }
+
     #[test]
     fn overflow_drops_live_updates_and_keeps_the_newest_snapshot() {
         let writer = idle_writer();
@@ -2346,7 +2537,7 @@ mod tests {
             ),
             (
                 "permissions",
-                "Invalid permissions. Expected prompt_only or workspace_read.",
+                "Invalid permissions. Expected prompt_only, workspace_read or user_cli.",
             ),
             (
                 "session",

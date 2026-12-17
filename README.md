@@ -114,3 +114,8 @@ For a check without provider access, try the
 [MIT](LICENSE) covers the project code and documentation.
 Each provider's terms govern access to its service:
 [personal use and terms](docs/integration.md#personal-use).
+
+Configured one-turn runs for Claude and Codex implement the public wire and manual
+approval API on macOS, Linux and Windows, including native deltas and auto-deny.
+Auto-approve remains disabled for both providers. See
+[configured runs](docs/configured-runs.md) for consent, discovery, receipts and refusal remedies.

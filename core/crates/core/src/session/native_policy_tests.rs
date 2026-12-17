@@ -78,6 +78,11 @@ async fn stalled(provider: Provider) {
     let home = root.path().join("home");
     fs::create_dir(&cwd).unwrap();
     fs::create_dir(&home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let scenario = root.path().join("scenario.json");
     fs::write(&scenario, script(provider, &cwd, &home).to_string()).unwrap();
     let mut environment =

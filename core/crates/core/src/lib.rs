@@ -144,6 +144,23 @@ async fn dispatch(
         }
         other => other,
     };
+    if let Inbound::Run(request) = &first {
+        *identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunIdentity {
+            run_id: request.run_id.clone(),
+            provider: request.provider,
+        });
+    }
+    if let Inbound::Run(request) = &first
+        && request.permissions == "user_cli"
+    {
+        if let Inbound::Run(request) = first {
+            session::one_turn::run(request, writer, frames, close, &stop, start).await;
+            return 0;
+        }
+        unreachable!();
+    }
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             match frame {
@@ -154,12 +171,6 @@ async fn dispatch(
     });
     match first {
         Inbound::Run(request) => {
-            *identity
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunIdentity {
-                run_id: request.run_id.clone(),
-                provider: request.provider,
-            });
             let deadline = operation::deadline_after(request.deadline_seconds, start);
             let outcome = operation::run(request, writer, &stop, deadline).await;
             // The run still owns resources the provider may be reading.

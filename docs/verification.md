@@ -465,3 +465,91 @@ loader.exec_module(live_run)
   and confirm the app renders it according to its content policy.
 - If structured results can trigger downstream work, submit a schema-valid
   but unauthorized result and verify the application refuses the action.
+
+## Private configured one-turn lifecycle
+
+The `session::one_turn` Rust unit fixtures enter through `serve` and reuse the
+session approval and cleanup state machine. They launch a synthetic child with
+one stdin prompt and preserve its exit status through cleanup. Cases cover
+screening before adapter loading, consent and route refusals, prompt and answer
+limits, native record limits, nonzero exit, blocked stdin, early EOF, descendants
+holding pipes, deadline interruption, ordinary overflow, protected approvals,
+accept-only native denial and extra input. File barriers hold the native child
+alive during interruption, approvals and saturation, and until after an answer
+is published before a nonzero exit. Cancellation uses the reader StopHandle and
+asserts the exact status and error code. Every case counts terminal publication.
+Clean/configured ordering tests use
+the same workspace and verify separate child environments in both orders and during overlap.
+
+The fixture injects trusted roots and a scripted adapter through task-local
+Rust state. It has no wire switch or environment activation. The existing
+protocol tests cover the 8 MiB inbound and 32 MiB outbound frame limits. Shared
+session tests cover approval receipt ordering, expiry, stale grants and blocked
+writes. Provider-specific startup and control checks complement these lifecycle
+fixtures. The fixtures do not establish real-account behavior; live qualification
+is recorded below.
+
+### Private Claude configured adapter checks
+
+The UC tests in `session/one_turn/tests.rs::claude_configured` pass requests
+through `serve`, S1 screening and the actual Claude stream-json adapter with
+fake CLI processes. Startup frames use auth status and system/init fields;
+no account or selected-model fields are invented in initialize.
+
+The cases cover managed file and fragment precedence, ignored files and keys,
+exact model matching, zero-exec conflict and parse refusals, account and startup
+contradictions, missing init, snapshots and excluded nested/hook output,
+approval denial, quota at entry and mid-turn, credit continuation, completion,
+nonzero exit, timeout, cancellation and live file/policy drift. Each run asserts
+one terminal result through the existing U1 harness. A fixture-local claim
+namespace keeps these checks independent of the worker account's claim store.
+
+Configured ordinary, delta and auto-deny routes for both providers passed live
+gate C on macOS, Linux and Windows on 2026-12-16 (Claude Code 2.1.348, codex-cli 0.178.0).
+Auto-approve remains disabled; see
+[policy qualification](configured-runs.md#optional-approval-policies). The managed-source
+limitations are recorded in [the provider guide](providers.md#private-claude-configured-adapter).
+
+### Private Codex configured adapter checks
+
+The Codex configured adapter runs through the same fixtures with the scripted
+App Server in `session/one_turn/tests/codex.rs`. Expected argv, RPC requests and
+refusal messages are written as literals. Cases cover:
+
+- screening before any CLI invocation and its recheck before the App Server spawn;
+- the version floor and the `--strict-config` declaration;
+- the `thread/start` reply: 22 attested fields by JSON pointer, each mutated,
+  omitted, duplicated with a decoy a last-key parser would accept, and null where
+  null is not the attested value, plus extra and missing sandbox fields and the
+  `thread/read` fallback, all with zero turns (the adopted thread ID may change);
+- account, requirements and experimental API refusals; undecided, untrusted and
+  changed trust; early settings drift;
+- account changes after the proof (other mode, other plan, sign-out, a completed
+  login) before the prompt, and sign-out during a pending approval, which is
+  denied with no later grant;
+- the final-item rule, turn outcomes, a missing completion and an answer that
+  overtakes the start response;
+- after a successful completion, a conflicting outcome or a changed or new
+  assistant item fails while identical replays pass, both before and after stdin
+  closes; after stdin closes, a request, sign-out, another account, invalid
+  settings, a delayed end and an unfinished frame each fail even when the child
+  then exits with zero, while unchanged reports pass; requests while an
+  interrupted turn awaits its acknowledgement are refused natively;
+- refused questions, permission requests, elicitations and unknown or early
+  requests; command and file approvals forwarded with a manual reply; denial of a
+  pending approval at turn end; drift interruption;
+- limits classified from `codexErrorInfo` (named kinds and HTTP 429), a final
+  `error` notification, the message text and a rejected `turn/start`, retried
+  limits that still answer, and private provider text;
+- after a valid answer, a nonzero exit, a stall with stdout open or closed and a
+  lingering descendant holding stdout, each failing and each followed by a
+  successful run on the same store.
+
+Policy (A2) replies are not exercised through these fixtures.
+`providers/codex_app_server/answer.rs` unit tests cover the delta projection a
+later configured answer-delta activation would use.
+
+Configured one-turn runs for Claude and Codex implement the public wire and manual
+approval API on macOS, Linux and Windows, including native deltas and auto-deny.
+Auto-approve remains disabled for both providers. See
+[configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

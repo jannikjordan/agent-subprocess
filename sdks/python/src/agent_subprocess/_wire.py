@@ -78,6 +78,7 @@ _OPT_IN_FIELDS = {
     "answer_deltas": "answer_deltas",
     "approval_policy": "approval_policy",
     "approval_timeout_seconds": "run_user_cli",
+    "workspace_trusted": "run_user_cli",
 }
 # The exact values each declared report field type accepts (S1a numbers:
 # integral values decode to int, fractions to Decimal; bool is distinct).
@@ -123,6 +124,10 @@ class WireError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+class MissingCoreFeature(WireError):
+    """A locally rendered capability remedy safe to preserve at handshake."""
 
 
 def _bad_request(message: str) -> WireError:
@@ -182,6 +187,8 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
     fields: dict[str, Any] = {}
+    if request.permissions == "user_cli":
+        fields["workspace_trusted"] = request.workspace_trusted
     if request.approval_policy is not None:
         from . import _protocol_tables as tables
         if request.approval_policy not in tables.APPROVAL_POLICY["values"]:
@@ -1380,10 +1387,39 @@ class InboundFrames:
         self._greeted = False
         self._finished = False
         self._last_sequence = 0
+        self._controls = None
+        self._tables = _TABLES[self._operation]
+        if "workspace_trusted" in opt_ins:
+            from ._session_wire import SessionFrames, _TABLES as session_tables
+            self._tables = {**self._tables, "session_event": session_tables["session_event"], "commands_done": session_tables["commands_done"]}
+            self._controls = SessionFrames(*self._run, ephemeral=True)
+            self._controls._greeted = True
 
-    def accept(self, line: bytes | bytearray) -> Hello | RunEvent | Finished:
-        frame = parse_frame(line, self._operation)
+    def select_credit(self, enabled: bool) -> None:
+        """Use the shared command ledger for configured run controls."""
+        assert self._controls is not None
+        self._controls.select_credit(enabled)
+
+    def command_sent(self, command_id: str, closing: bool) -> None:
+        """Record configured reply transmission before it reaches stdin."""
+        assert self._controls is not None
+        self._controls.command_sent(command_id, closing)
+
+    def accept(self, line: bytes | bytearray) -> Hello | RunEvent | Finished | dict[str, Any]:
+        frame = parse_frame(line, tables=self._tables)
         kind = frame["type"]
+        if kind in ("session_event", "commands_done"):
+            if not self._greeted or self._finished or "workspace_trusted" not in self._opt_ins:
+                raise _bad_frame("The core sent an unsolicited run control frame.")
+            assert self._controls is not None
+            self._controls._sequence = self._last_sequence
+            control = self._controls.accept(line)
+            if kind == "commands_done":
+                return control
+            if control["kind"] not in ("approval_request", "approval_resolved", "command_result", "notice"):
+                raise _bad_frame("The core sent an unsupported run control frame.")
+            self._last_sequence = self._controls._sequence
+            return control
         expected = ("event", "finished") if self._greeted else ("hello",)
         if self._finished or kind not in expected:
             raise _bad_frame("The core sent an unexpected or out-of-order frame.")
@@ -1393,6 +1429,8 @@ class InboundFrames:
 
     def _hello(self, frame: dict[str, Any]) -> Hello:
         hello = _decode_hello(frame)
+        if "approval_policy" in self._opt_ins and "approval_policy" not in hello.features:
+            raise MissingCoreFeature("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
         needed = {_OPT_IN_FIELDS.get(name, name) for name in self._opt_ins}
         if not needed <= set(hello.features):
             raise _bad_frame("The core does not support a feature the request uses.")
@@ -1415,6 +1453,8 @@ class InboundFrames:
         if frame["run_id"] != run_id or frame["provider"] != provider:
             raise _bad_frame("The core sent an event for a different run.")
         self._solicited(_OPT_IN_EVENT_KINDS.get(frame["kind"]))
+        if frame["kind"] == "answer_delta" and "workspace_trusted" in self._opt_ins and "answer_deltas" not in self._opt_ins:
+            raise _bad_frame("The core sent configured deltas the request did not opt into.")
         for name in frame.keys() & _OPT_IN_EVENT_MEMBERS.keys():
             self._solicited(_OPT_IN_EVENT_MEMBERS[name])
         sequence = _next_sequence(frame["sequence"], self._last_sequence)
@@ -1451,6 +1491,12 @@ class InboundFrames:
     def _finish(self, frame: dict[str, Any]) -> Finished:
         if self._run is not None:
             result = frame["result"]
+            if self._controls is not None and self._controls.credited:
+                barrier = self._controls.barrier
+                status = "closed" if result["status"] == "succeeded" else result["status"]
+                code = result["error"]["code"] if result["error"] else None
+                if barrier is None or barrier["status"] != status or barrier["error_code"] != code:
+                    raise _bad_frame("The terminal outcome does not match the command barrier.")
             for name in result.keys() & _OPT_IN_RESULT_FIELDS.keys():
                 self._solicited(_OPT_IN_RESULT_FIELDS[name])
             self._solicited_error(result["error"])

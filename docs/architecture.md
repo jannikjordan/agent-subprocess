@@ -439,7 +439,8 @@ Each phase is one or more PRs into `dev` with independent review.
 9. **Python workflow features (0.6.0).** Final JSON Schema output, opt-in
    Codex task reports and explicit Claude answer deltas on verified routes.
    Claude task reports remain refused on every route (#142). Clean Codex
-   deltas and configured runs remain deferred. Native Claude Code terminal
+   deltas remain deferred. Configured run APIs are implemented with all
+   provider/OS cells disabled pending qualification. Native Claude Code terminal
    handoff passed in both directions with a pre-trusted workspace:
    [evidence](verification.md#claude-code-terminal-handoff).
 10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a

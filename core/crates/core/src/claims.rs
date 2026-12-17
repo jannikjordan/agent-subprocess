@@ -91,6 +91,13 @@ impl Store {
         }
     }
 
+    /// Keep private adapter fixtures out of the real account's claim namespace.
+    #[cfg(test)]
+    pub(crate) fn with_fixture_namespace(mut self, root: PathBuf) -> Self {
+        self.test_namespace = Some(root);
+        self
+    }
+
     /// Pin the launch path and the identity used to take every claim.
     pub(crate) fn bind(&self, resume: bool, allow_missing: bool) -> Result<(), Failure> {
         if self.binding.get().is_none() {

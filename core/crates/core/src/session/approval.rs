@@ -795,13 +795,35 @@ fn policy_requires_one_use_scope_at_submission_and_native_write() {
 }
 
 #[test]
-fn policy_cells_are_disabled_and_elevated_modes_refuse() {
+fn policy_cells_follow_evidence_and_elevated_modes_refuse() {
     use serde_json::json;
     for provider in ["claude", "codex"] {
         for operation in ["run", "interactive"] {
             for mode in ["ask", "accept_edits", "plan", "auto_review", "full_access"] {
                 for retention in ["ephemeral", "persistent", "resume"] {
                     for policy in ["auto_approve", "auto_deny"] {
+                        let enabled = crate::run_rules::POLICY_EVIDENCE.contains(&(
+                            operation,
+                            provider,
+                            crate::platform::current().unwrap().name(),
+                            mode,
+                            retention,
+                            policy,
+                        ));
+                        if enabled {
+                            assert_eq!(
+                                check_policy(
+                                    Some(&json!(policy)),
+                                    operation,
+                                    provider,
+                                    mode,
+                                    retention
+                                )
+                                .unwrap(),
+                                Some(policy.to_owned())
+                            );
+                            continue;
+                        }
                         let failure = check_policy(
                             Some(&json!(policy)),
                             operation,

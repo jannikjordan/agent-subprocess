@@ -7,3 +7,5 @@ Options:
           Mentions --restricted in a description
       --listen <URL>
           Mentions --restricted in a description
+      --strict-config
+          Mentions --restricted in a description

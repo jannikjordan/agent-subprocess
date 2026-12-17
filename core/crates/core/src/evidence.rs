@@ -159,15 +159,27 @@ pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
     let Some(platform) = crate::platform::current() else {
         return Vec::new();
     };
-    run_rules::EVIDENCE
+    let mut rows: Vec<_> = run_rules::EVIDENCE
         .iter()
         .filter(|row| {
             row.1 == provider.name()
                 && row.2 == platform.name()
                 && !hooks::evidence_off(provider.name(), row.0)
+                && (row.3 != "user_cli" || configured(provider, platform))
         })
         .map(|row| vec![row.0, row.3, row.4])
-        .collect()
+        .collect();
+    if configured(provider, platform)
+        && !rows.contains(&vec!["run_user_cli", "user_cli", "ephemeral"])
+    {
+        rows.push(vec!["run_user_cli", "user_cli", "ephemeral"]);
+    }
+    if configured_deltas(provider, platform)
+        && !rows.contains(&vec![ANSWER_DELTAS, "user_cli", "ephemeral"])
+    {
+        rows.push(vec![ANSWER_DELTAS, "user_cli", "ephemeral"]);
+    }
+    rows
 }
 
 /// A run opt-in a request may carry. Each feature's name, evidence rows and
@@ -263,6 +275,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn configured_live_evidence_matches_qualified_platforms() {
+        for provider in Provider::ALL {
+            for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
+                let enabled = true;
+                assert_eq!(configured(provider, platform), enabled);
+                assert_eq!(configured_deltas(provider, platform), enabled);
+                for policy in ["auto_deny", "auto_approve"] {
+                    assert_eq!(
+                        run_rules::POLICY_EVIDENCE.contains(&(
+                            "run",
+                            provider.name(),
+                            platform.name(),
+                            "ask",
+                            "ephemeral",
+                            policy
+                        )),
+                        enabled && policy == "auto_deny"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_verified_routes_enable_run_opt_ins() {
         for provider in Provider::ALL {
             for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
@@ -295,4 +331,53 @@ mod tests {
         assert!(supports(Provider::Codex, SESSION));
         assert!(!supports(Provider::Codex, "reports"));
     }
+}
+
+/// Public vocabulary is independent of permission qualification.
+pub(crate) use crate::run_rules::CONFIGURED_UNAVAILABLE;
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_CONFIGURED_ROUTES: Vec<(Provider, Platform)>; }
+
+pub(crate) fn configured(provider: Provider, platform: Platform) -> bool {
+    if hooks::evidence_off(provider.name(), "run_user_cli") {
+        return false;
+    }
+    #[cfg(test)]
+    if let Ok(allowed) =
+        TEST_CONFIGURED_ROUTES.try_with(|rows| rows.contains(&(provider, platform)))
+    {
+        return allowed;
+    }
+    run_rules::EVIDENCE.contains(&(
+        "run_user_cli",
+        provider.name(),
+        platform.name(),
+        "user_cli",
+        "ephemeral",
+    )) && !hooks::evidence_off(provider.name(), "run_user_cli")
+}
+
+/// Configured native deltas require both independent qualifications.
+pub(crate) fn configured_deltas(provider: Provider, platform: Platform) -> bool {
+    configured(provider, platform)
+        && !hooks::evidence_off(provider.name(), ANSWER_DELTAS)
+        && configured_delta_row(provider, platform)
+}
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_CONFIGURED_DELTA_ROUTES: Vec<(Provider, Platform)>; }
+fn configured_delta_row(provider: Provider, platform: Platform) -> bool {
+    #[cfg(test)]
+    if let Ok(allowed) =
+        TEST_CONFIGURED_DELTA_ROUTES.try_with(|rows| rows.contains(&(provider, platform)))
+    {
+        return allowed;
+    }
+    run_rules::EVIDENCE.contains(&(
+        ANSWER_DELTAS,
+        provider.name(),
+        platform.name(),
+        "user_cli",
+        "ephemeral",
+    ))
 }
