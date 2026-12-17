@@ -1,0 +1,60 @@
+name: Open release PR
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Existing release/* branch ahead of main
+        type: string
+        required: true
+  workflow_call:
+    inputs:
+      branch:
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: open-release-pr-${{ inputs.branch }}
+  cancel-in-progress: false
+
+jobs:
+  open:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ${{ inputs.branch }}
+    steps:
+      - name: Open or reuse the release PR
+        run: |
+          [[ "$BRANCH" == release/?* ]]
+          git check-ref-format "refs/heads/$BRANCH"
+          ref=$(git ls-remote --exit-code --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/heads/$BRANCH")
+          head=${ref%%$'\t'*}
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]]
+          ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$head" --jq .ahead_by)
+          if [[ "$ahead" -le 0 ]]; then
+            echo "The release branch must be ahead of main." >&2
+            exit 1
+          fi
+          prs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f "head=${GITHUB_REPOSITORY_OWNER}:$BRANCH")
+          if [[ $(jq length <<< "$prs") == 0 ]]; then
+            number=$(gh api --method POST "repos/$GITHUB_REPOSITORY/pulls" \
+              -f base=main -f head="$BRANCH" -f "title=Release ${BRANCH#release/}" \
+              -f body='Promote the reviewed release branch into main.' --jq .number)
+          else
+            number=$(jq -er --arg repo "$GITHUB_REPOSITORY" '
+              select(length == 1) | .[] | select(.base.ref == "main" and
+                .head.repo.full_name == $repo and .user.login == "github-actions[bot]") | .number
+            ' <<< "$prs") || { echo "A conflicting PR already exists for $BRANCH." >&2; exit 1; }
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$number/requested_reviewers" \
+            -f 'reviewers[]=jannikjordan' --silent
+          gh workflow run release-checks.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f pr="$number"

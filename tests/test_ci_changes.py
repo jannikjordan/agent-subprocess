@@ -25,8 +25,10 @@ TABLE = (
     ("core/crates/core/src/lib.rs", SDKS),
     ("sdks/python/tests/_binaries.py", SDKS),
     ("sdks/python/tests/public_api_snapshot.json", SDKS),
-    ("scripts/ci_changes.py", SDKS),
-    (".github/workflows/windows-tests.yml", SDKS),
+    ("scripts/ci_changes.py", {**SDKS, "packaging": True}),
+    (".github/workflows/windows-tests.yml", {**SDKS, "packaging": True}),
+    (".github/dependabot.yml", {**NONE, "packaging": True}),
+    (".github/CODEOWNERS", {**NONE, "packaging": True}),
     ("scripts/package.py", {**SDKS, "packaging": True}),
     ("scripts/release.py", {**SDKS, "packaging": True}),
     (".github/workflows/release-checks.yml", {**SDKS, "packaging": True}),
@@ -67,16 +69,14 @@ TABLE = (
 class WorkflowBaseTest(unittest.TestCase):
     """A pull request cannot steer its own classification."""
 
-    def test_every_classification_diffs_from_the_event_base(self):
+    def test_the_packaging_gate_uses_the_resolved_base_classifier(self):
         workflow = (SCRIPTS.parent / ".github/workflows/release-checks.yml").read_text("utf-8")
-        steps = workflow.split("- name: Classify the changes")[1:]
-        self.assertEqual(len(steps), 2)
-        for step in steps:
-            body = step.split("- name:")[0]
-            with self.subTest(step=body[:60]):
-                self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", body)
-                # The shell never reassigns the base, from a file or otherwise.
-                self.assertNotRegex(body, r"\bBASE_SHA=")
+        self.assertIn("EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}", workflow)
+        gate = workflow.split("  classify:\n")[1].split("  artifacts:\n")[0]
+        self.assertIn("BASE_SHA: ${{ needs.candidate.outputs.base_sha }}", gate)
+        self.assertIn('git worktree add --quiet --detach "$base_tree" "$BASE_SHA"', gate)
+        self.assertIn('python "$base_tree/scripts/ci_changes.py" --base "$BASE_SHA"', gate)
+        self.assertIn('-- .github/ scripts/ci_changes.py', gate)
 
 
 class ClassifyTest(unittest.TestCase):

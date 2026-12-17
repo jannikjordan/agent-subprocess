@@ -1,0 +1,34 @@
+name: Retarget release checks
+
+on:
+  pull_request:
+    branches: [main, dev]
+    types: [edited]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: Route PR base change
+    if: github.event.changes.base
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Dispatch release checks for the live target
+        run: |
+          live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          jq -e '.state == "open" and (.base.ref == "dev" or .base.ref == "main")' \
+            <<< "$live" > /dev/null || exit 0
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" '.head.repo.full_name == $repo' \
+            <<< "$live" > /dev/null; then
+            echo "For a fork, dispatch Release checks from a same-repo ref at the PR head." >&2
+            exit 1
+          fi
+          ref=$(jq -er '.head.ref' <<< "$live")
+          gh workflow run release-checks.yml --repo "$GITHUB_REPOSITORY" --ref "$ref" -f pr="$PR"

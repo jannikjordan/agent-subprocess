@@ -1,0 +1,240 @@
+name: Release
+
+on:
+  pull_request_review:
+    types: [submitted]
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  DO_NOT_TRACK: '1'
+  GH_PROMPT_DISABLED: '1'
+
+jobs:
+  approval:
+    name: Wait for approved main checks
+    if: >-
+      github.event_name == 'pull_request_review' &&
+      github.event.review.state == 'approved' &&
+      github.event.review.user.login == 'jannikjordan' &&
+      github.event.review.author_association == 'OWNER' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.event.pull_request.user.login == 'github-actions[bot]' &&
+        startsWith(github.event.pull_request.head.ref, 'release/')) ||
+        github.event.pull_request.user.login == 'dependabot[bot]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 47
+    permissions:
+      checks: read
+      pull-requests: read
+    outputs:
+      merge: ${{ steps.wait.outputs.merge }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.review.commit_id }}
+      REVIEW: ${{ github.event.review.id }}
+    steps:
+      - name: Wait for the latest verdict for the approved head
+        id: wait
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ && "$SHA" =~ ^[0-9a-f]{40}$ && "$REVIEW" =~ ^[1-9][0-9]*$ ]]
+          deadline=$((SECONDS + 45 * 60))
+          while (( SECONDS < deadline )); do
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+            if ! jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$SHA" '
+              .base.ref == "main" and .head.repo.full_name == $repo and .head.sha == $sha and
+              (.user.login == "dependabot[bot]" or
+                (.user.login == "github-actions[bot]" and (.head.ref | startswith("release/"))))
+            ' <<< "$pr" > /dev/null; then
+              echo "PR base or head changed. Review the current head." >&2
+              exit 1
+            fi
+            if jq -e '.merged' <<< "$pr" > /dev/null; then
+              echo "Approved head already merged into main."
+              exit 0
+            fi
+            jq -e '.state == "open" and (.draft | not)' <<< "$pr" > /dev/null
+            reviews=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100")
+            if ! jq -e --arg sha "$SHA" --argjson id "$REVIEW" '
+              [ .[][] | select(.user.login == "jannikjordan" and
+                (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")) ]
+              | max_by(.id) | .id == $id and .state == "APPROVED" and
+                .author_association == "OWNER" and .commit_id == $sha
+            ' <<< "$reviews" > /dev/null; then
+              echo "The approval is no longer effective for this head." >&2
+              exit 1
+            fi
+            checks=$(gh api --paginate --slurp \
+              "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=ci-ok%20%28main%29&app_id=15368&filter=all&per_page=100")
+            result=$(jq -r '[.[].check_runs[]] | max_by(.id) | .conclusion // ""' <<< "$checks")
+            case "$result" in
+              success) echo 'merge=true' >> "$GITHUB_OUTPUT"; exit 0 ;;
+              '') sleep 30 ;;
+              *) echo "ci-ok (main) concluded $result for the approved head." >&2; exit 1 ;;
+            esac
+          done
+          echo "Timed out waiting for ci-ok (main) on the approved head." >&2
+          exit 1
+
+  merge:
+    name: Merge the approved release
+    needs: approval
+    if: needs.approval.outputs.merge == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      checks: read
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.review.commit_id }}
+      REVIEW: ${{ github.event.review.id }}
+    steps:
+      - name: Recheck approval and merge the exact head
+        run: |
+          reviews=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100")
+          jq -e --arg sha "$SHA" --argjson id "$REVIEW" '
+            [ .[][] | select(.user.login == "jannikjordan" and
+              (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")) ]
+            | max_by(.id) | .id == $id and .state == "APPROVED" and
+              .author_association == "OWNER" and .commit_id == $sha
+          ' <<< "$reviews" > /dev/null
+          checks=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=ci-ok%20%28main%29&app_id=15368&filter=all&per_page=100")
+          jq -e '[.[].check_runs[]] | max_by(.id) | .conclusion == "success"' <<< "$checks" > /dev/null
+          rules=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/rules/branches/main?per_page=100")
+          if ! jq -e '[.[][]] |
+            any(.[]; .type == "pull_request" and (.parameters |
+              .required_approving_review_count >= 1 and .require_code_owner_review and .dismiss_stale_reviews_on_push)) and
+            any(.[]; .type == "required_status_checks" and (.parameters |
+              .strict_required_status_checks_policy and
+              any(.required_status_checks[]; .context == "ci-ok (main)" and .integration_id == 15368)))
+          ' <<< "$rules" > /dev/null; then
+            echo "Main's code owner and strict CI rules must be active before automatic merges." >&2
+            exit 1
+          fi
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$SHA" '
+            .base.ref == "main" and .head.repo.full_name == $repo and .head.sha == $sha and
+            (.user.login == "dependabot[bot]" or
+              (.user.login == "github-actions[bot]" and (.head.ref | startswith("release/"))))
+          ' <<< "$pr" > /dev/null
+          if jq -e '.merged' <<< "$pr" > /dev/null; then exit 0; fi
+          jq -e '.state == "open" and (.draft | not)' <<< "$pr" > /dev/null
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$SHA"
+
+  report:
+    name: Report an unsuccessful approval merge
+    needs: [approval, merge]
+    if: always() && (needs.approval.result == 'failure' || needs.merge.result == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Link to the failed merge attempt
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
+            --body "Release could not merge this approval. See $url for the failed check or merge. Review any new head, or merge manually once the branch requirements pass."
+
+  reconcile:
+    name: Reconcile release publication
+    needs: [approval, merge, report]
+    # Even a stale approval can replace a pending push run in this group.
+    if: always()
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-release.yml
+
+  sync:
+    name: Sync main into dev
+    needs: reconcile
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+      - name: Update the reserved branch and reconcile its PR
+        run: |
+          main=$(git rev-parse HEAD)
+          git fetch origin refs/heads/dev
+          if git merge-base --is-ancestor "$main" FETCH_HEAD; then exit 0; fi
+          git merge-base "$main" FETCH_HEAD > /dev/null
+
+          prs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f "head=${GITHUB_REPOSITORY_OWNER}:sync/main")
+          number=
+          if [[ $(jq length <<< "$prs") != 0 ]]; then
+            number=$(jq -er --arg repo "$GITHUB_REPOSITORY" '
+              select(length == 1) | .[] | select(.base.ref == "dev" and
+                .head.repo.full_name == $repo and .user.login == "github-actions[bot]") | .number
+            ' <<< "$prs") || { echo "A conflicting PR uses sync/main." >&2; exit 1; }
+          fi
+          ref=refs/heads/sync/main
+          old=$(git ls-remote --refs origin "$ref")
+          old=${old%%$'\t'*}
+          if [[ "$old" != "$main" ]]; then
+            git push "--force-with-lease=$ref:$old" origin "$main:$ref"
+          fi
+          if [[ -z "$number" ]]; then
+            number=$(gh api --method POST "repos/$GITHUB_REPOSITORY/pulls" \
+              -f base=dev -f head=sync/main -f title='Sync main into dev' \
+              -f body='Bring the published release and main history back into dev.' --jq .number)
+          fi
+          pr_path="repos/$GITHUB_REPOSITORY/pulls/$number"
+          for _ in {1..10}; do
+            pr=$(gh api "$pr_path")
+            result=$(jq -r 'if .mergeable == null then "unknown" else .mergeable end' <<< "$pr")
+            [[ "$result" == unknown ]] || break
+            sleep 3
+          done
+          if jq -e '.merged and .base.ref == "dev"' <<< "$pr" > /dev/null; then exit 0; fi
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$main" '
+            .state == "open" and .base.ref == "dev" and .head.ref == "sync/main" and
+            .head.repo.full_name == $repo and .head.sha == $sha and .user.login == "github-actions[bot]"
+          ' <<< "$pr" > /dev/null
+          if [[ "$result" == false ]]; then
+            marker='<!-- release-sync-conflict -->'
+            comments=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$number/comments?per_page=100")
+            if ! jq -e --arg marker "$marker" '
+              any(.[][]; .user.login == "github-actions[bot]" and (.body | contains($marker)))
+            ' <<< "$comments" > /dev/null; then
+              gh pr comment "$number" --repo "$GITHUB_REPOSITORY" \
+                --body "$(printf '%s\n\n%s' '@jannikjordan sync/main conflicts with dev. Resolve it in a reviewed integration PR.' "$marker")"
+            fi
+            exit 0
+          fi
+          [[ "$result" == true ]] || { echo "GitHub has not calculated mergeability." >&2; exit 1; }
+          if [[ "$old" == "$main" ]] && jq -e '.auto_merge != null' <<< "$pr" > /dev/null; then exit 0; fi
+
+          gh workflow run release-checks.yml --repo "$GITHUB_REPOSITORY" --ref sync/main -f pr="$number"
+          pr=$(gh api "$pr_path")
+          if jq -e '.merged and .base.ref == "dev"' <<< "$pr" > /dev/null; then exit 0; fi
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$main" '
+            .state == "open" and .base.ref == "dev" and .head.ref == "sync/main" and
+            .head.repo.full_name == $repo and .head.sha == $sha and .user.login == "github-actions[bot]"
+          ' <<< "$pr" > /dev/null
+          gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --auto --merge --match-head-commit "$main"

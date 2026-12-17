@@ -36,8 +36,7 @@ FLAGS = {
     ),
     "packaging": (
         "scripts/package.py", "scripts/release.py", "scripts/build-requirements.txt",
-        ".github/workflows/build-artifacts.yml", ".github/workflows/publish-release.yml",
-        ".github/workflows/release-checks.yml",
+        ".github/**", "scripts/ci_changes.py",
         "core/Cargo.toml", "core/Cargo.lock",
         "sdks/python/pyproject.toml", "sdks/python/supported-features.json",
         "sdks/node/package.json", "sdks/node/package-lock.json", "sdks/node/supported-features.json",

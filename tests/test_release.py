@@ -31,7 +31,6 @@ class ReleaseTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
-        self.event_path = root / "push.json"
         self.plan = root / "plan.json"
         self.output = root / "output"
         self.assets = root / "assets"
@@ -41,31 +40,18 @@ class ReleaseTest(unittest.TestCase):
             (self.assets / name).write_bytes(name.encode())
         self.write_sums(self.names)
         self.sdist = self.assets / "agent_subprocess-0.2.1.tar.gz"
-        self.event = {
-            "ref": "refs/heads/main",
-            "created": False,
-            "deleted": False,
-            "forced": False,
-            "before": BEFORE,
-            "after": AFTER,
-        }
-        self.save_event()
         environment = {
-            "GITHUB_EVENT_NAME": "push",
-            "GITHUB_EVENT_PATH": str(self.event_path),
-            "GITHUB_REF": "refs/heads/main",
-            "GITHUB_SHA": AFTER,
+            "GITHUB_EVENT_NAME": "pull_request_review",
+            "GITHUB_SHA": BEFORE,
             "GITHUB_REPOSITORY": REPO,
         }
         self.enterContext(patch.dict(os.environ, environment))
         self.git_output = {
             ("rev-parse", "HEAD"): AFTER,
-            ("merge-base", "--is-ancestor", BEFORE, AFTER): "",
             ("show", f"{AFTER}:CHANGELOG.md"): CHANGELOG,
         }
-        # The push that moves the package: the old layout before, the new one after.
-        self.set_version(BEFORE, "0.2.0", OLD_METADATA)
         self.set_version(AFTER, "0.2.1")
+        self.published_tags = ["v0.2.0"]
         self.git = self.enterContext(patch.object(release, "git", self.read_git))
         self.target = None
         # The fake repository: its releases and their assets by name.
@@ -111,9 +97,9 @@ class ReleaseTest(unittest.TestCase):
         return entry
 
     def publish(self):
-        release.prepare(self.plan, self.output)
+        release.prepare(self.plan, self.output, main_sha=AFTER)
         with redirect_stdout(io.StringIO()):
-            release.publish(self.plan, self.assets)
+            release.publish(self.plan, self.assets, main_sha=AFTER)
 
     def commands(self):
         """The writing GitHub calls, in order."""
@@ -131,9 +117,6 @@ class ReleaseTest(unittest.TestCase):
         for name, asset in self.attached.items():
             data = (self.assets / name).read_bytes()
             self.assertEqual(asset["digest"], "sha256:" + hashlib.sha256(data).hexdigest())
-
-    def save_event(self):
-        self.event_path.write_text(json.dumps(self.event), encoding="utf-8")
 
     def set_version(self, revision, version, path=NEW_METADATA, metadata=None):
         """Lay out the package metadata of `revision` at `path` only."""
@@ -163,6 +146,11 @@ class ReleaseTest(unittest.TestCase):
             return json.dumps(refs)
         if args == ("api", f"repos/{REPO}/git/tags/{BEFORE}"):
             return json.dumps({"object": {"type": "commit", "sha": AFTER}})
+        if args == (
+            "api", f"repos/{REPO}/releases?per_page=100", "--paginate", "--jq",
+            '.[] | select(.draft == false) | .tag_name',
+        ):
+            return "\n".join(self.published_tags + [TAG for row in self.releases if not row["draft"]])
         if args[:3] == ("api", f"repos/{REPO}/releases?per_page=100", "--paginate"):
             self.assertIn(f'.tag_name == "{TAG}"', args[4])
             # Like gh, keep non-ASCII separators literal in the JSON.
@@ -219,34 +207,31 @@ class ReleaseTest(unittest.TestCase):
             str(self.plan),
             "--output",
             str(self.output),
+            "--main-sha",
+            AFTER,
         ]
         with patch.object(sys, "argv", args):
             self.assertEqual(release.main(), 0)
-        self.assertEqual(self.output.read_text(encoding="utf-8"), "publish=true\n")
+        self.assertEqual(self.output.read_text(encoding="utf-8"), f"publish=true\nsha={AFTER}\n")
         self.assertEqual(
             json.loads(self.plan.read_text(encoding="utf-8")),
             {"tag": TAG, "commit": AFTER, "notes": NOTES},
         )
-        self.github.assert_not_called()
+        self.assertEqual(self.commands(), [])
 
-    def test_unchanged_versions_skip_the_changelog(self):
+    def test_already_published_version_skips_the_changelog(self):
         self.set_version(AFTER, "0.2.0")
         del self.git_output["show", f"{AFTER}:CHANGELOG.md"]
-        release.prepare(self.plan, self.output)
+        release.prepare(self.plan, self.output, main_sha=AFTER)
         self.assertFalse(self.plan.exists())
         self.assertEqual(self.output.read_text(encoding="utf-8"), "publish=false\n")
-        self.github.assert_not_called()
+        self.assertEqual(self.commands(), [])
 
-    def test_the_old_layout_still_releases_before_the_move(self):
+    def test_missing_sdk_metadata_fails(self):
+        del self.git_output["show", f"{AFTER}:{NEW_METADATA}"]
         self.set_version(AFTER, "0.2.1", OLD_METADATA)
-        metadata = release.release_metadata()
-        self.assertEqual(metadata["tag"], TAG)
-
-    def test_missing_metadata_fails(self):
-        for candidate in (NEW_METADATA, OLD_METADATA):
-            self.git_output["ls-tree", "--full-tree", "--name-only", AFTER, "--", candidate] = ""
-        with self.assertRaisesRegex(ValueError, "no package metadata"):
-            release.prepare(self.plan, self.output)
+        with self.assertRaises(subprocess.CalledProcessError):
+            release.prepare(self.plan, self.output, main_sha=AFTER)
         self.github.assert_not_called()
 
     def test_malformed_new_metadata_does_not_fall_back(self):
@@ -255,15 +240,15 @@ class ReleaseTest(unittest.TestCase):
         self.git_output["ls-tree", "--full-tree", "--name-only", AFTER, "--", OLD_METADATA] = OLD_METADATA
         self.git_output["show", f"{AFTER}:{OLD_METADATA}"] = '[project]\nversion="0.2.1"'
         with self.assertRaises(ValueError):
-            release.prepare(self.plan, self.output)
+            release.prepare(self.plan, self.output, main_sha=AFTER)
         self.assertFalse(self.plan.exists())
 
-    def test_invalid_or_backward_versions_fail(self):
-        for version in ("0.1.9", "0.2.1-rc1", "00.2.1"):
+    def test_invalid_versions_fail(self):
+        for version in ("0.2.1-rc1", "00.2.1"):
             with self.subTest(version=version):
                 self.set_version(AFTER, version)
                 with self.assertRaisesRegex(ValueError, "version"):
-                    release.prepare(self.plan, self.output)
+                    release.prepare(self.plan, self.output, main_sha=AFTER)
         self.assertFalse(self.plan.exists())
         self.github.assert_not_called()
 
@@ -276,37 +261,26 @@ class ReleaseTest(unittest.TestCase):
             with self.subTest(changelog=changelog):
                 self.git_output["show", f"{AFTER}:CHANGELOG.md"] = changelog
                 with self.assertRaisesRegex(ValueError, "exactly one nonempty"):
-                    release.prepare(self.plan, self.output)
+                    release.prepare(self.plan, self.output, main_sha=AFTER)
         self.assertFalse(self.plan.exists())
-        self.github.assert_not_called()
+        self.assertEqual(self.commands(), [])
 
-    def test_untrusted_push_events_fail(self):
-        for key, value in (
-            ("ref", "refs/heads/dev"),
-            ("created", True),
-            ("deleted", True),
-            ("forced", True),
-            ("after", "0" * 40),
-            ("before", "HEAD"),
-        ):
-            with (
-                self.subTest(key=key, value=value),
-                patch.dict(self.event, {key: value}),
-            ):
-                self.save_event()
-                with self.assertRaises(ValueError):
-                    release.prepare(self.plan, self.output)
+    def test_unpublished_downgrade_is_rejected(self):
+        self.published_tags = ["v0.1.0", "v0.2.10", "v0.2.0"]
+        self.set_version(AFTER, "0.2.9")
+        with self.assertRaisesRegex(ValueError, "below published version 0.2.10"):
+            release.prepare(self.plan, self.output, main_sha=AFTER)
         self.assertFalse(self.plan.exists())
-        self.github.assert_not_called()
+        self.assertEqual(self.commands(), [])
 
-    def test_mismatched_checkout_and_unrelated_before_fail(self):
-        self.git_output["rev-parse", "HEAD"] = BEFORE
-        with self.assertRaisesRegex(ValueError, "checkout"):
-            release.prepare(self.plan, self.output)
-        self.git_output["rev-parse", "HEAD"] = AFTER
-        del self.git_output["merge-base", "--is-ancestor", BEFORE, AFTER]
-        with self.assertRaises(subprocess.CalledProcessError):
-            release.prepare(self.plan, self.output)
+    def test_untrusted_events_and_mismatched_checkouts_fail(self):
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request"):
+            with self.assertRaisesRegex(ValueError, "requires a Release workflow event"):
+                release.prepare(self.plan, self.output, main_sha=AFTER)
+        for sha in (None, BEFORE, "HEAD"):
+            with self.subTest(sha=sha):
+                with self.assertRaisesRegex(ValueError, "pinned main commit"):
+                    release.prepare(self.plan, self.output, main_sha=sha)
         self.assertFalse(self.plan.exists())
         self.github.assert_not_called()
 
@@ -325,13 +299,13 @@ class ReleaseTest(unittest.TestCase):
             self.commands(), ["POST releases", "upload", "PATCH releases/7"]
         )
 
-    def test_complete_published_release_with_annotated_tag_is_a_no_op(self):
-        self.existing(draft=False)
+    def test_an_annotated_tag_can_point_to_a_resumable_draft(self):
+        self.existing(draft=True)
         self.target = {"type": "tag", "sha": BEFORE}
         for name in (*self.names, "SHA256SUMS"):
             self.attach(name)
         self.publish()
-        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.commands(), ["PATCH releases/7"])
         self.assertIn(
             call("api", f"repos/{REPO}/git/tags/{BEFORE}"), self.github.call_args_list
         )
@@ -394,15 +368,12 @@ class ReleaseTest(unittest.TestCase):
         self.assert_complete_and_public()
 
     def test_conflicting_bytes_stop_before_any_write(self):
-        for draft in (True, False):
-            with self.subTest(draft=draft):
-                self.releases.clear()
-                self.attached.clear()
-                self.existing(draft=draft)
-                self.attach(self.names[0])
-                self.attach("SHA256SUMS", data=b"sums of another build")
-                with self.assertRaisesRegex(ValueError, "differs from this build"):
-                    self.publish()
+        self.existing(draft=True)
+        self.attach(self.names[0])
+        self.attach("SHA256SUMS", data=b"sums of another build")
+        with self.assertRaisesRegex(ValueError, "differs from this build"):
+            self.publish()
+        self.assertEqual(self.commands(), [])
         self.attached.clear()
         self.attach("stray.whl", data=b"stray")
         with self.assertRaisesRegex(ValueError, "unexpected asset"):
@@ -410,10 +381,10 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.commands(), [])
 
     def test_published_release_with_an_unfinished_upload_is_left_alone(self):
+        release.prepare(self.plan, self.output, main_sha=AFTER)
         self.existing(draft=False)
         self.attach(self.names[0], state="starter")
-        with self.assertRaisesRegex(ValueError, "unfinished uploads"):
-            self.publish()
+        release.publish(self.plan, self.assets, main_sha=AFTER)
         self.assertEqual(self.commands(), [])
 
     def test_release_stays_a_draft_when_the_remote_set_is_incomplete(self):
@@ -429,51 +400,49 @@ class ReleaseTest(unittest.TestCase):
             self.publish()
         self.assertNotIn("PATCH releases/7", self.commands())
 
-    def test_publish_rejects_a_changed_plan_and_dry_run_uses_no_credentials(self):
-        release.prepare(self.plan, self.output)
-        with redirect_stdout(io.StringIO()):
-            release.publish(self.plan, self.assets, dry_run=True)
+    def test_publish_rejects_a_changed_plan(self):
+        release.prepare(self.plan, self.output, main_sha=AFTER)
         self.plan.write_text(
             json.dumps({"tag": TAG, "commit": AFTER, "notes": "Other notes"}),
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(ValueError, "pushed metadata"):
-            release.publish(self.plan, self.assets)
-        self.github.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "pinned metadata"):
+            release.publish(self.plan, self.assets, main_sha=AFTER)
+        self.assertEqual(self.commands(), [])
 
     def test_rerun_uploads_only_the_missing_assets(self):
-        self.existing(draft=False)
+        self.existing(draft=True)
         self.attach("SHA256SUMS")
         self.publish()
-        self.assertEqual(self.commands(), ["upload"])
+        self.assertEqual(self.commands(), ["upload", "PATCH releases/7"])
         self.assert_complete_and_public()
 
     def test_assets_must_match_their_checksums(self):
-        release.prepare(self.plan, self.output)
+        release.prepare(self.plan, self.output, main_sha=AFTER)
         self.sdist.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "does not match"):
-            release.publish(self.plan, self.assets)
+            release.publish(self.plan, self.assets, main_sha=AFTER)
         (self.assets / "extra.whl").write_bytes(b"extra")
         with self.assertRaisesRegex(ValueError, "release set"):
-            release.publish(self.plan, self.assets)
-        self.github.assert_not_called()
+            release.publish(self.plan, self.assets, main_sha=AFTER)
+        self.assertEqual(self.commands(), [])
 
     def test_a_consistent_but_incomplete_asset_set_is_rejected(self):
-        release.prepare(self.plan, self.output)
+        release.prepare(self.plan, self.output, main_sha=AFTER)
         for name in self.names:
             if name != self.sdist.name:
                 (self.assets / name).unlink()
         self.write_sums([self.sdist.name])
         with self.assertRaisesRegex(ValueError, "release set"):
-            release.publish(self.plan, self.assets)
-        self.github.assert_not_called()
+            release.publish(self.plan, self.assets, main_sha=AFTER)
+        self.assertEqual(self.commands(), [])
 
     def test_manual_runs_rehearse_the_checkout_without_credentials(self):
         os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
         self.set_version("HEAD", "0.2.1")
         self.git_output["show", "HEAD:CHANGELOG.md"] = CHANGELOG
         with self.assertRaisesRegex(ValueError, "dry runs"):
-            release.prepare(self.plan, self.output)
+            release.prepare(self.plan, self.output, main_sha=AFTER)
         release.prepare(self.plan, self.output, dry_run=True)
         self.assertEqual(
             json.loads(self.plan.read_text(encoding="utf-8")),
@@ -484,7 +453,7 @@ class ReleaseTest(unittest.TestCase):
             release.publish(self.plan, self.assets, dry_run=True)
         self.assertIn("SHA256SUMS", output.getvalue())
         with self.assertRaisesRegex(ValueError, "dry runs"):
-            release.publish(self.plan, self.assets)
+            release.publish(self.plan, self.assets, main_sha=AFTER)
         self.github.assert_not_called()
 
     def test_rehearsal_falls_back_to_unreleased_notes(self):
@@ -497,6 +466,17 @@ class ReleaseTest(unittest.TestCase):
         plan = json.loads(self.plan.read_text(encoding="utf-8"))
         self.assertEqual((plan["tag"], plan["notes"]), ("v0.2.2", "- Next.\n"))
 
+    def test_a_version_neutral_main_tip_publishes_once_after_a_dropped_bump(self):
+        # The workflow selects the latest main tip after the bump event was
+        # displaced. GITHUB_SHA still refers to an unrelated review event.
+        self.publish()
+        self.assert_complete_and_public()
+        self.github.reset_mock()
+        release.prepare(self.plan, self.output, main_sha=AFTER)
+        self.assertTrue(self.output.read_text(encoding="utf-8").endswith("publish=false\n"))
+        release.publish(self.plan, self.assets, main_sha=AFTER)
+        self.assertEqual(self.commands(), [])
+
 
 # Host Git settings such as commit signing or hooks must not reach the fixture.
 ISOLATED_GIT = {
@@ -506,35 +486,52 @@ ISOLATED_GIT = {
 
 
 class RevisionVersionTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.enterContext(patch.dict(os.environ, ISOLATED_GIT))
+        self.git("init", "-q", "--template=")
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+            cwd=self.root,
+            encoding="utf-8",
+        ).strip()
+
+    def commit(self, path, text):
+        (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / path).write_text(text, "utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", path)
+
     def test_reads_both_layouts_from_a_subdirectory(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, ISOLATED_GIT
+        self.commit(OLD_METADATA, '[project]\nversion="0.2.0"\n')
+        (self.root / OLD_METADATA).unlink()
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        (self.root / "core").mkdir()
+        previous = os.getcwd()
+        os.chdir(self.root / "core")
+        try:
+            self.assertEqual(release.revision_version("HEAD"), "0.2.1")
+            self.assertEqual(release.revision_version("HEAD~1"), "0.2.0")
+        finally:
+            os.chdir(previous)
+
+    def test_catch_up_uses_the_first_parent_tip_after_a_version_neutral_commit(self):
+        (self.root / "CHANGELOG.md").write_text(CHANGELOG, "utf-8")
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.0"\n')
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        bump = self.git("rev-parse", "HEAD")
+        self.commit("README.md", "Version-neutral update.")
+        tip = self.git("rev-list", "--first-parent", "-1", "HEAD")
+        self.assertNotEqual(bump, tip)
+        with patch.object(release, "git", self.git), patch.object(
+            release, "github", side_effect=["v0.2.0", "v0.2.0\nv0.2.1"]
         ):
-            root = Path(directory)
-            (root / "core").mkdir()
-
-            def git(*args):
-                subprocess.run(
-                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
-                    cwd=root,
-                    check=True,
-                )
-
-            def commit(path, version):
-                (root / path).parent.mkdir(parents=True, exist_ok=True)
-                (root / path).write_text(f'[project]\nversion="{version}"\n', "utf-8")
-                git("add", "-A")
-                git("commit", "-q", "-m", version)
-
-            git("init", "-q", "--template=")
-            commit(OLD_METADATA, "0.2.0")
-            (root / OLD_METADATA).unlink()
-            commit(NEW_METADATA, "0.2.1")
-            # Git resolves pathspecs from the working directory unless told otherwise.
-            previous = os.getcwd()
-            os.chdir(root / "core")
-            try:
-                self.assertEqual(release.revision_version("HEAD"), "0.2.1")
-                self.assertEqual(release.revision_version("HEAD~1"), "0.2.0")
-            finally:
-                os.chdir(previous)
+            self.assertEqual(
+                release.release_metadata(tip, REPO),
+                {"tag": TAG, "commit": tip, "notes": NOTES},
+            )
+            self.assertIsNone(release.release_metadata(tip, REPO))

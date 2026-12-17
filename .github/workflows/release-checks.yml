@@ -3,26 +3,82 @@ name: Release checks
 on:
   pull_request:
     branches: [main, dev]
-    # edited covers a retarget. A pull request into main runs on every edit,
-    # because GitHub judges the required checks by the latest run. Other
-    # edits are ignored.
-    types: [opened, reopened, synchronize, ready_for_review, edited]
+    types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        type: string
+      open_release:
+        description: Open a release PR from this release branch during bootstrap
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  # An ignored edit gets its own group, so it cancels no run.
-  group: release-checks-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base && github.base_ref != 'main' && '-edit' || '' }}
+  group: release-checks-${{ github.event.pull_request.number || inputs.pr || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  bootstrap:
+    if: github.event_name == 'workflow_dispatch' && inputs.open_release && inputs.pr == ''
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: write
+    uses: ./.github/workflows/open-release-pr.yml
+    with:
+      branch: ${{ github.ref_name }}
+
+  candidate:
+    if: github.event_name != 'workflow_dispatch' || !inputs.open_release
+    name: Resolve release checks candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      base: ${{ steps.resolve.outputs.base }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+    steps:
+      - name: Resolve candidate
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+          EVENT_BASE: ${{ github.base_ref }}
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=$EVENT_BASE
+            base_sha=$EVENT_BASE_SHA
+            head_sha=$EVENT_HEAD_SHA
+          else
+            base=$(jq -er '.base.ref' <<< "$live")
+            base_sha=$(jq -er '.base.sha' <<< "$live")
+            head_sha=$GITHUB_SHA
+          fi
+          case "$base" in dev|main) ;; *) echo "Unsupported PR base." >&2; exit 1 ;; esac
+          printf 'base=%s\nbase_sha=%s\nhead_sha=%s\n' "$base" "$base_sha" "$head_sha" >> "$GITHUB_OUTPUT"
+          if ! jq -e --arg base "$base" --arg sha "$head_sha" '
+            .state == "open" and .base.ref == $base and .head.sha == $sha
+          ' <<< "$live" > /dev/null; then
+            echo "Stale candidate. Expected $base at $head_sha. Live base/head:"
+            jq -r '[.base.ref, .head.sha] | join(" ")' <<< "$live"
+            exit 1
+          fi
+
   fixtures:
     # The Python 3.11 jobs keep the names "Offline fixtures (<os>)"; the
     # 3.15 jobs add "Offline fixtures (<os>, Python 3.15)".
     name: Offline fixtures (${{ matrix.os }}${{ matrix.python != '3.11' && format(', Python {0}', matrix.python) || '' }})
-    if: github.event.action != 'edited' || github.event.changes.base || github.base_ref == 'main'
+    needs: candidate
     runs-on: ${{ matrix.os }}
     # The macOS job already runs 13-15 minutes on shared runners.
     timeout-minutes: 25
@@ -89,20 +145,16 @@ jobs:
       - run: python -m unittest discover -s tests -v
       - run: python scripts/check_examples.py --verbose
       # After the Rust and Python steps, so they always run and report; the
-      # SDK steps it gates follow it. A failure fails this required check
-      # (docs/sdk-conformance.md S10). Manual runs set every flag.
+      # fixture exercises the candidate classifier. The artifacts gate uses
+      # the base classifier for the packaging decision.
       - name: Classify the changes
         id: changes
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ needs.candidate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            python scripts/ci_changes.py --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
-          else
-            python scripts/ci_changes.py --all --github-output
-          fi
+          python scripts/ci_changes.py --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
       # Independent of the classifier's exit status: a missing or invalid
       # flag would silently skip the steps it gates.
       - name: Check the classifier outputs
@@ -119,12 +171,10 @@ jobs:
             esac
           done
 
-  # The release pipeline is expensive, so a pull request into dev runs it
-  # only when the classifier's packaging flag is set. Release pull requests
-  # into main and manual runs always do.
-  artifacts-gate:
-    name: Artifacts gate
-    if: github.event.action != 'edited' || github.event.changes.base || github.base_ref == 'main'
+  # The base revision decides whether a dev candidate needs packaging.
+  classify:
+    name: Classify packaging changes
+    needs: candidate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -140,13 +190,20 @@ jobs:
       - name: Classify the changes
         id: changes
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ needs.candidate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            python scripts/ci_changes.py --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
+          base_tree=$(mktemp -d)
+          git worktree add --quiet --detach "$base_tree" "$BASE_SHA"
+          # The bootstrap base may predate the new forced-packaging rules.
+          merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          forced=false
+          git diff --quiet --no-renames "$merge_base" "$HEAD_SHA" -- .github/ scripts/ci_changes.py ||
+            { [[ $? == 1 ]] || exit 1; forced=true; }
+          if [[ "$forced" == true ]]; then
+            python "$base_tree/scripts/ci_changes.py" --all --github-output
           else
-            python scripts/ci_changes.py --all --github-output
+            python "$base_tree/scripts/ci_changes.py" --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
           fi
       # Independent of the classifier's exit status: a missing or invalid
       # flag would silently skip the steps it gates.
@@ -168,11 +225,94 @@ jobs:
   # smoke on every target, without uploading a release.
   artifacts:
     name: Build artifacts
-    needs: artifacts-gate
-    # A pull request into main builds even if the gate failed; every other
-    # run builds only after the gate succeeded with the packaging flag set.
+    needs: [candidate, classify]
     if: >-
-      !cancelled() && needs.artifacts-gate.result != 'skipped' &&
-      (github.base_ref == 'main' ||
-       (needs.artifacts-gate.result == 'success' && needs.artifacts-gate.outputs.packaging == 'true'))
+      needs.candidate.outputs.base == 'main' ||
+      needs.classify.outputs.packaging == 'true'
     uses: ./.github/workflows/build-artifacts.yml
+    with:
+      ref: ${{ github.sha }}
+
+  # Keep the legacy context required during rollout. It also waits for
+  # required artifacts while the legacy Dependabot path can still arm merges.
+  artifacts-gate:
+    name: Artifacts gate
+    needs: [candidate, classify, artifacts]
+    if: always() && (github.event_name != 'workflow_dispatch' || !inputs.open_release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      BASE: ${{ needs.candidate.outputs.base }}
+      PACKAGING: ${{ needs.classify.outputs.packaging }}
+      CLASSIFY: ${{ needs.classify.result }}
+      ARTIFACTS: ${{ needs.artifacts.result }}
+    steps:
+      - name: Require packaging when selected
+        run: |
+          [[ "$CLASSIFY" == success ]]
+          if [[ "$BASE" == main || "$PACKAGING" == true ]]; then
+            [[ "$ARTIFACTS" == success ]]
+          else
+            [[ "$BASE" == dev && "$PACKAGING" == false && "$ARTIFACTS" == skipped ]]
+          fi
+
+  verdict:
+    name: ci-ok (${{ needs.candidate.outputs.base || github.base_ref || 'unresolved' }})
+    needs: [candidate, fixtures, classify, artifacts-gate, artifacts]
+    if: always() && (github.event_name != 'workflow_dispatch' || !inputs.open_release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: read
+    steps:
+      - name: Verify the live PR and required jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+          BASE: ${{ needs.candidate.outputs.base }}
+          HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
+          PACKAGING: ${{ needs.classify.outputs.packaging }}
+          RESOLVED: ${{ needs.candidate.result }}
+          FIXTURES: ${{ needs.fixtures.result }}
+          GATE: ${{ needs.artifacts-gate.result }}
+          ARTIFACTS: ${{ needs.artifacts.result }}
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+          live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          if ! jq -e --arg base "$BASE" --arg sha "$HEAD_SHA" '
+            .state == "open" and .base.ref == $base and .head.sha == $sha
+          ' <<< "$live" > /dev/null; then
+            echo "Stale verdict. Expected $BASE at $HEAD_SHA. Live base/head:"
+            jq -r '[.base.ref, .head.sha] | join(" ")' <<< "$live"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$HEAD_SHA" != "$GITHUB_SHA" ]]; then
+            echo "Dispatch tested $GITHUB_SHA, but the live PR head is $HEAD_SHA." >&2
+            exit 1
+          fi
+
+          [[ "$RESOLVED" == success && "$FIXTURES" == success && "$GATE" == success ]]
+          expected=('Artifacts gate')
+          for os in ubuntu-24.04 windows-2025 macos-26; do
+            expected+=("Offline fixtures ($os)" "Offline fixtures ($os, Python 3.15)")
+          done
+          if [[ "$BASE" == main || "$PACKAGING" == true ]]; then
+            [[ "$ARTIFACTS" == success ]]
+            expected+=('Build artifacts / Python wheels and sdist')
+            for target in aarch64-apple-darwin {aarch64,x86_64}-unknown-linux-musl {aarch64,x86_64}-pc-windows-msvc; do
+              expected+=("Build artifacts / Core ($target)" "Build artifacts / Smoke ($target)")
+            done
+          else
+            [[ "$BASE" == dev && "$PACKAGING" == false && "$ARTIFACTS" == skipped ]]
+          fi
+          jobs=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100")
+          for job in "${expected[@]}"; do
+            if ! jq -e --arg name "$job" '
+              [.[].jobs[] | select(.name == $name) | .conclusion] == ["success"]
+            ' <<< "$jobs" > /dev/null; then
+              echo "Required job missing, ambiguous or unsuccessful: $job" >&2
+              exit 1
+            fi
+          done
