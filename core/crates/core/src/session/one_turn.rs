@@ -7,9 +7,10 @@ use crate::user_cli::screen::{self, Screen};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-// Ordinary fixture outcomes must survive slow subprocess startup under load.
+// A 120-second fixture deadline leaves headroom over the observed 71-second
+// single test run under extreme Windows load.
 #[cfg(test)]
-const FIXTURE_BUDGET: Duration = Duration::from_secs(300);
+const FIXTURE_BUDGET: Duration = Duration::from_secs(120);
 
 /// Inputs supplied only by the typed `serve` fixture, never by wire fields or environment.
 #[cfg(test)]
@@ -333,16 +334,25 @@ impl Native {
     }
 }
 
-/// Await a fixture-owned file barrier within the same finite test budget.
+/// Poll a fixture condition without adding CPU load while a child is scheduled.
 #[cfg(test)]
-pub(super) async fn wait_file(path: &Path) -> Result<()> {
+pub(super) async fn poll_fixture<T>(mut poll: impl FnMut() -> Option<T>) -> Result<T> {
     tokio::time::timeout(FIXTURE_BUDGET, async {
-        while !path.exists() {
-            tokio::task::yield_now().await;
+        loop {
+            if let Some(value) = poll() {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .map_err(|_| Failure::timeout())
+}
+
+/// Await a fixture-owned file barrier within the same finite test budget.
+#[cfg(test)]
+pub(super) async fn wait_file(path: &Path) -> Result<()> {
+    poll_fixture(|| path.exists().then_some(())).await
 }
 
 /// The shared fake runner feeds exactly one prompt and retains the actual child exit.

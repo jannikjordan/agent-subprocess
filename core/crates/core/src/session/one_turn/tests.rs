@@ -213,9 +213,7 @@ async fn wire_run_mode(
         assert_eq!(receive.recv().await.unwrap()["type"], "hello");
         writeln!(send, "{frame}").unwrap();
         if cancel_start {
-            while !marker.exists() {
-                tokio::task::yield_now().await;
-            }
+            barrier(&marker).await;
             writeln!(send, "{{\"type\":\"cancel\"}}").unwrap();
         }
         let mut barrier = false;
@@ -869,13 +867,7 @@ fn held_child(case: &Case, code: i32) {
     ]}}).to_string()).unwrap();
 }
 async fn barrier(path: &Path) {
-    tokio::time::timeout(FIXTURE_BUDGET, async {
-        while !path.exists() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("file barrier");
+    wait_file(path).await.expect("file barrier");
 }
 
 #[tokio::test]
@@ -914,16 +906,14 @@ async fn published_answer_does_not_hide_a_later_nonzero_exit() {
         .run_controlled(case.request(), case.fixture(), vec![], |writer, _, _| {
             let case = &case;
             async move {
-                tokio::time::timeout(FIXTURE_BUDGET, async {
-                    loop {
-                        if writer
-                            .take_event_for_one_turn_test()
-                            .is_some_and(|e| e["kind"] == "answer_snapshot")
-                        {
-                            break;
-                        }
-                        tokio::task::yield_now().await;
+                poll_fixture(|| {
+                    if writer
+                        .take_event_for_one_turn_test()
+                        .is_some_and(|e| e["kind"] == "answer_snapshot")
+                    {
+                        return Some(());
                     }
+                    None
                 })
                 .await
                 .expect("answer while child alive");
@@ -950,16 +940,14 @@ async fn approvals_and_saturation_are_processed_while_native_child_is_alive() {
             .run_controlled(case.request(), case.fixture(), vec![], |writer, _, _| {
                 let case = &case;
                 async move {
-                    tokio::time::timeout(FIXTURE_BUDGET, async {
-                        loop {
-                            if writer
-                                .take_event_for_one_turn_test()
-                                .is_some_and(|e| e["kind"] == "approval_request")
-                            {
-                                break;
-                            }
-                            tokio::task::yield_now().await;
+                    poll_fixture(|| {
+                        if writer
+                            .take_event_for_one_turn_test()
+                            .is_some_and(|e| e["kind"] == "approval_request")
+                        {
+                            return Some(());
                         }
+                        None
                     })
                     .await
                     .expect("approval while child alive");
@@ -1144,13 +1132,7 @@ mod claude_configured {
             });
             let (result, events) = case.run_controlled(request, fixture, vec![], |writer, _, inbound| async move {
                 if mismatch { return; }
-                let card = tokio::time::timeout(FIXTURE_BUDGET, async {
-                    loop {
-                        if let Some(event) = writer.take_event_for_one_turn_test()
-                            && event["kind"] == "approval_request" { break event; }
-                        tokio::task::yield_now().await;
-                    }
-                }).await.unwrap();
+                let card = poll_fixture(|| writer.take_event_for_one_turn_test().filter(|event| event["kind"] == "approval_request")).await.unwrap();
                 let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"deny"});
                 inbound.try_send(Inbound::Command("held-reply".into(), reply.as_object().unwrap().clone())).unwrap();
             }).await;
@@ -1786,16 +1768,14 @@ mod claude_configured {
             .run_controlled(request, fixture, vec![], |writer, _, _| {
                 let case = &case;
                 async move {
-                    tokio::time::timeout(FIXTURE_BUDGET, async {
-                        loop {
-                            if let Some(event) = writer.take_event_for_one_turn_test() {
-                                if event["kind"] == "answer_snapshot" {
-                                    break;
-                                }
-                                assert_ne!(event["kind"], "approval_request", "{event}");
+                    poll_fixture(|| {
+                        if let Some(event) = writer.take_event_for_one_turn_test() {
+                            if event["kind"] == "answer_snapshot" {
+                                return Some(());
                             }
-                            tokio::task::yield_now().await;
+                            assert_ne!(event["kind"], "approval_request", "{event}");
                         }
+                        None
                     })
                     .await
                     .expect("verified answer before active approval");
@@ -2057,16 +2037,14 @@ async fn policy_reply_collect(
     granted: bool,
 ) -> Vec<Value> {
     let mut consumed = Vec::new();
-    let card = tokio::time::timeout(FIXTURE_BUDGET, async {
-        loop {
-            if let Some(e) = writer.take_event_for_one_turn_test() {
-                if e["kind"] == "approval_request" {
-                    break e;
-                }
-                consumed.push(e);
+    let card = poll_fixture(|| {
+        if let Some(e) = writer.take_event_for_one_turn_test() {
+            if e["kind"] == "approval_request" {
+                return Some(e);
             }
-            tokio::task::yield_now().await;
+            consumed.push(e);
         }
+        None
     })
     .await
     .expect("policy card");
@@ -2315,16 +2293,9 @@ async fn queued_policy_change(
     replacement: bool,
 ) {
     let next = |writer: Writer| async move {
-        tokio::time::timeout(FIXTURE_BUDGET, async {
-            loop {
-                if let Some(e) = writer.take_event_for_one_turn_test() {
-                    break e;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap()
+        poll_fixture(|| writer.take_event_for_one_turn_test())
+            .await
+            .unwrap()
     };
     let card = loop {
         let e = next(writer.clone()).await;

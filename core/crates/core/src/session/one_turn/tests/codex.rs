@@ -1032,16 +1032,14 @@ async fn configured_codex_forwards_a_command_approval_and_writes_the_manual_repl
         let (result, events) = codex
         .case
         .run_controlled(codex.request(), codex.case.fixture(), vec![], |writer, _, inbound| async move {
-            let card = tokio::time::timeout(FIXTURE_BUDGET, async {
-                loop {
+            let card = poll_fixture(|| {
                     if let Some(event) = writer.take_event_for_one_turn_test()
                         && event["kind"] == "approval_request"
                     {
-                        return event;
+                        return Some(event);
                     }
-                    tokio::task::yield_now().await;
-                }
-            })
+                    None
+                })
             .await
             .expect("forwarded approval card");
             // Lasting grants are removed from configured cards.
@@ -1358,16 +1356,14 @@ async fn configured_codex_revokes_a_pending_approval_on_an_account_change() {
         .case
         .run_controlled(codex.request(), codex.case.fixture(), vec![], |writer, _, inbound| async move {
             // Accept only after the card was resolved by the account change.
-            let card = tokio::time::timeout(FIXTURE_BUDGET, async {
-                let mut card = None;
-                loop {
+            let mut card = None;
+            let card = poll_fixture(|| {
                     match writer.take_event_for_one_turn_test() {
-                        Some(event) if event["kind"] == "approval_request" => card = Some(event),
-                        Some(event) if event["kind"] == "approval_resolved" => return card.unwrap(),
-                        _ => tokio::task::yield_now().await,
+                        Some(event) if event["kind"] == "approval_request" => { card = Some(event); None },
+                        Some(event) if event["kind"] == "approval_resolved" => Some(card.take().unwrap()),
+                        _ => None,
                     }
-                }
-            })
+                })
             .await
             .expect("resolved approval card");
             let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"accept"});
@@ -1578,13 +1574,10 @@ async fn configured_codex_keeps_the_ended_turn_while_an_interrupt_is_pending() {
                 codex.case.fixture(),
                 vec![],
                 |writer, _, inbound| async move {
-                    tokio::time::timeout(FIXTURE_BUDGET, async {
-                        while writer
+                    poll_fixture(|| {
+                        writer
                             .take_event_for_one_turn_test()
-                            .is_none_or(|event| event["kind"] != "approval_request")
-                        {
-                            tokio::task::yield_now().await;
-                        }
+                            .filter(|event| event["kind"] == "approval_request")
                     })
                     .await
                     .expect("approval card");
@@ -1750,16 +1743,14 @@ async fn configured_codex_forwards_a_file_approval_and_writes_the_manual_reply()
     let (result, _) = codex
         .case
         .run_controlled(codex.request(), codex.case.fixture(), vec![], |writer, _, inbound| async move {
-            let card = tokio::time::timeout(FIXTURE_BUDGET, async {
-                loop {
+            let card = poll_fixture(|| {
                     if let Some(event) = writer.take_event_for_one_turn_test()
                         && event["kind"] == "approval_request"
                     {
-                        return event;
+                        return Some(event);
                     }
-                    tokio::task::yield_now().await;
-                }
-            })
+                    None
+                })
             .await
             .expect("forwarded file card");
             assert_eq!(card["data"]["kind"], "file_change", "{card}");
@@ -1781,32 +1772,30 @@ async fn with_network_effect_observers<T>(
     work: impl std::future::Future<Output = T>,
 ) -> T {
     let observe = |index| async move {
-        tokio::time::timeout(FIXTURE_BUDGET, async {
-            loop {
-                // The observer can race the append of the next JSON line.
-                let snapshot =
-                    fs::read_to_string(codex.base.join("codex-observed.jsonl")).unwrap_or_default();
-                if let Some(decision) = snapshot
-                    .lines()
-                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                    .filter(|record| record["received"]["id"] == "srv-1")
-                    .find_map(|record| {
-                        record["received"]["result"]["decision"]
-                            .as_str()
-                            .map(str::to_owned)
-                    })
-                {
-                    if decision == "accept" {
-                        fs::write(
-                            codex.base.join(format!("observer-{index}-effect")),
-                            "Synthetic effect",
-                        )
-                        .unwrap();
-                    }
-                    break;
+        poll_fixture(|| {
+            // The observer can race the append of the next JSON line.
+            let snapshot =
+                fs::read_to_string(codex.base.join("codex-observed.jsonl")).unwrap_or_default();
+            if let Some(decision) = snapshot
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|record| record["received"]["id"] == "srv-1")
+                .find_map(|record| {
+                    record["received"]["result"]["decision"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+            {
+                if decision == "accept" {
+                    fs::write(
+                        codex.base.join(format!("observer-{index}-effect")),
+                        "Synthetic effect",
+                    )
+                    .unwrap();
                 }
-                tokio::task::yield_now().await;
+                return Some(());
             }
+            None
         })
         .await
         .expect("native network decision for queued effect");
