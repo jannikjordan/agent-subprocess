@@ -50,9 +50,10 @@ Released 2026-12-17.
   the operation or startup deadline. They preserve timeout, cancellation and
   launch errors. Optional inventory keeps its five-second version probe and
   uses that probe's result for configured discovery without a second check.
-- Fresh Codex operations now return `auth_check_failed` with sign-in instructions
-  when the Codex home is missing, including for ephemeral configured runs.
-  Resume still returns `session_not_found` in this case. Store checks still apply.
+- When a Codex store lookup fails because the home is missing, fresh operations
+  now return `auth_check_failed` with sign-in instructions, including for
+  ephemeral configured runs. Resume returns `session_not_found` for that
+  store lookup failure.
 - Configured one-turn close checks allow up to two seconds after the answer,
   within the existing deadline, for provider exit and cleanup.
 - Configured Claude runs wait for pending writer verification and deferred
