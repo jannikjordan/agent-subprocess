@@ -57,7 +57,8 @@ and reviews.
 2. Build in scope and use the real entry point to verify behavior. Test
    provider-independent behavior with fake CLI processes. For changes to
    provider flags, authentication behavior, permissions or event parsing,
-   check official docs and installed CLI help, and record the tested versions.
+   check official docs and installed CLI help, and record the tested
+   versions as evidence, not as support limits.
    Verify relevant failure cases alongside the success path. Report any
    unrun live checks and keep credentials and transcripts out of Git.
    Use only Haiku for live Claude Code tests. Select it explicitly.
