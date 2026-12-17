@@ -1,0 +1,23 @@
+{
+  "jsonrpc": "2.0",
+  "id": "command-request",
+  "method": "item/commandExecution/requestApproval",
+  "params": {
+    "kind": "command",
+    "threadId": "thread-synthetic",
+    "turnId": "turn-synthetic",
+    "itemId": "command-synthetic",
+    "startedAtMs": 1700000000000,
+    "environmentId": "local",
+    "approvalId": null,
+    "command": "echo synthetic",
+    "cwd": "/synthetic/workspace",
+    "commandActions": [],
+    "additionalPermissions": null,
+    "networkApprovalContext": null,
+    "proposedExecpolicyAmendment": null,
+    "proposedNetworkPolicyAmendments": null,
+    "availableDecisions": ["accept", "acceptForSession", "decline", "cancel"],
+    "reason": null
+  }
+}

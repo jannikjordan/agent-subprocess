@@ -1,0 +1,32 @@
+name: OSV scan
+
+# Daily scan of the lockfile and the Python package against osv.dev. A
+# finding fails the run and is reported to code scanning (Security tab).
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  scan:
+    name: OSV-Scanner
+    # The reusable workflow declares these permissions for its own job; the
+    # caller has to grant at least the same.
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+    with:
+      # The Python package has no runtime dependencies; what it pins is the
+      # build backend, which scripts/build-requirements.txt repeats with
+      # hashes. So the scan covers Cargo.lock and that file.
+      scan-args: |-
+        -L
+        core/Cargo.lock
+        -L
+        requirements.txt:scripts/build-requirements.txt
+      fail-on-vuln: true
+      upload-sarif: true

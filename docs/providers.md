@@ -697,7 +697,12 @@ are ignored; malformed known facts fail decoding.
 Configured one-shot runs (`operation="run", permissions="user_cli"`), native deltas
 and `auto_deny` are enabled for both providers on macOS, Linux and Windows.
 `auto_approve` remains disabled for both providers, and interactive
-policy cells remain disabled. See [policy qualification and reasons](configured-runs.md#optional-approval-policies).
+policy cells remain disabled. Codex configured `auto_approve` is unavailable on
+every OS because of missing native patch-locality proof. Omit `approval_policy`
+and handle approvals with `events()` and `reply()`, or use `auto_deny` on a
+qualified worker. Native request capture (X1) and the original shell-frame
+explanation (X2) are not established; #173 remains open. See
+[policy qualification and reasons](configured-runs.md#optional-approval-policies).
 The `approval_policy` hello bit declares vocabulary only.
 A cell needs its own operation, provider, OS, mode, retention and policy receipt;
 chat evidence cannot qualify a run. Run policies also need a configured manual route.

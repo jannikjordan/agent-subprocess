@@ -570,3 +570,7 @@ fn policy_inspects_native_scope_before_projection() {
         Some("decline")
     );
 }
+
+#[cfg(test)]
+#[path = "auto_approve_tests.rs"]
+mod auto_approve_tests;

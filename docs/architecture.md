@@ -396,7 +396,8 @@ The Python package lives in `sdks/python/src/agent_subprocess`.
   runner: `unittest` for Python. The planned runners are `node:test` and
   xUnit.
 - CI runs the core and the Python SDK on macOS 26 (Apple Silicon), Windows
-  and Linux with Python 3.11. A later SDK adds its own runtime versions.
+  and Linux with Python 3.11 (the floor) and 3.15 (the newest stable release).
+  Build and publish jobs use 3.11. A later SDK adds its own runtime versions.
   Offline coverage on an OS is reported separately from live provider evidence.
 - Live checks stay opt-in on an authorized host and record the installed CLI
   versions. Claude Code text deltas and snapshots stay in parity coverage.

@@ -204,12 +204,22 @@ and codex-cli 0.178.0 on 2026-12-16. `protocol/run-evidence.json` is the qualifi
 
 `auto_approve` ships disabled on every OS for both providers:
 
-- Codex: observed, never granted. Patch requests carry no environment
-  ([source](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server/src/bespoke_event_handling.rs#L654-L669));
-  the shell trigger is unconfirmed. [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173).
+- Codex: missing native patch-locality proof. Configured `auto_approve` is
+  disabled on macOS, Linux and Windows. Installed 0.178.0 stable and experimental
+  schemas omit environment identity on patch approvals. Continuous locality is
+  not established. Native request capture (X1) and the original shell-frame
+  explanation (X2) are not established; they require a signed-in live run.
+  [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173) remains open.
 - Claude approval requests carry no network marker. Network tools were granted
   during qualification, so the promised network refusal was not established.
   [Issue #174](https://github.com/jannikjordan/agent-subprocess/issues/174).
+
+For Codex, omit `approval_policy` and handle approvals with `events()` and
+`reply()`, or select `approval_policy="auto_deny"` on a qualified worker. No
+switch or CLI version is established as enabling automatic approval. Discovery
+and preflight currently return the shared generic policy-unavailable message;
+the reason above describes the missing qualification, not an enabled route.
+See [the refusal evidence and remaining gaps](verification.md#codex-auto-approve-disabled-outcome).
 
 The core owns automatic action eligibility and retains native evidence through
 submission. Missing execution or file-effect proof removes positive choices.

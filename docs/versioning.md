@@ -246,3 +246,23 @@ again before adding an exclusion pattern.
 | `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` |
 | `x86_64-pc-windows-msvc` | `windows-2025` |
 | `aarch64-pc-windows-msvc` | `windows-11-arm` |
+
+## Dependency updates
+
+Dependabot (`.github/dependabot.yml`) checks Cargo (`core/`), the Python
+build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
+
+- Version updates target `dev`. Minor and patch updates form one pull
+  request per ecosystem. Each major update is its own pull request. The
+  setuptools pin in `sdks/python/pyproject.toml` and
+  `scripts/build-requirements.txt` always updates together, majors included.
+- Security updates target `main`, the default branch, by GitHub design.
+- The `Dependabot auto-merge` workflow turns on auto-merge for every
+  Dependabot pull request into `dev` or `main`, majors included. GitHub merges
+  it with a merge commit once the required checks pass. A failing check
+  leaves the pull request open for a maintainer.
+- After a security pull request merges into `main`, the maintainers merge
+  `main` back into `dev`.
+- The `OSV scan` workflow scans `core/Cargo.lock` and
+  `scripts/build-requirements.txt` against osv.dev every day. A finding fails
+  the run and appears under code scanning.
