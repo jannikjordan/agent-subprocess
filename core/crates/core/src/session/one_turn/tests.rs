@@ -11,7 +11,7 @@ struct Case {
 impl Case {
     fn new(turn: Vec<Value>) -> Self {
         let root = TemporaryDirectory::for_test();
-        let base = fs::canonicalize(root.path()).unwrap();
+        let base = crate::platform::resolve(root.path()).unwrap();
         let cwd = base.join("workspace");
         let home = base.join("home");
         crate::platform::create_private_directory(&cwd).unwrap();
@@ -1767,11 +1767,35 @@ mod claude_configured {
             steps.insert(1, json!({"send":{"type":"control_request","request_id":"early",
                 "request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"early-tool","input":{}}}}));
             steps.insert(2, json!({"expect":{"type":"control_response","response":{"request_id":"early","response":{"behavior":"deny"}}}}));
-            steps.insert(6, json!({"send":{"type":"control_request","request_id":"active",
+            steps.insert(
+                7,
+                json!({"wait_for_file":"verification-observed","timeout_ms":15000}),
+            );
+            steps.insert(8, json!({"send":{"type":"control_request","request_id":"active",
                 "request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"active-tool","input":{"file_path":"synthetic.txt","content":"data"}}}}));
             steps.push(json!({"expect":{"type":"control_response","response":{"request_id":"active","response":{"behavior":"deny"}}}}));
         });
-        let (result, events) = case.run(request, fixture).await;
+        let (result, events) = case
+            .run_controlled(request, fixture, vec![], |writer, _, _| {
+                let case = &case;
+                async move {
+                    tokio::time::timeout(_BUDGET, async {
+                        loop {
+                            if let Some(event) = writer.take_event_for_one_turn_test() {
+                                if event["kind"] == "answer_snapshot" {
+                                    break;
+                                }
+                                assert_ne!(event["kind"], "approval_request", "{event}");
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("verified answer before active approval");
+                    fs::write(case.root.path().join("verification-observed"), "").unwrap();
+                }
+            })
+            .await;
         assert_eq!(result["result"]["status"], "succeeded", "{result}");
         assert_eq!(result["result"]["actual_model"], "claude-managed-model");
         assert_eq!(

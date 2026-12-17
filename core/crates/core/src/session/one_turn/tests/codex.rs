@@ -26,6 +26,13 @@ fn configured_fixture_pins_codex_store_independently_of_profile() {
         .store(&environment, &codex.case.cwd)
         .unwrap();
     let expected = crate::platform::resolve(&codex.case.home.join(".codex")).unwrap();
+    // App Server expectations use the same path spelling as OpenSession.
+    assert_eq!(
+        codex.case.cwd,
+        crate::platform::resolve(&codex.case.cwd).unwrap()
+    );
+    assert_eq!(codex.base, crate::platform::resolve(&codex.base).unwrap());
+    assert_eq!(codex.case.home.join(".codex"), expected);
     assert_eq!(crate::platform::resolve(&selected).unwrap(), expected);
     let store = crate::claims::Store::new(Provider::Codex, Some(selected));
     store.bind(false, false).unwrap();
@@ -71,7 +78,7 @@ struct Codex {
 impl Codex {
     fn new() -> Self {
         let case = Case::new(success());
-        let base = fs::canonicalize(case.root.path()).unwrap();
+        let base = crate::platform::resolve(case.root.path()).unwrap();
         crate::platform::create_private_directory(&case.home.join(".codex")).unwrap();
         Self { case, base }
     }
@@ -155,7 +162,7 @@ impl Codex {
 
     /// Initialize through the first trust read: ids 1 to 4.
     fn preflight(&self, account: Value, requirements: Value, projects: Value) -> Vec<Value> {
-        let home = fs::canonicalize(self.case.home.join(".codex")).unwrap();
+        let home = crate::platform::resolve(&self.case.home.join(".codex")).unwrap();
         let mut steps = vec![
             json!({"expect":{"id":1,"method":"initialize","params":{"clientInfo":{
                 "name":"agent_subprocess","version":env!("CARGO_PKG_VERSION")
