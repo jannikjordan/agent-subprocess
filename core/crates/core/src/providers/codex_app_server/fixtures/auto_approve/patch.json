@@ -1,0 +1,13 @@
+{
+  "jsonrpc": "2.0",
+  "id": "patch-request",
+  "method": "item/fileChange/requestApproval",
+  "params": {
+    "threadId": "thread-synthetic",
+    "turnId": "turn-synthetic",
+    "itemId": "patch-synthetic",
+    "startedAtMs": 1700000000000,
+    "reason": null,
+    "grantRoot": null
+  }
+}
