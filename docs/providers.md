@@ -294,7 +294,7 @@ plan, and keeps returned identities and diagnostics out of results.
 | --- | --- |
 | `auth_required` | Sign in through `codex login` or `claude auth login` on this worker. |
 | `subscription_required` | Select an account with a supported subscription in the CLI. An API key or free account is insufficient. |
-| `auth_check_failed` | The CLI returned an unreadable account status. Check the installed binary and try again. |
+| `auth_check_failed` | The CLI returned an unreadable account status, or the Codex home is missing. Check the installed binary. For a missing home, check `CODEX_HOME` and run `codex login` with the same environment to initialize Codex and sign in. |
 
 The check is a snapshot. Quota, workspace policy and concurrent sign-in
 changes still affect what the provider accepts when a job starts.

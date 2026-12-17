@@ -696,7 +696,11 @@ Expected codes include `cli_missing`, `invalid_request`,
 `protocol_error`, `core_error`, `timeout`, `cancelled` and, for resumed
 sessions only, `session_not_found` and `session_busy`. `core_error`
 covers a missing core, a protocol failure, a missed watchdog, or a store
-resolution or writer claim setup failure.
+resolution or writer claim setup failure. A missing Codex home on a fresh
+operation returns `auth_check_failed` with instructions to check `CODEX_HOME`
+and run `codex login` in the same environment. This also applies to ephemeral
+configured runs, which retain store identity and SQLite locality checks. A
+missing store on resume remains `session_not_found`.
 
 On Linux, claims use `<account-home>/.agent-subprocess/claims` from the OS
 account database, independently of `HOME` and XDG variables. Ancestry from `/`
