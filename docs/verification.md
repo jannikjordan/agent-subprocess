@@ -630,9 +630,9 @@ refusal messages are written as literals. Cases cover:
   lingering descendant holding stdout, each failing and each followed by a
   successful run on the same store.
 
-Policy (A2) replies are not exercised through these fixtures.
-`providers/codex_app_server/answer.rs` unit tests cover the delta projection a
-later configured answer-delta activation would use.
+Policy (A2) replies are outside these lifecycle fixtures.
+`providers/codex_app_server/answer.rs` unit tests cover the native delta
+projection used by configured answer streaming.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.

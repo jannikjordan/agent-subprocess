@@ -26,7 +26,11 @@ to the limits below and the versions recorded in the linked details.
 | [Run resume by session ID](#codex) [3] | S | S | S | N | S | N |
 | [Interactive resume by session ID](#interactive-compatibility) | S | S | N | N | N | N |
 | [Ephemeral interactive chat](#interactive-compatibility) [4] | S | S | N | N | N | N |
-| [Run answer deltas (`answer_deltas=True`)](#answer-deltas) [5] | S | R | S | R | S | R |
+| [Clean run answer deltas (`answer_deltas=True`)](#answer-deltas) [5] | S | R | S | R | S | R |
+| [Configured ephemeral run and manual approvals](configured-runs.md) [9] | S | S | S | S | S | S |
+| [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
+| [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
+| [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Structured output](#structured-output) [6] | S | S | S | S | S | S |
 | [Task reports](#task-reports) [6] | R | S | R | S | R | S |
 | [SDK to CLI TUI and back](#interactive-compatibility) [7] | S | S | N | N | N | N |
@@ -64,6 +68,10 @@ to the limits below and the versions recorded in the linked details.
    `bypassPermissions`. Codex `auto_review` uses its `workspace-write`
    sandbox; `full_access` disables its sandbox.
    [Mode evidence](verification.md#interactive-release-evidence)
+9. Configured runs use `permissions="user_cli"`, `session="ephemeral"` and
+   explicit workspace consent. Codex requires existing native workspace trust.
+   Claude auto-approve applies to eligible workspace `Read`, `Write` and
+   `Edit` requests. Interactive approval policies remain unavailable.
 
 ## Compatibility checks
 
@@ -768,8 +776,8 @@ retention, platform or native-delta claim.
 
 ### Private Codex configured adapter
 
-The Codex configured adapter is reachable only through these fixtures. It requires
-Codex CLI 0.178.0 or newer and launches `app-server --listen stdio://
+Configured one-shot runs are enabled on macOS, Linux and Windows. The Codex
+adapter requires Codex CLI 0.178.0 or newer and launches `app-server --listen stdio://
 --strict-config` with the stage-A qualified `-c` pins (routing, telemetry, remote
 control, model discovery, fast modes and both permission-request features off),
 without `--profile`. Screening is rechecked immediately before the App Server
@@ -777,9 +785,9 @@ starts. On one connection it requires the experimental API, a subscription
 account from `account/read`, requirements that leave approval scopes visible,
 existing native trust (read before and after the thread opens) and the shared
 store and SQLite containment. The guarded `thread/start` omits cwd and asks for
-an ephemeral read-only thread with on-request user review and a cleared service
-tier. The reply must report the canonical cwd and roots, exactly `readOnly` with
-`networkAccess=false`, no permission profile, provider `openai`, no service tier,
+an ephemeral read-only thread with on-request user review. The reply must report
+the canonical cwd and roots, exactly `readOnly` with `networkAccess=false`,
+no permission profile, provider `openai`, a null or bounded native service tier,
 the requested model and effort, well-formed instruction sources, an ephemeral
 thread with a null path and one local environment. Any failure ends the run
 before the prompt. An `account/updated` report other than the proven mode and

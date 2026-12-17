@@ -2,146 +2,139 @@
 
 ## Unreleased
 
-### Fixed
+## 0.8.0
 
-- Preserve the configured Claude exit verdict when stdout closes after a
-  successful turn before the session worker requests close. Wait for pending
-  writer verification and deferred result frames before judging EOF.
-
-- Allow two seconds for one-turn post-answer close checks, so scheduling delays
-  above 250 ms do not fail configured runs. Keep deadline caps, stdout validation,
-  zero-exit and descendant-settlement requirements.
-
-- Report a missing Codex home as `auth_check_failed` with setup instructions,
-  including for ephemeral configured runs, while retaining store attestation.
-
-- Report the provider and OS qualification reason for disabled configured
-  `auto_approve` cells consistently in discovery, Rust and Python errors.
-- Retain disabled Codex configured `auto_approve` on every OS because of missing
-  native patch-locality proof. Add schema-derived refusal tests and document
-  manual approvals or `auto_deny` as alternatives. Native capture and the
-  original shell-frame explanation are not established; #173 remains open.
-- Enforce the wire decimal range on every Python decimal backend, so builds
-  using the pure Python backend reject out-of-range core numbers too.
-- Centralize automatic approval eligibility in Rust with retained native scope
-  evidence and explicit missing proofs. Python selects core-qualified one-use
-  choices without inspecting commands, tools or paths.
-
-- Use the caller's deadline for required CLI version qualification instead of
-  the optional five-second inventory cap. Preserve timeout, cancellation and
-  launch errors, share successful version replies, and keep failed optional
-  probes from triggering another inventory qualification probe.
-- Await fake-core cleanup before removing exact-value test directories on
-  Windows and Linux, without retrying directory deletion.
-
-- Screen Codex's Darwin system configuration through the fixed OS path while
-  retaining user-path symlink refusals. Accept ordinary model, effort and tier
-  preferences without clearing the tier on either native request.
-- Validate Claude guarantee fields before launch, retain native preferences and
-  permission-rule handling, allow safe environment preferences, disable teams and
-  model switching for configured runs, and refuse applicable effort caps that could
-  downgrade an explicit caller selection.
-  Keep omitted native effort metadata unknown.
-
-- Accept Claude model aliases against their canonical init model family in
-  configured runs, while preserving full-ID and family mismatch refusals.
-- Accept bounded display names in Claude init metadata and identify malformed
-  init fields without exposing their values.
-
-- Fix configured Claude startup ordering, retain answer frames until init checks pass,
-  and interrupt turns on model or account mismatches.
-- Preserve manual Codex command acceptance and denial with native approval requests,
-  and classify interrupted configured turns as cancelled.
-- Keep configured-run errors within the run wire schema so workspace trust remedies
-  reach Python callers.
-
-- Reject invalid configured event windows before provider launch using the shared
-  validator. Release terminal control backpressure on cancellation through the
-  shared counted drain, without retaining discarded controls in the public queue.
+Released 2026-12-17.
 
 ### Added
 
-- Enable Claude configured `auto_approve` on macOS, Linux and Windows for
-  in-workspace Read, Write and Edit, qualified with Claude Code 2.1.351.
+- Claude configured ephemeral runs support `approval_policy="auto_approve"`
+  on macOS, Linux and Windows. The policy can grant one use of a forwarded
+  `Read`, `Write` or `Edit` request for an eligible file inside the workspace.
+  `Write` and `Edit` passed live checks with Claude Code 2.1.351 and Haiku.
+  Fixtures cover forwarded `Read` requests. Other forwarded requests are
+  refused. Native allow rules, hooks and plugins can act outside this approval
+  flow. Use a trusted workspace and keep it stable during the run.
+  [File-tool scope](docs/configured-runs.md#optional-approval-policies)
 
-- Enable live-qualified configured ordinary runs, native deltas and `auto_deny`
-  for Claude Code 2.1.348 and codex-cli 0.178.0 on macOS, Linux and Windows.
-  Codex `auto_approve` remains disabled pending locality qualification (#173).
+### Changed
 
-- Connect configured run approval policies to the shared evaluator, native scope
-  checks and receipt dispatcher for both providers. Configured auto-deny is enabled
-  on macOS, Linux and Windows; interactive policy cells remain disabled.
-  Validate approval bounds and preserve manual-route and mixed-version checks when a policy is selected.
+- To offer Claude auto-approve, update the Python SDK and any separately
+  installed core together. Call `list_providers(operation="run")` and use
+  `ProviderInfo.feature_status()` with `operation="run"`,
+  `permissions="user_cli"` and `session="ephemeral"`. Check the returned
+  `auto_approve` feature before setting `approval_policy="auto_approve"`.
+  Catch `RunSettingError` at run entry for unsupported selections. Interactive
+  approval policies remain unavailable.
+- Codex configured auto-approve is unavailable on macOS, Linux and Windows.
+  Discovery and run preflight now give the same reason, missing native
+  patch-locality proof. Continue to handle approvals manually or use
+  `auto_deny` on a qualified worker. [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173)
+- The core now decides which native approval requests qualify for automatic
+  grants. The Python SDK selects from the one-use choices the core offers and
+  requires an offered refusal. SDKs implementing the approval protocol should
+  use those choices without inferring eligibility from action previews.
+- Configured runs still require workspace and CLI setup consent through
+  `workspace_trusted=True`. Codex also requires the CLI to already trust the
+  workspace. Claude task reports remain unavailable in every mode.
+  [Workspace trust](https://github.com/jannikjordan/agent-subprocess/issues/175)
+  [Claude task reports](https://github.com/jannikjordan/agent-subprocess/issues/142)
+- Offline CI checks the Python SDK on Python 3.11 and 3.15.
 
-- Implement opt-in native answer deltas for configured Claude and Codex runs,
-  with independent provider/OS qualification, both required hello bits, bounded
-  event credit and snapshot-based final results. All six configured delta cells
-  are live-qualified. Ordinary
-  configured snapshot eligibility remains independent.
+### Fixed
 
-- Add the `run_user_cli` wire capability, keyword-only `workspace_trusted`
-  acknowledgement, configured discovery and `Session.reply()` using the shared
-  manual receipt dispatcher. Claude and Codex reuse their configured adapters.
-  macOS, Linux and Windows ordinary, delta and auto-deny cells are live-qualified.
-  Clean runs remain the default.
+- Required CLI version checks for configured runs and ephemeral chat now use
+  the operation or startup deadline. They preserve timeout, cancellation and
+  launch errors. Optional inventory keeps its five-second version probe and
+  uses that probe's result for configured discovery without a second check.
+- A missing Codex home now returns `auth_check_failed` with sign-in instructions,
+  including for ephemeral configured runs. Store checks still apply.
+- Configured one-turn close checks allow up to two seconds after the answer,
+  within the existing deadline, for provider exit and cleanup.
+- Configured Claude runs wait for pending writer verification and deferred
+  frames when stdout closes early. If a valid completed turn closes stdout
+  before the runner requests close, the process exit still determines whether
+  the run can succeed.
+- The Python SDK enforces wire decimal limits on both standard-library
+  decimal backends, including the pure Python implementation.
 
-- Add keyword-only `approval_policy` to both requests and
-  `approval_timeout_seconds` to run requests. The policy vocabulary is negotiated
-  independently of interactive support. Disabled policy cells fail before launch;
-  configured runs require their own qualification.
-- Implement automatic one-use approval replies with independent SDK and core
-  action checks, native scope filtering and a frozen-policy check at native write.
-  Policy receipts use the existing bounded dispatcher without requiring an iterator.
-- Add the private Codex configured App Server adapter behind the one-turn test
-  fixtures: screened startup with a 0.178.0 floor, same-connection account,
-  requirement and trust checks, strict thread attestation before the prompt,
-  account drift handling, command and file approvals only, the shared
-  final-item rule kept through stdout EOF, classified limits, and exit and
-  settlement checks. Configured runs remain disabled.
-- Add private Codex ordinary-source screening fixtures with bounded TOML,
-  cross-platform source discovery and shared stability checks. Configured runs
-  remain disabled.
-- Add private Claude ordinary-source screening fixtures with bounded JSON,
-  worktree discovery and settings drift checks. Configured runs remain disabled.
+## 0.7.0
 
-- Add opt-in `list_providers(operation="run" | "interactive")` to collect
-  candidate facts with extra help or fallback-version probes as needed. Default
-  inventory keeps its existing probe sequence. Synchronous feature checks never
-  launch processes and explain how to request an unprobed surface.
-- Add explicit `operation="run"` and `operation="interactive"` selectors to
-  `ProviderInfo.feature_status()`. These checks use the returned inventory
-  candidate and worker capabilities, with version remedies and deferred
-  launch checks. Chat queries default to persistent sessions and exclude
-  mode/title changes for ephemeral sessions. Calls without `operation` keep the static S/T/D behavior.
-  Configured one-shot runs and auto-deny are enabled on macOS, Linux and Windows;
-  Claude auto-approve supports the bounded file-tool scope.
+Released 2026-12-17.
+
+### Added
+
+- Run one configured turn with `RunRequest(permissions="user_cli",
+  workspace_trusted=True, session="ephemeral")`, loading the user's own CLI
+  settings, instructions, skills, hooks, plugins and MCP servers. Ordinary
+  configured runs, explicit native answer deltas and `auto_deny` are enabled
+  for Claude Code and Codex on macOS, Linux and Windows, qualified with
+  Claude Code 2.1.348 and codex-cli 0.178.0. Clean runs remain the default.
+- Add `Session.reply()` for configured manual approvals, with bounded receipts
+  settled independently of event iteration. `Client.run()` has no manual
+  approval handler. Unanswered requests are denied or interrupted.
+- Add keyword-only `approval_policy` to run and interactive requests and
+  `approval_timeout_seconds` to run requests. Configured `auto_deny` is enabled;
+  interactive policies and both providers' `auto_approve` remain disabled.
+  Codex auto-grants were not qualified
+  ([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)); Claude
+  granted network tools ([#174](https://github.com/jannikjordan/agent-subprocess/issues/174)).
+- Add opt-in `list_providers(operation="run" | "interactive")` and matching
+  `ProviderInfo.feature_status(operation=...)` checks using candidate facts
+  and worker capabilities. Inventory collects the selected operation's help
+  or fallback-version probes; synchronous feature checks never start a process.
+- Add `run_user_cli` and `approval_policy` wire capabilities, and negotiate
+  configured deltas independently from ordinary snapshot support.
+
+### Changed
+
+- Consuming projects opting into configured runs must acknowledge the workspace
+  and its CLI setup. This profile adds no isolation. Native account spending
+  preferences, including paid overage, remain the account owner's choice;
+  API-key authentication and other inference providers are refused.
+- Configured Codex requires an already trusted native workspace.
+  `workspace_trusted=True` acknowledges application consent and writes no Codex
+  trust entry. Establish trust in Codex before starting
+  ([#175](https://github.com/jannikjordan/agent-subprocess/issues/175)).
+- Check configured eligibility with `list_providers(operation="run")` followed
+  by `feature_status(operation="run", permissions="user_cli")`. Handle
+  `RunSettingError` at operation entry for excluded settings. Configured
+  persistent runs, resume, schemas and task reports remain refused.
+- SDKs implementing the wire protocol should negotiate `interactive_event_credit`
+  and the terminal command barrier to avoid approval-reply stalls under
+  backpressure. Older cores and SDKs retain the legacy transport behavior.
+  Upgrade the Python SDK and any separately deployed core together for new
+  capabilities; existing clean-run defaults are unchanged.
+- Screen ordinary configured settings before launch and detect settings drift.
+  Refuse settings that prevent enforcement of the requested model, effort,
+  account or approval mode. Retain safe native preferences and environment
+  settings; disable Claude teams and model switching for configured runs.
 
 ### Fixed
 
 - Prevent awaited interactive replies from stalling behind lossless event
-  backlogs by negotiating bounded event credit and a terminal command barrier.
-  Older cores and SDKs retain the legacy transport behavior.
-
-- Preserve native approval scope through adapter normalization and native dispatch.
-  Run policy discovery now returns the same refusal as request preflight.
-
-- Register interactive commands before waiting for a writable pipe and consume
-  their receipts independently of event iteration. Backpressure command
-  admission and preserve ordinary update truncation while approvals are pending.
-  Wait for consumer progress at exhausted control capacity, with cancellation-aware
-  draining and the existing transport watchdog bound. A consumer that stops
-  reading still fails with `consumer_stalled`. EOF and write failures
-  settle abandoned receipt waiters. Manual approval choices and chat
-  timeout semantics remain unchanged.
-
-- Recheck interactive approval decisions and exact permission scope at the
-  native write boundary. Bound native refusal writes even when chat has no
-  approval timer, and prevent further grants after a refusal write fails.
-  Existing manual approval choices remain unchanged.
-- Explain refused OverlayFS temporary storage in Codex structured-output
-  errors when no safe schema-file base is available. The error advises
-  mounting a tmpfs for `TMPDIR` or selecting a native volume. OverlayFS
-  storage remains refused; verified native storage fallbacks still work.
+  backlogs. Register commands before pipe writes, consume receipts independently
+  of iteration, and settle waiters on EOF, write failure or cancellation.
+  Exhausted control buffers wait for consumer progress within the existing
+  watchdog; stopped consumers still fail with `consumer_stalled`.
+- Recheck approval decisions, native scope and frozen policy at native write.
+  Bound refusal writes and stop granting after a refusal write fails.
+  Preserve manual Codex command acceptance and denial, and classify interrupted
+  configured turns as cancelled.
+- Validate configured event windows before provider launch. Release terminal
+  control backpressure on cancellation without retaining discarded controls.
+- Fix Claude configured startup ordering, retain answer frames until init checks
+  pass, and interrupt turns on model or account mismatches. Accept canonical
+  model aliases and bounded display names while refusing mismatches and malformed
+  metadata without exposing field values. Keep omitted effort metadata unknown.
+- Screen Codex's Darwin system configuration through the fixed OS path while
+  retaining user-path symlink refusals. Preserve ordinary model, effort and tier
+  preferences in native requests.
+- Keep configured errors within the run wire schema so workspace-trust remedies
+  reach Python callers. Make policy discovery refusals match request preflight.
+- Explain refused OverlayFS temporary storage in Codex structured-output errors
+  when no safe schema-file base exists. The remedy is a tmpfs for `TMPDIR` or a
+  native volume; verified native storage fallbacks still work.
 
 ## 0.6.0
 
