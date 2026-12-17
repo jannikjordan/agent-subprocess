@@ -647,9 +647,10 @@ baseline's stdin reads in the refusal phase. The fixture delays exit after
 The Claude missing-init/retry test formerly gave the entire operation 500 ms,
 including version, help and authentication probes. Under load it could time out
 before sending a user frame, failing its assertion that exactly one prompt was
-sent. It now uses the fixture's normal ten-second operation deadline. Its fake
-still waits indefinitely for an unreleased file, so the test exercises deadline
-termination and checks that the prompt was sent once.
+sent. It now uses the fixture's normal ten-second operation deadline, starting
+before probes. The fake's unreleased-file wait has its own ten-second timeout,
+starting later when the script reaches that step. The test requires the operation
+to time out and checks that the prompt was sent once.
 
 Two configured Codex tests have successful control cases that require normal
 process exit and output EOF within the production 250 ms one-turn close budget

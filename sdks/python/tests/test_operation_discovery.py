@@ -163,10 +163,17 @@ class OperationDiscoveryTest(unittest.TestCase):
 
 class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_overlapping_inventories_keep_their_own_hello_after_settlement(self):
+        await self.overlapping_inventories()
+
+    async def test_failed_inventory_still_closes_every_started_transport(self):
+        with self.assertRaisesRegex(RuntimeError, 'injected inventory failure'):
+            await self.overlapping_inventories(fail=True)
+
+    async def overlapping_inventories(self, *, fail=False):
+        """Exercise concurrent inventories and their cleanup on an injected failure."""
         # Exercise the actual transport frame reader with two scripted core processes.
         import os
-        import tempfile
-        from agent_subprocess import _core, _client
+        from agent_subprocess import _client
         from _binaries import fake_core
         from _scenarios import install_sidecar
         async with self.case_directory() as directory:
@@ -190,12 +197,31 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                 install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
                 binaries.append(binary)
             transports = []
+
+            async def assert_closed():
+                self.assertEqual(len(transports), 3)
+                self.assertTrue(directory.is_dir(), 'removed before closure check')
+                self.assertTrue(all(owner._cleaned.done() for owner in transports))
+
+            # Registered first, so this assertion runs after every closed callback.
+            self.addAsyncCleanup(assert_closed)
+
             def transport(_, operation, sink):
-                value = _core.CoreTransport(binaries[len(transports)], operation, sink)
+                value = self.scoped_transport(binaries[len(transports)], operation, sink)
                 transports.append(value)
+                if fail and len(transports) == 1:
+                    async def failed_result():
+                        raise RuntimeError('injected inventory failure')
+                    value.result = failed_result
                 return value
+
             with patch.object(_client, 'CoreTransport', transport):
-                a, b, old = await asyncio.gather(*(Client().list_providers(operation='run') for _ in range(3)))
+                tasks = [asyncio.create_task(Client().list_providers(operation='run')) for _ in range(3)]
+                try:
+                    a, b, old = await asyncio.gather(*tasks)
+                finally:
+                    # Observe sibling results even when gather propagates a failure.
+                    await asyncio.gather(*tasks, return_exceptions=True)
             for owner in transports:
                 await owner.closed()
             self.assertTrue(statuses(a[0])['reports'].available, (a[0], statuses(a[0])['reports']))

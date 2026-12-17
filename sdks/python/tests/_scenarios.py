@@ -198,6 +198,34 @@ class ScopedCoreTestMixin:
     @asynccontextmanager
     async def core_scope(self):
         """Drain this group's transports before reusing its fixture files."""
-        async with AsyncExitStack() as cleanup:
+        cleanup = AsyncExitStack()
+        try:
             with patch.object(self, "addAsyncCleanup", cleanup.push_async_callback):
                 yield
+        finally:
+            # Shielding alone lets the caller unwind while cleanup still runs.
+            # Retain and join the task before a containing directory can exit.
+            async def close():
+                try:
+                    await cleanup.aclose()
+                except BaseException as error:
+                    # Carry the error back to the owner, including cancellation.
+                    # A cancelled shield may otherwise log it as unobserved.
+                    return error
+                return None
+
+            closing = asyncio.create_task(close())
+            cancelled = None
+            while True:
+                try:
+                    await asyncio.shield(closing)
+                    break
+                except asyncio.CancelledError as error:
+                    cancelled = error
+                    if closing.done():
+                        break
+            cleanup_error = closing.result()
+            if cleanup_error is not None:
+                raise cleanup_error
+            if cancelled is not None:
+                raise cancelled
