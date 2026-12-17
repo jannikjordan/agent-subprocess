@@ -35,6 +35,7 @@ jobs:
           GH_TOKEN: ${{ github.workflow == 'Release' && github.token || '' }}
           REHEARSAL: ${{ github.workflow == 'Publish release' }}
         run: |
+          set -euo pipefail
           args=(prepare --plan "$RUNNER_TEMP/release.json" --output "$GITHUB_OUTPUT")
           if [[ "$REHEARSAL" == true ]]; then
             args+=(--dry-run)

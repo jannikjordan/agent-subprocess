@@ -102,6 +102,7 @@ jobs:
     steps:
       - name: Link to the failed merge attempt
         run: |
+          set -euo pipefail
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
             --body "Release could not merge this approval. See $url for the failed check or merge. Review any new head, or merge manually once the branch requirements pass."

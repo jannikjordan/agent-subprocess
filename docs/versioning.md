@@ -160,8 +160,15 @@ ref's workflow declares it. If the workflow lacks a `pr` input, the router
 asks for a push so CI can start on the new base.
 
 Only maintainers start reruns. Release waits for active checks for the
-approved PR into main and reads the verdict from its latest suite. A
-cancelled rerun can leave an earlier green result in place on the same SHA.
+approved PR into main and reads the verdict from its latest suite. For
+older runs that lack the PR and base in their name, Release requires the
+GitHub API to associate the run with that PR, base and head SHA. If that
+association is unavailable, push a commit to the PR branch to start
+fresh CI, then approve the new head.
+
+A cancelled first attempt without a verdict blocks approval. A cancelled
+rerun without a replacement verdict can use an earlier verdict from the
+same run on the same SHA.
 
 For the first release while **Open release PR** is still being registered
 on main, run the existing **Release checks** workflow at the updated

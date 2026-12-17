@@ -23,6 +23,7 @@ jobs:
     steps:
       - name: Dispatch release checks for the live target
         run: |
+          set -euo pipefail
           live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
           jq -e '.state == "open" and (.base.ref == "dev" or .base.ref == "main")' \
             <<< "$live" > /dev/null || exit 0
@@ -35,9 +36,13 @@ jobs:
           base=$(jq -er '.base.ref' <<< "$live")
           sha=$(jq -er '.head.sha' <<< "$live")
           tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" --jq .tree.sha)
-          blob=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$tree?recursive=1" | jq -r '
-            if .truncated then error("Cannot inspect the head workflow in a truncated tree")
-            else .tree[] | select(.path == ".github/workflows/release-checks.yml" and .type == "blob") | .sha
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          blob=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$tree?recursive=1" | jq -er '
+            if .truncated != false or (.tree | type) != "array" then
+              error("Cannot inspect the head workflow without a complete tree")
+            else
+              [.tree[] | select(.path == ".github/workflows/release-checks.yml" and .type == "blob") | .sha]
+              | first // ""
             end
           ')
           inputs=none

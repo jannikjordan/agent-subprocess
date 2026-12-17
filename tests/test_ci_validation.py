@@ -95,13 +95,31 @@ class ApprovalTest(unittest.TestCase):
         other = suite(5, 5, status="queued", display_title="Release checks / PR 21 / main")
         dev = suite(6, 6, status="queued", display_title="Release checks / PR 17 / dev")
         ambiguous = suite(7, 7, display_title="Ambiguous", pull_requests=[release_pr(), {"number": 21}])
-        legacy_dispatch = suite(8, 8, event="workflow_dispatch", display_title="Older dispatch")
+        legacy_dispatch = suite(8, 8, event="workflow_dispatch", display_title="Older dispatch", pull_requests=[])
         other_link = suite(9, 9, status="queued", pull_requests=[{**release_pr(), "number": 21}])
         dev_link = suite(10, 10, status="queued", pull_requests=[{**release_pr(), "base": {"ref": "dev"}}])
         with patch.object(ci, "paged", return_value=[
             fork, other, dev, ambiguous, main, manual, legacy, legacy_dispatch, other_link, dev_link,
         ]):
             self.assertEqual(ci.relevant_runs(REPO, release_pr()), [main, manual, legacy])
+
+    def test_legacy_dispatch_requires_an_api_link_to_the_exact_pr_base_and_head(self):
+        def legacy(run_id, links):
+            return suite(
+                run_id, run_id, event="workflow_dispatch", display_title="Older dispatch",
+                pull_requests=links,
+            )
+
+        correct = legacy(1, [release_pr()])
+        missing = legacy(2, [])
+        other_pr = legacy(3, [{**release_pr(), "number": 21}])
+        other_base = legacy(4, [{**release_pr(), "base": {"ref": "dev"}}])
+        other_sha = legacy(5, [{**release_pr(), "head": {**release_pr()["head"], "sha": OLDER}}])
+        ambiguous = legacy(6, [release_pr(), {**release_pr(), "number": 21}])
+        with patch.object(ci, "paged", return_value=[
+            missing, other_pr, other_base, other_sha, ambiguous, correct,
+        ]):
+            self.assertEqual(ci.relevant_runs(REPO, release_pr()), [correct])
 
     def test_active_suite_blocks_a_previous_green_verdict(self):
         for status in ("queued", "pending", "waiting", "in_progress", "requested"):
@@ -130,6 +148,23 @@ class ApprovalTest(unittest.TestCase):
             self.assertEqual(ci.verdict_state(REPO, [suite(1, 1), suite(2, 2)], MAIN), "missing")
             self.assertEqual(verdict.call_count, 1)
 
+    def test_cancelled_first_attempt_blocks_an_earlier_green_suite(self):
+        cancelled = suite(2, 2, conclusion="cancelled")
+        earlier = suite(1, 1)
+        with patch.object(ci, "attempt_verdict", side_effect=[None, "success"]) as verdict:
+            self.assertEqual(ci.verdict_state(REPO, [earlier, cancelled], MAIN), "cancelled")
+        verdict.assert_called_once_with(REPO, cancelled, MAIN)
+
+    def test_cancelled_rerun_without_any_prior_verdict_blocks(self):
+        first = suite(1, 1, conclusion="cancelled")
+        rerun = suite(1, 3, run_attempt=2, conclusion="cancelled")
+        with (
+            patch.object(ci, "attempt_verdict", side_effect=[None, None, "success"]) as verdict,
+            patch.object(ci, "api", return_value=first),
+        ):
+            self.assertEqual(ci.verdict_state(REPO, [suite(2, 2), rerun], MAIN), "cancelled")
+        self.assertEqual(verdict.call_count, 2)
+
     def test_cancelled_rerun_without_a_verdict_can_use_the_previous_green(self):
         previous = suite(1, 1)
         cancelled = suite(1, 3, run_attempt=2, conclusion="cancelled")
@@ -144,7 +179,7 @@ class ApprovalTest(unittest.TestCase):
     def test_cancelled_rerun_does_not_skip_an_intervening_failed_suite(self):
         cancelled = suite(1, 3, run_attempt=2, conclusion="cancelled")
         with (
-            patch.object(ci, "attempt_verdict", side_effect=[None, "failure"]) as verdict,
+            patch.object(ci, "attempt_verdict", side_effect=[None, "success", "failure"]) as verdict,
             patch.object(ci, "api", return_value=suite(1, 1)),
         ):
             self.assertEqual(ci.verdict_state(REPO, [cancelled, suite(2, 2)], MAIN), "failure")

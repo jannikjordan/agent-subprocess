@@ -33,6 +33,7 @@ jobs:
     steps:
       - name: Open or reuse the release PR
         run: |
+          set -euo pipefail
           [[ "$BRANCH" == release/?* ]]
           git check-ref-format "refs/heads/$BRANCH"
           ref=$(git ls-remote --exit-code --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/heads/$BRANCH")

@@ -132,11 +132,7 @@ def relevant_runs(repo: str, pr: dict) -> list[dict]:
         ):
             continue
         named = run["display_title"] == title
-        if run["event"] == "workflow_dispatch":
-            if named:
-                matching.append(run)
-            continue
-        links = run["pull_requests"]
+        links = run.get("pull_requests") or []
         linked = any(
             item["number"] == number and matches_head(item, "main", head["sha"])
             for item in links
@@ -176,18 +172,29 @@ def verdict_state(repo: str, runs: list[dict], sha: str) -> str:
     """Use the newest relevant start, retaining the cancelled-rerun exception."""
     if any(run["status"] != "completed" for run in runs):
         return "pending"
-    candidates = runs.copy()
+    candidates = [(run, None) for run in runs]
     while candidates:
-        run = max(candidates, key=lambda item: (item.get("run_started_at") or item["created_at"], item["id"]))
-        candidates.remove(run)
-        verdict = attempt_verdict(repo, run, sha)
+        candidates.sort(
+            key=lambda item: (item[0].get("run_started_at") or item[0]["created_at"], item[0]["id"])
+        )
+        run, verdict = candidates.pop()
+        if verdict is None:
+            verdict = attempt_verdict(repo, run, sha)
         if verdict is not None:
             return verdict
         if run["conclusion"] != "cancelled":
             return "missing"
-        # A cancelled attempt without a verdict can leave an older check intact.
-        if run["run_attempt"] > 1:
-            candidates.append(api(repo, attempt_path({**run, "run_attempt": run["run_attempt"] - 1})))
+        # Only a rerun with evidence from a prior attempt can fall back.
+        while run["run_attempt"] > 1:
+            run = api(repo, attempt_path({**run, "run_attempt": run["run_attempt"] - 1}))
+            verdict = attempt_verdict(repo, run, sha)
+            if verdict is not None:
+                candidates.append((run, verdict))
+                break
+            if run["conclusion"] != "cancelled":
+                return "missing"
+        else:
+            return "cancelled"
     return "pending"
 
 

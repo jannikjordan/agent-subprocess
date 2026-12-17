@@ -34,6 +34,7 @@ jobs:
           SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_ACTOR: ${{ github.event.workflow_run.actor.login }}
         run: |
+          set -euo pipefail
           [[ "$HEAD_REPO" == "$GITHUB_REPOSITORY" && "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 0
           id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-checks.yml" --jq .id)
           [[ "$WORKFLOW" == "$id" ]] || exit 0
@@ -67,6 +68,7 @@ jobs:
     steps:
       - name: Comment once for the current green head
         run: |
+          set -euo pipefail
           marker="<!-- dependabot-main-green:$SHA -->"
           comments=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100")
           if jq -e --arg marker "$marker" '
@@ -104,6 +106,7 @@ jobs:
     steps:
       - name: Merge the green dev head
         run: |
+          set -euo pipefail
           checks=$(gh api --paginate --slurp \
             "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=ci-ok%20%28dev%29&app_id=15368&filter=all&per_page=100")
           jq -e --argjson suite "$SUITE" '

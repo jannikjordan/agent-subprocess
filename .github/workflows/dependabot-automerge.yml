@@ -41,6 +41,7 @@ jobs:
           UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
           DEPENDENCIES: ${{ steps.metadata.outputs.dependency-names }}
         run: |
+          set -euo pipefail
           echo "Auto-merge for ${DEPENDENCIES} (${UPDATE_TYPE})" >> "$GITHUB_STEP_SUMMARY"
           live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
           jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$SHA" '

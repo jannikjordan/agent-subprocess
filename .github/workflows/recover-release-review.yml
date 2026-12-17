@@ -29,6 +29,7 @@ jobs:
     steps:
       - name: Dispatch a main-only recovery if the eligible review could not reconcile
         run: |
+          set -euo pipefail
           id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml" --jq .id)
           [[ "$WORKFLOW" == "$id" ]] || exit 0
           jobs=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?filter=latest&per_page=100")

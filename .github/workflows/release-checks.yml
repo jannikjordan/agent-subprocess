@@ -62,6 +62,7 @@ jobs:
           EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
           [[ "$PR" =~ ^[1-9][0-9]*$ ]]
           live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -163,6 +164,7 @@ jobs:
           BASE_SHA: ${{ needs.candidate.outputs.base_sha }}
           HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
         run: |
+          set -euo pipefail
           python scripts/ci_changes.py --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
       # Independent of the classifier's exit status: a missing or invalid
       # flag would silently skip the steps it gates.
@@ -198,6 +200,7 @@ jobs:
           BASE_SHA: ${{ needs.candidate.outputs.base_sha }}
           HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
         run: |
+          set -euo pipefail
           base_tree=$(mktemp -d)
           git worktree add --quiet --detach "$base_tree" "$BASE_SHA"
           # The bootstrap base may predate the new forced-packaging rules.
