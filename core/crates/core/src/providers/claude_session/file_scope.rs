@@ -47,12 +47,14 @@ fn target<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
 }
 
 /// Missing or unsupported observations remain absent rather than widening scope.
-pub(super) fn qualify(tool: &str, input: &Value, context: &Context<'_>) -> Option<Qualification> {
+pub(super) fn qualify(
+    tool: &str,
+    input: &Value,
+    context: &Context<'_>,
+    blocked: &[Value],
+) -> Option<Qualification> {
     let native = target(tool, input)?;
-    // Windows native spelling/reparse equivalence is not yet qualified. Keep it refused.
-    if cfg!(windows) {
-        return None;
-    }
+    #[cfg(not(windows))]
     if native.contains(['\0', '\\', ':'])
         || native.starts_with("//")
         || native.split('/').any(|part| matches!(part, "." | ".."))
@@ -61,17 +63,27 @@ pub(super) fn qualify(tool: &str, input: &Value, context: &Context<'_>) -> Optio
     }
     let path = context.workspace.resolve(Path::new(native)).ok()?;
     // Exact spelling avoids native normalization and symlink interpretation assumptions.
-    if path.resolved().as_os_str() != Path::new(native).as_os_str() {
+    if !same_spelling(Path::new(native), path.resolved()) {
         return None;
     }
     if tool != "Read" && path.exists() && path.link_count() != Some(1) {
         return None;
     }
-    if !path.exists() && (tool != "Write" || Path::new(native).parent()? != path.nearest_existing())
+    if !path.exists()
+        && (tool != "Write" || !same_spelling(Path::new(native).parent()?, path.nearest_existing()))
     {
         return None;
     }
     let path = path.excluding_screened(context.screen).ok()?;
+    let mut paths = Vec::new();
+    for value in blocked {
+        let blocked = context.workspace.resolve(Path::new(value.as_str()?)).ok()?;
+        if blocked.resolved() != path.resolved() {
+            return None;
+        }
+        paths.push(blocked.excluding_screened(context.screen).ok()?);
+    }
+    paths.push(path);
     Some(Qualification {
         thread: Proof::Proven(context.thread.to_owned()),
         native_turn: Proof::Proven(context.prompt.to_owned()),
@@ -81,8 +93,22 @@ pub(super) fn qualify(tool: &str, input: &Value, context: &Context<'_>) -> Optio
         closed_schema: Proof::Proven(true),
         local_execution: Proof::Proven(true),
         bounded_effects: Proof::Proven(true),
-        paths: vec![path],
+        paths,
     })
+}
+
+/// Compare ordinary native names with canonical names without admitting namespaces.
+fn same_spelling(native: &Path, resolved: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        native.as_os_str() == resolved.as_os_str()
+    }
+    #[cfg(windows)]
+    {
+        let resolved = crate::platform::simplify(resolved.to_path_buf());
+        // Preserve component case rather than assuming Unicode case folding matches Windows.
+        native.components().eq(resolved.components())
+    }
 }
 
 #[cfg(test)]

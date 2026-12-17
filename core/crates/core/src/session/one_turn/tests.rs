@@ -1242,8 +1242,7 @@ mod claude_configured {
                 } else {
                     "Write"
                 };
-                // Windows native file-tool forms remain unqualified.
-                let granted = policy == "auto_approve" && scope == "single" && !cfg!(windows);
+                let granted = policy == "auto_approve" && scope == "single";
                 let payload = if granted {
                     json!({"behavior":"allow","updatedInput":input})
                 } else {

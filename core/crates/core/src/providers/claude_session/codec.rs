@@ -119,6 +119,7 @@ pub(super) fn deny(id: &str, message: Option<&str>, interrupt: bool) -> Value {
 
 pub(super) struct Approval {
     closed_request: bool,
+    blocked_paths: Vec<Value>,
     pub(super) input: Option<Arc<Value>>,
     pub(super) request: Request,
 }
@@ -135,7 +136,8 @@ impl Approval {
         let Some(tool) = self.request.preview["action"]["tool"].as_str() else {
             return;
         };
-        let Some(proof) = super::file_scope::qualify(tool, input, context) else {
+        let Some(proof) = super::file_scope::qualify(tool, input, context, &self.blocked_paths)
+        else {
             return;
         };
         if let Some(evidence) = self.request.evidence.take() {
@@ -155,13 +157,39 @@ impl Approval {
             object.keys().all(|key| {
                 matches!(
                     key.as_str(),
-                    "subtype" | "tool_name" | "input" | "tool_use_id"
+                    "subtype"
+                        | "tool_name"
+                        | "input"
+                        | "tool_use_id"
+                        | "description"
+                        | "display_name"
+                        | "permission_suggestions"
+                        | "decision_reason"
+                        | "decision_reason_type"
+                        | "suggestions"
+                        | "blockedPath"
+                        | "blocked_path"
+                        | "decisionReason"
+                        | "toolUseID"
+                        | "agentID"
+                        | "agent_id"
                 )
             }) && data["subtype"] == "can_use_tool"
                 && data["tool_name"] == tool
+                && !tool.is_empty()
+                && data["input"].is_object()
         });
         let item = id(&data["tool_use_id"])?.to_owned();
         let native = (!over_preview_cap(data)).then(|| data.clone());
+        // Metadata is never forwarded. Only bounded blocked targets supply scope constraints.
+        let blocked_paths = if native.is_some() {
+            ["blocked_path", "blockedPath"]
+                .into_iter()
+                .filter_map(|key| data.get(key).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let input = data["input"].take();
         let truncated = over_preview_cap(&input);
         let (kind, decisions) = if tool == "AskUserQuestion" {
@@ -207,6 +235,7 @@ impl Approval {
             request,
             input,
             closed_request,
+            blocked_paths,
         })
     }
 }
@@ -278,4 +307,13 @@ fn refusal_only_requests_retain_no_oversized_input() {
         assert_eq!(approval.request.preview["truncated"], true);
         assert!(approval.request.preview.to_string().len() < 200);
     }
+}
+
+#[test]
+fn oversized_metadata_retains_no_blocked_targets_or_evidence() {
+    let mut data = json!({"subtype":"can_use_tool", "tool_name":"Write", "tool_use_id":"item",
+        "input":{"file_path":"/synthetic", "content":"data"}, "blocked_path":"x".repeat(300 * 1024)});
+    let approval = Approval::new(1, 1, "request", &mut data, "Write").unwrap();
+    assert!(approval.blocked_paths.is_empty());
+    assert!(approval.request.evidence.is_none());
 }

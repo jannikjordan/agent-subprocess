@@ -14,7 +14,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let temp = TemporaryDirectory::for_test();
-        let root = fs::canonicalize(temp.path()).unwrap();
+        let root = crate::platform::resolve(temp.path()).unwrap();
         let workspace = Workspace::retain(&root).unwrap();
         let screen = Screen::new(
             Provider::Claude,
@@ -142,7 +142,6 @@ fn documented_schemas_are_closed_and_types_are_required() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn ordinary_files_and_direct_creation_offer_one_use_original_input() {
     let f = Fixture::new();
@@ -294,7 +293,7 @@ fn queued_positive_is_retired_by_independent_scope_mutations() {
 
 #[cfg(windows)]
 #[test]
-fn windows_forms_remain_unqualified_before_target_access() {
+fn windows_unsupported_forms_are_refused() {
     let f = Fixture::new();
     for path in [
         "C:relative",
@@ -314,11 +313,13 @@ fn windows_forms_remain_unqualified_before_target_access() {
     ] {
         let mut input = f.input("Write");
         input["file_path"] = json!(path);
-        assert!(qualify("Write", &input, &f.context()).is_none(), "{path}");
+        assert!(
+            qualify("Write", &input, &f.context(), &[]).is_none(),
+            "{path}"
+        );
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn native_envelope_and_excluded_tool_mutations_remove_positive() {
     let f = Fixture::new();
@@ -356,11 +357,10 @@ fn native_envelope_and_excluded_tool_mutations_remove_positive() {
             "{tool}"
         );
     }
-    for mutation in ["extra", "suggestions", "tool", "subtype"] {
+    for mutation in ["extra", "tool", "subtype"] {
         let mut frame = json!({"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"item","input":f.input("Write")});
         match mutation {
             "extra" => frame["extra_authority"] = json!(true),
-            "suggestions" => frame["permission_suggestions"] = json!([]),
             "tool" => frame["tool_name"] = json!("Edit"),
             "subtype" => frame["subtype"] = json!("other"),
             _ => unreachable!(),
@@ -397,8 +397,10 @@ fn synthetic_fake_cli_observes_one_use_reply_and_effect_controls() {
             "Read"
         });
         let positive = matches!(tool, "Read" | "Write" | "Edit");
-        let request =
-            json!({"subtype":"can_use_tool","tool_name":tool,"tool_use_id":"item","input":input});
+        // Observed 2.1.351 outer key names, with synthetic metadata values.
+        let request = json!({"subtype":"can_use_tool","tool_name":tool,"tool_use_id":"item","input":input,
+            "description":"Synthetic","display_name":"Synthetic","permission_suggestions":[{"type":"synthetic"}],
+            "decision_reason":null,"decision_reason_type":"synthetic"});
         let payload = if positive {
             json!({"behavior":"allow","updatedInput":input})
         } else {
@@ -443,5 +445,119 @@ fn synthetic_fake_cli_observes_one_use_reply_and_effect_controls() {
         assert!(child.wait().unwrap().success(), "{tool}");
         assert_eq!(f.root.join("effect").exists(), positive, "{tool}");
         assert_eq!(fs::read_to_string(f.root.join("file")).unwrap(), "old");
+    }
+}
+
+#[test]
+fn observed_metadata_is_ignored_and_blocked_targets_constrain_qualification() {
+    let f = Fixture::new();
+    fs::write(f.root.join("file"), "old").unwrap();
+    let base = json!({"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"item","input":f.input("Write")});
+    let metadata = [
+        "description",
+        "display_name",
+        "permission_suggestions",
+        "decision_reason",
+        "decision_reason_type",
+        "suggestions",
+        "decisionReason",
+        "toolUseID",
+        "agentID",
+        "agent_id",
+    ];
+    for value in [
+        Value::Null,
+        json!(true),
+        json!(["synthetic"]),
+        json!({"synthetic":"rule"}),
+        json!(42),
+        json!("synthetic"),
+    ] {
+        let mut frame = base.clone();
+        for key in metadata {
+            frame[key] = value.clone();
+        }
+        let mut approval =
+            super::super::codec::Approval::new(1, 1, "request", &mut frame, "Write").unwrap();
+        approval.qualify(&f.context());
+        let response =
+            super::super::codec::reply(approval.input.as_deref(), &grant(&approval.request));
+        assert_eq!(
+            response["response"]["response"],
+            json!({"behavior":"allow","updatedInput":f.input("Write")})
+        );
+        assert!(offered(approval));
+    }
+    for key in ["blocked_path", "blockedPath"] {
+        for (blocked, expected) in [
+            (json!(f.root.join("file")), true),
+            (json!(f.root.join("other")), false),
+            (json!("relative"), false),
+            (Value::Null, false),
+            (json!(42), false),
+        ] {
+            let mut frame = base.clone();
+            frame[key] = blocked;
+            let mut approval =
+                super::super::codec::Approval::new(1, 1, "request", &mut frame, "Write").unwrap();
+            approval.qualify(&f.context());
+            assert_eq!(offered(approval), expected, "{key}");
+        }
+    }
+    for key in ["subtype", "tool_name", "tool_use_id", "input"] {
+        for value in [Value::Null, json!(true), json!([]), json!(17)] {
+            let mut frame = base.clone();
+            frame[key] = value;
+            let eligible = super::super::codec::Approval::new(1, 1, "request", &mut frame, "Write")
+                .map(|mut a| {
+                    a.qualify(&f.context());
+                    offered(a)
+                })
+                .unwrap_or(false);
+            assert!(!eligible, "{key}");
+        }
+    }
+}
+
+#[test]
+fn portable_filesystem_guards_refuse_static_exclusions() {
+    let mut f = Fixture::new();
+    let path = f.root.join("file");
+    fs::write(&path, "old").unwrap();
+    assert!(offered(f.approval("Write", f.input("Write"))));
+    fs::hard_link(&path, f.root.join("link")).unwrap();
+    for tool in ["Write", "Edit"] {
+        assert!(!offered(f.approval(tool, f.input(tool))));
+    }
+    fs::remove_file(f.root.join("link")).unwrap();
+    f.screen.read(&path).unwrap();
+    assert!(!offered(f.approval("Write", f.input("Write"))));
+    let other = Fixture::new();
+    for path in [f.root.clone(), other.root.join("file")] {
+        let mut input = f.input("Write");
+        input["file_path"] = json!(path);
+        assert!(!offered(f.approval("Write", input)));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unsupported_names_fail_before_filesystem_observation() {
+    use crate::session::approval::filesystem::validate_native_path;
+    for path in [
+        r"C:relative",
+        r"\rooted",
+        r"\\host\share\file",
+        r"\\?\C:\file",
+        r"\\.\NUL",
+        r"C:\file:stream",
+        r"C:\NUL.txt",
+        r"C:\COM1",
+        r"C:\file.",
+        "C:\\file ",
+        r"C:\a\..\file",
+        r"C:\a\.\file",
+    ] {
+        assert!(validate_native_path(Path::new(path)).is_err(), "{path}");
     }
 }
