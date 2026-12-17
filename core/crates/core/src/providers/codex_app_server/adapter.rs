@@ -1493,7 +1493,7 @@ fn turn_id(value: &Value) -> Result<&str> {
 /// Configured runs settle within the one-turn close budget, so the exit and
 /// settlement verdict lands before the session's own drain deadline.
 fn one_turn_close(events: &ProviderEvents) -> Instant {
-    let budget = Instant::now() + process::GRACE;
+    let budget = Instant::now() + process::ONE_TURN_CLOSE;
     events
         .graceful_close_deadline()
         .map_or(budget, |until| until.min(budget))

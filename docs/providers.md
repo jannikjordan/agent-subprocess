@@ -792,11 +792,15 @@ exec, published once after a successful `turn/completed`. The ended turn keeps
 that authority until stdout ends: another outcome or a changed or new assistant
 item fails the run, and a request after stdin closed fails it too. Account and
 settings reports keep their checks after stdin closes. Stdout must end within
-the one close deadline that also bounds the exit and settlement check. A failed turn
+the shared two-second close deadline that also bounds the exit and settlement
+check, capped by the session close deadline. A failed turn
 is classified from `codexErrorInfo`, a final `error` notification (retried ones
 are ignored) or its message, so limits report `quota_exceeded` without provider
 text. The run also needs a zero exit and settled descendants within the one-turn
-close budget. Native deltas stay off for ordinary configured runs.
+close budget. Native deltas stay off for ordinary configured Codex runs.
+
+Claude uses the same two-second exit and settlement allowance after its stdout
+drain, capped by the run deadline.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.

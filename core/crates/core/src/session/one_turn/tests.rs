@@ -1649,6 +1649,7 @@ mod claude_configured {
             "mid_limit",
             "credits",
             "nonzero",
+            "delayed_zero",
             "no_result",
             "empty",
             "failed",
@@ -1674,7 +1675,12 @@ mod claude_configured {
                         4,
                         json!({"send":{"type":"system","subtype":"api_retry","attempt":1}}),
                     ),
-                    "nonzero" => steps.push(json!({"exit":7})),
+                    "nonzero" | "delayed_zero" => {
+                        // EOF precedes exit, exercising the shared post-answer bound.
+                        steps.push(json!({"close_stdout":true}));
+                        steps.push(json!({"sleep_ms":600}));
+                        steps.push(json!({"exit": if kind == "nonzero" { 7 } else { 0 }}));
+                    }
                     "no_result" => {
                         steps.pop();
                         steps.push(json!({"exit":0}));
@@ -1687,13 +1693,20 @@ mod claude_configured {
             let (result, _) = case.run(request, fixture).await;
             assert_eq!(
                 result["result"]["status"],
-                if kind == "credits" {
+                if matches!(kind, "credits" | "delayed_zero") {
                     "succeeded"
                 } else {
                     "failed"
                 },
                 "{kind}: {result}"
             );
+            if kind == "nonzero" {
+                assert_eq!(
+                    result["result"]["error"]["message"],
+                    "The CLI exited unsuccessfully after its answer.",
+                    "{result}"
+                );
+            }
             if kind.ends_with("limit") {
                 assert_eq!(
                     result["result"]["error"]["code"], "quota_exceeded",

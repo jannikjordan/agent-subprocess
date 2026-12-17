@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- Allow two seconds for one-turn post-answer close checks, so scheduling delays
+  above 250 ms do not fail configured runs. Keep deadline caps, stdout validation,
+  zero-exit and descendant-settlement requirements.
+
 - Report a missing Codex home as `auth_check_failed` with setup instructions,
   including for ephemeral configured runs, while retaining store attestation.
 
