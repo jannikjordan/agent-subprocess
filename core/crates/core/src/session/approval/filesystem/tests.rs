@@ -4,7 +4,9 @@ use tokio::time::{Duration, Instant};
 
 fn fixture() -> (TemporaryDirectory, Workspace, PathBuf) {
     let tmp = TemporaryDirectory::for_test();
-    let root = fs::canonicalize(tmp.path()).unwrap();
+    // TemporaryDirectory retains the ordinary native spelling. Windows canonicalization
+    // is reserved for resolved-path expectations because it adds a verbatim prefix.
+    let root = tmp.path().to_path_buf();
     let workspace = root.join("workspace");
     fs::create_dir(&workspace).unwrap();
     (tmp, Workspace::retain(&workspace).unwrap(), workspace)
@@ -17,7 +19,7 @@ fn ordinary_file_missing_suffix_and_component_boundary() {
     fs::write(&path, "data").unwrap();
     let file = ws.resolve(&path).unwrap();
     assert!(file.exists());
-    assert_eq!(file.resolved(), path);
+    assert_eq!(file.resolved(), fs::canonicalize(&path).unwrap());
     assert_eq!(file.link_count(), Some(1));
     assert!(file.identity().is_some());
     file.revalidate().unwrap();
@@ -25,7 +27,7 @@ fn ordinary_file_missing_suffix_and_component_boundary() {
     assert!(!new.exists());
     assert_eq!(new.link_count(), None);
     assert_eq!(new.identity(), None);
-    assert_eq!(new.nearest_existing(), root);
+    assert_eq!(new.nearest_existing(), fs::canonicalize(&root).unwrap());
     new.revalidate().unwrap();
     let sibling = root.with_file_name("workspace-other");
     fs::create_dir(&sibling).unwrap();
@@ -236,6 +238,25 @@ fn windows_unqualified_spellings_are_refused_before_access() {
     for path in [r"C:\ordinary\file", "C:/ordinary/file", r"c:\ORDINARY\file"] {
         assert!(validate_native_path(Path::new(path)).is_ok(), "{path}");
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_extended_length_native_inputs_remain_refused() {
+    use std::path::Prefix;
+    let (_tmp, ws, root) = fixture();
+    let native = root.join("file");
+    fs::write(&native, "data").unwrap();
+    assert!(
+        matches!(native.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+    );
+    let ordinary = ws.resolve(&native).unwrap();
+    let extended = fs::canonicalize(&native).unwrap();
+    assert!(
+        matches!(extended.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+    );
+    assert_eq!(ordinary.resolved(), extended);
+    assert_eq!(ws.resolve(&extended), Err(Unsupported::PathForm));
 }
 
 #[cfg(windows)]

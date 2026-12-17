@@ -365,6 +365,11 @@ The closed prospective action set is Codex commands and root-free patches, and
 Claude `Read`, `Write` and `Edit`. Each still requires provider-qualified execution
 and effect scope. Network approvals, extra permissions, amendments, lasting
 grants, questions, plan exits and unknown scope receive an offered refusal.
+The prospective file-tool policy refuses nonregular targets and multiply linked
+modification targets regardless of concurrent changes. Identity rechecks followed
+by native reopening assume a trusted stable workspace and provide no isolation
+against concurrent filesystem changes.
+
 All auto-approve cells remain disabled pending provider qualification. Policy
 controls apply only to forwarded requests. They do not isolate inherited hooks,
 plugins, MCP servers or actions the CLI permits without asking.
