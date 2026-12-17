@@ -630,9 +630,10 @@ refusal messages are written as literals. Cases cover:
   lingering descendant holding stdout, each failing and each followed by a
   successful run on the same store.
 
-Policy (A2) replies are outside these lifecycle fixtures.
-`providers/codex_app_server/answer.rs` unit tests cover the native delta
-projection used by configured answer streaming.
+Codex fixtures exercise automatic policy replies and native approval-scope
+filtering. Configured delta fixtures cover both providers through the wire and
+public Python iterator, including delivery before completion, final snapshots
+and cancellation. These synthetic checks do not qualify live provider routes.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
