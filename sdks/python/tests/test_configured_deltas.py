@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import _report_timing as timing
 from _binaries import fake_core
-from _scenarios import install_sidecar, read_observations, workspace_directory
+from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations
 from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
 from agent_subprocess import _client, _core, _protocol_tables as tables, _run_rules as rules
 from test_operation_discovery import entry, statuses
@@ -94,78 +94,80 @@ class SelectionTest(unittest.TestCase):
                 self.assertEqual(checks['text'].available, run_bit)
 
 
-class PublicTest(unittest.IsolatedAsyncioTestCase):
+class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_all_four_required_bit_combinations(self):
         for provider, run_bit, delta_bit in itertools.product(PROVIDERS, (False, True), (False, True)):
-            with self.subTest(provider=provider, run_bit=run_bit, delta_bit=delta_bit), workspace_directory() as directory:
-                root = Path(directory).resolve()
-                binary = root / ('core.exe' if os.name == 'nt' else 'core')
-                bits = [bit for bit, enabled in (('run_user_cli', run_bit), ('answer_deltas', delta_bit)) if enabled]
-                install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
-                    {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=bits)},
-                    {'read_stdin': {'lines': 1}},
-                    {'emit': dict(type='finished', result=dict(run_id='d', provider=provider, status='succeeded', text='Answer', error=None))},
-                ]}, 'observed.jsonl')
-                with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
-                    tables, 'RUN_EVIDENCE', evidence(provider)
-                ), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
-                    result = await Client().run(request(provider))
-                records = read_observations(root / 'observed.jsonl')
-                sent = b''.join(bytes.fromhex(r['hex']) for r in records if r['event'] == 'read')
-                if run_bit and delta_bit:
-                    self.assertEqual(result.status, 'succeeded', result.error)
-                    self.assertIs(json.loads(sent)['answer_deltas'], True)
-                else:
-                    self.assertEqual(result.error.code, 'core_error')
-                    self.assertEqual(sent, b'', 'incompatible core stdin was touched')
+            with self.subTest(provider=provider, run_bit=run_bit, delta_bit=delta_bit):
+                async with self.case_directory() as directory:
+                    root = Path(directory).resolve()
+                    binary = root / ('core.exe' if os.name == 'nt' else 'core')
+                    bits = [bit for bit, enabled in (('run_user_cli', run_bit), ('answer_deltas', delta_bit)) if enabled]
+                    install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': [
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=bits)},
+                        {'read_stdin': {'lines': 1}},
+                        {'emit': dict(type='finished', result=dict(run_id='d', provider=provider, status='succeeded', text='Answer', error=None))},
+                    ]}, 'observed.jsonl')
+                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
+                        tables, 'RUN_EVIDENCE', evidence(provider)
+                    ), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
+                        result = await Client().run(request(provider))
+                    records = read_observations(root / 'observed.jsonl')
+                    sent = b''.join(bytes.fromhex(r['hex']) for r in records if r['event'] == 'read')
+                    if run_bit and delta_bit:
+                        self.assertEqual(result.status, 'succeeded', result.error)
+                        self.assertIs(json.loads(sent)['answer_deltas'], True)
+                    else:
+                        self.assertEqual(result.error.code, 'core_error')
+                        self.assertEqual(sent, b'', 'incompatible core stdin was touched')
 
     async def test_public_delta_credit_snapshot_and_cancel(self):
         # The core's native adapter/barrier proof lives in one_turn/tests.rs.
         # This checks the SDK transport and iteration with the same one-frame window.
         for provider, cancel in itertools.product(PROVIDERS, (False, True)):
-            with self.subTest(provider=provider, cancel=cancel), workspace_directory() as directory:
-                root = Path(directory).resolve()
-                binary = root / ('core.exe' if os.name == 'nt' else 'core')
-                def event(sequence, kind, text):
-                    return dict(type='event', run_id='d', provider=provider, sequence=sequence, kind=kind, text=text)
-                steps = [
-                    {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', 'answer_deltas', 'interactive_event_credit'])},
-                    {'read_stdin': {'lines': 1}},
-                    {'emit': event(1, 'answer_delta', 'Answer')},
-                    {'read_stdin': {'lines': 1}},
-                ]
-                if cancel:
-                    steps.append({'read_stdin': {'lines': 1}})
-                else:
-                    steps += [{'emit': event(2, 'answer_snapshot', 'Answer')}]
-                steps += [
-                    {'emit': dict(type='commands_done', session_ref='d', provider=provider, last_sequence=2 if not cancel else 1, ordinary_count=0, close_id=None, status='closed', error_code=None)},
-                    {'emit': dict(type='finished', result=dict(run_id='d', provider=provider,
-                        status='cancelled' if cancel else 'succeeded', text=None if cancel else 'Answer',
-                        error=dict(code='cancelled', message='Cancelled.') if cancel else None))},
-                ]
-                install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
-                with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
-                    tables, 'RUN_EVIDENCE', evidence(provider)
-                ), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
-                    async with Client().start(request(provider)) as run:
-                        seen = []
-                        async with asyncio.timeout(15):
-                            async for item in run.events():
-                                seen.append(item.kind)
-                                if item.kind == 'answer_delta':
-                                    self.assertEqual(item.text, 'Answer')
-                                    if cancel:
-                                        await run.cancel()
-                            result = await run.wait()
-                self.assertEqual(result.status, 'cancelled' if cancel else 'succeeded', result.error)
-                self.assertEqual(seen.count('finished'), 1)
-                self.assertEqual(seen.count('answer_delta'), 1)
-                self.assertEqual(seen.count('answer_snapshot'), 0 if cancel else 1)
-                records = read_observations(root / 'observed.jsonl')
-                sent = b''.join(bytes.fromhex(r['hex']) for r in records if r['event'] == 'read')
-                frames = [json.loads(line) for line in sent.splitlines()]
-                self.assertTrue(any(f['type'] == 'event_credit' and f['through'] >= 1 for f in frames))
+            with self.subTest(provider=provider, cancel=cancel):
+                async with self.case_directory() as directory:
+                    root = Path(directory).resolve()
+                    binary = root / ('core.exe' if os.name == 'nt' else 'core')
+                    def event(sequence, kind, text):
+                        return dict(type='event', run_id='d', provider=provider, sequence=sequence, kind=kind, text=text)
+                    steps = [
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', 'answer_deltas', 'interactive_event_credit'])},
+                        {'read_stdin': {'lines': 1}},
+                        {'emit': event(1, 'answer_delta', 'Answer')},
+                        {'read_stdin': {'lines': 1}},
+                    ]
+                    if cancel:
+                        steps.append({'read_stdin': {'lines': 1}})
+                    else:
+                        steps += [{'emit': event(2, 'answer_snapshot', 'Answer')}]
+                    steps += [
+                        {'emit': dict(type='commands_done', session_ref='d', provider=provider, last_sequence=2 if not cancel else 1, ordinary_count=0, close_id=None, status='closed', error_code=None)},
+                        {'emit': dict(type='finished', result=dict(run_id='d', provider=provider,
+                            status='cancelled' if cancel else 'succeeded', text=None if cancel else 'Answer',
+                            error=dict(code='cancelled', message='Cancelled.') if cancel else None))},
+                    ]
+                    install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
+                    with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
+                        tables, 'RUN_EVIDENCE', evidence(provider)
+                    ), patch.object(_client.uuid, 'uuid4', return_value=SimpleNamespace(hex='d')):
+                        async with Client().start(request(provider)) as run:
+                            seen = []
+                            async with asyncio.timeout(15):
+                                async for item in run.events():
+                                    seen.append(item.kind)
+                                    if item.kind == 'answer_delta':
+                                        self.assertEqual(item.text, 'Answer')
+                                        if cancel:
+                                            await run.cancel()
+                                result = await run.wait()
+                    self.assertEqual(result.status, 'cancelled' if cancel else 'succeeded', result.error)
+                    self.assertEqual(seen.count('finished'), 1)
+                    self.assertEqual(seen.count('answer_delta'), 1)
+                    self.assertEqual(seen.count('answer_snapshot'), 0 if cancel else 1)
+                    records = read_observations(root / 'observed.jsonl')
+                    sent = b''.join(bytes.fromhex(r['hex']) for r in records if r['event'] == 'read')
+                    frames = [json.loads(line) for line in sent.splitlines()]
+                    self.assertTrue(any(f['type'] == 'event_credit' and f['through'] >= 1 for f in frames))
 
 
 class ObserverTest(unittest.TestCase):
@@ -233,7 +235,7 @@ class GeneratorTest(unittest.TestCase):
                     self.assertEqual(set(configured), set(evidence(provider, system)))
 
 
-class NativePublicTest(unittest.IsolatedAsyncioTestCase):
+class NativePublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_native_completion_waits_for_public_iteration(self):
         """The typed Rust fixture starts this test against its real serve loop."""
         raw = os.environ.get('AGENT_SUBPROCESS_D2B_BRIDGE')

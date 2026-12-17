@@ -1830,7 +1830,10 @@ mod claude_configured {
     async fn uc_deadline_stops_missing_init_and_retry_without_replaying() {
         for startup in [true, false] {
             let (case, mut request, fixture) = setup(None, None);
-            request.deadline_seconds = 0.5;
+            // The deadline includes version/help/auth probes and native startup.
+            // A subsecond budget can expire before any user frame under load,
+            // which does not exercise the missing-init or retry wait below.
+            request.deadline_seconds = _BUDGET.as_secs_f64();
             edit(&case, |v| {
                 let steps = v["session"]["script"].as_array_mut().unwrap();
                 steps.truncate(if startup { 2 } else { 4 });
