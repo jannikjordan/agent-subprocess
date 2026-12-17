@@ -22,6 +22,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
+#[cfg(test)]
+pub(crate) mod test_cleanup;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -496,6 +499,8 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    #[cfg(test)]
+    let cleanup_gate = test_cleanup::get(&spec.cwd);
     let mut child = start_child(spec, stop, startup).await?;
     let input = child.stdin.take().expect("the spawner supplies stdin");
     let output = child.stdout.take().expect("the spawner supplies stdout");
@@ -531,6 +536,11 @@ where
     .await;
     let _ = ONE_TURN_SETTLED.try_with(|exit| exit.set(settled));
 
+    // Native EOF tests must observe publication before destructive cleanup can kill its writer.
+    #[cfg(test)]
+    if let Some(gate) = cleanup_gate {
+        gate.wait().await;
+    }
     cleanup(&mut child).await;
     let sample = match timeout(GRACE, &mut drain).await {
         Ok(result) => result.unwrap_or_default(),
