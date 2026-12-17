@@ -291,7 +291,7 @@ mod tests {
                             "ephemeral",
                             policy
                         )),
-                        enabled && policy == "auto_deny"
+                        enabled && (policy == "auto_deny" || provider == Provider::Claude)
                     );
                 }
             }

@@ -3,6 +3,7 @@
 mod codec;
 pub(crate) mod configured;
 mod events;
+mod file_scope;
 mod handoff;
 mod replay;
 
@@ -590,6 +591,7 @@ struct Connection<'a> {
     pinned: bool,
     writer: transport::Writer,
     reader: transport::Reader<BufReader<ChildOutput>, Value>,
+    workspace: Option<crate::session::approval::filesystem::Workspace>,
     native_id: Option<String>,
     model: Option<String>,
     title: Option<String>,
@@ -646,6 +648,10 @@ impl<'a> Connection<'a> {
             pinned,
             writer: transport::Writer::new(stdin, CONTROL_QUEUE, "Claude", "claude-approval-write"),
             reader: transport::Reader::new(BufReader::new(stdout)),
+            workspace: crate::session::approval::filesystem::Workspace::retain(Path::new(
+                &settings.cwd,
+            ))
+            .ok(),
             native_id: settings.resume.clone(),
             model: None,
             title: settings.title.clone(),
@@ -1489,6 +1495,25 @@ impl<'a> Connection<'a> {
     async fn publish(&mut self, id: String, mut approval: Approval) -> Result<()> {
         if approval.request.preview["kind"] == "plan_exit" && self.can_reopen().is_none() {
             approval.request.preview["decisions"] = json!(["deny"]);
+        }
+        if self.attested
+            && self.verification.is_none()
+            && let (Some(workspace), Some(policy), Some(thread), Some(turn)) = (
+                self.workspace.as_ref(),
+                self.settings.configured.as_ref(),
+                self.native_id.as_deref(),
+                self.turn.as_ref(),
+            )
+        {
+            approval.qualify(&file_scope::Context {
+                workspace,
+                screen: &policy.screen,
+                thread,
+                prompt: &turn.prompt_id,
+                mode: &self.settings.mode,
+                generation: self.settings.generation,
+                turn: turn.id,
+            });
         }
         if let Err(error) = self
             .events

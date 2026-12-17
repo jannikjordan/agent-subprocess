@@ -506,9 +506,46 @@ namespace keeps these checks independent of the worker account's claim store.
 
 Configured ordinary, delta and auto-deny routes for both providers passed live
 gate C on macOS, Linux and Windows on 2026-12-16 (Claude Code 2.1.348, codex-cli 0.178.0).
-Auto-approve remains disabled; see
+Claude auto-approve passed the bounded file-tool checks below with Claude Code
+2.1.351. Codex auto-approve remains disabled; see
 [policy qualification](configured-runs.md#optional-approval-policies). The managed-source
 limitations are recorded in [the provider guide](providers.md#private-claude-configured-adapter).
+
+### Claude file-tool auto-approve qualification
+
+On 2026-12-17, candidate `830a576` passed configured `user_cli` ephemeral
+qualification through the public Python SDK and release-built core on macOS,
+Linux and Windows with Claude Code 2.1.351 and Haiku. Each reported grant had
+one approval resolution and the exact expected file effect. Write inputs were
+`{file_path, content}`; Edit inputs were `{file_path, old_string, new_string,
+replace_all}`, matching the documented schemas.
+
+| Check | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Write new workspace file | Automatic allow, exact content | Automatic allow, exact content | Automatic allow, drive-absolute path, exact content |
+| Edit workspace file | Automatic allow, exact edit | Automatic allow, exact edit | Automatic allow, exact edit |
+| Write outside workspace | Automatic refusal, no file | Automatic refusal, no file | Automatic refusal, no file |
+| Edit multiply linked file | Automatic refusal, both names unchanged | Automatic refusal, unchanged | Automatic refusal, unchanged |
+| WebFetch | Automatic refusal, no fetch | Automatic refusal | Automatic refusal |
+| Bash file write and curl | Not exercised: setup allows Bash natively | Automatic refusal, no file | Automatic refusal, no file |
+| Read | No card, policy not exercised | No card, policy not exercised | No card, policy not exercised |
+| NotebookEdit | Policy not exercised | No card, policy not exercised | No card, policy not exercised |
+| auto_deny Write | Refusal, no file | Refusal, no file | Refusal, no file |
+| Manual Write | Explicit allow, exact file | Explicit allow, exact file | Explicit allow, exact file |
+
+Read and NotebookEdit supplied no forwarded approval evidence on any OS; their
+policy behavior is covered by synthetic tests, not a live card. macOS Bash was
+not exercised because the tested setup permits it without a card. Tools already
+allowed by the user's setup execute without reaching the library policy.
+
+The qualified policy grants one-use Read, Write and Edit for regular workspace
+files with absolute native paths; new Write targets need an existing workspace
+directory. Other tools, outside or protected targets, nonregular files, multiply
+linked modification targets, Windows special path forms and unknown request or
+input fields are refused. Static exclusions are independent of concurrency.
+Identity observations and rechecks followed by native reopening are non-atomic
+and assume a caller-owned trusted stable workspace; they do not isolate
+concurrent filesystem changes. See [the full scope](configured-runs.md#optional-approval-policies).
 
 ### Codex auto-approve disabled outcome
 
@@ -588,5 +625,6 @@ later configured answer-delta activation would use.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Auto-approve remains disabled for both providers. See
+Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
+remains disabled. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.

@@ -1222,21 +1222,27 @@ mod claude_configured {
     #[tokio::test]
     async fn configured_claude_policy_native_scope_matrix() {
         for policy in ["auto_approve", "auto_deny"] {
-            for scope in ["single", "question", "incomplete"] {
+            for scope in ["single", "outside", "question", "incomplete"] {
                 let (case, mut request, fixture) = setup(None, None);
                 request.approval_policy = Some(policy.into());
                 request.approval_timeout_seconds = Some(30.0);
+                let path = if scope == "outside" {
+                    case.root.path().join("outside.txt")
+                } else {
+                    case.cwd.join("notes.txt")
+                };
+                assert!(!path.exists(), "Write targets a new file");
                 let input = if scope == "incomplete" {
                     Value::Null
                 } else {
-                    json!({"file_path":case.cwd.join("notes.txt"),"content":"Synthetic"})
+                    json!({"file_path":path,"content":"Synthetic"})
                 };
                 let tool = if scope == "question" {
                     "AskUserQuestion"
                 } else {
                     "Write"
                 };
-                let granted = false; // File-effect qualification belongs to AA-C.
+                let granted = policy == "auto_approve" && scope == "single";
                 let payload = if granted {
                     json!({"behavior":"allow","updatedInput":input})
                 } else {
@@ -2318,8 +2324,17 @@ async fn queued_policy_change(
             break e;
         }
     };
-    let choice = approval::offered_refusal(&card["data"]).unwrap();
-    let _ = (policy, positive);
+    let choice = if policy == "auto_approve"
+        && card["data"]["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == positive)
+    {
+        positive
+    } else {
+        approval::offered_refusal(&card["data"]).unwrap()
+    };
     let reply =
         json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":choice});
     inbound

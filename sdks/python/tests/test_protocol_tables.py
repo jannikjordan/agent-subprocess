@@ -32,7 +32,10 @@ class ProtocolTablesTest(unittest.TestCase):
         data = generator.tables()
         exec(generator.render_python(data), namespace)
         rust = generator.render_rust(data)
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({row[:6] for row in rows}, {
+            ('run', 'codex', os_name, 'ask', 'ephemeral', 'auto_approve')
+            for os_name in ('darwin', 'linux', 'win32')})
         self.assertEqual(namespace["POLICY_DISABLED"], _protocol_tables.POLICY_DISABLED)
         for row in rows:
             self.assertEqual(namespace["POLICY_DISABLED"][row[:6]], row[6])
@@ -40,7 +43,7 @@ class ProtocolTablesTest(unittest.TestCase):
         original = json.loads(generator.RUN_EVIDENCE.read_text())
         for mutation in ("missing", "unknown", "wrong_provider", "enabled", "duplicate"):
             changed = deepcopy(original)
-            row = next(r for r in changed["policy_routes"] if r["policy"] == "auto_approve")
+            row = next(r for r in changed["policy_routes"] if r["policy"] == "auto_approve" and r["provider"] == "codex")
             if mutation == "missing":
                 del row["qualified_reason"]
             elif mutation == "unknown":

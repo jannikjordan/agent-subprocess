@@ -33,8 +33,7 @@ def card(kind="command", **overrides):
 class PolicyTest(unittest.TestCase):
     def test_disabled_run_messages_match_discovery_and_typed_errors_per_cell(self):
         from agent_subprocess import ProviderInfo
-        for provider, label, reason in (("codex", "Codex", "missing native patch-locality proof"),
-                                        ("claude", "Claude", "file-tool scope qualification incomplete")):
+        for provider, label, reason in (("codex", "Codex", "missing native patch-locality proof"),):
             for os_name, os_label in (("darwin", "macOS"), ("linux", "Linux"), ("win32", "Windows")):
                 expected = (f"auto_approve is unavailable for configured {label} runs on {os_label}: {reason}. "
                             'Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.')

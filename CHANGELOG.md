@@ -14,8 +14,7 @@
   using the pure Python backend reject out-of-range core numbers too.
 - Centralize automatic approval eligibility in Rust with retained native scope
   evidence and explicit missing proofs. Python selects core-qualified one-use
-  choices without inspecting commands, tools or paths. Automatic approval stays
-  disabled for both providers pending scope qualification.
+  choices without inspecting commands, tools or paths.
 
 - Use the caller's deadline for required CLI version qualification instead of
   the optional five-second inventory cap. Preserve timeout, cancellation and
@@ -51,14 +50,16 @@
 
 ### Added
 
+- Enable Claude configured `auto_approve` on macOS, Linux and Windows for
+  in-workspace Read, Write and Edit, qualified with Claude Code 2.1.351.
+
 - Enable live-qualified configured ordinary runs, native deltas and `auto_deny`
   for Claude Code 2.1.348 and codex-cli 0.178.0 on macOS, Linux and Windows.
-  Keep `auto_approve` disabled: Codex auto-grants were not qualified (#173),
-  and Claude network tools were granted (#174).
+  Codex `auto_approve` remains disabled pending locality qualification (#173).
 
 - Connect configured run approval policies to the shared evaluator, native scope
   checks and receipt dispatcher for both providers. Configured auto-deny is enabled
-  on macOS, Linux and Windows; other policy cells remain provisional and disabled.
+  on macOS, Linux and Windows; interactive policy cells remain disabled.
   Validate approval bounds and preserve manual-route and mixed-version checks when a policy is selected.
 
 - Implement opt-in native answer deltas for configured Claude and Codex runs,
@@ -102,7 +103,7 @@
   launch checks. Chat queries default to persistent sessions and exclude
   mode/title changes for ephemeral sessions. Calls without `operation` keep the static S/T/D behavior.
   Configured one-shot runs and auto-deny are enabled on macOS, Linux and Windows;
-  auto-approve remains disabled.
+  Claude auto-approve supports the bounded file-tool scope.
 
 ### Fixed
 

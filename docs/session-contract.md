@@ -310,17 +310,16 @@ with `unsupported_setting`.
 Both request types accept keyword-only `approval_policy=None`, `"auto_approve"`
 or `"auto_deny"`. Omission preserves manual chat behavior. Configured ephemeral
 runs enable `auto_deny` for Claude and Codex on macOS, Linux and Windows.
-Interactive policy cells remain disabled. Configured `auto_approve` is disabled on
-every OS. Its error message and `ProviderInfo.feature_status()` use the same
-provider and OS cell:
+Claude configured `auto_approve` is enabled on these OS, qualified with Claude
+Code 2.1.351 and Haiku. Interactive policy cells remain disabled; Codex configured
+`auto_approve` remains disabled. Disabled-cell errors and
+`ProviderInfo.feature_status()` use the same provider and OS cell:
 
 > auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.
 
-The provider labels are `Codex` and `Claude`; OS labels are `macOS`, `Linux` and
-`Windows`. The closed qualification reasons are `missing native patch-locality proof`
-for Codex ([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)) and
-`file-tool scope qualification incomplete` for Claude
-([#174](https://github.com/jannikjordan/agent-subprocess/issues/174)).
+OS labels are `macOS`, `Linux` and `Windows`. Codex configured auto-approve
+reports `missing native patch-locality proof`
+([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)).
 A disabled cell raises `SessionError` at chat open or `RunSettingError` at run entry
 with `unsupported_setting`, before transport allocation or provider launch.
 `approval_timeout_seconds=None` is also present on run requests, with positive
@@ -347,7 +346,8 @@ request = SessionRequest(
 
 Native allow rules, preauthorized tools, hooks and MCP can act without a host
 request. Neither manual mode nor auto-deny confines them. Workspace consent
-is still required. Auto-approve can execute arbitrary code.
+is still required. Tools already allowed by the user's setup run without a card
+and never reach the policy.
 
 For a qualified policy, the SDK submits one ordinary reply and rejects competing
 manual replies. It consumes receipts without a public iterator. The core never
@@ -361,18 +361,25 @@ public choices, validates SDK replies and authorizes the final native write.
 Python selects an offered one-use choice or refusal without interpreting tools,
 commands or paths.
 
-The closed prospective action set is Codex commands and root-free patches, and
-Claude `Read`, `Write` and `Edit`. Each still requires provider-qualified execution
-and effect scope. Network approvals, extra permissions, amendments, lasting
-grants, questions, plan exits and unknown scope receive an offered refusal.
-The prospective file-tool policy refuses nonregular targets and multiply linked
-modification targets regardless of concurrent changes. Identity rechecks followed
-by native reopening assume a trusted stable workspace and provide no isolation
-against concurrent filesystem changes.
+Claude's closed action set is one-use `Read`, `Write` and `Edit` on regular files
+inside the canonical workspace, with absolute native paths and closed documented
+inputs. Only `Write` may create a file, and its workspace parent directory must
+already exist. Bash, WebFetch, NotebookEdit, MCP and all other tools are refused.
+Outside-workspace paths, symlink targets, nonregular or protected files, multiply
+linked modification targets, Windows special path forms and unknown request or
+input fields are refused. Known outer metadata is ignored; blocked paths must
+resolve to the same target. Permission suggestions never become rules or native
+permission updates. Questions, plan exits and lasting grants receive refusal.
 
-All auto-approve cells remain disabled pending provider qualification. Policy
-controls apply only to forwarded requests. They do not isolate inherited hooks,
-plugins, MCP servers or actions the CLI permits without asking.
+Static file-type, identity and link-count exclusions apply even in an unchanged
+workspace. Identity rechecks followed by native reopening are non-atomic
+observations under the caller's trusted stable-workspace boundary. They provide
+no isolation against concurrent filesystem changes. Policy controls apply only
+to forwarded requests and do not isolate inherited hooks, plugins, MCP servers
+or actions the CLI permits without asking.
+
+Codex commands and root-free patches still require qualified execution scope;
+Codex auto-approve cells remain disabled pending native patch-locality proof.
 
 Auto-deny and ineligible auto-approve choose offered `deny`, then `decline`,
 then `cancel`. Without an offered safe refusal, the core uses native denial or
@@ -721,5 +728,6 @@ interactive request validation, launch behavior or error handling.
 
 Configured one-turn runs for Claude and Codex implement the public wire and manual
 approval API on macOS, Linux and Windows, including native deltas and auto-deny.
-Auto-approve remains disabled for both providers. See
+Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
+remains disabled. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
