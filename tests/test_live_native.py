@@ -1436,6 +1436,55 @@ print(json.dumps({"eventMessage": "fixture:end"}))
                     probe.ipc("start", "end", "fixture", 456, False)
                 query.assert_called_once()
 
+    def test_ipc_honors_an_explicit_host_witness_budget(self):
+        elapsed = 0.0
+        complete = [{"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}]
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def delayed_query(*_args, **kwargs):
+            advance(10)
+            if elapsed >= kwargs["deadline"]:
+                raise probe.LogQueryTimeout
+            return complete if elapsed > 25 else []
+
+        with (
+            patch.object(probe, "time", Mock(monotonic=lambda: elapsed, sleep=advance)),
+            patch.object(probe, "log_events", side_effect=delayed_query) as query,
+        ):
+            self.assertEqual(probe.ipc("start", "end", "fixture", 456, False, deadline=60), ([], False))
+        self.assertEqual(query.call_count, 3)
+        self.assertTrue(all(call.kwargs["deadline"] == 60 for call in query.call_args_list))
+
+    def test_ipc_host_budget_still_refuses_missing_witnesses(self):
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (
+            patch.object(probe, "time", Mock(monotonic=lambda: elapsed, sleep=advance)),
+            patch.object(probe, "log_events", return_value=[]) as query,
+            self.assertRaisesRegex(probe.IpcEvidencePending, "did not include both witnesses"),
+        ):
+            probe.ipc("start", "end", "fixture", 456, False, deadline=60)
+        self.assertEqual(elapsed, 60)
+        self.assertTrue(all(call.kwargs["deadline"] == 60 for call in query.call_args_list))
+
+    def test_observe_ipc_passes_the_host_budget_to_the_probe(self):
+        window = Mock(start="start", marker="fixture", deadline=None)
+        result = subprocess.CompletedProcess([], 0, stdout=b"[[], false]")
+        with (
+            patch.object(native, "time", Mock(monotonic=lambda: 10)),
+            patch.object(native.subprocess, "run", return_value=result) as run,
+        ):
+            self.assertEqual(native.observe_ipc(window, 456, probe_timeout=60), (frozenset(), False))
+        self.assertEqual(run.call_args.kwargs["timeout"], 60)
+        self.assertEqual(float(run.call_args.args[0][-1]), 70 - probe.IPC_PROBE_GRACE_SECONDS)
+
     def test_ipc_stops_at_the_witness_deadline(self):
         elapsed = 0.0
 
@@ -1484,7 +1533,7 @@ print(json.dumps({"eventMessage": "fixture:end"}))
             return subprocess.CompletedProcess(command, 0, stdout=b"[[], false]")
 
         with patch.object(native, "time", Mock(monotonic=lambda: elapsed)), patch.object(native.subprocess, "run", run):
-            self.assertEqual(native.observe_ipc(window, 456), (frozenset(), False))
+            self.assertEqual(native.observe_ipc(window, 456, probe_timeout=60), (frozenset(), False))
         self.assertEqual([timeout for _, timeout in calls], [2.0, 1.5])
         self.assertEqual(float(calls[-1][0][-1]), window.deadline - probe.IPC_PROBE_GRACE_SECONDS)
 

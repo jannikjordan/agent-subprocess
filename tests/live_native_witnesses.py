@@ -7,10 +7,14 @@ import unittest
 import live_native as native
 
 
+# Dedicated host check: allow delayed log ingestion without widening live-run budgets.
+WITNESS_TIMEOUT = 60
+
+
 class NativeIpcWitnessTest(unittest.TestCase):
     def test_native_ipc_window_observes_both_witnesses(self):
         window = native.begin_ipc()
-        self.assertEqual(native.observe_ipc(window, os.getpid()), (frozenset(), False))
+        self.assertEqual(native.observe_ipc(window, os.getpid(), probe_timeout=WITNESS_TIMEOUT), (frozenset(), False))
 
     def test_native_log_queries_collect_denial_and_refresh(self):
         window = native.begin_ipc()
@@ -24,7 +28,7 @@ class NativeIpcWitnessTest(unittest.TestCase):
                 "refresh token requested\n".encode(), timeout=3,
             )
             self.assertEqual(logger.returncode, 0)
-        self.assertEqual(native.observe_ipc(window, pid, auth=True), (frozenset({"com.apple.securityd"}), True))
+        self.assertEqual(native.observe_ipc(window, pid, auth=True, probe_timeout=WITNESS_TIMEOUT), (frozenset({"com.apple.securityd"}), True))
 
 
 if __name__ == "__main__":
