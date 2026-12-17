@@ -1816,7 +1816,7 @@ async fn configured_codex_policy_native_scope_matrix() {
                 }
                 _ => {}
             }
-            let granted = policy == "auto_approve" && matches!(scope, "single" | "patch");
+            let granted = false; // Continuous scope qualification belongs to AA-X.
             let expected = if granted {
                 "accept"
             } else if scope == "cancel" {

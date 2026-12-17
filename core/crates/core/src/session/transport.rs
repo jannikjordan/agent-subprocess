@@ -605,6 +605,7 @@ mod tests {
         let (events, mut rx) = ProviderEvents::for_test();
         events
             .send(ProviderEvent::Approval(approval::Request {
+                evidence: None,
                 key: approval::Key {
                     instance: 0,
                     generation: 1,

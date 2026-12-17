@@ -167,6 +167,8 @@ class ConfiguredPolicyDispatcherTest(unittest.IsolatedAsyncioTestCase):
                         refusal = data['decisions'][-1]
                         if variant == 'excluded':
                             data['action']['network'] = {}
+                            # The core removes positive choices before SDK dispatch.
+                            data['decisions'] = [refusal]
                         elif variant == 'refusal_only':
                             data['decisions'] = [refusal]
                         elif variant == 'accept_only':
