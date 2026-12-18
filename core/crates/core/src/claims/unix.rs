@@ -84,11 +84,27 @@ impl Namespace {
                 file
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Self::lock_options().open(path)?
+                return self.reopen_workspace_lock(path, profile.gid());
             }
             Err(error) => return Err(error),
         };
         Self::verify_lock(&file)?;
+        Ok(file)
+    }
+
+    fn reopen_workspace_lock(&self, path: &Path, profile_group: u32) -> io::Result<File> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let file = Self::lock_options().open(path)?;
+        let info = Self::verify_lock(&file)?;
+        let mode = info.mode() & 0o7777;
+        if info.gid() != profile_group && mode & 0o060 != 0 && (mode >> 3) & 0o6 != mode & 0o6 {
+            if info.uid() != self.0 || info.nlink() != 1 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            // Older versions copied the profile's group bits after a denied chgrp.
+            file.set_permissions(fs::Permissions::from_mode(mode & !0o060))?;
+        }
         Ok(file)
     }
 
@@ -123,12 +139,12 @@ impl Namespace {
         options
     }
 
-    fn verify_lock(file: &File) -> io::Result<()> {
+    fn verify_lock(file: &File) -> io::Result<fs::Metadata> {
         let info = file.metadata()?;
         if !info.is_file() || info.len() != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(())
+        Ok(info)
     }
 }
 
@@ -242,6 +258,28 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.mode() & 0o777, 0o600);
         assert_eq!(reopened.gid(), created_group);
+    }
+
+    #[test]
+    fn reopening_a_legacy_lock_removes_unrelated_group_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = platform::TemporaryDirectory::new().unwrap();
+        let security = Namespace::new().unwrap();
+        let path = directory.path().join("trust.lock");
+        let file = File::create(&path).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o664))
+            .unwrap();
+        let info = file.metadata().unwrap();
+        let profile_group = info.gid() ^ 1;
+        let other = Namespace(info.uid() ^ 1);
+        assert!(other.reopen_workspace_lock(&path, profile_group).is_err());
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o664);
+        let reopened = security
+            .reopen_workspace_lock(&path, profile_group)
+            .unwrap();
+        let tightened = reopened.metadata().unwrap();
+        assert_eq!(tightened.gid(), info.gid());
+        assert_eq!(tightened.mode() & 0o777, 0o604);
     }
 
     #[test]

@@ -109,9 +109,14 @@ impl Paths {
                 Problem(
                     UNSAFE.0,
                     UNSAFE.1,
-                    Cow::Owned(format!(
-                        "The provider profile path {profile:?} must be canonical and absolute."
-                    )),
+                    if spelling(&profile).is_ok() {
+                        Cow::Owned(format!(
+                            "The provider profile path {} must be canonical and absolute.",
+                            profile.display()
+                        ))
+                    } else {
+                        Cow::Borrowed("Use an unambiguous absolute provider profile path.")
+                    },
                     None,
                 )
             } else {
@@ -174,7 +179,7 @@ impl Paths {
             .map_err(|_| Problem(
                 UNQUALIFIED.0,
                 UNQUALIFIED.1,
-                Cow::Borrowed("Could not open the profile's workspace trust lock as a writable, empty regular file."),
+                Cow::Borrowed("Could not open the profile's workspace trust lock as a writable, empty regular file with safe group permissions."),
                 None,
             ))?;
         if !single_link(&file) || dir_id(&self.profile)? != self.parent {

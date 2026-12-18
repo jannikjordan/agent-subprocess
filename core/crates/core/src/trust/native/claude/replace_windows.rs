@@ -395,12 +395,13 @@ fn replace(
     let mut staged = create(&paths.store, None)?;
     let stage_security = |stage: &Staged, inherited: bool| {
         let candidate = Descriptor::read(&stage.file, SECURITY)?;
-        let security = candidate.access(SECURITY)?;
-        let exact = security == original_access;
-        if !(exact || inherited && dacl::no_broader(&original_descriptor, &candidate))
-            || require_unlabeled(&stage.file).is_err()
-            || open(&stage.path).is_err()
-        {
+        let security = dacl::replacement_access(
+            &original_descriptor,
+            &original_access,
+            &candidate,
+            inherited,
+        )?;
+        if require_unlabeled(&stage.file).is_err() || open(&stage.path).is_err() {
             return Err(DACL_MISMATCH);
         }
         Ok(security)

@@ -224,9 +224,10 @@ fn reject_project_aliases<'a>(
     let key = workspace.to_str().ok_or(UNSAFE)?;
     let workspace_id = paths::canonical_directory(workspace)?;
     for candidate in projects.filter(|candidate| !exact(candidate)) {
-        if candidate
-            .trim_end_matches(std::path::is_separator)
-            .eq_ignore_ascii_case(key)
+        let spelling = candidate.trim_end_matches(std::path::is_separator);
+        #[cfg(windows)]
+        let spelling = spelling.replace('/', "\\");
+        if spelling.eq_ignore_ascii_case(key)
             || platform::resolve(Path::new(candidate))
                 .ok()
                 .and_then(|path| paths::canonical_directory(&path).ok())

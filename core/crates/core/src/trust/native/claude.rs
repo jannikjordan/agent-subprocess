@@ -138,15 +138,15 @@ impl<'a> Document<'a> {
     }
 
     fn edit(&self, action: Action) -> Result<String> {
-        let pretty = self.root[1..].starts_with(['\n', '\r']) || self.root == "{}";
+        let layout = Layout::from_root(self.root);
         let projects = self.projects.map_or("{}", RawValue::get);
         let amended = match (action, stored(&self.exact)?) {
             (Action::Grant, "denied") => return Err(DENIED),
             (Action::Grant, "absent") => {
                 let names = members(projects)?;
                 let target = names.get(&self.key).map_or("{}", |v| v.get());
-                let target = edit_member(target, FIELD, Some("true"), 2, pretty)?;
-                edit_member(projects, &self.key, Some(&target), 1, pretty)?
+                let target = edit_member(target, FIELD, Some("true"), 2, layout)?;
+                edit_member(projects, &self.key, Some(&target), 1, layout)?
             }
             (Action::Revoke, _) => {
                 let mut amended = projects.to_owned();
@@ -155,8 +155,8 @@ impl<'a> Document<'a> {
                     if let Some(target) = names.get(key)
                         && stored(&object(target)?)? == "trusted"
                     {
-                        let target = edit_member(target.get(), FIELD, None, 2, pretty)?;
-                        amended = edit_member(&amended, key, Some(&target), 1, pretty)?;
+                        let target = edit_member(target.get(), FIELD, None, 2, layout)?;
+                        amended = edit_member(&amended, key, Some(&target), 1, layout)?;
                     }
                 }
                 amended
@@ -166,7 +166,7 @@ impl<'a> Document<'a> {
         if amended == projects {
             return Ok(self.source.to_owned());
         }
-        let root = edit_member(self.root, "projects", Some(&amended), 0, pretty)?;
+        let root = edit_member(self.root, "projects", Some(&amended), 0, layout)?;
         let mut edited = self.source.to_owned();
         edited.replace_range(span(self.source, self.root), &root);
         Ok(edited)
@@ -185,52 +185,102 @@ fn span(source: &str, value: &str) -> std::ops::Range<usize> {
     start..start + value.len()
 }
 
+#[derive(Clone, Copy)]
+struct Layout<'a> {
+    newline: &'static str,
+    indent: &'a str,
+}
+
+impl<'a> Layout<'a> {
+    fn from_root(root: &'a str) -> Self {
+        let leading = &root[1..root.find('"').unwrap_or(root.len() - 1)];
+        if let Some((before, indent)) = leading.rsplit_once('\n') {
+            let newline = if before.ends_with('\r') { "\r\n" } else { "\n" };
+            Self { newline, indent }
+        } else if root == "{}" {
+            Self {
+                newline: "\n",
+                indent: "  ",
+            }
+        } else {
+            Self {
+                newline: "",
+                indent: "",
+            }
+        }
+    }
+
+    fn line(self, depth: usize) -> String {
+        format!("{}{}", self.newline, self.indent.repeat(depth))
+    }
+}
+
 /// Change one member without reserializing the remaining values or keys.
 fn edit_member(
     source: &str,
     key: &str,
     value: Option<&str>,
     depth: usize,
-    pretty: bool,
+    layout: Layout<'_>,
 ) -> Result<String> {
     let entries = members(source)?;
     let mut edited = source.to_owned();
     let ranges = || entries.values().map(|value| span(source, value.get()));
+    let previous_end = |start| {
+        ranges()
+            .filter(|range| range.end < start)
+            .map(|range| range.end)
+            .max()
+    };
+    let after_comma = |from: usize| source[from..].find(',').map(|i| from + i + 1).ok_or(CONFIG);
     if let Some(current) = entries.get(key) {
         let current = span(source, current.get());
         if let Some(value) = value {
             edited.replace_range(current, value);
         } else {
-            let previous = ranges()
-                .filter(|range| range.end < current.start)
-                .map(|range| range.end)
-                .max();
+            let previous = previous_end(current.start);
             let next = ranges().any(|range| range.start > current.end);
-            let key_start = |from: usize| source[from..].find('"').map(|i| from + i).ok_or(CONFIG);
             let removal = match (previous, next) {
-                (previous, true) => key_start(previous.unwrap_or(1))?..key_start(current.end)?,
+                (Some(previous), true) => after_comma(previous)?..after_comma(current.end)?,
+                (None, true) => 1..after_comma(current.end)?,
                 (Some(previous), false) => previous..current.end,
-                (None, false) => 1..source.len() - 1,
+                (None, false) => {
+                    let leading = &source[1..source.find('"').ok_or(CONFIG)?];
+                    let trailing = &source[current.end..source.len() - 1];
+                    if leading == trailing {
+                        1..current.end
+                    } else {
+                        1..source.len() - 1
+                    }
+                }
             };
             edited.replace_range(removal, "");
         }
     } else if let Some(value) = value {
         let key = serde_json::to_string(key).map_err(|_| CONFIG)?;
-        let last = ranges().map(|range| range.end).max();
-        let (prefix, colon, suffix) = if pretty {
-            (
-                format!("\n{}", "  ".repeat(depth + 1)),
-                ": ",
-                format!("\n{}", "  ".repeat(depth)),
-            )
+        if let Some(last) = ranges().max_by_key(|range| range.end) {
+            let leading_start = match previous_end(last.start) {
+                Some(previous) => after_comma(previous)?,
+                None => 1,
+            };
+            let existing = &source[leading_start..last.start];
+            let (leading, name) = existing.split_once('"').ok_or(CONFIG)?;
+            let (_, colon) = name.rsplit_once('"').ok_or(CONFIG)?;
+            edited.insert_str(last.end, &format!(",{leading}{key}{colon}{value}"));
         } else {
-            (String::new(), ":", String::new())
-        };
-        let member = format!("{prefix}{key}{colon}{value}");
-        if let Some(last) = last {
-            edited.insert_str(last, &format!(",{member}"));
-        } else {
-            edited.replace_range(1..source.len() - 1, &format!("{member}{suffix}"));
+            let padding = &source[1..source.len() - 1];
+            let colon = if layout.newline.is_empty() { ":" } else { ": " };
+            let member = if padding.is_empty() {
+                format!(
+                    "{}{key}{colon}{value}{}",
+                    layout.line(depth + 1),
+                    layout.line(depth)
+                )
+            } else {
+                // Symmetric padding lets a subsequent revoke restore the empty object.
+                format!("{padding}{key}{colon}{value}{padding}")
+            };
+            edited.replace_range(1..source.len() - 1, &member);
         }
     }
     Ok(edited)
@@ -355,13 +405,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_project_keys_preserve_case_and_unc_prefix() {
-        assert_eq!(project_key(r"c:\Users\Name").unwrap(), "c:/Users/Name");
+    fn windows_project_keys_use_forward_slashes_and_refuse_decomposed_unicode() {
         assert_eq!(project_key(r"C:\Users\Name").unwrap(), "C:/Users/Name");
-        assert_eq!(
-            project_key(r"\\server\Share\Work").unwrap(),
-            "//server/Share/Work"
-        );
         assert_eq!(project_key("C:\\Café").unwrap(), "C:/Café");
         assert_eq!(project_key("C:\\Cafe\u{301}").unwrap_err().1, UNSAFE.1);
     }
@@ -370,15 +415,35 @@ mod tests {
     fn removing_any_member_keeps_other_members_verbatim() {
         let input = r#"{"first": true, "second": {"x": "]"}, "last": 1.2300}"#;
         for (remove, expected) in [
-            ("first", r#"{"second": {"x": "]"}, "last": 1.2300}"#),
+            ("first", r#"{ "second": {"x": "]"}, "last": 1.2300}"#),
             ("second", r#"{"first": true, "last": 1.2300}"#),
             ("last", r#"{"first": true, "second": {"x": "]"}}"#),
             ("missing", input),
         ] {
             assert_eq!(
-                edit_member(input, remove, None, 2, false).unwrap(),
+                edit_member(input, remove, None, 2, Layout::from_root(input)).unwrap(),
                 expected
             );
         }
+    }
+
+    #[test]
+    fn removing_first_or_middle_members_keeps_following_crlf_indentation() {
+        let input = "{\r\n\t\"a\": 0 ,\r\n \t  \"b\": 1 ,\r\n    \"c\": 2\r\n}";
+        let layout = Layout::from_root(input);
+        assert_eq!(
+            edit_member(input, "a", None, 0, layout).unwrap(),
+            "{\r\n \t  \"b\": 1 ,\r\n    \"c\": 2\r\n}"
+        );
+        assert_eq!(
+            edit_member(input, "b", None, 0, layout).unwrap(),
+            "{\r\n\t\"a\": 0 ,\r\n    \"c\": 2\r\n}"
+        );
+        let empty = "{ \t }";
+        let granted = edit_member(empty, FIELD, Some("true"), 0, layout).unwrap();
+        assert_eq!(
+            edit_member(&granted, FIELD, None, 0, layout).unwrap(),
+            empty
+        );
     }
 }

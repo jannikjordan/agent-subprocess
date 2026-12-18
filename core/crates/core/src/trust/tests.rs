@@ -446,7 +446,7 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         aliased.profile = alias.clone();
         let refusal = aliased.framed(&request).await;
         let message = refusal["error"]["message"].as_str().unwrap();
-        assert!(message.contains(&format!("{alias:?}")), "{refusal}");
+        assert!(message.contains(alias.to_str().unwrap()), "{refusal}");
         assert!(message.contains("profile path"), "{refusal}");
         reason(refusal, UNSAFE.1);
         #[cfg(windows)]

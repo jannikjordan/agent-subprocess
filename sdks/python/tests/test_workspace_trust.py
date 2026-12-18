@@ -644,13 +644,25 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             "projects": {key: {"zLast": 3, "aFirst": []}, "other": {}},
             "aFirst": False,
         }
-        for ending in ("", "\n"):
-            with self.subTest(ending=ending):
-                original = (json.dumps(native, ensure_ascii=False, indent=2) + ending).encode()
+        def encode(data, indent, newline, ending, uneven):
+            text = json.dumps(data, ensure_ascii=False, indent=indent)
+            if uneven:
+                text = text.replace('      "aFirst": []', ' \t   "aFirst"\t :[]')
+                text = text.replace('      "hasTrustDialogAccepted": true', ' \t   "hasTrustDialogAccepted"\t :true')
+            return (text.replace("\n", newline) + ending).encode()
+
+        for indent, newline, ending, uneven in (
+            (2, "\n", "", False),
+            (2, "\r\n", "\r\n", False),
+            ("\t", "\n", "\n", False),
+            (2, "\n", "", True),
+        ):
+            with self.subTest(indent=indent, newline=newline, ending=ending, uneven=uneven):
+                original = encode(native, indent, newline, ending, uneven)
                 store.write_bytes(original)
                 expected = json.loads(original)
                 expected["projects"][key]["hasTrustDialogAccepted"] = True
-                granted = (json.dumps(expected, ensure_ascii=False, indent=2) + ending).encode()
+                granted = encode(expected, indent, newline, ending, uneven)
                 for action, expected_bytes in [
                     (client.grant_workspace_trust, granted),
                     (client.revoke_workspace_trust, original),
@@ -687,6 +699,35 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
                 if state == "trusted":
                     projects[key].pop(field)
                 self.assertEqual(json.loads(store.read_bytes())["projects"], projects)
+
+    @needs_debug_core
+    @unittest.skipUnless(sys.platform == "win32", "Windows project paths")
+    async def test_claude_windows_qualifies_request_and_store_spellings(self):
+        client, workspace, store, _ = self.native("claude")
+        options = {"maintenance_window": True}
+        native = str(workspace)
+        canonical = workspace.as_posix()
+        field = "hasTrustDialogAccepted"
+        store.write_text(json.dumps({"projects": {canonical: {field: True}}}), encoding="utf-8")
+        result = await client.inspect_workspace_trust("claude", workspace, **options)
+        self.assertEqual(result.report.current.stored, "trusted")
+        before = store.read_bytes()
+        for invalid in (native[0].swapcase() + native[1:], native + "\\", r"\\invalid\share\workspace"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(WorkspaceTrustError) as failed:
+                    await client.inspect_workspace_trust("claude", invalid, **options)
+                self.assertEqual(failed.exception.result.reason, "workspace_trust_path")
+                self.assertEqual(failed.exception.result.mutation_state, "not_started")
+                self.assertEqual(store.read_bytes(), before)
+        for alias in (canonical[0].swapcase() + canonical[1:], canonical + "/"):
+            with self.subTest(alias=alias):
+                before = json.dumps({"projects": {alias: {field: True}}}).encode()
+                store.write_bytes(before)
+                with self.assertRaises(WorkspaceTrustError) as failed:
+                    await client.revoke_workspace_trust("claude", workspace, dry_run=True, **options)
+                self.assertEqual(failed.exception.result.reason, "workspace_trust_config")
+                self.assertEqual(failed.exception.result.mutation_state, "not_started")
+                self.assertEqual(store.read_bytes(), before)
 
     @needs_debug_core
     async def test_codex_missing_store_names_config(self):

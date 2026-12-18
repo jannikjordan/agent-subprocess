@@ -1,4 +1,4 @@
-use super::{Descriptor, OWNER_SECURITY_INFORMATION};
+use super::{DACL_MISMATCH, Descriptor, OWNER_SECURITY_INFORMATION, Result, SECURITY};
 use std::{collections::HashSet, mem::offset_of, ptr::null_mut, slice};
 use windows_sys::Win32::{
     Security::{
@@ -83,8 +83,22 @@ impl<'a> Dacl<'a> {
     }
 }
 
-/// Prove the inherited file's DACL cannot grant a right denied by the original.
-pub(super) fn no_broader(original: &Descriptor, inherited: &Descriptor) -> bool {
+/// Qualify the access descriptor for an inherited or explicitly copied stage.
+pub(super) fn replacement_access(
+    original: &Descriptor,
+    original_access: &[u16],
+    candidate: &Descriptor,
+    inherited: bool,
+) -> Result<Vec<u16>> {
+    let access = candidate.access(SECURITY)?;
+    if access == original_access || inherited && no_broader(original, candidate) {
+        Ok(access)
+    } else {
+        Err(DACL_MISMATCH)
+    }
+}
+
+fn no_broader(original: &Descriptor, inherited: &Descriptor) -> bool {
     let owner = |descriptor: &Descriptor| descriptor.access(OWNER_SECURITY_INFORMATION);
     if !matches!((owner(original), owner(inherited)), (Ok(a), Ok(b)) if a == b) {
         return false;
@@ -161,10 +175,67 @@ fn grants_subset(original: &[Ace<'_>], inherited: &[Ace<'_>], right: u32, maximu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::ManuallyDrop;
     use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA};
 
     const USER: &[u8] = b"user";
     const GROUP: &[u8] = b"group";
+
+    fn with_descriptors<T>(
+        original: &str,
+        inherited: &str,
+        check: impl FnOnce(&Descriptor, &Descriptor) -> T,
+    ) -> T {
+        let original = crate::platform::SecurityDescriptor::new(original).unwrap();
+        let inherited = crate::platform::SecurityDescriptor::new(inherited).unwrap();
+        // The platform descriptors own the allocations for this comparison.
+        let original_view =
+            ManuallyDrop::new(Descriptor(original.attributes().lpSecurityDescriptor));
+        let inherited_view =
+            ManuallyDrop::new(Descriptor(inherited.attributes().lpSecurityDescriptor));
+        check(&original_view, &inherited_view)
+    }
+
+    #[test]
+    fn native_inherit_only_aces_do_not_grant_or_deny_file_access() {
+        let original = "O:SYD:(A;;FR;;;SY)";
+        assert!(with_descriptors(
+            original,
+            "O:SYD:(D;OIIO;FA;;;WD)(A;;FR;;;SY)(A;OIIO;FA;;;WD)",
+            no_broader,
+        ));
+        assert!(!with_descriptors(
+            original,
+            "O:SYD:(A;;FR;;;SY)(A;OI;FA;;;WD)",
+            no_broader
+        ));
+        assert!(!with_descriptors(
+            "O:SYD:(D;OIIO;FA;;;WD)(A;OIIO;FR;;;SY)",
+            original,
+            no_broader,
+        ));
+    }
+
+    #[test]
+    fn unmapped_generic_masks_cannot_qualify_for_the_inherited_dacl_fallback() {
+        let mapped = "O:SYD:(A;;FR;;;SY)";
+        let generic = "O:SYD:(A;;GR;;;SY)";
+        with_descriptors(generic, mapped, |original, candidate| {
+            let access = original.access(SECURITY).unwrap();
+            assert!(!no_broader(original, candidate));
+            assert_eq!(
+                replacement_access(original, &access, candidate, true)
+                    .unwrap_err()
+                    .2,
+                DACL_MISMATCH.2
+            );
+            assert_eq!(
+                replacement_access(original, &access, original, false).unwrap(),
+                access
+            );
+        });
+        assert!(!with_descriptors(mapped, generic, no_broader));
+    }
 
     fn allow(sid: &[u8], mask: u32) -> Ace<'_> {
         Ace {

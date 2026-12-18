@@ -389,7 +389,10 @@ model. Profile ownership, modes and ACLs are the user's responsibility.
 The process account needs OS access to read the store and acquire the
 sidecar lock, and the CLI or adapter needs OS access to apply changes.
 On Unix, if the creator cannot set a new lock's group to the profile's
-group, the lock drops its group permissions. Before sharing the profile
+group, the lock drops its group permissions. When reopening an older lock,
+the core clears those permissions if it runs as the lock owner. Other
+callers receive a refusal if the lock still grants additional rights to
+the wrong group. Before sharing the profile
 across accounts, have an administrator set the lock's group and permissions
 while trust operations are stopped.
 Include every principal or process that can write or replace the profile
