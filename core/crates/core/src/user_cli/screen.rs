@@ -140,21 +140,37 @@ fn ordinary_git_config(raw: &[u8]) -> bool {
         if line.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
             return false;
         }
-        let line = line.trim_ascii();
-        if line.is_empty() || line.starts_with(['#', ';']) {
-            continue;
+        let mut quoted = false;
+        let mut escaped = false;
+        let mut end = line.len();
+        for (index, byte) in line.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+            } else {
+                match byte {
+                    b'\\' => escaped = true,
+                    b'"' => quoted = !quoted,
+                    b'#' | b';' if !quoted => {
+                        end = index;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
         }
-        // A continued line or inline assignment after a header can obscure the next directive.
-        if line.ends_with('\\') {
+        // Outside a comment, a continuation can obscure the next directive.
+        if escaped || quoted {
             return false;
+        }
+        let line = line[..end].trim_ascii();
+        if line.is_empty() {
+            continue;
         }
         if let Some(header) = line.strip_prefix('[') {
             let Some((header, trailing)) = header.rsplit_once(']') else {
                 return false;
             };
-            if !trailing.trim_ascii().is_empty()
-                && !trailing.trim_ascii_start().starts_with(['#', ';'])
-            {
+            if !trailing.trim_ascii().is_empty() {
                 return false;
             }
             let name_end = header
@@ -178,8 +194,7 @@ fn ordinary_git_config(raw: &[u8]) -> bool {
             }
             continue;
         }
-        let entry = line.split(['#', ';']).next().unwrap_or_default();
-        let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
         let key = key.trim_ascii();
         if section.is_empty()
             || !key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
@@ -373,8 +388,20 @@ impl Screen {
         }
         Ok(())
     }
-    /// Read one ordinary source at most once, with bounded allocation and stability.
+    /// Read a UTF-8 source under the ordinary file guards.
     pub(crate) fn read(&mut self, path: &Path) -> Result<Option<Vec<u8>>> {
+        let bytes = self.read_bytes(path)?;
+        if bytes
+            .as_deref()
+            .is_some_and(|bytes| std::str::from_utf8(bytes).is_err())
+        {
+            return Err(self.error(Refusal::Unsafe));
+        }
+        Ok(bytes)
+    }
+
+    /// Read one source at most once, with bounded allocation and stability.
+    pub(crate) fn read_bytes(&mut self, path: &Path) -> Result<Option<Vec<u8>>> {
         self.time()?;
         if !path.is_absolute()
             || path.components().any(|c| {
@@ -437,10 +464,7 @@ impl Screen {
             .take((MAX_FILE.min(MAX_TOTAL.saturating_sub(self.bytes)) + 1) as u64)
             .read_to_end(&mut data)
             .map_err(|_| self.error(Refusal::Unsafe))?;
-        if data.len() > MAX_FILE
-            || data.len() > MAX_TOTAL.saturating_sub(self.bytes)
-            || std::str::from_utf8(&data).is_err()
-        {
+        if data.len() > MAX_FILE || data.len() > MAX_TOTAL.saturating_sub(self.bytes) {
             return Err(self.error(Refusal::Unsafe));
         }
         self.time()?;

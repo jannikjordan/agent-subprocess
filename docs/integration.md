@@ -341,3 +341,85 @@ Pass a candidate list to `feature_status(native_tools=[...], operation="run")`
 to check it against the rest of the selection. Treat `live_verified=False`
 as a provisional route. See the [provider tool table](providers.md#native-tools)
 for tool reach and runtime limits.
+
+## Maintain native workspace trust
+
+The Python SDK exposes async `Client.inspect_workspace_trust`,
+`Client.grant_workspace_trust` and `Client.revoke_workspace_trust`. Native
+trust persists in the selected worker profile. Later provider sessions can
+load workspace settings, instructions, hooks and tool servers based on
+that trust. The separate `workspace_trusted` run acknowledgement still
+applies to each configured run.
+
+All provider and OS combinations currently report
+`workspace_trust_unqualified`. Qualification starts at Codex 0.178.0 and
+Claude Code 2.1.351 on macOS, Linux and Windows. Each eligible build must
+also pass runtime store, policy and readback checks. The core expects an
+existing Codex `config.toml` in the default or absolute `CODEX_HOME` and an
+existing Claude `.claude.json` in the home directory or the absolute
+`CLAUDE_CONFIG_DIR`. Managed policy takes precedence. Claude trust maintenance
+checks system policy files, macOS managed preferences or Windows registry
+policy where applicable, and the profile's local server-managed settings
+cache. Run Claude once in this profile so the cache is current, then
+close it before opening the maintenance window. The library only sees
+server policy already delivered to that cache. Codex App Server startup
+may create ancillary files in the selected profile, even during preview
+or inspection. Trust-store verification covers `config.toml`, while the
+host maintenance window covers the entire profile. On Windows, Claude
+trust maintenance refuses apply before staging until its replacement
+failure behavior is qualified.
+[Claude managed settings](https://code.claude.com/docs/en/managed-settings)
+
+Pass an existing, canonical, absolute path to the exact folder the
+provider will trust. The operation refuses the home and filesystem roots,
+aliases, ambiguous keys, redirected subfolders and linked checkouts. A
+scope error can provide an effective root for display and a new request.
+A main checkout with any registered linked checkout cannot receive a
+grant. Trust can cover descendants. A linked checkout created after a
+main-checkout grant inherited Codex trust in offline native probes.
+Claude's linked-checkout behavior is pending live qualification. Show
+the reported `future_linked_checkouts` effect when confirming a grant.
+
+The host must exclude all writers to the profile and its aliases before
+each call, including native, IDE, background, SDK and manual writers. Hold
+that exclusion, including protection against workspace and profile path
+replacement, through readback and helper shutdown. The sidecar lock
+serializes library calls and the host must enforce the wider window.
+
+For each mutation, preview the selected action with `dry_run=True`.
+Render the workspace and profile paths literally with direction isolation,
+without parsing markup or control sequences. Show the action, the prior
+and proposed stored and effective decisions, any inherited source, and the
+effect on future checkouts. Ask for explicit confirmation of that preview.
+Keep paths, tokens and reports out of logs. For example, inside exclusive
+maintenance windows held by the host:
+
+```python
+preview = await client.grant_workspace_trust(
+    "codex", folder, maintenance_window=True, dry_run=True
+)
+# Display preview.report and obtain explicit confirmation before applying.
+if confirmed:
+    result = await client.grant_workspace_trust(
+        "codex", folder, maintenance_window=True, consent=True,
+        preview_token=preview.report.preview_token,
+    )
+```
+
+The host may release its window while the user reviews the preview.
+Reacquire it before apply. A stale preview or action change requires a
+fresh preview and confirmation. To reverse a change, preview the inverse
+against the current state and ask again. Revoke removes stored positive
+trust and preserves an explicit denial. A moved or deleted folder's
+stale entry needs native or manual cleanup.
+
+Read both states on the result, including `WorkspaceTrustError.result`.
+Keep profile admission closed while `helper_state` is `unconfirmed`.
+After confirmed teardown, an `unknown` mutation permits a new
+inspection under a verified window. Use that result to decide whether
+to offer another preview. Avoid automatic mutation retries after
+cancellation, caller loss or an uncertain result.
+
+See the [core protocol](protocol.md#workspace-trust) for wire details and
+[verification](verification.md#workspace-trust-qualification) for the
+qualification checks.

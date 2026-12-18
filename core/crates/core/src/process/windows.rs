@@ -572,6 +572,26 @@ fn retain(job: HANDLE, pid: u32, label: &str) -> Retained {
 /// (<https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-process32nextw>).
 /// A list without the core itself is not a complete snapshot either.
 fn system_processes() -> Option<Vec<(u32, u32)>> {
+    snapshot_processes(|entry| Some((entry.th32ProcessID, entry.th32ParentProcessID)))
+}
+
+pub(super) fn provider_writer_detected(matches: impl Fn(&str) -> bool) -> bool {
+    let own = std::process::id();
+    snapshot_processes(|entry| {
+        if entry.th32ParentProcessID == own {
+            return None;
+        }
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        matches(&String::from_utf16_lossy(&entry.szExeFile[..end])).then_some(())
+    })
+    .is_none_or(|found| !found.is_empty())
+}
+
+fn snapshot_processes<T>(select: impl Fn(&PROCESSENTRY32W) -> Option<T>) -> Option<Vec<T>> {
     // SAFETY: a process snapshot takes no process ID.
     let snapshot = Owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
     if snapshot.0 == INVALID_HANDLE_VALUE {
@@ -585,8 +605,10 @@ fn system_processes() -> Option<Vec<(u32, u32)>> {
     if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
         return None;
     }
+    let mut own_seen = false;
     loop {
-        processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        own_seen |= entry.th32ProcessID == std::process::id();
+        processes.extend(select(&entry));
         // SAFETY: as above.
         if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
             break;
@@ -595,11 +617,7 @@ fn system_processes() -> Option<Vec<(u32, u32)>> {
     if io::Error::last_os_error().raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
         return None;
     }
-    let own = std::process::id();
-    processes
-        .iter()
-        .any(|&(pid, _)| pid == own)
-        .then_some(processes)
+    own_seen.then_some(processes)
 }
 
 /// True when any of the `denied` processes descends from one of `roots`.

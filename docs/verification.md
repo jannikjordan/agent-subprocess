@@ -757,6 +757,30 @@ reaches a marker under starvation. The standard Windows job runs the suites
 without that competing load. Loaded Windows verification remains a separate
 check.
 
+## Workspace trust qualification
+
+The offline qualification for issue #175 used Codex 0.178.0 and Claude
+Code 2.1.351 on macOS, Linux and Windows. The Codex App Server wrote the
+exact quoted key, rejected a stale semantic revision, and preserved the
+whole unrelated user layer through both null-removal cases. A fresh
+helper saw the grant from the target and its child. A later linked
+checkout inherited the main checkout's trust. A comment-only edit did
+not change the native revision, so the transaction also checks raw bytes.
+Claude's offline probe confirmed the relocated `.claude.json` path and
+preserved the isolated default file. Those versions describe the
+evidence. The core checks minimum versions and runtime behavior.
+
+Activation requires live rows on controlled disposable profiles. For
+each provider and OS, prove writer admission and namespace exclusion
+at the commit boundary, including during cancellation. Check that the
+user layer has only the intended change, the parent and sibling retain
+their decisions, and future linked checkouts behave as reported. Codex
+also requires a fresh App Server read and a configured-run preflight
+that succeeds after grant and refuses after revoke. Claude requires
+explicit Haiku and a trust-sensitive project permission rule with
+observable deny, allow and deny outcomes. Repeat with each mutation
+omitted as a negative control.
+
 ## Claude host authentication
 
 Local fake-CLI checks cover restricted status, malformed post-logout

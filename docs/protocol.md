@@ -1651,3 +1651,26 @@ requires the same hello feature. The terminal success shape can carry
 file. Only successful image requests with a destination can receive the
 member. Native tool refusals carry `tool`, `reason` and `remedy` on
 `invalid_request`, `unsupported_setting` or `permission_denied`.
+
+## Workspace trust
+
+The core advertises `workspace_trust` in its protocol 1 hello when it
+understands the operation. Clients check that bit before sending the
+[workspace trust request](../protocol/schema/workspace-trust.schema.json).
+The bit describes wire support. Each provider and OS combination has a
+separate activation gate.
+
+The single `workspace_trust` request carries an operation ID, provider,
+absolute folder, action, deadline and maintenance-window assertion.
+Actions are `inspect`, `grant` and `revoke`. A mutation preview sets
+`dry_run` and returns an opaque action-bound token. An apply request
+requires the matching token and `consent: true`. Cancel the operation
+using the usual control frame.
+
+The core emits one `finished` envelope with a `workspace_trust`
+result keyed by operation ID and provider. A success carries a typed
+report and a failure carries a redacted error. Every terminal result
+carries independent states for mutation and helper teardown. Partial
+dispatch or loss of the terminal envelope may leave both states
+uncertain. See [the SDK workflow](integration.md#maintain-native-workspace-trust)
+for admission and recovery.

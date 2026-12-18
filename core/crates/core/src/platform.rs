@@ -158,6 +158,16 @@ fn windows_home_text(var: Lookup) -> Option<OsString> {
 /// The account's home directory from the user database.
 #[cfg(unix)]
 pub(crate) fn account_home() -> Option<OsString> {
+    account_field(|account| account.pw_dir)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn account_name() -> Option<OsString> {
+    account_field(|account| account.pw_name)
+}
+
+#[cfg(unix)]
+fn account_field(field: impl Fn(&libc::passwd) -> *const libc::c_char) -> Option<OsString> {
     use std::os::unix::ffi::OsStrExt;
     let mut buffer: Vec<libc::c_char> = vec![0; 4096];
     loop {
@@ -175,18 +185,21 @@ pub(crate) fn account_home() -> Option<OsString> {
                 &mut found,
             )
         };
-        // A record above 1 MiB is not realistic; it counts as no home.
+        // A record above 1 MiB is not realistic; it cannot attest an account field.
         if code == libc::ERANGE && buffer.len() < 1 << 20 {
             buffer.resize(buffer.len() * 2, 0);
             continue;
         }
-        if code != 0 || found.is_null() || entry.pw_dir.is_null() {
+        if code != 0 || found.is_null() {
             return None;
         }
-        // SAFETY: a found entry's directory is a NUL-terminated string in
-        // `buffer`, which is still alive.
-        let directory = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
-        return Some(OsStr::from_bytes(directory.to_bytes()).to_os_string());
+        let value = field(&entry);
+        if value.is_null() {
+            return None;
+        }
+        // SAFETY: passwd strings are NUL-terminated and the buffer is alive.
+        let value = unsafe { std::ffi::CStr::from_ptr(value) };
+        return Some(OsStr::from_bytes(value.to_bytes()).to_os_string());
     }
 }
 

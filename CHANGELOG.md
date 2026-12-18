@@ -19,14 +19,17 @@
   [Host authentication](docs/session-contract.md#host-authentication)
 
 - The Python SDK and core add guarded workspace trust inspection, grant and
-  revoke operations. Trust operations require a host-enforced maintenance
-  window. Provider activation is pending.
+  revoke operations with native Codex and Claude adapters, and document
+  preview, confirmation and recovery. Trust operations require a
+  host-enforced maintenance window. Provider and OS activation awaits live
+  qualification.
   [Workspace trust](docs/session-contract.md#workspace-trust-operations)
 
 ### Fixed
 
 - Codex device sign-in reports disabled device authorization consistently
   and points users to ChatGPT Security settings on timeout.
+- Accept trailing backslashes inside Git configuration comments during scope checks.
 - Restricted Codex runs explicitly disable native image generation. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
 - Configured Codex and Claude runs can succeed with empty text when the native
   turn completes without a final answer. [Issue #201](https://github.com/jannikjordan/agent-subprocess/issues/201)

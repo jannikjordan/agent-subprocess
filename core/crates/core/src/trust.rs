@@ -1,10 +1,6 @@
 //! One explicit native trust operation under a host-enforced maintenance window.
 
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "native adapters are added in T2")
-)]
-
+mod native;
 mod paths;
 #[cfg(test)]
 mod tests;
@@ -12,7 +8,6 @@ mod tests;
 use crate::user_cli::screen::Screen;
 use crate::{
     claims::sha256,
-    discovery,
     operation::{check_executable, deadline_after},
     platform::{self, Platform},
     process::{Stop, StopReason, check_deadline},
@@ -115,8 +110,18 @@ problems! {
     TEARDOWN => ("core_error", "teardown", "Provider helper shutdown could not be confirmed."),
     LOCKED => ("unsupported_setting", "lock_busy", "Another workspace trust transaction holds the store lock."),
     SCOPE => ("unsupported_setting", "scope", "The requested directory cannot be changed at exact scope."),
+    CONFIG => ("provider_error", "config", "The provider config is malformed or ambiguous."),
+    DENIED => ("unsupported_setting", "denied", "The provider has an explicit workspace denial."),
     SIZE => ("provider_error", "config", "The provider config exceeds the workspace trust size limit."),
 }
+
+#[cfg(any(unix, test))]
+const DURABILITY: Problem = Problem(
+    VERIFY.0,
+    VERIFY.1,
+    "The workspace trust change was verified, but directory sync failed.",
+    None,
+);
 
 fn stopped(stop: &Stop, deadline: Instant) -> Result<()> {
     match stop.reason() {
@@ -175,6 +180,9 @@ trait Adapter {
         deadline: Instant,
         begin: &mut dyn FnMut(&Self) -> Result<()>,
     ) -> Result<()>;
+    fn preserves_bytes(&self, _prior: &[u8], _current: &[u8]) -> bool {
+        true
+    }
     async fn cleanup(&mut self, deadline: Instant) -> bool;
 }
 
@@ -276,30 +284,15 @@ pub(crate) async fn run(
         };
         return progress.finish(id, result);
     }
-    let result = validate(&id, request).and_then(|request| {
-        stopped(stop, deadline_after(request.deadline_seconds, start))?;
-        let platform = platform::current().ok_or(UNQUALIFIED)?;
-        let mut candidates = request
-            .executable
-            .as_ref()
-            .map_or_else(
-                || discovery::host_candidates(id.provider, platform),
-                |argv| vec![PathBuf::from(&argv[0])],
-            )
-            .into_iter();
-        if !candidates.any(|path| path.is_file()) {
-            return Err(MISSING);
+    let mut progress = Progress::new();
+    let result = match (validate(&id, request), platform::current()) {
+        (Ok(request), Some(platform)) => {
+            native::run(&request, id.provider, platform, stop, start, &mut progress).await
         }
-        // A disabled route never runs a version probe or opens the profile.
-        qualify(
-            id.provider,
-            ACTIVATED.contains(&(id.provider, platform)),
-            None,
-        )?;
-        // Native adapter selection is added alongside activation evidence.
-        Err(UNQUALIFIED)
-    });
-    Progress::new().finish(id, result)
+        (Err(problem), _) => Err(problem),
+        (_, None) => Err(UNQUALIFIED),
+    };
+    progress.finish(id, result)
 }
 
 struct Transaction<'a> {
@@ -451,6 +444,7 @@ impl Transaction<'_> {
                     && after.state == edit.state
                     && after.inputs == before.inputs
                     && after.outside_scope == before.outside_scope
+                    && adapter.preserves_bytes(&expected.bytes, &after_file.bytes)
                 {
                     progress.mutation = "verified_changed";
                     report["disposition"] = json!("changed");
@@ -468,7 +462,7 @@ impl Transaction<'_> {
                     }
                     return Err(VERIFY);
                 }
-                committed.map_err(|_| VERIFY)?;
+                committed?;
                 stopped(self.stop, self.deadline)?;
                 return Ok(report);
             }
