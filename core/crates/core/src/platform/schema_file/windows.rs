@@ -1,25 +1,27 @@
 use super::{Access, Kind, Location, Namespace, Node, refused};
 use crate::claims::{drive_letter, verified_drive};
-use std::ffi::{OsStr, c_void};
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
+use std::mem::{offset_of, size_of};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
-    GENERIC_WRITE, HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_NO_MORE_FILES, GENERIC_WRITE, HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::{GetSecurityDescriptorControl, SE_DACL_PROTECTED};
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE,
-    FileDispositionInfo, FileIdInfo, FileStandardInfo, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW, GetVolumeNameForVolumeMountPointW, READ_CONTROL, SYNCHRONIZE,
-    SetFileInformationByHandle,
+    FileDispositionInfo, FileDispositionInfoEx, FileIdExtdDirectoryRestartInfo, FileIdInfo,
+    FileStandardInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    GetVolumeNameForVolumeMountPointW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
@@ -205,7 +207,13 @@ pub(super) fn verify(
 }
 
 pub(super) fn open_child(parent: &File, name: &OsStr, kind: Kind) -> io::Result<File> {
+    // Schema file pins outlive the writer. Data access on a retained handle
+    // would require the CLI's read-only opener to share that access.
     open_at(parent, name, kind, OPEN, 0, null())
+}
+
+pub(super) fn open_read_file(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_at(parent, name, Kind::File, OPEN, FILE_READ_DATA, null())
 }
 
 pub(super) fn create(
@@ -236,6 +244,18 @@ fn open_at(
     disposition: u32,
     access: u32,
     descriptor: *const c_void,
+) -> io::Result<File> {
+    open_at_with_options(parent, name, kind, disposition, access, descriptor, 0)
+}
+
+fn open_at_with_options(
+    parent: &File,
+    name: &OsStr,
+    kind: Kind,
+    disposition: u32,
+    access: u32,
+    descriptor: *const c_void,
+    options: u32,
 ) -> io::Result<File> {
     const OBJ_CASE_INSENSITIVE: u32 = 0x40;
     const FILE_DIRECTORY_FILE: u32 = 1;
@@ -278,7 +298,7 @@ fn open_at(
             0,
             SHARE,
             disposition,
-            kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT | options,
             null(),
             0,
         )
@@ -312,4 +332,154 @@ pub(super) fn remove(parent: &File, name: &OsStr, expected: &Node, kind: Kind) -
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+pub(super) fn open_cleanup_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_for_cleanup(parent, name, Kind::Directory, FILE_LIST_DIRECTORY)
+}
+
+fn open_for_cleanup(parent: &File, name: &OsStr, kind: Kind, access: u32) -> io::Result<File> {
+    // Relative NtCreateFile uses the native equivalents of BACKUP_SEMANTICS
+    // and OPEN_REPARSE_POINT, without interpreting a potentially replaced path.
+    const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
+    open_at_with_options(
+        parent,
+        name,
+        kind,
+        OPEN,
+        DELETE | access,
+        null(),
+        FILE_OPEN_FOR_BACKUP_INTENT,
+    )
+}
+
+pub(super) fn remove_tree(_parent: &File, _name: &OsStr, root: &Node) -> io::Result<()> {
+    remove_contents(&root.handle, root.id.0, 0)?;
+    unlink_handle(&root.handle)
+}
+
+fn unlink_handle(file: &File) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    // SAFETY: the live handle was opened with DELETE and the buffer matches the class.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    } != 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+struct DirectoryEntry {
+    name: OsString,
+    attributes: u32,
+    id: [u8; 16],
+}
+
+// Restart after each deletion so a mutation never advances past a child.
+fn first_child(directory: &File) -> io::Result<Option<DirectoryEntry>> {
+    let mut buffer = [0u64; 1024];
+    // SAFETY: the directory handle and aligned output buffer are valid.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            directory.as_raw_handle(),
+            FileIdExtdDirectoryRestartInfo,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+        )
+    } == 0
+    {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+
+    // SAFETY: all bytes of the initialized array are readable for its lifetime.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size_of_val(&buffer)) };
+    let mut records = bytes;
+    loop {
+        if records.len() < size_of::<FILE_ID_EXTD_DIR_INFO>() {
+            return Err(refused());
+        }
+        // SAFETY: the record header fits, and all its fields allow any bit pattern.
+        let record = unsafe {
+            records
+                .as_ptr()
+                .cast::<FILE_ID_EXTD_DIR_INFO>()
+                .read_unaligned()
+        };
+        let next = record.NextEntryOffset as usize;
+        let name_start = offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+        let name_length = record.FileNameLength as usize;
+        let name_end = name_start.checked_add(name_length).ok_or_else(refused)?;
+        if name_length == 0 || !name_length.is_multiple_of(2) || next != 0 && next < name_end {
+            return Err(refused());
+        }
+        let name: Vec<_> = records
+            .get(name_start..name_end)
+            .ok_or_else(refused)?
+            .chunks_exact(2)
+            .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+            .collect();
+        if !matches!(name.as_slice(), [46] | [46, 46]) {
+            return Ok(Some(DirectoryEntry {
+                name: OsString::from_wide(&name),
+                attributes: record.FileAttributes,
+                id: record.FileId.Identifier,
+            }));
+        }
+        if next == 0 {
+            return Ok(None);
+        }
+        records = records.get(next..).ok_or_else(refused)?;
+    }
+}
+
+fn remove_contents(directory: &File, volume: u64, depth: usize) -> io::Result<()> {
+    if depth >= 128 {
+        return Err(refused());
+    }
+    const TYPE_BITS: u32 = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+    while let Some(entry) = first_child(directory)? {
+        let attributes = entry.attributes & TYPE_BITS;
+        let kind = if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            Kind::Directory
+        } else {
+            Kind::File
+        };
+        let child = open_for_cleanup(
+            directory,
+            &entry.name,
+            kind,
+            if attributes == FILE_ATTRIBUTE_DIRECTORY {
+                FILE_LIST_DIRECTORY
+            } else {
+                0
+            },
+        )?;
+        // SAFETY: FileIdInfo initializes a FILE_ID_INFO for this open handle.
+        let id = unsafe { file_info::<FILE_ID_INFO>(&child, FileIdInfo)? };
+        if (id.VolumeSerialNumber, id.FileId.Identifier) != (volume, entry.id)
+            || child.metadata()?.file_attributes() & TYPE_BITS != attributes
+        {
+            return Err(refused());
+        }
+        if attributes == FILE_ATTRIBUTE_DIRECTORY {
+            remove_contents(&child, volume, depth + 1)?;
+        }
+        unlink_handle(&child)?;
+    }
+    Ok(())
 }
