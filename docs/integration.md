@@ -371,11 +371,21 @@ the lock and replacement files in the profile. Set `chmod 700` on the
 directory and remove any extended ACL on macOS. Codex checks the parent
 and sibling directories for trust changes. Use a workspace parent with
 at most 128 entries and 31 sibling directories. Codex deletes project
-tables that contain only trust on revoke. Move comments attached to such
-a table before previewing revoke so Codex preserves them. On Windows, Claude
-trust maintenance refuses apply before staging until its replacement
-failure behavior is qualified.
+tables that contain only trust on revoke. Move comments attached to the
+trust entry or to a table that revoke would delete before requesting a
+preview. On Windows, Claude trust maintenance refuses apply before
+staging until its replacement failure behavior is qualified.
 [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
+
+On Windows, use a separate profile directory owned by your account with
+ACL inheritance disabled and access granted only to your account. Set
+`CODEX_HOME` or `CLAUDE_CONFIG_DIR` to its absolute path. Trust maintenance
+refuses profiles with grants to other identities, including the
+`CodexSandboxUsers` read and execute ACE. That ACE can let sandbox accounts
+read newly created replacement files if the provider uses an inherited
+DACL. Resolving the group SID can identify the account but cannot protect
+those files. Leave the existing sandbox ACLs in place and use a separate
+private profile. [Windows file security and access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights)
 
 Pass an existing, canonical, absolute path to the exact folder the
 provider will trust. The operation refuses the home and filesystem roots,
@@ -422,6 +432,9 @@ stale entry needs native or manual cleanup.
 
 Read both states on the result, including `WorkspaceTrustError.result`.
 Keep profile admission closed while `helper_state` is `unconfirmed`.
+On macOS, Codex readback waits for observed helper descendants to exit,
+including processes that left the helper's group. If settlement cannot
+be confirmed by the deadline, the mutation state is unknown.
 After confirmed teardown, an `unknown` mutation permits a new
 inspection under a verified window. Use that result to decide whether
 to offer another preview. Avoid automatic mutation retries after

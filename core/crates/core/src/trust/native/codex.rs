@@ -80,48 +80,29 @@ async fn exchange<T>(
     // A matched RPC reply is independent of the helper's exit status.
     // The session runner still closes and confirms the process tree before
     // a fresh helper can read back the write.
-    let operation = process::with_session_child(
-        spec,
-        &helper_stop,
-        deadline,
-        |stdin, stdout| async {
-            process::before_stop(
-                async {
-                    let reader = rpc::Reader::new(BufReader::new(stdout));
-                    let writer = rpc::Writer::new(stdin);
-                    let mut unexpected = false;
-                    let (reader, writer, info) =
-                        rpc::initialize(reader, writer, deadline, false, |event| {
-                            unexpected |= matches!(event, rpc::Received::UnsupportedRequest { .. });
-                        })
-                        .await
-                        .map_err(|_| {
-                            Failure::protocol("Invalid configuration helper handshake.")
-                        })?;
-                    let mut connection = Connection { reader, writer };
-                    let result =
-                        if unexpected || !same_path(&json!(info.codex_home), &paths.profile) {
-                            Err(VERIFY)
-                        } else {
-                            work(&mut connection).await
-                        };
-                    // No request is pending after its matched response. Cleanup
-                    // handles a helper that stops reading or is slow to exit.
-                    let _ = connection.writer.finish().await;
-                    Ok(result)
-                },
-                &helper_stop,
-                deadline,
-            )
-            .await?
-        },
-        |_| Some(deadline.min(Instant::now() + process::GRACE)),
-    )
-    .await;
-    let settled = matches!(
-        tokio::time::timeout_at(deadline, process::settle_orphans(deadline)).await,
-        Ok(Ok(()))
-    );
+    let (operation, settled) =
+        process::with_observed_child(spec, &helper_stop, deadline, |stdin, stdout| async {
+            let reader = rpc::Reader::new(BufReader::new(stdout));
+            let writer = rpc::Writer::new(stdin);
+            let mut unexpected = false;
+            let (reader, writer, info) =
+                rpc::initialize(reader, writer, deadline, false, |event| {
+                    unexpected |= matches!(event, rpc::Received::UnsupportedRequest { .. });
+                })
+                .await
+                .map_err(|_| Failure::protocol("Invalid configuration helper handshake."))?;
+            let mut connection = Connection { reader, writer };
+            let result = if unexpected || !same_path(&json!(info.codex_home), &paths.profile) {
+                Err(VERIFY)
+            } else {
+                work(&mut connection).await
+            };
+            // The matching reply was already received. The runner confirms
+            // settlement even if the helper stalls after closing its input.
+            let _ = connection.writer.finish().await;
+            Ok(result)
+        })
+        .await;
     (operation.unwrap_or(Err(VERIFY)), settled)
 }
 
@@ -226,19 +207,61 @@ fn project_trust(config: &Value) -> Result<Map<String, Value>> {
         .collect()
 }
 
-fn remove_empty_projects(config: &mut Value) {
-    if let Some(config) = config.as_object_mut()
-        && config
-            .get("projects")
-            .and_then(Value::as_object)
-            .is_some_and(Map::is_empty)
-    {
-        // App Server can prune the implicit parent when the last project is removed.
-        config.remove("projects");
-    }
+fn disk_projects(config: &toml::Table) -> Result<Map<String, Value>> {
+    let Some(projects) = config.get("projects") else {
+        return Ok(Map::new());
+    };
+    let projects = projects.as_table().ok_or(CONFIG)?;
+    projects
+        .iter()
+        .map(|(key, value)| {
+            let project = value.as_table().ok_or(CONFIG)?;
+            let state = match project.get(FIELD) {
+                None => "absent",
+                Some(value) => match value.as_str() {
+                    Some("trusted") => "trusted",
+                    Some("untrusted") => "denied",
+                    _ => return Err(CONFIG),
+                },
+            };
+            Ok((key.clone(), json!(state)))
+        })
+        .collect()
 }
 
-fn check_table_removal(store: &Path, key: &str) -> Result<()> {
+fn disk_semantic(disk: &toml::Table) -> Result<Value> {
+    fn float_bits(value: &toml::Value, bits: &mut Vec<u64>) {
+        match value {
+            toml::Value::Float(value) => bits.push(value.to_bits()),
+            toml::Value::Array(items) => {
+                for item in items {
+                    float_bits(item, bits);
+                }
+            }
+            toml::Value::Table(table) => {
+                for value in table.values() {
+                    float_bits(value, bits);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // TOML keeps scalar types distinct. Its serializer normalizes signed NaNs,
+    // so bind the original float bits in the same deterministic table order.
+    let mut bits = Vec::new();
+    for value in disk.values() {
+        float_bits(value, &mut bits);
+    }
+    let text = toml::to_string(disk).map_err(|_| CONFIG)?;
+    Ok(json!([text, bits]))
+}
+
+fn disk_from_semantic(semantic: &Value) -> Result<toml::Table> {
+    toml::from_str(semantic[0].as_str().ok_or(CONFIG)?).map_err(|_| CONFIG)
+}
+
+fn check_removal(bytes: &[u8], key: &str, remove_table: bool) -> Result<bool> {
     use crate::user_cli::screen::codex::{bounded_toml, comments};
     use std::{collections::BTreeMap, ops::Range};
     use toml::Spanned;
@@ -253,13 +276,8 @@ fn check_table_removal(store: &Path, key: &str) -> Result<()> {
         trust_level: Option<Spanned<String>>,
     }
 
-    let file = FileSnapshot::read(store)?;
-    let comments = comments(&file.bytes).map_err(|_| CONFIG)?;
-    if comments.is_empty() {
-        return Ok(());
-    }
-
-    let text = bounded_toml(&file.bytes).map_err(|_| CONFIG)?;
+    let comments = comments(bytes).map_err(|_| CONFIG)?;
+    let text = bounded_toml(bytes).map_err(|_| CONFIG)?;
     let layout: Layout = toml::from_str(text).map_err(|_| CONFIG)?;
     let projects = layout.projects.get_ref();
     let project = projects.get(key).ok_or(DRIFT)?;
@@ -279,23 +297,36 @@ fn check_table_removal(store: &Path, key: &str) -> Result<()> {
             .map_or(text.len(), |end| span.end + end);
         (line_start - leading)..line_end
     };
-    let mut removed = vec![attached(project.span()), attached(trust.span())];
+    let mut removed = vec![attached(trust.span())];
     let parent = layout.projects.span();
-    if projects.len() == 1 && text[parent.clone()].starts_with('{') {
-        removed.push(attached(parent));
+    let parent_text = &text[parent.clone()];
+    let inline_parent = parent_text.starts_with('{');
+    if remove_table {
+        removed.push(attached(project.span()));
+        if projects.len() == 1 && inline_parent {
+            removed.push(attached(parent));
+        }
     }
     if comments.iter().any(|comment| {
-        let offset = comment.as_ptr() as usize - file.bytes.as_ptr() as usize;
+        let offset = comment.as_ptr() as usize - bytes.as_ptr() as usize;
         removed.iter().any(|range| range.contains(&offset))
     }) {
         return Err(Problem(
             CONFIG.0,
             CONFIG.1,
-            "Codex can delete comments attached to this project table. Move those comments before previewing revoke.",
+            "Codex can delete comments attached to the trust entry or project table. Move those comments before previewing revoke.",
             None,
         ));
     }
-    Ok(())
+    // An explicit [projects] header parses on its own as an empty table.
+    // Implicit parent spans point to a child header or a segment of a dotted key.
+    let explicit_parent = inline_parent
+        || toml::from_str::<toml::Table>(parent_text)
+            .ok()
+            .and_then(|mut table| table.remove("projects"))
+            .and_then(|value| value.as_table().map(toml::Table::is_empty))
+            == Some(true);
+    Ok(remove_table && projects.len() == 1 && !explicit_parent)
 }
 
 fn attest_origin(
@@ -379,12 +410,11 @@ impl Adapter for Codex<'_> {
         }
         let text = crate::user_cli::screen::codex::bounded_toml(bytes).map_err(|_| CONFIG)?;
         let disk: toml::Table = toml::from_str(text).map_err(|_| CONFIG)?;
-        let mut disk = serde_json::to_value(disk).map_err(|_| CONFIG)?;
         if disk.get("project_root_markers").is_some() {
             return Err(SCOPE);
         }
-        remove_empty_projects(&mut disk);
-        let disk_trust = project_trust(&disk)?;
+        let disk_trust = disk_projects(&disk)?;
+        let disk = disk_semantic(&disk)?;
         version(&mut self.launch, Provider::Codex, self.stop, deadline).await?;
         let (result, settled) = exchange(&self.launch, paths, deadline, async |connection| {
             let Attestation {
@@ -447,30 +477,58 @@ impl Adapter for Codex<'_> {
         Ok(snapshot)
     }
 
-    fn edit(&self, paths: &Paths, before: &Snapshot, action: Action) -> Result<Edit> {
-        let mut semantic = before.semantic.clone();
+    fn edit(&self, paths: &Paths, before: &Snapshot, raw: &[u8], action: Action) -> Result<Edit> {
+        let text = crate::user_cli::screen::codex::bounded_toml(raw).map_err(|_| CONFIG)?;
+        let mut disk: toml::Table = toml::from_str(text).map_err(|_| CONFIG)?;
         let key = paths.workspace.to_str().ok_or(UNSAFE)?;
+        let mut alternate_semantic = None;
         match (action, before.state.stored) {
             (Action::Grant, "denied") => return Err(DENIED),
-            (Action::Grant, "absent") => semantic["projects"][key][FIELD] = json!("trusted"),
+            (Action::Grant, "absent") => {
+                let projects = disk
+                    .entry("projects")
+                    .or_insert_with(|| toml::Table::new().into())
+                    .as_table_mut()
+                    .ok_or(CONFIG)?;
+                let project = projects
+                    .entry(key)
+                    .or_insert_with(|| toml::Table::new().into())
+                    .as_table_mut()
+                    .ok_or(CONFIG)?;
+                project.insert(FIELD.into(), "trusted".into());
+            }
             (Action::Revoke, "trusted") => {
-                let projects = semantic["projects"].as_object_mut().ok_or(CONFIG)?;
+                let projects = disk
+                    .get_mut("projects")
+                    .and_then(toml::Value::as_table_mut)
+                    .ok_or(CONFIG)?;
                 let project = projects
                     .get_mut(key)
-                    .and_then(Value::as_object_mut)
+                    .and_then(toml::Value::as_table_mut)
                     .ok_or(CONFIG)?;
+                let remove_table = project.len() == 1;
+                let may_prune_parent = check_removal(raw, key, remove_table)?;
                 project.remove(FIELD);
-                if project.is_empty() {
-                    check_table_removal(&paths.store, key)?;
+                if remove_table {
                     projects.remove(key);
-                    remove_empty_projects(&mut semantic);
+                }
+                if may_prune_parent {
+                    let mut pruned = disk.clone();
+                    pruned.remove("projects");
+                    alternate_semantic = Some(disk_semantic(&pruned)?);
                 }
             }
             _ => {}
         }
+        let stored = match (action, before.state.stored) {
+            (Action::Grant, _) => "trusted",
+            (Action::Revoke, "trusted") => "absent",
+            (_, stored) => stored,
+        };
         Ok(Edit {
-            state: state(stored(semantic["projects"].get(key))?),
-            semantic,
+            state: state(stored),
+            semantic: disk_semantic(&disk)?,
+            alternate_semantic,
             future_linked_checkouts: (action == Action::Grant
                 && paths.workspace.join(".git").is_dir())
             .then_some("may_inherit"),
@@ -486,7 +544,11 @@ impl Adapter for Codex<'_> {
         begin: &mut dyn FnMut(&Self) -> Result<()>,
     ) -> Result<()> {
         let key = paths.workspace.to_str().ok_or(UNSAFE)?;
-        let project = edit.semantic["projects"].get(key);
+        let proposed = disk_from_semantic(&edit.semantic)?;
+        let prior = disk_from_semantic(&before.semantic)?;
+        let project = proposed
+            .get("projects")
+            .and_then(|projects| projects.get(key));
         let mut key_path = format!("projects.{}", json!(key));
         if project.is_some() {
             key_path.push('.');
@@ -498,7 +560,7 @@ impl Adapter for Codex<'_> {
                 return Err(MANAGED);
             }
             if current.revision != before.revision
-                || project_trust(&current.semantic)? != project_trust(&before.semantic)?
+                || project_trust(&current.semantic)? != disk_projects(&prior)?
             {
                 return Err(DRIFT);
             }
@@ -525,6 +587,9 @@ impl Adapter for Codex<'_> {
         })
         .await;
         self.settled = settled;
+        if !settled {
+            return Err(TEARDOWN);
+        }
         result
     }
 
@@ -536,18 +601,25 @@ impl Adapter for Codex<'_> {
             .is_some_and(|(prior, current)| prior == current)
     }
 
-    async fn cleanup(&mut self, deadline: Instant) -> bool {
+    async fn cleanup(&mut self, _: Instant) -> bool {
         self.settled
-            || matches!(
-                tokio::time::timeout_at(deadline, process::settle_orphans(deadline)).await,
-                Ok(Ok(()))
-            )
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_nested_float_values_have_distinct_trust_snapshots() {
+        let semantics = ["inf", "-inf", "nan", "-nan", "0.0", "-0.0"].map(|value| {
+            let table = toml::from_str(&format!("other = [{{ sample = {value} }}]")).unwrap();
+            disk_semantic(&table).unwrap()
+        });
+        for (index, semantic) in semantics.iter().enumerate() {
+            assert!(!semantics[..index].contains(semantic));
+        }
+    }
 
     #[tokio::test]
     async fn real_codex_trust_round_trip_without_sign_in() {

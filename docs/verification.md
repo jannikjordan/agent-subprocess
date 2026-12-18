@@ -779,6 +779,13 @@ revoke with an empty config and with user settings for notifications,
 approval policy, and service tier. It checks that revoke removes the
 trust-only table and restores the original config.
 
+Windows live checks used a separate profile with an owner-only DACL.
+The signed-in profiles were refused at the directory ACL check. The SDK
+fixture sends `remoteControl/status/changed` on both sides of the
+initialize reply and from a fresh readback helper. The notification is
+accepted in those cases. Its role in the earlier Windows flakes remains
+unconfirmed.
+
 Activation requires live rows on controlled disposable profiles. For
 each provider and OS, prove writer admission and namespace exclusion
 at the commit boundary, including during cancellation. Check that the

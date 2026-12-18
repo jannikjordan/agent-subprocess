@@ -22,7 +22,7 @@ schema-fixtures = []
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "io-util"] }
-toml = { workspace = true, features = ["std", "parse", "serde"] }
+toml = { workspace = true, features = ["std", "parse", "serde", "display"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

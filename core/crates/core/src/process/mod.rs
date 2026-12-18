@@ -229,6 +229,8 @@ pub struct Child {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StdioMode {
     Pipes,
+    #[cfg(target_os = "macos")]
+    ObservedPipes,
     Null,
     Terminal,
 }
@@ -484,6 +486,15 @@ pub(crate) async fn run_child_in<T>(
 }
 
 async fn start_child(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
+    start_child_in_mode(spec, stop, deadline, StdioMode::Pipes).await
+}
+
+async fn start_child_in_mode(
+    spec: Spec,
+    stop: &Stop,
+    deadline: Instant,
+    mode: StdioMode,
+) -> Result<Child> {
     if stop.is_set() {
         return Err(Failure::cancelled().into());
     }
@@ -493,7 +504,7 @@ async fn start_child(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child
     }
     #[cfg(test)]
     crate::run_test_hooks::before_spawn(&spec)?;
-    let mut child = spawn_contained(spec, stop, deadline, StdioMode::Pipes).await?;
+    let mut child = spawn_contained(spec, stop, deadline, mode).await?;
     let started = before_stop(child.tree.start(), stop, deadline)
         .await
         .map_err(Error::from)
@@ -525,6 +536,69 @@ where
         error
     })
     .await
+}
+
+/// Run a configuration helper and confirm settlement independently of its RPC result.
+pub(crate) async fn with_observed_child<T, F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    deadline: Instant,
+    exchange: F,
+) -> (Result<T>, bool)
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    #[cfg(target_os = "macos")]
+    let mode = StdioMode::ObservedPipes;
+    #[cfg(not(target_os = "macos"))]
+    let mode = StdioMode::Pipes;
+    let mut child = match start_child_in_mode(spec, stop, deadline, mode).await {
+        Ok(child) => child,
+        Err(error) => return (Err(error), false),
+    };
+    let input = child.stdin.take().expect("the spawner supplies stdin");
+    let output = child.stdout.take().expect("the spawner supplies stdout");
+    let drain = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        })
+    });
+    let outcome = before_stop(exchange(input, output), stop, deadline);
+    #[cfg(target_os = "macos")]
+    let outcome = {
+        tokio::pin!(outcome);
+        let mut scans = tokio::time::interval(POLL);
+        loop {
+            tokio::select! {
+                result = &mut outcome => break result,
+                _ = scans.tick() => { let _ = child.tree.observe_descendants(); }
+            }
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let outcome = outcome.await;
+    let grace = deadline
+        .saturating_duration_since(Instant::now())
+        .min(GRACE);
+    child.tree.wait_settled(grace).await;
+    cleanup(&mut child).await;
+    if let Some(drain) = drain {
+        drain.abort();
+    }
+    #[cfg(target_os = "macos")]
+    let descendants_settled = child.tree.wait_for_observed_descendants(deadline).await;
+    #[cfg(not(target_os = "macos"))]
+    let descendants_settled = true;
+    let settled = descendants_settled
+        && matches!(
+            timeout_at(deadline, settle_orphans(deadline)).await,
+            Ok(Ok(()))
+        );
+    (
+        outcome.map_err(Error::from).and_then(|result| result),
+        settled,
+    )
 }
 
 /// Keep the auth exchange in control of cancellation until its RPC cleanup ends.
@@ -805,7 +879,10 @@ pub(crate) async fn run_auth_command(
     let restoration = child.tree.restore_terminal();
     orphans.map_err(|_| Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE))?;
     #[cfg(target_os = "macos")]
-    let verification_safe = child.tree.wait_for_auth_descendants(deadline + GRACE).await;
+    let verification_safe = child
+        .tree
+        .wait_for_observed_descendants(deadline + GRACE)
+        .await;
     #[cfg(target_os = "macos")]
     if !verification_safe {
         return Err(Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE).into());

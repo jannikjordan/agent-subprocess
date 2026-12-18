@@ -144,7 +144,12 @@ impl Paths {
                     None,
                 );
                 #[cfg(windows)]
-                return UNQUALIFIED;
+                return Problem(
+                    UNQUALIFIED.0,
+                    UNQUALIFIED.1,
+                    "Use a separate profile directory owned by your Windows account with ACL inheritance disabled and access granted only to your account. Set CODEX_HOME or CLAUDE_CONFIG_DIR to its absolute path.",
+                    None,
+                );
             })?;
         let name = self
             .store

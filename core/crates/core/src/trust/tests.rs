@@ -200,12 +200,13 @@ impl Adapter for Fake {
         })
     }
 
-    fn edit(&self, _: &Paths, before: &Snapshot, action: Action) -> Result<Edit> {
+    fn edit(&self, _: &Paths, before: &Snapshot, _: &[u8], action: Action) -> Result<Edit> {
         let trust = action == Action::Grant;
         let (_, unrelated) = before.revision.split_once('\n').unwrap();
         let state = state(trust);
         let semantic = json!(format!("{}\n{unrelated}", state.stored));
         Ok(Edit {
+            alternate_semantic: None,
             semantic,
             state,
             future_linked_checkouts: None,

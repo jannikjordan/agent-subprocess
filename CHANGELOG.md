@@ -30,7 +30,8 @@
 - Codex workspace trust tolerates advisory App Server notifications and
   verifies unrelated settings against the on-disk config. Revoke removes
   trust-only project tables. Trust refusals explain the profile permissions
-  and workspace parent limits.
+  and workspace parent limits, including the owner-only ACL requirement
+  for Windows profiles.
 - Claude grant previews report that future linked checkouts may inherit trust.
 - Codex device sign-in reports disabled device authorization consistently
   and points users to ChatGPT Security settings on timeout.
