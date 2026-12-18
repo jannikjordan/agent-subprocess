@@ -130,7 +130,7 @@ impl ProfileDirectory {
 
     /// Remove only the pinned directory with its original ownership marker.
     pub(crate) fn cleanup(self) -> Result<(), Failure> {
-        self.remove().map_err(|_| {
+        self.remove(|| Ok(())).map_err(|_| {
             cleanup_diagnostic();
             Failure::new(
                 "core_error",
@@ -139,12 +139,12 @@ impl ProfileDirectory {
         })
     }
 
-    fn remove(self) -> io::Result<()> {
+    fn remove(self, before_delete: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         self.base.verify(&self.security)?;
         let root_path = self.path.parent().ok_or_else(refused)?;
         let name = root_path.file_name().ok_or_else(refused)?;
         let root = Node::bind(
-            os::open_child(self.base.handle(), name, Kind::Directory)?,
+            os::open_cleanup_directory(self.base.handle(), name)?,
             Kind::Directory,
         )?;
         self.root.require(&root, Kind::Directory)?;
@@ -170,9 +170,8 @@ impl ProfileDirectory {
         // Close both marker handles before deletion on Windows.
         drop(marker);
         drop(self.marker);
-        // remove_dir_all does not follow symlinks. The verified ancestry and
-        // private directory exclude replacement by other accounts.
-        std::fs::remove_dir_all(root_path)
+        before_delete()?;
+        os::remove_tree(self.base.handle(), name, &root)
     }
 }
 
@@ -249,6 +248,45 @@ mod tests {
         fs::write(path.join("sentinel"), b"unrelated").unwrap();
         assert!(run.cleanup().is_err());
         assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn cleanup_preserves_a_replacement_installed_after_validation() {
+        let temp = TemporaryDirectory::for_test();
+        let name = OsStr::new("owned");
+        let run = ProfileDirectory::create(temp.path(), name).unwrap();
+        let nested = run.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("run-output"), b"owned").unwrap();
+        let original = temp.path().join(name);
+        let moved = temp.path().join("moved");
+        let sentinel = original.join("sentinel");
+        let result = run.remove(|| {
+            fs::rename(&original, &moved).unwrap();
+            crate::platform::create_private_directory(&original).unwrap();
+            fs::write(&sentinel, b"preserve").unwrap();
+            Ok(())
+        });
+        assert_eq!(fs::read(sentinel).unwrap(), b"preserve");
+        #[cfg(unix)]
+        {
+            assert!(
+                result.is_err(),
+                "the original name no longer identifies the pinned directory"
+            );
+            assert!(
+                !moved.join(PROFILE_NAME).exists(),
+                "cleanup must traverse the original directory"
+            );
+        }
+        #[cfg(windows)]
+        {
+            result.unwrap();
+            assert!(
+                !moved.exists(),
+                "cleanup must remove the original directory by handle"
+            );
+        }
     }
 
     #[test]
