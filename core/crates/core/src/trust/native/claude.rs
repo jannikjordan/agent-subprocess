@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 mod replace;
 #[cfg(windows)]
 #[path = "claude/replace_windows.rs"]
-mod replace;
+pub(in crate::trust) mod replace;
 
 mod policy;
 
@@ -142,6 +142,8 @@ pub(super) struct Claude<'a> {
     launch: Launch,
     fixture: Option<PathBuf>,
     stop: &'a Stop,
+    #[cfg(windows)]
+    replacement: Option<replace::Replacement>,
 }
 
 impl<'a> Claude<'a> {
@@ -150,6 +152,8 @@ impl<'a> Claude<'a> {
             launch,
             fixture,
             stop,
+            #[cfg(windows)]
+            replacement: None,
         }
     }
 }
@@ -203,7 +207,6 @@ impl Adapter for Claude<'_> {
         }
         let state = state(stored(&doc.exact)?);
         let encoded = doc.encode()?;
-        #[cfg(unix)]
         if state != before.state {
             replace::qualify(paths)?;
         }
@@ -228,10 +231,21 @@ impl Adapter for Claude<'_> {
     ) -> Result<()> {
         let bytes = edit.semantic.as_str().ok_or(CONFIG)?.as_bytes();
         #[cfg(unix)]
-        let fence = || begin(self, &mut || Ok(()));
+        return replace::commit(paths, bytes, || begin(self, &mut || Ok(())));
         #[cfg(windows)]
-        let fence = |final_check: &mut dyn FnMut() -> Result<()>| begin(self, final_check);
-        replace::commit(paths, bytes, fence)
+        {
+            self.replacement = None;
+            self.replacement = Some(replace::commit(paths, bytes, |check| begin(self, check))?);
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    fn verify_replacement(&self, paths: &Paths, current: &FileSnapshot) -> Result<()> {
+        self.replacement
+            .as_ref()
+            .ok_or(VERIFY)?
+            .verify(paths, current)
     }
 
     async fn cleanup(&mut self, deadline: Instant) -> bool {

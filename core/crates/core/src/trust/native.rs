@@ -7,7 +7,7 @@ use crate::{
 };
 use std::ffi::OsString;
 
-mod claude;
+pub(super) mod claude;
 mod codex;
 
 struct Launch {
@@ -49,6 +49,24 @@ pub(super) async fn run(
 ) -> Result<Value> {
     let deadline = deadline_after(request.deadline_seconds, start);
     stopped(stop, deadline)?;
+    let active = ACTIVATED.contains(&(provider, platform));
+    #[cfg(all(debug_assertions, feature = "schema-fixtures"))]
+    let fixture = request
+        .executable
+        .as_ref()
+        .and_then(|argv| argv.first())
+        .and_then(|executable| fixture_root(request, Path::new(executable)));
+    #[cfg(not(all(debug_assertions, feature = "schema-fixtures")))]
+    let fixture: Option<PathBuf> = None;
+    if !active
+        && fixture.is_none()
+        && platform == Platform::Win32
+        && provider == Provider::Claude
+        && request.action != Action::Inspect
+        && !request.dry_run
+    {
+        return Err(UNQUALIFIED);
+    }
     let executable = request
         .executable
         .as_ref()
@@ -61,11 +79,6 @@ pub(super) async fn run(
             |argv| Some(PathBuf::from(&argv[0])).filter(|p| p.is_file()),
         )
         .ok_or(MISSING)?;
-    let active = ACTIVATED.contains(&(provider, platform));
-    #[cfg(all(debug_assertions, feature = "schema-fixtures"))]
-    let fixture = fixture_root(request, &executable);
-    #[cfg(not(all(debug_assertions, feature = "schema-fixtures")))]
-    let fixture: Option<PathBuf> = None;
     if !active && fixture.is_none() {
         return Err(UNQUALIFIED);
     }
@@ -231,7 +244,7 @@ async fn unactivated_windows_claude_apply_refuses_before_filesystem_setup() {
             "operation_id": "trust", "folder": workspace, "action": action,
             "deadline_seconds": 10.0, "maintenance_window": true, "consent": true,
             "preview_token": format!("v1:{}", "a".repeat(64)),
-            "executable": [std::env::current_exe().unwrap()],
+            "executable": [dir.path().join("nonexistent")],
         }))
         .unwrap();
         let mut progress = Progress::new();

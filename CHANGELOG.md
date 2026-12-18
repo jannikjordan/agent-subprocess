@@ -28,7 +28,8 @@
 ### Fixed
 
 - Implement guarded Claude workspace trust replacement on Windows with
-  owner and DACL verification. Windows activation awaits live qualification.
+  ACL-aware staging and replacement verification. Windows activation awaits
+  live qualification.
 
 - Codex workspace trust tolerates advisory App Server notifications and
   verifies unrelated settings against the on-disk config. Revoke removes

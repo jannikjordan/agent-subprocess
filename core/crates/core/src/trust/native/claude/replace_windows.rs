@@ -1,5 +1,5 @@
 use super::*;
-use crate::user_cli::filesystem::alias;
+use crate::user_cli::filesystem::{Identity, alias};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
@@ -11,28 +11,31 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_ACCESS_DENIED, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+    },
     Security::{
         Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
             SE_FILE_OBJECT,
         },
-        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        SECURITY_ATTRIBUTES,
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     },
     Storage::FileSystem::{
         CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_NORMAL,
         FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FindClose,
+        FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, GetFinalPathNameByHandleW,
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL,
-        SetFileInformationByHandle,
+        SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
     },
 };
 
 const ACCESS: Problem = Problem(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
-    Cow::Borrowed("Could not preserve the Claude trust store's Windows owner and DACL."),
+    Cow::Borrowed("Could not read the Claude trust store's Windows access settings."),
     None,
 );
 const READ_ONLY: Problem = Problem(
@@ -47,6 +50,18 @@ const ENCRYPTED: Problem = Problem(
     Cow::Borrowed("The Claude trust store is encrypted and cannot be safely replaced."),
     None,
 );
+const STREAMS: Problem = Problem(
+    UNQUALIFIED.0,
+    UNQUALIFIED.1,
+    Cow::Borrowed("The Claude trust store has alternate data streams."),
+    None,
+);
+const LABEL: Problem = Problem(
+    UNQUALIFIED.0,
+    UNQUALIFIED.1,
+    Cow::Borrowed("The Claude trust store has an explicit Windows integrity label."),
+    None,
+);
 const STAGE_CLEANUP: Problem = Problem(
     VERIFY.0,
     VERIFY.1,
@@ -59,14 +74,14 @@ const SECURITY: u32 = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
 struct Descriptor(PSECURITY_DESCRIPTOR);
 
 impl Descriptor {
-    fn read(file: &File) -> Result<Self> {
+    fn read(file: &File, information: u32) -> Result<Self> {
         let mut descriptor = null_mut();
         // SAFETY: the live file handle and out pointer are valid through the call.
         let status = unsafe {
             GetSecurityInfo(
                 file.as_raw_handle(),
                 SE_FILE_OBJECT,
-                SECURITY,
+                information,
                 null_mut(),
                 null_mut(),
                 null_mut(),
@@ -80,7 +95,7 @@ impl Descriptor {
         Ok(Self(descriptor))
     }
 
-    fn access(&self) -> Result<Vec<u16>> {
+    fn access(&self, information: u32) -> Result<Vec<u16>> {
         let mut text = null_mut();
         let mut size = 0;
         // SAFETY: the descriptor and both out pointers are live.
@@ -88,7 +103,7 @@ impl Descriptor {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
                 self.0,
                 SDDL_REVISION_1,
-                SECURITY,
+                information,
                 &mut text,
                 &mut size,
             )
@@ -104,6 +119,90 @@ impl Descriptor {
     }
 }
 
+fn access(file: &File, information: u32) -> Result<Vec<u16>> {
+    Descriptor::read(file, information)?.access(information)
+}
+
+#[derive(Debug)]
+pub(in crate::trust) struct Replacement {
+    id: Identity,
+    access: Vec<u16>,
+}
+
+impl Replacement {
+    pub(in crate::trust) fn verify(&self, paths: &Paths, current: &FileSnapshot) -> Result<()> {
+        let file = open(&paths.store).map_err(|_| VERIFY)?;
+        let meta = file.metadata().map_err(|_| VERIFY)?;
+        if current.id != self.id
+            || !meta.is_file()
+            || alias(&meta)
+            || !paths::single_link(&file)
+            || identity(&file).map_err(|_| VERIFY)? != self.id
+            || access(&file, SECURITY).map_err(|_| VERIFY)? != self.access
+        {
+            return Err(VERIFY);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn qualify(paths: &Paths) -> Result<()> {
+    let source = open(&paths.store).map_err(|e| replacement_error(&e, CONFIG))?;
+    qualify_file(&paths.store, &source)
+}
+
+fn qualify_file(path: &Path, file: &File) -> Result<()> {
+    let meta = file.metadata().map_err(|_| CONFIG)?;
+    if !meta.is_file() || alias(&meta) || !paths::single_link(file) {
+        return Err(DRIFT);
+    }
+    if meta.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+        return Err(ENCRYPTED);
+    }
+    let label = Descriptor::read(file, LABEL_SECURITY_INFORMATION)?;
+    let (mut present, mut acl, mut defaulted) = (0, null_mut(), 0);
+    // SAFETY: the ACL, if present, belongs to the live descriptor.
+    if unsafe { GetSecurityDescriptorSacl(label.0, &mut present, &mut acl, &mut defaulted) } == 0 {
+        return Err(ACCESS);
+    }
+    if present != 0 && !acl.is_null() && unsafe { (*acl).AceCount } != 0 {
+        return Err(LABEL);
+    }
+
+    let path = platform::wide_path(path);
+    let mut stream = WIN32_FIND_STREAM_DATA::default();
+    // SAFETY: the path is terminated and the output buffer has the required layout.
+    let search = unsafe {
+        FindFirstStreamW(
+            path.as_ptr(),
+            FindStreamInfoStandard,
+            std::ptr::from_mut(&mut stream).cast(),
+            0,
+        )
+    };
+    if search == INVALID_HANDLE_VALUE {
+        return if io::Error::last_os_error().raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+            Ok(())
+        } else {
+            Err(ACCESS)
+        };
+    }
+    let unnamed = "::$DATA".encode_utf16().chain([0]).collect::<Vec<_>>();
+    let named = !stream.cStreamName.starts_with(&unnamed);
+    // SAFETY: the search handle and stream buffer are live.
+    let next = unsafe { FindNextStreamW(search, std::ptr::from_mut(&mut stream).cast()) };
+    let end = io::Error::last_os_error().raw_os_error() == Some(ERROR_HANDLE_EOF as i32);
+    // SAFETY: FindFirstStreamW returned this search handle.
+    unsafe { FindClose(search) };
+    if named || next != 0 {
+        Err(STREAMS)
+    } else if end {
+        Ok(())
+    } else {
+        Err(ACCESS)
+    }
+}
+
 impl Drop for Descriptor {
     fn drop(&mut self) {
         // SAFETY: GetSecurityInfo allocated this descriptor with LocalAlloc.
@@ -115,10 +214,11 @@ struct Staged {
     path: PathBuf,
     file: File,
     owned: bool,
+    name: Vec<u16>,
 }
 
 impl Staged {
-    fn new(profile: &Path, descriptor: Option<&Descriptor>) -> Result<Self> {
+    fn new(profile: &Path, descriptor: Option<&platform::SecurityDescriptor>) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = profile.join(format!(
             ".agent-subprocess-trust-{}-{}.tmp",
@@ -126,11 +226,7 @@ impl Staged {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let wide = platform::wide_path(&path);
-        let security = descriptor.map(|descriptor| SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: 0,
-        });
+        let security = descriptor.map(platform::SecurityDescriptor::attributes);
         // SAFETY: the path and security descriptor are valid through the call.
         let handle = unsafe {
             CreateFileW(
@@ -148,31 +244,25 @@ impl Staged {
         if handle == INVALID_HANDLE_VALUE {
             return Err(replacement_error(&io::Error::last_os_error(), ACCESS));
         }
-        Ok(Self {
+        // SAFETY: CreateFileW returned a new owned handle.
+        let file = unsafe { File::from_raw_handle(handle) };
+        let mut staged = Self {
             path,
-            // SAFETY: CreateFileW returned a new owned handle.
-            file: unsafe { File::from_raw_handle(handle) },
+            file,
             owned: true,
-        })
+            name: wide[..wide.len() - 1].to_vec(),
+        };
+        // Record the spelling returned by the filesystem for later cleanup by handle.
+        staged.name = handle_name(&staged.file)?;
+        Ok(staged)
     }
 
     fn remove(&mut self) -> Result<()> {
         if self.owned {
-            let entry = match open_entry(&self.path) {
-                Ok(entry) => entry,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    self.owned = false;
-                    return Ok(());
-                }
-                Err(_) => return Err(STAGE_CLEANUP),
-            };
-            if identity(&entry).map_err(|_| STAGE_CLEANUP)?
-                != identity(&self.file).map_err(|_| STAGE_CLEANUP)?
-            {
+            if handle_name(&self.file)? != self.name {
                 self.owned = false;
                 return Ok(());
             }
-            drop(entry);
             let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
             // SAFETY: the live handle names our file even if its pathname was swapped.
             if unsafe {
@@ -198,6 +288,24 @@ impl Drop for Staged {
     }
 }
 
+fn handle_name(file: &File) -> Result<Vec<u16>> {
+    let mut name = vec![0; 32_768];
+    // SAFETY: the live file handle and writable UTF-16 buffer have the stated capacity.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+            0,
+        )
+    } as usize;
+    if length == 0 || length >= name.len() {
+        return Err(STAGE_CLEANUP);
+    }
+    name.truncate(length);
+    Ok(name)
+}
+
 fn open_entry(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -216,39 +324,36 @@ fn replacement_error(error: &io::Error, otherwise: Problem) -> Problem {
     otherwise
 }
 
-pub(super) fn commit(
+pub(in crate::trust) fn commit(
     paths: &Paths,
     bytes: &[u8],
     begin: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
-) -> Result<()> {
-    replace(
-        paths,
-        begin,
-        |file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        },
-        bytes,
-    )
+) -> Result<Replacement> {
+    replace(paths, begin, |file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
 }
 
 fn replace(
     paths: &Paths,
     begin: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
-    bytes: &[u8],
-) -> Result<()> {
+) -> Result<Replacement> {
     let _parent = paths.open_parent()?;
     let source = open(&paths.store).map_err(|e| replacement_error(&e, CONFIG))?;
-    let meta = source.metadata().map_err(|_| CONFIG)?;
-    if !meta.is_file() || alias(&meta) || !paths::single_link(&source) {
-        return Err(DRIFT);
-    }
-    if meta.permissions().readonly() {
+    qualify_file(&paths.store, &source)?;
+    if source
+        .metadata()
+        .map_err(|_| CONFIG)?
+        .permissions()
+        .readonly()
+    {
         return Err(READ_ONLY);
     }
-    if meta.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0 {
-        return Err(ENCRYPTED);
+    let original = paths.read_store()?;
+    if identity(&source).map_err(|_| DRIFT)? != original.id {
+        return Err(DRIFT);
     }
 
     // Probe delete sharing without marking the destination for deletion.
@@ -263,26 +368,36 @@ fn replace(
     }
     drop(probe);
 
-    let descriptor = Descriptor::read(&source)?;
-    let access = descriptor.access()?;
-    // Let Windows apply inheritance normally when that reproduces the original ACL.
+    let original_access = access(&source, SECURITY)?;
+    let original_dacl = access(&source, DACL_SECURITY_INFORMATION)?;
     let mut staged = Staged::new(&paths.profile, None)?;
-    if Descriptor::read(&staged.file)?.access()? != access {
-        staged.remove()?;
-        drop(staged);
-        staged = Staged::new(&paths.profile, Some(&descriptor))?;
-    }
-    let outcome = (|| {
-        if Descriptor::read(&staged.file)?.access()? != access {
-            return Err(ACCESS);
+    if access(&staged.file, DACL_SECURITY_INFORMATION)? != original_dacl {
+        let sddl = String::from_utf16(original_dacl.strip_suffix(&[0]).unwrap_or(&original_dacl))
+            .map_err(|_| ACCESS)?;
+        if let Ok(descriptor) = platform::SecurityDescriptor::new(&sddl)
+            && let Ok(mut candidate) = Staged::new(&paths.profile, Some(&descriptor))
+        {
+            if access(&candidate.file, DACL_SECURITY_INFORMATION)
+                .is_ok_and(|dacl| dacl == original_dacl)
+                && open(&candidate.path).is_ok()
+            {
+                staged.remove()?;
+                staged = candidate;
+            } else {
+                candidate.remove()?;
+            }
         }
+    }
+    let staged_access = access(&staged.file, SECURITY)?;
+    let outcome = (|| {
         write(&mut staged.file).map_err(|_| VERIFY)?;
         let staged_id = identity(&staged.file).map_err(|_| VERIFY)?;
         let from = platform::wide_path(&staged.path);
         let to = platform::wide_path(&paths.store);
         begin(&mut || {
-            if Descriptor::read(&source)?.access()? != access
-                || Descriptor::read(&staged.file)?.access()? != access
+            qualify_file(&paths.store, &source)?;
+            if access(&source, SECURITY)? != original_access
+                || access(&staged.file, SECURITY)? != staged_access
             {
                 return Err(DRIFT);
             }
@@ -290,12 +405,13 @@ fn replace(
             if !paths::single_link(&entry) || identity(&entry).map_err(|_| DRIFT)? != staged_id {
                 return Err(DRIFT);
             }
+            if paths.read_store()? != original {
+                return Err(DRIFT);
+            }
             Ok(())
         })?;
         // Traditional Windows rename can refuse when the destination is open.
         drop(source);
-        // An ambiguous result must never delete the file if it now names the store.
-        staged.owned = false;
         // SAFETY: both absolute paths are NUL-terminated. No cross-volume copy is allowed.
         if unsafe {
             MoveFileExW(
@@ -305,25 +421,27 @@ fn replace(
             )
         } == 0
         {
-            let error = io::Error::last_os_error();
-            staged.owned = match open_entry(&staged.path).and_then(|entry| identity(&entry)) {
-                Ok(id) => id == staged_id,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                Err(_) => return Err(STAGE_CLEANUP),
-            };
-            return Err(replacement_error(&error, VERIFY));
+            return Err(replacement_error(&io::Error::last_os_error(), VERIFY));
         }
-        let after = paths.read_store()?;
-        if after.id != staged_id
-            || after.bytes != bytes
-            || Descriptor::read(&staged.file)?.access()? != access
-        {
-            return Err(VERIFY);
-        }
-        Ok(())
+        staged.owned = false;
+        Ok(Replacement {
+            id: staged_id,
+            access: staged_access,
+        })
     })();
-    staged.remove()?;
-    outcome
+    match (outcome, staged.remove()) {
+        (Err(mut problem), Err(cleanup)) => {
+            problem.2 = Cow::Owned(format!("{} {}", problem.2, cleanup.2));
+            Err(problem)
+        }
+        (outcome, Ok(())) => outcome,
+        (Ok(_), Err(cleanup)) => Err(cleanup),
+    }
+}
+
+#[cfg(test)]
+pub(in crate::trust) fn store_access(paths: &Paths) -> Result<Vec<u16>> {
+    access(&open(&paths.store).map_err(|_| ACCESS)?, SECURITY)
 }
 
 #[cfg(test)]
@@ -354,18 +472,12 @@ mod tests {
     fn windows_replacement_preserves_owner_and_dacl() {
         let (_dir, paths) = fixture();
         let before = paths.read_store().unwrap();
-        let access = Descriptor::read(&open(&paths.store).unwrap())
-            .unwrap()
-            .access()
-            .unwrap();
+        let original_access = access(&open(&paths.store).unwrap(), SECURITY).unwrap();
         commit(&paths, UPDATED, |check| check()).unwrap();
         assert_store(&paths, UPDATED);
         assert!(paths.read_store().unwrap().id != before.id);
-        let after = Descriptor::read(&open(&paths.store).unwrap())
-            .unwrap()
-            .access()
-            .unwrap();
-        assert_eq!(after, access);
+        let after = access(&open(&paths.store).unwrap(), SECURITY).unwrap();
+        assert_eq!(after, original_access);
     }
 
     #[test]
@@ -378,7 +490,6 @@ mod tests {
                 file.write_all(UPDATED)?;
                 Err(io::Error::other("simulated flush error"))
             },
-            UPDATED,
         )
         .unwrap_err();
         assert_eq!(error.1, VERIFY.1);
@@ -388,16 +499,32 @@ mod tests {
     #[test]
     fn windows_commit_fence_detects_concurrent_changes() {
         let (_dir, paths) = fixture();
-        let before = paths.read_store().unwrap();
         let concurrent = br#"{"concurrent":true}"#;
         let error = commit(&paths, UPDATED, |check| {
             fs::write(&paths.store, concurrent).unwrap();
-            paths.recheck_store(&before, Instant::now() + Duration::from_secs(5))?;
             check()
         })
         .unwrap_err();
         assert_eq!(error.1, DRIFT.1);
         assert_store(&paths, concurrent);
+    }
+
+    #[test]
+    fn windows_final_fence_refuses_a_replacement_with_identical_bytes() {
+        let (_dir, paths) = fixture();
+        let displaced = paths.profile.join("displaced");
+        let before = paths.read_store().unwrap();
+        let error = commit(&paths, UPDATED, |check| {
+            fs::rename(&paths.store, &displaced).unwrap();
+            fs::write(&paths.store, ORIGINAL).unwrap();
+            check()
+        })
+        .unwrap_err();
+        assert_eq!(error.1, DRIFT.1);
+        assert!(paths.read_store().unwrap().id != before.id);
+        assert_eq!(fs::read(&paths.store).unwrap(), ORIGINAL);
+        assert_eq!(fs::read(&displaced).unwrap(), ORIGINAL);
+        assert_eq!(fs::read_dir(&paths.profile).unwrap().count(), 2);
     }
 
     #[test]
@@ -446,17 +573,53 @@ mod tests {
         let mut file = unsafe { File::from_raw_handle(handle) };
         file.write_all(ORIGINAL).unwrap();
         drop(file);
-        let before = Descriptor::read(&open(&paths.store).unwrap())
-            .unwrap()
-            .access()
-            .unwrap();
+        let before = access(&open(&paths.store).unwrap(), SECURITY).unwrap();
         commit(&paths, UPDATED, |check| check()).unwrap();
         assert_store(&paths, UPDATED);
-        let after = Descriptor::read(&open(&paths.store).unwrap())
-            .unwrap()
-            .access()
-            .unwrap();
+        let after = access(&open(&paths.store).unwrap(), SECURITY).unwrap();
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn windows_preview_refuses_alternate_streams_and_integrity_labels() {
+        let (_dir, paths) = fixture();
+        let mut stream = paths.store.as_os_str().to_os_string();
+        stream.push(":Zone.Identifier");
+        fs::write(&stream, b"fixture").unwrap();
+        assert_eq!(qualify(&paths).unwrap_err().2, STREAMS.2);
+        fs::remove_file(&paths.store).unwrap();
+
+        let descriptor = platform::SecurityDescriptor::new("S:(ML;;NW;;;LW)").unwrap();
+        let wide = platform::wide_path(&paths.store);
+        // SAFETY: the live descriptor and pathname remain valid through CreateFileW.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &descriptor.attributes(),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+        // SAFETY: a successful CreateFileW transferred ownership of the handle.
+        drop(unsafe { File::from_raw_handle(handle) });
+        assert_eq!(qualify(&paths).unwrap_err().2, LABEL.2);
+    }
+
+    #[test]
+    fn windows_cleanup_uses_handle_when_staging_cannot_be_reopened() {
+        let (_dir, paths) = fixture();
+        let descriptor =
+            platform::SecurityDescriptor::new("D:P(D;;0x80;;;OW)(A;;FA;;;OW)").unwrap();
+        let mut staged = Staged::new(&paths.profile, Some(&descriptor)).unwrap();
+        assert!(open_entry(&staged.path).is_err());
+        staged.file.write_all(UPDATED).unwrap();
+        staged.remove().unwrap();
+        drop(staged);
+        assert_store(&paths, ORIGINAL);
     }
 
     #[test]

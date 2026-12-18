@@ -526,6 +526,21 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             self.assertEqual(store.read_bytes(), malformed)
 
     @needs_debug_core
+    @unittest.skipUnless(sys.platform == "win32", "Windows alternate streams")
+    async def test_claude_preview_refuses_alternate_data_stream(self):
+        client, workspace, store, _ = self.native("claude")
+        original = store.read_bytes()
+        stream = Path(f"{store}:Zone.Identifier")
+        stream.write_bytes(b"fixture")
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.grant_workspace_trust("claude", workspace, dry_run=True, maintenance_window=True)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
+        self.assertIn("alternate data streams", failed.exception.result.message)
+        self.assertEqual(failed.exception.result.mutation_state, "not_started")
+        self.assertEqual(store.read_bytes(), original)
+        self.assertEqual(stream.read_bytes(), b"fixture")
+
+    @needs_debug_core
     @unittest.skipUnless(sys.platform == "win32", "Windows read-only store")
     async def test_claude_readonly_store_refuses_apply_before_mutation(self):
         client, workspace, store, _ = self.native("claude")

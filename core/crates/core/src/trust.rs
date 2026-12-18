@@ -193,6 +193,9 @@ trait Adapter {
         deadline: Instant,
         begin: &mut Begin<'_, Self>,
     ) -> Result<()>;
+    fn verify_replacement(&self, _paths: &Paths, _current: &FileSnapshot) -> Result<()> {
+        Ok(())
+    }
     fn preserves_bytes(&self, _prior: &[u8], _current: &[u8]) -> bool {
         true
     }
@@ -337,9 +340,17 @@ impl Transaction<'_> {
             .await;
         let cleanup_end = Instant::now() + Duration::from_secs(5);
         progress.helper_stopped = adapter.cleanup(cleanup_end).await;
+        let dispatch_blocked_by_lock = progress.mutation == "not_started"
+            && matches!(&result, Err(error) if error.1 == LOCKED.1);
         if progress.helper_stopped {
             let scope_drift = scope.recheck_namespace(cleanup_end).is_err();
-            if paths.recheck_store(&expected, cleanup_end).is_err() {
+            if paths.recheck_store(&expected, cleanup_end).is_err()
+                || (progress.mutation == "verified_changed"
+                    && adapter.verify_replacement(&paths, &expected).is_err())
+            {
+                if dispatch_blocked_by_lock {
+                    return result;
+                }
                 progress.mutation = "unknown";
                 return Err(VERIFY);
             }
@@ -351,7 +362,7 @@ impl Transaction<'_> {
                 progress.mutation = "unknown";
                 return Err(VERIFY);
             }
-        } else if progress.mutation != "verified_changed" {
+        } else if progress.mutation != "verified_changed" && !dispatch_blocked_by_lock {
             progress.mutation = "unknown";
         }
         if matches!(&result, Err(error) if error.1 == VERIFY.1) {
@@ -480,6 +491,7 @@ impl Transaction<'_> {
                     && &after.outside_scope == expected_outside_scope
                     && adapter.preserves_bytes(&expected.bytes, &after_file.bytes)
                 {
+                    adapter.verify_replacement(paths, &after_file)?;
                     progress.mutation = "verified_changed";
                     report["disposition"] = json!("changed");
                     report["current"] = json!(after.state);
