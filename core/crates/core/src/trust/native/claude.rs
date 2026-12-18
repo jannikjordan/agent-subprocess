@@ -194,15 +194,16 @@ impl Adapter for Claude<'_> {
             }
             (Action::Revoke, "trusted") => {
                 doc.exact.remove(FIELD);
-                // A trust-only entry carries no project settings after revoke.
-                if doc.exact.is_empty() {
-                    doc.projects.remove(&doc.key);
-                }
+                // Native trust entries carry no provenance for the project object.
             }
             _ => {}
         }
         let state = state(stored(&doc.exact)?);
         let encoded = doc.encode()?;
+        #[cfg(unix)]
+        if state != before.state {
+            replace::qualify(&paths.store)?;
+        }
         Document::parse(encoded.as_bytes(), &paths.workspace)?;
         Ok(Edit {
             alternate_semantic: None,

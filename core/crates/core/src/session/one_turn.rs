@@ -558,7 +558,16 @@ pub(crate) async fn run(
                 run_id: request.run_id, provider: request.provider.name(),
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
                 text: failure.is_none().then(|| std::mem::take(&mut state.text)),
-                error: failure.map(|f| f.to_json()), native_session_id: None,
+                error: failure.map(|f| {
+                    let mut error = json!({"code": f.code, "message": f.message});
+                    if request.provider == Provider::Codex
+                        && f.code == "unsupported_setting"
+                        && f.reason() == Some("workspace_untrusted")
+                    {
+                        error["reason"] = json!("workspace_untrusted");
+                    }
+                    error
+                }), native_session_id: None,
                 actual_model: state.model.take(), usage: None, structured_output: None,
             }
         })

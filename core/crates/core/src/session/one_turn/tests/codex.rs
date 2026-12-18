@@ -660,6 +660,11 @@ async fn configured_codex_startup_attestation_failures_send_zero_turns() {
         codex.script(ready);
         let (result, _) = codex.run().await;
         assert_eq!(result["result"]["status"], "failed", "{name}: {result}");
+        assert_eq!(
+            result["result"]["error"].get("reason"),
+            None,
+            "{name}: {result}"
+        );
         let code = result["result"]["error"]["code"].as_str().unwrap();
         assert!(
             [

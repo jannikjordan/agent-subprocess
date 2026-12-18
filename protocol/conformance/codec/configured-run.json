@@ -1,0 +1,19 @@
+{
+  "$schema": "../../schema/codec-vectors.schema.json",
+  "description": "Configured Codex runs accept workspace_untrusted as a standalone reason.",
+  "context": {"operation": "run", "run_id": "r1", "provider": "codex", "workspace_trusted": true},
+  "vectors": [
+    {
+      "name": "untrusted configured workspace",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"unsupported_setting\",\"reason\":\"workspace_untrusted\",\"message\":\"x\"}}}",
+      "expect": {"accept": true, "fields": {"result.error.code": "unsupported_setting", "result.error.reason": "workspace_untrusted"}}
+    },
+    {
+      "name": "standalone session-only reason",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"unsupported_setting\",\"reason\":\"effort_mismatch\",\"message\":\"x\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    }
+  ]
+}

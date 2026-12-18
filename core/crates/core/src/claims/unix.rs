@@ -50,7 +50,8 @@ impl Namespace {
     }
 
     pub(crate) fn open_file(&self, path: &Path) -> io::Result<File> {
-        let file = self.open_workspace_lock(path)?;
+        let file = Self::lock_options().create(true).mode(0o600).open(path)?;
+        Self::verify_lock(&file)?;
         let info = file.metadata()?;
         if info.uid() != self.0 || info.mode() & 0o777 != 0o600 {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -62,19 +63,48 @@ impl Namespace {
 
     /// Open a trust lock without imposing the session-claim ownership policy.
     pub(crate) fn open_workspace_lock(&self, path: &Path) -> io::Result<File> {
-        let file = OpenOptions::new()
+        use std::{os::fd::AsRawFd, os::unix::fs::PermissionsExt};
+
+        let profile = fs::symlink_metadata(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let mode = profile.mode() & 0o666;
+        let group_bits = (mode >> 3) & 0o6;
+        let other_bits = mode & 0o6;
+        let file = match Self::lock_options().create_new(true).mode(0o600).open(path) {
+            Ok(file) => {
+                if group_bits != other_bits && file.metadata()?.gid() != profile.gid() {
+                    // SAFETY: this is the newly created lock, and uid -1 leaves its owner alone.
+                    if unsafe { libc::fchown(file.as_raw_fd(), u32::MAX, profile.gid()) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                // Restore profile access masked by the process umask. Existing locks are untouched.
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+                file
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Self::lock_options().open(path)?
+            }
+            Err(error) => return Err(error),
+        };
+        Self::verify_lock(&file)?;
+        Ok(file)
+    }
+
+    fn lock_options() -> OpenOptions {
+        let mut options = OpenOptions::new();
+        options
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options
+    }
+
+    fn verify_lock(file: &File) -> io::Result<()> {
         let info = file.metadata()?;
         if !info.is_file() || info.len() != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(file)
+        Ok(())
     }
 }
 

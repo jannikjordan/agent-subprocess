@@ -80,11 +80,12 @@ def main():
                     pointer = (cwd / ".git").read_text("utf-8").strip().removeprefix("gitdir: ")
                     main = str(Path(pointer).parents[2])
                     main_entry = user.get("projects", {}).get(main)
+                    reported = main.swapcase() if mode.endswith("-case") else main
                     if main_entry is not None:
-                        effective["projects"][main] = main_entry
-                    elif mode == "linked-revoke-stale" and after_write:
-                        effective["projects"][main] = {"trust_level": "trusted"}
-                    record("linked-trust", decision=effective["projects"].get(main, {}).get("trust_level"))
+                        effective["projects"][reported] = main_entry
+                    elif mode.startswith("linked-revoke-stale") and after_write:
+                        effective["projects"][reported] = {"trust_level": "trusted"}
+                    record("linked-trust", decision=effective["projects"].get(reported, {}).get("trust_level"))
                 if (cwd / ".codex/config.toml").is_file() and exact.get("trust_level") == "trusted":
                     effective.update(tomllib.loads((cwd / ".codex/config.toml").read_text("utf-8")))
                 record("read", cwd=str(cwd), model=effective.get("model"))

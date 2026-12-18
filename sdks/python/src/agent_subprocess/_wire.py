@@ -1515,7 +1515,13 @@ class InboundFrames:
         if error is not None:
             self._solicited(_OPT_IN_ERROR_CODES.get(error["code"]))
             details = error.keys() & {"reason", "tool", "remedy"}
-            if details:
+            if details == {"reason"}:
+                self._solicited("workspace_trusted")
+                if (self._run is None or self._run[1] != "codex"
+                        or error["code"] != "unsupported_setting"
+                        or error["reason"] != "workspace_untrusted"):
+                    raise _bad_frame("The core sent an invalid configured-run error reason.")
+            elif details:
                 if "artifact_dir" not in self._opt_ins:
                     self._solicited("native_tools")
                 if len(details) != 3 or error["code"] not in _protocol_tables.NATIVE_TOOL_ERROR_CODES:

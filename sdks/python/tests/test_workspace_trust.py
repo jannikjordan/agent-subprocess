@@ -547,7 +547,10 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         events.unlink()
 
         for stale in (False, True):
-            mode.write_text("linked-revoke-stale" if stale else "linked-revoke", encoding="utf-8")
+            fixture_mode = "linked-revoke-stale" if stale else "linked-revoke"
+            if sys.platform == "win32":
+                fixture_mode += "-case"
+            mode.write_text(fixture_mode, encoding="utf-8")
             preview = await client.revoke_workspace_trust("codex", workspace, dry_run=True, **options)
             if stale:
                 with self.assertRaises(WorkspaceTrustError) as failed:
@@ -572,17 +575,21 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
 
     @needs_debug_core
     @unittest.skipUnless(os.name == "posix", "Claude apply requires Unix")
-    async def test_claude_revoke_removes_trust_only_project_entry(self):
+    async def test_claude_revoke_preserves_the_exact_entry_without_provenance(self):
         client, workspace, store, _ = self.native("claude")
-        original = {"projects": {str(self.root / "undecided-sibling"): {}}}
-        store.write_text(json.dumps(original), encoding="utf-8")
         options = {"maintenance_window": True}
-        for action in (client.grant_workspace_trust, client.revoke_workspace_trust):
-            preview = await action("claude", workspace, dry_run=True, **options)
-            result = await action("claude", workspace, consent=True,
-                                  preview_token=preview.report.preview_token, **options)
-            self.assertEqual(result.mutation_state, "verified_changed")
-        self.assertEqual(json.loads(store.read_bytes()), original)
+        for original in ({}, {str(workspace): {}}, {str(workspace): {"hasTrustDialogAccepted": True}}):
+            with self.subTest(original=original):
+                store.write_text(json.dumps({"projects": original}), encoding="utf-8")
+                actions = (client.revoke_workspace_trust,)
+                if not original.get(str(workspace)):
+                    actions = (client.grant_workspace_trust, *actions)
+                for action in actions:
+                    preview = await action("claude", workspace, dry_run=True, **options)
+                    result = await action("claude", workspace, consent=True,
+                                          preview_token=preview.report.preview_token, **options)
+                    self.assertEqual(result.mutation_state, "verified_changed")
+                self.assertEqual(json.loads(store.read_bytes()), {"projects": {str(workspace): {}}})
 
     @needs_debug_core
     async def test_codex_missing_store_names_config(self):
@@ -932,3 +939,28 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         self.assertEqual(result.mutation_state, "verified_changed")
         acl = subprocess.run(["/bin/ls", "-le", str(store)], capture_output=True, text=True, check=True)
         self.assertIn("group:everyone allow read", acl.stdout)
+
+    @needs_debug_core
+    @unittest.skipUnless(sys.platform == "darwin", "macOS BSD flags")
+    async def test_claude_preview_names_bsd_flags(self):
+        import stat
+
+        client, workspace, store, _ = self.native("claude")
+        store.write_bytes(b"{}")
+        os.chflags(store, stat.UF_HIDDEN)
+        self.addCleanup(os.chflags, store, 0)
+        await client.inspect_workspace_trust("claude", workspace, maintenance_window=True)
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.grant_workspace_trust("claude", workspace, dry_run=True, maintenance_window=True)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
+        self.assertIn("BSD file flags", failed.exception.result.message)
+
+    @needs_debug_core
+    @unittest.skipUnless(os.name == "posix", "POSIX profile modes")
+    async def test_new_trust_lock_uses_profile_write_permissions(self):
+        client, workspace, store, _ = self.native("codex")
+        store.parent.chmod(0o770)
+        await client.inspect_workspace_trust("codex", workspace, maintenance_window=True)
+        lock = store.parent / ".agent-subprocess-config.toml.lock"
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o660)
+        self.assertEqual(lock.stat().st_gid, store.parent.stat().st_gid)

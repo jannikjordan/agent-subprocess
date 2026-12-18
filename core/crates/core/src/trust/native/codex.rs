@@ -469,7 +469,7 @@ impl Adapter for Codex<'_> {
                         .and_then(|config| config.get_mut("projects"))
                         .and_then(Value::as_object_mut)
                     {
-                        projects.remove(key);
+                        projects.retain(|candidate, _| !trust::project_key_matches(candidate, key));
                     }
                     after_revoke.push(json!([cwd, decision(&read, &cwd, &self.launch.env)?]));
                 }

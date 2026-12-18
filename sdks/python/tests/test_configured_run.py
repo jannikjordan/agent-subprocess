@@ -189,6 +189,47 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                             self.assertEqual(events, ['approval_request', 'approval_resolved', 'command_result',
                                                       *(['answer_snapshot'] if text else []), 'finished'])
 
+    async def test_configured_codex_workspace_untrusted_survives_sdk_transport(self):
+        from _scenarios import install_fake, observations
+        from _binaries import real_core
+
+        async with self.case_directory() as root:
+            home = root / "home"
+            profile = home / ".codex"
+            profile.mkdir(parents=True)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            steps = [
+                {"expect": {"id": 1, "method": "initialize"}},
+                {"send": {"$template": "codex.initialize_response", "id": 1,
+                          "result": {"codexHome": str(profile)}}},
+                {"expect": {"method": "initialized"}},
+                {"expect": {"id": 2, "method": "account/read"}},
+                {"send": {"id": 2, "result": {"account": {"type": "chatgpt", "planType": "plus"},
+                                              "requiresOpenaiAuth": True}}},
+                {"expect": {"id": 3, "method": "configRequirements/read"}},
+                {"send": {"id": 3, "result": {"requirements": None}}},
+                {"expect": {"id": 4, "method": "config/read"}},
+                {"send": {"id": 4, "result": {"config": {"projects": {}}, "origins": {}}}},
+                {"expect_eof": True},
+            ]
+            executable = install_fake(root, "codex", {"version": "codex-cli 0.178.0", "session": {"script": steps}})
+            client = Client(executables={"codex": executable})
+            client._core = real_core()
+            with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home),
+                                          "CODEX_HOME": str(profile), "APPDATA": str(home)}):
+                result = await client.run(RunRequest(
+                    "codex", workspace, Prompt.text("Synthetic"), permissions="user_cli", workspace_trusted=True,
+                ))
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.error.code, "unsupported_setting", result.error)
+            self.assertEqual(result.error.reason, "workspace_untrusted", result.error)
+            self.assertIsNone(result.error.tool)
+            self.assertIsNone(result.error.remedy)
+            methods = [row.get("received", {}).get("method") for row in observations(root)]
+            self.assertIn("config/read", methods)
+            self.assertNotIn("turn/start", methods)
+
     async def test_missing_run_bit_leaves_core_stdin_untouched(self):
         from _scenarios import read_observations
         for provider in ('claude', 'codex'):

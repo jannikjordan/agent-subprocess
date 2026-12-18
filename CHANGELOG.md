@@ -30,13 +30,14 @@
 - Codex workspace trust tolerates advisory App Server notifications and
   verifies unrelated settings against the on-disk config. Revoke removes
   trust-only project tables. Codex revoke verifies the loss of inherited
-  trust in linked checkouts. Configured Codex runs report
+  trust in linked checkouts within the parent and sibling readback scope.
+  Configured Codex runs report
   `workspace_untrusted` when trust is required.
 - Workspace trust follows the installed CLI's profile permission model.
   The host controls profile ownership, modes and ACLs. Trust refusals
   identify missing stores and explain how to initialize them.
 - Claude grant previews report that future linked checkouts may inherit trust.
-  Claude revoke removes project entries that contained only trust.
+  Claude revoke keeps the project entry, including when removing trust leaves it empty.
 - Codex device sign-in reports disabled device authorization consistently
   and points users to ChatGPT Security settings on timeout.
 - Accept trailing backslashes inside Git configuration comments during scope checks.

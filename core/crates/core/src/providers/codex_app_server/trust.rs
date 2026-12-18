@@ -256,6 +256,14 @@ fn canonical_key(path: &Path, wsl: Option<bool>) -> Option<Cow<'_, str>> {
     Some(Cow::Borrowed(spelling))
 }
 
+pub(crate) fn project_key_matches(candidate: &str, key: &str) -> bool {
+    if cfg!(windows) {
+        candidate.eq_ignore_ascii_case(key)
+    } else {
+        candidate == key
+    }
+}
+
 fn saved_decision(
     projects: &Map<String, Value>,
     directory: &str,
@@ -271,7 +279,7 @@ fn saved_decision(
         if cfg!(windows) {
             projects
                 .iter()
-                .filter(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+                .filter(|(candidate, _)| project_key_matches(candidate, key))
                 .min_by_key(|(candidate, _)| *candidate)
                 .map(|(_, project)| project)
         } else {

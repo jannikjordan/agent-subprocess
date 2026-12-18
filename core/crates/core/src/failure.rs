@@ -42,6 +42,10 @@ impl Failure {
         Self::new("invalid_request", "The SDK sent an invalid protocol frame.")
     }
 
+    pub(crate) fn reason(&self) -> Option<&'static str> {
+        self.reason
+    }
+
     pub(crate) fn with_reason(mut self, reason: &'static str) -> Self {
         self.reason = Some(reason);
         self

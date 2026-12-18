@@ -372,8 +372,8 @@ and sibling directories for trust changes. Use a workspace parent with at
 most 128 entries and 31 sibling directories. Codex deletes project tables
 that contain only trust on revoke. Move comments attached to the trust entry
 or to a table that revoke would delete before requesting a preview. Claude
-revoke removes the folder's project entry when its only field was trust.
-Claude Code can create project entries during ordinary runs. On Windows,
+revoke removes the trust field and keeps the project entry, even if it
+becomes empty. The store does not record who created a project entry. On Windows,
 Claude trust maintenance refuses apply before staging until its replacement
 failure behavior is qualified. [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
 
@@ -385,7 +385,9 @@ Include every principal or process that can write or replace the profile
 or its files in the maintenance window. Use a profile you can keep stable
 for the whole operation. On Unix, Claude's atomic replacement copies the
 store's mode and ACL. If the OS prevents retaining ownership, the
-replacement keeps the owner and group assigned at creation.
+replacement keeps the owner and group assigned at creation. Preview refuses
+a macOS store with BSD file flags or a Linux store with an SELinux label
+because the replacement cannot preserve those attributes.
 
 Pass an existing, canonical, absolute path to the exact folder the
 provider will trust. The operation refuses the home and filesystem roots,
@@ -406,7 +408,12 @@ replacement, through readback and helper shutdown. The sidecar lock
 serializes library calls and the host must enforce the wider window. The
 empty sidecar persists between calls. Codex uses
 `.agent-subprocess-config.toml.lock`. Keep it in place so overlapping calls
-lock the same file.
+lock the same file. On Unix, new locks take their read and write mode bits
+from the profile directory and use its group when group and other access differ.
+On Windows, new locks inherit the profile's inheritable ACL entries.
+Existing locks retain their permissions. If a lock created by an older
+core blocks a worker, adjust its permissions during a maintenance window
+with all workers stopped. [Windows file security and access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights)
 
 For each mutation, preview the selected action with `dry_run=True`.
 Render the workspace and profile paths literally with direction isolation,

@@ -24,11 +24,54 @@ fn store_access(paths: &Paths) -> Result<Access> {
     access(&open(&paths.store).map_err(|_| CONFIG)?)
 }
 
+pub(super) fn qualify(path: &Path) -> Result<()> {
+    let source = open(path).map_err(|_| CONFIG)?;
+    qualify_file(&source)
+}
+
+fn qualify_file(source: &File) -> Result<()> {
+    let refuse = |message| Problem(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as _;
+        if source.metadata().map_err(|_| CONFIG)?.st_flags() != 0 {
+            return Err(refuse(
+                "The Claude store has BSD file flags that atomic replacement cannot preserve.",
+            ));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the source descriptor and xattr name are live. A null buffer queries size.
+        let label_size = unsafe {
+            libc::fgetxattr(
+                source.as_raw_fd(),
+                c"security.selinux".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if label_size >= 0 {
+            return Err(refuse(
+                "The Claude store has a security.selinux label that atomic replacement cannot preserve.",
+            ));
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) {
+            return Err(refuse(
+                "Could not check the Claude store for a security.selinux label.",
+            ));
+        }
+        check_store_attributes(source).map_err(|_| refuse(
+            "The Claude store has extended metadata other than its POSIX ACL that atomic replacement cannot preserve.",
+        ))?;
+    }
+    Ok(())
+}
+
 fn copy_access(source: &File, staged: &File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    #[cfg(target_os = "linux")]
-    check_store_attributes(source)?;
     let original = source.metadata()?;
     let created = staged.metadata()?;
     if (created.uid(), created.gid()) != (original.uid(), original.gid()) {
@@ -231,6 +274,7 @@ fn replace(
     let target =
         CString::new(paths.store.file_name().ok_or(CONFIG)?.as_bytes()).map_err(|_| CONFIG)?;
     let source = open(&paths.store).map_err(|_| CONFIG)?;
+    qualify_file(&source)?;
     // SAFETY: the parent handle and name are live, and a successful descriptor is ours.
     let fd = unsafe {
         libc::openat(

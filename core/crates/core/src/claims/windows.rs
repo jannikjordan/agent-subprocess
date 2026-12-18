@@ -198,14 +198,21 @@ impl Namespace {
     }
 
     pub(crate) fn open_file(&self, path: &Path) -> io::Result<File> {
-        let file = self.open_workspace_lock(path)?;
+        let descriptor = self.descriptor("")?;
+        let file = Self::open_lock(path, &descriptor.attributes())?;
         self.verify_acl(&file, true, false, |_| true)?;
         Ok(file)
     }
 
     /// Open a trust lock without imposing the session-claim ownership policy.
     pub(crate) fn open_workspace_lock(&self, path: &Path) -> io::Result<File> {
-        let descriptor = self.descriptor("")?;
+        Self::open_lock(path, null_mut())
+    }
+
+    fn open_lock(
+        path: &Path,
+        security: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+    ) -> io::Result<File> {
         let path = platform::wide_path(path);
         // SAFETY: the path and descriptor stay alive and a successful handle is ours.
         let handle = unsafe {
@@ -213,7 +220,7 @@ impl Namespace {
                 path.as_ptr(),
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
-                &descriptor.attributes(),
+                security,
                 OPEN_ALWAYS,
                 FILE_FLAG_OPEN_REPARSE_POINT,
                 null_mut(),
