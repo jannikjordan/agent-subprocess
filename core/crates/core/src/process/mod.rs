@@ -486,6 +486,33 @@ where
     .await
 }
 
+/// Keep the auth exchange in control of cancellation until its RPC cleanup ends.
+pub(crate) async fn with_auth_child<T, F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    deadline: Instant,
+    exchange: F,
+) -> Result<T>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut child = start_child(spec, stop, deadline).await?;
+    let input = child.stdin.take().expect("the spawner supplies stdin");
+    let output = child.stdout.take().expect("the spawner supplies stdout");
+    let drain = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        })
+    });
+    let outcome = exchange(input, output).await;
+    cleanup(&mut child).await;
+    if let Some(drain) = drain {
+        drain.abort();
+    }
+    outcome
+}
+
 /// Run a session and classify a bounded stderr sample without forwarding it.
 pub(crate) async fn with_session_child_diagnostics<T, F, Fut>(
     spec: Spec,

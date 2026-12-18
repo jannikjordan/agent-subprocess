@@ -41,6 +41,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
+from ._auth import AuthEvent, AuthOperation
 from ._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_events import SessionFailure, SessionResult
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
@@ -235,7 +236,7 @@ class InventoryOperation:
         return encode_list_providers(self.include_usage, seconds, self.executables, self.operation)
 
     def inbound(self) -> InboundFrames:
-        return InboundFrames()
+        return InboundFrames(opt_ins=frozenset({"auth"}) if self.operation == "auth" else frozenset())
 
     def failure(self, error: RunError) -> Finished:
         usage = "unavailable" if self.include_usage is True else "not_requested"
@@ -278,8 +279,8 @@ class SessionOperation:
         ))
 
 
-Operation = RunOperation | InventoryOperation | SessionOperation | TrustOperation
-Sink = Callable[[RunEvent | Finished], None]
+Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation | TrustOperation
+Sink = Callable[[RunEvent | AuthEvent | Finished], None]
 SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
 
 
@@ -310,7 +311,7 @@ class RequestFrame:
         return self.data
 
 
-def prepare(operation: RunOperation | InventoryOperation) -> tuple[float, RequestFrame]:
+def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation) -> tuple[float, RequestFrame]:
     """Validate the budget and encode the request once, deadline left open.
 
     Raises `WireError` (`invalid_request`) for anything that cannot be sent.
@@ -320,7 +321,7 @@ def prepare(operation: RunOperation | InventoryOperation) -> tuple[float, Reques
 
 
 def _request_frame(
-    operation: RunOperation | InventoryOperation | TrustOperation, host_cwd: str | OSError | None = None,
+    operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation, host_cwd: str | OSError | None = None,
 ) -> RequestFrame:
     if isinstance(operation, RunOperation):
         return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
@@ -1711,7 +1712,7 @@ class CoreTransport:
             return
         if self._trace is not None:
             self._trace.record("hello")
-        if not isinstance(self._operation, SessionOperation):
+        if not isinstance(self._operation, (SessionOperation, AuthOperation)):
             self._log_hello(hello)
         self._evaluate()  # timer and trace bookkeeping, before the last clock sample
         # Authorized only before the deadline; nothing runs before the write.
@@ -1848,13 +1849,15 @@ class CoreTransport:
 
     async def _frame(self, line: bytearray) -> None:
         await self._wait_session_reader()
-        if self._trace is not None:
+        if self._trace is not None and not isinstance(self._operation, AuthOperation):
             await self._trace.frame(line)
         if self._expired or self._terminating or self._settled.done() or self._facts.session_failure is not None:
             return
         # Frames arrive only from a launched core, which needs a valid request.
         assert self._inbound is not None
         frame = self._inbound.accept(line)
+        if frame is None:
+            return
         if isinstance(frame, Hello):
             self._on_hello(frame)
             return
@@ -1935,7 +1938,7 @@ class CoreTransport:
             # A killed core is still served until its exit confirms the kill;
             # a core left running, or one the OS refused to kill, is left to
             # its `_CoreProcess` now.
-            killed = _KILL_AT_EXPIRY and self._kill("expiry")
+            killed = _KILL_AT_EXPIRY and not isinstance(self._operation, AuthOperation) and self._kill("expiry")
             if not killed and not self._released.done():
                 self._released.set_result(None)
         if decision.terminate:

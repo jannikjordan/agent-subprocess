@@ -206,6 +206,12 @@ def freeze_facts(raw: dict) -> tuple:
     if type(checks) is not dict:
         raise ValueError()
     result = []
+    if "auth" in checks:
+        routes = checks["auth"]
+        if (type(routes) is not dict or not routes.keys() <= _tables.AUTH_FEATURES
+                or any(value is not None and type(value) is not str for value in routes.values())):
+            raise ValueError()
+        result.append(("auth", tuple(routes.items())))
     for operation in ("run", "interactive"):
         if operation not in checks:
             continue
@@ -271,6 +277,15 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     """Project one inventory's facts, without probing or authorizing a launch."""
     from ._models import FeatureStatus
 
+    if operation == "auth":
+        facts = dict(dict(getattr(info, "_feature_checks", ())).get("auth", ()))
+        if info.provider == "claude":
+            return ()
+        if not facts:
+            facts = dict.fromkeys(_tables.AUTH_FEATURES, "Request an auth inventory for this candidate.")
+        return tuple(FeatureStatus(name, problem is None, None if problem is None else "unsupported_setting",
+                                   problem, minimum_version="0.178.0")
+                     for name, problem in sorted(facts.items()))
     registry = _tables.DISCOVERY_FEATURES
     if operation not in ("run", "interactive"):
         raise ValueError("operation must be run or interactive.")

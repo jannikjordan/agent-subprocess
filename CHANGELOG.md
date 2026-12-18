@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- The Python SDK and core expose Codex device-code sign-in, account status
+  and sign-out. Read discovery with `list_providers(operation="auth")`.
+  Device sign-in and sign-out remain marked `not live-verified` in discovery.
+  The SDK surfaces the short-lived challenge only on the sign-in event stream.
+  [Host authentication](docs/session-contract.md#host-authentication)
+
+- The Python SDK and core add guarded workspace trust inspection, grant and
+  revoke operations. Trust operations require a host-enforced maintenance
+  window. Provider activation is pending.
+  [Workspace trust](docs/session-contract.md#workspace-trust-operations)
+
 ### Fixed
 
 - Restricted Codex runs explicitly disable native image generation. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)

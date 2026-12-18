@@ -416,6 +416,17 @@ pub fn codex_account_launch(cwd: &str) -> Launch {
     codex_app_server_stdio(config)
 }
 
+/// Auth uses the restricted stdio route and Codex's own diagnostic locations.
+pub(crate) fn codex_auth_launch(cwd: &str) -> Launch {
+    codex_app_server_stdio(codex_config_options(
+        cwd,
+        &[
+            CODEX_PROBE_DISCOVERY.to_owned(),
+            "features.shell_tool=false".to_owned(),
+        ],
+    ))
+}
+
 fn codex_app_server_stdio(config_args: impl IntoIterator<Item = String>) -> Launch {
     let mut args: Vec<String> = ["--listen", "stdio://"].map(str::to_owned).into();
     args.extend(config_args);
