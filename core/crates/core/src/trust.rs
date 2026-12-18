@@ -115,6 +115,14 @@ problems! {
     SIZE => ("provider_error", "config", "The provider config exceeds the workspace trust size limit."),
 }
 
+#[cfg(any(unix, test))]
+const DURABILITY: Problem = Problem(
+    VERIFY.0,
+    VERIFY.1,
+    "The workspace trust change was verified, but directory sync failed.",
+    None,
+);
+
 fn stopped(stop: &Stop, deadline: Instant) -> Result<()> {
     match stop.reason() {
         Some(StopReason::Invalid) => Err(INVALID),
@@ -454,7 +462,7 @@ impl Transaction<'_> {
                     }
                     return Err(VERIFY);
                 }
-                committed.map_err(|_| VERIFY)?;
+                committed?;
                 stopped(self.stop, self.deadline)?;
                 return Ok(report);
             }

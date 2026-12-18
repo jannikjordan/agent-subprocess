@@ -34,7 +34,7 @@ pub(super) fn attest(paths: &Paths, fixture: Option<&Path>) -> Result<Value> {
         }
     }
     if let Some(bytes) = screen
-        .read(&paths.profile.join("remote-settings.json"))
+        .read(&paths.settings.join("remote-settings.json"))
         .map_err(|_| MANAGED)?
     {
         classify(&bytes)?;
@@ -92,7 +92,7 @@ fn os_policy(screen: &mut Screen, fixture: Option<&Path>) -> Result<Value> {
 fn plist_json(bytes: &[u8]) -> Result<Vec<u8>> {
     use crate::user_cli::screen::MAX_FILE;
     use std::{
-        io::Read,
+        io::{Read, Write},
         process::{Command, Stdio},
     };
 

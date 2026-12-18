@@ -90,7 +90,11 @@ pub(super) async fn run(
         .collect::<Vec<_>>();
     let paths = Paths::from_launch(provider, Path::new(&request.folder), &env)?;
     if let Some(root) = &fixture
-        && (paths.workspace.parent() != Some(root) || paths.profile != root.join("profile"))
+        && (paths.workspace.parent() != Some(root)
+            || !(paths.profile == root.join("profile")
+                || (provider == Provider::Claude
+                    && paths.profile == root.join("elsewhere")
+                    && paths.settings == paths.profile.join(".claude"))))
     {
         return Err(UNQUALIFIED);
     }

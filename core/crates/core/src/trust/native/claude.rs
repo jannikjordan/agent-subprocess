@@ -1,12 +1,9 @@
 use super::*;
 use serde::de::{Error, MapAccess, Visitor};
 use serde_json::value::RawValue;
-use std::{
-    collections::BTreeMap,
-    fs::{self, File},
-    io::{self, Write},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::collections::BTreeMap;
+#[cfg(unix)]
+mod replace;
 
 mod policy;
 
@@ -86,6 +83,9 @@ struct Document {
 
 impl Document {
     fn parse(bytes: &[u8], workspace: &Path) -> Result<Self> {
+        if bytes.len() > crate::user_cli::screen::MAX_FILE {
+            return Err(SIZE);
+        }
         let doc: &RawValue = serde_json::from_slice(bytes).map_err(|_| CONFIG)?;
         validate(doc, 0, &mut 16_384)?;
         let root = object(doc)?;
@@ -164,21 +164,22 @@ impl Adapter for Claude<'_> {
     fn inputs(&self, paths: &Paths) -> Result<Inputs> {
         Ok(Inputs {
             managed: policy::attest(paths, self.fixture.as_deref())?,
-            installation: self.launch.installation()?,
+            installation: {
+                let cli = self.launch.installation()?;
+                #[cfg(unix)]
+                let cli = json!([cli, replace::store_access(paths)?]);
+                cli
+            },
         })
     }
 
     async fn read(&mut self, paths: &Paths, bytes: &[u8], deadline: Instant) -> Result<Snapshot> {
         let doc = Document::parse(bytes, &paths.workspace)?;
         let state = state(stored(&doc.exact)?);
-        let managed = policy::attest(paths, self.fixture.as_deref())?;
         version(&mut self.launch, Provider::Claude, self.stop, deadline).await?;
         Ok(Snapshot {
             revision: sha256::hex(bytes.to_vec()),
-            inputs: Inputs {
-                managed,
-                installation: self.launch.installation()?,
-            },
+            inputs: self.inputs(paths)?,
             semantic: json!(doc.encode()?),
             outside_scope: Value::Null,
             state,
@@ -200,9 +201,12 @@ impl Adapter for Claude<'_> {
             }
             _ => {}
         }
+        let state = state(stored(&doc.exact)?);
+        let encoded = doc.encode()?;
+        Document::parse(encoded.as_bytes(), &paths.workspace)?;
         Ok(Edit {
-            state: state(stored(&doc.exact)?),
-            semantic: json!(doc.encode()?),
+            state,
+            semantic: json!(encoded),
             future_linked_checkouts: None,
         })
     }
@@ -215,12 +219,18 @@ impl Adapter for Claude<'_> {
         _: Instant,
         begin: &mut dyn FnMut(&Self) -> Result<()>,
     ) -> Result<()> {
-        replace(
+        #[cfg(unix)]
+        return replace::commit(
             paths,
             edit.semantic.as_str().ok_or(CONFIG)?.as_bytes(),
             || begin(self),
-            replace_native,
-        )
+        );
+        #[cfg(windows)]
+        {
+            let _ = (paths, edit, begin);
+            // ReplaceFileW can fail after modifying the original and ACLs.
+            Err(UNQUALIFIED)
+        }
     }
 
     async fn cleanup(&mut self, deadline: Instant) -> bool {
@@ -228,151 +238,4 @@ impl Adapter for Claude<'_> {
             .await
             .is_ok()
     }
-}
-
-fn replace(
-    paths: &Paths,
-    bytes: &[u8],
-    begin: impl FnOnce() -> Result<()>,
-    commit: impl FnOnce(&Paths, &File, &Path) -> io::Result<()>,
-) -> Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = format!(
-        ".agent-subprocess-trust-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    let path = paths.profile.join(&name);
-    let parent = open(&paths.profile).map_err(|_| CONFIG)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let original = open(&paths.store).map_err(|_| CONFIG)?;
-        let metadata = original.metadata().map_err(|_| CONFIG)?;
-        let namespace = crate::claims::Namespace::new().map_err(|_| UNQUALIFIED)?;
-        if metadata.uid() != namespace.0 || metadata.mode() & 0o7777 != 0o600 {
-            return Err(UNQUALIFIED);
-        }
-        #[cfg(target_os = "macos")]
-        crate::claims::check_schema_acl(&original).map_err(|_| UNQUALIFIED)?;
-    }
-    let mut file = open_temp(&parent, &path).map_err(|_| VERIFY)?;
-    let temp_id = identity(&file).map_err(|_| VERIFY)?;
-    let result = (|| {
-        file.write_all(bytes).map_err(|_| VERIFY)?;
-        file.sync_all().map_err(|_| VERIFY)?;
-        drop(file);
-        begin()?;
-        commit(paths, &parent, &path).map_err(|_| VERIFY)
-    })();
-    if result.is_err()
-        && open(&path)
-            .and_then(|file| identity(&file))
-            .is_ok_and(|id| id == temp_id)
-    {
-        let _ = fs::remove_file(path);
-    }
-    result
-}
-
-#[cfg(unix)]
-fn open_temp(parent: &File, path: &Path) -> io::Result<File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let name = relative_name(path)?;
-    // SAFETY: the parent handle and name are live, and a successful descriptor is ours.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a new owned descriptor.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-#[cfg(unix)]
-fn relative_name(path: &Path) -> io::Result<std::ffi::CString> {
-    use std::os::unix::ffi::OsStrExt;
-    Ok(std::ffi::CString::new(
-        path.file_name().unwrap().as_bytes(),
-    )?)
-}
-
-#[cfg(windows)]
-fn open_temp(_: &File, path: &Path) -> io::Result<File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-}
-
-#[cfg(unix)]
-fn replace_native(paths: &Paths, parent: &File, temp: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let from = relative_name(temp)?;
-    let to = relative_name(&paths.store)?;
-    let fd = parent.as_raw_fd();
-    // SAFETY: the parent directory and both names are live through renameat.
-    if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    parent.sync_all()
-}
-
-#[cfg(windows)]
-fn replace_native(paths: &Paths, _: &File, temp: &Path) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-    let target = platform::wide_path(&paths.store);
-    let temp = platform::wide_path(temp);
-    // SAFETY: both UTF-16 paths are terminated and live. No backup is requested.
-    if unsafe {
-        ReplaceFileW(
-            target.as_ptr(),
-            temp.as_ptr(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn failed_atomic_replace_preserves_original_and_cleans_owned_temp() {
-    let dir = TemporaryDirectory::for_test();
-    let profile = dir.path().join("profile");
-    let workspace = dir.path().join("workspace");
-    fs::create_dir(&profile).unwrap();
-    fs::create_dir(&workspace).unwrap();
-    let paths = Paths::new(&workspace, dir.path(), profile.clone(), ".claude.json").unwrap();
-    fs::write(&paths.store, b"{}").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&paths.store, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let failure = replace(
-        &paths,
-        b"{\"fixture\":true}",
-        || Ok(()),
-        |paths, _, staged| {
-            assert_eq!(fs::read(&paths.store).unwrap(), b"{}");
-            assert_eq!(fs::read(staged).unwrap(), b"{\"fixture\":true}");
-            Err(io::Error::from(io::ErrorKind::PermissionDenied))
-        },
-    )
-    .unwrap_err();
-    assert_eq!(failure.1, VERIFY.1);
-    assert_eq!(fs::read(&paths.store).unwrap(), b"{}");
-    assert_eq!(fs::read_dir(&profile).unwrap().count(), 1);
 }

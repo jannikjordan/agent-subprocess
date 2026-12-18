@@ -54,6 +54,7 @@ pub(super) struct Paths {
     pub workspace: PathBuf,
     pub profile: PathBuf,
     pub store: PathBuf,
+    pub settings: PathBuf,
     parent: Identity,
 }
 
@@ -99,7 +100,11 @@ impl Paths {
         } else {
             home
         });
-        Self::new(workspace, home, profile.into(), filename)
+        let mut paths = Self::new(workspace, home, profile.into(), filename)?;
+        if provider == Provider::Claude && explicit.is_none() {
+            paths.settings = store;
+        }
+        Ok(paths)
     }
 
     pub(super) fn new(
@@ -120,10 +125,20 @@ impl Paths {
         let store = profile.join(filename);
         Ok(Self {
             workspace: workspace.into(),
+            settings: profile.clone(),
             profile,
             store,
             parent,
         })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn open_parent(&self) -> Result<File> {
+        let file = open(&self.profile).map_err(|_| DRIFT)?;
+        if identity(&file).map_err(|_| DRIFT)? != self.parent {
+            return Err(DRIFT);
+        }
+        Ok(file)
     }
 
     pub(super) fn lock(&self) -> Result<SidecarLock> {

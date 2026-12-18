@@ -1,5 +1,6 @@
 """Synthetic config-only App Server for the SDK trust tests."""
 
+import copy
 import hashlib
 import json
 import os
@@ -20,6 +21,16 @@ def main():
     mode = (profile / "fixture-mode").read_text("utf-8").strip()
     store = profile / "config.toml"
     (profile / "known-side-effect").touch()
+    events = profile / "helper-events.jsonl"
+    earlier = [json.loads(line) for line in events.read_text("utf-8").splitlines()] if events.exists() else []
+    helper = sum(event["event"] == "start" for event in earlier)
+    after_write = any(event["event"] == "write" for event in earlier)
+
+    def record(event, **fields):
+        with events.open("a", encoding="utf-8") as output:
+            print(json.dumps({"event": event, "helper": helper, **fields}), file=output)
+
+    record("start")
     for line in sys.stdin:
         frame = json.loads(line)
         method = frame["method"]
@@ -38,6 +49,13 @@ def main():
             metadata = {"name": {"type": "user", "file": str(store)}, "version": version}
             if method == "config/read":
                 assert frame["params"]["includeLayers"] is True
+                cwd = Path(frame["params"]["cwd"])
+                exact = user.get("projects", {}).get(str(cwd), {})
+                effective = copy.deepcopy(user)
+                effective["projects"] = {str(cwd): copy.deepcopy(exact)} if exact else {}
+                if (cwd / ".codex/config.toml").is_file() and exact.get("trust_level") == "trusted":
+                    effective.update(tomllib.loads((cwd / ".codex/config.toml").read_text("utf-8")))
+                record("read", cwd=str(cwd), model=effective.get("model"))
                 projects = user.get("projects", {})
                 origins = {
                     f"projects.{key}.trust_level": metadata
@@ -53,9 +71,14 @@ def main():
                     layers.append({"name": {"type": "future"}, "version": "1", "config": {}})
                 if mode == "origin":
                     origins = {key: {"name": {"type": "system"}, "version": "bad"} for key in origins}
-                result = {"config": user, "origins": origins, "layers": None if mode == "missing" else layers}
+                if (mode == "commit-effective" and helper == 1) or (mode == "wrong-effective" and after_write):
+                    effective["projects"][str(cwd)] = {"trust_level": "untrusted"}
+                if mode == "commit-origin" and helper == 1:
+                    origins[f"projects.{cwd}.trust_level"] = {"name": {"type": "system"}, "version": version}
+                result = {"config": effective, "origins": origins, "layers": None if mode == "missing" else layers}
             else:
                 assert method == "config/value/write", method
+                record("write")
                 params = frame["params"]
                 assert params["expectedVersion"] == version
                 assert params["mergeStrategy"] == "replace"
@@ -81,6 +104,8 @@ def main():
                 else:
                     assert params["value"] is None
                     del user["projects"][key]
+                if mode == "wrong-disk":
+                    user["model"] = "unexpected"
                 lines = [line for line in before.decode().splitlines() if line.startswith("#")]
                 lines.extend(f"{name} = {json.dumps(value)}" for name, value in user.items() if name != "projects")
                 lines.append("[projects]")
@@ -90,6 +115,7 @@ def main():
                 store.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
                 result = {"status": "ok", "version": "new-version", "filePath": str(store)}
         print(json.dumps({"id": frame["id"], "result": result}), flush=True)
+    record("exit")
 
 
 if __name__ == "__main__":

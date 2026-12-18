@@ -231,6 +231,36 @@ fn attest_origin(
     }
 }
 
+struct Attestation {
+    semantic: Value,
+    revision: String,
+    managed: Value,
+    state: State,
+}
+
+async fn attest(
+    connection: &mut Connection,
+    paths: &Paths,
+    env: &[(OsString, OsString)],
+) -> Result<Attestation> {
+    let read = connection.read(&paths.workspace).await?;
+    let (semantic, revision, managed) = user_and_policy(&read, paths)?;
+    let empty = Map::new();
+    let entries = projects(&semantic)?.unwrap_or(&empty);
+    let key = exact_project(entries, &paths.workspace)?;
+    let state = state(stored(entries.get(&key))?);
+    if decision(&read, &paths.workspace, env)? != state.effective {
+        return Err(MANAGED);
+    }
+    attest_origin(&read, &key, paths, &revision, &state)?;
+    Ok(Attestation {
+        semantic,
+        revision,
+        managed,
+        state,
+    })
+}
+
 impl Adapter for Codex<'_> {
     fn protect(&mut self, workspace: &Path, _: &Path) -> Result<()> {
         paths::canonical_directory(workspace)?;
@@ -258,22 +288,21 @@ impl Adapter for Codex<'_> {
         let disk = serde_json::to_value(disk).map_err(|_| CONFIG)?;
         version(&mut self.launch, Provider::Codex, self.stop, deadline).await?;
         let (result, settled) = exchange(&self.launch, paths, deadline, async |connection| {
-            let read = connection.read(&paths.workspace).await?;
-            let (semantic, revision, managed) = user_and_policy(&read, paths)?;
+            let Attestation {
+                semantic,
+                revision,
+                managed,
+                state,
+            } = attest(connection, paths, &self.launch.env).await?;
             if disk != semantic {
                 return Err(VERIFY);
             }
-            let empty = Map::new();
-            let projects = projects(&semantic)?.unwrap_or(&empty);
-            let key = exact_project(projects, &paths.workspace)?;
-            let state = state(stored(projects.get(&key))?);
-            if decision(&read, &paths.workspace, &self.launch.env)? != state.effective {
-                return Err(MANAGED);
-            }
-            attest_origin(&read, &key, paths, &revision, &state)?;
             let parent = paths.workspace.parent().ok_or(UNSAFE)?;
             let mut adjacent = vec![parent.to_path_buf()];
-            for entry in std::fs::read_dir(parent).map_err(|_| UNSAFE)?.take(129) {
+            for (index, entry) in std::fs::read_dir(parent).map_err(|_| UNSAFE)?.enumerate() {
+                if index == 128 {
+                    return Err(UNQUALIFIED);
+                }
                 let entry = entry.map_err(|_| UNSAFE)?;
                 let candidate = entry.path();
                 if candidate != paths.workspace && entry.file_type().map_err(|_| UNSAFE)?.is_dir() {
@@ -327,10 +356,8 @@ impl Adapter for Codex<'_> {
                     .and_then(Value::as_object_mut)
                     .ok_or(CONFIG)?;
                 project.remove(FIELD);
-                // Removing the last child can also remove an implicit parent table.
-                if project.is_empty() && projects.len() > 1 {
-                    projects.remove(key);
-                }
+                // T1 admits exact standalone or main roots. Keeping the exact entry
+                // undecided avoids exposing fallback and preserves implicit parent tables.
             }
             _ => {}
         }
@@ -353,19 +380,13 @@ impl Adapter for Codex<'_> {
     ) -> Result<()> {
         let key = paths.workspace.to_str().ok_or(UNSAFE)?;
         let project = edit.semantic["projects"].get(key);
-        let key_path = if project.is_none() {
-            format!("projects.{}", json!(key))
-        } else {
-            origin_key(key)
-        };
+        let key_path = origin_key(key);
         let (result, settled) = exchange(&self.launch, paths, deadline, async |connection| {
-            // Re-attest policy with the very helper which will receive the write.
-            let read = connection.read(&paths.workspace).await?;
-            let (user, revision, policy) = user_and_policy(&read, paths)?;
-            if policy != before.inputs.managed {
+            let current = attest(connection, paths, &self.launch.env).await?;
+            if current.managed != before.inputs.managed || current.state != before.state {
                 return Err(MANAGED);
             }
-            if revision != before.revision || user != before.semantic {
+            if current.revision != before.revision || current.semantic != before.semantic {
                 return Err(DRIFT);
             }
             begin(self)?;

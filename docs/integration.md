@@ -325,7 +325,12 @@ checks system policy files, macOS managed preferences or Windows registry
 policy where applicable, and the profile's local server-managed settings
 cache. Run Claude once in this profile so the cache is current, then
 close it before opening the maintenance window. The library only sees
-server policy already delivered to that cache.
+server policy already delivered to that cache. Codex App Server startup
+may create ancillary files in the selected profile, even during preview
+or inspection. Trust-store verification covers `config.toml`, while the
+host maintenance window covers the entire profile. On Windows, Claude
+trust maintenance refuses apply before staging until its replacement
+failure behavior is qualified.
 [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
 
 Pass an existing, canonical, absolute path to the exact folder the

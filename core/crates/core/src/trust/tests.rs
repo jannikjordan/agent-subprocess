@@ -31,6 +31,7 @@ struct Fake {
     unexpected_scope: bool,
     unconfirmed: bool,
     wrote: bool,
+    fail_durability: bool,
     before_commit: Option<Box<dyn FnOnce()>>,
     during_commit: Option<Box<dyn FnOnce()>>,
     cleanup_check: Option<Box<dyn FnOnce()>>,
@@ -234,7 +235,11 @@ impl Adapter for Fake {
         }
         fs::write(&paths.store, edit.semantic.as_str().unwrap()).unwrap();
         self.wrote = true;
-        Ok(())
+        if self.fail_durability {
+            Err(DURABILITY)
+        } else {
+            Ok(())
+        }
     }
 
     async fn cleanup(&mut self, _: Instant) -> bool {
@@ -910,4 +915,23 @@ fn the_sidecar_requires_the_worker_only_profile_acl() {
     assert_eq!(refused.lock().unwrap_err().1, UNQUALIFIED.1);
     assert!(!profile.join(".agent-subprocess-config.lock").exists());
     assert_eq!(fs::read(refused.store).unwrap(), b"absent\nkeep");
+}
+
+#[tokio::test]
+async fn durability_error_reports_independently_verified_commit() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let base = dir.path();
+    let f = Fixture::new(base);
+    let request = f.request("claude", "grant");
+    let preview = f.framed(&request).await;
+    let mut f = reopen(base);
+    f.adapter.fail_durability = true;
+    let result = f.framed(confirm(request, &preview)).await;
+    assert_eq!(result["mutation_state"], "verified_changed");
+    assert_eq!(result["helper_state"], "stopped");
+    assert_eq!(result["error"]["message"], DURABILITY.2);
+    assert_eq!(
+        fs::read(base.join("profile/config")).unwrap(),
+        b"trusted\nkeep"
+    );
 }

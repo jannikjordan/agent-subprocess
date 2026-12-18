@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import tomllib
@@ -264,7 +265,7 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 
-    def native(self, provider):
+    def native(self, provider, default_profile=False):
         core = real_core()
         workspace = self.root / ('work.with."quote\\and.ü' if sys.platform != "win32" else "work.with.ü")
         workspace.mkdir()
@@ -272,7 +273,7 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         profile = self.root / "profile"
         profile.mkdir(mode=0o700)
         (self.root / "policy").mkdir()
-        (self.root / "elsewhere").mkdir()
+        (self.root / "elsewhere").mkdir(mode=0o700)
         mode = profile / "fixture-mode"
         mode.write_text("normal", encoding="utf-8")
         script = self.root / "app-server.py"
@@ -295,6 +296,9 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             "CODEX_HOME": str(profile),
             "CLAUDE_CONFIG_DIR": str(profile),
         }))
+        if default_profile:
+            os.environ.pop("CLAUDE_CONFIG_DIR")
+            profile = self.root / "elsewhere"
         store = profile / ("config.toml" if provider == "codex" else ".claude.json")
         store.touch(mode=0o600)
         return client, workspace, store, mode
@@ -305,6 +309,8 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         sibling = self.root / "undecided-sibling"
         sibling_config = sibling / ".codex"
         sibling_config.mkdir()
+        (workspace / ".codex").mkdir()
+        (workspace / ".codex/config.toml").write_text('model = "target-marker"\n', encoding="utf-8")
         (sibling_config / "config.toml").write_text('model = "sibling-marker"\n', encoding="utf-8")
         key = json.dumps(str(workspace), ensure_ascii=False)
         denied = str(self.root / "denied-directory")
@@ -325,9 +331,18 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
                 self.assertIn(b"# external", store.read_bytes())
                 store.write_text(original, encoding="utf-8")
                 preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+            events = store.parent / "helper-events.jsonl"
+            events.unlink()
             changed = await client.grant_workspace_trust("codex", workspace, consent=True,
                                                         preview_token=preview.report.preview_token, **options)
             self.assertEqual(changed.report.current.stored, "trusted")
+            records = [json.loads(line) for line in events.read_text("utf-8").splitlines()]
+            self.assertEqual([(event["event"], event["helper"]) for event in records
+                              if event["event"] in ("start", "write", "exit")],
+                             [("start", 0), ("exit", 0), ("start", 1), ("write", 1),
+                              ("exit", 1), ("start", 2), ("exit", 2)])
+            self.assertIn({"event": "read", "helper": 2, "cwd": str(sibling), "model": "fixture"}, records)
+            self.assertIn({"event": "read", "helper": 2, "cwd": str(workspace), "model": "target-marker"}, records)
             self.assertEqual(tomllib.loads(store.read_text("utf-8")), {
                 "model": "fixture", "projects": {
                     str(workspace): {"trust_level": "trusted"}, denied: {"trust_level": "untrusted"},
@@ -338,7 +353,9 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             revoked = await client.revoke_workspace_trust("codex", workspace, consent=True,
                                                           preview_token=reverse.report.preview_token, **options)
             self.assertEqual(revoked.report.current.stored, "absent")
-            self.assertEqual(tomllib.loads(store.read_text("utf-8")), tomllib.loads(original))
+            expected = tomllib.loads(original)
+            expected["projects"][str(workspace)] = {}
+            self.assertEqual(tomllib.loads(store.read_text("utf-8")), expected)
         self.assertTrue((store.parent / "known-side-effect").is_file())
         store.write_text(original + f'[projects.{key}]\ntrust_level = "trusted"\nother = 17\n', encoding="utf-8")
         before = store.read_bytes()
@@ -369,6 +386,7 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             self.assertEqual(store.read_bytes(), malformed)
 
     @needs_debug_core
+    @unittest.skipIf(sys.platform == "win32", "Windows replacement remains unqualified")
     async def test_native_claude_lossless_edit_refusals_and_no_change(self):
         client, workspace, store, _ = self.native("claude")
         sentinel = "123456789012345678901234567890.14500"
@@ -377,6 +395,7 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         store.write_text(original, encoding="utf-8")
         options = {"maintenance_window": True}
         initial = await client.inspect_workspace_trust("claude", workspace, **options)
+        original_access = store.stat()
         self.assertEqual(initial.report.current.effective, "undecided")
         for action, expected, disposition in [
             (client.grant_workspace_trust, "trusted", "changed"),
@@ -390,6 +409,9 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             self.assertEqual((result.report.current.stored, result.report.disposition), (expected, disposition))
             data = store.read_text("utf-8")
             self.assertIn(sentinel, data)
+            access = store.stat()
+            self.assertEqual((access.st_uid, access.st_gid, access.st_mode),
+                             (original_access.st_uid, original_access.st_gid, original_access.st_mode))
             self.assertEqual(json.loads(data)["projects"][str(workspace)]["untouched"], 3)
         before = store.read_bytes()
         policy = self.root / "policy"
@@ -455,3 +477,94 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             with self.assertRaises(WorkspaceTrustError):
                 await client.inspect_workspace_trust("claude", workspace, **options)
             self.assertEqual(store.read_bytes(), malformed)
+
+    @needs_debug_core
+    async def test_codex_commit_attestation_and_fresh_failed_readback(self):
+        client, workspace, store, mode = self.native("codex")
+        options = {"maintenance_window": True}
+        events = store.parent / "helper-events.jsonl"
+        before = b'model = "fixture"\n[projects]\n'
+        for fault in ("commit-effective", "commit-origin", "wrong-disk", "wrong-effective"):
+            store.write_bytes(before)
+            events.unlink(missing_ok=True)
+            mode.write_text(fault, encoding="utf-8")
+            preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+            events.unlink()
+            with self.assertRaises(WorkspaceTrustError) as failed:
+                await client.grant_workspace_trust("codex", workspace, consent=True,
+                                                   preview_token=preview.report.preview_token, **options)
+            records = [json.loads(line) for line in events.read_text("utf-8").splitlines()]
+            writes = [event for event in records if event["event"] == "write"]
+            if fault.startswith("commit-"):
+                self.assertEqual(writes, [])
+                self.assertEqual(store.read_bytes(), before)
+                self.assertEqual(failed.exception.result.mutation_state, "not_started")
+            else:
+                self.assertEqual(writes, [{"event": "write", "helper": 1}])
+                self.assertIn({"event": "start", "helper": 2}, records)
+                self.assertEqual(failed.exception.result.mutation_state, "unknown")
+
+        mode.write_text("normal", encoding="utf-8")
+        key = json.dumps(str(workspace), ensure_ascii=False)
+        store.write_text(f'[projects.{key}]\ntrust_level = "trusted"\n', encoding="utf-8")
+        preview = await client.revoke_workspace_trust("codex", workspace, dry_run=True, **options)
+        await client.revoke_workspace_trust("codex", workspace, consent=True,
+                                           preview_token=preview.report.preview_token, **options)
+        self.assertEqual(tomllib.loads(store.read_text("utf-8")), {"projects": {str(workspace): {}}})
+        store.write_bytes(before)
+        for index in range(129):
+            (self.root / f"entry-{index}").touch()
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
+        self.assertEqual(store.read_bytes(), before)
+
+    @needs_debug_core
+    async def test_claude_default_cache_blocks_confirmed_apply(self):
+        client, workspace, store, _ = self.native("claude", default_profile=True)
+        await self.assert_cache_refuses_apply(client, workspace, store, store.parent / ".claude")
+
+    @needs_debug_core
+    async def test_claude_override_cache_blocks_confirmed_apply(self):
+        client, workspace, store, _ = self.native("claude")
+        await self.assert_cache_refuses_apply(client, workspace, store, store.parent)
+
+    async def assert_cache_refuses_apply(self, client, workspace, store, settings):
+        settings.mkdir(exist_ok=True)
+        store.write_bytes(b"{}")
+        options = {"maintenance_window": True}
+        preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+        (settings / "remote-settings.json").write_text('{"permissions":{}}', encoding="utf-8")
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.grant_workspace_trust("claude", workspace, consent=True,
+                                               preview_token=preview.report.preview_token, **options)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_managed")
+        self.assertEqual(store.read_bytes(), b"{}")
+
+    @needs_debug_core
+    async def test_claude_refuses_oversized_edit_without_staging(self):
+        client, workspace, store, _ = self.native("claude")
+        document = b'{"a":"' + b"x" * (1_048_576 - len(b'{"a":""}')) + b'"}'
+        store.write_bytes(document)
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.grant_workspace_trust("claude", workspace, dry_run=True, maintenance_window=True)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_config")
+        self.assertEqual(store.read_bytes(), document)
+        self.assertEqual(list(store.parent.glob("*.tmp")), [])
+
+    @needs_debug_core
+    async def test_claude_refuses_unqualified_replacement_before_staging(self):
+        client, workspace, store, _ = self.native("claude")
+        store.write_bytes(b"{}")
+        options = {"maintenance_window": True}
+        preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+        if sys.platform != "win32":
+            store.chmod(0o640)
+        access = store.stat()
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.grant_workspace_trust("claude", workspace, consent=True,
+                                               preview_token=preview.report.preview_token, **options)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
+        self.assertEqual(store.read_bytes(), b"{}")
+        self.assertEqual(store.stat().st_mode, access.st_mode)
+        self.assertEqual(list(store.parent.glob("*.tmp")), [])

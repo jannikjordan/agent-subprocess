@@ -9,7 +9,9 @@ mod windows;
 #[cfg(unix)]
 pub(crate) use unix::Namespace;
 #[cfg(target_os = "macos")]
-pub(crate) use unix::darwin_acl::check_file as check_schema_acl;
+pub(crate) use unix::darwin_acl::{
+    check_empty_file as check_empty_acl, check_file as check_schema_acl,
+};
 #[cfg(windows)]
 pub(crate) use windows::Namespace;
 #[cfg(windows)]
