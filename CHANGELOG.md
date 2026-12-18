@@ -23,6 +23,11 @@
 
 ### Fixed
 
+- Codex workspace trust tolerates advisory App Server notifications and
+  verifies unrelated settings against the on-disk config. Revoke removes
+  trust-only project tables. Trust refusals explain the profile permissions
+  and workspace parent limits.
+- Claude grant previews report that future linked checkouts may inherit trust.
 - Accept trailing backslashes inside Git configuration comments during scope checks.
 - Restricted Codex runs explicitly disable native image generation. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
 - Configured Codex and Claude runs can succeed with empty text when the native

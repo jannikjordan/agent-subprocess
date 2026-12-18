@@ -8,6 +8,12 @@ use serde_json::Map;
 use tokio::io::BufReader;
 
 const FIELD: &str = "trust_level";
+const CROWDED_PARENT: Problem = Problem(
+    UNQUALIFIED.0,
+    UNQUALIFIED.1,
+    "The workspace parent exceeds the Codex trust verification limit. Use a parent with at most 128 entries and 31 sibling directories.",
+    None,
+);
 
 pub(super) struct Codex<'a> {
     launch: Launch,
@@ -41,9 +47,8 @@ impl Connection {
                 .map_err(|_| VERIFY)?
             {
                 Some(rpc::Message::Response { id, result }) if id == expected => return Ok(result),
-                Some(rpc::Message::Notification { method, .. }) if method == "configWarning" => {
-                    return Err(VERIFY);
-                }
+                // Startup warnings and status updates are advisory. Each
+                // config/read must attest the layers and effective trust.
                 Some(rpc::Message::Notification { .. }) => {}
                 _ => return Err(VERIFY),
             }
@@ -72,35 +77,47 @@ async fn exchange<T>(
         env: launch.env.clone(),
         label: "workspace-trust",
     };
-    let operation =
-        process::with_one_turn_child(spec, &helper_stop, deadline, |stdin, stdout| async {
-            let reader = rpc::Reader::new(BufReader::new(stdout));
-            let writer = rpc::Writer::new(stdin);
-            let mut unexpected = false;
-            let (reader, writer, info) =
-                rpc::initialize(reader, writer, deadline, false, |event| {
-                    unexpected |= matches!(
-                        event,
-                        rpc::Received::UnsupportedRequest { .. }
-                            | rpc::Received::Message(rpc::Message::Notification { .. })
-                    );
-                })
-                .await
-                .map_err(|_| Failure::protocol("Invalid configuration helper handshake."))?;
-            let mut connection = Connection { reader, writer };
-            let result = if unexpected || !same_path(&json!(info.codex_home), &paths.profile) {
-                Err(VERIFY)
-            } else {
-                work(&mut connection).await
-            };
-            connection
-                .writer
-                .finish()
-                .await
-                .map_err(|_| Failure::protocol("Configuration helper input did not close."))?;
-            Ok(result)
-        })
-        .await;
+    // A matched RPC reply is independent of the helper's exit status.
+    // The session runner still closes and confirms the process tree before
+    // a fresh helper can read back the write.
+    let operation = process::with_session_child(
+        spec,
+        &helper_stop,
+        deadline,
+        |stdin, stdout| async {
+            process::before_stop(
+                async {
+                    let reader = rpc::Reader::new(BufReader::new(stdout));
+                    let writer = rpc::Writer::new(stdin);
+                    let mut unexpected = false;
+                    let (reader, writer, info) =
+                        rpc::initialize(reader, writer, deadline, false, |event| {
+                            unexpected |= matches!(event, rpc::Received::UnsupportedRequest { .. });
+                        })
+                        .await
+                        .map_err(|_| {
+                            Failure::protocol("Invalid configuration helper handshake.")
+                        })?;
+                    let mut connection = Connection { reader, writer };
+                    let result =
+                        if unexpected || !same_path(&json!(info.codex_home), &paths.profile) {
+                            Err(VERIFY)
+                        } else {
+                            work(&mut connection).await
+                        };
+                    // No request is pending after its matched response. Cleanup
+                    // handles a helper that stops reading or is slow to exit.
+                    let _ = connection.writer.finish().await;
+                    Ok(result)
+                },
+                &helper_stop,
+                deadline,
+            )
+            .await?
+        },
+        |_| Some(deadline.min(Instant::now() + process::GRACE)),
+    )
+    .await;
     let settled = tokio::time::timeout_at(deadline, process::settle_orphans())
         .await
         .is_ok();
@@ -200,8 +217,84 @@ fn decision(read: &Value, cwd: &Path, env: &[(OsString, OsString)]) -> Result<&'
     }
 }
 
-fn origin_key(key: &str) -> String {
-    format!("projects.{}.{FIELD}", json!(key))
+fn project_trust(config: &Value) -> Result<Map<String, Value>> {
+    projects(config)?
+        .into_iter()
+        .flatten()
+        .map(|(key, project)| Ok((key.clone(), json!(stored(Some(project))?))))
+        .collect()
+}
+
+fn remove_empty_projects(config: &mut Value) {
+    if let Some(config) = config.as_object_mut()
+        && config
+            .get("projects")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+    {
+        // App Server can prune the implicit parent when the last project is removed.
+        config.remove("projects");
+    }
+}
+
+fn check_table_removal(store: &Path, key: &str) -> Result<()> {
+    use crate::user_cli::screen::codex::{bounded_toml, comments};
+    use std::{collections::BTreeMap, ops::Range};
+    use toml::Spanned;
+
+    #[derive(Deserialize)]
+    struct Layout {
+        projects: Spanned<BTreeMap<String, Spanned<Project>>>,
+    }
+
+    #[derive(Deserialize)]
+    struct Project {
+        trust_level: Option<Spanned<String>>,
+    }
+
+    let file = FileSnapshot::read(store)?;
+    let comments = comments(&file.bytes).map_err(|_| CONFIG)?;
+    if comments.is_empty() {
+        return Ok(());
+    }
+
+    let text = bounded_toml(&file.bytes).map_err(|_| CONFIG)?;
+    let layout: Layout = toml::from_str(text).map_err(|_| CONFIG)?;
+    let projects = layout.projects.get_ref();
+    let project = projects.get(key).ok_or(DRIFT)?;
+    let trust = project.get_ref().trust_level.as_ref().ok_or(DRIFT)?;
+    // Native table deletion can remove adjacent TOML comments. Use parser
+    // spans so quoted paths and dotted keys get the same protection.
+    let attached = |span: Range<usize>| {
+        let line_start = text[..span.start].rfind('\n').map_or(0, |end| end + 1);
+        let leading = text[..line_start]
+            .split_inclusive('\n')
+            .rev()
+            .take_while(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
+            .map(str::len)
+            .sum::<usize>();
+        let line_end = text[span.end..]
+            .find('\n')
+            .map_or(text.len(), |end| span.end + end);
+        (line_start - leading)..line_end
+    };
+    let mut removed = vec![attached(project.span()), attached(trust.span())];
+    let parent = layout.projects.span();
+    if projects.len() == 1 && text[parent.clone()].starts_with('{') {
+        removed.push(attached(parent));
+    }
+    if comments.iter().any(|comment| {
+        let offset = comment.as_ptr() as usize - file.bytes.as_ptr() as usize;
+        removed.iter().any(|range| range.contains(&offset))
+    }) {
+        return Err(Problem(
+            CONFIG.0,
+            CONFIG.1,
+            "Codex can delete comments attached to this project table. Move those comments before previewing revoke.",
+            None,
+        ));
+    }
+    Ok(())
 }
 
 fn attest_origin(
@@ -285,7 +378,12 @@ impl Adapter for Codex<'_> {
         }
         let text = crate::user_cli::screen::codex::bounded_toml(bytes).map_err(|_| CONFIG)?;
         let disk: toml::Table = toml::from_str(text).map_err(|_| CONFIG)?;
-        let disk = serde_json::to_value(disk).map_err(|_| CONFIG)?;
+        let mut disk = serde_json::to_value(disk).map_err(|_| CONFIG)?;
+        if disk.get("project_root_markers").is_some() {
+            return Err(SCOPE);
+        }
+        remove_empty_projects(&mut disk);
+        let disk_trust = project_trust(&disk)?;
         version(&mut self.launch, Provider::Codex, self.stop, deadline).await?;
         let (result, settled) = exchange(&self.launch, paths, deadline, async |connection| {
             let Attestation {
@@ -294,14 +392,16 @@ impl Adapter for Codex<'_> {
                 managed,
                 state,
             } = attest(connection, paths, &self.launch.env).await?;
-            if disk != semantic {
+            // The public API can redact or normalize unrelated settings.
+            // Compare those settings disk-to-disk after the native write.
+            if disk_trust != project_trust(&semantic)? {
                 return Err(VERIFY);
             }
             let parent = paths.workspace.parent().ok_or(UNSAFE)?;
             let mut adjacent = vec![parent.to_path_buf()];
             for (index, entry) in std::fs::read_dir(parent).map_err(|_| UNSAFE)?.enumerate() {
                 if index == 128 {
-                    return Err(UNQUALIFIED);
+                    return Err(CROWDED_PARENT);
                 }
                 let entry = entry.map_err(|_| UNSAFE)?;
                 let candidate = entry.path();
@@ -310,14 +410,17 @@ impl Adapter for Codex<'_> {
                 }
             }
             if adjacent.len() > 32 {
-                return Err(UNQUALIFIED);
+                return Err(CROWDED_PARENT);
             }
             adjacent.sort();
             let mut observations = Vec::new();
             for cwd in adjacent {
                 let read = connection.read(&cwd).await?;
                 let (user, same_revision, policy) = user_and_policy(&read, paths)?;
-                if user != semantic || same_revision != revision || policy != managed {
+                if project_trust(&user)? != disk_trust
+                    || same_revision != revision
+                    || policy != managed
+                {
                     return Err(MANAGED);
                 }
                 observations.push(json!([cwd, decision(&read, &cwd, &self.launch.env)?]));
@@ -327,7 +430,7 @@ impl Adapter for Codex<'_> {
                     managed,
                     installation: self.launch.installation()?,
                 },
-                semantic,
+                semantic: disk,
                 revision,
                 outside_scope: json!(observations),
                 state,
@@ -356,8 +459,11 @@ impl Adapter for Codex<'_> {
                     .and_then(Value::as_object_mut)
                     .ok_or(CONFIG)?;
                 project.remove(FIELD);
-                // T1 admits exact standalone or main roots. Keeping the exact entry
-                // undecided avoids exposing fallback and preserves implicit parent tables.
+                if project.is_empty() {
+                    check_table_removal(&paths.store, key)?;
+                    projects.remove(key);
+                    remove_empty_projects(&mut semantic);
+                }
             }
             _ => {}
         }
@@ -380,13 +486,19 @@ impl Adapter for Codex<'_> {
     ) -> Result<()> {
         let key = paths.workspace.to_str().ok_or(UNSAFE)?;
         let project = edit.semantic["projects"].get(key);
-        let key_path = origin_key(key);
+        let mut key_path = format!("projects.{}", json!(key));
+        if project.is_some() {
+            key_path.push('.');
+            key_path.push_str(FIELD);
+        }
         let (result, settled) = exchange(&self.launch, paths, deadline, async |connection| {
             let current = attest(connection, paths, &self.launch.env).await?;
             if current.managed != before.inputs.managed || current.state != before.state {
                 return Err(MANAGED);
             }
-            if current.revision != before.revision || current.semantic != before.semantic {
+            if current.revision != before.revision
+                || project_trust(&current.semantic)? != project_trust(&before.semantic)?
+            {
                 return Err(DRIFT);
             }
             begin(self)?;
@@ -428,5 +540,101 @@ impl Adapter for Codex<'_> {
             || tokio::time::timeout_at(deadline, process::settle_orphans())
                 .await
                 .is_ok()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn real_codex_trust_round_trip_without_sign_in() {
+        let Some(executable) = platform::environment()
+            .get(std::ffi::OsStr::new("PATH"))
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .map(|dir| dir.join("codex"))
+            .find(|path| path.is_absolute() && path.is_file())
+        else {
+            eprintln!("Skipping real trust probe: codex is absent from PATH.");
+            return;
+        };
+        process::start_test_spawner();
+        let temp = TemporaryDirectory::new_unicode().unwrap();
+        let profile = temp.path().join("profile");
+        platform::create_private_directory(&profile).unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let store = profile.join("config.toml");
+        let (_handle, stop) = process::stop_channel();
+        let env = vec![
+            ("HOME".into(), temp.path().as_os_str().to_owned()),
+            ("CODEX_HOME".into(), profile.as_os_str().to_owned()),
+            ("DO_NOT_TRACK".into(), "1".into()),
+            ("PATH".into(), std::env::var_os("PATH").unwrap()),
+        ];
+        for config in [
+            "",
+            "notify = [\"true\"]\n",
+            "approval_policy = \"on-request\"\n",
+            "service_tier = \"fast\"\n",
+            "# keep the parent table\n[projects]\n",
+        ] {
+            std::fs::write(&store, config).unwrap();
+            let mut request: Request = serde_json::from_value(json!({
+                "type": "workspace_trust", "operation_id": "real-probe", "provider": "codex",
+                "folder": workspace, "action": "inspect", "deadline_seconds": 20,
+                "maintenance_window": true,
+            }))
+            .unwrap();
+            let execute = async |request: &Request| {
+                let paths =
+                    Paths::new(&workspace, temp.path(), profile.clone(), "config.toml").unwrap();
+                // This profile is isolated even if the same executable serves another
+                // profile on the host. Exercise the full transaction on that profile.
+                let launch = Launch {
+                    argv: vec!["/usr/bin/env".into(), executable.as_os_str().to_owned()],
+                    neutral: TemporaryDirectory::new_unicode().unwrap(),
+                    env: env.clone(),
+                    banner: Vec::new(),
+                };
+                let tx = Transaction {
+                    request,
+                    provider: Provider::Codex,
+                    deadline: Instant::now() + Duration::from_secs(20),
+                    stop: &stop,
+                };
+                let mut progress = Progress::new();
+                let result = tx
+                    .run(&mut Codex::new(launch, &stop), paths, &mut progress)
+                    .await;
+                (
+                    result.unwrap_or_else(|problem| {
+                        panic!(
+                            "{config:?} {} {}: {problem:?}",
+                            json!(request.action),
+                            progress.mutation
+                        )
+                    }),
+                    progress.mutation,
+                )
+            };
+            assert_eq!(execute(&request).await.0["current"]["stored"], "absent");
+            for (action, expected) in [(Action::Grant, "trusted"), (Action::Revoke, "absent")] {
+                request.action = action;
+                request.dry_run = true;
+                request.consent = false;
+                request.preview_token = None;
+                let (preview, _) = execute(&request).await;
+                assert_eq!(preview["current"]["stored"], expected);
+                request.dry_run = false;
+                request.consent = true;
+                request.preview_token = Some(preview["preview_token"].as_str().unwrap().into());
+                let (applied, mutation) = execute(&request).await;
+                assert_eq!(applied["current"]["stored"], expected);
+                assert_eq!(mutation, "verified_changed");
+            }
+            assert_eq!(std::fs::read_to_string(&store).unwrap(), config);
+        }
     }
 }

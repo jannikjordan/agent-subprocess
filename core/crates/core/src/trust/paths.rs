@@ -135,7 +135,17 @@ impl Paths {
         let security = Namespace::new().map_err(|_| UNQUALIFIED)?;
         security
             .verify_directory(&self.profile, true)
-            .map_err(|_| UNQUALIFIED)?;
+            .map_err(|_| {
+                #[cfg(unix)]
+                return Problem(
+                    UNQUALIFIED.0,
+                    UNQUALIFIED.1,
+                    "Use a provider profile directory owned by the current user with mode 0700. Set chmod 700 on the profile and remove any extended ACL.",
+                    None,
+                );
+                #[cfg(windows)]
+                return UNQUALIFIED;
+            })?;
         let name = self
             .store
             .file_name()

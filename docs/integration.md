@@ -357,7 +357,14 @@ close it before opening the maintenance window. The library only sees
 server policy already delivered to that cache. Codex App Server startup
 may create ancillary files in the selected profile, even during preview
 or inspection. Trust-store verification covers `config.toml`, while the
-host maintenance window covers the entire profile. On Windows, Claude
+host maintenance window covers the entire profile. On Unix, the profile
+directory must be owned by the current user with mode 0700. This protects
+the lock and replacement files in the profile. Set `chmod 700` on the
+directory and remove any extended ACL on macOS. Codex checks the parent
+and sibling directories for trust changes. Use a workspace parent with
+at most 128 entries and 31 sibling directories. Codex deletes project
+tables that contain only trust on revoke. Move comments attached to such
+a table before previewing revoke so Codex preserves them. On Windows, Claude
 trust maintenance refuses apply before staging until its replacement
 failure behavior is qualified.
 [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
@@ -368,9 +375,9 @@ aliases, ambiguous keys, redirected subfolders and linked checkouts. A
 scope error can provide an effective root for display and a new request.
 A main checkout with any registered linked checkout cannot receive a
 grant. Trust can cover descendants. A linked checkout created after a
-main-checkout grant inherited Codex trust in offline native probes.
-Claude's linked-checkout behavior is pending live qualification. Show
-the reported `future_linked_checkouts` effect when confirming a grant.
+main-checkout grant can inherit trust. Codex and Claude report
+`future_linked_checkouts="may_inherit"` in the grant preview for a main
+checkout. Show this effect when confirming a grant.
 
 The host must exclude all writers to the profile and its aliases before
 each call, including native, IDE, background, SDK and manual writers. Hold

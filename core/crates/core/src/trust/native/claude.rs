@@ -207,7 +207,9 @@ impl Adapter for Claude<'_> {
         Ok(Edit {
             state,
             semantic: json!(encoded),
-            future_linked_checkouts: None,
+            future_linked_checkouts: (action == Action::Grant
+                && paths.workspace.join(".git").is_dir())
+            .then_some("may_inherit"),
         })
     }
 

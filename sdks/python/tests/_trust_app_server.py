@@ -39,6 +39,10 @@ def main():
         if method == "initialized":
             continue
         if method == "initialize":
+            notice = "remoteControl/status/changed"
+            if mode == "startup-notice" or (mode == "readback-notice" and after_write):
+                print(json.dumps({"method": notice, "params": {"status": "disabled"},
+                                  "emittedAtMs": 1}), flush=True)
             result = {
                 "codexHome": str(profile), "userAgent": "fixture",
                 "platformFamily": "windows" if os.name == "nt" else "unix",
@@ -63,6 +67,11 @@ def main():
                     f"projects.{key}.trust_level": metadata
                     for key, project in projects.items() if "trust_level" in project
                 }
+                if mode == "config-warning":
+                    print(json.dumps({"method": "configWarning",
+                                      "params": {"summary": "Legacy setting"}}), flush=True)
+                if mode == "normalized":
+                    user = {key: value for key, value in user.items() if key != "notify"}
                 layers = [{**metadata, "config": user}]
                 if mode == "managed":
                     layers.append({
@@ -103,6 +112,7 @@ def main():
                 elif tail:
                     assert params["value"] is None
                     project.pop("trust_level")
+                    assert project, "Removing the last project field must delete its table"
                 else:
                     assert params["value"] is None
                     del user["projects"][key]
@@ -123,6 +133,8 @@ def main():
                 result = {"status": "ok", "version": "new-version", "filePath": str(store)}
         print(json.dumps({"id": frame["id"], "result": result}), flush=True)
     record("exit")
+    if mode == "readback-nonzero" and after_write:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
