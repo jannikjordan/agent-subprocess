@@ -655,15 +655,6 @@ fn trust_uses_the_stable_version_floor_independently_of_activation() {
             "2.2.0 (Claude Code)",
         ),
     ] {
-        for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
-            let active = ACTIVATED.contains(&(provider, platform));
-            assert_eq!(
-                qualify(provider, active, Some(newer.as_bytes()))
-                    .unwrap_err()
-                    .1,
-                UNQUALIFIED.1
-            );
-        }
         for banner in [minimum, newer] {
             assert!(qualify(provider, true, Some(banner.as_bytes())).is_ok());
         }
@@ -674,6 +665,25 @@ fn trust_uses_the_stable_version_floor_independently_of_activation() {
                     .1,
                 UNQUALIFIED.1
             );
+        }
+    }
+}
+
+#[test]
+fn trust_activates_the_live_verified_provider_platform_pairs() {
+    for provider in [Provider::Codex, Provider::Claude] {
+        let banner: &[u8] = match provider {
+            Provider::Codex => b"codex-cli 0.179.0",
+            Provider::Claude => b"2.1.352 (Claude Code)",
+        };
+        for platform in [Platform::Linux, Platform::Darwin, Platform::Win32] {
+            let active = ACTIVATED.contains(&(provider, platform));
+            let result = qualify(provider, active, Some(banner));
+            if provider == Provider::Claude && platform == Platform::Win32 {
+                assert_eq!(result.unwrap_err().1, UNQUALIFIED.1);
+            } else {
+                assert!(result.is_ok(), "{provider:?} on {platform:?}");
+            }
         }
     }
 }

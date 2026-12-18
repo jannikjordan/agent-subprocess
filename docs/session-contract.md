@@ -729,8 +729,9 @@ preview with `dry_run=True`. Applying the change requires explicit
 
 A `WorkspaceTrustResult` reports the mutation state and helper state
 separately. On failure, `WorkspaceTrustError.result` carries those states.
-Provider activation is pending, so these calls currently refuse native
-trust changes.
+The core enables native trust operations for Codex on Linux, macOS and
+Windows, and for Claude Code on Linux and macOS. Claude Code on Windows
+returns `workspace_trust_unqualified`.
 
 ## Provider inventory
 
