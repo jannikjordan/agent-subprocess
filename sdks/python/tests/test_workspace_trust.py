@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import unittest
+from itertools import count
 from pathlib import Path
 from unittest.mock import patch
 
@@ -73,12 +74,15 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
+        self.fake_core_ids = count()
 
     def fixture(self, *steps):
-        self.binary = self.root / fake_core().name
-        install_sidecar(fake_core(), self.binary, {"stdin": "on_demand", "steps": steps}, "observed.jsonl")
+        fake = fake_core()
+        # Windows can still hold the previous executable after the transport has drained.
+        binary = self.root / f"{fake.stem}-{next(self.fake_core_ids)}{fake.suffix}"
+        install_sidecar(fake, binary, {"stdin": "on_demand", "steps": steps}, "observed.jsonl")
         client = Client()
-        client._core = self.binary
+        client._core = binary
         return client
 
     async def test_real_core_refuses_disabled_cell_and_missing_executable(self):

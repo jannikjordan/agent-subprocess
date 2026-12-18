@@ -316,6 +316,8 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         let base = dir.path();
         let f = Fixture::new(base);
         let git = ordinary_checkout(&f.workspace);
+        let registry = git.join("worktrees");
+        let admin = registry.join("another");
         let head = git.join("HEAD");
         let store = f.profile.join("config");
         let external = base.join("external");
@@ -349,31 +351,50 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         let apply = confirm(request.clone(), &reopen(base).framed(&request).await);
         let mut f = reopen(base);
+        let registration = admin.clone();
         f.adapter.before_commit = Some(Box::new(move || {
-            fs::create_dir_all(git.join("worktrees/another")).unwrap()
+            fs::create_dir_all(registration).unwrap();
         }));
         reason(f.framed(&apply).await, DRIFT.1);
         reason(reopen(base).framed(&request).await, SCOPE.1);
-        let sub = base.join("workspace/sub");
+        // The trust request requires native separators even when the filesystem accepts both.
+        let sub = base.join("workspace").join("sub");
         fs::create_dir(&sub).unwrap();
         let mut child = request.clone();
         let linked = base.join("linked");
         fs::create_dir(&linked).unwrap();
-        let admin = base.join("workspace/.git/worktrees/another");
-        fs::write(
-            linked.join(".git"),
-            format!("gitdir: {}\n", admin.display()),
-        )
-        .unwrap();
+        let marker = linked.join(".git");
         fs::write(admin.join("commondir"), "../..\n").unwrap();
-        fs::write(admin.join("gitdir"), linked.join(".git").to_str().unwrap()).unwrap();
         child["folder"] = json!(linked);
-        assert_eq!(
-            reopen(base).framed(&child).await["error"]["effective_root"],
-            request["folder"]
-        );
+        let separators = [
+            std::path::MAIN_SEPARATOR,
+            #[cfg(windows)]
+            '/', // Git for Windows uses forward slashes in both pointer files.
+        ];
+        for separator in separators {
+            let separator_text = separator.to_string();
+            let git_path = |path: &Path| {
+                path.to_str()
+                    .unwrap()
+                    .replace(std::path::MAIN_SEPARATOR, &separator_text)
+            };
+            fs::write(&marker, format!("gitdir: {}\n", git_path(&admin))).unwrap();
+            fs::write(admin.join("gitdir"), format!("{}\n", git_path(&marker))).unwrap();
+            let result = reopen(base).framed(&child).await;
+            assert_eq!(result["error"]["reason"], SCOPE.1, "{separator:?} {result}");
+            assert_eq!(
+                result["error"]["effective_root"], request["folder"],
+                "{separator:?}"
+            );
+        }
+        #[cfg(windows)]
+        {
+            child["folder"] = json!(linked.to_str().unwrap().replace('\\', "/"));
+            reason(reopen(base).framed(&child).await, UNSAFE.1);
+        }
         child["folder"] = json!(sub);
         let result = reopen(base).framed(child).await;
+        assert_eq!(result["error"]["reason"], SCOPE.1, "{result}");
         assert_eq!(result["error"]["effective_root"], request["folder"]);
         let mut aliased = reopen(base);
         let alias = base.join("profile-alias");
@@ -385,7 +406,7 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         reason(aliased.framed(&request).await, UNSAFE.1);
         #[cfg(windows)]
         fs::remove_dir(&alias).unwrap();
-        fs::remove_dir_all(base.join("workspace/.git/worktrees")).unwrap();
+        fs::remove_dir_all(registry).unwrap();
         for managed in [None, Some("unknown"), Some("conflict")] {
             let mut f = reopen(base);
             f.adapter.managed = managed;
