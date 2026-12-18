@@ -388,11 +388,10 @@ a macOS store with BSD file flags. On Linux, preview compares the store's
 SELinux label with an empty staging file's label and removes the probe.
 Apply checks the actual replacement's label before writing trust data.
 On Windows, the staging file keeps the owner Windows assigns at creation.
-The adapter copies the store's DACL if Windows accepts it and otherwise
-uses the DACL Windows assigns to a new file in the profile. The adapter
-flushes the file, checks the destination again, and uses a same-directory
-write-through rename. The host must exclude other writers through the rename
-and readback. Preview refuses encrypted stores and stores with alternate data
+Apply requires the staging file to match the store's DACL before it writes
+trust data. The adapter flushes the file, checks the destination again, and
+uses a same-directory write-through rename. The host must exclude other writers
+through the rename and readback. Preview refuses encrypted stores and stores with alternate data
 streams or explicit integrity labels. Apply also refuses read-only stores and
 files held open in a way that blocks replacement. Windows activation requires
 live qualification.

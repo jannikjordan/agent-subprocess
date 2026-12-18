@@ -26,9 +26,9 @@ use windows_sys::Win32::{
         CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_NORMAL,
         FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FindClose,
-        FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, GetFinalPathNameByHandleW,
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL,
-        SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
+        FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, SetFileInformationByHandle,
+        WIN32_FIND_STREAM_DATA,
     },
 };
 
@@ -36,6 +36,12 @@ const ACCESS: Problem = Problem(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
     Cow::Borrowed("Could not read the Claude trust store's Windows access settings."),
+    None,
+);
+const DACL_MISMATCH: Problem = Problem(
+    UNQUALIFIED.0,
+    UNQUALIFIED.1,
+    Cow::Borrowed("Could not reproduce the Claude trust store's Windows DACL on the replacement."),
     None,
 );
 const READ_ONLY: Problem = Problem(
@@ -214,7 +220,6 @@ struct Staged {
     path: PathBuf,
     file: File,
     owned: bool,
-    name: Vec<u16>,
 }
 
 impl Staged {
@@ -246,23 +251,15 @@ impl Staged {
         }
         // SAFETY: CreateFileW returned a new owned handle.
         let file = unsafe { File::from_raw_handle(handle) };
-        let mut staged = Self {
+        Ok(Self {
             path,
             file,
             owned: true,
-            name: wide[..wide.len() - 1].to_vec(),
-        };
-        // Record the spelling returned by the filesystem for later cleanup by handle.
-        staged.name = handle_name(&staged.file)?;
-        Ok(staged)
+        })
     }
 
     fn remove(&mut self) -> Result<()> {
         if self.owned {
-            if handle_name(&self.file)? != self.name {
-                self.owned = false;
-                return Ok(());
-            }
             let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
             // SAFETY: the live handle names our file even if its pathname was swapped.
             if unsafe {
@@ -288,24 +285,6 @@ impl Drop for Staged {
     }
 }
 
-fn handle_name(file: &File) -> Result<Vec<u16>> {
-    let mut name = vec![0; 32_768];
-    // SAFETY: the live file handle and writable UTF-16 buffer have the stated capacity.
-    let length = unsafe {
-        GetFinalPathNameByHandleW(
-            file.as_raw_handle(),
-            name.as_mut_ptr(),
-            name.len() as u32,
-            0,
-        )
-    } as usize;
-    if length == 0 || length >= name.len() {
-        return Err(STAGE_CLEANUP);
-    }
-    name.truncate(length);
-    Ok(name)
-}
-
 fn open_entry(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -329,7 +308,7 @@ pub(in crate::trust) fn commit(
     bytes: &[u8],
     begin: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
 ) -> Result<Replacement> {
-    replace(paths, begin, |file| {
+    replace(paths, begin, Staged::new, |file| {
         file.write_all(bytes)?;
         file.sync_all()
     })
@@ -338,6 +317,7 @@ pub(in crate::trust) fn commit(
 fn replace(
     paths: &Paths,
     begin: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    create: impl Fn(&Path, Option<&platform::SecurityDescriptor>) -> Result<Staged>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<Replacement> {
     let _parent = paths.open_parent()?;
@@ -370,22 +350,22 @@ fn replace(
 
     let original_access = access(&source, SECURITY)?;
     let original_dacl = access(&source, DACL_SECURITY_INFORMATION)?;
-    let mut staged = Staged::new(&paths.profile, None)?;
+    let mut staged = create(&paths.profile, None)?;
     if access(&staged.file, DACL_SECURITY_INFORMATION)? != original_dacl {
+        // Remove the empty inherited file before attempting a file with the original DACL.
+        staged.remove()?;
+        drop(staged);
         let sddl = String::from_utf16(original_dacl.strip_suffix(&[0]).unwrap_or(&original_dacl))
-            .map_err(|_| ACCESS)?;
-        if let Ok(descriptor) = platform::SecurityDescriptor::new(&sddl)
-            && let Ok(mut candidate) = Staged::new(&paths.profile, Some(&descriptor))
+            .map_err(|_| DACL_MISMATCH)?;
+        let descriptor = platform::SecurityDescriptor::new(&sddl).map_err(|_| DACL_MISMATCH)?;
+        staged = create(&paths.profile, Some(&descriptor)).map_err(|_| DACL_MISMATCH)?;
+        if !access(&staged.file, DACL_SECURITY_INFORMATION).is_ok_and(|dacl| dacl == original_dacl)
+            || open(&staged.path).is_err()
         {
-            if access(&candidate.file, DACL_SECURITY_INFORMATION)
-                .is_ok_and(|dacl| dacl == original_dacl)
-                && open(&candidate.path).is_ok()
-            {
-                staged.remove()?;
-                staged = candidate;
-            } else {
-                candidate.remove()?;
-            }
+            staged
+                .remove()
+                .map_err(|cleanup| with_cleanup(DACL_MISMATCH, cleanup))?;
+            return Err(DACL_MISMATCH);
         }
     }
     let staged_access = access(&staged.file, SECURITY)?;
@@ -430,13 +410,15 @@ fn replace(
         })
     })();
     match (outcome, staged.remove()) {
-        (Err(mut problem), Err(cleanup)) => {
-            problem.2 = Cow::Owned(format!("{} {}", problem.2, cleanup.2));
-            Err(problem)
-        }
+        (Err(problem), Err(cleanup)) => Err(with_cleanup(problem, cleanup)),
         (outcome, Ok(())) => outcome,
         (Ok(_), Err(cleanup)) => Err(cleanup),
     }
+}
+
+fn with_cleanup(mut problem: Problem, cleanup: Problem) -> Problem {
+    problem.2 = Cow::Owned(format!("{} {}", problem.2, cleanup.2));
+    problem
 }
 
 #[cfg(test)]
@@ -486,6 +468,7 @@ mod tests {
         let error = replace(
             &paths,
             |_| panic!("staging failure reached the mutation fence"),
+            Staged::new,
             |file| {
                 file.write_all(UPDATED)?;
                 Err(io::Error::other("simulated flush error"))
@@ -547,12 +530,10 @@ mod tests {
         assert_eq!(error.1, DRIFT.1);
         assert_eq!(fs::read(&paths.store).unwrap(), ORIGINAL);
         assert_eq!(fs::read(substitute.unwrap()).unwrap(), b"foreign");
-        assert_eq!(fs::read(moved).unwrap(), UPDATED);
+        assert!(!moved.exists());
     }
 
-    #[test]
-    fn windows_replacement_preserves_explicit_protected_dacl() {
-        let (_dir, paths) = fixture();
+    fn protected_store(paths: &Paths) {
         let acl = platform::SecurityDescriptor::new("D:P(A;;FA;;;OW)(A;;FR;;;SY)").unwrap();
         let path = platform::wide_path(&paths.store);
         fs::remove_file(&paths.store).unwrap();
@@ -573,11 +554,43 @@ mod tests {
         let mut file = unsafe { File::from_raw_handle(handle) };
         file.write_all(ORIGINAL).unwrap();
         drop(file);
+    }
+
+    #[test]
+    fn windows_replacement_preserves_explicit_protected_dacl() {
+        let (_dir, paths) = fixture();
+        protected_store(&paths);
         let before = access(&open(&paths.store).unwrap(), SECURITY).unwrap();
         commit(&paths, UPDATED, |check| check()).unwrap();
         assert_store(&paths, UPDATED);
         let after = access(&open(&paths.store).unwrap(), SECURITY).unwrap();
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn windows_unreproducible_protected_dacl_refuses_before_writing() {
+        let (_dir, paths) = fixture();
+        protected_store(&paths);
+        let before = paths.read_store().unwrap();
+        let original_access = store_access(&paths).unwrap();
+        let copy_attempted = std::cell::Cell::new(false);
+        let error = replace(
+            &paths,
+            |_| panic!("a mismatched DACL reached the mutation fence"),
+            |profile, descriptor| {
+                copy_attempted.set(copy_attempted.get() || descriptor.is_some());
+                // Simulate Windows accepting creation but returning its default inherited ACL.
+                Staged::new(profile, None)
+            },
+            |_| panic!("trust data reached a file with a mismatched DACL"),
+        )
+        .unwrap_err();
+        assert!(copy_attempted.get());
+        assert_eq!(error.1, DACL_MISMATCH.1);
+        assert_eq!(error.2, DACL_MISMATCH.2);
+        assert!(paths.read_store().unwrap() == before);
+        assert_eq!(store_access(&paths).unwrap(), original_access);
+        assert_store(&paths, ORIGINAL);
     }
 
     #[test]
@@ -610,13 +623,16 @@ mod tests {
     }
 
     #[test]
-    fn windows_cleanup_uses_handle_when_staging_cannot_be_reopened() {
+    fn windows_empty_stage_cleanup_needs_no_path_lookup() {
         let (_dir, paths) = fixture();
-        let descriptor =
-            platform::SecurityDescriptor::new("D:P(D;;0x80;;;OW)(A;;FA;;;OW)").unwrap();
-        let mut staged = Staged::new(&paths.profile, Some(&descriptor)).unwrap();
-        assert!(open_entry(&staged.path).is_err());
-        staged.file.write_all(UPDATED).unwrap();
+        let mut staged = Staged::new(&paths.profile, None).unwrap();
+        let moved = paths.profile.join("moved");
+        assert_eq!(staged.file.metadata().unwrap().len(), 0);
+        fs::rename(&staged.path, &moved).unwrap();
+        assert_eq!(
+            open_entry(&staged.path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         staged.remove().unwrap();
         drop(staged);
         assert_store(&paths, ORIGINAL);
