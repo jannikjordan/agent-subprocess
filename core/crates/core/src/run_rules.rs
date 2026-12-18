@@ -128,6 +128,12 @@ pub(crate) fn native_tool_failure(
         )
     } else if resume {
         ("resume", table::NATIVE_RESUME, table::NATIVE_RESUME_REMEDY)
+    } else if provider == "codex" && tool == "web_search" && retention == "ephemeral" {
+        (
+            "unverified",
+            table::NATIVE_CODEX_SEARCH_UNAVAILABLE,
+            table::NATIVE_REMEDY,
+        )
     } else if providers.is_empty() {
         ("deferred", table::NATIVE_DEFERRED, table::NATIVE_REMEDY)
     } else if !providers.contains(&provider) {

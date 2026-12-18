@@ -339,7 +339,8 @@ else:
 
 Pass a candidate list to `feature_status(native_tools=[...], operation="run")`
 to check it against the rest of the selection. Treat `live_verified=False`
-as a provisional route. See the [provider tool table](providers.md#native-tools)
+as a provisional route. Restricted Codex runs refuse `web_search` before launch.
+See the [provider tool table](providers.md#native-tools)
 for tool reach and runtime limits.
 
 ## Maintain native workspace trust
