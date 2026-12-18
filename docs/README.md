@@ -24,6 +24,7 @@ your Python SDK and core setup before signing in to a provider.
 | Pin a revision, report a bug or prepare a release | [Versions and issues](versioning.md) |
 | Embed Claude Code or Codex as an interactive chat | [Embedding guide](integration.md#embed-an-interactive-chat) and [offline console example](../examples/python/assistant_sidebar/README.md) |
 | Choose permission modes, persistent chat or ephemeral chat | [Interactive session contract](session-contract.md#interactive-sessions) |
+| Inspect, grant or revoke native trust | [Workspace trust](integration.md#maintain-native-workspace-trust) |
 | Read the design of the Rust core and the roadmap for more SDKs | [Architecture plan](architecture.md) |
 | Read the core wire protocol or add a conformance case | [Core protocol](protocol.md) |
 | Write or extend an SDK conformance runner | [SDK runner contract](sdk-conformance.md) |

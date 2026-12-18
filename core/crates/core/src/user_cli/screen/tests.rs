@@ -859,3 +859,20 @@ fn macscreen_model_specific_caps_and_exemptions() {
         .is_err()
     );
 }
+
+#[test]
+fn git_config_distinguishes_comment_backslashes_from_continuation() {
+    for comment in ["# comment", "; comment"] {
+        let config = format!("[core] {comment}\\\n bare = \"false\" {comment}\\\n");
+        assert!(super::ordinary_git_config(config.as_bytes()));
+    }
+    assert!(super::ordinary_git_config(
+        b"[remote \"a#b;c\"]\n url = \"https://example.test/a#b;c\" # comment\\\n"
+    ));
+    assert!(!super::ordinary_git_config(
+        b"[core]\n bare = false\\\n[include]\n path = other\n"
+    ));
+    assert!(!super::ordinary_git_config(
+        b"[core]\n bare = \"false#still quoted\\\n[include]\n path = other\n"
+    ));
+}

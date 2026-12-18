@@ -235,7 +235,7 @@ impl Writer {
         )
     }
 
-    pub(super) async fn finish(self) -> io::Result<()> {
+    pub(crate) async fn finish(self) -> io::Result<()> {
         self.wire.finish().await
     }
 }
@@ -303,7 +303,7 @@ pub(crate) async fn receive<R: AsyncBufRead + Unpin>(
     }
 }
 
-pub(super) async fn receive_raw<R: AsyncBufRead + Unpin>(
+pub(crate) async fn receive_raw<R: AsyncBufRead + Unpin>(
     reader: &mut Reader<R>,
     writer: &mut Writer,
 ) -> Result<Option<Message>, ExchangeError> {
