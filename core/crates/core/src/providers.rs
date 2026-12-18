@@ -947,7 +947,13 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
                 &CLAUDE_PARTIAL,
                 &[
                     ("index", Shape::Leaf),
-                    ("message", Shape::Object(&[("id", Shape::Identity)])),
+                    (
+                        "message",
+                        Shape::Object(&[
+                            ("id", Shape::Identity),
+                            ("content", Shape::Array(&CLAUDE_BLOCK)),
+                        ]),
+                    ),
                     ("content_block", REPORT_CLAUDE_BLOCK),
                 ],
             ),
@@ -2279,7 +2285,7 @@ impl Decoder {
             text,
             Projection {
                 shape,
-                strict: true,
+                strict: self.native_web_search,
             },
         ) else {
             return Err(invalid_record());
@@ -2640,7 +2646,11 @@ impl Decoder {
             self.claude_initialized && event.get("parent_tool_use_id").is_none_or(Value::is_null);
         if kind == "stream_event" {
             let Some(stream) = event.get("event").and_then(Value::as_object) else {
-                return Err(invalid_record());
+                return if self.native_web_search {
+                    Err(invalid_record())
+                } else {
+                    Ok(None)
+                };
             };
             let stream_type = stream.get("type").and_then(Value::as_str);
             if stream_type == Some("message_start") {

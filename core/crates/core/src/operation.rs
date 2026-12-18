@@ -3815,6 +3815,27 @@ mod report_tests {
         assert_eq!(seen.reports, vec![milestone("café")]);
     }
 
+    #[tokio::test]
+    async fn claude_reports_refuse_forbidden_blocks_in_a_streamed_message_start() {
+        let bytes = WIRE_REPORTS
+            .scope(
+                report_spec(SPEC),
+                wire(Provider::Claude, None, vec![
+                    emit(init()),
+                    emit(stream(json!({
+                        "type": "message_start",
+                        "message": {"id": "m", "content": [{"type": "tool_use", "name": "Bash"}]}
+                    }))),
+                    emit(result("Queued success.")),
+                ]),
+            )
+            .await;
+        let result = terminal(&bytes);
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["error"]["code"], "permission_denied");
+        assert!(result["text"].is_null());
+    }
+
     #[test]
     fn claude_unresolved_singletons_and_duplicate_ids_preserve_prose() {
         let mut decoder = decoder(Provider::Claude);
