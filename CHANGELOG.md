@@ -15,6 +15,12 @@
   window. Provider activation is pending.
   [Workspace trust](docs/session-contract.md#workspace-trust-operations)
 
+### Documentation
+
+- Record verified Linux and Windows interactive routes and native CLI
+  handoff limits. Clarify `workspace_read` refusals, GitHub release
+  installation, and inherited settings for configured runs and chat.
+
 ## 0.8.0
 
 Released 2026-12-17.
