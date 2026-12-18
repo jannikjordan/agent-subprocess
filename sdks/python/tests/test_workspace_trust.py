@@ -15,7 +15,7 @@ from _binaries import fake_core, needs_debug_core, real_core
 from _process_fixture import ProcessHandle, eventually, lock_byte, unlock_byte
 from _repository import REPOSITORY
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, wait_for_path, workspace_directory
-from agent_subprocess import Client, WorkspaceTrustError, _core, _trust
+from agent_subprocess import Client, WorkspaceTrustError, _core
 from agent_subprocess._trust import TrustOperation
 from agent_subprocess._wire import WireError
 
@@ -49,14 +49,13 @@ with open(sys.argv[1], "r+b") as lease:
 
 
 class TrustFixtureTest(unittest.TestCase):
-    def test_staging_attempts_are_optional_to_protocol_one_readers(self):
-        attempts = ["Inherited: " + "DACL comparison failed. " * 7] * 3
+    def test_trust_error_message_limit(self):
         message = "Could not verify access to the replacement."
         envelope = {"type": "finished", "workspace_trust": {
             "operation_id": "fixed", "provider": "claude",
             "outcome": "error", "mutation_state": "not_started", "helper_state": "stopped",
             "error": {"code": "unsupported_setting", "reason": "workspace_trust_unqualified",
-                      "message": message, "staging_attempts": attempts},
+                      "message": message},
         }}
 
         def decode():
@@ -65,11 +64,7 @@ class TrustFixtureTest(unittest.TestCase):
             operation.accept(json.dumps(HELLO).encode())
             return operation.accept(json.dumps(envelope).encode()).result
 
-        self.assertEqual(decode().staging_attempts, tuple(attempts))
-        old_fields = {key: value for key, value in _trust._ERROR.items() if key != "staging_attempts"}
-        with patch.dict(_trust._ERROR, old_fields, clear=True):
-            self.assertEqual(decode().message, message)
-            self.assertEqual(decode().staging_attempts, ())
+        self.assertEqual(decode().message, message)
         envelope["workspace_trust"]["error"]["message"] = "x" * 257
         with self.assertRaises(WireError):
             decode()
@@ -567,30 +562,24 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
 
     @needs_debug_core
     @unittest.skipUnless(sys.platform == "win32", "Windows read-only store")
-    async def test_claude_readonly_store_refuses_preview_and_apply_before_mutation(self):
+    async def test_claude_readonly_store_previews_and_refuses_apply_without_mutation(self):
         client, workspace, store, _ = self.native("claude")
         original = b"{}"
         store.write_bytes(original)
         options = {"maintenance_window": True}
-        try:
-            preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
-        except WorkspaceTrustError as error:
-            self.fail(f"Preview failed ({error.result.reason}): {error.result.message}")
-        self.assertIn("write, flush and rename", preview.report.preview_note)
-        self.assertIn("Disk space", preview.report.preview_note)
         store.chmod(0o444)
         try:
-            with self.assertRaises(WorkspaceTrustError) as refused_preview:
-                await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+            preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+            self.assertEqual(preview.report.disposition, "previewed")
+            self.assertIn("temporary file beside the store", preview.report.preview_note)
+            self.assertEqual(list(store.parent.glob("*.tmp")), [])
             with self.assertRaises(WorkspaceTrustError) as failed:
                 await client.grant_workspace_trust("claude", workspace, consent=True,
                                                    preview_token=preview.report.preview_token, **options)
             result = failed.exception.result
-            self.assertEqual(refused_preview.exception.result.message, result.message)
-            self.assertEqual(refused_preview.exception.result.mutation_state, "not_started")
             self.assertEqual(result.reason, "workspace_trust_unqualified", result.message)
             self.assertIn("read-only", result.message)
-            self.assertEqual(result.mutation_state, "not_started", result.message)
+            self.assertIn(result.mutation_state, ("not_started", "verified_unchanged"), result.message)
             self.assertEqual(store.read_bytes(), original)
             self.assertEqual(list(store.parent.glob("*.tmp")), [])
         finally:

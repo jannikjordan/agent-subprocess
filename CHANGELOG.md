@@ -27,19 +27,18 @@
 
 ### Fixed
 
+- Write Claude's Windows trust store the way Claude Code does. The core
+  creates a temporary file beside the store with Windows-assigned
+  permissions and renames it over the original. Windows activation awaits
+  live qualification.
 - Claude workspace trust on Windows accepts the default temporary directory
-  under the user's home and checks replacement access during preview. A
-  filtered token can stage a replacement when the DACL preserves explicit
-  ACEs and grants no additional access. Preview reports which I/O can
-  still fail during apply. Windows activation awaits live qualification.
+  under the user's home.
 
 - Codex sign-out succeeds for an already signed-out profile and retries
   status verification briefly after a successful logout reply (#217).
 
 - Name the provider profile in trust path refusals, drop group permissions
-  when a Unix trust lock cannot take the profile's group, and accept a
-  Windows Claude trust store replacement with an inherited DACL that
-  grants no additional access (part of #228).
+  when a Unix trust lock cannot take the profile's group (part of #228).
 - Use Claude's forward-slash project keys on Windows and clean up exact
   legacy backslash keys on revoke. Keep unrelated bytes in Claude's trust store
   (part of #228).
@@ -47,10 +46,6 @@
 - Let Claude Code resolve Anthropic profiles for configured runs without
   reading selector files in the core. Restricted Claude runs use a private,
   empty directory for automatic profile discovery.
-
-- Implement guarded Claude workspace trust replacement on Windows with
-  ACL-aware staging and replacement verification. Windows activation awaits
-  live qualification.
 
 - Codex workspace trust tolerates advisory App Server notifications and
   verifies unrelated settings against the on-disk config. Revoke removes

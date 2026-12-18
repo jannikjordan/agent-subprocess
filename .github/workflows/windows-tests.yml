@@ -46,14 +46,10 @@ jobs:
       - name: Claude trust replacement tests
         if: matrix.python == '3.11'
         working-directory: core
-        env:
-          AGENT_SUBPROCESS_REQUIRE_FILTERED_TOKEN_TEST: '1'
         run: |
           cargo test --locked -p agent-subprocess-core --lib trust::native::claude::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p agent-subprocess-core --lib trust::native::claude::replace::tests
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p agent-subprocess-core --lib trust::native::claude::replace::dacl::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p agent-subprocess-core --lib trust::tests::scope_denies_subfolders_registrations_managed_and_last_boundary_drift
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

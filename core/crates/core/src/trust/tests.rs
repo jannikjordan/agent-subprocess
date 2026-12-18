@@ -876,20 +876,17 @@ async fn shared_trust_frames_match_schema_and_keep_refused_store_intact() {
 }
 
 #[test]
-fn staging_attempts_preserve_the_protocol_one_error_message_limit() {
-    let attempts = vec!["Inherited: access refused.".to_owned(); 3];
+fn trust_error_preserves_the_protocol_one_message_limit() {
     let mut problem = UNQUALIFIED;
     problem.2 = Cow::Owned("é".repeat(300));
-    problem.4 = Some(attempts.clone());
     let result = Progress::new().finish(
         RunIdentity {
-            run_id: "staging-test".into(),
+            run_id: "message-limit".into(),
             provider: Provider::Claude,
         },
         Err(problem),
     );
     assert_eq!(result["error"]["message"], "é".repeat(256));
-    assert_eq!(result["error"]["staging_attempts"], json!(attempts));
     let registry = fake_cli::schemas::registry().unwrap();
     let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
     assert!(validator.is_valid(&json!({"type": "finished", "workspace_trust": result})));
@@ -1045,7 +1042,6 @@ async fn windows_reader_after_probe_refuses_rename_and_cleans_stage() {
     let mut f = reopen(base);
     let paths = Paths::new(&f.workspace, &f.home, f.profile.clone(), "config").unwrap();
     let before = paths.read_store().unwrap();
-    let access = native::claude::replace::store_access(&paths).unwrap();
     let reader = Rc::new(RefCell::new(None));
     let held = reader.clone();
     let store = paths.store.clone();
@@ -1064,10 +1060,6 @@ async fn windows_reader_after_probe_refuses_rename_and_cleans_stage() {
     assert_eq!(result["outcome"], "error", "{result}");
     assert_eq!(result["mutation_state"], "verified_unchanged", "{result}");
     assert!(paths.read_store().unwrap() == before);
-    assert_eq!(
-        native::claude::replace::store_access(&paths).unwrap(),
-        access
-    );
     assert!(fs::read_dir(&paths.profile).unwrap().all(|entry| {
         entry
             .unwrap()

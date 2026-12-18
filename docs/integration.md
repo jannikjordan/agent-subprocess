@@ -397,32 +397,26 @@ across accounts, have an administrator set the lock's group and permissions
 while trust operations are stopped.
 Include every principal or process that can write or replace the profile
 or its files in the maintenance window. Use a profile you can keep stable
-for the whole operation. On Unix, Claude's atomic replacement copies the
-store's mode and ACL. If the OS prevents retaining ownership, the
+for the whole operation. On Unix, the Claude adapter's atomic replacement
+copies the store's mode and ACL. If the OS prevents retaining ownership, the
 replacement keeps the owner and group assigned at creation. Preview refuses
 a macOS store with BSD file flags. On Linux, preview compares the store's
 SELinux label with an empty staging file's label and removes the probe.
 Apply checks the actual replacement's label before writing trust data.
-On Windows, the adapter verifies that the replacement preserves or narrows
-store access before writing trust data. It preserves explicit ACEs and
-the DACL inheritance protection.
-If a filtered token cannot retain the store owner, the replacement can
-keep the owner assigned by Windows with an OWNER RIGHTS deny entry. This
-suppresses implicit owner rights. The other ACEs must still pass the
-access comparison, which accounts for deny entries and their order.
-[Windows access checks](https://learn.microsoft.com/en-us/windows/win32/secauthz/how-dacls-control-access-to-an-object)
-[Windows owner rights](https://learn.microsoft.com/en-us/windows/security/identity-protection/access-control/security-identifiers)
+On Windows, the adapter writes the trust store the way Claude Code does.
+It stages a file beside the store and renames it over the original. Windows
+assigns the replacement's owner and permissions when the file is created.
+[Claude Code 2.1.352 Windows package](https://registry.npmjs.org/@anthropic-ai%2fclaude-code-win32-x64/2.1.352)
 
 The adapter flushes the file, checks the destination again, and uses a
 same-directory write-through rename. The host must exclude other writers
-through the rename and readback. Preview refuses encrypted stores and
-stores with alternate data streams or explicit integrity labels. Preview
-also checks read-only attributes and delete sharing, verifies the DACL of
-an empty staging file and removes it. The preview report's `preview_note`
-explains that writing, flushing and renaming can still fail, including
-when the volume is full. Apply repeats the checks with its own replacement.
-If staging fails, `WorkspaceTrustError.result.staging_attempts` lists the
-candidate refusals in order. Windows activation requires live qualification.
+through the rename and readback. The adapter refuses alternate data streams
+because replacement would discard them. It refuses hard-linked stores
+because replacement would split the linked paths into different stores.
+Preview describes the planned write and apply checks actual I/O results.
+Cleanup uses the original staging handle and checks that it identifies a
+different file from the live store. Windows activation requires live
+qualification.
 
 The private directory for Claude's version check can be under the user's
 home, including the default Windows temporary directory. If the selected

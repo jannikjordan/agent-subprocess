@@ -370,7 +370,7 @@ impl Adapter for Claude<'_> {
         replace::qualify(paths)?;
         #[cfg(windows)]
         return Ok(Some(
-            "Apply still has to write, flush and rename the replacement. Disk space or other I/O failures can prevent the change.",
+            "Apply writes and flushes a temporary file beside the store, then renames it over the original.",
         ));
         #[cfg(unix)]
         Ok(None)

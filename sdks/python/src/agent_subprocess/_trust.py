@@ -52,7 +52,6 @@ class WorkspaceTrustResult:
     reason: str | None = None
     message: str | None = field(default=None, repr=False)
     effective_root: str | None = field(default=None, repr=False)
-    staging_attempts: tuple[str, ...] = field(default=(), repr=False)
 
 
 class WorkspaceTrustError(Exception):
@@ -107,10 +106,6 @@ _ERROR = {
     "reason": Field(_choice(tables.TRUST_REASONS), unique=True),
     "message": Field(_short_message, unique=True),
     "effective_root": Field(_display, required=False, unique=True),
-    "staging_attempts": Field(
-        lambda value: isinstance(value, list) and 1 <= len(value) <= 3 and all(map(_short_message, value)),
-        inner=(None,), required=False, unique=True,
-    ),
 }
 _RESULT = {
     "operation_id": Field(lambda value: isinstance(value, str), unique=True),
@@ -198,8 +193,6 @@ class TrustOperation:
                 report[key] = WorkspaceTrustState(**report[key])
             data["report"] = WorkspaceTrustReport(**report)
         elif error is not None and report is None:
-            if "staging_attempts" in error:
-                error["staging_attempts"] = tuple(error["staging_attempts"])
             data.update(error)
         else:
             raise _bad_frame("Invalid workspace trust error.")
