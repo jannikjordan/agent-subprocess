@@ -50,25 +50,83 @@ impl Namespace {
     }
 
     pub(crate) fn open_file(&self, path: &Path) -> io::Result<File> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
+        let file = Self::lock_options().create(true).mode(0o600).open(path)?;
+        Self::verify_lock(&file)?;
         let info = file.metadata()?;
-        if !info.is_file()
-            || info.uid() != self.0
-            || info.mode() & 0o777 != 0o600
-            || info.len() != 0
-        {
+        if info.uid() != self.0 || info.mode() & 0o777 != 0o600 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         #[cfg(target_os = "macos")]
         darwin_acl::check_file(&file)?;
         Ok(file)
+    }
+
+    /// Open a trust lock without imposing the session-claim ownership policy.
+    pub(crate) fn open_workspace_lock(&self, path: &Path) -> io::Result<File> {
+        use std::os::fd::AsRawFd;
+
+        let profile = fs::symlink_metadata(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let file = match Self::lock_options().create_new(true).mode(0o600).open(path) {
+            Ok(file) => {
+                Self::initialize_workspace_lock(
+                    &file,
+                    profile.mode(),
+                    profile.gid(),
+                    |file, group| {
+                        // SAFETY: this is the newly created lock, and uid -1 leaves its owner alone.
+                        if unsafe { libc::fchown(file.as_raw_fd(), u32::MAX, group) } == 0 {
+                            Ok(())
+                        } else {
+                            Err(io::Error::last_os_error())
+                        }
+                    },
+                )?;
+                file
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Self::lock_options().open(path)?
+            }
+            Err(error) => return Err(error),
+        };
+        Self::verify_lock(&file)?;
+        Ok(file)
+    }
+
+    fn initialize_workspace_lock(
+        file: &File,
+        profile_mode: u32,
+        profile_group: u32,
+        set_group: impl FnOnce(&File, u32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = profile_mode & 0o666;
+        if (mode >> 3) & 0o6 != mode & 0o6
+            && file.metadata()?.gid() != profile_group
+            && let Err(error) = set_group(file, profile_group)
+            && error.kind() != io::ErrorKind::PermissionDenied
+        {
+            return Err(error);
+        }
+        // A named ACL can allow creation without granting chgrp. Apply the
+        // profile mode even then, so the creator does not strand a 0600 lock.
+        file.set_permissions(fs::Permissions::from_mode(mode))
+    }
+
+    fn lock_options() -> OpenOptions {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options
+    }
+
+    fn verify_lock(file: &File) -> io::Result<()> {
+        let info = file.metadata()?;
+        if !info.is_file() || info.len() != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
     }
 }
 
@@ -101,29 +159,15 @@ pub(crate) mod darwin_acl {
     pub(super) fn check_path(path: &Path) -> io::Result<()> {
         let path = CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: path is a NUL-terminated native path. The call does not follow its final link.
-        check(
-            unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) },
-            true,
-        )
+        check(unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) })
     }
 
     pub(crate) fn check_file(file: &File) -> io::Result<()> {
-        check_file_entries(file, true)
-    }
-
-    pub(crate) fn check_empty_file(file: &File) -> io::Result<()> {
-        check_file_entries(file, false)
-    }
-
-    fn check_file_entries(file: &File, allow_deny: bool) -> io::Result<()> {
         // SAFETY: file owns the descriptor for this call.
-        check(
-            unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) },
-            allow_deny,
-        )
+        check(unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) })
     }
 
-    fn check(acl: Acl, allow_deny: bool) -> io::Result<()> {
+    fn check(acl: Acl) -> io::Result<()> {
         if acl.is_null() {
             let error = io::Error::last_os_error();
             return if error.raw_os_error() == Some(libc::ENOENT) {
@@ -134,13 +178,13 @@ pub(crate) mod darwin_acl {
         }
         // SAFETY: the ACL was allocated by Darwin and stays live until acl_free.
         unsafe {
-            let result = check_entries(acl, allow_deny);
+            let result = check_entries(acl);
             acl_free(acl);
             result
         }
     }
 
-    unsafe fn check_entries(acl: Acl, allow_deny: bool) -> io::Result<()> {
+    unsafe fn check_entries(acl: Acl) -> io::Result<()> {
         // SAFETY: caller provides a live ACL. Check its validity before treating
         // Darwin's EINVAL from the iterator as the end of the entry list.
         unsafe {
@@ -151,8 +195,7 @@ pub(crate) mod darwin_acl {
             let mut entry = null_mut();
             while acl_get_entry(acl, cursor, &mut entry) == 0 {
                 let mut tag = 0;
-                if !allow_deny || acl_get_tag_type(entry, &mut tag) != 0 || tag != ACL_EXTENDED_DENY
-                {
+                if acl_get_tag_type(entry, &mut tag) != 0 || tag != ACL_EXTENDED_DENY {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
                 cursor = ACL_NEXT_ENTRY;
@@ -169,6 +212,35 @@ pub(crate) mod darwin_acl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_group_change_still_publishes_profile_lock_mode() {
+        let directory = platform::TemporaryDirectory::new().unwrap();
+        let security = Namespace::new().unwrap();
+        let path = directory.path().join("trust.lock");
+        let file = Namespace::lock_options()
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let created_group = file.metadata().unwrap().gid();
+        let profile_group = created_group ^ 1;
+        let mut attempted = false;
+        Namespace::initialize_workspace_lock(&file, 0o770, profile_group, |_, group| {
+            attempted = true;
+            assert_eq!(group, profile_group);
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        })
+        .unwrap();
+        assert!(attempted);
+        let reopened = security
+            .open_workspace_lock(&path)
+            .unwrap()
+            .metadata()
+            .unwrap();
+        assert_eq!(reopened.mode() & 0o777, 0o660);
+        assert_eq!(reopened.gid(), created_group);
+    }
 
     #[test]
     fn ownership_and_exact_modes_remain_required() {

@@ -10,73 +10,204 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(test)]
 type Access = (u32, u32, u32);
 
+#[cfg(test)]
 fn access(file: &File) -> Result<Access> {
     let metadata = file.metadata().map_err(|_| UNQUALIFIED)?;
-    let owner = crate::claims::Namespace::new().map_err(|_| UNQUALIFIED)?.0;
-    let mode = metadata.mode() & 0o7777;
-    if metadata.uid() != owner || mode != 0o600 {
-        return Err(UNQUALIFIED);
-    }
-    qualify_metadata(file)?;
-    Ok((metadata.uid(), metadata.gid(), mode))
+    Ok((metadata.uid(), metadata.gid(), metadata.mode() & 0o7777))
 }
 
-fn qualify_metadata(file: &File) -> Result<()> {
-    let fd = file.as_raw_fd();
-    // Reject metadata whose access semantics cannot be preserved by replacing the file.
+#[cfg(test)]
+fn store_access(paths: &Paths) -> Result<Access> {
+    access(&open(&paths.store).map_err(|_| CONFIG)?)
+}
+
+pub(super) fn qualify(paths: &Paths) -> Result<()> {
+    let source = open(&paths.store).map_err(|_| CONFIG)?;
+    qualify_file(&source)?;
     #[cfg(target_os = "linux")]
     {
-        let mut info = std::mem::MaybeUninit::<libc::statx>::zeroed();
-        // SAFETY: the live descriptor and empty path address this file. statx fills info on success.
-        if unsafe {
-            libc::statx(
-                fd,
-                c"".as_ptr(),
-                libc::AT_EMPTY_PATH,
-                libc::STATX_BASIC_STATS,
-                info.as_mut_ptr(),
-            )
-        } != 0
-        {
-            return Err(UNQUALIFIED);
-        }
-        // SAFETY: statx succeeded and initialized the output.
-        let info = unsafe { info.assume_init() };
-        let protected = (libc::STATX_ATTR_APPEND | libc::STATX_ATTR_IMMUTABLE) as u64;
-        if info.stx_attributes & protected != 0 || info.stx_attributes_mask & protected != protected
-        {
-            return Err(UNQUALIFIED);
-        }
-        // SAFETY: the live descriptor is used only to ask for the list length.
-        if unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0) } != 0 {
-            return Err(UNQUALIFIED);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::macos::fs::MetadataExt as _;
-        if file.metadata().map_err(|_| UNQUALIFIED)?.st_flags() != 0 {
-            return Err(UNQUALIFIED);
-        }
-        // Provenance records the creating process. It cannot grant access to this data file.
-        let mut names = [0u8; c"com.apple.provenance".to_bytes_with_nul().len()];
-        // SAFETY: the live descriptor and output buffer match the stated length.
-        let count = unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len(), 0) };
-        if count != 0
-            && (count != names.len() as isize
-                || names != *c"com.apple.provenance".to_bytes_with_nul())
-        {
-            return Err(UNQUALIFIED);
-        }
-        crate::claims::check_empty_acl(file).map_err(|_| UNQUALIFIED)?;
+        let parent = paths.open_parent()?;
+        let mut probe = Staged::new(&parent)?;
+        let result = compare_labels(&source, &probe.file, selinux_label);
+        probe.remove().map_err(|_| STAGE_CLEANUP)?;
+        result?;
     }
     Ok(())
 }
 
-pub(super) fn store_access(paths: &Paths) -> Result<Access> {
-    access(&open(&paths.store).map_err(|_| CONFIG)?)
+fn qualify_file(source: &File) -> Result<()> {
+    let refuse = |message| Problem(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as _;
+        if source.metadata().map_err(|_| CONFIG)?.st_flags() != 0 {
+            return Err(refuse(
+                "The Claude store has BSD file flags that atomic replacement cannot preserve.",
+            ));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        check_store_attributes(source).map_err(|_| {
+            refuse(
+                "The Claude store has extended metadata that atomic replacement cannot preserve.",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn copy_access(source: &File, staged: &File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let original = source.metadata()?;
+    let created = staged.metadata()?;
+    if (created.uid(), created.gid()) != (original.uid(), original.gid()) {
+        // An ordinary CLI writer may be unable to retain another account's ownership.
+        // SAFETY: staged is our open temporary file.
+        let status = unsafe { libc::fchown(staged.as_raw_fd(), original.uid(), original.gid()) };
+        if status != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::PermissionDenied {
+                return Err(error);
+            }
+        }
+    }
+    // A JSON store needs no set-id or sticky bits on its replacement.
+    staged.set_permissions(std::fs::Permissions::from_mode(original.mode() & 0o777))?;
+    copy_acl(source, staged)
+}
+
+#[cfg(target_os = "macos")]
+fn copy_acl(source: &File, staged: &File) -> io::Result<()> {
+    // SAFETY: both descriptors stay open and only extended metadata is copied.
+    if unsafe {
+        libc::fcopyfile(
+            source.as_raw_fd(),
+            staged.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn selinux_label(file: &File) -> io::Result<Option<Vec<u8>>> {
+    let mut label = vec![0; 65_536];
+    // SAFETY: the descriptor is live and the buffer has the given capacity.
+    let count = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"security.selinux".as_ptr(),
+            label.as_mut_ptr().cast(),
+            label.len(),
+        )
+    };
+    if count >= 0 {
+        label.truncate(count as usize);
+        return Ok(Some(label));
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOTSUP) => Ok(None),
+        Some(libc::ENODATA) if !check_store_attributes(file)? => Ok(None),
+        _ => Err(error),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn compare_labels(
+    source: &File,
+    staged: &File,
+    read: impl Fn(&File) -> io::Result<Option<Vec<u8>>>,
+) -> Result<()> {
+    let refuse = |message| Problem(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None);
+    let unreadable =
+        |_| refuse("Could not compare the Claude store and replacement security.selinux labels.");
+    if read(source).map_err(unreadable)? != read(staged).map_err(unreadable)? {
+        return Err(refuse(
+            "The Claude store and its replacement have different security.selinux labels.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_store_attributes(source: &File) -> io::Result<bool> {
+    let acl = c"system.posix_acl_access".to_bytes();
+    let label = c"security.selinux".to_bytes();
+    let mut names = [0; c"system.posix_acl_access".to_bytes_with_nul().len()
+        + c"security.selinux".to_bytes_with_nul().len()];
+    // SAFETY: the live descriptor and writable buffer have the stated capacity.
+    let count =
+        unsafe { libc::flistxattr(source.as_raw_fd(), names.as_mut_ptr().cast(), names.len()) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut names = names[..count as usize].split(|byte| *byte == 0);
+    if names
+        .clone()
+        .all(|name| name.is_empty() || name == acl || name == label)
+    {
+        Ok(names.any(|name| name == label))
+    } else {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn copy_acl(source: &File, staged: &File) -> io::Result<()> {
+    let name = c"system.posix_acl_access".as_ptr();
+    // Linux xattr values are bounded to 64 KiB.
+    let mut value = vec![0u8; 65_536];
+    // SAFETY: the descriptors and xattr name are live, and the buffer is writable.
+    let size = unsafe {
+        libc::fgetxattr(
+            source.as_raw_fd(),
+            name,
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    let status = if size >= 0 {
+        // SAFETY: fgetxattr initialized size bytes of value.
+        unsafe {
+            libc::fsetxattr(
+                staged.as_raw_fd(),
+                name,
+                value.as_ptr().cast(),
+                size as usize,
+                0,
+            )
+        }
+    } else {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOTSUP) {
+            return Ok(());
+        }
+        if error.raw_os_error() != Some(libc::ENODATA) {
+            return Err(error);
+        }
+        // SAFETY: remove any default ACL inherited from the profile.
+        let status = unsafe { libc::fremovexattr(staged.as_raw_fd(), name) };
+        if status != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA) {
+            return Ok(());
+        }
+        status
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 struct Staged<'a> {
@@ -86,7 +217,43 @@ struct Staged<'a> {
     owned: bool,
 }
 
-impl Staged<'_> {
+const STAGE_CLEANUP: Problem = Problem(
+    VERIFY.0,
+    VERIFY.1,
+    Cow::Borrowed("The private workspace trust staging file could not be removed."),
+    None,
+);
+
+impl<'a> Staged<'a> {
+    fn new(parent: &'a File) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = CString::new(format!(
+            ".agent-subprocess-trust-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+        .map_err(|_| VERIFY)?;
+        // SAFETY: the parent handle and name are live, and a successful descriptor is ours.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(VERIFY);
+        }
+        Ok(Self {
+            parent,
+            name,
+            // SAFETY: openat returned a new owned descriptor.
+            file: unsafe { File::from_raw_fd(fd) },
+            owned: true,
+        })
+    }
+
     fn names_staged_file(&self) -> io::Result<bool> {
         let open = self.file.metadata()?;
         let mut entry = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -170,41 +337,21 @@ fn replace(
     sync: impl FnOnce(&File) -> io::Result<()>,
 ) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = CString::new(format!(
-        ".agent-subprocess-trust-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
-    .map_err(|_| VERIFY)?;
     let parent = paths.open_parent()?;
-    qualify_metadata(&parent)?;
     let target =
         CString::new(paths.store.file_name().ok_or(CONFIG)?.as_bytes()).map_err(|_| CONFIG)?;
-    let original_access = store_access(paths)?;
-    // SAFETY: the parent handle and name are live, and a successful descriptor is ours.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        return Err(VERIFY);
-    }
-    let mut staged = Staged {
-        parent: &parent,
-        name,
-        // SAFETY: openat returned a new owned descriptor.
-        file: unsafe { File::from_raw_fd(fd) },
-        owned: true,
-    };
+    let source = open(&paths.store).map_err(|_| CONFIG)?;
+    qualify_file(&source)?;
+    let mut staged = Staged::new(&parent)?;
     let outcome = (|| {
-        if access(&staged.file)? != original_access {
-            return Err(UNQUALIFIED);
-        }
+        copy_access(&source, &staged.file).map_err(|_| Problem(
+            VERIFY.0,
+            VERIFY.1,
+            Cow::Borrowed("Could not copy the Claude trust store's access settings to its replacement file."),
+            None,
+        ))?;
+        #[cfg(target_os = "linux")]
+        compare_labels(&source, &staged.file, selinux_label)?;
         stage(&mut staged.file).map_err(|_| VERIFY)?;
         begin()?;
         if !staged.names_staged_file().map_err(|_| VERIFY)? {
@@ -214,14 +361,7 @@ fn replace(
         staged.owned = false;
         sync(&parent).map_err(|_| DURABILITY)
     })();
-    staged.remove().map_err(|_| {
-        Problem(
-            VERIFY.0,
-            VERIFY.1,
-            "The private workspace trust staging file could not be removed.",
-            None,
-        )
-    })?;
+    staged.remove().map_err(|_| STAGE_CLEANUP)?;
     outcome
 }
 
@@ -327,5 +467,34 @@ fn substituted_stage_is_neither_committed_nor_unlinked() {
         assert_eq!(fs::read(substitution.unwrap()).unwrap(), b"foreign");
         assert_eq!(fs::read(moved).unwrap(), b"staged");
         assert_eq!(fs::read(paths.store).unwrap(), b"{}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selinux_comparison_accepts_matching_inherited_labels_only() {
+    let dir = TemporaryDirectory::for_test();
+    let source = File::create(dir.path().join("store")).unwrap();
+    let staged = File::create(dir.path().join("replacement")).unwrap();
+    let standard = Some(b"unconfined_u:object_r:user_home_t:s0\0".to_vec());
+    let custom = Some(b"unconfined_u:object_r:var_t:s0\0".to_vec());
+    for (original, inherited, accepted) in [
+        (standard.clone(), standard.clone(), true),
+        (standard.clone(), custom, false),
+        (standard.clone(), None, false),
+        (None, standard, false),
+        (None, None, true),
+    ] {
+        let result = compare_labels(&source, &staged, |file| {
+            Ok(if file.as_raw_fd() == source.as_raw_fd() {
+                original.clone()
+            } else {
+                inherited.clone()
+            })
+        });
+        assert_eq!(result.is_ok(), accepted);
+        if let Err(problem) = result {
+            assert!(problem.2.contains("different security.selinux labels"));
+        }
     }
 }

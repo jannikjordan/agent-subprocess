@@ -105,7 +105,7 @@
         {"enum": ["output_invalid"]}
       ]
     },
-    "error": {
+    "run_error": {
       "description": "A stable code and a summary free of raw provider diagnostics. Native tool refusals carry a tool, reason and remedy.",
       "type": "object",
       "required": [
@@ -124,9 +124,17 @@
           "minLength": 1
         }
       },
-      "dependentRequired": {"reason": ["tool", "remedy"], "tool": ["reason", "remedy"], "remedy": ["reason", "tool"]},
+      "dependentRequired": {"tool": ["reason", "remedy"], "remedy": ["reason", "tool"]},
       "if": {"required": ["tool"]},
-      "then": {"properties": {"code": {"enum": ["invalid_request", "unsupported_setting", "permission_denied"]}}}
+      "then": {"properties": {"code": {"enum": ["invalid_request", "unsupported_setting", "permission_denied"]}}},
+      "else": {
+        "if": {"required": ["reason"]},
+        "then": {"properties": {"code": {"const": "unsupported_setting"}, "reason": {"const": "workspace_untrusted"}}}
+      }
+    },
+    "error": {
+      "$ref": "#/$defs/run_error",
+      "dependentRequired": {"reason": ["tool", "remedy"]}
     },
     "optional_error": {
       "oneOf": [
@@ -280,7 +288,7 @@
           "$ref": "#/$defs/optional_string"
         },
         "error": {
-          "$ref": "#/$defs/optional_error"
+          "oneOf": [{"type": "null"}, {"$ref": "#/$defs/run_error"}]
         },
         "native_session_id": {
           "$ref": "#/$defs/optional_string"
@@ -303,6 +311,12 @@
         }
       },
       "allOf": [
+        {
+          "if": {"properties": {"provider": {"const": "claude"}}},
+          "then": {"properties": {"error": {"not": {
+            "type": "object", "required": ["reason"], "not": {"required": ["tool"]}
+          }}}}
+        },
         {
           "if": {
             "properties": {
@@ -328,7 +342,7 @@
                 "type": "null"
               },
               "error": {
-                "$ref": "#/$defs/error"
+                "$ref": "#/$defs/run_error"
               }
             }
           }

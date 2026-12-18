@@ -400,6 +400,11 @@ of the run, inventory, session and auth result members. The [workspace
 trust schema](../protocol/schema/workspace-trust.schema.json) defines the
 request and the independent mutation and helper states.
 
+Workspace trust uses the provider CLI's profile permission model. The host
+is responsible for profile permissions and must exclude other writers
+through readback and helper shutdown. Path alias checks and replacement
+detection still apply.
+
 ### Provider inventory
 
 An inventory has no events. `finished.providers` always holds two entries,
@@ -1074,6 +1079,8 @@ rejected `command_result`.
 | `core_error` | New in protocol 1. The core is missing, failed the handshake, broke this protocol, or missed the watchdog. The Python package reports it from 0.4; 0.3 never does. |
 
 An interactive session error may carry a `reason` that refines its code.
+Configured Codex runs also return `workspace_untrusted` with
+`unsupported_setting` when native workspace trust is required.
 The `unsupported_setting` code can carry `workspace_untrusted`,
 `session_retention_mismatch` or `effort_mismatch`. Other reasons include
 `unrestricted_ack_required` (`permission_denied`, an available `full_access`
@@ -1087,7 +1094,7 @@ are `configured` (`unsupported_setting`) and `invalid` (`invalid_request`).
 reserved for SDKs, which report it when their control reserve fills; the
 core never sends it.
 
-Error messages are short fixed summaries. They never contain raw provider
+Error messages are short summaries. They never contain raw provider
 records, stderr, prompt text or account identity.
 
 ## Conformance suite

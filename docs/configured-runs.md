@@ -200,9 +200,8 @@ Automatic policies retain their separate scope checks.
 The mapping was checked against the installed 0.178.0 generated App Server schema
 and [native approval definitions](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/protocol/src/approvals.rs).
 
-An untrusted Codex workspace returns `unsupported_setting` with the workspace
-trust remedy in its message. Run errors carry code and message; session-only
-`reason` details are omitted at the configured-run boundary.
+An untrusted Codex workspace returns `unsupported_setting` with reason
+`workspace_untrusted` and a message explaining how to review workspace trust.
 
 `RunResult.actual_model` reports the observed model. This API has no separate
 account, route or service-tier result fields. Account and route checks are

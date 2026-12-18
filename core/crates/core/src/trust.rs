@@ -17,7 +17,10 @@ use crate::{
 use paths::{FileSnapshot, Paths};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 use tokio::time::{Duration, Instant};
 
 // Activation is independent of the CLI version and requires A3 through A6 evidence.
@@ -86,11 +89,16 @@ impl std::fmt::Debug for Request {
 type Result<T> = std::result::Result<T, Problem>;
 
 #[derive(Debug)]
-struct Problem(&'static str, &'static str, &'static str, Option<PathBuf>);
+struct Problem(
+    &'static str,
+    &'static str,
+    Cow<'static, str>,
+    Option<PathBuf>,
+);
 
 macro_rules! problems {
     ($($name:ident => ($code:literal, $reason:literal, $message:literal)),+ $(,)?) => {
-        $(const $name: Problem = Problem($code, concat!("workspace_trust_", $reason), $message, None);)+
+        $(const $name: Problem = Problem($code, concat!("workspace_trust_", $reason), Cow::Borrowed($message), None);)+
     };
 }
 problems! {
@@ -119,7 +127,7 @@ problems! {
 const DURABILITY: Problem = Problem(
     VERIFY.0,
     VERIFY.1,
-    "The workspace trust change was verified, but directory sync failed.",
+    Cow::Borrowed("The workspace trust change was verified, but directory sync failed."),
     None,
 );
 
@@ -151,6 +159,7 @@ struct Snapshot {
     inputs: Inputs,
     semantic: Value,
     outside_scope: Value,
+    outside_scope_after_revoke: Option<Value>,
     state: State,
 }
 
@@ -314,14 +323,11 @@ impl Transaction<'_> {
         if adapter.writer_detected() {
             return Err(BUSY);
         }
-        let _lock = paths.lock(
-            self.provider == Provider::Codex
-                && (self.request.action == Action::Inspect || self.request.dry_run),
-        )?;
+        let _lock = paths.lock()?;
         stopped(self.stop, self.deadline)?;
         let scope = paths.scope(self.provider, self.request.action, self.deadline)?;
         // A read can start a helper even if it fails or the token later proves stale.
-        let mut expected = FileSnapshot::read(&paths.store)?;
+        let mut expected = paths.read_store()?;
         paths.recheck(&scope, &expected, self.deadline)?;
         let result = self
             .apply(adapter, &paths, &scope, &mut expected, progress)
@@ -381,6 +387,11 @@ impl Transaction<'_> {
             if let Some(path) = &edit.state.inherited_from {
                 paths::canonical_directory(path)?;
             }
+            let revoked_outside_scope = before
+                .outside_scope_after_revoke
+                .as_ref()
+                .filter(|expected| action == Action::Revoke && **expected != before.outside_scope);
+            let expected_outside_scope = revoked_outside_scope.unwrap_or(&before.outside_scope);
             let mut digest = json!([
                 1,
                 self.provider.name(),
@@ -399,12 +410,17 @@ impl Transaction<'_> {
                 edit.state,
                 edit.future_linked_checkouts
             ]);
-            if let Some(alternate) = &edit.alternate_semantic {
-                digest
-                    .as_array_mut()
-                    .expect("preview digest array")
-                    .push(alternate.clone());
-            }
+            digest.as_array_mut().expect("preview digest array").extend(
+                edit.alternate_semantic
+                    .iter()
+                    .chain(revoked_outside_scope)
+                    .cloned(),
+            );
+            #[cfg(unix)]
+            digest
+                .as_array_mut()
+                .expect("preview digest array")
+                .push(json!(expected.metadata));
             let token = format!(
                 "v1:{}",
                 sha256::hex(serde_json::to_vec(&digest).map_err(|_| VERIFY)?)
@@ -447,7 +463,7 @@ impl Transaction<'_> {
                 if matches!(&committed, Err(error) if error.1 == TEARDOWN.1) {
                     return Err(VERIFY);
                 }
-                let after_file = FileSnapshot::read(&paths.store).map_err(|_| VERIFY)?;
+                let after_file = paths.read_store().map_err(|_| VERIFY)?;
                 let after = adapter
                     .read(paths, &after_file.bytes, end)
                     .await
@@ -457,7 +473,7 @@ impl Transaction<'_> {
                     || edit.alternate_semantic.as_ref() == Some(&after.semantic))
                     && after.state == edit.state
                     && after.inputs == before.inputs
-                    && after.outside_scope == before.outside_scope
+                    && &after.outside_scope == expected_outside_scope
                     && adapter.preserves_bytes(&expected.bytes, &after_file.bytes)
                 {
                     progress.mutation = "verified_changed";

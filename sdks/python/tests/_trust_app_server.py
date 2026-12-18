@@ -6,10 +6,15 @@ import json
 import os
 import signal
 import subprocess
+import string
 import sys
 import time
 import tomllib
 from pathlib import Path
+
+
+def swap_ascii_case(path):
+    return path.translate(str.maketrans(string.ascii_letters, string.ascii_letters.swapcase()))
 
 
 def main():
@@ -76,6 +81,16 @@ def main():
                 exact = user.get("projects", {}).get(str(cwd), {})
                 effective = copy.deepcopy(user)
                 effective["projects"] = {str(cwd): copy.deepcopy(exact)} if exact else {}
+                if mode.startswith("linked-revoke") and (cwd / ".git").is_file():
+                    pointer = (cwd / ".git").read_text("utf-8").strip().removeprefix("gitdir: ")
+                    main = str(Path(pointer).parents[2])
+                    main_entry = user.get("projects", {}).get(main)
+                    reported = swap_ascii_case(main) if mode.endswith("-case") else main
+                    if main_entry is not None:
+                        effective["projects"][reported] = main_entry
+                    elif mode.startswith("linked-revoke-stale") and after_write:
+                        effective["projects"][reported] = {"trust_level": "trusted"}
+                    record("linked-trust", decision=effective["projects"].get(reported, {}).get("trust_level"))
                 if (cwd / ".codex/config.toml").is_file() and exact.get("trust_level") == "trusted":
                     effective.update(tomllib.loads((cwd / ".codex/config.toml").read_text("utf-8")))
                 record("read", cwd=str(cwd), model=effective.get("model"))
@@ -150,7 +165,7 @@ def main():
                     user.pop("fixture_float")
                     lines.append("fixture_float = " + ("-inf" if mode == "rewrite-inf" else "inf"))
                 lines.extend(f"{name} = {json.dumps(value)}" for name, value in user.items() if name != "projects")
-                if mode != "prune-projects" or user["projects"]:
+                if not mode.startswith("linked-revoke") and (mode != "prune-projects" or user["projects"]):
                     lines.append("[projects]")
                 for path, values in user["projects"].items():
                     lines.append(f"[projects.{json.dumps(path, ensure_ascii=False)}]")

@@ -660,6 +660,11 @@ async fn configured_codex_startup_attestation_failures_send_zero_turns() {
         codex.script(ready);
         let (result, _) = codex.run().await;
         assert_eq!(result["result"]["status"], "failed", "{name}: {result}");
+        assert_eq!(
+            result["result"]["error"].get("reason"),
+            None,
+            "{name}: {result}"
+        );
         let code = result["result"]["error"]["code"].as_str().unwrap();
         assert!(
             [
@@ -793,7 +798,10 @@ async fn configured_codex_requires_existing_unchanged_native_trust() {
             result["result"]["error"]["message"], message,
             "{name}: {result}"
         );
-        assert_eq!(result["result"]["error"].get("reason"), None, "{name}");
+        assert_eq!(
+            result["result"]["error"]["reason"], "workspace_untrusted",
+            "{name}"
+        );
         assert!(
             !codex.methods().contains(&"turn/start".to_owned()),
             "{name}"

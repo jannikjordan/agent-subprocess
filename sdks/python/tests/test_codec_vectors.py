@@ -30,10 +30,10 @@ def _decoder(context):
     else:
         if operation not in {"run", "list_providers"}:
             raise ValueError(f"Unknown operation {operation}")
-        opted = frozenset({"native_tools"}) if context.get("native_tools") else frozenset()
+        opted = frozenset(field for field in ("native_tools", "workspace_trusted") if context.get(field))
         decoder = InboundFrames(context.get("run_id"), context.get("provider"), opted)
     if context.get("start", "after_open") == "after_open":
-        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.5.0","features":["interactive","native_tools"]}')
+        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.5.0","features":["interactive","native_tools","run_user_cli"]}')
     if operation == "session" and context.get("event_credit"):
         decoder.select_credit(True)
         for command in context.get("sent_commands", []):

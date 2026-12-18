@@ -1,4 +1,4 @@
-use super::{Action, DRIFT, LOCKED, Problem, Result, SCOPE, SIZE, UNQUALIFIED, UNSAFE};
+use super::{Action, Cow, DRIFT, LOCKED, Problem, Result, SCOPE, SIZE, UNQUALIFIED, UNSAFE};
 use crate::{
     claims::{LockedFile, Namespace},
     platform,
@@ -10,7 +10,7 @@ use crate::{
 };
 use std::{
     fs::{self, File, TryLockError},
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 use tokio::time::Instant;
@@ -46,8 +46,6 @@ pub(super) struct Paths {
     pub store: PathBuf,
     pub settings: PathBuf,
     parent: Identity,
-    #[cfg(windows)]
-    codex_readers: std::cell::Cell<bool>,
 }
 
 impl Paths {
@@ -121,8 +119,6 @@ impl Paths {
             profile,
             store,
             parent,
-            #[cfg(windows)]
-            codex_readers: std::cell::Cell::new(false),
         })
     }
 
@@ -135,37 +131,10 @@ impl Paths {
         Ok(file)
     }
 
-    pub(super) fn lock(&self, allow_codex_readers: bool) -> Result<LockedFile> {
-        #[cfg(not(windows))]
-        let _ = allow_codex_readers;
-        #[cfg(windows)]
-        self.codex_readers.set(false);
+    pub(super) fn lock(&self) -> Result<LockedFile> {
         let security = Namespace::new().map_err(|_| UNQUALIFIED)?;
-        if security.verify_directory(&self.profile, true).is_err() {
-            #[cfg(windows)]
-            if allow_codex_readers
-                && security
-                    .verify_codex_profile_readers(&self.profile, &self.store)
-                    .is_ok()
-            {
-                self.codex_readers.set(true);
-            }
-            #[cfg(windows)]
-            if !self.codex_readers.get() {
-                return Err(Problem(
-                    UNQUALIFIED.0,
-                    UNQUALIFIED.1,
-                    "Use a separate profile directory owned by your Windows account with ACL inheritance disabled and access granted only to your account. Set CODEX_HOME or CLAUDE_CONFIG_DIR to its absolute path.",
-                    None,
-                ));
-            }
-            #[cfg(unix)]
-            return Err(Problem(
-                UNQUALIFIED.0,
-                UNQUALIFIED.1,
-                "Use a provider profile directory owned by the current user with mode 0700. Set chmod 700 on the profile and remove any extended ACL.",
-                None,
-            ));
+        if canonical_directory(&self.profile)? != self.parent {
+            return Err(DRIFT);
         }
         let name = self
             .store
@@ -173,8 +142,13 @@ impl Paths {
             .and_then(|s| s.to_str())
             .ok_or(UNQUALIFIED)?;
         let file = security
-            .open_file(&self.profile.join(format!(".agent-subprocess-{name}.lock")))
-            .map_err(|_| UNQUALIFIED)?;
+            .open_workspace_lock(&self.profile.join(format!(".agent-subprocess-{name}.lock")))
+            .map_err(|_| Problem(
+                UNQUALIFIED.0,
+                UNQUALIFIED.1,
+                Cow::Borrowed("Could not open the profile's workspace trust lock as a writable, empty regular file."),
+                None,
+            ))?;
         if !single_link(&file) || dir_id(&self.profile)? != self.parent {
             return Err(UNQUALIFIED);
         }
@@ -222,21 +196,67 @@ impl Paths {
 
     pub(super) fn recheck_store(&self, current: &FileSnapshot, deadline: Instant) -> Result<()> {
         crate::process::check_deadline(deadline).map_err(|_| DRIFT)?;
-        #[cfg(windows)]
-        if self.codex_readers.get() {
-            Namespace::new()
-                .and_then(|security| {
-                    security.verify_codex_profile_readers(&self.profile, &self.store)
-                })
-                .map_err(|_| DRIFT)?;
-        }
         if canonical_directory(&self.profile).map_err(|_| DRIFT)? != self.parent
-            || &FileSnapshot::read(&self.store)? != current
+            || &self.read_store()? != current
         {
             return Err(DRIFT);
         }
         Ok(())
     }
+
+    pub(super) fn read_store(&self) -> Result<FileSnapshot> {
+        use crate::user_cli::screen::MAX_FILE;
+        let file = open(&self.store).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                missing_store(&self.store)
+            } else {
+                Problem(
+                    UNQUALIFIED.0,
+                    UNQUALIFIED.1,
+                    Cow::Borrowed("Could not open the provider trust store. Check that the CLI can read this file from the selected profile."),
+                    None,
+                )
+            }
+        })?;
+        let meta = file.metadata().map_err(|_| DRIFT)?;
+        if !meta.is_file() || alias(&meta) || !single_link(&file) {
+            return Err(UNQUALIFIED);
+        }
+        let id = identity(&file).map_err(|_| DRIFT)?;
+        let mut bytes = Vec::new();
+        file.take((MAX_FILE + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| DRIFT)?;
+        if bytes.len() > MAX_FILE {
+            return Err(SIZE);
+        }
+        #[cfg(unix)]
+        let metadata = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                meta.uid(),
+                meta.gid(),
+                meta.mode(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            )
+        };
+        Ok(FileSnapshot {
+            id,
+            bytes,
+            #[cfg(unix)]
+            metadata,
+        })
+    }
+}
+
+fn missing_store(path: &Path) -> Problem {
+    let message = if path.file_name().is_some_and(|name| name == "config.toml") {
+        "This Codex profile is missing config.toml. Initialize the selected CODEX_HOME with Codex, then close Codex before retrying."
+    } else {
+        "This Claude profile is missing .claude.json. Run Claude Code once in the selected profile to initialize its store and refresh any server-managed policy cache, then close it before retrying."
+    };
+    Problem(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None)
 }
 
 pub(super) fn canonical_directory(path: &Path) -> Result<Identity> {
@@ -264,26 +284,8 @@ fn dir_id(path: &Path) -> Result<Identity> {
 pub(super) struct FileSnapshot {
     pub id: Identity,
     pub bytes: Vec<u8>,
-}
-
-impl FileSnapshot {
-    pub(super) fn read(path: &Path) -> Result<Self> {
-        use crate::user_cli::screen::MAX_FILE;
-        let file = open(path).map_err(|_| UNQUALIFIED)?;
-        let meta = file.metadata().map_err(|_| DRIFT)?;
-        if !meta.is_file() || alias(&meta) || !single_link(&file) {
-            return Err(UNQUALIFIED);
-        }
-        let id = identity(&file).map_err(|_| DRIFT)?;
-        let mut bytes = Vec::new();
-        file.take((MAX_FILE + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|_| DRIFT)?;
-        if bytes.len() > MAX_FILE {
-            return Err(SIZE);
-        }
-        Ok(Self { id, bytes })
-    }
+    #[cfg(unix)]
+    pub metadata: (u32, u32, u32, i64, i64),
 }
 
 #[cfg(unix)]
