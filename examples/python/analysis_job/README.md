@@ -96,6 +96,7 @@ CLI under `prompt_only`. Use `--cwd` to set the process working directory.
 
 To have the CLI open the file itself, add `--provider-read`. This requests
 `workspace_read`, which is available on macOS with a compatible provider.
+Linux and Windows refuse this mode ("Workspace reads require macOS.").
 Choose a prompt file under `--cwd`. A relative `--prompt-file` in this mode
 is resolved from that working directory.
 
