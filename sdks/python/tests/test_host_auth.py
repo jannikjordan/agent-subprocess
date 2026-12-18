@@ -310,7 +310,11 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         )
         self.assertEqual(core.returncode, 0)
         self.assertNotIn(self.sentinel.encode(), terminal + diagnostics)
-        result = json.loads(terminal)["auth"]
+        frames = [json.loads(line) for line in terminal.splitlines()]
+        frames = [frame for frame in frames if frame != {"type": "auth_keepalive"}]
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0]["type"], "finished")
+        result = frames[0]["auth"]
         self.assertEqual(result["error"]["code"], "invalid_request")
         self.assertEqual((result["cancellation"], result["status"]), ("accepted", "signed_out"))
 
