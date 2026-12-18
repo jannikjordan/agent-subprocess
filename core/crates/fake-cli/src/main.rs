@@ -93,6 +93,7 @@ fn main() {
     let outcome = record_invocation(&context, &scenario, cli_args).and_then(|()| match kind {
         "version" => version(&scenario),
         "help" => help(&context, &scenario, cli_args),
+        "search_config" => search_config(&context, &scenario, cli_args),
         "account" if cli_args.first().map(String::as_str) == Some("app-server") => {
             codex_account(&context, &scenario, cli_args)
         }
@@ -200,6 +201,8 @@ fn classify(scenario: &Value, args: &[String]) -> &'static str {
     };
     if strings == ["--version"] {
         "version"
+    } else if strings.ends_with(&["features", "list"]) {
+        "search_config"
     } else if strings.last() == Some(&"--help") {
         "help"
     } else if (app_server || stream_json) && selected() {
@@ -213,6 +216,19 @@ fn classify(scenario: &Value, args: &[String]) -> &'static str {
     } else {
         "run"
     }
+}
+
+fn search_config(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
+    if !read_stdin(context)?.is_empty() {
+        return Err("search config probe received task input".to_owned());
+    }
+    let valid = args.get(1).is_some_and(|arg| arg == "web_search='live'");
+    if valid && scenario["reject_live_search"] != true {
+        println!("standalone_web_search under-development false");
+        return Ok(0);
+    }
+    eprintln!("invalid web_search mode agent_subprocess_invalid_mode; expected live");
+    Ok(2)
 }
 
 fn version(scenario: &Value) -> Outcome {

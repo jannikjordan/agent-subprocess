@@ -34,6 +34,7 @@ TRUST_REASONS = frozenset({"workspace_trust_cancelled", "workspace_trust_config"
 TRUST_OUTCOMES = frozenset({"error", "success"})
 TRUST_MUTATIONS = frozenset({"not_started", "unknown", "verified_changed", "verified_unchanged"})
 TRUST_HELPERS = frozenset({"stopped", "unconfirmed"})
+NATIVE_TOOL_ERROR_CODES = frozenset({"invalid_request", "permission_denied", "unsupported_setting"})
 NATIVE_TOOL_NAMES = frozenset({"codex_browser_use", "codex_computer_use", "codex_memories",
     "codex_view_image", "image_generation", "sub_agents", "web_fetch", "web_search"})
 PROVIDERS = frozenset({"claude", "codex"})

@@ -982,7 +982,7 @@ mod tests {
                 }),
                 &mut records,
                 None,
-                true,
+                crate::process::RecordMode::Text,
                 deadline,
                 Some(&progress),
             );

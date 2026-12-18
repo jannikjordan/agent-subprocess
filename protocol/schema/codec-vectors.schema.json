@@ -22,6 +22,7 @@
         "run_id": {"type": "string"},
         "session_ref": {"type": "string"},
         "event_credit": {"type":"boolean"},
+        "native_tools": {"type": "boolean"},
         "sent_commands": {"type":"array","items":{"type":"object","required":["command_id","closing"],"properties":{"command_id":{"type":"string"},"closing":{"type":"boolean"}},"additionalProperties":false}},
         "provider": {"enum": ["codex", "claude"]}
       }

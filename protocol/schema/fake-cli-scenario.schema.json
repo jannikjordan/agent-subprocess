@@ -6,6 +6,7 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "reject_live_search": {"type": "boolean"},
     "observe": {
       "description": "JSON-lines file that receives observations. Defaults to observations.jsonl.",
       "type": "string",

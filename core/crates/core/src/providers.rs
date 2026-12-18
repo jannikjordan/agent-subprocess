@@ -189,7 +189,7 @@ impl Launch {
                     .iter()
                     .position(|argument| argument == CODEX_SEARCH_DISABLED)
                     .expect("restricted Codex launch sets web search mode");
-                self.args[mode] = "web_search='live'".to_owned();
+                self.args[mode] = CODEX_SEARCH_LIVE.to_owned();
                 // Model catalog overrides can still affect tool registration.
                 self.args.splice(
                     mode + 1..mode + 1,
@@ -200,6 +200,10 @@ impl Launch {
                 );
             }
         }
+    }
+
+    pub(crate) fn needs_codex_search_probe(&self) -> bool {
+        self.args.iter().any(|arg| arg == CODEX_SEARCH_LIVE)
     }
 
     /// Update the restricted allowlist and let the existing help probe check both switches.
@@ -359,6 +363,7 @@ const CODEX_ROUTING_CONFIG: [&str; 5] = [
     "cli_auth_credentials_store='auto'",
     "check_for_update_on_startup=false",
 ];
+pub(crate) const CODEX_SEARCH_LIVE: &str = "web_search='live'";
 const CODEX_SEARCH_DISABLED: &str = "web_search='disabled'";
 const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 18] = [
     CODEX_SEARCH_DISABLED,
@@ -891,9 +896,11 @@ const IDENTIFIED_CODEX_EVENT: Shape = Shape::Extended(
 );
 
 const CLAUDE_BLOCK: Shape = Shape::Object(&[("type", Shape::Leaf), ("name", Shape::Leaf)]);
+const CLAUDE_MESSAGE: Shape = Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]);
 const CLAUDE_PARTIAL: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
     ("content_block", CLAUDE_BLOCK),
+    ("message", CLAUDE_MESSAGE),
     (
         "delta",
         Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]),
@@ -916,10 +923,7 @@ const CLAUDE_EVENT: Shape = Shape::Object(&[
     ("errors", Shape::Array(&Shape::Leaf)),
     ("usage", USAGE_SHAPE),
     ("event", CLAUDE_PARTIAL),
-    (
-        "message",
-        Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]),
-    ),
+    ("message", CLAUDE_MESSAGE),
 ]);
 
 const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
@@ -1007,11 +1011,17 @@ impl Shape {
     }
 }
 
-impl<'de> DeserializeSeed<'de> for &'static Shape {
+#[derive(Clone, Copy)]
+struct Projection {
+    shape: &'static Shape,
+    strict: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for Projection {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        match self {
+        match self.shape {
             Shape::Count => Box::<RawValue>::deserialize(deserializer).map(|raw| count(raw.get())),
             Shape::Raw => <&RawValue>::deserialize(deserializer).map(crate::exact_json::raw_text),
             _ => deserializer.deserialize_any(self),
@@ -1019,7 +1029,7 @@ impl<'de> DeserializeSeed<'de> for &'static Shape {
     }
 }
 
-impl<'de> Visitor<'de> for &'static Shape {
+impl<'de> Visitor<'de> for Projection {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -1056,13 +1066,13 @@ impl<'de> Visitor<'de> for &'static Shape {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
         let mut kept = Vec::new();
-        let shape = match self {
+        let shape = match self.shape {
             Shape::Array(item) => Some(*item),
-            Shape::Unique => Some(self),
+            Shape::Unique => Some(self.shape),
             _ => None,
         };
         if let Some(shape) = shape {
-            while let Some(value) = items.next_element_seed(shape)? {
+            while let Some(value) = items.next_element_seed(Self { shape, ..self })? {
                 kept.push(value);
             }
         } else {
@@ -1074,21 +1084,23 @@ impl<'de> Visitor<'de> for &'static Shape {
     fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Value, A::Error> {
         let mut kept = Map::new();
         while let Some(name) = members.next_key::<String>()? {
-            match self.member(&name) {
+            match self.shape.member(&name) {
                 Some(shape) => {
-                    if matches!(shape, Shape::Identity) && kept.contains_key(&name) {
-                        members.next_value::<IgnoredAny>()?;
-                        kept.insert(name, Value::Null);
-                        continue;
+                    if kept.contains_key(&name) {
+                        if self.strict
+                            || (!matches!(shape, Shape::Identity)
+                                && (matches!(self.shape, Shape::Unique | Shape::Extended(..))
+                                    || matches!(shape, Shape::Raw)))
+                        {
+                            return Err(serde::de::Error::custom("duplicate JSON field"));
+                        }
+                        if matches!(shape, Shape::Identity) {
+                            members.next_value::<IgnoredAny>()?;
+                            kept.insert(name, Value::Null);
+                            continue;
+                        }
                     }
-                    let unique = matches!(self, Shape::Unique);
-                    let unique = unique
-                        || matches!(shape, Shape::Raw)
-                        || matches!(self, Shape::Extended(..));
-                    if unique && kept.contains_key(&name) {
-                        return Err(serde::de::Error::custom("duplicate JSON field"));
-                    }
-                    kept.insert(name, members.next_value_seed(shape)?);
+                    kept.insert(name, members.next_value_seed(Self { shape, ..self })?);
                 }
                 None => {
                     members.next_value::<IgnoredAny>()?;
@@ -1118,8 +1130,18 @@ pub fn parse_object(text: &str, shape: &'static Shape) -> Option<Map<String, Val
 }
 
 fn parse_value(text: &str, shape: &'static Shape) -> Option<Value> {
+    parse_projection(
+        text,
+        Projection {
+            shape,
+            strict: false,
+        },
+    )
+}
+
+fn parse_projection(text: &str, projection: Projection) -> Option<Value> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let value = shape.deserialize(&mut deserializer).ok()?;
+    let value = projection.deserialize(&mut deserializer).ok()?;
     deserializer.end().ok()?;
     Some(value)
 }
@@ -2253,7 +2275,15 @@ impl Decoder {
         } else {
             shape
         };
-        let event = parse_object(text, shape).ok_or_else(invalid_record)?;
+        let Some(Value::Object(event)) = parse_projection(
+            text,
+            Projection {
+                shape,
+                strict: true,
+            },
+        ) else {
+            return Err(invalid_record());
+        };
         let Some(kind) = event.get("type").and_then(Value::as_str).map(str::to_owned) else {
             return Err(invalid_record());
         };
@@ -2265,6 +2295,36 @@ impl Decoder {
                 .is_some_and(|id| !id.is_null())
         {
             return Ok(None);
+        }
+        let recognized = match self.provider {
+            Provider::Codex => matches!(
+                kind.as_str(),
+                "thread.started"
+                    | "turn.started"
+                    | "turn.completed"
+                    | "turn.failed"
+                    | "error"
+                    | "item.started"
+                    | "item.updated"
+                    | "item.completed"
+            ),
+            Provider::Claude => matches!(
+                kind.as_str(),
+                "system"
+                    | "result"
+                    | "assistant"
+                    | "user"
+                    | "stream_event"
+                    | "tool_progress"
+                    | "rate_limit_event"
+            ),
+        };
+        if self.native_web_search && !recognized {
+            return Err(self.restricted_tool_failure(
+                "The CLI reported an unknown event kind.",
+                Some(&kind),
+                "unexpected_tool",
+            ));
         }
         let decoded = match self.provider {
             Provider::Codex => self.codex(&kind, &event),
@@ -2381,15 +2441,15 @@ impl Decoder {
                 .and_then(|item| item.get("tool"))
                 .and_then(Value::as_str);
             if self.native_web_search && item_type == Some("web_search") {
-                let action = item
-                    .and_then(|item| item.get("action"))
+                let action = item.and_then(|item| item.get("action"));
+                let kind_of_action = action
                     .and_then(|action| action.get("type"))
                     .and_then(Value::as_str);
-                match action {
+                match kind_of_action {
                     Some("search" | "open_page" | "find_in_page") => {
                         self.codex_search_completed |= kind == "item.completed";
                     }
-                    None | Some("other") if kind != "item.completed" => {}
+                    None if action.is_none() && kind != "item.completed" => {}
                     _ => {
                         return Err(self.restricted_tool_failure(
                             "Codex reported an unknown hosted web search action.",
@@ -2578,12 +2638,35 @@ impl Decoder {
         }
         let primary =
             self.claude_initialized && event.get("parent_tool_use_id").is_none_or(Value::is_null);
-        if kind == "stream_event"
-            && let Some(stream) = event.get("event").and_then(Value::as_object)
-        {
+        if kind == "stream_event" {
+            let Some(stream) = event.get("event").and_then(Value::as_object) else {
+                return Err(invalid_record());
+            };
             let stream_type = stream.get("type").and_then(Value::as_str);
+            if stream_type == Some("message_start") {
+                self.check_claude_message(stream.get("message"), false)?;
+            }
             if stream_type == Some("content_block_start") {
-                self.claude_tool_use(stream.get("content_block"))?;
+                self.claude_tool_use(stream.get("content_block"), false)?;
+            }
+            if self.native_web_search
+                && !matches!(
+                    stream_type,
+                    Some(
+                        "message_start"
+                            | "message_delta"
+                            | "message_stop"
+                            | "content_block_start"
+                            | "content_block_delta"
+                            | "content_block_stop"
+                    )
+                )
+            {
+                return Err(self.restricted_tool_failure(
+                    "Claude reported an unknown stream event.",
+                    stream_type,
+                    "unexpected_tool",
+                ));
             }
             if primary
                 && stream_type == Some("content_block_delta")
@@ -2594,22 +2677,22 @@ impl Decoder {
                 return Ok(Some((EventKind::AnswerDelta, text.to_owned())));
             }
         }
-        if (kind == "assistant" || kind == "user")
-            && let Some(message) = event.get("message").and_then(Value::as_object)
-            && let Some(content) = message.get("content").and_then(Value::as_array)
-        {
-            if kind == "assistant" {
-                let mut tools_used = false;
-                for item in content {
-                    tools_used = self.claude_tool_use(Some(item))? || tools_used;
-                }
-                if primary && tools_used {
-                    return Ok(Some((EventKind::Activity, "tool_started".to_owned())));
-                }
-            } else if primary
-                && content
-                    .iter()
-                    .any(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
+        if kind == "assistant" {
+            if self.check_claude_message(event.get("message"), false)? && primary {
+                return Ok(Some((EventKind::Activity, "tool_started".to_owned())));
+            }
+        } else if kind == "user" {
+            self.check_claude_message(event.get("message"), true)?;
+            if primary
+                && event
+                    .get("message")
+                    .and_then(|message| message.get("content"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|content| {
+                        content.iter().any(|item| {
+                            item.get("type").and_then(Value::as_str) == Some("tool_result")
+                        })
+                    })
             {
                 return Ok(Some((EventKind::Activity, "tool_completed".to_owned())));
             }
@@ -2796,27 +2879,42 @@ impl Decoder {
         })))
     }
 
-    fn claude_tool_use(&self, block: Option<&Value>) -> Result<bool, Failure> {
-        let Some(block) = block.and_then(Value::as_object) else {
-            return if self.native_web_search {
-                Err(self.restricted_tool_failure(
-                    "Claude sent a malformed content block.",
-                    None,
-                    "unexpected_tool",
-                ))
-            } else {
-                Ok(false)
-            };
+    fn check_claude_message(
+        &self,
+        message: Option<&Value>,
+        allow_tool_result: bool,
+    ) -> Result<bool, Failure> {
+        if self.native_web_search && !message.is_some_and(Value::is_object) {
+            return Err(invalid_record());
+        }
+        let Some(content) = message.and_then(|message| message.get("content")) else {
+            return Ok(false);
         };
-        let block_type = block.get("type").and_then(Value::as_str);
-        let name = block.get("name").and_then(Value::as_str);
-        let tool_use = match block_type {
-            Some("tool_use" | "server_tool_use") => true,
-            Some(kind) if kind.ends_with("_tool_use") || kind.ends_with("_tool_call") => true,
-            Some("text" | "thinking" | "redacted_thinking" | "web_search_tool_result") => false,
-            _ => self.native_web_search,
+        let Some(blocks) = content.as_array() else {
+            return self.claude_tool_use(None, allow_tool_result);
         };
-        if !tool_use {
+        let mut used_tool = false;
+        for block in blocks {
+            used_tool |= self.claude_tool_use(Some(block), allow_tool_result)?;
+        }
+        Ok(used_tool)
+    }
+
+    fn claude_tool_use(
+        &self,
+        block: Option<&Value>,
+        allow_tool_result: bool,
+    ) -> Result<bool, Failure> {
+        let block_type = block
+            .and_then(|block| block.get("type"))
+            .and_then(Value::as_str);
+        let name = block
+            .and_then(|block| block.get("name"))
+            .and_then(Value::as_str);
+        if matches!(block_type, Some("text" | "thinking" | "redacted_thinking"))
+            || (self.native_web_search && block_type == Some("web_search_tool_result"))
+            || (allow_tool_result && block_type == Some("tool_result"))
+        {
             return Ok(false);
         }
         let allowed = match (block_type, name) {

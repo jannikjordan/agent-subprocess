@@ -1,0 +1,106 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Synthetic task input."
+    }
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.351 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "pro"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Synthetic task input."
+            }
+          },
+          {
+            "ignore_sigterm": true
+          },
+          {
+            "hold_lock": "leader.lock"
+          },
+          {
+            "spawn": {
+              "steps": [
+                {
+                  "ignore_sigterm": true
+                },
+                {
+                  "hold_lock": "grandchild.lock"
+                },
+                {
+                  "touch": "grandchild.started"
+                },
+                {
+                  "sleep_ms": 60000
+                }
+              ]
+            }
+          },
+          {
+            "wait_for_file": "grandchild.started"
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "fixture",
+              "tools": [],
+              "mcp_servers": [],
+              "permissionMode": "dontAsk"
+            }
+          },
+          {
+            "emit": {
+              "type": "assistant",
+              "message": {
+                "content": [
+                  {
+                    "type": "unrecognized_block"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "result": "Ready."
+            }
+          },
+          {
+            "sleep_ms": 60000
+          }
+        ]
+      }
+    }
+  },
+  "description": "The empty-list route fails closed on an unfamiliar aggregate block and settles the tree.",
+  "expect": {
+    "result": {
+      "status": "failed",
+      "text": null,
+      "error": {
+        "code": "permission_denied"
+      }
+    },
+    "released_locks": [
+      "leader.lock",
+      "grandchild.lock"
+    ]
+  }
+}

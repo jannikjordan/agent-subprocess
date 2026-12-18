@@ -43,6 +43,22 @@
           },
           {
             "emit": {
+              "type": "item.started",
+              "item": {
+                "type": "web_search"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.updated",
+              "item": {
+                "type": "web_search"
+              }
+            }
+          },
+          {
+            "emit": {
               "type": "item.completed",
               "item": {
                 "type": "web_search",

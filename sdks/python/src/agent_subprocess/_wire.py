@@ -1518,7 +1518,7 @@ class InboundFrames:
             if details:
                 if "artifact_dir" not in self._opt_ins:
                     self._solicited("native_tools")
-                if len(details) != 3 or error["code"] not in ("invalid_request", "unsupported_setting", "permission_denied"):
+                if len(details) != 3 or error["code"] not in _protocol_tables.NATIVE_TOOL_ERROR_CODES:
                     raise _bad_frame("The core sent inconsistent native tool error details.")
 
     def _event(self, frame: dict[str, Any]) -> RunEvent:

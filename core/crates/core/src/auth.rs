@@ -475,7 +475,7 @@ async fn run_control_probe(
         cwd,
         input: initial,
         interactive: true,
-        blank_records: false,
+        records: crate::process::RecordMode::Json,
         label,
     };
     let code = run_child(invocation, &mut reply, stop, deadline, None)
@@ -623,7 +623,7 @@ async fn check_claude(
         cwd,
         input: Vec::new(),
         interactive: false,
-        blank_records: false,
+        records: crate::process::RecordMode::Json,
         label: hook_label!("account"),
     };
     let exit_code = run_child(invocation, &mut collect, stop, deadline, None)

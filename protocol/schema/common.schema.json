@@ -123,7 +123,9 @@
           "minLength": 1
         }
       },
-      "dependentRequired": {"reason": ["tool", "remedy"], "tool": ["reason", "remedy"], "remedy": ["reason", "tool"]}
+      "dependentRequired": {"reason": ["tool", "remedy"], "tool": ["reason", "remedy"], "remedy": ["reason", "tool"]},
+      "if": {"required": ["tool"]},
+      "then": {"properties": {"code": {"enum": ["invalid_request", "unsupported_setting", "permission_denied"]}}}
     },
     "optional_error": {
       "oneOf": [

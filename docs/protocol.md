@@ -1640,10 +1640,12 @@ Availability comes from operation-scoped discovery. Provisional search routes
 verify the launch options at startup and monitor tool events. Claude must
 report the matching init registry. Codex must report a completed native
 `web_search` action. A mismatch or unexpected tool fails the run and settles
-the provider process tree. A call can occur before the core observes it.
+the provider process tree. Monitored runs require complete native output before
+success. A call can occur before the core observes it.
 
 `artifact_dir` names the caller's destination for `image_generation` and
 requires the same hello feature. The terminal success shape can carry
 `artifacts` with `path`, `media_type` and `byte_count` for each published
 file. Only successful image requests with a destination can receive the
-member. Native tool refusals carry `tool`, `reason` and `remedy`.
+member. Native tool refusals carry `tool`, `reason` and `remedy` on
+`invalid_request`, `unsupported_setting` or `permission_denied`.

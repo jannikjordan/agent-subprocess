@@ -883,10 +883,13 @@ configured runs and combinations with structured output, task reports or
 explicit answer deltas are closed.
 
 Startup checks that the installed CLI declares the required options before
-sending the prompt. During the run the core monitors incoming tool events and
+sending the prompt. A no-task configuration probe checks that Codex accepts
+the live setting and rejects an invalid search mode. During the run the core
+monitors incoming tool events and
 checks Claude's registry, permission mode and MCP list as soon as init arrives.
 Codex requires a completed native search, page-opening or find-in-page event
-before reporting success. Ask the model to use search when selecting this tool.
+before reporting success. Both providers must finish draining native output before
+success. Ask the model to use search when selecting this tool.
 An unexpected tool call can happen before the core sees it and stops the run.
 Stopping the process tree cannot undo effects that have already occurred.
 
