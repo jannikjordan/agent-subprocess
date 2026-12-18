@@ -49,6 +49,14 @@ pub(super) async fn run(
 ) -> Result<Value> {
     let deadline = deadline_after(request.deadline_seconds, start);
     stopped(stop, deadline)?;
+    if platform == Platform::Win32
+        && provider == Provider::Claude
+        && request.action != Action::Inspect
+        && !request.dry_run
+    {
+        // Refuse unqualified replacement before taking the profile sidecar lock.
+        return Err(UNQUALIFIED);
+    }
     let executable = request
         .executable
         .as_ref()
@@ -212,4 +220,42 @@ fn exact_project(projects: &serde_json::Map<String, Value>, workspace: &Path) ->
         }
     }
     Ok(key.to_owned())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn windows_claude_apply_refuses_before_filesystem_setup() {
+    let dir = TemporaryDirectory::for_test();
+    let workspace = dir.path().join("workspace");
+    let profile = dir.path().join("profile");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&profile).unwrap();
+    let store = profile.join(".claude.json");
+    std::fs::write(&store, b"{}").unwrap();
+    let (_handle, stop) = process::stop_channel();
+    for action in ["grant", "revoke"] {
+        let request = serde_json::from_value(json!({
+            "type": "workspace_trust", "provider": "claude",
+            "operation_id": "trust", "folder": workspace, "action": action,
+            "deadline_seconds": 10.0, "maintenance_window": true, "consent": true,
+            "preview_token": format!("v1:{}", "a".repeat(64)),
+            "executable": [dir.path().join("nonexistent")],
+        }))
+        .unwrap();
+        let mut progress = Progress::new();
+        let failure = run(
+            &request,
+            Provider::Claude,
+            Platform::Win32,
+            &stop,
+            Instant::now(),
+            &mut progress,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((failure.0, failure.1), (UNQUALIFIED.0, UNQUALIFIED.1));
+        assert_eq!(progress.mutation, "not_started");
+        assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&store).unwrap(), b"{}");
+    }
 }

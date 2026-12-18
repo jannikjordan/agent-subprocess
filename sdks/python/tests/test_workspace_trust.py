@@ -557,14 +557,23 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         client, workspace, store, _ = self.native("claude")
         store.write_bytes(b"{}")
         options = {"maintenance_window": True}
-        preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
-        if sys.platform != "win32":
+        if sys.platform == "win32":
+            token = TOKEN
+        else:
+            preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+            token = preview.report.preview_token
             store.chmod(0o640)
+        entries = {path.name for path in store.parent.iterdir()}
+        if sys.platform == "win32":
+            self.assertEqual(entries, {store.name, "fixture-mode"})
         access = store.stat()
         with self.assertRaises(WorkspaceTrustError) as failed:
             await client.grant_workspace_trust("claude", workspace, consent=True,
-                                               preview_token=preview.report.preview_token, **options)
+                                               preview_token=token, **options)
+        self.assertEqual(failed.exception.result.code, "unsupported_setting")
         self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
+        self.assertEqual(failed.exception.result.mutation_state, "not_started")
+        self.assertEqual({path.name for path in store.parent.iterdir()}, entries)
         self.assertEqual(store.read_bytes(), b"{}")
         self.assertEqual(store.stat().st_mode, access.st_mode)
         self.assertEqual(list(store.parent.glob("*.tmp")), [])
