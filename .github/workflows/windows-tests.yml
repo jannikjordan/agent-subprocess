@@ -47,6 +47,8 @@ jobs:
         if: matrix.python == '3.11'
         working-directory: core
         run: |
+          cargo test --locked -p agent-subprocess-core --lib trust::native::claude::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p agent-subprocess-core --lib trust::native::claude::replace::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p agent-subprocess-core --lib trust::native::claude::replace::dacl::tests

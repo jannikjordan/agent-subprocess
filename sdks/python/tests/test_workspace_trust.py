@@ -427,7 +427,7 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
     async def test_native_claude_lossless_edit_refusals_and_no_change(self):
         client, workspace, store, _ = self.native("claude")
         sentinel = "123456789012345678901234567890.14500"
-        key = json.dumps(str(workspace))
+        key = json.dumps(workspace.as_posix())
         original = f'{{"account":{{"number":{sentinel}}},"projects":{{{key}:{{"untouched":3}}}}}}'
         store.write_text(original, encoding="utf-8")
         options = {"maintenance_window": True}
@@ -454,7 +454,7 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             access = store.stat()
             self.assertEqual((access.st_uid, access.st_gid, access.st_mode),
                              (original_access.st_uid, original_access.st_gid, original_access.st_mode))
-            self.assertEqual(json.loads(data)["projects"][str(workspace)]["untouched"], 3)
+            self.assertEqual(json.loads(data)["projects"][workspace.as_posix()]["untouched"], 3)
         before = store.read_bytes()
         policy = self.root / "policy"
         settings = policy / "managed-settings.json"
@@ -511,7 +511,7 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
                 self.assertEqual(store.read_bytes(), before)
             user_policy.unlink()
 
-        alias = json.dumps(str(workspace) + "/")
+        alias = json.dumps(workspace.as_posix() + "/")
         for malformed in (
             b'{"x":{"dup":1,"dup":2}}', b'{"projects":[]}', b'{"x":',
             f'{{"projects":{{{alias}:{{}}}}}}'.encode(),
@@ -622,18 +622,71 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
     async def test_claude_revoke_preserves_the_exact_entry_without_provenance(self):
         client, workspace, store, _ = self.native("claude")
         options = {"maintenance_window": True}
-        for original in ({}, {str(workspace): {}}, {str(workspace): {"hasTrustDialogAccepted": True}}):
+        for original in ({}, {workspace.as_posix(): {}}, {workspace.as_posix(): {"hasTrustDialogAccepted": True}}):
             with self.subTest(original=original):
                 store.write_text(json.dumps({"projects": original}), encoding="utf-8")
                 actions = (client.revoke_workspace_trust,)
-                if not original.get(str(workspace)):
+                if not original.get(workspace.as_posix()):
                     actions = (client.grant_workspace_trust, *actions)
                 for action in actions:
                     preview = await action("claude", workspace, dry_run=True, **options)
                     result = await action("claude", workspace, consent=True,
                                           preview_token=preview.report.preview_token, **options)
                     self.assertEqual(result.mutation_state, "verified_changed")
-                self.assertEqual(json.loads(store.read_bytes()), {"projects": {str(workspace): {}}})
+                self.assertEqual(json.loads(store.read_bytes()), {"projects": {workspace.as_posix(): {}}})
+
+    @needs_debug_core
+    async def test_claude_native_json_format_survives_grant_and_revoke(self):
+        client, workspace, store, _ = self.native("claude")
+        key = workspace.as_posix()
+        native = {
+            "zLast": {"second": ["ü", {"z": 2, "a": 1}], "first": 0},
+            "projects": {key: {"zLast": 3, "aFirst": []}, "other": {}},
+            "aFirst": False,
+        }
+        for ending in ("", "\n"):
+            with self.subTest(ending=ending):
+                original = (json.dumps(native, ensure_ascii=False, indent=2) + ending).encode()
+                store.write_bytes(original)
+                expected = json.loads(original)
+                expected["projects"][key]["hasTrustDialogAccepted"] = True
+                granted = (json.dumps(expected, ensure_ascii=False, indent=2) + ending).encode()
+                for action, expected_bytes in [
+                    (client.grant_workspace_trust, granted),
+                    (client.revoke_workspace_trust, original),
+                ]:
+                    preview = await action("claude", workspace, dry_run=True, maintenance_window=True)
+                    result = await action("claude", workspace, consent=True, maintenance_window=True,
+                                          preview_token=preview.report.preview_token)
+                    self.assertEqual(result.mutation_state, "verified_changed")
+                    self.assertEqual(store.read_bytes(), expected_bytes)
+
+    @needs_debug_core
+    @unittest.skipUnless(sys.platform == "win32", "Windows project keys")
+    async def test_claude_windows_legacy_key_is_ignored_and_revoked_only_at_exact_path(self):
+        client, workspace, store, _ = self.native("claude")
+        options = {"maintenance_window": True}
+        legacy = str(workspace)
+        key = workspace.as_posix()
+        child = str(workspace / "child")
+        field = "hasTrustDialogAccepted"
+        for canonical, state in (({}, "absent"), ({key: {field: True}}, "trusted"),
+                                 ({key: {field: False}}, "denied")):
+            with self.subTest(state=state):
+                projects = {legacy: {field: True, "keep": 1}, child: {field: True}, **canonical}
+                store.write_text(json.dumps({"projects": projects}, indent=2), encoding="utf-8")
+                result = await client.inspect_workspace_trust("claude", workspace, **options)
+                self.assertEqual(result.report.current.stored, state)
+                preview = await client.revoke_workspace_trust("claude", workspace, dry_run=True, **options)
+                result = await client.revoke_workspace_trust(
+                    "claude", workspace, consent=True, preview_token=preview.report.preview_token, **options,
+                )
+                self.assertEqual(result.mutation_state, "verified_changed")
+                self.assertEqual(result.report.current.stored, "denied" if state == "denied" else "absent")
+                projects[legacy].pop(field)
+                if state == "trusted":
+                    projects[key].pop(field)
+                self.assertEqual(json.loads(store.read_bytes())["projects"], projects)
 
     @needs_debug_core
     async def test_codex_missing_store_names_config(self):

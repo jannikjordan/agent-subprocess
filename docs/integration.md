@@ -374,7 +374,15 @@ most 128 entries and 31 sibling directories. Codex deletes project tables
 that contain only trust on revoke. Move comments attached to the trust entry
 or to a table that revoke would delete before requesting a preview. Claude
 revoke removes the trust field and keeps the project entry, even if it
-becomes empty. The store does not record who created a project entry. [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
+becomes empty. The store does not record who created a project entry.
+Trust edits preserve the order, whitespace and final newline of unrelated
+content. Claude normally writes two-space JSON with no final newline.
+On Windows, the library uses Claude's forward-slash project key and
+preserves its case. It refuses paths whose Unicode spelling would change
+under Claude's NFC normalization. Inspect ignores legacy backslash trust entries.
+Revoke clears a legacy grant only for the exact workspace and keeps other
+settings on that entry.
+[Claude managed settings](https://code.claude.com/docs/en/managed-settings)
 
 Workspace trust maintenance inherits the CLI's filesystem permission
 model. Profile ownership, modes and ACLs are the user's responsibility.

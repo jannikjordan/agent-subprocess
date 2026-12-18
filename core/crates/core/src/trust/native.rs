@@ -208,11 +208,22 @@ fn state(stored: &'static str) -> State {
 /// Refuse alternate provider spellings and paths resolving to the same directory.
 fn exact_project(projects: &serde_json::Map<String, Value>, workspace: &Path) -> Result<String> {
     let key = workspace.to_str().ok_or(UNSAFE)?;
+    reject_project_aliases(
+        projects.keys().map(String::as_str),
+        workspace,
+        |candidate| candidate == key,
+    )?;
+    Ok(key.to_owned())
+}
+
+fn reject_project_aliases<'a>(
+    projects: impl Iterator<Item = &'a str>,
+    workspace: &Path,
+    exact: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let key = workspace.to_str().ok_or(UNSAFE)?;
     let workspace_id = paths::canonical_directory(workspace)?;
-    for candidate in projects
-        .keys()
-        .filter(|candidate| candidate.as_str() != key)
-    {
+    for candidate in projects.filter(|candidate| !exact(candidate)) {
         if candidate
             .trim_end_matches(std::path::is_separator)
             .eq_ignore_ascii_case(key)
@@ -224,7 +235,7 @@ fn exact_project(projects: &serde_json::Map<String, Value>, workspace: &Path) ->
             return Err(CONFIG);
         }
     }
-    Ok(key.to_owned())
+    Ok(())
 }
 
 #[cfg(test)]
