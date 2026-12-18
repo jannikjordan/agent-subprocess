@@ -10,6 +10,11 @@
   The SDK surfaces the short-lived challenge only on the sign-in event stream.
   [Host authentication](docs/session-contract.md#host-authentication)
 
+- The Python SDK and core add guarded workspace trust inspection, grant and
+  revoke operations. Trust operations require a host-enforced maintenance
+  window. Provider activation is pending.
+  [Workspace trust](docs/session-contract.md#workspace-trust-operations)
+
 ## 0.8.0
 
 Released 2026-12-17.

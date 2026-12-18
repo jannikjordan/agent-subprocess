@@ -19,7 +19,7 @@ path = "src/main.rs"
 schema-fixtures = []
 
 [dependencies]
-serde.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "io-util"] }
 toml = { workspace = true, features = ["std", "parse"] }

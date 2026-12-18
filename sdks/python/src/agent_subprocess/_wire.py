@@ -122,6 +122,10 @@ _LIMIT_KINDS = ("session", "weekly")
 _SDK_ACTIVITY = "stream_truncated"
 
 
+if TYPE_CHECKING:
+    from ._trust import WorkspaceTrustResult
+
+
 class WireError(Exception):
     """A frame that cannot be sent or must not be believed."""
 
@@ -1179,12 +1183,14 @@ _FINISHED = {
         "providers": _FORBIDDEN,
         "session": _FORBIDDEN,
         "auth": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN,
     },
     "inventory": {
         "providers": Field(_is_list, inner=(_PROVIDER_INFO,)),
         "result": _FORBIDDEN,
         "session": _FORBIDDEN,
         "auth": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN,
     },
 }
 # The tables of each operation, by frame type.
@@ -1275,7 +1281,7 @@ class Finished:
     `truncated` is the core's own writer overflow and only a run reports it.
     """
 
-    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult
+    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult | WorkspaceTrustResult
     truncated: bool = False
     opt_ins: frozenset[str] = frozenset()
 

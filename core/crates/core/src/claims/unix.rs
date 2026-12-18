@@ -31,7 +31,7 @@ impl Namespace {
         platform::create_private_directory(path)
     }
 
-    pub(super) fn verify_directory(&self, path: &Path, private: bool) -> io::Result<()> {
+    pub(crate) fn verify_directory(&self, path: &Path, private: bool) -> io::Result<()> {
         let info = fs::symlink_metadata(path)?;
         // On Linux the group mode bits include the POSIX ACL mask, which bounds
         // write access for named users and groups as well as the owning group.
@@ -49,7 +49,7 @@ impl Namespace {
         Ok(())
     }
 
-    pub(super) fn open_file(&self, path: &Path) -> io::Result<File> {
+    pub(crate) fn open_file(&self, path: &Path) -> io::Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)

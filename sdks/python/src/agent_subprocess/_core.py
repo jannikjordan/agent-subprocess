@@ -45,6 +45,7 @@ from ._auth import AuthEvent, AuthOperation
 from ._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_events import SessionFailure, SessionResult
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
+from ._trust import TrustOperation
 from ._wire import (
     CANCEL_FRAME,
     Finished,
@@ -278,7 +279,7 @@ class SessionOperation:
         ))
 
 
-Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation
+Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation | TrustOperation
 Sink = Callable[[RunEvent | AuthEvent | Finished], None]
 SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
 
@@ -310,7 +311,7 @@ class RequestFrame:
         return self.data
 
 
-def prepare(operation: RunOperation | InventoryOperation | AuthOperation) -> tuple[float, RequestFrame]:
+def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation) -> tuple[float, RequestFrame]:
     """Validate the budget and encode the request once, deadline left open.
 
     Raises `WireError` (`invalid_request`) for anything that cannot be sent.
@@ -320,7 +321,7 @@ def prepare(operation: RunOperation | InventoryOperation | AuthOperation) -> tup
 
 
 def _request_frame(
-    operation: RunOperation | InventoryOperation | AuthOperation, host_cwd: str | OSError | None = None,
+    operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation, host_cwd: str | OSError | None = None,
 ) -> RequestFrame:
     if isinstance(operation, RunOperation):
         return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
@@ -699,7 +700,7 @@ class _StartupEnded(Exception):
 class _Prepared:
     core: Path
     request: RequestFrame | bytes | SessionOpenEncodings
-    inbound: InboundFrames | SessionFrames
+    inbound: InboundFrames | SessionFrames | TrustOperation
 
 
 @dataclass(frozen=True, slots=True)
@@ -1134,7 +1135,7 @@ class CoreTransport:
         self._unpiped: asyncio.Future[None] = self._loop.create_future()
         self._stdin: asyncio.WriteTransport | None = None
         # Built once the request is known to be valid: an invalid one fails before.
-        self._inbound: InboundFrames | SessionFrames | None = None
+        self._inbound: InboundFrames | SessionFrames | TrustOperation | None = None
         self._request: RequestFrame | bytes | SessionOpenEncodings | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
@@ -1644,7 +1645,15 @@ class CoreTransport:
         """Stamp the budget the caller just authorized and write at once."""
         assert self._request is not None
         request, self._request = self._request, None
-        self.write_frame(request if isinstance(request, bytes) else request.stamp(remaining))
+        frame = request if isinstance(request, bytes) else request.stamp(remaining)
+        if isinstance(self._operation, TrustOperation):
+            if self._facts.cancelled_at is not None or self._stdin_closed():
+                self._give_up_stdin()
+                self._evaluate()
+                return
+            # A write can deliver a prefix before the transport reports failure.
+            self._operation.dispatched = True
+        self.write_frame(frame)
 
     def _on_flushed(self) -> None:
         if self._opening_hello is not None and self._stdin_closed():

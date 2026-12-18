@@ -54,10 +54,15 @@ from ._session_events import (
     UsageUpdate,
 )
 
+from ._trust import WorkspaceTrustError, WorkspaceTrustReport, WorkspaceTrustResult
+
 __all__ = [
     "AuthAction", "AuthBrowserChallenge", "AuthCancellation", "AuthDeviceChallenge", "AuthEvent",
     "AuthFinished", "AuthMethod", "AuthOutcome", "AuthResult", "AuthSession", "AuthStarted",
     "AuthState", "AuthTerminalStarted",
+    "WorkspaceTrustError",
+    "WorkspaceTrustReport",
+    "WorkspaceTrustResult",
     "AuthStatus",
     "Client",
     "EventKind",

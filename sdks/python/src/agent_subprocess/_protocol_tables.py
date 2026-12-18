@@ -18,6 +18,22 @@ AUTH_ERROR_CODES = frozenset({"auth_busy", "auth_device_disabled", "auth_flow_fa
     "unsupported_setting"})
 AUTH_FEATURES = frozenset({"auth_status", "browser_sign_in", "device_sign_in", "sign_out",
     "terminal_sign_in"})
+TRUST_STORED = frozenset({"absent", "denied", "trusted"})
+TRUST_EFFECTIVE = frozenset({"denied", "trusted", "undecided"})
+TRUST_DISPOSITIONS = frozenset({"changed", "inspected", "no_change", "previewed"})
+TRUST_LINKED_EFFECTS = frozenset({"does_not_inherit", "may_inherit"})
+TRUST_CODES = frozenset({"cancelled", "cli_missing", "core_error", "invalid_request",
+    "protocol_error", "provider_error", "timeout", "unsupported_setting"})
+TRUST_REASONS = frozenset({"workspace_trust_cancelled", "workspace_trust_config",
+    "workspace_trust_consent", "workspace_trust_denied", "workspace_trust_drift",
+    "workspace_trust_executable", "workspace_trust_invalid", "workspace_trust_lock_busy",
+    "workspace_trust_managed", "workspace_trust_path", "workspace_trust_preview",
+    "workspace_trust_profile_busy", "workspace_trust_scope", "workspace_trust_teardown",
+    "workspace_trust_timeout", "workspace_trust_unqualified", "workspace_trust_verification_failed",
+    "workspace_trust_window"})
+TRUST_OUTCOMES = frozenset({"error", "success"})
+TRUST_MUTATIONS = frozenset({"not_started", "unknown", "verified_changed", "verified_unchanged"})
+TRUST_HELPERS = frozenset({"stopped", "unconfirmed"})
 PROVIDERS = frozenset({"claude", "codex"})
 ERROR_CODES = frozenset({"auth_check_failed", "auth_required", "cancelled", "cli_missing",
     "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error",

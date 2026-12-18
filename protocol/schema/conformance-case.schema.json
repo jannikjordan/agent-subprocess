@@ -1234,6 +1234,7 @@
         "output_schema",
         "reports",
         "answer_deltas",
+        "workspace_trust",
         "approval_policy",
         "x_test_interactive",
         "x_test_interactive_control"

@@ -385,6 +385,16 @@ locks. Codex cancellation waits briefly for a late login ID when necessary,
 attempts the provider cancel RPC when it has an ID, and reaps the App Server
 before taking any follow-up snapshot.
 
+### Workspace trust
+
+The SDK requires `workspace_trust` in `hello.features` before sending a
+workspace trust request. The operation has its own `operation_id`,
+provider, action, workspace and deadline. It accepts cancel or stdin EOF
+and returns one `finished.workspace_trust` result. That result is exclusive
+of the run, inventory, session and auth result members. The [workspace
+trust schema](../protocol/schema/workspace-trust.schema.json) defines the
+request and the independent mutation and helper states.
+
 ### Provider inventory
 
 An inventory has no events. `finished.providers` always holds two entries,

@@ -13,6 +13,9 @@
     "AuthStarted",
     "AuthState",
     "AuthTerminalStarted",
+    "WorkspaceTrustError",
+    "WorkspaceTrustReport",
+    "WorkspaceTrustResult",
     "AuthStatus",
     "Client",
     "EventKind",
@@ -294,6 +297,160 @@
         ]
       }
     },
+    "WorkspaceTrustError": {
+      "kind": "class",
+      "doc": "A trust operation failed or was cancelled. See result for its state.",
+      "methods": {
+        "__init__": {
+          "kind": "function",
+          "signature": "(self, result: agent_subprocess.WorkspaceTrustResult)",
+          "doc": "Keep the structured result without displaying paths or provider data."
+        }
+      }
+    },
+    "WorkspaceTrustReport": {
+      "kind": "class",
+      "doc": "Validated display values and observed or proposed trust.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(workspace: str, profile: str, disposition: str, prior: agent_subprocess.WorkspaceTrustState, current: agent_subprocess.WorkspaceTrustState, preview_token: str | None = None, future_linked_checkouts: str | None = None) -> None",
+        "fields": [
+          {
+            "name": "workspace",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "profile",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "disposition",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "prior",
+            "type": "agent_subprocess.WorkspaceTrustState",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "current",
+            "type": "agent_subprocess.WorkspaceTrustState",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "preview_token",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "future_linked_checkouts",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          }
+        ]
+      }
+    },
+    "WorkspaceTrustResult": {
+      "kind": "class",
+      "doc": "Terminal outcome with independent mutation and helper states.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(operation_id: str, provider: Literal['codex', 'claude'], outcome: str, mutation_state: str, helper_state: str, report: agent_subprocess.WorkspaceTrustReport | None = None, code: str | None = None, reason: str | None = None, message: str | None = None, effective_root: str | None = None) -> None",
+        "fields": [
+          {
+            "name": "operation_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "mutation_state",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "helper_state",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "report",
+            "type": "agent_subprocess.WorkspaceTrustReport | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "code",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "reason",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "message",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "effective_root",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          }
+        ]
+      }
+    },
     "AuthStatus": {
       "kind": "literal",
       "values": [
@@ -312,6 +469,16 @@
           "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 15) -> agent_subprocess.AuthResult",
           "doc": "Read account and subscription eligibility without refreshing credentials."
         },
+        "grant_workspace_trust": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], folder: str | pathlib.Path, *, maintenance_window: bool, dry_run: bool = False, consent: bool = False, preview_token: str | None = None, deadline_seconds: float = 15) -> agent_subprocess.WorkspaceTrustResult",
+          "doc": "Preview or apply a grant of native workspace trust."
+        },
+        "inspect_workspace_trust": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], folder: str | pathlib.Path, *, maintenance_window: bool, deadline_seconds: float = 15) -> agent_subprocess.WorkspaceTrustResult",
+          "doc": "Read native workspace trust under a host-enforced maintenance window."
+        },
         "list_providers": {
           "kind": "coroutine",
           "signature": "(self, *, include_usage: bool = False, deadline_seconds: float = 15, operation: Literal['run', 'interactive', 'auth'] | None = None) -> tuple[agent_subprocess.ProviderInfo, agent_subprocess.ProviderInfo]",
@@ -321,6 +488,11 @@
           "kind": "coroutine",
           "signature": "(self, request: agent_subprocess.SessionRequest) -> agent_subprocess.AssistantSession",
           "doc": "Open interactive transport; readiness or refusal arrives on its event stream."
+        },
+        "revoke_workspace_trust": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], folder: str | pathlib.Path, *, maintenance_window: bool, dry_run: bool = False, consent: bool = False, preview_token: str | None = None, deadline_seconds: float = 15) -> agent_subprocess.WorkspaceTrustResult",
+          "doc": "Preview or apply removal of the exact native workspace trust grant."
         },
         "run": {
           "kind": "coroutine",

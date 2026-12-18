@@ -691,6 +691,20 @@ sign-in and sign-out are marked `not live-verified` pending isolated live
 checks. Browser and terminal sign-in are unavailable. Claude returns no
 auth entries in this bundle.
 
+## Workspace trust operations
+
+The Python client exposes `inspect_workspace_trust()`,
+`grant_workspace_trust()`, and `revoke_workspace_trust()`. Each takes a
+provider, an absolute folder, and `maintenance_window=True`. The caller
+must enforce the maintenance window. For a grant or revoke, request a
+preview with `dry_run=True`. Applying the change requires explicit
+`consent=True` and the current preview token for that action and folder.
+
+A `WorkspaceTrustResult` reports the mutation state and helper state
+separately. On failure, `WorkspaceTrustError.result` carries those states.
+Provider activation is pending, so these calls currently refuse native
+trust changes.
+
 ## Provider inventory
 
 Use `await client.list_providers(include_usage=False, deadline_seconds=15)` to
