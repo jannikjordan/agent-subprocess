@@ -72,14 +72,17 @@ impl Answer {
 
     /// Publish the authoritative final answer of a successfully completed turn.
     pub async fn complete(&self, turn: u64, events: &ProviderEvents) -> Result<()> {
-        let text = self
-            .items
-            .final_text()
-            .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| {
-                Failure::protocol("Codex completed the turn without one final answer.")
-            })?;
-        emit(events, turn, "answer_snapshot", json!({"text":text})).await
+        let text = self.items.final_text()?;
+        if text.is_some() || self.shown.is_some() {
+            emit(
+                events,
+                turn,
+                "answer_snapshot",
+                json!({"text":text.unwrap_or_default()}),
+            )
+            .await?;
+        }
+        Ok(())
     }
 }
 

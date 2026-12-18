@@ -725,6 +725,43 @@ async fn configured_codex_refuses_account_requirements_and_experimental_failures
 }
 
 #[tokio::test]
+async fn configured_codex_experimental_probe_uses_the_startup_deadline() {
+    let codex = Codex::new();
+    let mut steps = codex.turn(answer("Answer"));
+    let response = steps
+        .iter()
+        .position(|step| step["send"]["id"] == 7)
+        .unwrap();
+    steps.splice(
+        response..response,
+        [
+            json!({"touch":"experimental-probe-received"}),
+            json!({"wait_for_file":"experimental-probe-release"}),
+        ],
+    );
+    codex.script(steps);
+    let (result, _) = codex
+        .case
+        .run_controlled(
+            codex.request(),
+            codex.case.fixture(),
+            vec![],
+            |_, _, _| async {
+                wait_file(&codex.base.join("experimental-probe-received"))
+                    .await
+                    .unwrap();
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(2)).await;
+                tokio::time::resume();
+                fs::write(codex.base.join("experimental-probe-release"), []).unwrap();
+            },
+        )
+        .await;
+    assert_eq!(result["result"]["text"], "Answer", "{result}");
+    codex.assert_no_failed_assertions();
+}
+
+#[tokio::test]
 async fn configured_codex_requires_existing_unchanged_native_trust() {
     let message = "Codex user configuration requires an already trusted workspace. Review workspace trust in Codex before requesting permissions=\"user_cli\".";
     let untrusted = |codex: &Codex| json!({ (codex.cwd()): {"trust_level":"untrusted"} });
@@ -838,6 +875,18 @@ async fn configured_codex_applies_the_final_item_rule() {
         ),
         completed("completed"),
     ];
+    let tool_only = vec![
+        notify(
+            "item/completed",
+            json!({"threadId":ID,"turnId":TURN,"item":{"id":"cmd","type":"commandExecution",
+                "status":"completed","command":"echo synthetic","exitCode":0,"aggregatedOutput":"synthetic"}}),
+        ),
+        completed("completed"),
+    ];
+    let incomplete = vec![
+        message("item/started", "m1", Some("final_answer"), ""),
+        completed("completed"),
+    ];
     for (name, traffic, text) in [
         (
             "commentary then final",
@@ -852,7 +901,9 @@ async fn configured_codex_applies_the_final_item_rule() {
             other_turn_and_thread,
             Some("Bound"),
         ),
-        ("reasoning only", reasoning_only, None),
+        ("reasoning only", reasoning_only, Some("")),
+        ("tool only", tool_only, Some("")),
+        ("incomplete", incomplete, None),
     ] {
         let codex = Codex::new();
         codex.script(codex.turn(traffic));
@@ -1242,7 +1293,7 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
     let cases = [
         (
             "nonzero exit",
-            vec![json!({"sleep_ms":600}), json!({"exit":3})],
+            vec![json!({"exit":3})],
             "The CLI exited unsuccessfully after its answer.",
         ),
         (
@@ -1260,24 +1311,27 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
         ),
         (
             "lingering child holding stdout",
-            vec![
-                json!({"spawn":{"steps":[{"wait_for_file":"never-released"}]}}),
-                json!({"exit":0}),
-            ],
+            vec![json!({"exit":0})],
             open,
         ),
     ];
     for (name, tail, message) in cases {
         let codex = Codex::new();
-        let mut steps = codex.turn(answer("Answer"));
+        let mut traffic = answer("Answer");
+        if name == "lingering child holding stdout" {
+            // Inherit stdout before the answer starts the close deadline.
+            traffic.insert(
+                0,
+                json!({"spawn":{"steps":[{"wait_for_file":"never-released"}]}}),
+            );
+        }
+        let mut steps = codex.turn(traffic);
         steps.extend(tail);
         codex.script(steps);
         let (result, _) = codex.run().await;
         assert_eq!(result["result"]["status"], "failed", "{name}: {result}");
         assert_eq!(result["result"]["error"]["message"], message, "{name}");
-        let mut again_steps = codex.turn(answer("Again"));
-        again_steps.push(json!({"sleep_ms":600}));
-        codex.script(again_steps);
+        codex.script(codex.turn(answer("Again")));
         let (again, _) = codex.run().await;
         assert_eq!(again["result"]["text"], "Again", "{name}: {again}");
     }
@@ -1505,7 +1559,6 @@ async fn configured_codex_validates_stdout_after_closing_input() {
             vec![settings("never")],
             Some("Codex returned a different approval policy."),
         ),
-        ("delayed end", vec![json!({"sleep_ms":600})], None),
         ("never closes", vec![slow.clone()], Some(unfinished)),
         (
             "unfinished frame",
@@ -1515,7 +1568,8 @@ async fn configured_codex_validates_stdout_after_closing_input() {
         (
             "unchanged reports",
             vec![
-                json!({"sleep_ms":600}),
+                json!({"touch":"waiting-for-late-reports"}),
+                json!({"wait_for_file":"release-late-reports"}),
                 completed("completed"),
                 settings("on-request"),
                 account_updated(json!("chatgpt"), json!("plus")),
@@ -1533,7 +1587,26 @@ async fn configured_codex_validates_stdout_after_closing_input() {
         steps.extend(serde_json::from_str::<Vec<Value>>(&late).unwrap());
         steps.push(json!({"exit":0}));
         codex.script(steps);
-        let (result, _) = codex.run().await;
+        let (result, _) = codex
+            .case
+            .run_controlled(
+                codex.request(),
+                codex.case.fixture(),
+                vec![],
+                |_, _, _| async {
+                    if name == "unchanged reports" {
+                        wait_file(&codex.base.join("waiting-for-late-reports"))
+                            .await
+                            .unwrap();
+                        // Exercise the post-answer allowance beyond the former 250 ms budget.
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_millis(600)).await;
+                        tokio::time::resume();
+                        fs::write(codex.base.join("release-late-reports"), []).unwrap();
+                    }
+                },
+            )
+            .await;
         match message {
             Some(message) => assert_eq!(
                 result["result"]["error"]["message"], message,
@@ -2094,7 +2167,7 @@ pub(super) fn delta_case() -> (Case, RunFrame, Fixture) {
             "item/agentMessage/delta",
             json!({"threadId":ID,"turnId":TURN,"itemId":"m1","delta":"Answer"}),
         ),
-        json!({"wait_for_file":"delta-release","timeout_ms":15000}),
+        json!({"wait_for_file":"delta-release","timeout_ms":FIXTURE_BUDGET.as_millis()}),
         json!({"touch":"delta-completed"}),
         message("item/completed", "m1", Some("final_answer"), "Answer"),
         completed("completed"),

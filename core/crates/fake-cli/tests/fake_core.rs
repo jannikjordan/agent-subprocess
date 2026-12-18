@@ -408,7 +408,7 @@ fn a_blocked_writer_stays_blocked_during_the_prefix_pause_and_finishes_after_rel
         { "emit": hello() },
         { "read_stdin": { "bytes": 5 } },
         { "touch": "ready" },
-        { "wait_for_file": "release" },
+        { "wait_for_file": "release", "timeout_ms": (2 * PATIENCE).as_millis() },
         { "read_stdin": {} },
     ] }));
     core.stdout().frame();
@@ -442,8 +442,9 @@ fn a_blocked_writer_stays_blocked_during_the_prefix_pause_and_finishes_after_rel
     if !finished {
         let _ = core.child.kill();
     }
-    let _ = writer.join();
+    let outcome = writer.join();
     assert!(finished, "the writer stayed blocked after the release");
+    outcome.unwrap();
     assert_eq!(core.exit_code(), Some(0));
     assert_eq!(inbound(&core.observations()), payload);
 }

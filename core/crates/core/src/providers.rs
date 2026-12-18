@@ -315,7 +315,7 @@ const CODEX_ROUTING_CONFIG: [&str; 5] = [
     "cli_auth_credentials_store='auto'",
     "check_for_update_on_startup=false",
 ];
-const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 17] = [
+const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 18] = [
     "web_search='disabled'",
     "project_doc_max_bytes=0",
     "project_root_markers=[]",
@@ -327,6 +327,7 @@ const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 17] = [
     "features.fast_mode=false",
     "features.goals=false",
     "features.hooks=false",
+    "features.image_generation=false",
     "features.memories=false",
     "features.multi_agent=false",
     "features.remote_control=false",
@@ -1276,14 +1277,19 @@ impl CodexAuthority {
         Ok(false)
     }
 
-    fn final_completion(&self) -> Option<&AssistantCompletion> {
-        let mut candidates = self.items.values().filter_map(|item| match item {
-            CodexItem::Assistant {
-                phase,
-                completion: Some(completion),
-            } if !self.has_phase || phase.as_deref() == Some("final_answer") => Some(completion),
+    fn final_candidates(&self) -> impl Iterator<Item = Option<&AssistantCompletion>> {
+        self.items.values().filter_map(|item| match item {
+            CodexItem::Assistant { phase, completion }
+                if !self.has_phase || phase.as_deref() == Some("final_answer") =>
+            {
+                Some(completion.as_ref())
+            }
             _ => None,
-        });
+        })
+    }
+
+    fn final_completion(&self) -> Option<&AssistantCompletion> {
+        let mut candidates = self.final_candidates().flatten();
         let answer = candidates.next()?;
         candidates.next().is_none().then_some(answer)
     }
@@ -1372,8 +1378,15 @@ impl CodexTurnAnswer {
         )
     }
 
-    pub(crate) fn final_text(&self) -> Option<&str> {
-        self.0.final_text()
+    pub(crate) fn final_text(&self) -> Result<Option<&str>, Failure> {
+        let mut candidates = self.0.final_candidates();
+        match (candidates.next(), candidates.next()) {
+            (None, _) => Ok(None),
+            (Some(Some(answer)), None) => Ok(Some(&answer.text)),
+            _ => Err(Failure::protocol(
+                "Codex completed the turn with an incomplete or ambiguous final answer.",
+            )),
+        }
     }
 }
 

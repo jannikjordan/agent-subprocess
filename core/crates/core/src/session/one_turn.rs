@@ -542,7 +542,7 @@ pub(crate) async fn run(
             } else {
                 execution.err().or_else(|| state.failure.take()).or_else(|| {
                     if state.interrupted { Some(cancelled()) } else {
-                        (!state.completed || state.text.trim().is_empty()).then(|| Failure::protocol("The CLI ended without a usable completed answer."))
+                        (!state.completed).then(|| Failure::protocol("The CLI ended without a completed turn."))
                     }
                 })
             };

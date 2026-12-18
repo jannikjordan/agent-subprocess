@@ -299,7 +299,8 @@ while data := os.read(read, 65536):
         delivered, snapshots, events = [], [], []
         selected = RunRequest(provider, descriptor['cwd'], Prompt.text('Synthetic\n"escaped"'),
                               permissions='user_cli', workspace_trusted=True, answer_deltas=True,
-                              model=descriptor['model'], effort=descriptor['effort'], deadline_seconds=10)
+                              model=descriptor['model'], effort=descriptor['effort'],
+                              deadline_seconds=descriptor['deadline_seconds'])
         with patch.object(tables, 'RUN_EVIDENCE', evidence(provider)), patch.object(
             _core, '_spawn_core', connect
         ), patch.object(_core._CorePipe, 'data_received', capture_stderr), patch.dict(

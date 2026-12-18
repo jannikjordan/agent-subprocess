@@ -1216,6 +1216,19 @@ impl<'a> Connection<'a> {
                 let turn = self.turn.as_mut().unwrap();
                 self.events.stop_grants(turn.id);
                 turn.outcome = Some(outcome);
+                if self.settings.configured.is_some()
+                    && outcome == "completed"
+                    && frame["result"] == ""
+                {
+                    // A terminal empty result supersedes any interim assistant text.
+                    super::session_events::emit(
+                        self.events,
+                        turn.id,
+                        "answer_snapshot",
+                        json!({"text":""}),
+                    )
+                    .await?;
+                }
                 if !closing && let Some(usage) = super::usage(frame.get("usage")) {
                     super::session_events::emit(
                         self.events,

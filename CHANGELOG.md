@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- Restricted Codex runs explicitly disable native image generation. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
+- Configured Codex and Claude runs can succeed with empty text when the native
+  turn completes without a final answer. [Issue #201](https://github.com/jannikjordan/agent-subprocess/issues/201)
+- Configured Codex uses the startup deadline to verify App Server's
+  experimental API. A stalled probe reports a timeout. [Issue #199](https://github.com/jannikjordan/agent-subprocess/issues/199)
+
 ## 0.8.0
 
 Released 2026-12-17.

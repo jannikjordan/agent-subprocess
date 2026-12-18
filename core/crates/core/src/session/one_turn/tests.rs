@@ -446,15 +446,19 @@ async fn configured_refuses_missing_consent_and_feature_combinations() {
 }
 
 #[tokio::test]
-async fn configured_requires_completion_and_usable_text() {
-    for turn in [
-        vec![json!({"exit":true})],
-        vec![json!({"finish":"completed"})],
-        vec![json!({"finish":"failed"})],
+async fn configured_requires_successful_completion_even_without_text() {
+    for (terminal, status) in [
+        (json!({"exit":true}), "failed"),
+        (json!({"finish":"completed"}), "succeeded"),
+        (json!({"finish":"failed"}), "failed"),
     ] {
-        let case = Case::new(turn);
+        let case = Case::new(vec![terminal]);
         let (result, _) = case.run(case.request(), case.fixture()).await;
-        assert_eq!(result["result"]["status"], "failed", "{result}");
+        assert_eq!(result["result"]["status"], status, "{result}");
+        assert_eq!(
+            result["result"]["text"].as_str(),
+            (status == "succeeded").then_some("")
+        );
     }
 }
 
@@ -1016,6 +1020,41 @@ mod claude_configured {
         let mut value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         update(&mut value);
         fs::write(path, value.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_claude_completes_a_tool_only_turn_with_empty_text() {
+        for result_text in [None, Some("")] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let mut terminal = steps.pop().unwrap();
+                if let Some(text) = result_text {
+                    // The interim text must not become the final result.
+                    terminal["send"]["result"] = json!(text);
+                } else {
+                    steps.pop();
+                }
+                steps.extend([
+                    json!({"send":{"type":"assistant","session_id":ID,"message":{
+                        "model":"claude-managed-model","content":[
+                            {"type":"tool_use","id":"read","name":"Read","input":{"file_path":"sample.txt"}}
+                        ]}}}),
+                    json!({"send":{"type":"user","session_id":ID,"message":{"content":[
+                        {"type":"tool_result","tool_use_id":"read","content":"Synthetic"}
+                    ]}}}),
+                    terminal,
+                ]);
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+            assert_eq!(result["result"]["text"], "", "{result}");
+            assert!(
+                records(&case)
+                    .iter()
+                    .any(|record| record["completed"] == true)
+            );
+        }
     }
     #[tokio::test]
     async fn uc_alias_and_realistic_init_metadata_follow_the_configured_path() {
@@ -1676,13 +1715,16 @@ mod claude_configured {
             let (result, _) = case.run(request, fixture).await;
             assert_eq!(
                 result["result"]["status"],
-                if matches!(kind, "credits" | "delayed_zero") {
+                if matches!(kind, "credits" | "delayed_zero" | "empty") {
                     "succeeded"
                 } else {
                     "failed"
                 },
                 "{kind}: {result}"
             );
+            if kind == "empty" {
+                assert_eq!(result["result"]["text"], "");
+            }
             if kind == "nonzero" {
                 assert_eq!(
                     result["result"]["error"]["message"],
@@ -2204,7 +2246,7 @@ fn delta_case(provider: Provider) -> (Case, RunFrame, Fixture) {
                             stream(json!({"type":"message_start","message":{"id":"a1","model":"claude-managed-model"}})),
                             stream(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})),
                             stream(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Answer"}})),
-                            json!({"wait_for_file":"delta-release","timeout_ms":15000}),
+                            json!({"wait_for_file":"delta-release","timeout_ms":FIXTURE_BUDGET.as_millis()}),
                             json!({"touch":"delta-completed"}),
                         ]);
                 steps.insert(10, stream(json!({"type":"message_stop"})));
@@ -2232,7 +2274,8 @@ async fn configured_deltas_public_python_native_barrier() {
             let (case, request, fixture) = delta_case(provider);
             let descriptor = json!({"root":case.root.path(), "cwd":case.cwd, "argv":request.executable,
                 "provider":provider.name(), "cancel":cancel,
-                "model":request.selection.model,"effort":request.selection.effort});
+                "model":request.selection.model,"effort":request.selection.effort,
+                "deadline_seconds":request.deadline_seconds});
             let mut child = Command::new(&python)
                 .args([
                     "-m",
@@ -2387,15 +2430,17 @@ async fn stalled_policy_cancel(case: &Case, request: RunFrame, fixture: Fixture)
             wait_file(&case.root.path().join("policy-interrupted"))
                 .await
                 .unwrap();
-            // Freeze after the actual native interrupt is observed, then advance only
-            // the production control bound. Subprocess startup stays on the real clock.
+            // Advance to the input cutoff and let the child observe EOF before
+            // the rest of the close grace can expire.
             tokio::time::pause();
-            tokio::time::advance(CONTROL_TIMEOUT).await;
+            tokio::time::advance(CLOSE_GRACE / 2).await;
             tokio::time::resume();
+            wait_file(&case.root.path().join("policy-eof"))
+                .await
+                .unwrap();
         })
         .await;
     assert_eq!(result["result"]["status"], "cancelled", "{result}");
-    assert!(case.root.path().join("policy-eof").exists());
 }
 
 mod auto_approve_claude;

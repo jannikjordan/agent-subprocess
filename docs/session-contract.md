@@ -690,6 +690,8 @@ one `finished` event carrying a `RunResult`, including when startup fails.
 
 `RunResult` includes the run ID, provider and a `status` of `succeeded`,
 `failed`, `timed_out` or `cancelled`. A successful result carries `text`.
+For a configured one-turn run, `text` is `""` if the provider completes the
+turn without a final answer, for example after carrying out a tool action.
 Provider metadata such as `native_session_id`,
 `actual_model` and `usage` is optional. Requested values remain distinguishable
 from values observed in provider output. Partial text can be displayed during
@@ -721,10 +723,10 @@ provider stores and native IDs remain usable. NFS homes require trusted
 administration and working `flock`; cross-host coordination is not guaranteed.
 [Writer claim guarantees and recovery](protocol.md#session-writer-claims)
 
-Provider
-completion and a usable result are both required for success. Missing or
-malformed terminal output produces a protocol failure when no recognized
-provider failure explains the exit, even if the process exit code is zero.
+Success requires valid terminal output and a clean provider exit. Restricted
+runs also require a usable result. Missing or malformed terminal output
+produces a protocol failure when no recognized provider failure explains the
+exit, even if the process exit code is zero.
 A provider may continue after a denied tool call, so one tool denial alone
 does not determine the run status.
 

@@ -719,7 +719,13 @@ impl<'a> Connection<'a> {
         // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/lib.rs#L1234-L1253
         let method = "collaborationMode/list";
         let id = self.request(method, json!({}))?;
-        let until = startup.min(Instant::now() + Duration::from_secs(1));
+        // Configured launches require this reply, so use their startup budget.
+        // Chat can continue with scoped approvals disabled on older servers.
+        let until = if self.configured {
+            startup
+        } else {
+            startup.min(Instant::now() + Duration::from_secs(1))
+        };
         match timeout_at(until, self.wait_for_response(method, &id)).await {
             Ok(result) => Ok(result?.is_ok_and(|value| value["data"].is_array())),
             Err(_) => {
