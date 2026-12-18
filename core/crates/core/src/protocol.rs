@@ -1811,7 +1811,7 @@ fn write_frames(
                     undelivered_auth = if stop.is_set() {
                         Some(crate::host_auth::interruption(&stop))
                     } else if Instant::now() >= deadline {
-                        Some(Failure::timeout())
+                        Some(progress.timeout_failure())
                     } else {
                         None
                     };

@@ -393,8 +393,10 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                         )
                     } else if login == Some(Method::Device)
                         && error.code == -32600
-                        && error.message
-                            == "device code login is not enabled for this Codex server. Use the browser login or verify the server URL."
+                        && error
+                            .message
+                            .to_ascii_lowercase()
+                            .contains("device code login is not enabled")
                     {
                         Failure::new(
                             "auth_device_disabled",

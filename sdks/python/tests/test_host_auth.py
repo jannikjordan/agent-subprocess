@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import pickle
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -19,6 +20,10 @@ from agent_subprocess._auth import AuthOperation
 from agent_subprocess._wire import WireError
 
 LOGIN_ID = "00000000-0000-4000-8000-00000000aabb"
+DEVICE_TIMEOUT_HINT = (
+    "If the verification page reported an error, check that device code authorization is enabled "
+    "in ChatGPT Settings > Security."
+)
 STALE_ID = "00000000-0000-4000-8000-00000000bbbb"
 OUT = {"account": None, "requiresOpenaiAuth": True}
 ELIGIBLE = {"account": {"type": "chatgpt", "planType": "plus", "email": None}, "requiresOpenaiAuth": True}
@@ -223,63 +228,162 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 (self.root / "release-logout").touch()
                 await asyncio.wait_for(operation, 6)
 
-    async def test_claude_missing_logout_and_unknown_terminal(self):
+    async def test_claude_logout_discards_output_and_rejects_malformed_post_status(self):
+        for malformed in (7, {"unexpected": True}):
+            cli = self.install_claude(logout={
+                "expect_argv": ["auth", "logout"],
+                "require_null_stdio": True,
+                "before": [{"stdout": self.sentinel, "repeat": 5000}, {"stderr": self.sentinel, "repeat": 5000}],
+                "next_account": {"report_config_dir": True, "result": {
+                    "loggedIn": False, "authMethod": "none", "subscriptionType": malformed,
+                }},
+            })
+            result = await Client(executables={"claude": cli}).sign_out("claude")
+            self.assertEqual((result.outcome, result.status), ("failed", "unknown"))
+            self.assertNotIn(self.sentinel, repr(result))
+
+    async def test_claude_missing_logout(self):
         cli = self.install_claude(help={"raw": "Usage: claude auth [command]\nCommands:\n  status  Status"})
         client = Client(executables={"claude": cli})
         self.assertEqual((await client.sign_out("claude")).error.code, "unsupported_setting")
-        if sys.platform == "darwin" or (sys.platform == "linux" and not sys.stdin.isatty()):
-            async with client.start_sign_in("claude", method="terminal") as sign_in:
-                result = await sign_in.wait()
-            self.assertEqual(result.error.code, "unsupported_setting")
-        self.assertNotIn(["auth", "login"], [row["argv"] for row in launches(self.root, "claude")])
         self.assertNotIn(["auth", "logout"], [row["argv"] for row in launches(self.root, "claude")])
 
-    async def run_in_test_terminal(self):
-        if os.name == "nt" or os.environ.get("AGENT_SUBPROCESS_TEST_PTY") == "1":
-            return False
-        import pty
+    async def test_claude_terminal_refuses_detached_caller(self):
+        cli = self.install_claude()
+        flags = ({"creationflags": subprocess.DETACHED_PROCESS} if os.name == "nt"
+                 else {"start_new_session": True})
+        code = (
+            "import asyncio, sys; from agent_subprocess import Client\n"
+            "async def main():\n"
+            "    async with Client(executables={'claude': sys.argv[1]}).start_sign_in('claude', method='terminal') as op:\n"
+            "        print((await op.wait()).error.code)\n"
+            "asyncio.run(main())"
+        )
+        worker = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", code, str(cli), stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, **flags,
+        )
+        stdout, stderr = await asyncio.wait_for(worker.communicate(), 10)
+        self.assertEqual(worker.returncode, 0, stderr)
+        self.assertEqual(stdout.strip(), b"unsupported_setting")
+        self.assertEqual(launches(self.root, "claude"), [])
 
-        master, slave = pty.openpty()
-        try:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable, "-c",
-                "import fcntl, os, sys, termios, unittest; "
-                "fd = int(sys.argv[1]); "
-                "fcntl.ioctl(fd, termios.TIOCSCTTY, 0); "
-                "os.tcsetpgrp(fd, os.getpgrp()); "
-                "before = termios.tcgetattr(fd); "
-                "sys.path.insert(0, sys.argv[2]); "
-                "suite = unittest.defaultTestLoader.loadTestsFromName(sys.argv[3]); "
-                "result = unittest.TextTestRunner().run(suite); "
-                "assert os.tcgetpgrp(fd) == os.getpgrp(), 'foreground group was not restored'; "
-                "assert termios.tcgetattr(fd) == before, 'terminal settings were not restored'; "
-                "raise SystemExit(not result.wasSuccessful())",
-                str(slave), str(Path(__file__).parent),
-                f"{Path(__file__).stem}.{type(self).__name__}.{self._testMethodName}",
-                env={**os.environ, "AGENT_SUBPROCESS_TEST_PTY": "1"},
-                pass_fds=(slave,), start_new_session=True,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
+    async def run_in_test_terminal(self, *, background=False):
+        if os.environ.get("AGENT_SUBPROCESS_TEST_TERMINAL") == "1":
+            return False
+        import errno
+        import tempfile
+
+        loop = asyncio.get_running_loop()
+        terminal_output = bytearray()
+
+        def drain_terminal():
             try:
-                stdout, stderr = await asyncio.wait_for(process.communicate(), 30)
-            finally:
-                if process.returncode is None:
-                    process.kill()
-                    await process.wait()
-            self.assertEqual(process.returncode, 0, (stdout + stderr).decode(errors="replace"))
+                chunk = os.read(master, 8192)
+            except BlockingIOError:
+                return
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                chunk = b""
+            if chunk:
+                terminal_output.extend(chunk)
+                del terminal_output[:-65536]
+            else:
+                loop.remove_reader(master)
+
+        def close_terminal():
+            nonlocal master, slave
+            if master is not None:
+                loop.remove_reader(master)
+                # Darwin can wait for output to drain when closing the slave.
+                os.close(master)
+                os.close(slave)
+                master = slave = None
+
+        if os.name == "nt":
+            master = slave = None
+            options = {"creationflags": subprocess.CREATE_NEW_CONSOLE}
+        else:
+            import pty
+
+            master, slave = pty.openpty()
+            options = {"pass_fds": (slave,), "start_new_session": True}
+        try:
+            if master is not None:
+                # The worker may stay in tty teardown until the master reads.
+                os.set_blocking(master, False)
+                loop.add_reader(master, drain_terminal)
+            with tempfile.TemporaryFile(dir=self.root) as diagnostics:
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable, "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "from test_host_auth import _terminal_test_worker; "
+                    "_terminal_test_worker(sys.argv[2], int(sys.argv[3]), sys.argv[4] == 'True')",
+                    str(Path(__file__).parent),
+                    f"{Path(__file__).stem}.{type(self).__name__}.{self._testMethodName}",
+                    str(-1 if slave is None else slave), str(background),
+                    env={**os.environ, "AGENT_SUBPROCESS_TEST_TERMINAL": "1"},
+                    stdout=diagnostics, stderr=diagnostics, **options,
+                )
+                try:
+                    await asyncio.wait_for(process.wait(), 25)
+                except TimeoutError:
+                    diagnostics.seek(0)
+                    self.fail(f"terminal worker exceeded 25 seconds: {diagnostics.read(65536).decode(errors='replace')}")
+                finally:
+                    if process.returncode is None:
+                        close_terminal()
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            await asyncio.wait_for(process.wait(), 2)
+                        except TimeoutError:
+                            # Preserve the original timeout rather than waiting
+                            # indefinitely for a kernel-blocked worker.
+                            pass
+                diagnostics.seek(0)
+                output = diagnostics.read(65536)
+            if process.returncode == 77 and b"test PTY access denied" in output:
+                self.skipTest("the sandbox denied opening the test controlling terminal")
+            self.assertEqual(process.returncode, 0, output.decode(errors="replace"))
+            if master is not None:
+                drain_terminal()
+                if self._testMethodName.endswith("terminal_success"):
+                    self.assertIn(b"fake-terminal-challenge", terminal_output)
         finally:
-            os.close(slave)
-            os.close(master)
+            close_terminal()
         return True
+
+    async def test_claude_terminal_background_refusal(self):
+        if os.name == "nt":
+            self.skipTest("foreground process groups are POSIX")
+        if await self.run_in_test_terminal(background=True):
+            return
+        cli = self.install_claude()
+        async with Client(executables={"claude": cli}).start_sign_in("claude", method="terminal") as sign_in:
+            result = await sign_in.wait()
+        self.assertEqual(result.error.code, "unsupported_setting")
+        self.assertEqual(launches(self.root, "claude"), [])
 
     async def test_claude_terminal_cancel_cleans_descendant_and_locks_verification(self):
         if await self.run_in_test_terminal():
             return
+        descendant = [{"touch": "descendant-running"}, {"sleep_ms": 1800}, {"touch": "late-descendant"}]
+        spawn = {"spawn": {"steps": descendant}}
+        if os.name == "posix":
+            descendant[:0] = [{"setsid": True}, {"write_pid": "descendant-pid"}]
+            spawn = {"spawn": {"steps": [
+                {"write_pid": "intermediate-pid"}, spawn, {"sleep_ms": 250},
+                {"touch": "intermediate-exiting"}, {"exit": 0},
+            ]}}
         cli = self.install_claude(login={
             "expect_argv": ["auth", "login"],
             "before": [
-                {"spawn": {"steps": [{"sleep_ms": 1800}, {"touch": "late-descendant"}]}},
-                {"touch": "login-open"},
+                {"change_terminal_mode": True},
+                spawn,
                 {"sleep_ms": 15000},
             ],
         })
@@ -287,12 +391,26 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         async with client.start_sign_in("claude", method="terminal") as sign_in:
             events = sign_in.events()
             first = await asyncio.wait_for(anext(events), 8)
-            if os.name == "nt" and isinstance(first, AuthFinished) and first.result.error.code == "unsupported_setting":
-                self.skipTest("the host has no qualified visible terminal")
             self.assertIsInstance(first, AuthStarted)
             terminal = await asyncio.wait_for(anext(events), 8)
             self.assertIsInstance(terminal, AuthTerminalStarted)
-            self.assertTrue(await wait_for_path(self.root / "login-open", 5))
+            self.assertTrue(await wait_for_path(self.root / "descendant-running", 5))
+            if os.name == "posix":
+                self.assertTrue(await wait_for_path(self.root / "intermediate-exiting", 5))
+                escaped_pid = int((self.root / "descendant-pid").read_text())
+                intermediate = int((self.root / "intermediate-pid").read_text())
+                for _ in range(20):
+                    process = await asyncio.create_subprocess_exec(
+                        "/bin/ps", "-o", "ppid=", "-p", str(escaped_pid),
+                        stdout=asyncio.subprocess.PIPE,
+                    )
+                    parent, _ = await process.communicate()
+                    self.assertEqual(process.returncode, 0)
+                    if int(parent) != intermediate:
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    self.fail("the escaped descendant was never reparented")
             self.assertIn([True, True, True],
                           [row.get("direct_stdio") for row in observations(self.root, "claude")])
             sidecar = cli.with_name(cli.name + ".scenario.json")
@@ -302,6 +420,9 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             cancelling = asyncio.create_task(sign_in.cancel())
             try:
                 self.assertTrue(await wait_for_path(self.root / "claude-verifying", 5))
+                if os.name == "posix":
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(escaped_pid, 0)
                 self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "auth_busy")
             finally:
                 (self.root / "release-claude").touch()
@@ -312,15 +433,77 @@ class HostAuthTest(IsolatedAsyncioTestCase):
     async def test_claude_terminal_revokes_delayed_launch(self):
         if await self.run_in_test_terminal():
             return
-        cli = self.install_claude(login={"before": [{"touch": "unexpected-login"}]})
+        for phase in ("before", "after"):
+            with self.subTest(phase=phase):
+                gate = self.root / phase
+                gate.mkdir()
+                cli = self.install_claude(login={"before": [{"touch": "unexpected-login"}]})
+                client = Client(executables={"claude": cli})
+                with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"claude-terminal-{phase}-spawn:{gate}"}):
+                    async with client.start_sign_in("claude", method="terminal", deadline_seconds=8) as sign_in:
+                        try:
+                            self.assertTrue(await wait_for_path(gate / "exited", 5))
+                            sign_in._transport.cancel()
+                            self.assertTrue(await wait_for_path(gate / "cancel-observed", 5))
+                        finally:
+                            (gate / "resume").touch()
+                        result = await sign_in.wait()
+                self.assertEqual(result.outcome, "cancelled")
+                self.assertFalse((self.root / "unexpected-login").exists())
+
+    async def test_claude_terminal_launcher_failure(self):
+        if await self.run_in_test_terminal():
+            return
+        gate = self.root / "launch"
+        gate.mkdir()
+        cli = self.install_claude()
         client = Client(executables={"claude": cli})
-        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_SPAWN_DELAY": "claude-auth-terminal:1300"}):
-            async with client.start_sign_in("claude", method="terminal", deadline_seconds=1) as sign_in:
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"claude-terminal-before-spawn:{gate}"}):
+            async with client.start_sign_in("claude", method="terminal") as sign_in:
+                try:
+                    self.assertTrue(await wait_for_path(gate / "exited", 5))
+                    cli.unlink()
+                finally:
+                    (gate / "resume").touch()
                 result = await sign_in.wait()
-        if os.name == "nt" and result.error.code == "unsupported_setting":
-            self.skipTest("the host has no existing Windows console")
-        self.assertEqual(result.outcome, "timed_out")
-        self.assertFalse((self.root / "unexpected-login").exists())
+        self.assertEqual(result.error.code, "auth_flow_failed")
+
+    async def test_claude_terminal_success(self):
+        if await self.run_in_test_terminal():
+            return
+        cli = self.install_claude(login={
+            "before": [{"change_terminal_mode": True}, {"stdout": "fake-terminal-challenge\n"}],
+            "next_account": {"report_config_dir": True, "result": {
+                "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max",
+            }},
+        })
+        async with Client(executables={"claude": cli}).start_sign_in(
+            "claude", method="terminal", deadline_seconds=8,
+        ) as sign_in:
+            async with asyncio.timeout(12):
+                events = [event async for event in sign_in.events()]
+                result = await sign_in.wait()
+        self.assertEqual([type(event) for event in events], [AuthStarted, AuthTerminalStarted, AuthFinished])
+        self.assertEqual((result.outcome, result.status), ("succeeded", "signed_in_eligible"))
+        self.assertNotIn("fake-terminal-challenge", repr((events, result)))
+        if os.name == "nt":
+            self.assertIn("fake-terminal-challenge", _windows_console_text())
+
+    async def test_claude_terminal_windows_ctrl_c(self):
+        if os.name != "nt":
+            self.skipTest("Windows console control events")
+        if await self.run_in_test_terminal():
+            return
+        import ctypes
+
+        cli = self.install_claude(login={"before": [
+            {"change_terminal_mode": True}, {"touch": "ctrl-c-ready"}, {"sleep_ms": 15000},
+        ]})
+        async with Client(executables={"claude": cli}).start_sign_in("claude", method="terminal") as sign_in:
+            self.assertTrue(await wait_for_path(self.root / "ctrl-c-ready", 5))
+            self.assertTrue(ctypes.windll.kernel32.GenerateConsoleCtrlEvent(0, 0))
+            result = await asyncio.wait_for(sign_in.wait(), 6)
+        self.assertEqual((result.error.code, result.status), ("auth_flow_failed", "signed_out"))
 
     async def test_cancel_reaps_acknowledging_server_and_holds_backend_lock(self):
         client = self.install([
@@ -405,6 +588,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         result = events[-1].result
         self.assertEqual((result.outcome, result.cancellation, result.status),
                          ("timed_out", "missing_attempt", "signed_in_eligible"))
+        self.assertEqual(result.error.message, f"The authentication operation exceeded its deadline. {DEVICE_TIMEOUT_HINT}")
 
     async def test_watchdog_leaves_active_auth_lock_with_core(self):
         from agent_subprocess import _core
@@ -594,13 +778,21 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         await asyncio.wait_for(core.wait(), 5)
         core.stdin.close()
         self.assertNotIn(self.sentinel.encode(), stdout)
-        self.assertEqual(json.loads(stdout.splitlines()[-1])["auth"]["outcome"], "timed_out")
+        result = json.loads(stdout.splitlines()[-1])["auth"]
+        self.assertEqual(result["outcome"], "timed_out")
+        self.assertTrue(result["error"]["message"].endswith(DEVICE_TIMEOUT_HINT))
 
     async def test_raw_provider_failures_are_fixed(self):
         for number, (step, code) in enumerate((
             ({"send": {"id": 2, "error": {"code": -32000, "message": self.sentinel}}}, "auth_flow_failed"),
             ({"send": {"id": 2, "error": {"code": -32600, "message":
                 "device code login is not enabled for this Codex server. Use the browser login or verify the server URL."}}}, "auth_device_disabled"),
+            ({"send": {"id": 2, "error": {"code": -32600, "message":
+                f"Request rejected. Device Code Login Is Not Enabled on this host. {self.sentinel}"}}}, "auth_device_disabled"),
+            ({"send": {"id": 2, "error": {"code": -32600, "message":
+                f"Invalid account parameters. {self.sentinel}"}}}, "auth_flow_failed"),
+            ({"send": {"id": 2, "error": {"code": -32000, "message":
+                "device code login is not enabled"}}}, "auth_flow_failed"),
             ({"emit_raw": "{" + self.sentinel}, "auth_flow_failed"),
             ({"stdout": self.sentinel * 5000 + "\n"}, "auth_flow_failed"),
             (completed(STALE_ID, False, self.sentinel) | {"repeat": 17}, "auth_flow_failed"),
@@ -635,6 +827,86 @@ async def _next_auth_frame(stream):
         frame = json.loads(await stream.readline())
         if frame["type"] != "auth_keepalive":
             return frame
+
+
+def _windows_console_text():
+    import ctypes
+    import msvcrt
+
+    class Coord(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short)]
+
+    class BufferInfo(ctypes.Structure):
+        _fields_ = [
+            ("size", Coord), ("cursor", Coord), ("attributes", ctypes.c_ushort),
+            ("window", ctypes.c_short * 4), ("max_size", Coord),
+        ]
+
+    kernel = ctypes.windll.kernel32
+    with open("CONOUT$", "rb", buffering=0) as device:
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(device.fileno()))
+        info = BufferInfo()
+        assert kernel.GetConsoleScreenBufferInfo(handle, ctypes.byref(info))
+        start = max(0, info.cursor.y - 2)
+        count = info.size.x * (info.cursor.y - start + 1)
+        output = ctypes.create_unicode_buffer(count + 1)
+        read = ctypes.c_uint()
+        assert kernel.ReadConsoleOutputCharacterW(handle, output, count, Coord(0, start), ctypes.byref(read))
+        return output[:read.value]
+
+
+def _terminal_test_worker(test, fd, background):
+    import unittest
+
+    foreground_job = None
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        kernel = ctypes.windll.kernel32
+        assert kernel.SetConsoleCtrlHandler(None, 1)
+
+        def modes():
+            result = []
+            for name in ("CONIN$", "CONOUT$"):
+                with open(name, "rb", buffering=0) as device:
+                    mode = ctypes.c_uint()
+                    handle = ctypes.c_void_p(msvcrt.get_osfhandle(device.fileno()))
+                    assert kernel.GetConsoleMode(handle, ctypes.byref(mode))
+                    result.append(mode.value)
+            return result
+    else:
+        import fcntl
+        import termios
+
+        fcntl.ioctl(fd, termios.TIOCSCTTY, 0)
+        try:
+            terminal = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+        except PermissionError:
+            print("test PTY access denied", file=sys.stderr)
+            raise SystemExit(77)
+        os.close(terminal)
+        expected = os.getpgrp()
+        if background:
+            foreground_job = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], process_group=0)
+            expected = foreground_job.pid
+        os.tcsetpgrp(fd, expected)
+
+        def modes():
+            return os.tcgetpgrp(fd), termios.tcgetattr(fd)
+
+    try:
+        before = modes()
+        suite = unittest.defaultTestLoader.loadTestsFromName(test)
+        result = unittest.TextTestRunner().run(suite)
+        assert modes() == before, "terminal modes or foreground group changed"
+        if foreground_job is not None:
+            assert foreground_job.poll() is None, "foreground job was interrupted"
+        raise SystemExit(not result.wasSuccessful())
+    finally:
+        if foreground_job is not None:
+            foreground_job.terminate()
+            foreground_job.wait()
 
 
 async def _all_events(session):

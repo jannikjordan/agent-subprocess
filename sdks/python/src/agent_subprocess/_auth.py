@@ -23,6 +23,10 @@ AuthCancellation = Literal["accepted", "missing_attempt", "missing_acknowledgmen
 
 _BROWSER = "Codex's loopback callback on ports 1455 and 1457 can cancel another login on the same host."
 _PROBLEM = "The core sent an invalid authentication frame."
+_DEVICE_TIMEOUT = (
+    "If the verification page reported an error, check that device code authorization is enabled "
+    "in ChatGPT Settings > Security."
+)
 _MESSAGES = {
     "auth_busy": "Another operation is changing this provider's credentials.",
     "auth_device_disabled": "Enable device code authorization for Codex in ChatGPT Settings > Security.",
@@ -180,7 +184,13 @@ class AuthOperation:
     def inbound(self) -> "AuthFrames":
         return AuthFrames(self)
 
+    def _timeout_hint(self, error: RunError) -> RunError:
+        if error.code == "timeout" and self.provider == "codex" and self.method == "device":
+            return RunError("timeout", f"{error.message} {_DEVICE_TIMEOUT}")
+        return error
+
     def failure(self, error: RunError) -> Finished:
+        error = self._timeout_hint(error)
         outcome = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")
         return Finished(AuthResult(**self.identity(), outcome=outcome, status="unknown", error=error))
 
@@ -267,8 +277,14 @@ class AuthFrames(InboundFrames):
                 return None
             if outcome != {"timeout": "timed_out", "cancelled": "cancelled"}.get(code, "failed"):
                 return None
-            message = _BROWSER if code == "unsupported_setting" and self.operation.method == "browser" else _MESSAGES.get(code, _MESSAGES["core_error"])
-            error = RunError(code, message)
+            restoration = "The caller's terminal settings could not be restored."
+            if code == "auth_flow_failed" and self.operation.method == "terminal" and error["message"] == restoration:
+                message = restoration
+            elif code == "unsupported_setting" and self.operation.method == "browser":
+                message = _BROWSER
+            else:
+                message = _MESSAGES.get(code, _MESSAGES["core_error"])
+            error = self.operation._timeout_hint(RunError(code, message))
         self._finished = True
         return Finished(AuthResult(**self.operation.identity(), outcome=outcome, status=status,
                                    plan=plan, error=error, cancellation=cancellation))

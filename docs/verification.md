@@ -759,12 +759,13 @@ check.
 
 ## Claude host authentication
 
-Local fake-CLI checks cover the restricted status command, status
-contradictions, the exact logout command and idempotent logout. The Windows
-and Linux launchers are cross-checked from macOS. The POSIX lifecycle
-tests create a PTY and check direct handles, cancellation, descendant
-cleanup, and restoration of the foreground process group and terminal
-settings. The local sandbox denied access to `/dev/tty`, so the positive
-terminal lifecycle checks need a host that allows that device. The
-Windows lifecycle checks require an existing console. Isolated live
-sign-in and logout remain pending.
+Local fake-CLI checks cover restricted status, malformed post-logout
+status, logout with null handles, and idempotent logout. The Windows and
+Linux launchers cross-compile from macOS. Their native tests check direct
+handles, terminal restoration, cancellation during launch, and descendant
+cleanup. The macOS and Linux tests use a PTY and a fake descendant that
+calls `setsid()`. macOS also has an independent process-enumeration test
+that runs without a controlling terminal. The Windows tests use an
+isolated console for Ctrl+C delivery. The local macOS sandbox denies
+opening `/dev/tty`, so the positive PTY cases require a separate host.
+Isolated live sign-in and logout remain pending.

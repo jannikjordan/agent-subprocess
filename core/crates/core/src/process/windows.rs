@@ -13,7 +13,7 @@
 //! the job, and confirms only when every handle has signaled, the job has no
 //! active process and no process joined during the check.
 
-use super::{Child, ChildOutput, Spec, poll_until};
+use super::{Child, ChildOutput, Spec, StdioMode, poll_until};
 use crate::failure::{Error, Failure, Result};
 use crate::hooks;
 use std::collections::{HashMap, HashSet};
@@ -98,6 +98,7 @@ impl Owned {
 }
 
 pub struct Tree {
+    console: Option<Console>,
     suspended_thread: Option<Owned>,
     job: Option<Owned>,
     /// Every process seen in the job, by PID, with a handle that signals
@@ -667,83 +668,117 @@ fn process_ids(job: HANDLE) -> Option<Vec<u32>> {
     }
 }
 
-fn console_handles(inherit: bool) -> io::Result<(Owned, Owned)> {
-    use windows_sys::Win32::System::Console::GetConsoleMode;
+fn standard_device(name: &str, inherit: bool) -> io::Result<Owned> {
+    let path = wide(OsStr::new(name));
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: i32::from(inherit),
+    };
+    // SAFETY: the name and security attributes are live through CreateFileW.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &security,
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Owned(handle))
+}
 
-    fn open(name: &str, inherit: bool) -> io::Result<Owned> {
-        let path = wide(OsStr::new(name));
-        let security = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: ptr::null_mut(),
-            bInheritHandle: i32::from(inherit),
-        };
-        // SAFETY: the name and security attributes are live through CreateFileW.
-        let handle = unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                &security,
-                OPEN_EXISTING,
-                0,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+struct Console {
+    input: Owned,
+    output: Owned,
+    modes: [u32; 2],
+}
+
+impl Console {
+    fn open(inherit: bool) -> io::Result<Self> {
+        use windows_sys::Win32::System::Console::GetConsoleMode;
+
+        let input = standard_device("CONIN$", inherit)?;
+        let output = standard_device("CONOUT$", inherit)?;
+        let mut modes = [0; 2];
+        // SAFETY: both console handles and mode output slots are live.
+        unsafe {
+            check(GetConsoleMode(input.0, &mut modes[0]))?;
+            check(GetConsoleMode(output.0, &mut modes[1]))?;
         }
-        let handle = Owned(handle);
-        let mut mode = 0;
-        // SAFETY: the owned handle is open and mode is a writable DWORD.
-        check(unsafe { GetConsoleMode(handle.0, &mut mode) })?;
-        Ok(handle)
+        Ok(Self {
+            input,
+            output,
+            modes,
+        })
     }
 
-    Ok((open("CONIN$", inherit)?, open("CONOUT$", inherit)?))
+    fn restore(&self) -> io::Result<()> {
+        use windows_sys::Win32::System::Console::SetConsoleMode;
+
+        // SAFETY: both handles are still open and the modes came from GetConsoleMode.
+        unsafe {
+            let input = check(SetConsoleMode(self.input.0, self.modes[0]));
+            let output = check(SetConsoleMode(self.output.0, self.modes[1]));
+            input.and(output)
+        }
+    }
 }
 
 pub fn auth_terminal_available() -> bool {
-    console_handles(false).is_ok()
+    Console::open(false).is_ok()
 }
 
-pub fn spawn_auth_terminal(spec: &Spec) -> Result<Child> {
-    spawn_process(spec, true)
+unsafe extern "system" fn protect_core_from_ctrl_c(event: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+
+    i32::from(matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT))
 }
 
-pub fn spawn(spec: &Spec) -> Result<Child> {
-    spawn_process(spec, false)
-}
+pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
-fn spawn_process(spec: &Spec, terminal: bool) -> Result<Child> {
+    let terminal = mode == StdioMode::Terminal;
     let program = spec
         .argv
         .first()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     let job = create_job()?;
     let override_handle = assignment_override(&job)?;
-    let pipes = if terminal {
-        None
-    } else {
-        Some((pipe(true)?, pipe(false)?, pipe(false)?))
-    };
+    let pipes = (mode == StdioMode::Pipes)
+        .then(|| Ok::<_, io::Error>((pipe(true)?, pipe(false)?, pipe(false)?)))
+        .transpose()?;
     let console = if terminal {
-        Some(console_handles(true).map_err(|_| {
+        let console = Console::open(true).map_err(|_| {
             Failure::new("unsupported_setting", "The caller has no Windows console.")
-        })?)
+        })?;
+        // SAFETY: handlers are process-local. Clearing the inheritable ignore
+        // bit lets Claude receive Ctrl+C while the core keeps owning cleanup.
+        unsafe {
+            check(SetConsoleCtrlHandler(Some(protect_core_from_ctrl_c), 1))?;
+            check(SetConsoleCtrlHandler(None, 0))?;
+        }
+        Some(console)
     } else {
         None
     };
-    let handles = if let Some((input, output)) = &console {
-        [input.0, output.0, output.0]
+    let null = (mode == StdioMode::Null)
+        .then(|| standard_device("NUL", true))
+        .transpose()?;
+    let (handles, count) = if let Some(console) = &console {
+        ([console.input.0, console.output.0, console.output.0], 2)
+    } else if let Some(null) = &null {
+        ([null.0; 3], 1)
     } else {
         let ((_, input), (_, out), (_, err)) = pipes.as_ref().expect("piped mode has pipes");
-        [input.0, out.0, err.0]
+        ([input.0, out.0, err.0], 3)
     };
-    let pass_handles = if terminal {
-        &handles[..2]
-    } else {
-        &handles[..]
-    };
+    let pass_handles = &handles[..count];
     let job_handle = override_handle.as_ref().unwrap_or(&job).0;
     let mut attributes = Attributes::new(&job_handle, pass_handles).map_err(|_| contain_error())?;
 
@@ -757,10 +792,10 @@ fn spawn_process(spec: &Spec, terminal: bool) -> Result<Child> {
         startup.StartupInfo.hStdError,
     ] = handles;
     // The console provider stays suspended until the core accepts ownership.
-    let creation = if terminal {
-        CREATE_SUSPENDED
-    } else {
-        CREATE_NO_WINDOW
+    let creation = match mode {
+        StdioMode::Terminal => CREATE_SUSPENDED,
+        StdioMode::Null => CREATE_NO_WINDOW | CREATE_SUSPENDED,
+        StdioMode::Pipes => CREATE_NO_WINDOW,
     };
     startup.lpAttributeList = attributes.list();
     let application = wide(program);
@@ -805,7 +840,8 @@ fn spawn_process(spec: &Spec, terminal: bool) -> Result<Child> {
         stdout,
         stderr,
         tree: Tree {
-            suspended_thread: terminal.then_some(thread),
+            console,
+            suspended_thread: (mode != StdioMode::Pipes).then_some(thread),
             job: Some(job),
             members: vec![(information.dwProcessId, leader)],
             unresolved: Vec::new(),
@@ -1029,6 +1065,13 @@ impl Tree {
     /// confirmation.
     pub async fn kill_and_confirm(&mut self) -> bool {
         self.stop(true).await && self.gone()
+    }
+
+    /// Restore the caller's console after confirmed job cleanup.
+    pub fn restore_terminal(&mut self) -> io::Result<()> {
+        self.console
+            .take()
+            .map_or(Ok(()), |console| console.restore())
     }
 
     /// Close the job, which also ends anything still inside it.

@@ -150,6 +150,10 @@ impl Progress {
         envelope
     }
 
+    pub(crate) fn timeout_failure(&self) -> Failure {
+        auth_timeout(matches!(self, Self::Device(..)))
+    }
+
     pub(crate) fn is_challenge(&self) -> bool {
         !matches!(self, Self::Started)
     }
@@ -188,6 +192,16 @@ pub(crate) fn interruption(stop: &Stop) -> Failure {
     }
 }
 
+fn auth_timeout(device: bool) -> Failure {
+    if device {
+        return Failure::new(
+            "timeout",
+            "The authentication operation exceeded its deadline. If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.",
+        );
+    }
+    Failure::timeout()
+}
+
 pub(crate) async fn run(
     id: Identity,
     request: Option<Request>,
@@ -202,6 +216,10 @@ pub(crate) async fn run(
     };
     let mut snapshot = Snapshot::default();
     let mut cancellation = None;
+    let device = id.provider == Provider::Codex
+        && request
+            .as_ref()
+            .is_some_and(|request| request.method == Some(Method::Device));
     let result = match request {
         Some(request) => {
             let deadline = operation::deadline_after(request.seconds, start);
@@ -234,6 +252,13 @@ pub(crate) async fn run(
     result["status"] = json!(snapshot.status.name());
     result["plan"] = json!(snapshot.plan);
     result["cancellation"] = json!(cancellation);
+    let error = error.map(|error| {
+        if device && error.code == "timeout" {
+            auth_timeout(true)
+        } else {
+            error
+        }
+    });
     set_outcome(&mut result, error);
     writer.finish_auth(result);
 }

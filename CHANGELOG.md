@@ -5,8 +5,9 @@
 ### Added
 
 - Add Claude Code host authentication status and verified sign-out, plus
-  terminal sign-in through the caller's terminal on macOS and Linux or
-  existing console on Windows. Live authentication qualification is pending.
+  terminal sign-in through a foreground macOS or Linux terminal or an
+  existing Windows console. Linux requires child subreaper support. Live
+  qualification is pending.
 
 - The Python SDK and core expose Codex device-code sign-in, account status
   and sign-out. Read discovery with `list_providers(operation="auth")`.
@@ -21,6 +22,8 @@
 
 ### Fixed
 
+- Codex device sign-in reports disabled device authorization consistently
+  and points users to ChatGPT Security settings on timeout.
 - Restricted Codex runs explicitly disable native image generation. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
 - Configured Codex and Claude runs can succeed with empty text when the native
   turn completes without a final answer. [Issue #201](https://github.com/jannikjordan/agent-subprocess/issues/201)

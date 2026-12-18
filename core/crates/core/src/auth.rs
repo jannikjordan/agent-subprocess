@@ -666,6 +666,13 @@ fn decode_claude_account(
     code: i32,
     host_auth: bool,
 ) -> std::result::Result<ClaudeAccount, Failure> {
+    if host_auth
+        && ["authMethod", "apiProvider", "subscriptionType"]
+            .into_iter()
+            .any(|key| !matches!(data.get(key), None | Some(Value::Null | Value::String(_))))
+    {
+        return Err(unverified());
+    }
     let method = data.get("authMethod").and_then(Value::as_str);
     let provider = data.get("apiProvider").and_then(Value::as_str);
     let plan = data.get("subscriptionType").and_then(Value::as_str);

@@ -218,9 +218,18 @@ pub struct Child {
     tree: sys::Tree,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StdioMode {
+    Pipes,
+    Null,
+    Terminal,
+}
+
 type SpawnRequest = (
     Spec,
-    Option<(Stop, Instant)>,
+    StdioMode,
+    Stop,
+    Instant,
     oneshot::Sender<Result<Child>>,
 );
 static SPAWNER: OnceLock<std::sync::Mutex<sync_mpsc::Sender<SpawnRequest>>> = OnceLock::new();
@@ -236,20 +245,28 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
         .name("spawner".to_owned())
         .spawn(move || {
             let _context = runtime.enter();
-            for (spec, terminal, reply) in receiver {
+            for (spec, mode, stop, deadline, reply) in receiver {
                 #[cfg(debug_assertions)]
                 let delay = hooks::spawn_delay(spec.label);
-                let started = match terminal {
-                    Some((stop, _)) if stop.is_set() => Err(Failure::cancelled().into()),
-                    Some((_, deadline)) if Instant::now() >= deadline => {
-                        Err(Failure::timeout().into())
-                    }
-                    Some(_) => sys::spawn_auth_terminal(&spec),
-                    None => sys::spawn(&spec),
+                #[cfg(debug_assertions)]
+                if mode == StdioMode::Terminal {
+                    hooks::exit_gate("claude-terminal-before-spawn");
+                }
+                let started = if mode != StdioMode::Pipes && stop.is_set() {
+                    Err(Failure::cancelled().into())
+                } else if mode != StdioMode::Pipes && Instant::now() >= deadline {
+                    Err(Failure::timeout().into())
+                } else {
+                    sys::spawn(&spec, mode)
                 };
                 #[cfg(debug_assertions)]
-                if let (Ok(_), Some(delay)) = (&started, delay) {
-                    std::thread::sleep(delay);
+                if started.is_ok() {
+                    if mode == StdioMode::Terminal {
+                        hooks::exit_gate("claude-terminal-after-spawn");
+                    }
+                    if let Some(delay) = delay {
+                        std::thread::sleep(delay);
+                    }
                 }
                 // Nobody waits for an unclaimed process; dropping its tree
                 // kills and reaps it.
@@ -281,7 +298,9 @@ pub(crate) fn start_test_spawner() {
 
 fn request_spawn(
     spec: Spec,
-    terminal: Option<(Stop, Instant)>,
+    mode: StdioMode,
+    stop: Stop,
+    deadline: Instant,
 ) -> io::Result<oneshot::Receiver<Result<Child>>> {
     let (reply, receiver) = oneshot::channel();
     let spawner = SPAWNER
@@ -290,7 +309,7 @@ fn request_spawn(
     spawner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .send((spec, terminal, reply))
+        .send((spec, mode, stop, deadline, reply))
         .map_err(|_| io::Error::other("the spawner stopped"))?;
     Ok(receiver)
 }
@@ -466,7 +485,7 @@ async fn start_child(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child
     }
     #[cfg(test)]
     crate::run_test_hooks::before_spawn(&spec)?;
-    let mut child = spawn_contained(spec, stop, deadline, false).await?;
+    let mut child = spawn_contained(spec, stop, deadline, StdioMode::Pipes).await?;
     let started = before_stop(child.tree.start(), stop, deadline)
         .await
         .map_err(Error::from)
@@ -680,14 +699,25 @@ async fn spawn_contained(
     spec: Spec,
     stop: &Stop,
     deadline: Instant,
-    terminal: bool,
+    mode: StdioMode,
 ) -> Result<Child> {
-    let mut spawn = request_spawn(spec, terminal.then(|| (stop.clone(), deadline)))?;
+    let mut spawn = request_spawn(spec, mode, stop.clone(), deadline)?;
     match before_stop(&mut spawn, stop, deadline).await {
         Ok(Ok(Ok(child))) => Ok(child),
         Ok(Ok(Err(error))) => Err(error),
         Ok(Err(_)) => Err(Error::Os(io::Error::other("the spawner stopped"))),
         Err(failure) => {
+            #[cfg(debug_assertions)]
+            if mode == StdioMode::Terminal {
+                for stage in [
+                    "claude-terminal-before-spawn",
+                    "claude-terminal-after-spawn",
+                ] {
+                    if let Some(directory) = hooks::exit_gate_directory(stage) {
+                        let _ = hooks::touch(&directory.join("cancel-observed"));
+                    }
+                }
+            }
             // The OS may still be creating the process. Keep the handle so
             // the tree is reaped before the failure is reported.
             if let Ok(Ok(mut child)) = spawn.await {
@@ -698,17 +728,17 @@ async fn spawn_contained(
     }
 }
 
-/// Check whether the current host can open a terminal with qualified provenance.
+/// Check whether the core can safely supervise a launch in the caller's terminal.
 pub(crate) fn native_auth_terminal() -> bool {
     sys::auth_terminal_available()
 }
 
-/// Wait for a terminal process without installing any output reader.
-pub(crate) async fn with_auth_terminal(
+/// Run a contained authentication command without installing stream readers.
+pub(crate) async fn run_auth_command(
     spec: Spec,
     stop: &Stop,
     deadline: Instant,
-    started: impl FnOnce() -> Result<()>,
+    started: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<()> {
     let fixed = |error: Error| match error {
         Error::Fail(failure)
@@ -721,10 +751,15 @@ pub(crate) async fn with_auth_terminal(
         }
         _ => Failure::new(
             "auth_flow_failed",
-            "Claude Code could not start or finish terminal sign-in.",
+            "Claude Code could not run the authentication command.",
         ),
     };
-    let mut child = spawn_contained(spec, stop, deadline, true)
+    let mode = if started.is_some() {
+        StdioMode::Terminal
+    } else {
+        StdioMode::Null
+    };
+    let mut child = spawn_contained(spec, stop, deadline, mode)
         .await
         .map_err(fixed)?;
     let result = async {
@@ -737,13 +772,15 @@ pub(crate) async fn with_auth_terminal(
         check()?;
         before_stop(child.tree.start(), stop, deadline).await??;
         check()?;
-        started()?;
+        if let Some(started) = started {
+            started()?;
+        }
         let code = before_stop(child.tree.wait(), stop, deadline).await?;
         check()?;
         if code != 0 {
             return Err(Failure::new(
                 "auth_flow_failed",
-                "Claude Code terminal sign-in exited unsuccessfully.",
+                "Claude Code authentication command exited unsuccessfully.",
             )
             .into());
         }
@@ -751,6 +788,14 @@ pub(crate) async fn with_auth_terminal(
     }
     .await;
     cleanup(&mut child).await;
+    settle_orphans().await;
+    if child.tree.restore_terminal().is_err() {
+        return Err(Failure::new(
+            "auth_flow_failed",
+            "The caller's terminal settings could not be restored.",
+        )
+        .into());
+    }
     result.map_err(|error| fixed(error).into())
 }
 
@@ -1776,7 +1821,7 @@ mod tests {
             env: vec![("PROBE".into(), value.into())],
             label: "version",
         };
-        let mut child = super::sys::spawn(&spec).unwrap();
+        let mut child = super::sys::spawn(&spec, super::StdioMode::Pipes).unwrap();
         child.tree.start().await.unwrap();
         let mut output = Vec::new();
         let mut stdout = child.stdout.take().unwrap();

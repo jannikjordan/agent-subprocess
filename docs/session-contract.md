@@ -675,8 +675,9 @@ snapshot verifies `signed_out`. Both accept `deadline_seconds`. These
 calls act on the worker's installed CLI and its credential store.
 
 The same status and sign-out calls accept `"claude"`. For Claude Code, use
-`client.start_sign_in("claude", method="terminal")` from a controlling
-terminal on macOS or Linux, or an existing console on Windows.
+`client.start_sign_in("claude", method="terminal")` from a foreground
+controlling terminal on macOS or on Linux with child subreaper support,
+or an existing console on Windows.
 `AuthTerminalStarted` signals that the core launched the CLI with direct
 terminal handles. Complete the sign-in there. Whoever provides the
 terminal, such as an IDE or SSH session, can see what Claude prints just as

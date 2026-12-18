@@ -324,14 +324,15 @@ changes still affect what the provider accepts when a job starts.
 
 ### Host authentication
 
+**Prerequisite.** Codex device-code sign-in must be enabled in ChatGPT
+Settings > Security (device code authorization). The library cannot enable it.
+
 Codex host authentication uses a dedicated restricted App Server over
 stdio. The core checks App Server help and requires Codex 0.178.0 or newer.
 It validates account RPC responses at runtime. `account/read` sets
 `refreshToken` to `false`. Device sign-in starts `chatgptDeviceCode` and
 the user completes it in ChatGPT. If Codex reports device code
-authorization is disabled, enable the Codex device-code setting in
-ChatGPT Settings > Security. The host chooses whether to ask the user to
-enable it.
+authorization is disabled, the library returns `auth_device_disabled`.
 [Codex App Server authentication](https://learn.chatgpt.com/docs/app-server#authentication)
 
 Browser sign-in is unavailable. Codex may cancel another login when it
@@ -358,20 +359,27 @@ in its `auth --help` output. Logout requires a zero exit and a fresh
 signed-out snapshot, including when the account was already signed out.
 
 Terminal sign-in launches exactly `claude auth login` in the caller's
-controlling terminal on macOS and Linux or existing console on Windows.
-This includes terminals supplied by IDEs, terminal emulators, and SSH.
-With no controlling terminal or console, the operation returns
-`unsupported_setting`. The library passes direct handles and emits an empty
+foreground controlling terminal on macOS and Linux or existing console on
+Windows. This includes terminals supplied by IDEs, terminal emulators, and
+SSH. A missing terminal or a background caller on POSIX returns
+`unsupported_setting`. Linux also refuses sign-in if child subreaper support
+is unavailable. The library passes direct handles and emits an empty
 terminal-started event. Whoever provides the terminal can see what Claude
-prints, just as when the user runs `claude auth login` there. The CLI owns
-the browser and any paste-back prompt. Discovery marks the terminal route
-and logout as `not live-verified` when their capability checks pass.
+prints, just as when the user runs `claude auth login` there.
+
+On macOS, the core repeatedly lists descendants during sign-in and cleanup.
+It tracks observed descendants after they change process group or session
+and waits for them to exit before verifying status. A descendant that
+reparents itself before the first observation can escape cleanup. A helper
+launched by `launchd`, such as the browser opener, is outside the login
+process tree.
 [Claude CLI reference](https://code.claude.com/docs/en/cli-reference)
 
 Claude mutations use the same OS-backed locking as Codex. The locks cover
 the configuration directory identity and the provider's shared native
-credential namespace. The core owns cancellation, cleanup and the fresh
-status read after the SDK watchdog expires.
+credential namespace. The core owns cancellation, cleanup, terminal mode
+restoration and the fresh status read after the SDK watchdog expires. Logout
+uses null handles. A failed terminal restore makes sign-in fail.
 
 ## Structured output
 

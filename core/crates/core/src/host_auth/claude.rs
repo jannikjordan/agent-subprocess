@@ -5,7 +5,7 @@ use crate::auth::{self, ClaudeAccount};
 use crate::claims::{self, Store};
 use crate::failure::{Failure, Result};
 use crate::operation::{self, ProviderInfo};
-use crate::process::{self, Invocation, Reply, Spec, Stop};
+use crate::process::{self, Spec, Stop};
 use crate::providers::Provider;
 use serde_json::json;
 use std::ffi::OsString;
@@ -13,7 +13,8 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
 
-const TERMINAL_REFUSAL: &str = "The caller has no controlling terminal or console.";
+const TERMINAL_REFUSAL: &str =
+    "A foreground terminal with supported process containment is unavailable.";
 const STORE: &str = "CLAUDE_CONFIG_DIR";
 
 fn unsupported(message: &'static str) -> Failure {
@@ -179,29 +180,18 @@ impl Bound {
         Ok(())
     }
 
-    async fn logout(&self, stop: &Stop, deadline: Instant) -> Result<()> {
-        let argv = process::command(&self.argv, ["auth", "logout"]);
-        let invocation = Invocation {
-            argv: &argv,
-            cwd: self.directory.path(),
-            input: Vec::new(),
-            interactive: false,
-            blank_records: false,
-            label: "claude-auth-logout",
+    fn command(&self, action: Action) -> Spec {
+        let (command, label) = if action == Action::SignIn {
+            ("login", "claude-auth-terminal")
+        } else {
+            ("logout", "claude-auth-logout")
         };
-        let exit = process::run_child(
-            invocation,
-            &mut |_| Ok(Reply::Nothing),
-            stop,
-            deadline,
-            None,
-        )
-        .await?
-        .complete()?;
-        if exit.code != 0 {
-            return Err(failed().into());
+        Spec {
+            argv: process::command(&self.argv, ["auth", command]),
+            cwd: self.directory.path().to_owned(),
+            env: self.env.clone(),
+            label,
         }
-        Ok(())
     }
 }
 
@@ -242,21 +232,11 @@ pub(super) async fn execute(
             process::settle_orphans().await;
             initial?;
             bound.verify_launch(stop, deadline).await?;
-            let result = if id.action == Action::SignIn {
-                let spec = Spec {
-                    argv: process::command(&bound.argv, ["auth", "login"]),
-                    cwd: bound.directory.path().to_owned(),
-                    env: bound.env.clone(),
-                    label: "claude-auth-terminal",
-                };
-                process::with_auth_terminal(spec, stop, deadline, || {
-                    events.emit(Progress::Terminal, deadline)
-                })
-                .await
-            } else {
-                bound.logout(stop, deadline).await
-            };
-            process::settle_orphans().await;
+            let terminal_started = || events.emit(Progress::Terminal, deadline);
+            let started: Option<&dyn Fn() -> Result<()>> =
+                (id.action == Action::SignIn).then_some(&terminal_started);
+            let result =
+                process::run_auth_command(bound.command(id.action), stop, deadline, started).await;
             let (_handle, clean_stop) = process::stop_channel();
             let fresh = bound
                 .snapshot(&clean_stop, Instant::now() + Duration::from_secs(3))
