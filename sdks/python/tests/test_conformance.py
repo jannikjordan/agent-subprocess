@@ -14,6 +14,7 @@ cases fail before launch (docs/sdk-conformance.md S4).
 """
 
 import errno
+from dataclasses import asdict
 import functools
 import json
 import os
@@ -75,7 +76,7 @@ SHELL_RAN = "shell-ran"
 # Operations only the Rust harness runs: no public API can produce them.
 RUST_ONLY = frozenset(RUNNER["rust_only_operations"])
 # Request fields that opt into a feature, passed to RunRequest as given.
-OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports", "answer_deltas")
+OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports", "answer_deltas", "native_tools", "artifact_dir")
 OUTCOMES = _case_outcomes.Outcomes("process conformance")
 SESSION_SEAMS = {"x_test_interactive", "x_test_interactive_control"}
 # The Rust driver sends the malformed identifier to the core. The public
@@ -334,7 +335,9 @@ def result_view(result) -> dict:
     return {
         "status": result.status,
         "text": result.text,
-        "error": None if error is None else {"code": error.code, "message": error.message},
+        "error": None if error is None else {
+            key: value for key, value in asdict(error).items() if value is not None
+        },
         "native_session_id": result.native_session_id,
         "actual_model": result.actual_model,
         "usage": result.usage,
@@ -407,8 +410,9 @@ class _CaseMixin(ScopedCoreTestMixin):
             return
         self.assertIsNotNone(actual, context)
         self.assertEqual(actual["code"], expected["code"], context)
-        if "message" in expected:
-            self.assertEqual(expected["message"], actual["message"], context)
+        for key in ("message", "reason", "tool", "remedy"):
+            if key in expected:
+                self.assertEqual(expected[key], actual.get(key), context)
         if "message_contains" in expected:
             self.assertIn(expected["message_contains"], actual["message"], context)
 
@@ -879,7 +883,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 refused = True
                 events = []
                 from agent_subprocess import RunError
-                result = RunResult("preflight", request.provider, "failed", error=RunError(error.code, error.message))
+                result = RunResult("preflight", request.provider, "failed", error=RunError(error.code, error.message, error.reason, error.tool, error.remedy))
                 self.assert_released(locks)
         self.assert_observed(case, workspace)
         self.assertFalse((self.root / SHELL_RAN).exists(), "a batch shim or script ran through a shell")

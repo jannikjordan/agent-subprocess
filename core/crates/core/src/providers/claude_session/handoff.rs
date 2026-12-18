@@ -74,7 +74,7 @@ async fn active(
         cwd,
         input: Vec::new(),
         interactive: false,
-        blank_records: true,
+        records: crate::process::RecordMode::Text,
         label: hook_label!("claude-agents"),
     };
     let output = Mutex::new(Vec::new());

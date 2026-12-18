@@ -34,6 +34,9 @@ TRUST_REASONS = frozenset({"workspace_trust_cancelled", "workspace_trust_config"
 TRUST_OUTCOMES = frozenset({"error", "success"})
 TRUST_MUTATIONS = frozenset({"not_started", "unknown", "verified_changed", "verified_unchanged"})
 TRUST_HELPERS = frozenset({"stopped", "unconfirmed"})
+NATIVE_TOOL_ERROR_CODES = frozenset({"invalid_request", "permission_denied", "unsupported_setting"})
+NATIVE_TOOL_NAMES = frozenset({"codex_browser_use", "codex_computer_use", "codex_memories",
+    "codex_view_image", "image_generation", "sub_agents", "web_fetch", "web_search"})
 PROVIDERS = frozenset({"claude", "codex"})
 ERROR_CODES = frozenset({"auth_check_failed", "auth_required", "cancelled", "cli_missing",
     "core_error", "invalid_request", "permission_denied", "protocol_error", "provider_error",
@@ -43,9 +46,9 @@ RUN_ONLY_ERROR_CODES = frozenset({"output_invalid"})
 SESSION_ERROR_CODES = frozenset({"command_limit", "session_closing", "turn_active",
     "unsupported_operation"})
 SDK_ERROR_CODES = frozenset({"consumer_stalled"})
-ERROR_REASONS = frozenset({"decision_not_offered", "effort_mismatch", "event_backlog_full",
-    "field_not_allowed", "request_not_pending", "session_retention_mismatch",
-    "unrestricted_ack_required", "workspace_untrusted", "wrong_kind"})
+ERROR_REASONS = frozenset({"configured", "decision_not_offered", "effort_mismatch",
+    "event_backlog_full", "field_not_allowed", "invalid", "request_not_pending",
+    "session_retention_mismatch", "unrestricted_ack_required", "workspace_untrusted", "wrong_kind"})
 APPROVAL_MODES = frozenset({"accept_edits", "ask", "auto_review", "full_access", "plan"})
 PLAN_EXIT_MODES = frozenset({"accept_edits", "ask"})
 SESSION_STATUSES = frozenset({"cancelled", "closed", "failed", "timed_out"})
@@ -100,9 +103,9 @@ TOOL_DATA_FIELDS = {
 }
 ERROR_REASONS_BY_CODE = {
     "cancelled": frozenset({"event_backlog_full"}),
-    "invalid_request": frozenset({"decision_not_offered", "field_not_allowed", "request_not_pending", "wrong_kind"}),
+    "invalid_request": frozenset({"decision_not_offered", "field_not_allowed", "invalid", "request_not_pending", "wrong_kind"}),
     "permission_denied": frozenset({"unrestricted_ack_required"}),
-    "unsupported_setting": frozenset({"effort_mismatch", "session_retention_mismatch", "workspace_untrusted"}),
+    "unsupported_setting": frozenset({"configured", "effort_mismatch", "session_retention_mismatch", "workspace_untrusted"}),
 }
 INVENTORY_PROVIDERS = ("codex", "claude",)
 SESSION_QUEUE_FRAMES = 256
@@ -117,6 +120,8 @@ CONFIGURED_RUN = {'policy_route': 'Run approval policies require permissions="us
 DROPPABLE = frozenset({("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None)})
 PERSISTENT_SESSION_COMMANDS = ('set_mode', 'set_title')
 DISCOVERY_FEATURES = ('text', 'workspace_read', 'user_cli', 'output_schema', 'reports', 'answer_deltas', 'persistent', 'resume', 'approval_forwarding', 'timeout', 'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan', 'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage')
+NATIVE_TOOL_RULES = {'tools': {'web_search': ['codex', 'claude'], 'web_fetch': ['claude'], 'image_generation': ['codex'], 'sub_agents': ['codex', 'claude'], 'codex_browser_use': [], 'codex_computer_use': [], 'codex_memories': [], 'codex_view_image': []}, 'messages': {'invalid': 'native_tools must contain distinct registered tool names.', 'configured': 'native_tools is unavailable with permissions="user_cli".', 'resume': 'native_tools is unavailable when resuming a native session.', 'unmapped': 'The provider has no qualified mapping for this native tool.', 'deferred': 'This native tool is deferred pending reach and usage qualification.', 'unverified': 'This native tool or its requested combination is unavailable on this route.', 'remedy': 'Omit native_tools or use a worker with verified support for the requested tool and route.', 'configured_remedy': 'Omit native_tools for a configured run or interactive user_cli session.', 'resume_remedy': 'Omit native_tools or start a fresh run.', 'artifact_dir': 'Provide a nonempty artifact_dir only when native_tools includes image_generation.', 'invalid_remedy': 'Pass a list of distinct registered tool names.', 'artifact_remedy': 'Supply a destination with image_generation or omit artifact_dir.', 'worker': 'The core does not support native_tools. Upgrade the SDK and bundled core together.'}}
+NATIVE_TOOL_CANDIDATES = frozenset((('web_search', 'claude', 'darwin', 'run', 'prompt_only', 'ephemeral'), ('web_search', 'claude', 'linux', 'run', 'prompt_only', 'ephemeral'), ('web_search', 'claude', 'win32', 'run', 'prompt_only', 'ephemeral'), ('web_search', 'claude', 'darwin', 'run', 'workspace_read', 'ephemeral'), ('web_search', 'codex', 'darwin', 'run', 'prompt_only', 'ephemeral'), ('web_search', 'codex', 'linux', 'run', 'prompt_only', 'ephemeral'), ('web_search', 'codex', 'win32', 'run', 'prompt_only', 'ephemeral'), ('web_search', 'codex', 'darwin', 'run', 'workspace_read', 'ephemeral')))
 APPROVAL_POLICY = {'values': ['auto_approve', 'auto_deny'], 'modes': ['ask', 'accept_edits', 'plan'], 'invalid': 'Invalid approval_policy. Expected auto_approve or auto_deny.', 'elevated': 'Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.', 'qualified_reasons': {'codex': ['missing native patch-locality proof'], 'claude': ['file-tool scope qualification incomplete']}, 'unavailable_configured': 'auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.', 'unavailable': 'Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply().'}
 POLICY_EVIDENCE = (('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'linux', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'claude', 'win32', 'ask', 'ephemeral', 'auto_approve'), ('run', 'claude', 'win32', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'linux', 'ask', 'ephemeral', 'auto_deny'), ('run', 'codex', 'win32', 'ask', 'ephemeral', 'auto_deny'))
 POLICY_DISABLED = {('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_approve'): 'auto_approve is unavailable for configured Codex runs on macOS: missing native patch-locality proof. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.', ('run', 'codex', 'linux', 'ask', 'ephemeral', 'auto_approve'): 'auto_approve is unavailable for configured Codex runs on Linux: missing native patch-locality proof. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.', ('run', 'codex', 'win32', 'ask', 'ephemeral', 'auto_approve'): 'auto_approve is unavailable for configured Codex runs on Windows: missing native patch-locality proof. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.'}

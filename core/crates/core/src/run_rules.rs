@@ -35,6 +35,112 @@ pub(crate) fn policy_unavailable(
         .unwrap_or(POLICY_UNAVAILABLE)
 }
 
+type NativeToolRoute = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+/// Check the provisional route table before selecting any provider switches.
+pub(crate) fn native_tool_candidate(
+    tool: &str,
+    provider: &str,
+    platform: &str,
+    permissions: &str,
+    retention: &str,
+) -> bool {
+    table::NATIVE_TOOL_CANDIDATES.contains(&(
+        tool,
+        provider,
+        platform,
+        "run",
+        permissions,
+        retention,
+    ))
+}
+
+/// Refuse unsupported tools and compositions before any provider launch.
+pub(crate) fn native_tool_failure(
+    selection: Option<&serde_json::Value>,
+    artifact_dir: Option<&serde_json::Value>,
+    provider: &str,
+    permissions: &str,
+    retention: &str,
+    composed: bool,
+) -> Option<Failure> {
+    let configured = permissions == "user_cli";
+    let resume = retention == "resume";
+    let invalid = || {
+        Failure::new("invalid_request", table::NATIVE_INVALID).with_native_tool(
+            "native_tools",
+            "invalid",
+            table::NATIVE_INVALID_REMEDY,
+        )
+    };
+    let tools = match selection {
+        None => &[][..],
+        Some(serde_json::Value::Array(tools)) => tools,
+        Some(_) => return Some(invalid()),
+    };
+    let mut selected = Vec::new();
+    for tool in tools {
+        let Some(entry) = table::NATIVE_TOOLS
+            .iter()
+            .find(|(name, _)| Some(*name) == tool.as_str())
+        else {
+            return Some(invalid());
+        };
+        if selected.contains(entry) {
+            return Some(invalid());
+        }
+        selected.push(*entry);
+    }
+    let image = selected.iter().any(|(name, _)| *name == "image_generation");
+    if (selected.is_empty() || (!configured && !resume))
+        && (artifact_dir.is_some() || image)
+        && (!image
+            || !artifact_dir
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| !path.is_empty() && !path.contains('\0')))
+    {
+        return Some(
+            Failure::new("invalid_request", table::NATIVE_ARTIFACT_DIR).with_native_tool(
+                "image_generation",
+                "invalid",
+                table::NATIVE_ARTIFACT_REMEDY,
+            ),
+        );
+    }
+    let platform = crate::platform::current()
+        .map(|platform| platform.name())
+        .unwrap_or_default();
+    let (tool, providers) = selected.into_iter().find(|(tool, _)| {
+        composed || !native_tool_candidate(tool, provider, platform, permissions, retention)
+    })?;
+    let (reason, message, remedy) = if configured {
+        (
+            "configured",
+            table::NATIVE_CONFIGURED,
+            table::NATIVE_CONFIGURED_REMEDY,
+        )
+    } else if resume {
+        ("resume", table::NATIVE_RESUME, table::NATIVE_RESUME_REMEDY)
+    } else if providers.is_empty() {
+        ("deferred", table::NATIVE_DEFERRED, table::NATIVE_REMEDY)
+    } else if !providers.contains(&provider) {
+        ("unmapped", table::NATIVE_UNMAPPED, table::NATIVE_REMEDY)
+    } else {
+        ("unverified", table::NATIVE_UNVERIFIED, table::NATIVE_REMEDY)
+    };
+    Some(
+        Failure::new("unsupported_setting", format!("{message} {remedy}"))
+            .with_native_tool(tool, reason, remedy),
+    )
+}
+
 /// (feature, provider, os, permissions, retention) of one verified route.
 pub(crate) type Route = (
     &'static str,

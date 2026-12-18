@@ -133,7 +133,9 @@ class OperationDiscoveryTest(unittest.TestCase):
                           'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage')
         a = entry()
         run = statuses(a)
-        self.assertEqual(tuple(run), expected_names)
+        self.assertEqual(tuple(run), (*expected_names, 'web_search', 'web_fetch', 'image_generation',
+                                     'sub_agents', 'codex_browser_use', 'codex_computer_use',
+                                     'codex_memories', 'codex_view_image'))
         self.assertEqual({name for name, value in run.items() if value.available},
                          {'text', 'reports', 'persistent', 'resume', 'timeout'} |
                          ({'workspace_read'} if sys.platform == 'darwin' else set()))
@@ -268,6 +270,33 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(not x.available for x in statuses(codex, permissions='user_cli').values()))
             for provider in ('codex', 'claude'):
                 self.assertNotIn('run', {x['kind'] for x in launches(root, provider)})
+
+    async def test_codex_search_rejected_before_task_input_and_in_discovery(self):
+        from _binaries import real_core
+        from _scenarios import codex_scenario, install_fake, launches
+        from agent_subprocess import Prompt, RunRequest
+
+        real_core()
+        async with self.case_directory() as directory:
+            root = Path(directory).resolve()
+            scenario = dict(codex_scenario(), reject_live_search=True)
+            client = Client(executables={
+                "codex": install_fake(root, "codex", scenario),
+                "claude": install_fake(root, "claude", {}),
+            })
+            codex, _ = await client.list_providers(operation="run")
+            search = statuses(codex)["web_search"]
+            self.assertFalse(search.available)
+            self.assertEqual(search.code, "unsupported_setting")
+            self.assertIn("live web_search", search.message)
+            result = await client.run(RunRequest("codex", root, Prompt.text("Never sent."), native_tools=["web_search"]))
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.error.code, "unsupported_setting")
+            self.assertEqual(result.error.tool, "web_search")
+            self.assertEqual(result.error.reason, "capability_missing")
+            invocations = {call["kind"] for call in launches(root, "codex")}
+            self.assertIn("search_config", invocations)
+            self.assertNotIn("run", invocations)
 
     async def test_missing_workspace_switch_is_unavailable(self):
         await self.missing_switch('--allowedTools')

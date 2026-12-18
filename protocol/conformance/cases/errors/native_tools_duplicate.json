@@ -1,0 +1,19 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A repeated tool selector is rejected without provider input.",
+  "operation": "run",
+  "requires": ["native_tools"],
+  "request": {"provider": "codex", "prompt": {"text": "Synthetic task input."}, "native_tools": ["sub_agents", "sub_agents"]},
+  "fake": {"codex": {"version": "codex-cli 0.178.0"}},
+  "expect": {
+    "events": {"kinds": ["finished"]},
+    "result": {
+      "status": "failed", "text": null,
+      "error": {
+        "code": "invalid_request", "tool": "native_tools", "reason": "invalid",
+        "remedy": "Pass a list of distinct registered tool names."
+      }
+    },
+    "observed": {"codex": {"invocations": []}}
+  }
+}

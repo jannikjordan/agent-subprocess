@@ -133,6 +133,14 @@ pub enum Reply {
 /// Receives each nonblank stdout record of a provider process.
 pub type RecordHandler<'a> = dyn FnMut(&[u8]) -> std::result::Result<Reply, Failure> + 'a;
 
+/// How the provider delimits stdout records.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordMode {
+    Text,
+    Json,
+    StrictJson,
+}
+
 /// One provider invocation.
 pub struct Invocation<'a> {
     pub argv: &'a [OsString],
@@ -140,8 +148,8 @@ pub struct Invocation<'a> {
     pub input: Vec<u8>,
     /// Keep stdin open for replies from the record handler.
     pub interactive: bool,
-    /// Pass blank lines to the handler too, so it can bound all output.
-    pub blank_records: bool,
+    /// Select which record boundaries count as complete output.
+    pub(crate) records: RecordMode,
     /// Names the invocation for test hooks: version, help, account, usage or run.
     pub label: &'static str,
 }
@@ -1022,7 +1030,7 @@ async fn interact(
                         }),
                         on_record,
                         replies,
-                        invocation.blank_records,
+                        invocation.records,
                         deadline,
                         Some(&progress),
                     )
@@ -1211,7 +1219,7 @@ async fn read_records(
     stdout: Option<impl AsyncRead + Unpin>,
     on_record: &mut (impl FnMut(&[u8]) -> std::result::Result<Reply, Failure> + ?Sized),
     replies: Option<mpsc::UnboundedSender<Input>>,
-    blank_records: bool,
+    mode: RecordMode,
     deadline: Instant,
     progress: Option<&ReadProgress>,
 ) -> Result<bool> {
@@ -1222,16 +1230,23 @@ async fn read_records(
     let mut record = Vec::new();
     let too_large = || Failure::protocol("The CLI sent a record larger than 1 MiB.");
     loop {
-        // A read error on a closed pipe is the end of the stream.
-        let available = reader.fill_buf().await.unwrap_or(&[]);
+        let available = reader.fill_buf().await;
         // Nothing read after the deadline counts: no record, no size
         // violation and no end of the stream.
         if check_deadline(deadline).is_err() {
             return Ok(true);
         }
+        let available = match available {
+            Ok(bytes) => bytes,
+            Err(error) if mode == RecordMode::StrictJson => return Err(error.into()),
+            Err(_) => &[],
+        };
         if available.is_empty() {
+            if mode == RecordMode::StrictJson && !record.is_empty() {
+                return Err(Failure::protocol("The CLI left a partial JSON record.").into());
+            }
             // An empty buffer after the last newline is not a record.
-            if !record.is_empty() && (blank_records || !is_blank(&record)) {
+            if !record.is_empty() && (mode == RecordMode::Text || !is_blank(&record)) {
                 handle_record(&record, on_record, replies.as_ref())?;
             }
             return Ok(false);
@@ -1246,7 +1261,7 @@ async fn read_records(
         record.extend_from_slice(&available[..take]);
         reader.consume(take);
         if complete {
-            if blank_records || !is_blank(&record) {
+            if mode == RecordMode::Text || !is_blank(&record) {
                 handle_record(&record, on_record, replies.as_ref())?;
             }
             record.clear();
@@ -1456,7 +1471,7 @@ mod tests {
             }),
             &mut records,
             None,
-            true,
+            super::RecordMode::Text,
             start + GRACE * 8,
             Some(&progress),
         );
@@ -1583,7 +1598,7 @@ mod tests {
                 Ok(Reply::Nothing)
             },
             None,
-            false,
+            super::RecordMode::Json,
             Instant::now() + Duration::from_secs(5),
             None,
         )
@@ -1726,7 +1741,7 @@ mod tests {
             cwd: &directory,
             input: Vec::new(),
             interactive: false,
-            blank_records: false,
+            records: crate::process::RecordMode::Json,
             label: "version",
         };
         let (_stop_handle, stop) = stop_channel();
@@ -1745,7 +1760,7 @@ mod tests {
 
     /// Readers given a deadline that has passed, with output already waiting.
     mod past_the_deadline {
-        use super::super::{MAX_RECORD, Reply, read_records, read_stderr};
+        use super::super::{MAX_RECORD, RecordMode, Reply, read_records, read_stderr};
         use tokio::time::Instant;
 
         async fn read_stdout(data: Vec<u8>) -> (bool, usize) {
@@ -1758,7 +1773,7 @@ mod tests {
                 Some(Box::new(std::io::Cursor::new(data))),
                 &mut count,
                 None,
-                false,
+                RecordMode::Json,
                 Instant::now(),
                 None,
             )

@@ -179,6 +179,54 @@ impl Launch {
             .chain(nested)
     }
 
+    /// Select web search through the options already checked by the launch probe.
+    pub(crate) fn enable_web_search(&mut self, provider: Provider, permissions: Permission) {
+        match provider {
+            Provider::Claude => self.enable_claude_web_search(permissions),
+            Provider::Codex => {
+                let mode = self
+                    .args
+                    .iter()
+                    .position(|argument| argument == CODEX_SEARCH_DISABLED)
+                    .expect("restricted Codex launch sets web search mode");
+                self.args[mode] = CODEX_SEARCH_LIVE.to_owned();
+                // Model catalog overrides can still affect tool registration.
+                self.args.splice(
+                    mode + 1..mode + 1,
+                    [
+                        "--config".to_owned(),
+                        "features.standalone_web_search=false".to_owned(),
+                    ],
+                );
+            }
+        }
+    }
+
+    pub(crate) fn needs_codex_search_probe(&self) -> bool {
+        self.args.iter().any(|arg| arg == CODEX_SEARCH_LIVE)
+    }
+
+    /// Update the restricted allowlist and let the existing help probe check both switches.
+    fn enable_claude_web_search(&mut self, permissions: Permission) {
+        let baseline: &[&str] = match permissions {
+            Permission::WorkspaceRead => &CLAUDE_READ_TOOLS,
+            Permission::PromptOnly => &[],
+        };
+        let tools = baseline
+            .iter()
+            .copied()
+            .chain([CLAUDE_WEB_SEARCH])
+            .collect::<Vec<_>>()
+            .join(",");
+        for flag in ["--tools", "--allowedTools"] {
+            if let Some(position) = self.args.iter().position(|argument| argument == flag) {
+                self.args[position + 1] = tools.clone();
+            } else {
+                self.args.extend([flag.to_owned(), tools.clone()]);
+            }
+        }
+    }
+
     /// What each subcommand's help has to show.
     pub fn required(&self) -> impl Iterator<Item = Requirement<'_>> {
         let plain = |scope, args| Requirement {
@@ -315,8 +363,10 @@ const CODEX_ROUTING_CONFIG: [&str; 5] = [
     "cli_auth_credentials_store='auto'",
     "check_for_update_on_startup=false",
 ];
+pub(crate) const CODEX_SEARCH_LIVE: &str = "web_search='live'";
+const CODEX_SEARCH_DISABLED: &str = "web_search='disabled'";
 const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 18] = [
-    "web_search='disabled'",
+    CODEX_SEARCH_DISABLED,
     "project_doc_max_bytes=0",
     "project_root_markers=[]",
     "features.apps=false",
@@ -905,6 +955,39 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
     ],
 );
 
+const NATIVE_CODEX_EVENT: Shape = Shape::Extended(
+    &CODEX_EVENT,
+    &[(
+        "item",
+        Shape::Extended(
+            &CODEX_ITEM,
+            &[
+                ("tool", Shape::Leaf),
+                ("action", Shape::Object(&[("type", Shape::Leaf)])),
+            ],
+        ),
+    )],
+);
+
+const NATIVE_CLAUDE_EVENT: Shape = Shape::Extended(
+    &CLAUDE_EVENT,
+    &[
+        ("permissionMode", Shape::Leaf),
+        ("tool_name", Shape::Leaf),
+        ("task_type", Shape::Leaf),
+        (
+            "event",
+            Shape::Extended(
+                &CLAUDE_PARTIAL,
+                &[(
+                    "message",
+                    Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]),
+                )],
+            ),
+        ),
+    ],
+);
+
 const CLAUDE_SCHEMA_RETRIES: &str = "error_max_structured_output_retries";
 
 fn claude_api_status(status: u64) -> Option<Failure> {
@@ -954,11 +1037,17 @@ impl Shape {
     }
 }
 
-impl<'de> DeserializeSeed<'de> for &'static Shape {
+#[derive(Clone, Copy)]
+struct Projection {
+    shape: &'static Shape,
+    strict: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for Projection {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        match self {
+        match self.shape {
             Shape::Count => Box::<RawValue>::deserialize(deserializer).map(|raw| count(raw.get())),
             Shape::Raw => <&RawValue>::deserialize(deserializer).map(crate::exact_json::raw_text),
             _ => deserializer.deserialize_any(self),
@@ -966,7 +1055,7 @@ impl<'de> DeserializeSeed<'de> for &'static Shape {
     }
 }
 
-impl<'de> Visitor<'de> for &'static Shape {
+impl<'de> Visitor<'de> for Projection {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -1003,13 +1092,13 @@ impl<'de> Visitor<'de> for &'static Shape {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
         let mut kept = Vec::new();
-        let shape = match self {
+        let shape = match self.shape {
             Shape::Array(item) => Some(*item),
-            Shape::Unique => Some(self),
+            Shape::Unique => Some(self.shape),
             _ => None,
         };
         if let Some(shape) = shape {
-            while let Some(value) = items.next_element_seed(shape)? {
+            while let Some(value) = items.next_element_seed(Self { shape, ..self })? {
                 kept.push(value);
             }
         } else {
@@ -1021,21 +1110,23 @@ impl<'de> Visitor<'de> for &'static Shape {
     fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Value, A::Error> {
         let mut kept = Map::new();
         while let Some(name) = members.next_key::<String>()? {
-            match self.member(&name) {
+            match self.shape.member(&name) {
                 Some(shape) => {
-                    if matches!(shape, Shape::Identity) && kept.contains_key(&name) {
-                        members.next_value::<IgnoredAny>()?;
-                        kept.insert(name, Value::Null);
-                        continue;
+                    if kept.contains_key(&name) {
+                        if self.strict
+                            || (!matches!(shape, Shape::Identity)
+                                && (matches!(self.shape, Shape::Unique | Shape::Extended(..))
+                                    || matches!(shape, Shape::Raw)))
+                        {
+                            return Err(serde::de::Error::custom("duplicate JSON field"));
+                        }
+                        if matches!(shape, Shape::Identity) {
+                            members.next_value::<IgnoredAny>()?;
+                            kept.insert(name, Value::Null);
+                            continue;
+                        }
                     }
-                    let unique = matches!(self, Shape::Unique);
-                    let unique = unique
-                        || matches!(shape, Shape::Raw)
-                        || matches!(self, Shape::Extended(..));
-                    if unique && kept.contains_key(&name) {
-                        return Err(serde::de::Error::custom("duplicate JSON field"));
-                    }
-                    kept.insert(name, members.next_value_seed(shape)?);
+                    kept.insert(name, members.next_value_seed(Self { shape, ..self })?);
                 }
                 None => {
                     members.next_value::<IgnoredAny>()?;
@@ -1065,8 +1156,18 @@ pub fn parse_object(text: &str, shape: &'static Shape) -> Option<Map<String, Val
 }
 
 fn parse_value(text: &str, shape: &'static Shape) -> Option<Value> {
+    parse_projection(
+        text,
+        Projection {
+            shape,
+            strict: false,
+        },
+    )
+}
+
+fn parse_projection(text: &str, projection: Projection) -> Option<Value> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let value = shape.deserialize(&mut deserializer).ok()?;
+    let value = projection.deserialize(&mut deserializer).ok()?;
     deserializer.end().ok()?;
     Some(value)
 }
@@ -1986,6 +2087,8 @@ pub(crate) struct ReportRecord {
 }
 
 /// Interprets native events without exporting raw diagnostics or reasoning.
+const CLAUDE_WEB_SEARCH: &str = "WebSearch";
+
 pub struct Decoder {
     provider: Provider,
     permissions: Permission,
@@ -1997,6 +2100,8 @@ pub struct Decoder {
     pub hint: Option<Failure>,
     pub terminal: bool,
     claude_initialized: bool,
+    native_web_search: bool,
+    codex_search_completed: bool,
     output_schema: bool,
     codex_authority: Option<CodexAuthority>,
     reports: Option<ReportAdapter>,
@@ -2006,6 +2111,17 @@ pub struct Decoder {
     started: bool,
     persistent: bool,
     resume: Option<String>,
+}
+
+fn tool_label(name: Option<&str>) -> &str {
+    name.filter(|name| {
+        name.len() <= 64
+            && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+    .unwrap_or("unknown_tool")
 }
 
 fn invalid_record() -> Failure {
@@ -2029,6 +2145,8 @@ impl Decoder {
             hint: None,
             terminal: false,
             claude_initialized: false,
+            native_web_search: false,
+            codex_search_completed: false,
             output_schema: false,
             codex_authority: None,
             reports: None,
@@ -2114,6 +2232,27 @@ impl Decoder {
         }
     }
 
+    pub(crate) fn require_web_search(&mut self) {
+        self.native_web_search = true;
+    }
+
+    fn restricted_tool_failure(
+        &self,
+        message: &'static str,
+        name: Option<&str>,
+        reason: &'static str,
+    ) -> Failure {
+        if !self.native_web_search {
+            return Failure::new("permission_denied", message);
+        }
+        let tool = tool_label(name);
+        Failure::new("permission_denied", format!("{message} Tool: {tool}.")).with_native_tool(
+            tool,
+            reason,
+            "Review the CLI's effective tools and permissions before retrying.",
+        )
+    }
+
     fn allows_claude_tool(&self, name: &str) -> bool {
         if self.output_schema && name == "StructuredOutput" {
             return true;
@@ -2122,7 +2261,7 @@ impl Decoder {
             Permission::WorkspaceRead => &CLAUDE_READ_TOOLS,
             Permission::PromptOnly => &[],
         };
-        tools.contains(&name)
+        tools.contains(&name) || (self.native_web_search && name == CLAUDE_WEB_SEARCH)
     }
 
     pub fn decode(&mut self, record: &[u8]) -> Result<Decoded, Failure> {
@@ -2160,7 +2299,20 @@ impl Decoder {
         } else {
             shape
         };
-        let event = parse_object(text, shape).ok_or_else(invalid_record)?;
+        let shape = match (self.native_web_search, self.provider) {
+            (true, Provider::Codex) => &NATIVE_CODEX_EVENT,
+            (true, Provider::Claude) => &NATIVE_CLAUDE_EVENT,
+            (false, _) => shape,
+        };
+        let Some(Value::Object(event)) = parse_projection(
+            text,
+            Projection {
+                shape,
+                strict: self.native_web_search,
+            },
+        ) else {
+            return Err(invalid_record());
+        };
         let Some(kind) = event.get("type").and_then(Value::as_str).map(str::to_owned) else {
             return Err(invalid_record());
         };
@@ -2172,6 +2324,36 @@ impl Decoder {
                 .is_some_and(|id| !id.is_null())
         {
             return Ok(None);
+        }
+        let recognized = match self.provider {
+            Provider::Codex => matches!(
+                kind.as_str(),
+                "thread.started"
+                    | "turn.started"
+                    | "turn.completed"
+                    | "turn.failed"
+                    | "error"
+                    | "item.started"
+                    | "item.updated"
+                    | "item.completed"
+            ),
+            Provider::Claude => matches!(
+                kind.as_str(),
+                "system"
+                    | "result"
+                    | "assistant"
+                    | "user"
+                    | "stream_event"
+                    | "tool_progress"
+                    | "rate_limit_event"
+            ),
+        };
+        if self.native_web_search && !recognized {
+            return Err(self.restricted_tool_failure(
+                "The CLI reported an unknown event kind.",
+                Some(&kind),
+                "unexpected_tool",
+            ));
         }
         let decoded = match self.provider {
             Provider::Codex => self.codex(&kind, &event),
@@ -2283,13 +2465,40 @@ impl Decoder {
         let item_type = item
             .and_then(|item| item.get("type"))
             .and_then(Value::as_str);
-        let activity = match kind {
-            "item.started" | "item.completed" => self.codex_tool_activity(item_type)?,
-            "item.updated" if self.codex_authority.is_some() => {
-                self.codex_tool_activity(item_type)?;
-                None
+        let check_item = matches!(kind, "item.started" | "item.completed")
+            || (kind == "item.updated"
+                && (self.native_web_search || self.codex_authority.is_some()));
+        let activity = if check_item {
+            let tool = item
+                .and_then(|item| item.get("tool"))
+                .and_then(Value::as_str);
+            if self.native_web_search && item_type == Some("web_search") {
+                let action = item.and_then(|item| item.get("action"));
+                let kind_of_action = action
+                    .and_then(|action| action.get("type"))
+                    .and_then(Value::as_str);
+                match kind_of_action {
+                    Some("search" | "open_page" | "find_in_page") => {
+                        self.codex_search_completed |= kind == "item.completed";
+                    }
+                    None if action.is_none() && kind != "item.completed" => {}
+                    _ => {
+                        return Err(self.restricted_tool_failure(
+                            "Codex reported an unknown hosted web search action.",
+                            Some("web_search"),
+                            "capability_mismatch",
+                        ));
+                    }
+                }
             }
-            _ => None,
+            let activity = self.codex_tool_activity(item_type, tool)?;
+            if kind == "item.updated" {
+                None
+            } else {
+                activity
+            }
+        } else {
+            None
         };
         // A scope or replay defect must not defer an enforceable tool refusal.
         if let Some(authority) = &mut self.codex_authority
@@ -2307,6 +2516,13 @@ impl Decoder {
                 return Ok(Some((EventKind::Activity, "turn_started".to_owned())));
             }
             "turn.completed" => {
+                if self.native_web_search && !self.codex_search_completed {
+                    return Err(self.restricted_tool_failure(
+                        "Codex did not report a completed hosted web search action.",
+                        Some("web_search"),
+                        "capability_missing",
+                    ));
+                }
                 self.complete()?;
                 self.usage = usage(event.get("usage"));
                 if let Some(authority) = &self.codex_authority {
@@ -2395,43 +2611,113 @@ impl Decoder {
     fn codex_tool_activity(
         &self,
         item_type: Option<&str>,
+        tool: Option<&str>,
     ) -> Result<Option<&'static str>, Failure> {
-        let activity = match item_type {
-            Some("command_execution") => "command",
-            Some("file_change") => "file_change",
-            Some("mcp_tool_call") => "tool",
-            Some("web_search") => "web_search",
-            Some("todo_list") => return Ok(Some("plan")),
-            _ => return Ok(None),
-        };
-        if self.permissions == Permission::PromptOnly || item_type != Some("command_execution") {
-            return Err(Failure::new(
-                "permission_denied",
-                "Codex used a tool outside the requested profile.",
-            ));
+        match item_type {
+            Some("command_execution") if self.permissions == Permission::WorkspaceRead => {
+                Ok(Some("command"))
+            }
+            Some("web_search") if self.native_web_search => Ok(Some("web_search")),
+            Some("todo_list") => Ok(Some("plan")),
+            Some("agent_message" | "reasoning" | "error") => Ok(None),
+            Some("command_execution" | "file_change" | "mcp_tool_call" | "web_search") => Err(self
+                .restricted_tool_failure(
+                    "Codex used a tool outside the requested profile.",
+                    tool.or(item_type),
+                    "unexpected_tool",
+                )),
+            _ if !self.native_web_search => Ok(None),
+            _ => Err(self.restricted_tool_failure(
+                "Codex used a tool or item outside the requested profile.",
+                tool.or(item_type),
+                "unexpected_tool",
+            )),
         }
-        Ok(Some(activity))
     }
 
     fn claude(&mut self, kind: &str, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         if kind == "system" && event.get("subtype").and_then(Value::as_str) == Some("init") {
             return self.claude_init(event);
         }
+        if self.native_web_search
+            && kind == "system"
+            && event.get("subtype").and_then(Value::as_str) == Some("status")
+            && event
+                .get("permissionMode")
+                .is_some_and(|mode| mode != "dontAsk")
+        {
+            return Err(self.restricted_tool_failure(
+                "Claude changed the requested permission mode.",
+                Some(CLAUDE_WEB_SEARCH),
+                "capability_mismatch",
+            ));
+        }
+        if self.native_web_search && kind == "tool_progress" {
+            let name = event.get("tool_name").and_then(Value::as_str);
+            if !name.is_some_and(|name| self.allows_claude_tool(name) || name == "web_search") {
+                return Err(self.restricted_tool_failure(
+                    "Claude reported progress for an unrequested tool.",
+                    name,
+                    "unexpected_tool",
+                ));
+            }
+        }
+        if self.native_web_search
+            && kind == "system"
+            && event.get("subtype").and_then(Value::as_str) == Some("task_started")
+        {
+            return Err(self.restricted_tool_failure(
+                "Claude started an unrequested background task.",
+                event.get("task_type").and_then(Value::as_str),
+                "unexpected_tool",
+            ));
+        }
         if kind == "result" {
             return self.claude_result(event);
         }
-        let check_tools = self.claude_initialized || self.output_schema || self.reports.is_some();
-        if !check_tools {
+        // A plain legacy run only checks tool records after the registry arrives.
+        if !(self.native_web_search
+            || self.claude_initialized
+            || self.output_schema
+            || self.reports.is_some())
+        {
             return Ok(None);
         }
         let primary =
             self.claude_initialized && event.get("parent_tool_use_id").is_none_or(Value::is_null);
-        if kind == "stream_event"
-            && let Some(stream) = event.get("event").and_then(Value::as_object)
-        {
+        if kind == "stream_event" {
+            let Some(stream) = event.get("event").and_then(Value::as_object) else {
+                return if self.native_web_search {
+                    Err(invalid_record())
+                } else {
+                    Ok(None)
+                };
+            };
             let stream_type = stream.get("type").and_then(Value::as_str);
+            if self.native_web_search && stream_type == Some("message_start") {
+                self.check_claude_message(stream.get("message"), false)?;
+            }
             if stream_type == Some("content_block_start") {
-                self.claude_tool_use(stream.get("content_block"))?;
+                self.claude_tool_use(stream.get("content_block"), false)?;
+            }
+            if self.native_web_search
+                && !matches!(
+                    stream_type,
+                    Some(
+                        "message_start"
+                            | "message_delta"
+                            | "message_stop"
+                            | "content_block_start"
+                            | "content_block_delta"
+                            | "content_block_stop"
+                    )
+                )
+            {
+                return Err(self.restricted_tool_failure(
+                    "Claude reported an unknown stream event.",
+                    stream_type,
+                    "unexpected_tool",
+                ));
             }
             if primary
                 && stream_type == Some("content_block_delta")
@@ -2442,22 +2728,24 @@ impl Decoder {
                 return Ok(Some((EventKind::AnswerDelta, text.to_owned())));
             }
         }
-        if (kind == "assistant" || kind == "user")
-            && let Some(message) = event.get("message").and_then(Value::as_object)
-            && let Some(content) = message.get("content").and_then(Value::as_array)
-        {
-            if kind == "assistant" {
-                let mut tools_used = false;
-                for item in content {
-                    tools_used = self.claude_tool_use(Some(item))? || tools_used;
-                }
-                if primary && tools_used {
-                    return Ok(Some((EventKind::Activity, "tool_started".to_owned())));
-                }
-            } else if primary
-                && content
-                    .iter()
-                    .any(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
+        if kind == "assistant" {
+            if self.check_claude_message(event.get("message"), false)? && primary {
+                return Ok(Some((EventKind::Activity, "tool_started".to_owned())));
+            }
+        } else if kind == "user" {
+            if self.native_web_search {
+                self.check_claude_message(event.get("message"), true)?;
+            }
+            if primary
+                && event
+                    .get("message")
+                    .and_then(|message| message.get("content"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|content| {
+                        content.iter().any(|item| {
+                            item.get("type").and_then(Value::as_str) == Some("tool_result")
+                        })
+                    })
             {
                 return Ok(Some((EventKind::Activity, "tool_completed".to_owned())));
             }
@@ -2474,27 +2762,50 @@ impl Decoder {
         }
         let tools = event.get("tools").and_then(Value::as_array);
         let servers = event.get("mcp_servers").and_then(Value::as_array);
+        let invalid_capabilities = || {
+            if self.native_web_search {
+                self.restricted_tool_failure(
+                    "Claude sent invalid tool capability metadata.",
+                    Some(CLAUDE_WEB_SEARCH),
+                    "capability_mismatch",
+                )
+            } else {
+                Self::invalid_capabilities()
+            }
+        };
         let (Some(tools), Some(servers)) = (tools, servers) else {
-            return Err(Self::invalid_capabilities());
+            return Err(invalid_capabilities());
         };
         if self.claude_initialized || !tools.iter().all(Value::is_string) {
-            return Err(Self::invalid_capabilities());
+            return Err(invalid_capabilities());
         }
-        if tools
+        if let Some(tool) = tools
             .iter()
             .filter_map(Value::as_str)
-            .any(|tool| !self.allows_claude_tool(tool))
+            .find(|tool| !self.allows_claude_tool(tool))
         {
-            return Err(Failure::new(
-                "permission_denied",
+            return Err(self.restricted_tool_failure(
                 "Claude exposed tools outside the requested profile.",
+                Some(tool),
+                "capability_mismatch",
             ));
         }
         if !servers.is_empty() {
-            return Err(Failure::new(
-                "permission_denied",
+            return Err(self.restricted_tool_failure(
                 "Claude loaded an unexpected tool server.",
+                Some("mcp"),
+                "capability_mismatch",
             ));
+        }
+        if self.native_web_search
+            && (event.get("permissionMode").and_then(Value::as_str) != Some("dontAsk")
+                || tools
+                    .iter()
+                    .filter(|tool| *tool == CLAUDE_WEB_SEARCH)
+                    .count()
+                    != 1)
+        {
+            return Err(invalid_capabilities());
         }
         self.native_session_id = token(event.get("session_id"));
         self.actual_model = token(event.get("model"));
@@ -2549,9 +2860,12 @@ impl Decoder {
             ));
         };
         if !self.claude_initialized {
-            return Err(Failure::protocol(
-                "Claude did not report its tool capabilities.",
-            ));
+            let message = "Claude did not report its tool capabilities.";
+            return Err(if self.native_web_search {
+                self.restricted_tool_failure(message, Some(CLAUDE_WEB_SEARCH), "capability_missing")
+            } else {
+                Failure::protocol(message)
+            });
         }
         if self.output_schema {
             self.schema_payload = event
@@ -2618,22 +2932,61 @@ impl Decoder {
         })))
     }
 
-    fn claude_tool_use(&self, block: Option<&Value>) -> Result<bool, Failure> {
-        let Some(block) = block.and_then(Value::as_object) else {
+    fn check_claude_message(
+        &self,
+        message: Option<&Value>,
+        allow_tool_result: bool,
+    ) -> Result<bool, Failure> {
+        if self.native_web_search && !message.is_some_and(Value::is_object) {
+            return Err(invalid_record());
+        }
+        let Some(content) = message.and_then(|message| message.get("content")) else {
             return Ok(false);
         };
-        let block_type = block.get("type").and_then(Value::as_str);
-        if !matches!(block_type, Some("tool_use" | "server_tool_use")) {
+        let Some(blocks) = content.as_array() else {
+            return self.claude_tool_use(None, allow_tool_result);
+        };
+        let mut used_tool = false;
+        for block in blocks {
+            used_tool |= self.claude_tool_use(Some(block), allow_tool_result)?;
+        }
+        Ok(used_tool)
+    }
+
+    fn claude_tool_use(
+        &self,
+        block: Option<&Value>,
+        allow_tool_result: bool,
+    ) -> Result<bool, Failure> {
+        let block_type = block
+            .and_then(|block| block.get("type"))
+            .and_then(Value::as_str);
+        if !self.native_web_search && !matches!(block_type, Some("tool_use" | "server_tool_use")) {
             return Ok(false);
         }
-        let name = block.get("name").and_then(Value::as_str);
-        if !self.claude_initialized
-            || block_type != Some("tool_use")
-            || !name.is_some_and(|name| self.allows_claude_tool(name))
+        let name = block
+            .and_then(|block| block.get("name"))
+            .and_then(Value::as_str);
+        if matches!(block_type, Some("text" | "thinking" | "redacted_thinking"))
+            || (self.native_web_search && block_type == Some("web_search_tool_result"))
+            || (allow_tool_result && block_type == Some("tool_result"))
         {
-            return Err(Failure::new(
-                "permission_denied",
+            return Ok(false);
+        }
+        let allowed = match (block_type, name) {
+            (Some("tool_use"), Some(name)) => self.allows_claude_tool(name),
+            (Some("server_tool_use"), Some("web_search")) => self.native_web_search,
+            _ => false,
+        };
+        if !allowed
+            || !(self.claude_initialized
+                || (self.native_web_search
+                    && matches!(name, Some(CLAUDE_WEB_SEARCH | "web_search"))))
+        {
+            return Err(self.restricted_tool_failure(
                 "Claude used a tool outside the requested profile.",
+                name.or(block_type),
+                "unexpected_tool",
             ));
         }
         Ok(true)

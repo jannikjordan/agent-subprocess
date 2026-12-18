@@ -266,7 +266,7 @@ class SessionOperation:
         status = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")
         return Finished(SessionResult(
             self.session_ref, self.request.provider, status,
-            SessionFailure(error.code, error.message), None,
+            SessionFailure(error.code, error.message, error.reason, error.tool, error.remedy), None,
         ))
 
     @staticmethod
@@ -839,7 +839,7 @@ class _CoreProcess:
             inbound = (operation.inbound(request.opt_ins) if isinstance(operation, RunOperation)
                        else operation.inbound())
         except WireError as error:
-            return self._failure(RunError(error.code, error.message), rejected=True)
+            return self._failure(error.run_error(), rejected=True)
 
         if not self._may_start():
             return None
@@ -1471,7 +1471,7 @@ class CoreTransport:
                 else _deadline(self._operation.budget)
             )
         except WireError as error:
-            self._facts.rejected = RunError(error.code, error.message)
+            self._facts.rejected = error.run_error()
             self._facts.process = "never"
             self._evaluate()
             return False
@@ -1915,14 +1915,14 @@ class CoreTransport:
     def _frame_error(self, error: WireError) -> None:
         if not self._greeted:
             cause = (
-                RunError(error.code, error.message)
+                error.run_error()
                 if isinstance(error, MissingCoreFeature) or (isinstance(self._operation, SessionOperation) and error.code == "unsupported_setting")
                 else _HANDSHAKE_FAILED
             )
             self._fail_handshake(cause)
             return
         if error.code == "consumer_stalled":
-            self._facts.session_failure = RunError(error.code, error.message)
+            self._facts.session_failure = error.run_error()
         if self._facts.problem is None:
             self._facts.problem = error.message
         self._give_up_stdin()

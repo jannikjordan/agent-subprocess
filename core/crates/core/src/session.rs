@@ -141,6 +141,16 @@ fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
 
 impl OpenSession {
     fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
+        if let Some(failure) = crate::run_rules::native_tool_failure(
+            frame.get("native_tools"),
+            None,
+            provider.name(),
+            "user_cli",
+            "ephemeral",
+            false,
+        ) {
+            return Err(failure);
+        }
         if frame.get("permissions").and_then(Value::as_str) != Some("user_cli")
             || frame.get("workspace_trusted").and_then(Value::as_bool) != Some(true)
             || frame
