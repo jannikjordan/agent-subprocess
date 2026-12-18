@@ -9,6 +9,7 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
+use crate::user_cli::screen::Screen;
 use crate::{
     claims::sha256,
     discovery,
@@ -133,9 +134,16 @@ struct State {
     inherited_from: Option<PathBuf>,
 }
 
+#[derive(PartialEq, Eq)]
+struct Inputs {
+    managed: Value,
+    /// Identity of the executable and launcher that produced the observed version.
+    installation: Value,
+}
+
 struct Snapshot {
     revision: String,
-    managed: Value,
+    inputs: Inputs,
     semantic: Value,
     outside_scope: Value,
     state: State,
@@ -150,8 +158,11 @@ struct Edit {
 /// An adapter owns the qualified namespace and admission protection through cleanup.
 /// Reads attest native state independently. Commit dispatches at most one exact edit.
 trait Adapter {
+    /// Establish namespace and admission protection before any helper can start.
     fn protect(&mut self, workspace: &Path, store: &Path) -> Result<()>;
     fn writer_detected(&self) -> bool;
+    // Reattest the protected policy sources and executable at dispatch without starting helpers.
+    fn inputs(&self, paths: &Paths) -> Result<Inputs>;
     // After commit, read opens fresh native state independently of the write response.
     // The adapter attests effective trust for the target and required neighboring paths.
     async fn read(&mut self, paths: &Paths, raw: &[u8], deadline: Instant) -> Result<Snapshot>;
@@ -162,7 +173,7 @@ trait Adapter {
         before: &Snapshot,
         edit: &Edit,
         deadline: Instant,
-        begin: &mut dyn FnMut() -> Result<()>,
+        begin: &mut dyn FnMut(&Self) -> Result<()>,
     ) -> Result<()>;
     async fn cleanup(&mut self, deadline: Instant) -> bool;
 }
@@ -170,7 +181,6 @@ trait Adapter {
 struct Progress {
     mutation: &'static str,
     helper_stopped: bool,
-    verified: Option<FileSnapshot>,
 }
 
 impl Progress {
@@ -178,7 +188,6 @@ impl Progress {
         Self {
             mutation: "not_started",
             helper_stopped: true,
-            verified: None,
         }
     }
 
@@ -296,7 +305,6 @@ pub(crate) async fn run(
 struct Transaction<'a> {
     request: &'a Request,
     provider: Provider,
-    installation: &'a Value,
     deadline: Instant,
     stop: &'a Stop,
 }
@@ -313,16 +321,28 @@ impl Transaction<'_> {
             return Err(BUSY);
         }
         let _lock = paths.lock()?;
-        let result = self.apply(adapter, &paths, progress).await;
-        progress.helper_stopped = adapter
-            .cleanup(Instant::now() + Duration::from_secs(5))
+        stopped(self.stop, self.deadline)?;
+        let scope = paths.scope(self.provider, self.request.action, self.deadline)?;
+        // A read can start a helper even if it fails or the token later proves stale.
+        let mut expected = FileSnapshot::read(&paths.store)?;
+        paths.recheck(&scope, &expected, self.deadline)?;
+        let result = self
+            .apply(adapter, &paths, &scope, &mut expected, progress)
             .await;
-        if let Some(verified) = progress.verified.take()
-            && !FileSnapshot::read(&paths.store).is_ok_and(|file| file == verified)
-        {
+        let cleanup_end = Instant::now() + Duration::from_secs(5);
+        progress.helper_stopped = adapter.cleanup(cleanup_end).await;
+        if paths.recheck(&scope, &expected, cleanup_end).is_err() {
             progress.mutation = "unknown";
             return Err(VERIFY);
         }
+        if !progress.helper_stopped && progress.mutation != "verified_changed" {
+            progress.mutation = "unknown";
+        }
+        let interruption = stopped(self.stop, self.deadline);
+        if matches!(&result, Err(error) if error.1 == VERIFY.1) {
+            return result;
+        }
+        interruption?;
         match result {
             Ok(_) if !progress.helper_stopped => Err(TEARDOWN),
             result => result,
@@ -333,13 +353,12 @@ impl Transaction<'_> {
         &self,
         adapter: &mut impl Adapter,
         paths: &Paths,
+        scope: &Screen,
+        expected: &mut FileSnapshot,
         progress: &mut Progress,
     ) -> Result<Value> {
-        stopped(self.stop, self.deadline)?;
-        let scope = paths.scope(self.provider, self.request.action, self.deadline)?;
-        let file = FileSnapshot::read(&paths.store)?;
-        let before = adapter.read(paths, &file.bytes, self.deadline).await?;
-        if before.managed.is_null() {
+        let before = adapter.read(paths, &expected.bytes, self.deadline).await?;
+        if before.inputs.managed.is_null() {
             return Err(MANAGED);
         }
         if let Some(path) = &before.state.inherited_from {
@@ -359,15 +378,15 @@ impl Transaction<'_> {
             let digest = json!([
                 1,
                 self.provider.name(),
-                self.installation,
+                before.inputs.installation,
                 action,
                 paths.workspace,
                 paths.store,
                 scope.namespace_revision(),
-                file.id,
-                sha256::hex(file.bytes.clone()),
+                expected.id,
+                sha256::hex(expected.bytes.clone()),
                 before.revision,
-                before.managed,
+                before.inputs.managed,
                 before.outside_scope,
                 before.state,
                 edit.semantic,
@@ -378,7 +397,8 @@ impl Transaction<'_> {
                 "v1:{}",
                 sha256::hex(serde_json::to_vec(&digest).map_err(|_| VERIFY)?)
             );
-            paths.recheck_after(&scope, &file, action, self.deadline)?;
+            paths.recheck(scope, expected, self.deadline)?;
+            revalidate_inputs(adapter, paths, &before.inputs)?;
             stopped(self.stop, self.deadline)?;
             if self.request.dry_run {
                 report["disposition"] = json!("previewed");
@@ -398,8 +418,9 @@ impl Transaction<'_> {
                 // write response or when the caller cancels during dispatch.
                 let end = Instant::now() + Duration::from_secs(5);
                 let committed = adapter
-                    .commit(paths, &before, &edit, end, &mut || {
-                        paths.recheck_after(&scope, &file, action, self.deadline)?;
+                    .commit(paths, &before, &edit, end, &mut |adapter| {
+                        paths.recheck(scope, expected, self.deadline)?;
+                        revalidate_inputs(adapter, paths, &before.inputs)?;
                         stopped(self.stop, self.deadline)?;
                         if progress.mutation != "not_started" {
                             return Err(VERIFY);
@@ -416,27 +437,25 @@ impl Transaction<'_> {
                     .read(paths, &after_file.bytes, end)
                     .await
                     .map_err(|_| VERIFY)?;
-                paths
-                    .recheck_after(&scope, &after_file, action, end)
-                    .map_err(|_| VERIFY)?;
+                paths.recheck(scope, &after_file, end).map_err(|_| VERIFY)?;
                 if after.semantic == edit.semantic
                     && after.state == edit.state
-                    && after.managed == before.managed
+                    && after.inputs == before.inputs
                     && after.outside_scope == before.outside_scope
                 {
                     progress.mutation = "verified_changed";
                     report["disposition"] = json!("changed");
                     report["current"] = json!(after.state);
-                    progress.verified = Some(after_file);
+                    *expected = after_file;
                 } else {
                     if before.semantic == after.semantic
                         && before.state == after.state
-                        && before.managed == after.managed
+                        && before.inputs == after.inputs
                         && before.outside_scope == after.outside_scope
-                        && file == after_file
+                        && *expected == after_file
                     {
                         progress.mutation = "verified_unchanged";
-                        progress.verified = Some(after_file);
+                        *expected = after_file;
                     }
                     return Err(VERIFY);
                 }
@@ -445,10 +464,25 @@ impl Transaction<'_> {
                 return Ok(report);
             }
         } else {
-            paths.recheck_after(&scope, &file, action, self.deadline)?;
+            paths.recheck(scope, expected, self.deadline)?;
+            revalidate_inputs(adapter, paths, &before.inputs)?;
         }
         stopped(self.stop, self.deadline)?;
         progress.mutation = "verified_unchanged";
         Ok(report)
     }
+}
+
+fn revalidate_inputs(adapter: &impl Adapter, paths: &Paths, expected: &Inputs) -> Result<()> {
+    let current = adapter.inputs(paths)?;
+    if current.managed != expected.managed {
+        return Err(MANAGED);
+    }
+    if current.installation != expected.installation {
+        return Err(DRIFT);
+    }
+    if adapter.writer_detected() {
+        return Err(BUSY);
+    }
+    Ok(())
 }

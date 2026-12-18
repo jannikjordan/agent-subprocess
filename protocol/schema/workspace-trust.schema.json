@@ -17,6 +17,10 @@
     "preview_token": {"$ref": "#/$defs/token"},
     "executable": {"type": "array", "minItems": 1, "items": {"type": "string"}}
   },
+  "allOf": [{
+    "if": {"properties": {"action": {"const": "inspect"}}},
+    "then": {"properties": {"dry_run": {"const": false}}}
+  }],
   "if": {"anyOf": [
     {"properties": {"action": {"const": "inspect"}}},
     {"required": ["dry_run"], "properties": {"dry_run": {"const": true}}}
@@ -81,7 +85,14 @@
         "error": {"$ref": "#/$defs/error"}
       },
       "if": {"properties": {"outcome": {"const": "success"}}},
-      "then": {"required": ["report"], "not": {"required": ["error"]}, "properties": {"helper_state": {"const": "stopped"}}},
+      "then": {
+        "required": ["report"],
+        "not": {"required": ["error"]},
+        "properties": {"helper_state": {"const": "stopped"}},
+        "if": {"properties": {"report": {"properties": {"disposition": {"const": "changed"}}}}},
+        "then": {"properties": {"mutation_state": {"const": "verified_changed"}}},
+        "else": {"properties": {"mutation_state": {"const": "verified_unchanged"}}}
+      },
       "else": {"required": ["error"], "not": {"required": ["report"]}}
     }
   }

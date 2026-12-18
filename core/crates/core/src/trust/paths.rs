@@ -147,6 +147,8 @@ impl Paths {
     ) -> Result<Screen> {
         let mut screen = Screen::new(provider, Default::default(), deadline);
         let (root, main) = screen.roots(&self.workspace).map_err(|_| UNSAFE)?;
+        let main = platform::simplify(main);
+        screen.attest_main_checkout(&main).map_err(|_| UNSAFE)?;
         let mismatch = |root| Problem(SCOPE.0, SCOPE.1, SCOPE.2, root);
         if root != self.workspace || main != root {
             canonical_directory(&main)?;
@@ -163,21 +165,13 @@ impl Paths {
         Ok(screen)
     }
 
-    pub(super) fn recheck_after(
+    pub(super) fn recheck(
         &self,
         scope: &Screen,
         current: &FileSnapshot,
-        action: Action,
         deadline: Instant,
     ) -> Result<()> {
         scope.recheck_namespace(deadline).map_err(|_| DRIFT)?;
-        if action == Action::Grant
-            && fs::read_dir(self.workspace.join(".git/worktrees"))
-                .map(|mut entries| entries.next().is_some())
-                .unwrap_or_else(|e| e.kind() != std::io::ErrorKind::NotFound)
-        {
-            return Err(DRIFT);
-        }
         if dir_id(&self.profile)? != self.parent || &FileSnapshot::read(&self.store)? != current {
             return Err(DRIFT);
         }

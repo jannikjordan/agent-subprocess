@@ -164,6 +164,7 @@ pub(crate) struct Screen {
     candidates: HashSet<PathBuf>,
     witnesses: Vec<Witness>,
     listings: Vec<(PathBuf, Vec<PathBuf>)>,
+    empty_worktree_registry: Option<PathBuf>,
     environment: Environment,
     slow_check: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
@@ -177,6 +178,7 @@ impl Screen {
             candidates: HashSet::new(),
             witnesses: vec![],
             listings: vec![],
+            empty_worktree_registry: None,
             environment,
             slow_check: None,
         }
@@ -420,6 +422,11 @@ impl Screen {
             }
             time()?;
         }
+        if let Some(path) = &self.empty_worktree_registry
+            && !self.registry_is_empty(path)?
+        {
+            return Err(self.error(Refusal::Stability));
+        }
         Ok(())
     }
     /// Revalidate the retained source inventory with its original launch environment.
@@ -466,11 +473,65 @@ impl Screen {
     /// Bind the membership of a worktree registry, including its absence.
     pub(crate) fn empty_registry(&mut self, path: &Path) -> Result<bool> {
         self.witness(path, true)?;
-        match fs::read_dir(path) {
-            Ok(mut entries) => Ok(entries.next().is_none()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(_) => Err(self.error(Refusal::Unsafe)),
+        let empty = self.registry_is_empty(path)?;
+        if empty {
+            self.empty_worktree_registry = Some(path.to_owned());
         }
+        Ok(empty)
+    }
+
+    fn registry_is_empty(&self, path: &Path) -> Result<bool> {
+        let unreadable = |_| self.error(Refusal::Unsafe);
+        match fs::read_dir(path) {
+            Ok(mut entries) => Ok(entries.next().transpose().map_err(unreadable)?.is_none()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(unreadable(e)),
+        }
+    }
+
+    /// The trust operation accepts ordinary main metadata and hashes the HEAD it used.
+    pub(crate) fn attest_main_checkout(&mut self, root: &Path) -> Result<()> {
+        let git = root.join(".git");
+        if !git
+            .try_exists()
+            .map_err(|_| self.error(Refusal::Discovery))?
+        {
+            return self.recheck_retained();
+        }
+        let malformed = refusal(self.provider, Refusal::Discovery);
+        self.directory(&git.join("objects"))?;
+        self.directory(&git.join("refs"))?;
+        self.read(&git.join("config"))?;
+        let head = self
+            .read(&git.join("HEAD"))?
+            .ok_or_else(|| malformed.clone())?;
+        let head = head
+            .strip_suffix(b"\r\n")
+            .or_else(|| head.strip_suffix(b"\n"))
+            .unwrap_or(&head);
+        let valid = if let Some(name) = head.strip_prefix(b"ref: refs/heads/") {
+            !name.is_empty()
+                && !name.windows(2).any(|p| p == b".." || p == b"@{")
+                && name.split(|b| *b == b'/').all(|part| {
+                    !part.is_empty()
+                        && !part.starts_with(b".")
+                        && !part.ends_with(b".")
+                        && !part.ends_with(b".lock")
+                })
+                && !name
+                    .iter()
+                    .any(|b| *b <= b' ' || *b == 0x7f || b"~^:?*[\\".contains(b))
+        } else {
+            matches!(head.len(), 40 | 64) && head.iter().all(u8::is_ascii_hexdigit)
+        };
+        // A separate common directory or a worktree backlink changes the root model.
+        if !valid
+            || self.read(&git.join("commondir"))?.is_some()
+            || self.read(&git.join("gitdir"))?.is_some()
+        {
+            return Err(malformed);
+        }
+        Ok(())
     }
 
     pub(crate) fn namespace_revision(&self) -> impl serde::Serialize + '_ {

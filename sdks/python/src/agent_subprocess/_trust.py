@@ -119,14 +119,14 @@ _FINISHED = {
 @dataclass(slots=True)
 class TrustOperation:
     provider: Provider
-    folder: str | Path
+    folder: str | Path = field(repr=False)
     action: str
     budget: float
     maintenance_window: bool
     dry_run: bool
     consent: bool
-    preview_token: str | None
-    executable: tuple[str, ...] | None
+    preview_token: str | None = field(repr=False)
+    executable: tuple[str, ...] | None = field(repr=False)
     operation_id: str = field(default_factory=lambda: uuid4().hex)
     dispatched: bool = False
     greeted: bool = False
@@ -139,6 +139,8 @@ class TrustOperation:
             raise _bad_request("Use an absolute workspace path without control characters.")
         if any(type(flag) is not bool for flag in (self.maintenance_window, self.dry_run, self.consent)):
             raise _bad_request("Workspace trust flags must be booleans.")
+        if self.action == "inspect" and self.dry_run:
+            raise _bad_request("Workspace trust inspection cannot be a dry run.")
         frame = dict(type="workspace_trust", operation_id=self.operation_id, provider=self.provider,
                      folder=folder, action=self.action, deadline_seconds=seconds,
                      maintenance_window=self.maintenance_window, dry_run=self.dry_run, consent=self.consent)

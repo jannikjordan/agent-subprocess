@@ -2,9 +2,13 @@ use super::*;
 use crate::{
     platform::TemporaryDirectory,
     process::stop_channel,
-    protocol::{Inbound, Writer},
+    protocol::{self, Writer},
 };
-use std::{cell::RefCell, fs};
+use std::{
+    cell::RefCell,
+    fs,
+    io::{self, BufReader, Read, Write},
+};
 
 tokio::task_local! {
     pub(super) static ROUTE: RefCell<Option<Fixture>>;
@@ -20,6 +24,8 @@ pub(super) struct Fixture {
 #[derive(Default)]
 struct Fake {
     managed: Option<&'static str>,
+    installation_changed: bool,
+    mutate_inputs: Option<&'static str>,
     busy: bool,
     unavailable: bool,
     unexpected_scope: bool,
@@ -48,7 +54,6 @@ impl Fixture {
         Transaction {
             request,
             provider,
-            installation: &json!(["fake", "exact-build"]),
             deadline: deadline_after(request.deadline_seconds, start),
             stop,
         }
@@ -72,25 +77,55 @@ impl Fixture {
     }
 
     async fn framed(self, request: impl ToString) -> Value {
-        let request = crate::protocol::parse_frame(request.to_string().as_bytes(), true);
-        let result = RefCell::new(None);
+        self.exchange(request, None).await
+    }
+
+    async fn exchange(mut self, request: impl ToString, cancel: Option<&Value>) -> Value {
+        let (input, mut caller) = io::pipe().unwrap();
+        let (mut output, reply) = io::pipe().unwrap();
+        writeln!(caller, "{}", request.to_string()).unwrap();
+        let (drained, received) = std::sync::mpsc::channel();
+        if let Some(cancel) = cancel {
+            let mut caller = caller.try_clone().unwrap();
+            let cancel = cancel.to_string();
+            self.adapter.during_commit = Some(Box::new(move || {
+                writeln!(caller, "{cancel}").unwrap();
+                received.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+        }
         let code = ROUTE
             .scope(
                 RefCell::new(Some(self)),
-                crate::serve(|_, sender, _, _| {
-                    assert!(matches!(request, Inbound::WorkspaceTrust(..)));
-                    sender.try_send(request).unwrap();
-                    let writer = Writer::new();
-                    let output = writer.clone();
-                    let capture = &result;
-                    Ok((writer, move || {
-                        capture.replace(output.take_finished_for_test());
-                    }))
+                crate::serve(|identity, sender, close, stop| {
+                    let (writer, output_thread) = Writer::start_sink(identity, || reply)?;
+                    let reader = writer.clone();
+                    std::thread::spawn(move || {
+                        protocol::read_frames(
+                            &mut BufReader::new(input),
+                            sender,
+                            close,
+                            stop,
+                            reader,
+                        );
+                        let _ = drained.send(());
+                    });
+                    Ok((writer, move || output_thread.join().unwrap()))
                 }),
             )
             .await;
         assert_eq!(code, 0);
-        result.into_inner().unwrap()["workspace_trust"].take()
+        drop(caller);
+        let mut frames = String::new();
+        output.read_to_string(&mut frames).unwrap();
+        let mut lines = frames.lines();
+        assert_eq!(
+            serde_json::from_str::<Value>(lines.next().unwrap()).unwrap()["type"],
+            "hello"
+        );
+        let finished: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(finished["type"], "finished");
+        assert!(lines.next().is_none());
+        finished["workspace_trust"].clone()
     }
 }
 
@@ -117,18 +152,24 @@ impl Adapter for Fake {
     fn writer_detected(&self) -> bool {
         self.busy
     }
-    async fn read(&mut self, _: &Paths, raw: &[u8], _: Instant) -> Result<Snapshot> {
+    fn inputs(&self, _: &Paths) -> Result<Inputs> {
+        Ok(Inputs {
+            managed: if self.managed == Some("clear") {
+                json!([])
+            } else {
+                Value::Null
+            },
+            installation: json!(["fixture", self.installation_changed]),
+        })
+    }
+    async fn read(&mut self, paths: &Paths, raw: &[u8], _: Instant) -> Result<Snapshot> {
         if self.wrote && self.unavailable {
             return Err(VERIFY);
         }
         let text = std::str::from_utf8(raw).map_err(|_| VERIFY)?;
         Ok(Snapshot {
             revision: text.into(),
-            managed: if self.managed == Some("clear") {
-                json!([])
-            } else {
-                Value::Null
-            },
+            inputs: self.inputs(paths)?,
             semantic: json!(text),
             outside_scope: json!(self.wrote && self.unexpected_scope),
             state: state(text.starts_with("trusted\n")),
@@ -153,12 +194,18 @@ impl Adapter for Fake {
         _: &Snapshot,
         edit: &Edit,
         _: Instant,
-        begin: &mut dyn FnMut() -> Result<()>,
+        begin: &mut dyn FnMut(&Self) -> Result<()>,
     ) -> Result<()> {
         if let Some(hook) = self.before_commit.take() {
             hook();
         }
-        begin()?;
+        match self.mutate_inputs.take() {
+            Some("policy") => self.managed = Some("conflict"),
+            Some("installation") => self.installation_changed = true,
+            Some("writer") => self.busy = true,
+            _ => {}
+        }
+        begin(self)?;
         if let Some(hook) = self.during_commit.take() {
             hook();
         }
@@ -246,20 +293,40 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         let base = dir.path();
         let f = Fixture::new(base);
         let git = f.workspace.join(".git");
-        fs::create_dir(&git).unwrap();
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(
+            git.join("config"),
+            "[core]\nrepositoryformatversion = 0\nbare = false\n",
+        )
+        .unwrap();
+        let head = git.join("HEAD");
         let request = f.request(provider, "grant");
-        let apply = confirm(request.clone(), &f.framed(&request).await);
+        reason(f.framed(&request).await, UNSAFE.1);
+        fs::write(&head, "invalid marker").unwrap();
+        reason(reopen(base).framed(&request).await, UNSAFE.1);
+        fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        let apply = confirm(request.clone(), &reopen(base).framed(&request).await);
+        let mut f = reopen(base);
+        f.adapter.before_commit = Some(Box::new(move || {
+            fs::write(head, "ref: refs/heads/raced\n").unwrap()
+        }));
+        assert_eq!(f.framed(&apply).await["error"]["reason"], VERIFY.1);
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let apply = confirm(request.clone(), &reopen(base).framed(&request).await);
         let mut f = reopen(base);
         f.adapter.before_commit = Some(Box::new(move || {
             fs::create_dir_all(git.join("worktrees/another")).unwrap()
         }));
-        assert_eq!(f.framed(&apply).await["error"]["reason"], DRIFT.1);
+        assert_eq!(f.framed(&apply).await["error"]["reason"], VERIFY.1);
         reason(reopen(base).framed(&request).await, "workspace_trust_scope");
         let sub = base.join("workspace/sub");
         fs::create_dir(&sub).unwrap();
         let mut child = request.clone();
         let linked = base.join("linked");
         fs::create_dir(&linked).unwrap();
+        let external = linked.join("trust-sentinel");
+        fs::write(&external, b"external checkout state").unwrap();
         let admin = base.join("workspace/.git/worktrees/another");
         fs::write(
             linked.join(".git"),
@@ -276,6 +343,17 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         child["folder"] = json!(sub);
         let result = reopen(base).framed(child).await;
         assert_eq!(result["error"]["effective_root"], request["folder"]);
+        let mut aliased = reopen(base);
+        let alias = base.join("profile-alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&aliased.profile, &alias).unwrap();
+        #[cfg(windows)]
+        fake_cli::executable::link_directory(&alias, &aliased.profile);
+        aliased.profile = alias.clone();
+        reason(aliased.framed(&request).await, UNSAFE.1);
+        #[cfg(windows)]
+        fs::remove_dir(&alias).unwrap();
+        assert_eq!(fs::read(external).unwrap(), b"external checkout state");
         fs::remove_dir_all(base.join("workspace/.git/worktrees")).unwrap();
         for managed in [None, Some("unknown"), Some("conflict")] {
             let mut f = reopen(base);
@@ -363,8 +441,8 @@ async fn cancellation_separates_readback_from_cleanup() {
             fs::read_to_string(f.profile.join("config")).unwrap(),
             "trusted\nkeep"
         );
-        drop(admission);
         if !unconfirmed {
+            drop(admission);
             let f = reopen(base);
             let inspect = f.request("claude", "inspect");
             assert_eq!(
@@ -427,7 +505,7 @@ async fn stale_revision_detected_writer_and_namespace_replacement_refuse() {
         #[cfg(windows)]
         fake_cli::executable::link_directory(&workspace, &old);
     }));
-    reason(f.framed(&apply).await, DRIFT.1);
+    reason(f.framed(&apply).await, VERIFY.1);
     let alias = base.join("workspace");
     #[cfg(unix)]
     fs::remove_file(&alias).unwrap();
@@ -526,5 +604,187 @@ fn trust_uses_the_stable_version_floor_independently_of_activation() {
                 UNQUALIFIED.1
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn dispatch_reattests_policy_installation_and_writer_before_writing() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let base = dir.path();
+    let f = Fixture::new(base);
+    let request = f.request("codex", "grant");
+    let apply = confirm(request.clone(), &f.framed(request).await);
+    for (input, expected) in [
+        ("policy", MANAGED.1),
+        ("installation", DRIFT.1),
+        ("writer", BUSY.1),
+    ] {
+        let mut f = reopen(base);
+        f.adapter.mutate_inputs = Some(input);
+        let result = f.framed(&apply).await;
+        assert_eq!(result["mutation_state"], "not_started");
+        reason(result, expected);
+        assert_eq!(
+            fs::read(base.join("profile/config")).unwrap(),
+            b"absent\nkeep"
+        );
+    }
+}
+
+#[tokio::test]
+async fn shutdown_drift_invalidates_preview_noop_and_stale_refusal() {
+    for case in ["preview", "no_change", "stale", "namespace"] {
+        let dir = TemporaryDirectory::new().unwrap();
+        let base = dir.path();
+        let mut f = Fixture::new(base);
+        let store = f.profile.join("config");
+        fs::write(&store, "trusted\nkeep").unwrap();
+        let mut request = f.request("codex", "grant");
+        if matches!(case, "no_change" | "stale") {
+            let preview = reopen(base).framed(&request).await;
+            request = confirm(request, &preview);
+            if case == "stale" {
+                request["preview_token"] = json!(format!("v1:{}", "0".repeat(64)));
+            }
+        }
+        let git = f.workspace.join(".git");
+        f.adapter.cleanup_check = Some(Box::new(move || {
+            if case == "namespace" {
+                fs::create_dir(git).unwrap();
+            } else {
+                fs::write(store, "trusted\nchanged").unwrap();
+            }
+        }));
+        let result = f.framed(request).await;
+        assert_eq!(result["mutation_state"], "unknown");
+        assert_eq!(result["helper_state"], "stopped");
+        reason(result, VERIFY.1);
+        if case == "namespace" {
+            assert_eq!(
+                fs::read(base.join("profile/config")).unwrap(),
+                b"trusted\nkeep"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cleanup_cancellation_keeps_verified_write_and_teardown() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let base = dir.path();
+    let f = Fixture::new(base);
+    let request = f.request("codex", "grant");
+    let apply = confirm(request.clone(), &f.framed(request).await);
+    let mut f = reopen(base);
+    let (cancel, stop) = stop_channel();
+    f.adapter.cleanup_check = Some(Box::new(move || cancel.request(StopReason::Cancel)));
+    let mut progress = Progress::new();
+    let result = f
+        .transact(
+            &serde_json::from_value(apply).unwrap(),
+            Provider::Codex,
+            &stop,
+            Instant::now(),
+            &mut progress,
+        )
+        .await;
+    assert_eq!(result.unwrap_err().1, CANCELLED.1);
+    assert_eq!(progress.mutation, "verified_changed");
+    assert!(progress.helper_stopped);
+    assert_eq!(
+        fs::read(base.join("profile/config")).unwrap(),
+        b"trusted\nkeep"
+    );
+}
+
+#[tokio::test]
+async fn shared_trust_frames_match_schema_and_keep_refused_store_intact() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let base = dir.path();
+    let case: Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/conformance/workspace-trust.json"
+    ))
+    .unwrap();
+    let f = Fixture::new(base);
+    let literal = base.join(case["workspace"].as_str().unwrap());
+    fs::create_dir(&literal).unwrap();
+    let mut request = f.request("codex", "grant");
+    request["folder"] = json!(literal);
+    let store = f.profile.join("config");
+
+    let preview = f.framed(&request).await;
+    assert_eq!(preview["report"]["workspace"], request["folder"]);
+    assert_eq!(
+        preview["report"]["disposition"],
+        case["preview"]["disposition"]
+    );
+    for key in ["outcome", "mutation_state", "helper_state"] {
+        assert_eq!(preview[key], case["preview"][key], "{preview}");
+    }
+    let apply = confirm(request.clone(), &preview);
+    let mut stale = apply.clone();
+    stale["preview_token"] = json!(format!("v1:{}", "0".repeat(64)));
+    let refused = reopen(base).framed(stale).await;
+    for key in ["outcome", "mutation_state", "helper_state", "error"] {
+        assert_eq!(refused[key], case["refused"][key], "{refused}");
+    }
+    assert_eq!(fs::read_to_string(&store).unwrap(), case["store_before"]);
+
+    let registry = fake_cli::schemas::registry().unwrap();
+    let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
+    let mut malformed = request;
+    malformed
+        .as_object_mut()
+        .unwrap()
+        .extend(case["invalid_request"].as_object().unwrap().clone());
+    assert!(!validator.is_valid(&malformed));
+    let refused = reopen(base).framed(malformed).await;
+    assert_eq!(refused["mutation_state"], "not_started");
+    reason(refused, INVALID.1);
+    let mut frame = json!({"type": "finished", "workspace_trust": preview});
+    assert!(validator.is_valid(&frame));
+    frame["workspace_trust"]
+        .as_object_mut()
+        .unwrap()
+        .extend(case["invalid_success"].as_object().unwrap().clone());
+    assert!(!validator.is_valid(&frame));
+
+    let cancelled = reopen(base).exchange(apply, Some(&case["cancel"])).await;
+    for key in ["outcome", "mutation_state", "helper_state", "error"] {
+        assert_eq!(cancelled[key], case["cancelled"][key], "{cancelled}");
+    }
+    assert_eq!(fs::read_to_string(&store).unwrap(), case["store_after"]);
+}
+
+#[tokio::test]
+async fn registry_rejects_populated_and_non_directory_paths_at_both_checks() {
+    for directory in [true, false] {
+        let temp = TemporaryDirectory::new().unwrap();
+        let base = temp.path();
+        let f = Fixture::new(base);
+        let git = f.workspace.join(".git");
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let request = f.request("codex", "grant");
+        let preview = f.framed(&request).await;
+        let apply = confirm(request.clone(), &preview);
+        let registry = git.join("worktrees");
+        let mut f = reopen(base);
+        f.adapter.before_commit = Some(Box::new(move || {
+            if directory {
+                fs::create_dir_all(registry.join("other")).unwrap();
+            } else {
+                fs::write(registry, b"not a directory").unwrap();
+            }
+        }));
+        let refused = f.framed(apply).await;
+        reason(refused, VERIFY.1);
+        let refused = reopen(base).framed(request).await;
+        reason(refused, if directory { SCOPE.1 } else { UNSAFE.1 });
+        assert_eq!(
+            fs::read(base.join("profile/config")).unwrap(),
+            b"absent\nkeep"
+        );
     }
 }
