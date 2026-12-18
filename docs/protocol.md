@@ -1079,7 +1079,9 @@ request omitted the acknowledgement or supplied `false`), `event_backlog_full`
 (`cancelled`, a turn the core ended because the SDK did not read its
 events), and for a rejected
 `approval_reply` `request_not_pending`, `wrong_kind`, `field_not_allowed`
-and `decision_not_offered` (`invalid_request`). `consumer_stalled` is
+and `decision_not_offered` (`invalid_request`). The native tool refusal reasons
+are `configured` (`unsupported_setting`) and `invalid` (`invalid_request`).
+`consumer_stalled` is
 reserved for SDKs, which report it when their control reserve fills; the
 core never sends it.
 
@@ -1628,3 +1630,22 @@ remaining events. A successful run uses `closed` in this control barrier and
 `succeeded` in its final run result; the SDK validates their equivalent outcomes.
 Failed run barriers carry the final error code. Older cores without the advertised
 credit capability keep the legacy configured control path.
+
+## Native tool selections
+
+The `native_tools` hello feature describes wire support. Send the optional
+unique array only when it is nonempty and the worker advertises the feature.
+An older worker receives no request bytes for a native tool operation.
+Availability comes from operation-scoped discovery. Provisional search routes
+verify the launch options at startup and monitor tool events. Claude must
+report the matching init registry. Codex must report a completed native
+`web_search` action. A mismatch or unexpected tool fails the run and settles
+the provider process tree. Monitored runs require complete native output before
+success. A call can occur before the core observes it.
+
+`artifact_dir` names the caller's destination for `image_generation` and
+requires the same hello feature. The terminal success shape can carry
+`artifacts` with `path`, `media_type` and `byte_count` for each published
+file. Only successful image requests with a destination can receive the
+member. Native tool refusals carry `tool`, `reason` and `remedy` on
+`invalid_request`, `unsupported_setting` or `permission_denied`.

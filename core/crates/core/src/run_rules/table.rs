@@ -1,7 +1,7 @@
 //! Generated from protocol/schema/run.schema.json and protocol/run-evidence.json.
 //! Do not edit. Regenerate with `python scripts/gen_protocol_tables.py write`.
 
-use super::{Feature, Rule, Route};
+use super::{Feature, NativeToolRoute, Rule, Route};
 
 pub(crate) const EVENT_WINDOW_FRAMES: usize = 512;
 pub(crate) const EVENT_WINDOW_BYTES: usize = 34603008;
@@ -15,6 +15,20 @@ pub(crate) const CONFIGURED_UNAVAILABLE: &str = "Configured runs are unverified 
 pub(crate) const CONFIGURED_CONSENT: &str = "Configured runs require workspace_trusted=True. Acknowledge the workspace and CLI setup before starting.";
 pub(crate) const CONFIGURED_SHAPE: &str = "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.";
 pub(crate) const CONFIGURED_TIMEOUT: &str = "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.";
+pub(super) const NATIVE_TOOLS: &[(&str, &[&str])] = &[("web_search", &["codex", "claude"]), ("web_fetch", &["claude"]), ("image_generation", &["codex"]), ("sub_agents", &["codex", "claude"]), ("codex_browser_use", &[]), ("codex_computer_use", &[]), ("codex_memories", &[]), ("codex_view_image", &[])];
+pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[("web_search", "claude", "darwin", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "linux", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "win32", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "darwin", "run", "workspace_read", "ephemeral"), ("web_search", "codex", "darwin", "run", "prompt_only", "ephemeral"), ("web_search", "codex", "linux", "run", "prompt_only", "ephemeral"), ("web_search", "codex", "win32", "run", "prompt_only", "ephemeral"), ("web_search", "codex", "darwin", "run", "workspace_read", "ephemeral")];
+pub(super) const NATIVE_INVALID: &str = "native_tools must contain distinct registered tool names.";
+pub(super) const NATIVE_CONFIGURED: &str = "native_tools is unavailable with permissions=\"user_cli\".";
+pub(super) const NATIVE_RESUME: &str = "native_tools is unavailable when resuming a native session.";
+pub(super) const NATIVE_UNMAPPED: &str = "The provider has no qualified mapping for this native tool.";
+pub(super) const NATIVE_DEFERRED: &str = "This native tool is deferred pending reach and usage qualification.";
+pub(super) const NATIVE_UNVERIFIED: &str = "This native tool or its requested combination is unavailable on this route.";
+pub(super) const NATIVE_REMEDY: &str = "Omit native_tools or use a worker with verified support for the requested tool and route.";
+pub(super) const NATIVE_CONFIGURED_REMEDY: &str = "Omit native_tools for a configured run or interactive user_cli session.";
+pub(super) const NATIVE_RESUME_REMEDY: &str = "Omit native_tools or start a fresh run.";
+pub(super) const NATIVE_ARTIFACT_DIR: &str = "Provide a nonempty artifact_dir only when native_tools includes image_generation.";
+pub(super) const NATIVE_INVALID_REMEDY: &str = "Pass a list of distinct registered tool names.";
+pub(super) const NATIVE_ARTIFACT_REMEDY: &str = "Supply a destination with image_generation or omit artifact_dir.";
 pub(crate) const POLICY_INVALID: &str = "Invalid approval_policy. Expected auto_approve or auto_deny.";
 pub(crate) const POLICY_ELEVATED: &str = "Approval policies require ask, accept_edits or plan. Omit approval_policy to use elevated modes.";
 pub(crate) const POLICY_UNAVAILABLE: &str = "Approval policies are unverified for this operation, provider, OS, mode and retention. Omit approval_policy and handle approvals with events() and reply().";

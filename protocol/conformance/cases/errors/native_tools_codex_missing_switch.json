@@ -1,0 +1,72 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "operation": "run",
+  "requires": [
+    "native_tools"
+  ],
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Synthetic task input."
+    },
+    "native_tools": [
+      "web_search"
+    ]
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.178.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "contains": [
+            "web_search='live'",
+            "features.standalone_web_search=false"
+          ],
+          "absent": [
+            "web_search='disabled'"
+          ]
+        },
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      },
+      "help": {
+        "omit": [
+          "--config"
+        ]
+      }
+    }
+  },
+  "description": "A Codex CLI without the configuration switch receives no task input.",
+  "expect": {
+    "result": {
+      "status": "failed",
+      "text": null,
+      "error": {
+        "code": "unsupported_setting",
+        "tool": "web_search",
+        "reason": "capability_missing",
+        "message_contains": "requires --config"
+      }
+    },
+    "observed": {
+      "codex": {
+        "invocations": [
+          "help",
+          "help"
+        ]
+      }
+    }
+  }
+}

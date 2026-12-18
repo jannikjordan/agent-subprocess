@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from ._models import Provider
+from ._models import Provider, _restore_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -13,6 +13,10 @@ class SessionFailure:
     code: str
     message: str = field(repr=False)
     reason: str | None = None
+    tool: str | None = None
+    remedy: str | None = None
+
+    __setstate__ = _restore_slots
 
 
 class SessionError(Exception):
@@ -32,6 +36,16 @@ class SessionError(Exception):
     def reason(self) -> str | None:
         """Return the optional error reason."""
         return self.failure.reason
+
+    @property
+    def tool(self) -> str | None:
+        """Return the native tool or setting involved in the refusal."""
+        return self.failure.tool
+
+    @property
+    def remedy(self) -> str | None:
+        """Return how the caller can address the refusal."""
+        return self.failure.remedy
 
 
 @dataclass(frozen=True, slots=True)

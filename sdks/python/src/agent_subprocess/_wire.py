@@ -34,6 +34,7 @@ from ._models import (
     RateLimitWindow,
     ReportSpec,
     ReportType,
+    RunArtifact,
     RunError,
     RunEvent,
     RunRequest,
@@ -81,6 +82,8 @@ _OPT_IN_FIELDS = {
     "resume_session_id": "session",
     "reports": "reports",
     "answer_deltas": "answer_deltas",
+    "native_tools": "native_tools",
+    "artifact_dir": "native_tools",
     "approval_policy": "approval_policy",
     "approval_timeout_seconds": "run_user_cli",
     "workspace_trusted": "run_user_cli",
@@ -110,7 +113,7 @@ _OPT_IN_ERROR_CODES = {
     "session_not_found": "resume_session_id",
     "session_busy": "resume_session_id",
 }
-_OPT_IN_RESULT_FIELDS = {"structured_output": "output_schema"}
+_OPT_IN_RESULT_FIELDS = {"structured_output": "output_schema", "artifacts": "artifact_dir"}
 _FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
 # How the core derives a status from the error code (docs/protocol.md).
@@ -129,10 +132,20 @@ if TYPE_CHECKING:
 class WireError(Exception):
     """A frame that cannot be sent or must not be believed."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(
+        self, code: str, message: str, reason: str | None = None,
+        tool: str | None = None, remedy: str | None = None,
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.reason = reason
+        self.tool = tool
+        self.remedy = remedy
+
+    def run_error(self) -> RunError:
+        """Map a local wire failure to the public run error."""
+        return RunError(self.code, self.message, self.reason, self.tool, self.remedy)
 
 
 class MissingCoreFeature(WireError):
@@ -195,7 +208,19 @@ def _optional_text(value: object, what: str) -> str | None:
 def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
+    from ._models import RunSettingError
+    from ._run_rules import native_artifact_dir, native_tool_selection
+
+    try:
+        tools = native_tool_selection(request.native_tools)
+        artifact_dir = native_artifact_dir(request.artifact_dir, tools)
+    except RunSettingError as error:
+        raise WireError(error.code, error.message, error.reason, error.tool, error.remedy) from None
     fields: dict[str, Any] = {}
+    if tools:
+        fields["native_tools"] = list(tools)
+    if artifact_dir is not None:
+        fields["artifact_dir"] = artifact_dir
     if request.permissions == "user_cli":
         fields["workspace_trusted"] = request.workspace_trusted
     if request.approval_policy is not None:
@@ -1118,12 +1143,14 @@ _FEATURE_LIST = Field(_is_feature_list, required=False, inner=(None,))
 _ERROR = {
     "code": Field(_one_of(*(_protocol_tables.ERROR_CODES | _protocol_tables.RUN_ONLY_ERROR_CODES))),
     "message": Field(_is_nonempty_str),
-    "reason": _FORBIDDEN,
+    "reason": Field(_is_nonempty_str, required=False),
+    "tool": Field(_matches(re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")), required=False),
+    "remedy": Field(_is_nonempty_str, required=False),
 }
 _OPTIONAL_ERROR = Field(_is_optional_object, inner=_ERROR)
 _INVENTORY_ERROR = Field(
     _is_optional_object,
-    inner={**_ERROR, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - _OPT_IN_ERROR_CODES.keys())))},
+    inner={**_ERROR, **{key: _FORBIDDEN for key in ("reason", "tool", "remedy")}, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - _OPT_IN_ERROR_CODES.keys())))},
 )
 _RESULT = {
     "run_id": Field(_matches(_RUN_ID)),
@@ -1136,6 +1163,11 @@ _RESULT = {
     "usage": Field(
         _is_optional_object, required=False, inner=_EveryMember(Field(_whole(0)))
     ),
+    "artifacts": Field(lambda value: _is_list(value) and bool(value), required=False, inner=({
+        "path": Field(_is_nonempty_str),
+        "media_type": Field(_matches(re.compile(r"image/[a-zA-Z0-9.+-]+"))),
+        "byte_count": Field(_whole(1)),
+    },)),
     "structured_output": Field(
         _is_object, required=False, inner=ExactPayload(MAX_STRUCTURED_OUTPUT_BYTES)
     ),
@@ -1287,7 +1319,9 @@ class Finished:
 
 
 def _run_error(raw: dict[str, str] | None) -> RunError | None:
-    return None if raw is None else RunError(raw["code"], raw["message"])
+    return None if raw is None else RunError(
+        raw["code"], raw["message"], raw.get("reason"), raw.get("tool"), raw.get("remedy"),
+    )
 
 
 def _timestamp(raw: str | None) -> datetime | None:
@@ -1318,6 +1352,14 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
         raise _bad_frame("The core sent a result that contradicts its status.")
     usage = raw.get("usage")
     output = raw.get("structured_output")
+    artifacts = tuple(
+        RunArtifact(Path(item["path"]), item["media_type"], int(item["byte_count"]))
+        for item in raw.get("artifacts", ())
+    )
+    if any(not item.path.is_absolute() or "\0" in str(item.path) for item in artifacts) or (
+        len({item.path for item in artifacts}) != len(artifacts)
+    ):
+        raise _bad_frame("The core sent invalid artifact paths.")
     return RunResult(
         run_id=run_id,
         provider=provider,
@@ -1328,6 +1370,7 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
         actual_model=raw.get("actual_model"),
         usage=None if usage is None else {key: int(n) for key, n in usage.items()},
         structured_output=None if output is None else output.value(),
+        artifacts=artifacts,
     )
 
 
@@ -1454,6 +1497,9 @@ class InboundFrames:
         hello = _decode_hello(frame)
         if "approval_policy" in self._opt_ins and "approval_policy" not in hello.features:
             raise MissingCoreFeature("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
+        if "native_tools" in self._opt_ins and "native_tools" not in hello.features:
+            message = _protocol_tables.NATIVE_TOOL_RULES["messages"]["worker"]
+            raise MissingCoreFeature("core_error", message, "worker", "native_tools", message)
         needed = {_OPT_IN_FIELDS.get(name, name) for name in self._opt_ins}
         if not needed <= set(hello.features):
             raise _bad_frame("The core does not support a feature the request uses.")
@@ -1468,6 +1514,12 @@ class InboundFrames:
     def _solicited_error(self, error: dict[str, str] | None) -> None:
         if error is not None:
             self._solicited(_OPT_IN_ERROR_CODES.get(error["code"]))
+            details = error.keys() & {"reason", "tool", "remedy"}
+            if details:
+                if "artifact_dir" not in self._opt_ins:
+                    self._solicited("native_tools")
+                if len(details) != 3 or error["code"] not in _protocol_tables.NATIVE_TOOL_ERROR_CODES:
+                    raise _bad_frame("The core sent inconsistent native tool error details.")
 
     def _event(self, frame: dict[str, Any]) -> RunEvent:
         if self._run is None:
@@ -1526,6 +1578,9 @@ class InboundFrames:
             expects_output = "output_schema" in self._opt_ins and result["status"] == "succeeded"
             if expects_output != ("structured_output" in result):
                 raise _bad_frame("The core sent a result with an invalid structured output presence.")
+            expects_artifacts = "artifact_dir" in self._opt_ins and result["status"] == "succeeded"
+            if expects_artifacts != ("artifacts" in result):
+                raise _bad_frame("The core sent a result with an invalid artifact presence.")
             finished = Finished(
                 _run_result(result, *self._run), frame.get("truncated") is True, self._opt_ins
             )

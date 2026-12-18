@@ -323,3 +323,10 @@ Native permission rules, hooks, plugins and tool servers can act without a host
 approval card. Ephemeral main-session history does not suppress memory, cache or
 extension side effects. Service-tier preferences can use account credits; this
 profile adds no spending cap. These changes do not qualify any new OS cell.
+
+## Native tool selectors
+
+Omit `native_tools` on configured runs and interactive `user_cli` sessions.
+A nonempty selection fails before launch with `unsupported_setting` and the
+`configured` reason. The native CLI manages its tools through the user's
+configuration on these routes.

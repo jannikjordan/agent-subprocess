@@ -817,3 +817,21 @@ approval API on macOS, Linux and Windows, including native deltas and auto-deny.
 Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
 remains disabled. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
+
+### One-shot native tool selections
+
+`RunRequest(native_tools=...)` accepts a list or tuple of distinct registered
+tool names and stores an immutable tuple. Check [native tool
+availability](providers.md#native-tools) before requesting a tool.
+`SessionRequest` recognizes the field and rejects nonempty selections on
+interactive `user_cli` routes.
+
+A refused selection raises `RunSettingError` on run entry or `SessionError`
+on interactive entry. The error carries a `tool`, `reason` and `remedy`.
+Malformed selections use `invalid_request`. Closed tool cells use
+`unsupported_setting`.
+
+An image selection requires `artifact_dir`. The result contract exposes
+`RunResult.artifacts`, a tuple of `RunArtifact` records with an absolute
+`path`, `media_type` and `byte_count` for each published file. All image
+routes are currently closed.

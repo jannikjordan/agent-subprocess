@@ -1,0 +1,103 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "operation": "run",
+  "requires": [
+    "native_tools"
+  ],
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Synthetic task input."
+    },
+    "native_tools": [
+      "web_search"
+    ]
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.351 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "pro"
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "options": {
+            "--tools": "WebSearch",
+            "--allowedTools": "WebSearch",
+            "--permission-mode": "dontAsk"
+          }
+        },
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Synthetic task input."
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_start",
+                "content_block": {
+                  "type": "tool_use",
+                  "name": "WebSearch"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "fixture",
+              "model": "haiku",
+              "tools": [
+                "WebSearch"
+              ],
+              "mcp_servers": [],
+              "permissionMode": "dontAsk"
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_start",
+                "content_block": {
+                  "type": "server_tool_use",
+                  "name": "web_search"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "result": "Synthetic result."
+            }
+          }
+        ]
+      }
+    }
+  },
+  "description": "A late, matching registry and the requested tool permit completion.",
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "text": "Synthetic result.",
+      "error": null
+    },
+    "observed": {
+      "claude": {
+        "run_stdin": "Synthetic task input."
+      }
+    }
+  }
+}

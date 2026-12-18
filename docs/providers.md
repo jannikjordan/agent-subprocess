@@ -872,3 +872,49 @@ Automatic approval scope is evaluated only in Rust using retained native
 evidence. Missing proof leaves individual requests ineligible even when their
 provider's policy cell is qualified. See the
 [approval policy contract](session-contract.md#optional-approval-policies).
+
+## Native tools
+
+An empty `native_tools` list adds no tools to a restricted run.
+The `web_search` selector is requestable with Claude and Codex for fresh ephemeral `prompt_only` runs
+on macOS, Linux and Windows and `workspace_read` runs on macOS. Discovery
+reports `live_verified=False` for these candidates. Persistent runs, resume,
+configured runs and combinations with structured output, task reports or
+explicit answer deltas are closed.
+
+Startup checks that the installed CLI declares the required options before
+sending the prompt. A no-task configuration probe checks that Codex accepts
+the live setting and rejects an invalid search mode. During the run the core
+monitors incoming tool events and
+checks Claude's registry, permission mode and MCP list as soon as init arrives.
+Codex requires a completed native search, page-opening or find-in-page event
+before reporting success. Both providers must finish draining native output before
+success. Ask the model to use search when selecting this tool.
+An unexpected tool call can happen before the core sees it and stops the run.
+Stopping the process tree cannot undo effects that have already occurred.
+
+The table describes candidate behavior for qualification. Provider retention,
+limits and any tool-specific charges under the library's profiles still need
+verification. Tool output and delegated context can add to model usage.
+
+| Name | Provider candidates | Data and effects to verify |
+| --- | --- | --- |
+| `web_search` | Codex hosted web search and Claude `WebSearch` | Claude sends queries to Anthropic and returns titles and URLs. Codex sends search terms, page URLs or find patterns to OpenAI. Requests to public sites originate at the provider. Local shell networking remains disabled. |
+| `web_fetch` | Claude `WebFetch` | The tool fetches the supplied URL and returns page content for processing. Fetch stays closed until private-network denial can be enforced across DNS and redirects. Codex has no qualified independent fetch selector. |
+| `image_generation` | Codex native generation | An image prompt goes to OpenAI. Codex keeps its own copy under `$CODEX_HOME/generated_images`. The restricted exec stream emits a tool marker without image bytes or a saved path, so artifact publication stays closed. |
+| `sub_agents` | Codex delegation and Claude `Agent` | Delegated prompts and context go to child inference, which can use additional quota. Delegation stays closed until child filesystem, network, tool and approval restrictions and cancellation are enforceable. |
+| `codex_browser_use` | Deferred | Can expose browser state. Browser reach, data transfers and usage need qualification. |
+| `codex_computer_use` | Deferred | Can expose desktop state. Desktop access, data transfers and usage need qualification. |
+| `codex_memories` | Deferred | Can persist context. Local and provider retention need qualification. |
+| `codex_view_image` | Deferred | Can read local image content. Verify readable paths and what goes to inference. |
+
+Upstream references include the [Codex configuration
+reference](https://learn.chatgpt.com/docs/config-file/config-reference),
+[Codex native registration](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/tools/spec_plan.rs),
+[Claude tools](https://code.claude.com/docs/en/tools-reference) and
+[Claude subagents](https://code.claude.com/docs/en/sub-agents).
+
+OpenAI documents [hosted Codex search](https://learn.chatgpt.com/docs/web-search)
+and its [Responses API actions](https://developers.openai.com/api/docs/guides/tools-web-search).
+See the [Codex image tool destination](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/skills/src/assets/samples/imagegen/SKILL.md#L34-L41)
+and [exec image-event mapping](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L347-L352).

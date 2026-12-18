@@ -34,6 +34,7 @@ pub const FEATURES: &[&str] = &[
     crate::evidence::ANSWER_DELTAS,
     "workspace_trust",
     "approval_policy",
+    "native_tools",
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]
@@ -71,6 +72,7 @@ pub struct RunFrame {
     /// The exact report specification, compiled once the route is eligible.
     pub(crate) reports: Option<Box<RawValue>>,
     pub(crate) answer_deltas: bool,
+    pub(crate) native_web_search: bool,
 }
 
 /// A validated `list_providers` frame.
@@ -195,6 +197,31 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     ) {
         return Some(invalid("permissions"));
     }
+    if let Some(failure) = crate::run_rules::native_tool_failure(
+        frame.get("native_tools"),
+        frame.get("artifact_dir"),
+        frame
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        frame
+            .get("permissions")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        if frame.contains_key("resume_session_id") {
+            "resume"
+        } else {
+            frame
+                .get("session")
+                .and_then(Value::as_str)
+                .unwrap_or("ephemeral")
+        },
+        frame.contains_key("output_schema")
+            || frame.contains_key("reports")
+            || frame.get("answer_deltas") == Some(&Value::Bool(true)),
+    ) {
+        return Some(failure);
+    }
     if frame.get("permissions").and_then(Value::as_str) == Some("user_cli") {
         if frame.get("workspace_trusted") != Some(&Value::Bool(true)) {
             return Some(Failure::new(
@@ -279,6 +306,10 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
         return Inbound::Invalid;
     };
     let scoped = frame.get("permissions").and_then(Value::as_str) == Some("user_cli")
+        || frame
+            .get("native_tools")
+            .is_some_and(|tools| !tools.as_array().is_some_and(Vec::is_empty))
+        || frame.contains_key("artifact_dir")
         || frame.contains_key("approval_policy")
         || frame.contains_key("approval_timeout_seconds")
         || frame.contains_key("output_schema")
@@ -350,6 +381,10 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             },
             output_schema: raw_object(frame, "output_schema")?,
             reports: raw_object(frame, "reports")?,
+            native_web_search: frame
+                .get("native_tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| tools.iter().any(|tool| tool == "web_search")),
             answer_deltas: frame
                 .get("answer_deltas")
                 .and_then(Value::as_bool)
@@ -619,6 +654,7 @@ const OPEN_SESSION: &[Field] = &[
     plain("idle_close_seconds"),
     plain("approval_timeout_seconds"),
     consent("approval_policy"),
+    payload("native_tools"),
     plain("executable"),
     plain("env_passthrough"),
     consent("trust_workspace"),
@@ -729,6 +765,8 @@ const RUN: &[Field] = &[
     raw_payload("output_schema"),
     raw_payload("reports"),
     payload("answer_deltas"),
+    payload("native_tools"),
+    payload("artifact_dir"),
     payload("approval_policy"),
     payload("approval_timeout_seconds"),
 ];
@@ -753,6 +791,8 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
         run_id,
         provider,
         scoped: presence.contains_key("workspace_trusted")
+            || presence.contains_key("native_tools")
+            || presence.contains_key("artifact_dir")
             || presence.contains_key("approval_policy")
             || presence.contains_key("approval_timeout_seconds")
             || presence.contains_key("output_schema")
@@ -1948,6 +1988,29 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
 mod tests {
     use super::*;
     use crate::exact_json::{Payload, ReadError};
+
+    #[test]
+    fn native_tools_refuse_configured_runs_and_resume_in_the_wire_selector() {
+        for (fields, reason) in [
+            (
+                json!({"permissions":"user_cli","workspace_trusted":true}),
+                "configured",
+            ),
+            (
+                json!({"permissions":"prompt_only","session":"persistent","resume_session_id":"00000000-0000-0000-0000-000000000001"}),
+                "resume",
+            ),
+        ] {
+            let mut frame = fields.as_object().unwrap().clone();
+            frame.insert("deadline_seconds".to_owned(), json!(5));
+            frame.insert("provider".to_owned(), json!("codex"));
+            frame.insert("native_tools".to_owned(), json!(["image_generation"]));
+            let failure = run_selector_failure(&frame).unwrap().to_json();
+            assert_eq!(failure["code"], "unsupported_setting");
+            assert_eq!(failure["tool"], "image_generation");
+            assert_eq!(failure["reason"], reason);
+        }
+    }
 
     #[test]
     fn configured_consent_is_explicit_and_duplicate_aware() {

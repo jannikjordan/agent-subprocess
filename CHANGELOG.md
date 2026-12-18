@@ -4,6 +4,10 @@
 
 ### Added
 
+- Restricted ephemeral Claude and Codex runs support provisional `web_search` opt-in.
+  Operation-scoped discovery reports pending live verification. Startup checks and
+  runtime tool monitoring enforce the selection. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
+
 - The Python SDK and core expose Codex device-code sign-in, account status
   and sign-out. Read discovery with `list_providers(operation="auth")`.
   Device sign-in and sign-out remain marked `not live-verified` in discovery.

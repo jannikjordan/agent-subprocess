@@ -1,0 +1,70 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "operation": "run",
+  "requires": [
+    "native_tools"
+  ],
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Synthetic task input."
+    },
+    "native_tools": [
+      "web_search"
+    ]
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.351 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "pro"
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "options": {
+            "--tools": "WebSearch",
+            "--allowedTools": "WebSearch",
+            "--permission-mode": "dontAsk"
+          }
+        },
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Synthetic task input."
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "result": "Synthetic result."
+            }
+          }
+        ]
+      }
+    }
+  },
+  "description": "The task was sent, but a missing registry forbids success.",
+  "expect": {
+    "result": {
+      "status": "failed",
+      "text": null,
+      "error": {
+        "code": "permission_denied",
+        "tool": "WebSearch",
+        "reason": "capability_missing"
+      }
+    },
+    "observed": {
+      "claude": {
+        "run_stdin": "Synthetic task input."
+      }
+    }
+  }
+}
