@@ -181,7 +181,8 @@ pub fn orphans_gone() -> bool {
         // A reaper thread still owns a leader.
         return false;
     }
-    loop {
+    // Bound a pass even if new zombies arrive while it reaps.
+    for _ in 0..64 {
         // SAFETY: a zeroed siginfo_t is a valid output buffer.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: reaps any exited child of the core; no tree holds one.
@@ -197,32 +198,88 @@ pub fn orphans_gone() -> bool {
     }
     if let Ok(children) = own_children() {
         for pid in children {
-            // The held registry prevents reaping these adopted direct children.
-            // SAFETY: pidfd_open takes a PID and flags, and returns a fresh descriptor.
-            let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
-            if descriptor < 0 {
+            // Confirm these are still direct children without reaping. The
+            // held registry excludes other reapers until signalling is done.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: pid is from our child list and info is writable.
+            if unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            } != 0
+            {
                 continue;
             }
-            // SAFETY: a successful pidfd_open returns an owned descriptor.
-            let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor as i32) };
-            // SAFETY: the group leader is our unreaped direct child, and the
-            // individual signal targets the kernel's process handle.
+            // SAFETY: the confirmed child's PID and its group, if it leads
+            // one, are pinned by our reaping guard.
             unsafe {
-                let group = libc::getpgid(pid);
-                if group == pid && group != libc::getpgrp() {
-                    libc::killpg(group, libc::SIGKILL);
+                if libc::getpgid(pid) == pid {
+                    libc::killpg(pid, libc::SIGKILL);
                 }
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    descriptor.as_raw_fd(),
-                    libc::SIGKILL,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0u32,
-                );
+                if signal_adopted_pidfd(pid).is_err() {
+                    libc::kill(pid, libc::SIGKILL);
+                }
             }
         }
     }
     false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static PIDFD_DENIAL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "linux")]
+fn signal_adopted_pidfd(pid: i32) -> io::Result<()> {
+    #[cfg(test)]
+    if PIDFD_DENIAL.with(|denial| denial.get() == 1) {
+        PIDFD_DENIAL.with(|denial| denial.set(0));
+        return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+    }
+    #[cfg(test)]
+    let descriptor = if PIDFD_DENIAL.with(|denial| denial.get() == 2) {
+        // Exercise the send failure even on kernels without pidfd_open.
+        OwnedFd::from(std::fs::File::open("/dev/null")?)
+    } else {
+        open_pidfd(pid)?
+    };
+    #[cfg(not(test))]
+    let descriptor = open_pidfd(pid)?;
+    #[cfg(test)]
+    if PIDFD_DENIAL.with(|denial| denial.get() == 2) {
+        PIDFD_DENIAL.with(|denial| denial.set(0));
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    // SAFETY: the descriptor is live and a null siginfo means a plain signal.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            descriptor.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(last_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a numeric PID and flags.
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if descriptor < 0 {
+        return Err(last_error());
+    }
+    // SAFETY: a successful pidfd_open returns a newly owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor as i32) })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1680,6 +1737,87 @@ mod tests {
     use super::{Spec, Stat, argument_limit};
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[test]
+    fn denied_pidfd_calls_still_reap_adopted_children_and_release_the_lock() {
+        use crate::claims::{Store, auth_mutation};
+        use crate::providers::Provider;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        const WORKER: &str = "AGENT_SUBPROCESS_TEST_PIDFD_DENIAL_WORKER";
+        let marker = std::env::var_os(WORKER);
+        if marker.is_none() {
+            // The orphan drain is process-wide. Isolate it from other tests.
+            let directory = crate::platform::TemporaryDirectory::new().unwrap();
+            let done = directory.path().join("pidfd-denial-verified");
+            let mut worker = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "process::unix::tests::denied_pidfd_calls_still_reap_adopted_children_and_release_the_lock"])
+                .env(WORKER, &done)
+                .env(crate::hooks::CONFINE, directory.path())
+                .env_remove(crate::hooks::CLAIM_ACCOUNT_HOME)
+                .spawn().unwrap();
+            let cutoff = Instant::now() + Duration::from_secs(8);
+            loop {
+                if let Some(status) = worker.try_wait().unwrap() {
+                    assert!(status.success());
+                    assert!(done.is_file(), "the isolated test did not execute");
+                    return;
+                }
+                if Instant::now() >= cutoff {
+                    let _ = worker.kill();
+                    panic!("pidfd denial worker exceeded its deadline");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        super::lead_own_group();
+        assert!(super::ADOPTS_ORPHANS.load(std::sync::atomic::Ordering::SeqCst));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = crate::platform::TemporaryDirectory::new().unwrap();
+            let store = Store::new(Provider::Claude, Some(directory.path().to_owned()));
+            store.bind(false, false).unwrap();
+            let (_handle, stop) = crate::process::stop_channel();
+            let lock = || {
+                auth_mutation(
+                    &store,
+                    &stop,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                )
+            };
+            for stage in [1, 2] {
+                let locks = lock().await.unwrap();
+                let shell = Command::new("/bin/sh")
+                    .args(["-c", "/bin/sleep 5 </dev/null >/dev/null 2>&1 & echo $!"])
+                    .output()
+                    .unwrap();
+                assert!(shell.status.success());
+                let pid: i32 = std::str::from_utf8(&shell.stdout)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                assert!(super::own_children().unwrap().contains(&pid));
+                // No group signal can make the individual fallback test pass.
+                assert_ne!(unsafe { libc::getpgid(pid) }, pid);
+                assert_eq!(lock().await.unwrap_err().into_failure().code, "auth_busy");
+                super::PIDFD_DENIAL.with(|denial| denial.set(stage));
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+                crate::process::settle_orphans(deadline).await.unwrap();
+                assert!(tokio::time::Instant::now() < deadline);
+                assert_eq!(super::PIDFD_DENIAL.with(|denial| denial.get()), 0);
+                assert!(!super::own_children().unwrap().contains(&pid));
+                drop(locks);
+                assert!(lock().await.is_ok());
+            }
+        });
+        std::fs::write(marker.unwrap(), b"").unwrap();
+    }
 
     #[test]
     fn posix_guard_counts_native_argv_environment_and_pointers_at_arg_max() {

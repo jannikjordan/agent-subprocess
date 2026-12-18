@@ -223,13 +223,13 @@ pub(super) async fn execute(
             events.emit(Progress::Started, deadline)?;
             if id.action == Action::Status {
                 let result = bound.snapshot(stop, deadline).await;
-                process::settle_orphans().await;
+                process::settle_orphans(deadline).await?;
                 *snapshot = result?;
                 return Ok(());
             }
             let _locks = claims::auth_mutation(&bound.store, stop, deadline).await?;
             let initial = bound.snapshot(stop, deadline).await;
-            process::settle_orphans().await;
+            process::settle_orphans(deadline).await?;
             initial?;
             bound.verify_launch(stop, deadline).await?;
             let terminal_started = || events.emit(Progress::Terminal, deadline);
@@ -243,10 +243,9 @@ pub(super) async fn execute(
                 return result;
             }
             let (_handle, clean_stop) = process::stop_channel();
-            let fresh = bound
-                .snapshot(&clean_stop, Instant::now() + Duration::from_secs(3))
-                .await;
-            process::settle_orphans().await;
+            let verification_deadline = Instant::now() + Duration::from_secs(3);
+            let fresh = bound.snapshot(&clean_stop, verification_deadline).await;
+            process::settle_orphans(verification_deadline).await?;
             let verification = fresh.map(|state| *snapshot = state);
             result?;
             process::check_deadline(deadline)?;

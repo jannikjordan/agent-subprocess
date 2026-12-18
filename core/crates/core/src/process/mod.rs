@@ -790,10 +790,14 @@ pub(crate) async fn run_auth_command(
     }
     .await;
     cleanup(&mut child).await;
-    settle_orphans().await;
+    #[cfg(target_os = "macos")]
+    let restoration = child.tree.restore_terminal();
+    let orphans = settle_orphans(deadline).await;
+    #[cfg(not(target_os = "macos"))]
+    let restoration = child.tree.restore_terminal();
+    orphans.map_err(|_| Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE))?;
     #[cfg(target_os = "macos")]
     let verification_safe = child.tree.wait_for_auth_descendants(deadline + GRACE).await;
-    let restoration = child.tree.restore_terminal();
     #[cfg(target_os = "macos")]
     if !verification_safe {
         return Err(Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE).into());
@@ -1342,30 +1346,31 @@ async fn cleanup(child: &mut Child) {
     child.tree.release();
 }
 
-/// End every descendant the core adopted during an operation.
-///
-/// Called once per operation, after all its provider trees were confirmed
-/// and released and before `finished`. On Linux the core is a child
-/// subreaper, so a descendant that left its group or lost its parent is
-/// the core's child; this kills and reaps those until the core has no
-/// child left. Like tree cleanup it retries without limit. Elsewhere it
-/// has nothing to do.
-pub async fn settle_orphans() {
+/// Drain adopted children by the operation deadline plus a short cleanup grace.
+pub async fn settle_orphans(deadline: Instant) -> std::result::Result<(), Failure> {
+    let end = deadline + GRACE;
     #[cfg(test)]
-    crate::run_test_hooks::pause_settlement().await;
+    let _ = timeout_at(end, crate::run_test_hooks::pause_settlement()).await;
     #[cfg(debug_assertions)]
     if let Some((hold, marker)) = hooks::settle_hold() {
         let _ = std::fs::write(marker, b"");
-        tokio::time::sleep(hold).await;
+        tokio::time::sleep_until((Instant::now() + hold).min(end)).await;
     }
     let started = Instant::now();
-    while !sys::orphans_gone() {
+    loop {
+        if sys::orphans_gone() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= end {
+            return Err(Failure::timeout());
+        }
         let pause = if started.elapsed() < BACKOFF_AFTER {
             POLL
         } else {
             SLOW_POLL
         };
-        tokio::time::sleep(pause).await;
+        tokio::time::sleep_until((now + pause).min(end)).await;
     }
 }
 

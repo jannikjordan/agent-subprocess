@@ -438,16 +438,30 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             self.skipTest("Darwin observes escaped descendants without signalling them")
         if await self.run_in_test_terminal():
             return
+        import termios
+
+        fd = int(os.environ["AGENT_SUBPROCESS_TEST_TERMINAL_FD"])
+        original = (os.tcgetpgrp(fd), termios.tcgetattr(fd))
         cli = self.install_claude(login={"before": [
+            {"change_terminal_mode": True},
             {"spawn": {"steps": [
-                {"setsid": True}, {"touch": "escaped-running"}, {"sleep_ms": 6000},
-                {"touch": "escaped-survived"},
+                {"setsid": True}, {"write_pid": "escaped-pid"}, {"touch": "escaped-running"},
+                {"sleep_ms": 6000}, {"touch": "escaped-survived"},
             ]}},
             {"wait_for_file": "escaped-running"},
-            {"sleep_ms": 400},
+            {"wait_for_file": "allow-login-exit"},
         ]})
         client = Client(executables={"claude": cli})
-        async with client.start_sign_in("claude", method="terminal", deadline_seconds=3) as sign_in:
+        async with client.start_sign_in("claude", method="terminal", deadline_seconds=4) as sign_in:
+            self.assertTrue(await wait_for_path(self.root / "escaped-running", 3))
+            self.assertNotEqual(os.tcgetpgrp(fd), original[0])
+            self.assertNotEqual(termios.tcgetattr(fd), original[1])
+            (self.root / "allow-login-exit").touch()
+            async with asyncio.timeout(2):
+                while (os.tcgetpgrp(fd), termios.tcgetattr(fd)) != original:
+                    await asyncio.sleep(0.01)
+            os.kill(int((self.root / "escaped-pid").read_text()), 0)
+            self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "auth_busy")
             result = await asyncio.wait_for(sign_in.wait(), 8)
         self.assertEqual((result.error.code, result.status), ("auth_flow_failed", "unknown"))
         self.assertIn("Verification is unsafe", result.error.message)
@@ -906,6 +920,7 @@ def _terminal_test_worker(test, fd, background):
         import termios
 
         fcntl.ioctl(fd, termios.TIOCSCTTY, 0)
+        os.environ["AGENT_SUBPROCESS_TEST_TERMINAL_FD"] = str(fd)
         try:
             terminal = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
         except PermissionError:
