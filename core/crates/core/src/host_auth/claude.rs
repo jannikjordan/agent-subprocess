@@ -237,6 +237,11 @@ pub(super) async fn execute(
                 (id.action == Action::SignIn).then_some(&terminal_started);
             let result =
                 process::run_auth_command(bound.command(id.action), stop, deadline, started).await;
+            if matches!(&result, Err(crate::failure::Error::Fail(failure))
+                if failure.message == process::AUTH_VERIFICATION_UNSAFE)
+            {
+                return result;
+            }
             let (_handle, clean_stop) = process::stop_channel();
             let fresh = bound
                 .snapshot(&clean_stop, Instant::now() + Duration::from_secs(3))

@@ -733,6 +733,8 @@ pub(crate) fn native_auth_terminal() -> bool {
     sys::auth_terminal_available()
 }
 
+pub(crate) const AUTH_VERIFICATION_UNSAFE: &str = "A Claude Code descendant may still be running. Verification is unsafe and the account state is unknown.";
+
 /// Run a contained authentication command without installing stream readers.
 pub(crate) async fn run_auth_command(
     spec: Spec,
@@ -789,7 +791,14 @@ pub(crate) async fn run_auth_command(
     .await;
     cleanup(&mut child).await;
     settle_orphans().await;
-    if child.tree.restore_terminal().is_err() {
+    #[cfg(target_os = "macos")]
+    let verification_safe = child.tree.wait_for_auth_descendants(deadline + GRACE).await;
+    let restoration = child.tree.restore_terminal();
+    #[cfg(target_os = "macos")]
+    if !verification_safe {
+        return Err(Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE).into());
+    }
+    if restoration.is_err() {
         return Err(Failure::new(
             "auth_flow_failed",
             "The caller's terminal settings could not be restored.",

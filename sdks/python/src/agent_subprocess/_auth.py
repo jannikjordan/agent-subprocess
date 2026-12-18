@@ -277,9 +277,12 @@ class AuthFrames(InboundFrames):
                 return None
             if outcome != {"timeout": "timed_out", "cancelled": "cancelled"}.get(code, "failed"):
                 return None
-            restoration = "The caller's terminal settings could not be restored."
-            if code == "auth_flow_failed" and self.operation.method == "terminal" and error["message"] == restoration:
-                message = restoration
+            terminal_failures = (
+                "The caller's terminal settings could not be restored.",
+                "A Claude Code descendant may still be running. Verification is unsafe and the account state is unknown.",
+            )
+            if code == "auth_flow_failed" and self.operation.method == "terminal" and error["message"] in terminal_failures:
+                message = error["message"]
             elif code == "unsupported_setting" and self.operation.method == "browser":
                 message = _BROWSER
             else:

@@ -197,14 +197,28 @@ pub fn orphans_gone() -> bool {
     }
     if let Ok(children) = own_children() {
         for pid in children {
-            // SAFETY: the orphan is our unreaped child, so neither its PID
-            // nor the group it leads can be reused while it is signalled.
+            // The held registry prevents reaping these adopted direct children.
+            // SAFETY: pidfd_open takes a PID and flags, and returns a fresh descriptor.
+            let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+            if descriptor < 0 {
+                continue;
+            }
+            // SAFETY: a successful pidfd_open returns an owned descriptor.
+            let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor as i32) };
+            // SAFETY: the group leader is our unreaped direct child, and the
+            // individual signal targets the kernel's process handle.
             unsafe {
                 let group = libc::getpgid(pid);
                 if group == pid && group != libc::getpgrp() {
                     libc::killpg(group, libc::SIGKILL);
                 }
-                libc::kill(pid, libc::SIGKILL);
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    descriptor.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0u32,
+                );
             }
         }
     }
@@ -1278,11 +1292,22 @@ mod darwin_descendants {
     pub(super) struct Descendants(BTreeMap<i32, Birth>);
 
     impl Descendants {
-        pub(super) fn observe(&mut self, leader: i32) -> io::Result<()> {
-            let mut work = vec![(leader, None)];
+        pub(super) fn observe(&mut self, leader: Option<i32>) -> io::Result<()> {
+            self.observe_until(leader, None)
+        }
+
+        pub(super) fn observe_until(
+            &mut self,
+            leader: Option<i32>,
+            deadline: Option<tokio::time::Instant>,
+        ) -> io::Result<()> {
+            let mut work: Vec<_> = leader.into_iter().map(|pid| (pid, None)).collect();
             work.extend(self.0.iter().map(|(&pid, &birth)| (pid, Some(birth))));
             let mut walked = BTreeSet::new();
             while let Some((parent, expected)) = work.pop() {
+                if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 if let Some(birth) = expected
                     && info(parent)?.map(|(birth, _)| birth) != Some(birth)
                 {
@@ -1295,7 +1320,7 @@ mod darwin_descendants {
                     continue;
                 }
                 for pid in children(parent)? {
-                    if pid <= 1 || pid == leader {
+                    if pid <= 1 || Some(pid) == leader {
                         continue;
                     }
                     if let Some((birth, ppid)) = info(pid)?
@@ -1308,18 +1333,6 @@ mod darwin_descendants {
                 }
             }
             Ok(())
-        }
-
-        pub(super) fn signal(&self, signal: i32) -> bool {
-            let mut delivered = false;
-            for (&pid, &birth) in &self.0 {
-                if info(pid).is_ok_and(|record| record.map(|(birth, _)| birth) == Some(birth)) {
-                    // SAFETY: send a signal only to a positive PID after rechecking
-                    // the observed birth identity. Darwin exposes no public pidfd.
-                    delivered |= unsafe { libc::kill(pid, signal) == 0 };
-                }
-            }
-            delivered
         }
 
         pub(super) fn is_empty(&self) -> bool {
@@ -1346,7 +1359,7 @@ mod darwin_descendants {
 
         let mut leader = Leader(
             Command::new("/bin/sh")
-                .args(["-c", "/bin/sleep 30 & wait"])
+                .args(["-c", "/bin/sleep 0.4 & wait"])
                 .process_group(0)
                 .spawn()
                 .unwrap(),
@@ -1355,7 +1368,7 @@ mod darwin_descendants {
         let mut descendants = Descendants::default();
         let limit = Instant::now() + Duration::from_secs(3);
         loop {
-            descendants.observe(pid).unwrap();
+            descendants.observe(Some(pid)).unwrap();
             if !descendants.is_empty() {
                 break;
             }
@@ -1365,10 +1378,9 @@ mod darwin_descendants {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(descendants.signal(libc::SIGKILL));
         let limit = Instant::now() + Duration::from_secs(3);
         loop {
-            descendants.observe(pid).unwrap();
+            descendants.observe(Some(pid)).unwrap();
             if descendants.is_empty() {
                 break;
             }
@@ -1378,7 +1390,26 @@ mod darwin_descendants {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(leader.0.wait().unwrap().success());
+        let _ = leader.0.wait().unwrap();
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_reused_descendant_pid_is_removed_without_signalling_the_stand_in() {
+        use std::process::Command;
+
+        let mut stand_in = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = stand_in.id() as i32;
+        let (birth, _) = info(pid).unwrap().unwrap();
+        let previous_birth = Birth(birth.0, birth.1 ^ 1);
+        let mut descendants = Descendants(BTreeMap::from([(pid, previous_birth)]));
+        let observed = descendants.observe(None);
+        let alive = stand_in.try_wait().is_ok_and(|status| status.is_none());
+        let _ = stand_in.kill();
+        let _ = stand_in.wait();
+        observed.unwrap();
+        assert!(descendants.is_empty());
+        assert!(alive);
     }
 }
 
@@ -1417,7 +1448,7 @@ impl Tree {
     #[cfg(target_os = "macos")]
     fn observe_descendants(&mut self) -> io::Result<()> {
         if let Some(descendants) = self.descendants.as_mut() {
-            descendants.observe(self.pid)?;
+            descendants.observe(Some(self.pid))?;
         }
         Ok(())
     }
@@ -1462,14 +1493,7 @@ impl Tree {
             return true;
         }
         #[cfg(target_os = "macos")]
-        if self.observe_descendants().is_err()
-            || self
-                .descendants
-                .as_ref()
-                .is_some_and(|descendants| !descendants.is_empty())
-        {
-            return false;
-        }
+        let _ = self.observe_descendants();
         members(self.pid).is_ok_and(|found| only_leader_left(&found, self.pid))
     }
 
@@ -1483,15 +1507,8 @@ impl Tree {
         }
         let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
         #[cfg(target_os = "macos")]
-        let signalled_descendants = {
-            let _ = self.observe_descendants();
-            self.descendants
-                .as_ref()
-                .is_some_and(|descendants| descendants.signal(signal))
-        };
-        #[cfg(not(target_os = "macos"))]
-        let signalled_descendants = false;
-        signal_group(self.pid, signal).is_ok() || signalled_descendants
+        let _ = self.observe_descendants();
+        signal_group(self.pid, signal).is_ok()
     }
 
     /// End a child that never passed the exec gate. It runs nothing else and
@@ -1590,6 +1607,25 @@ impl Tree {
                 held == self.pid || held == RESERVED
             }
             None => true,
+        }
+    }
+
+    /// Confirm escaped descendants exited without signalling a reusable PID.
+    #[cfg(target_os = "macos")]
+    pub async fn wait_for_auth_descendants(&mut self, deadline: tokio::time::Instant) -> bool {
+        let Some(descendants) = self.descendants.as_mut() else {
+            return true;
+        };
+        loop {
+            // The group leader has been reaped. Only follow identities already observed.
+            if descendants.observe_until(None, Some(deadline)).is_ok() && descendants.is_empty() {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::time::sleep_until((now + super::POLL).min(deadline)).await;
         }
     }
 

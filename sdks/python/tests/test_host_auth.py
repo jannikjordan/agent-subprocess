@@ -428,7 +428,33 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 (self.root / "release-claude").touch()
                 result = await asyncio.wait_for(cancelling, 8)
         self.assertEqual((result.outcome, result.status), ("cancelled", "signed_out"))
-        self.assertFalse(await wait_for_path(self.root / "late-descendant", 2))
+        if sys.platform == "darwin":
+            self.assertTrue((self.root / "late-descendant").exists())
+        else:
+            self.assertFalse(await wait_for_path(self.root / "late-descendant", 2))
+
+    async def test_claude_terminal_unresolved_escape_skips_verification(self):
+        if sys.platform != "darwin":
+            self.skipTest("Darwin observes escaped descendants without signalling them")
+        if await self.run_in_test_terminal():
+            return
+        cli = self.install_claude(login={"before": [
+            {"spawn": {"steps": [
+                {"setsid": True}, {"touch": "escaped-running"}, {"sleep_ms": 6000},
+                {"touch": "escaped-survived"},
+            ]}},
+            {"wait_for_file": "escaped-running"},
+            {"sleep_ms": 400},
+        ]})
+        client = Client(executables={"claude": cli})
+        async with client.start_sign_in("claude", method="terminal", deadline_seconds=3) as sign_in:
+            result = await asyncio.wait_for(sign_in.wait(), 8)
+        self.assertEqual((result.error.code, result.status), ("auth_flow_failed", "unknown"))
+        self.assertIn("Verification is unsafe", result.error.message)
+        statuses = [row for row in launches(self.root, "claude") if "--json" in row["argv"]]
+        self.assertEqual(len(statuses), 1)
+        self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "succeeded")
+        self.assertTrue(await wait_for_path(self.root / "escaped-survived", 8))
 
     async def test_claude_terminal_revokes_delayed_launch(self):
         if await self.run_in_test_terminal():

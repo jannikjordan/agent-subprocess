@@ -368,11 +368,12 @@ terminal-started event. Whoever provides the terminal can see what Claude
 prints, just as when the user runs `claude auth login` there.
 
 On macOS, the core repeatedly lists descendants during sign-in and cleanup.
-It tracks observed descendants after they change process group or session
-and waits for them to exit before verifying status. A descendant that
-reparents itself before the first observation can escape cleanup. A helper
-launched by `launchd`, such as the browser opener, is outside the login
-process tree.
+It watches observed descendants that leave Claude's process group without
+signalling their reusable process IDs. If any remains after the sign-in
+deadline and a short grace period, sign-in fails with unknown account state
+and skips the status probe. A descendant can keep running after sign-in
+ends, including one that reparented before the core observed it. Helpers
+launched by `launchd` are outside the login process tree.
 [Claude CLI reference](https://code.claude.com/docs/en/cli-reference)
 
 Claude mutations use the same OS-backed locking as Codex. The locks cover
