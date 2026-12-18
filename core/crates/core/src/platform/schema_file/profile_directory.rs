@@ -156,7 +156,7 @@ impl ProfileDirectory {
             false,
         )?;
         let marker = Node::bind(
-            os::open_child(&root.handle, OsStr::new(MARKER_NAME), Kind::File)?,
+            os::open_read_file(&root.handle, OsStr::new(MARKER_NAME))?,
             Kind::File,
         )?;
         self.marker.require(&marker, Kind::File)?;

@@ -207,12 +207,13 @@ pub(super) fn verify(
 }
 
 pub(super) fn open_child(parent: &File, name: &OsStr, kind: Kind) -> io::Result<File> {
-    let access = if kind == Kind::File {
-        FILE_READ_DATA
-    } else {
-        0
-    };
-    open_at(parent, name, kind, OPEN, access, null())
+    // Schema file pins outlive the writer. Data access on a retained handle
+    // would require the CLI's read-only opener to share that access.
+    open_at(parent, name, kind, OPEN, 0, null())
+}
+
+pub(super) fn open_read_file(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_at(parent, name, Kind::File, OPEN, FILE_READ_DATA, null())
 }
 
 pub(super) fn create(

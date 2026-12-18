@@ -143,6 +143,10 @@ pub(super) fn open_child(parent: &File, name: &OsStr, kind: Kind) -> io::Result<
     open_at(parent, &name, flags)
 }
 
+pub(super) fn open_read_file(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_child(parent, name, Kind::File)
+}
+
 pub(super) fn create(
     _namespace: &Namespace,
     parent: &File,
