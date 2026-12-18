@@ -380,6 +380,7 @@ _FINISHED = {
     }),
     "result": _FORBIDDEN,
     "providers": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN,
 }
 def _uint(minimum: int, maximum: int):
     return lambda value: type(value) is int and minimum <= value <= maximum

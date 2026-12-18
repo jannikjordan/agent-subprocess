@@ -21,7 +21,7 @@ macro_rules! embed {
 }
 
 /// Every schema file, by file name.
-pub const SCHEMAS: [(&str, &str); 20] = embed!(
+pub const SCHEMAS: [(&str, &str); 21] = embed!(
     "cancel.schema.json",
     "codec-vectors.schema.json",
     "commands-done.schema.json",
@@ -42,6 +42,7 @@ pub const SCHEMAS: [(&str, &str); 20] = embed!(
     "session-case.schema.json",
     "session-command.schema.json",
     "session-event.schema.json",
+    "workspace-trust.schema.json",
 );
 
 /// The parsed schema called `name`.

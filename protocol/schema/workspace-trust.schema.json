@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/workspace-trust.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["type", "operation_id", "provider", "folder", "action", "deadline_seconds", "maintenance_window"],
+  "properties": {
+    "type": {"const": "workspace_trust"},
+    "operation_id": {"$ref": "#/$defs/id"},
+    "provider": {"$ref": "common.schema.json#/$defs/provider"},
+    "folder": {"type": "string", "minLength": 1},
+    "action": {"enum": ["inspect", "grant", "revoke"]},
+    "deadline_seconds": {"type": "number", "exclusiveMinimum": 0},
+    "maintenance_window": {"const": true},
+    "dry_run": {"type": "boolean"},
+    "consent": {"type": "boolean"},
+    "preview_token": {"$ref": "#/$defs/token"},
+    "executable": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+  },
+  "if": {"anyOf": [
+    {"properties": {"action": {"const": "inspect"}}},
+    {"required": ["dry_run"], "properties": {"dry_run": {"const": true}}}
+  ]},
+  "then": {"properties": {"consent": {"const": false}}, "not": {"required": ["preview_token"]}},
+  "else": {"required": ["consent", "preview_token"], "properties": {"consent": {"const": true}}},
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$"},
+    "token": {"type": "string", "pattern": "^v1:[a-f0-9]{64}$"},
+    "state": {
+      "type": "object",
+      "required": ["stored", "effective"],
+      "properties": {
+        "stored": {"enum": ["absent", "trusted", "denied"]},
+        "effective": {"enum": ["undecided", "trusted", "denied"]},
+        "inherited_from": {"type": ["string", "null"]}
+      }
+    },
+    "report": {
+      "type": "object",
+      "required": ["workspace", "profile", "disposition", "prior", "current"],
+      "properties": {
+        "workspace": {"type": "string"},
+        "profile": {"type": "string"},
+        "disposition": {"enum": ["inspected", "previewed", "changed", "no_change"]},
+        "prior": {"$ref": "#/$defs/state"},
+        "current": {"$ref": "#/$defs/state"},
+        "preview_token": {"$ref": "#/$defs/token"},
+        "future_linked_checkouts": {"anyOf": [{"type": "null"}, {"enum": ["may_inherit", "does_not_inherit"]}]}
+      },
+      "if": {"properties": {"disposition": {"const": "previewed"}}},
+      "then": {"required": ["preview_token"]},
+      "else": {"not": {"required": ["preview_token"]}}
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "reason", "message"],
+      "properties": {
+        "code": {"enum": ["invalid_request", "unsupported_setting", "cli_missing", "provider_error", "protocol_error", "timeout", "cancelled", "core_error"]},
+        "reason": {"enum": [
+          "workspace_trust_invalid", "workspace_trust_path", "workspace_trust_unqualified",
+          "workspace_trust_managed", "workspace_trust_drift", "workspace_trust_verification_failed",
+          "workspace_trust_preview", "workspace_trust_cancelled", "workspace_trust_timeout",
+          "workspace_trust_window", "workspace_trust_consent", "workspace_trust_executable",
+          "workspace_trust_profile_busy", "workspace_trust_teardown", "workspace_trust_lock_busy",
+          "workspace_trust_scope", "workspace_trust_config", "workspace_trust_denied"
+        ]},
+        "message": {"type": "string", "minLength": 1, "maxLength": 256},
+        "effective_root": {"type": "string"}
+      }
+    },
+    "result": {
+      "type": "object",
+      "required": ["operation_id", "provider", "outcome", "mutation_state", "helper_state"],
+      "properties": {
+        "operation_id": {"$ref": "#/$defs/id"},
+        "provider": {"$ref": "common.schema.json#/$defs/provider"},
+        "outcome": {"enum": ["success", "error"]},
+        "mutation_state": {"enum": ["not_started", "verified_unchanged", "verified_changed", "unknown"]},
+        "helper_state": {"enum": ["stopped", "unconfirmed"]},
+        "report": {"$ref": "#/$defs/report"},
+        "error": {"$ref": "#/$defs/error"}
+      },
+      "if": {"properties": {"outcome": {"const": "success"}}},
+      "then": {"required": ["report"], "not": {"required": ["error"]}, "properties": {"helper_state": {"const": "stopped"}}},
+      "else": {"required": ["error"], "not": {"required": ["report"]}}
+    }
+  }
+}

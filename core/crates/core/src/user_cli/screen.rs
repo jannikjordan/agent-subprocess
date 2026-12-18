@@ -2,8 +2,7 @@
 
 pub(crate) mod claude;
 pub(crate) mod codex;
-#[path = "../claims/sha256.rs"]
-mod digest;
+use crate::claims::sha256 as digest;
 #[cfg(test)]
 mod tests;
 
@@ -370,6 +369,12 @@ impl Screen {
         if environment != &self.environment {
             return Err(self.error(Refusal::Stability));
         }
+        self.recheck_namespace(self.deadline)
+    }
+
+    pub(crate) fn recheck_namespace(&self, deadline: Instant) -> Result<()> {
+        let time = || crate::process::check_deadline(deadline);
+        time()?;
         for (path, previous) in &self.listings {
             if &self.list_json(path)? != previous {
                 return Err(self.error(Refusal::Stability));
@@ -413,7 +418,7 @@ impl Screen {
                     }
                 }
             }
-            self.time()?;
+            time()?;
         }
         Ok(())
     }
@@ -458,6 +463,23 @@ impl Screen {
             tokio::task::yield_now().await;
         }
     }
+    /// Bind the membership of a worktree registry, including its absence.
+    pub(crate) fn empty_registry(&mut self, path: &Path) -> Result<bool> {
+        self.witness(path, true)?;
+        match fs::read_dir(path) {
+            Ok(mut entries) => Ok(entries.next().is_none()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(_) => Err(self.error(Refusal::Unsafe)),
+        }
+    }
+
+    pub(crate) fn namespace_revision(&self) -> impl serde::Serialize + '_ {
+        self.witnesses
+            .iter()
+            .map(|w| (&w.path, w.stamp.as_ref().map(|s| &s.id), &w.digest))
+            .collect::<Vec<_>>()
+    }
+
     /// Find a single nearest Git root and its main checkout without invoking Git.
     pub(crate) fn roots(&mut self, cwd: &Path) -> Result<(PathBuf, PathBuf)> {
         self.directory(cwd)?;

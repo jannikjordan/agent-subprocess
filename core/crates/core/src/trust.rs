@@ -1,0 +1,454 @@
+//! One explicit native trust operation under a host-enforced maintenance window.
+
+#![cfg_attr(
+    not(test),
+    allow(dead_code, reason = "native adapters are added in T2")
+)]
+
+mod paths;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    claims::sha256,
+    discovery,
+    operation::{check_executable, deadline_after},
+    platform::{self, Platform},
+    process::{Stop, StopReason, check_deadline},
+    protocol::RunIdentity,
+    providers::Provider,
+};
+use paths::{FileSnapshot, Paths};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use tokio::time::{Duration, Instant};
+
+// Activation is independent of the CLI version and requires A3 through A6 evidence.
+const ACTIVATED: &[(Provider, Platform)] = &[];
+
+fn minimum_version(provider: Provider) -> [u32; 3] {
+    match provider {
+        Provider::Codex => [0, 178, 0],
+        Provider::Claude => [2, 1, 351],
+    }
+}
+
+fn qualify(provider: Provider, activated: bool, banner: Option<&[u8]>) -> Result<()> {
+    if activated
+        && banner.is_some_and(|version| {
+            crate::compat::meets_ephemeral_minimum(provider, version, minimum_version(provider))
+        })
+    {
+        Ok(())
+    } else {
+        Err(UNQUALIFIED)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Inspect,
+    Grant,
+    Revoke,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    #[serde(rename = "type")]
+    _kind: String,
+    operation_id: String,
+    provider: String,
+    folder: String,
+    action: Action,
+    deadline_seconds: f64,
+    maintenance_window: bool,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    consent: bool,
+    #[serde(default, deserialize_with = "present")]
+    preview_token: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    executable: Option<Vec<String>>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    value: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("WorkspaceTrustRequest(..)")
+    }
+}
+
+type Result<T> = std::result::Result<T, Problem>;
+
+#[derive(Debug)]
+struct Problem(&'static str, &'static str, &'static str, Option<PathBuf>);
+
+macro_rules! problems {
+    ($($name:ident => ($code:literal, $reason:literal, $message:literal)),+ $(,)?) => {
+        $(const $name: Problem = Problem($code, concat!("workspace_trust_", $reason), $message, None);)+
+    };
+}
+problems! {
+    INVALID => ("invalid_request", "invalid", "Invalid workspace trust request."),
+    UNSAFE => ("invalid_request", "path", "Use an unambiguous absolute workspace path."),
+    UNQUALIFIED => ("unsupported_setting", "unqualified", "Workspace trust is unavailable for this provider, build, operating system or store."),
+    MANAGED => ("unsupported_setting", "managed", "Trust policy could not be attested or controls this workspace."),
+    DRIFT => ("provider_error", "drift", "Workspace trust inputs changed during the operation."),
+    VERIFY => ("provider_error", "verification_failed", "The workspace trust change could not be verified."),
+    TOKEN => ("invalid_request", "preview", "A current preview token for this change is required."),
+    CANCELLED => ("cancelled", "cancelled", "Workspace trust operation cancelled."),
+    TIMEOUT => ("timeout", "timeout", "Workspace trust operation timed out."),
+    WINDOW => ("invalid_request", "window", "A host-enforced maintenance window is required."),
+    CONSENT => ("invalid_request", "consent", "Explicit user consent is required."),
+    MISSING => ("cli_missing", "executable", "Install the requested official provider CLI."),
+    BUSY => ("unsupported_setting", "profile_busy", "The provider profile is in use."),
+    TEARDOWN => ("core_error", "teardown", "Provider helper shutdown could not be confirmed."),
+    LOCKED => ("unsupported_setting", "lock_busy", "Another workspace trust transaction holds the store lock."),
+    SCOPE => ("unsupported_setting", "scope", "The requested directory cannot be changed at exact scope."),
+    SIZE => ("provider_error", "config", "The provider config exceeds the workspace trust size limit."),
+}
+
+fn stopped(stop: &Stop, deadline: Instant) -> Result<()> {
+    match stop.reason() {
+        Some(StopReason::Invalid) => Err(INVALID),
+        Some(_) => Err(CANCELLED),
+        None if check_deadline(deadline).is_err() => Err(TIMEOUT),
+        None => Ok(()),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+struct State {
+    stored: &'static str,
+    effective: &'static str,
+    inherited_from: Option<PathBuf>,
+}
+
+struct Snapshot {
+    revision: String,
+    managed: Value,
+    semantic: Value,
+    outside_scope: Value,
+    state: State,
+}
+
+struct Edit {
+    semantic: Value,
+    state: State,
+    future_linked_checkouts: Option<&'static str>,
+}
+
+/// An adapter owns the qualified namespace and admission protection through cleanup.
+/// Reads attest native state independently. Commit dispatches at most one exact edit.
+trait Adapter {
+    fn protect(&mut self, workspace: &Path, store: &Path) -> Result<()>;
+    fn writer_detected(&self) -> bool;
+    // After commit, read opens fresh native state independently of the write response.
+    // The adapter attests effective trust for the target and required neighboring paths.
+    async fn read(&mut self, paths: &Paths, raw: &[u8], deadline: Instant) -> Result<Snapshot>;
+    fn edit(&self, paths: &Paths, before: &Snapshot, action: Action) -> Result<Edit>;
+    async fn commit(
+        &mut self,
+        paths: &Paths,
+        before: &Snapshot,
+        edit: &Edit,
+        deadline: Instant,
+        begin: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()>;
+    async fn cleanup(&mut self, deadline: Instant) -> bool;
+}
+
+struct Progress {
+    mutation: &'static str,
+    helper_stopped: bool,
+    verified: Option<FileSnapshot>,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            mutation: "not_started",
+            helper_stopped: true,
+            verified: None,
+        }
+    }
+
+    fn finish(self, id: RunIdentity, result: Result<Value>) -> Value {
+        let mut frame = json!({
+            "operation_id": id.run_id, "provider": id.provider.name(),
+            "mutation_state": self.mutation,
+            "helper_state": if self.helper_stopped { "stopped" } else { "unconfirmed" },
+        });
+        match result {
+            Ok(report) => {
+                frame["outcome"] = json!("success");
+                frame["report"] = report;
+            }
+            Err(Problem(code, reason, message, root)) => {
+                frame["outcome"] = json!("error");
+                frame["error"] = json!({"code": code, "reason": reason, "message": message});
+                if let Some(root) = root {
+                    frame["error"]["effective_root"] = json!(root);
+                }
+            }
+        }
+        frame
+    }
+}
+
+fn validate(id: &RunIdentity, request: Option<Request>) -> Result<Request> {
+    let request = request.ok_or(INVALID)?;
+    if request.operation_id != id.run_id
+        || request.provider != id.provider.name()
+        || !request.deadline_seconds.is_finite()
+        || request.deadline_seconds <= 0.0
+        || request.executable.as_ref().is_some_and(Vec::is_empty)
+        || check_executable(request.executable.as_deref()).is_err()
+        || (request.action == Action::Inspect && request.dry_run)
+    {
+        return Err(INVALID);
+    }
+    if !request.maintenance_window {
+        return Err(WINDOW);
+    }
+    if request.action == Action::Inspect || request.dry_run {
+        if request.consent || request.preview_token.is_some() {
+            return Err(INVALID);
+        }
+    } else {
+        if !request.consent {
+            return Err(CONSENT);
+        }
+        let Some(hash) = request
+            .preview_token
+            .as_deref()
+            .and_then(|s| s.strip_prefix("v1:"))
+        else {
+            return Err(TOKEN);
+        };
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(TOKEN);
+        }
+    }
+    paths::spelling(Path::new(&request.folder))?;
+    Ok(request)
+}
+
+/// Disabled cells are rejected before a provider or profile is opened.
+pub(crate) async fn run(
+    id: RunIdentity,
+    request: Option<Request>,
+    stop: &Stop,
+    start: Instant,
+) -> Value {
+    #[cfg(test)]
+    if let Ok(Some(mut fixture)) = tests::ROUTE.try_with(|route| route.borrow_mut().take()) {
+        let mut progress = Progress::new();
+        let result = match validate(&id, request) {
+            Ok(request) => {
+                fixture
+                    .transact(&request, id.provider, stop, start, &mut progress)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        return progress.finish(id, result);
+    }
+    let result = validate(&id, request).and_then(|request| {
+        stopped(stop, deadline_after(request.deadline_seconds, start))?;
+        let platform = platform::current().ok_or(UNQUALIFIED)?;
+        let mut candidates = request
+            .executable
+            .as_ref()
+            .map_or_else(
+                || discovery::host_candidates(id.provider, platform),
+                |argv| vec![PathBuf::from(&argv[0])],
+            )
+            .into_iter();
+        if !candidates.any(|path| path.is_file()) {
+            return Err(MISSING);
+        }
+        // A disabled route never runs a version probe or opens the profile.
+        qualify(
+            id.provider,
+            ACTIVATED.contains(&(id.provider, platform)),
+            None,
+        )?;
+        // Native adapter selection is added alongside activation evidence.
+        Err(UNQUALIFIED)
+    });
+    Progress::new().finish(id, result)
+}
+
+struct Transaction<'a> {
+    request: &'a Request,
+    provider: Provider,
+    installation: &'a Value,
+    deadline: Instant,
+    stop: &'a Stop,
+}
+
+impl Transaction<'_> {
+    async fn run(
+        &self,
+        adapter: &mut impl Adapter,
+        paths: Paths,
+        progress: &mut Progress,
+    ) -> Result<Value> {
+        adapter.protect(&paths.workspace, &paths.store)?;
+        if adapter.writer_detected() {
+            return Err(BUSY);
+        }
+        let _lock = paths.lock()?;
+        let result = self.apply(adapter, &paths, progress).await;
+        progress.helper_stopped = adapter
+            .cleanup(Instant::now() + Duration::from_secs(5))
+            .await;
+        if let Some(verified) = progress.verified.take()
+            && !FileSnapshot::read(&paths.store).is_ok_and(|file| file == verified)
+        {
+            progress.mutation = "unknown";
+            return Err(VERIFY);
+        }
+        match result {
+            Ok(_) if !progress.helper_stopped => Err(TEARDOWN),
+            result => result,
+        }
+    }
+
+    async fn apply(
+        &self,
+        adapter: &mut impl Adapter,
+        paths: &Paths,
+        progress: &mut Progress,
+    ) -> Result<Value> {
+        stopped(self.stop, self.deadline)?;
+        let scope = paths.scope(self.provider, self.request.action, self.deadline)?;
+        let file = FileSnapshot::read(&paths.store)?;
+        let before = adapter.read(paths, &file.bytes, self.deadline).await?;
+        if before.managed.is_null() {
+            return Err(MANAGED);
+        }
+        if let Some(path) = &before.state.inherited_from {
+            paths::canonical_directory(path)?;
+        }
+        let action = self.request.action;
+        let mut report = json!({
+            "workspace": paths.workspace, "profile": paths.profile,
+            "prior": before.state, "current": before.state,
+            "disposition": "inspected",
+        });
+        if action != Action::Inspect {
+            let edit = adapter.edit(paths, &before, action)?;
+            if let Some(path) = &edit.state.inherited_from {
+                paths::canonical_directory(path)?;
+            }
+            let digest = json!([
+                1,
+                self.provider.name(),
+                self.installation,
+                action,
+                paths.workspace,
+                paths.store,
+                scope.namespace_revision(),
+                file.id,
+                sha256::hex(file.bytes.clone()),
+                before.revision,
+                before.managed,
+                before.outside_scope,
+                before.state,
+                edit.semantic,
+                edit.state,
+                edit.future_linked_checkouts
+            ]);
+            let token = format!(
+                "v1:{}",
+                sha256::hex(serde_json::to_vec(&digest).map_err(|_| VERIFY)?)
+            );
+            paths.recheck_after(&scope, &file, action, self.deadline)?;
+            stopped(self.stop, self.deadline)?;
+            if self.request.dry_run {
+                report["disposition"] = json!("previewed");
+                report["current"] = json!(edit.state);
+                report["preview_token"] = json!(token);
+                report["future_linked_checkouts"] = json!(edit.future_linked_checkouts);
+                progress.mutation = "verified_unchanged";
+                return Ok(report);
+            }
+            if self.request.preview_token.as_deref() != Some(&token) {
+                return Err(TOKEN);
+            }
+            if before.semantic == edit.semantic && before.state == edit.state {
+                report["disposition"] = json!("no_change");
+            } else {
+                // Commit has been authorized. Readback and cleanup run even on a failed
+                // write response or when the caller cancels during dispatch.
+                let end = Instant::now() + Duration::from_secs(5);
+                let committed = adapter
+                    .commit(paths, &before, &edit, end, &mut || {
+                        paths.recheck_after(&scope, &file, action, self.deadline)?;
+                        stopped(self.stop, self.deadline)?;
+                        if progress.mutation != "not_started" {
+                            return Err(VERIFY);
+                        }
+                        progress.mutation = "unknown";
+                        Ok(())
+                    })
+                    .await;
+                if progress.mutation == "not_started" {
+                    return committed.and(Err(VERIFY));
+                }
+                let after_file = FileSnapshot::read(&paths.store).map_err(|_| VERIFY)?;
+                let after = adapter
+                    .read(paths, &after_file.bytes, end)
+                    .await
+                    .map_err(|_| VERIFY)?;
+                paths
+                    .recheck_after(&scope, &after_file, action, end)
+                    .map_err(|_| VERIFY)?;
+                if after.semantic == edit.semantic
+                    && after.state == edit.state
+                    && after.managed == before.managed
+                    && after.outside_scope == before.outside_scope
+                {
+                    progress.mutation = "verified_changed";
+                    report["disposition"] = json!("changed");
+                    report["current"] = json!(after.state);
+                    progress.verified = Some(after_file);
+                } else {
+                    if before.semantic == after.semantic
+                        && before.state == after.state
+                        && before.managed == after.managed
+                        && before.outside_scope == after.outside_scope
+                        && file == after_file
+                    {
+                        progress.mutation = "verified_unchanged";
+                        progress.verified = Some(after_file);
+                    }
+                    return Err(VERIFY);
+                }
+                committed.map_err(|_| VERIFY)?;
+                stopped(self.stop, self.deadline)?;
+                return Ok(report);
+            }
+        } else {
+            paths.recheck_after(&scope, &file, action, self.deadline)?;
+        }
+        stopped(self.stop, self.deadline)?;
+        progress.mutation = "verified_unchanged";
+        Ok(report)
+    }
+}

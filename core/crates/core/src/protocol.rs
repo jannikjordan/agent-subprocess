@@ -31,6 +31,7 @@ pub const FEATURES: &[&str] = &[
     crate::evidence::OUTPUT_SCHEMA,
     crate::evidence::REPORTS,
     crate::evidence::ANSWER_DELTAS,
+    "workspace_trust",
     "approval_policy",
     #[cfg(debug_assertions)]
     "x_test_interactive",
@@ -86,6 +87,7 @@ pub struct InventoryFrame {
 pub enum Inbound {
     Run(RunFrame),
     Inventory(InventoryFrame),
+    WorkspaceTrust(RunIdentity, Option<crate::trust::Request>),
     OpenSession(RunIdentity, Option<Map<String, Value>>),
     /// An empty map carries a rejected frame with a usable command ID.
     Command(String, Map<String, Value>),
@@ -581,6 +583,7 @@ fn members(text: &str, fields: &'static [Field]) -> Option<Map<String, Value>> {
 }
 
 const HEADER: &[Field] = &[plain("type"), plain("run_id"), plain("provider")];
+const TRUST_IDENTITY: &[Field] = &[plain("operation_id"), plain("provider")];
 const SESSION_IDENTITY: &[Field] = &[plain("session_ref"), plain("provider")];
 const WINDOW: &[Field] = &[plain("frames"), plain("bytes")];
 const OPEN_SESSION: &[Field] = &[
@@ -778,6 +781,11 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
         (Some("run"), true) => parse_run_frame(text, header),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
+        (Some("workspace_trust"), true) => members(text, TRUST_IDENTITY)
+            .and_then(|header| identity(&header, "operation_id"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::WorkspaceTrust(id, serde_json::from_str(text).ok())
+            }),
         (Some("open_session"), true) => members(text, SESSION_IDENTITY)
             .and_then(|header| identity(&header, "session_ref"))
             .map_or(Inbound::Invalid, |id| {
@@ -852,6 +860,7 @@ pub(crate) fn read_frames(
     let mut first = true;
     let mut session = false;
     let mut configured = false;
+    let mut trust = false;
     let mut overflow = false;
     loop {
         let mut frame = match read_line(input) {
@@ -880,6 +889,13 @@ pub(crate) fn read_frames(
                     request.selector_failure = Some(Box::new(Failure::invalid_frame()));
                 }
             }
+        }
+        if trust {
+            stop.request(match frame {
+                Inbound::Cancel | Inbound::Eof => StopReason::Cancel,
+                _ => StopReason::Invalid,
+            });
+            return;
         }
         if session {
             if let Inbound::EventCredit(id, through) = &frame {
@@ -932,6 +948,7 @@ pub(crate) fn read_frames(
             }
             continue;
         }
+        trust = matches!(frame, Inbound::WorkspaceTrust(..));
         first = false;
         configured = matches!(&frame, Inbound::Run(request) if request.permissions == "user_cli");
         session |= matches!(frame, Inbound::OpenSession(..)) || configured;
@@ -1590,6 +1607,14 @@ impl Writer {
     /// Stop after the queued frames without a `finished` frame.
     pub fn close(&self) {
         self.with_queue(|queue| queue.closed = true);
+    }
+
+    pub(crate) fn finish_trust(&self, result: Value) {
+        self.with_queue(|queue| {
+            queue.finished = Some(Finished::Other(
+                json!({ "type": "finished", "workspace_trust": result }),
+            ));
+        });
     }
 
     /// Queue the inventory's `finished` frame.
