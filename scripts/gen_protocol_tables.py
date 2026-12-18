@@ -420,7 +420,7 @@ def native_tool_candidates() -> tuple:
         key = tuple(row[name] for name in keys)
         tool, provider, os, operation, permissions, retention = key
         # A registry row cannot activate a tool without a launch and decoder mapping.
-        if (tool != "web_search"
+        if (tool != "web_search" or provider != "claude"
                 or provider not in native_tool_rules()["tools"].get(tool, ())
                 or os not in ("darwin", "linux", "win32") or operation != "run"
                 or permissions not in ("prompt_only", "workspace_read")

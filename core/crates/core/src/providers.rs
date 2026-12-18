@@ -927,20 +927,6 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
     ],
 );
 
-const NATIVE_CODEX_EVENT: Shape = Shape::Extended(
-    &CODEX_EVENT,
-    &[(
-        "item",
-        Shape::Extended(
-            &CODEX_ITEM,
-            &[
-                ("tool", Shape::Leaf),
-                ("action", Shape::Object(&[("type", Shape::Leaf)])),
-            ],
-        ),
-    )],
-);
-
 const NATIVE_CLAUDE_EVENT: Shape = Shape::Extended(
     &CLAUDE_EVENT,
     &[
@@ -2269,18 +2255,10 @@ impl Decoder {
         } else {
             shape
         };
-        let shape = match (self.native_web_search, self.provider) {
-            (true, Provider::Codex) => &NATIVE_CODEX_EVENT,
-            (true, Provider::Claude) => &NATIVE_CLAUDE_EVENT,
-            (false, _) => shape,
-        };
-        let Some(Value::Object(event)) = parse_projection(
-            text,
-            Projection {
-                shape,
-                strict: self.native_web_search,
-            },
-        ) else {
+        let strict = self.provider == Provider::Claude && self.native_web_search;
+        let shape = if strict { &NATIVE_CLAUDE_EVENT } else { shape };
+        let Some(Value::Object(event)) = parse_projection(text, Projection { shape, strict })
+        else {
             return Err(invalid_record());
         };
         let Some(kind) = event.get("type").and_then(Value::as_str).map(str::to_owned) else {
@@ -2295,19 +2273,8 @@ impl Decoder {
         {
             return Ok(None);
         }
-        let recognized = match self.provider {
-            Provider::Codex => matches!(
-                kind.as_str(),
-                "thread.started"
-                    | "turn.started"
-                    | "turn.completed"
-                    | "turn.failed"
-                    | "error"
-                    | "item.started"
-                    | "item.updated"
-                    | "item.completed"
-            ),
-            Provider::Claude => matches!(
+        if strict
+            && !matches!(
                 kind.as_str(),
                 "system"
                     | "result"
@@ -2316,9 +2283,8 @@ impl Decoder {
                     | "stream_event"
                     | "tool_progress"
                     | "rate_limit_event"
-            ),
-        };
-        if self.native_web_search && !recognized {
+            )
+        {
             return Err(self.restricted_tool_failure(
                 "The CLI reported an unknown event kind.",
                 Some(&kind),
@@ -2438,10 +2404,7 @@ impl Decoder {
         let check_item = matches!(kind, "item.started" | "item.completed")
             || (kind == "item.updated" && self.codex_authority.is_some());
         let activity = if check_item {
-            let tool = item
-                .and_then(|item| item.get("tool"))
-                .and_then(Value::as_str);
-            let activity = self.codex_tool_activity(item_type, tool)?;
+            let activity = self.codex_tool_activity(item_type)?;
             if kind == "item.updated" {
                 None
             } else {
@@ -2554,7 +2517,6 @@ impl Decoder {
     fn codex_tool_activity(
         &self,
         item_type: Option<&str>,
-        tool: Option<&str>,
     ) -> Result<Option<&'static str>, Failure> {
         match item_type {
             Some("command_execution") if self.permissions == Permission::WorkspaceRead => {
@@ -2562,12 +2524,12 @@ impl Decoder {
             }
             Some("todo_list") => Ok(Some("plan")),
             Some("agent_message" | "reasoning" | "error") => Ok(None),
-            Some("command_execution" | "file_change" | "mcp_tool_call" | "web_search") => Err(self
-                .restricted_tool_failure(
+            Some("command_execution" | "file_change" | "mcp_tool_call" | "web_search") => {
+                Err(Failure::new(
+                    "permission_denied",
                     "Codex used a tool outside the requested profile.",
-                    tool.or(item_type),
-                    "unexpected_tool",
-                )),
+                ))
+            }
             _ => Ok(None),
         }
     }
