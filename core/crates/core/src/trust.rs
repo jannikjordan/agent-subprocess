@@ -129,6 +129,14 @@ problems! {
     SIZE => ("provider_error", "config", "The provider config exceeds the workspace trust size limit."),
 }
 
+#[cfg(windows)]
+const STAGE_CLEANUP_SKIPPED: Problem = Problem(
+    VERIFY.0,
+    VERIFY.1,
+    Cow::Borrowed("Staging cleanup was skipped because the file could be the live trust store."),
+    None,
+);
+
 #[cfg(any(unix, test))]
 const DURABILITY: Problem = Problem(
     VERIFY.0,
@@ -176,6 +184,9 @@ struct Edit {
     future_linked_checkouts: Option<&'static str>,
 }
 
+// The final check runs after shared revalidation and before marking mutation dispatched.
+type Begin<'a, A> = dyn FnMut(&A, &mut dyn FnMut() -> Result<()>) -> Result<()> + 'a;
+
 /// An adapter owns the qualified namespace and admission protection through cleanup.
 /// Reads attest native state independently. Commit dispatches at most one exact edit.
 trait Adapter {
@@ -194,8 +205,11 @@ trait Adapter {
         before: &Snapshot,
         edit: &Edit,
         deadline: Instant,
-        begin: &mut dyn FnMut(&Self) -> Result<()>,
+        begin: &mut Begin<'_, Self>,
     ) -> Result<()>;
+    fn verify_replacement(&self, _paths: &Paths, _current: &FileSnapshot) -> Result<()> {
+        Ok(())
+    }
     fn preserves_bytes(&self, _prior: &[u8], _current: &[u8]) -> bool {
         true
     }
@@ -340,9 +354,24 @@ impl Transaction<'_> {
             .await;
         let cleanup_end = Instant::now() + Duration::from_secs(5);
         progress.helper_stopped = adapter.cleanup(cleanup_end).await;
+        #[cfg(windows)]
+        if matches!(&result, Err(error) if error.2.ends_with(STAGE_CLEANUP_SKIPPED.2.as_ref())) {
+            if !progress.helper_stopped || paths.recheck_store(&expected, cleanup_end).is_err() {
+                progress.mutation = "unknown";
+            }
+            return result;
+        }
+        let dispatch_blocked_by_lock = progress.mutation == "not_started"
+            && matches!(&result, Err(error) if error.1 == LOCKED.1);
         if progress.helper_stopped {
             let scope_drift = scope.recheck_namespace(cleanup_end).is_err();
-            if paths.recheck_store(&expected, cleanup_end).is_err() {
+            if paths.recheck_store(&expected, cleanup_end).is_err()
+                || (progress.mutation == "verified_changed"
+                    && adapter.verify_replacement(&paths, &expected).is_err())
+            {
+                if dispatch_blocked_by_lock {
+                    return result;
+                }
                 progress.mutation = "unknown";
                 return Err(VERIFY);
             }
@@ -354,7 +383,7 @@ impl Transaction<'_> {
                 progress.mutation = "unknown";
                 return Err(VERIFY);
             }
-        } else if progress.mutation != "verified_changed" {
+        } else if progress.mutation != "verified_changed" && !dispatch_blocked_by_lock {
             progress.mutation = "unknown";
         }
         if matches!(&result, Err(error) if error.1 == VERIFY.1) {
@@ -452,9 +481,10 @@ impl Transaction<'_> {
                 // write response or when the caller cancels during dispatch.
                 let end = Instant::now() + Duration::from_secs(5);
                 let committed = adapter
-                    .commit(paths, &before, &edit, end, &mut |adapter| {
+                    .commit(paths, &before, &edit, end, &mut |adapter, final_check| {
                         paths.recheck(scope, expected, self.deadline)?;
                         revalidate_inputs(adapter, paths, &before.inputs)?;
+                        final_check()?;
                         stopped(self.stop, self.deadline)?;
                         if progress.mutation != "not_started" {
                             return Err(VERIFY);
@@ -482,6 +512,7 @@ impl Transaction<'_> {
                     && &after.outside_scope == expected_outside_scope
                     && adapter.preserves_bytes(&expected.bytes, &after_file.bytes)
                 {
+                    adapter.verify_replacement(paths, &after_file)?;
                     progress.mutation = "verified_changed";
                     report["disposition"] = json!("changed");
                     report["current"] = json!(after.state);
@@ -495,6 +526,7 @@ impl Transaction<'_> {
                     {
                         progress.mutation = "verified_unchanged";
                         *expected = after_file;
+                        return committed.and(Err(VERIFY));
                     }
                     return Err(VERIFY);
                 }

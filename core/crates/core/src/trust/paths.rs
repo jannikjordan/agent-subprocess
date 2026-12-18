@@ -122,8 +122,23 @@ impl Paths {
         })
     }
 
-    #[cfg(unix)]
     pub(super) fn open_parent(&self) -> Result<File> {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
+            };
+            // Keep the profile directory bound to its pathname through replacement.
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.profile)
+                .map_err(|_| DRIFT)?
+        };
+        #[cfg(unix)]
         let file = open(&self.profile).map_err(|_| DRIFT)?;
         if identity(&file).map_err(|_| DRIFT)? != self.parent {
             return Err(DRIFT);
@@ -207,6 +222,10 @@ impl Paths {
     pub(super) fn read_store(&self) -> Result<FileSnapshot> {
         use crate::user_cli::screen::MAX_FILE;
         let file = open(&self.store).map_err(|error| {
+            #[cfg(windows)]
+            if let Some(problem) = store_lock_error(&error) {
+                return problem;
+            }
             if error.kind() == io::ErrorKind::NotFound {
                 missing_store(&self.store)
             } else {
@@ -226,7 +245,13 @@ impl Paths {
         let mut bytes = Vec::new();
         file.take((MAX_FILE + 1) as u64)
             .read_to_end(&mut bytes)
-            .map_err(|_| DRIFT)?;
+            .map_err(|_error| {
+                #[cfg(windows)]
+                if let Some(problem) = store_lock_error(&_error) {
+                    return problem;
+                }
+                DRIFT
+            })?;
         if bytes.len() > MAX_FILE {
             return Err(SIZE);
         }
@@ -295,7 +320,7 @@ fn single_link(file: &File) -> bool {
 }
 
 #[cfg(windows)]
-fn single_link(file: &File) -> bool {
+pub(super) fn single_link(file: &File) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -304,4 +329,19 @@ fn single_link(file: &File) -> bool {
     // SAFETY: the file handle and output buffer are live for the call.
     (unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) }) != 0
         && info.nNumberOfLinks == 1
+}
+
+#[cfg(windows)]
+pub(super) fn store_lock_error(error: &io::Error) -> Option<Problem> {
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    )
+    .then_some(Problem(
+        LOCKED.0,
+        LOCKED.1,
+        Cow::Borrowed("Another process has locked the provider trust store."),
+        None,
+    ))
 }
