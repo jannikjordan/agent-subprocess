@@ -27,6 +27,9 @@
 
 ### Fixed
 
+- Codex sign-out succeeds for an already signed-out profile and retries
+  status verification briefly after a successful logout reply (#217).
+
 - Name the provider profile in trust path refusals, drop group permissions
   when a Unix trust lock cannot take the profile's group, and accept a
   Windows Claude trust store replacement with an inherited DACL that

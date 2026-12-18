@@ -107,7 +107,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         started = [entry for entry in launches(self.root) if "app-server" in entry["argv"] and "--listen" in entry["argv"]]
         self.assertEqual([entry["env"]["CODEX_HOME"] for entry in started], [str(self.home)])
 
-    async def test_status_checks_and_logout(self):
+    async def test_status_checks(self):
         for number, (data, state) in enumerate((
             (OUT, "signed_out"),
             (ELIGIBLE, "signed_in_eligible"),
@@ -121,16 +121,137 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 self.assertEqual(status.status, state)
                 if number == 4:
                     self.assertEqual(status.outcome, "failed")
-        for number, (reply, account, expected) in enumerate((
-            ({}, OUT, "succeeded"),
-            ({}, ELIGIBLE, "failed"),
-            ({"unexpected": True}, OUT, "failed"),
+
+    async def test_logout_verifies_signed_out(self):
+        updated = {"send": {"method": "account/updated", "emittedAtMs": 1,
+                            "params": {"authMode": None, "planType": None, "reason": None}}}
+        for name, final_id, prior in (
+            ("immediate", 4, [updated]),
+            ("delayed", 5, [*read_account(4, ELIGIBLE), updated]),
+        ):
+            with self.subTest(name=name):
+                client = self.install([
+                    *read_account(2, ELIGIBLE),
+                    {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+                    {"send": {"id": 3, "result": {}}},
+                    *prior, *read_account(final_id, OUT),
+                ], name=name)
+                result = await client.sign_out("codex")
+                self.assertEqual((result.outcome, result.status), ("succeeded", "signed_out"))
+                self.assertIn(read_account(final_id, OUT)[0]["expect"],
+                              [entry.get("received") for entry in observations(self.root, name)])
+
+    async def test_logout_is_idempotent(self):
+        client = self.install([*read_account(2, OUT), {"expect_eof": True}])
+        result = await client.sign_out("codex")
+        self.assertEqual((result.outcome, result.status), ("succeeded", "signed_out"))
+        methods = [entry["received"]["method"] for entry in observations(self.root) if "received" in entry]
+        self.assertEqual(methods, ["initialize", "initialized", "account/read"])
+
+    async def test_logout_rejects_unexpected_result(self):
+        for number, reply in enumerate((None, {"unexpected": True})):
+            with self.subTest(reply=reply):
+                client = self.install([
+                    *read_account(2, ELIGIBLE),
+                    {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+                    {"send": {"id": 3, "result": reply}},
+                    *read_account(4, OUT),
+                ], name=f"codex-logout-{number}")
+                result = await client.sign_out("codex")
+                self.assertEqual((result.outcome, result.error.code), ("failed", "auth_flow_failed"))
+
+    async def test_logout_verification_is_bounded(self):
+        client = self.install([
+            *read_account(2, ELIGIBLE),
+            {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+            {"send": {"id": 3, "result": {}}},
+            *read_account(4, ELIGIBLE),
+            {"expect": {"id": 5, "method": "account/read"}},
+            {"sleep_ms": 15000},
+        ])
+        result = await client.sign_out("codex", deadline_seconds=10)
+        self.assertEqual((result.outcome, result.error.code, result.status),
+                         ("failed", "auth_flow_failed", "signed_in_eligible"))
+        self.assertIn({"id": 5, "method": "account/read", "params": {"refreshToken": False}},
+                      [entry["received"] for entry in observations(self.root) if "received" in entry])
+
+    async def test_logout_rpc_error_exposes_only_safe_diagnostics(self):
+        dummy = f'{{"access_token":"{self.sentinel}","refresh_token":"dummy-value"}}'
+        known = f"logout failed: failed to delete auth from keyring: {dummy}"
+        generic = "The authentication operation could not be verified. Check the CLI and try again."
+        for number, (code, raw, expected_code, message) in enumerate((
+            (-32603, known, "auth_flow_failed", "Codex logout failed to delete auth from the keyring."),
+            (-32603, dummy, "auth_flow_failed", "The Codex App Server could not complete logout (JSON-RPC error -32603)."),
+            (123456789, known, "auth_flow_failed", generic),
+            (-32601, dummy, "unsupported_setting", "This authentication route, CLI or credential store is unsupported."),
         )):
-            client = self.install([
-                {"expect": {"id": 2, "method": "account/logout"}, "exact": True},
-                {"send": {"id": 2, "result": reply}}, *read_account(3, account),
-            ], name=f"codex-logout-{number}")
-            self.assertEqual((await client.sign_out("codex")).outcome, expected)
+            with self.subTest(code=code, case=number):
+                client = self.install([
+                    *read_account(2, ELIGIBLE),
+                    {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+                    {"send": {"id": 3, "error": {"code": code, "message": f"{raw}\n{self.sentinel}",
+                                                "data": {"auth": dummy}}}},
+                    *read_account(4, OUT),
+                ], name=f"codex-logout-error-{number}")
+                result = await client.sign_out("codex")
+                self.assertEqual((result.outcome, result.status), ("failed", "signed_in_eligible"))
+                self.assertEqual((result.error.code, result.error.message), (expected_code, message))
+
+    async def test_logout_polling_stops_at_cancellation_or_deadline(self):
+        for name, deadline, outcome in (("cancel", 10, "cancelled"), ("deadline", 2, "timed_out")):
+            with self.subTest(outcome=outcome):
+                client = self.install([
+                    *read_account(2, ELIGIBLE),
+                    {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+                    {"send": {"id": 3, "result": {}}},
+                    *read_account(4, ELIGIBLE),
+                    {"expect": read_account(5, OUT)[0]["expect"], "exact": True},
+                    {"touch": f"polling-{name}"},
+                    {"sleep_ms": 15000},
+                ], name=name)
+                session = client._auth("codex", "sign_out", None, deadline)
+                try:
+                    self.assertTrue(await wait_for_path(self.root / f"polling-{name}", deadline))
+                    wait = session.cancel() if name == "cancel" else session.wait()
+                    result = await asyncio.wait_for(wait, timeout=2.5)
+                finally:
+                    await session.cancel()
+                self.assertEqual((result.outcome, result.status), (outcome, "unknown"))
+                servers = [row for row in launches(self.root, name) if "--listen" in row["argv"]]
+                self.assertEqual(len(servers), 1)
+
+    async def test_logout_settlement_read_respects_remaining_deadline(self):
+        await self.assert_logout_settlement_read_stops(cancel=False)
+
+    async def test_logout_settlement_read_can_be_cancelled(self):
+        await self.assert_logout_settlement_read_stops(cancel=True)
+
+    async def assert_logout_settlement_read_stops(self, *, cancel):
+        client = self.install([
+            *read_account(2, ELIGIBLE),
+            {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+            {"touch": "logout-requested"},
+            {"wait_for_file": "reject-logout"},
+            {"send": {"id": 3, "error": {"code": -32603, "message": "logout failed"}}},
+        ])
+        session = client._auth("codex", "sign_out", None, 10 if cancel else 2.5)
+        try:
+            self.assertTrue(await wait_for_path(self.root / "logout-requested", 2))
+            cli = self.root / ("codex" + fake_cli().suffix)
+            write_scenario(cli.with_name(cli.name + ".scenario.json"), {"session": {"script": [
+                *HANDSHAKE,
+                {"expect": read_account(2, OUT)[0]["expect"], "exact": True},
+                {"touch": "settlement-read"},
+                {"sleep_ms": 15000},
+            ]}}, "codex.observations.jsonl")
+            (self.root / "reject-logout").touch()
+            self.assertTrue(await wait_for_path(self.root / "settlement-read", 2))
+            wait = session.cancel() if cancel else session.wait()
+            result = await asyncio.wait_for(wait, timeout=2.5)
+        finally:
+            await session.cancel()
+        self.assertEqual((result.outcome, result.error.code, result.status),
+                         ("failed", "auth_flow_failed", "unknown"))
 
     async def test_discovery_and_static_refusals(self):
         self.install(read_account(2, OUT))
@@ -574,11 +695,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             {"send": {"id": 3, "result": {"status": "canceled"}}},
             {"sleep_ms": 15000},
         ])
-        competing = self.install([
-            {"expect": {"id": 2, "method": "account/logout"}, "exact": True},
-            {"send": {"id": 2, "result": {}}},
-            *read_account(3, OUT),
-        ], name="competing")
+        competing = self.install(read_account(2, OUT), name="competing")
         async with client.start_sign_in("codex", method="device") as session:
             events = session.events()
             await anext(events)
@@ -609,6 +726,28 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                          ("cancelled", "accepted", "signed_in_eligible"))
         self.assertEqual((await competing.sign_out("codex")).outcome, "succeeded")
         self.assertNotIn(self.sentinel, repr((result, observations(self.root))))
+
+    async def test_sign_in_recovers_login_that_completed_during_cancellation(self):
+        client = self.install([
+            start(),
+            challenge(self.sentinel),
+            {"expect": {"id": 3, "method": "account/login/cancel", "params": {"loginId": LOGIN_ID}}, "exact": True},
+            completed(LOGIN_ID, True),
+            {"send": {"id": 3, "result": {"status": "notFound"}}},
+        ])
+        async with client.start_sign_in("codex", method="device") as session:
+            events = session.events()
+            self.assertIsInstance(await anext(events), AuthStarted)
+            self.assertIsInstance(await anext(events), AuthDeviceChallenge)
+            cli = self.root / ("codex" + fake_cli().suffix)
+            write_scenario(cli.with_name(cli.name + ".scenario.json"),
+                           {"session": {"script": [*HANDSHAKE, *read_account(2, ELIGIBLE)]}},
+                           "codex.observations.jsonl")
+            result = await asyncio.wait_for(session.cancel(), timeout=12)
+        self.assertEqual((result.outcome, result.cancellation, result.status, result.plan),
+                         ("cancelled", "missing_attempt", "signed_in_eligible", "plus"))
+        self.assertIn(read_account(2, ELIGIBLE)[0]["expect"],
+                      [entry.get("received") for entry in observations(self.root)])
 
     async def test_cancel_with_late_id_missing_id_or_acknowledgment(self):
         for number, (tail, expected) in enumerate((
@@ -661,11 +800,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             {"send": {"id": 3, "result": {"status": "canceled"}}},
             {"sleep_ms": 15000},
         ])
-        competing = self.install([
-            {"expect": {"id": 2, "method": "account/logout"}, "exact": True},
-            {"send": {"id": 2, "result": {}}},
-            *read_account(3, OUT),
-        ], name="watchdog-competing")
+        competing = self.install(read_account(2, OUT), name="watchdog-competing")
         transport_type = _core.CoreTransport
 
         def short_watchdog(*args, **kwargs):
@@ -775,8 +910,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             await asyncio.wait_for(core.wait(), 12)
         write_scenario(cli.with_name(cli.name + ".scenario.json"), {
             "version": "codex-cli 0.178.0", "session": {"script": [
-                *HANDSHAKE, {"expect": {"method": "account/logout"}},
-                {"send": {"id": 2, "result": {}}}, *read_account(3, OUT),
+                *HANDSHAKE, *read_account(2, OUT),
             ]},
         }, "codex.observations.jsonl")
         self.assertEqual((await client.sign_out("codex")).outcome, "succeeded")
@@ -791,10 +925,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                     self.assertTrue(await wait_for_path(gate / "exited", 5))
                     result = await asyncio.wait_for(session.cancel(), 8)
                     self.assertEqual(result.outcome, "cancelled")
-                    other = self.install([
-                        {"expect": {"method": "account/logout"}},
-                        {"send": {"id": 2, "result": {}}}, *read_account(3, OUT),
-                    ], name="reacquire")
+                    other = self.install(read_account(2, OUT), name="reacquire")
                     with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": ""}):
                         self.assertEqual((await other.sign_out("codex")).outcome, "succeeded")
                 finally:
@@ -1015,6 +1146,22 @@ async def _second_sdk_sign_out(executable, provider="codex"):
 
 
 class AuthTransportTest(IsolatedAsyncioTestCase):
+    def test_logout_diagnostic_with_extra_text_is_discarded(self):
+        secret = uuid.uuid4().hex
+        operation = AuthOperation("id", "codex", "sign_out", None, 10, None)
+        decoder = operation.inbound()
+        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.8.0","features":["auth"]}')
+        frame = {"type": "finished", "auth": {
+            **operation.identity(), "outcome": "failed", "status": "signed_in_eligible",
+            "plan": "plus", "cancellation": None, "error": {
+                "code": "auth_flow_failed",
+                "message": f"Codex logout failed to delete auth from the keyring. {secret}",
+            },
+        }}
+        result = decoder.accept(json.dumps(frame).encode()).result
+        self.assertEqual(result.error.message,
+                         "The authentication operation could not be verified. Check the CLI and try again.")
+
     async def test_invalid_core_challenge_is_discarded_and_stdin_closes(self):
         secret = uuid.uuid4().hex
         auth_id = uuid.uuid4()

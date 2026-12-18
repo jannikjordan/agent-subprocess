@@ -671,7 +671,13 @@ and [Linux and Windows results](verification.md#interactive-rows-on-linux-and-wi
 
 `await client.auth_status("codex")` reads a snapshot. `await client.sign_out("codex")`
 explicitly signs out the selected CLI account and succeeds only when a fresh
-snapshot verifies `signed_out`. Both accept `deadline_seconds`. These
+snapshot verifies `signed_out`. If the Codex profile is already signed out,
+the call succeeds without a logout request. After a successful logout reply,
+the core retries status verification for up to three seconds within the
+operation deadline. Sign-out stops reading account status on cancellation
+or deadline expiry. Logout RPC errors report a fixed description for
+recognized causes. The failure excludes provider error text and data.
+Both calls accept `deadline_seconds`. These
 calls act on the worker's installed CLI and its credential store.
 
 The same status and sign-out calls accept `"claude"`. For Claude Code, use
