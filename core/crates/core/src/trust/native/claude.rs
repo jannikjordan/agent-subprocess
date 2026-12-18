@@ -234,8 +234,9 @@ impl Adapter for Claude<'_> {
     }
 
     async fn cleanup(&mut self, deadline: Instant) -> bool {
-        tokio::time::timeout_at(deadline, process::settle_orphans())
-            .await
-            .is_ok()
+        matches!(
+            tokio::time::timeout_at(deadline, process::settle_orphans(deadline)).await,
+            Ok(Ok(()))
+        )
     }
 }

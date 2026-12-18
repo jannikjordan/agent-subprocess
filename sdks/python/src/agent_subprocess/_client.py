@@ -317,7 +317,11 @@ class Client:
     async def start_sign_in(
         self, provider: Provider, *, method: AuthMethod, deadline_seconds: float = 900,
     ) -> AsyncIterator[AuthSession]:
-        """Start sign-in and cancel any pending attempt on context exit."""
+        """Start sign-in and cancel any pending attempt on context exit.
+
+        Codex device-code sign-in must be enabled in ChatGPT Settings > Security
+        (device code authorization). The library cannot enable it.
+        """
         if not isinstance(method, str) or method not in _protocol_tables.AUTH_METHODS:
             raise ValueError("method must be browser, device or terminal.")
         session = self._auth(provider, "sign_in", method, deadline_seconds)

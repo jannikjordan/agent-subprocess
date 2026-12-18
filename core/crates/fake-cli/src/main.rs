@@ -31,7 +31,7 @@ use std::thread;
 use std::time::Duration;
 
 /// Synthetic help by the exact subcommand whose help is probed.
-const HELP: [(&[&str], &str); 5] = [
+const HELP: [(&[&str], &str); 6] = [
     (
         &["exec"],
         include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
@@ -47,6 +47,10 @@ const HELP: [(&[&str], &str); 5] = [
     (
         &[],
         include_str!("../../../../protocol/conformance/help/claude.txt"),
+    ),
+    (
+        &["auth"],
+        "Usage: claude auth [command]\n\nCommands:\n  login  Sign in\n  logout  Sign out\n  status  Print status\n",
     ),
     (
         &["auth", "status"],
@@ -97,6 +101,7 @@ fn main() {
         "account" if cli_args.first().map(String::as_str) == Some("app-server") => {
             codex_account(&context, &scenario, cli_args)
         }
+        "login" | "logout" => claude_mutation(&context, &scenario, cli_args, kind),
         "account" => claude_account(&context, &scenario, cli_args),
         "usage" => claude_usage(&context, &scenario, cli_args),
         "agents" => claude_agents(&context, &scenario, cli_args),
@@ -207,6 +212,10 @@ fn classify(scenario: &Value, args: &[String]) -> &'static str {
         "help"
     } else if (app_server || stream_json) && selected() {
         "session"
+    } else if strings == ["auth", "login"] {
+        "login"
+    } else if strings == ["auth", "logout"] {
+        "logout"
     } else if app_server || strings.ends_with(&["auth", "status", "--json"]) {
         "account"
     } else if stream_json {
@@ -379,6 +388,13 @@ fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outco
     let mut output = io::stdout();
     answer_probe(&mut output, account, |result| {
         // Pretty output checks that the reader accepts a multi-line document.
+        let mut result = result;
+        if account.get("report_config_dir") == Some(&Value::Bool(true))
+            && let Some(data) = result.as_object_mut()
+        {
+            data.entry("configDirectory")
+                .or_insert_with(|| json!(std::env::var("CLAUDE_CONFIG_DIR").ok()));
+        }
         Value::String(serde_json::to_string_pretty(&result).unwrap_or_default())
     });
     let signed_out = account
@@ -386,6 +402,66 @@ fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outco
         .and_then(|result| result.get("loggedIn"))
         == Some(&Value::Bool(false));
     exit_code(account, i32::from(signed_out))
+}
+
+fn claude_mutation(context: &Context, scenario: &Value, args: &[String], action: &str) -> Outcome {
+    use std::io::IsTerminal;
+
+    let spec = section(scenario, action).ok_or("no mutation configured")?;
+    check_argv(spec.get("expect_argv"), args)?;
+    if action == "login" {
+        context.record(json!({"direct_stdio": [
+            io::stdin().is_terminal(), io::stdout().is_terminal(), io::stderr().is_terminal()
+        ]}))?;
+    }
+    if spec.get("require_null_stdio") == Some(&Value::Bool(true)) && !null_stdio() {
+        return Err("mutation did not receive null standard handles".to_owned());
+    }
+    if let Some(code) = run_before(context, spec)? {
+        return Ok(code);
+    }
+    if let Some(account) = spec.get("next_account") {
+        let path = scenario::sidecar().ok_or("next_account needs a scenario sidecar")?;
+        let mut next = scenario.clone();
+        next["account"] = account.clone();
+        fs::write(path, next.to_string()).map_err(|error| error.to_string())?;
+    }
+    exit_code(spec, 0)
+}
+
+#[cfg(unix)]
+fn null_stdio() -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(null) = fs::metadata("/dev/null") else {
+        return false;
+    };
+    (0..3).all(|fd| {
+        let mut data = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fstat initializes the output on success.
+        unsafe {
+            libc::fstat(fd, data.as_mut_ptr()) == 0
+                && data.assume_init().st_rdev as u64 == null.rdev()
+        }
+    })
+}
+
+#[cfg(windows)]
+fn null_stdio() -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+        .into_iter()
+        .all(|kind| {
+            // SAFETY: the standard handle is borrowed and the mode output is writable.
+            unsafe {
+                let handle = GetStdHandle(kind);
+                GetFileType(handle) == FILE_TYPE_CHAR && GetConsoleMode(handle, &mut 0) == 0
+            }
+        })
 }
 
 /// Answer the Claude `initialize` and `get_usage` control requests.
@@ -589,6 +665,8 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
     } else if step.contains_key("close_stdio") {
         stdio::close(&[Stream::Stdin, Stream::Stdout, Stream::Stderr])
             .map_err(|error| format!("close_stdio: {error}"))?;
+    } else if step.contains_key("change_terminal_mode") {
+        change_terminal_mode()?;
     } else if step.contains_key("setsid") {
         start_session()?;
     } else if step.contains_key("exit_main_thread") {
@@ -634,6 +712,40 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
         return Err(format!("unknown step {}", Value::Object(step.clone())));
     }
     Ok(None)
+}
+
+#[cfg(unix)]
+fn change_terminal_mode() -> Result<(), String> {
+    // SAFETY: tcgetattr initializes the settings on success.
+    unsafe {
+        let mut settings = std::mem::MaybeUninit::uninit();
+        if libc::tcgetattr(0, settings.as_mut_ptr()) == 0 {
+            let mut settings = settings.assume_init();
+            settings.c_lflag ^= libc::ECHO;
+            if libc::tcsetattr(0, libc::TCSANOW, &settings) == 0 {
+                return Ok(());
+            }
+        }
+    }
+    Err(io::Error::last_os_error().to_string())
+}
+
+#[cfg(windows)]
+fn change_terminal_mode() -> Result<(), String> {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_WINDOW_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+    };
+    let mut mode = 0;
+    // SAFETY: GetConsoleMode writes to a valid mode slot.
+    unsafe {
+        let input = GetStdHandle(STD_INPUT_HANDLE);
+        if GetConsoleMode(input, &mut mode) != 0
+            && SetConsoleMode(input, mode ^ ENABLE_WINDOW_INPUT) != 0
+        {
+            return Ok(());
+        }
+    }
+    Err(io::Error::last_os_error().to_string())
 }
 
 /// True when this process has file descriptor `descriptor` open. POSIX only;

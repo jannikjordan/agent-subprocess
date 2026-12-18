@@ -4,6 +4,10 @@
 
 ### Added
 
+- Add Claude Code host authentication status and verified sign-out, plus
+  terminal sign-in through a foreground macOS or Linux terminal or an
+  existing Windows console. Linux requires child subreaper support. Live
+  qualification is pending.
 - Restricted ephemeral Claude and Codex runs support provisional `web_search` opt-in.
   Operation-scoped discovery reports pending live verification. Startup checks and
   runtime tool monitoring enforce the selection. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
@@ -23,6 +27,8 @@
 
 ### Fixed
 
+- Codex device sign-in reports disabled device authorization consistently
+  and points users to ChatGPT Security settings on timeout.
 - Accept trailing backslashes inside Git configuration comments during scope checks.
 - Restricted Codex runs explicitly disable native image generation. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
 - Configured Codex and Claude runs can succeed with empty text when the native
