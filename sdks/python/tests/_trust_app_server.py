@@ -10,6 +10,8 @@ from pathlib import Path
 
 
 def main():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     profile = Path(os.environ["CODEX_HOME"])
     if sys.argv[1:] == ["--version"]:
         assert profile == Path.cwd()
