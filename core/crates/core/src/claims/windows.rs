@@ -498,6 +498,7 @@ mod tests {
     #[test]
     fn trust_read_acl_checks_existing_store_and_rejects_extra_rights() {
         use windows_sys::Win32::Security::CreateWellKnownSid;
+        use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
 
         let temp = platform::TemporaryDirectory::new_unicode().unwrap();
         let security = Namespace::new().unwrap();
@@ -547,15 +548,35 @@ mod tests {
             if protected_store {
                 drop(security.open_file(&store).unwrap());
             } else {
-                std::fs::write(&store, "").unwrap();
+                // Keep the inherited DACL while fixing ownership to the user SID.
+                // The runner's token default owner may be Administrators.
+                let owner_descriptor =
+                    platform::SecurityDescriptor::new(&format!("O:{owner}")).unwrap();
+                let wide_store = platform::wide_path(&store);
+                // SAFETY: the path and security attributes are valid for the call.
+                let handle = unsafe {
+                    CreateFileW(
+                        wide_store.as_ptr(),
+                        GENERIC_WRITE,
+                        FILE_SHARE_READ,
+                        &owner_descriptor.attributes(),
+                        CREATE_NEW,
+                        FILE_FLAG_OPEN_REPARSE_POINT,
+                        null_mut(),
+                    )
+                };
+                assert_ne!(
+                    handle,
+                    INVALID_HANDLE_VALUE,
+                    "{}",
+                    io::Error::last_os_error()
+                );
+                // SAFETY: the successful call returned a new owned file handle.
+                drop(unsafe { File::from_raw_handle(handle) });
             }
 
-            assert_eq!(
-                security
-                    .verify_codex_reader_acl(&profile, &store, sid)
-                    .is_ok(),
-                index == 0
-            );
+            let result = security.verify_codex_reader_acl(&profile, &store, sid);
+            assert_eq!(result.is_ok(), index == 0, "case {index}: {result:?}");
             assert!(
                 security
                     .verify_codex_profile_readers(&profile, &store)

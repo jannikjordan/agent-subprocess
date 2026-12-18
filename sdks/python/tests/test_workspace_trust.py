@@ -258,26 +258,36 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
 
 
 
-def make_trust_profile(path):
-    """Match the core's owner-only claim directory permissions."""
+def make_trust_profile(path, *, extra_windows_ace=""):
+    """Create the profile with its final ACL before creating any files."""
     if sys.platform != "win32":
         path.mkdir(mode=0o700)
         return
     # Windows mkdir mode is ignored by Python 3.11. The trust sidecar requires
     # an explicit owner SID and rejects grants to other SIDs, including administrators.
-    subprocess.run(
+    result = subprocess.run(
         [
             str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
             "-NoProfile", "-NonInteractive", "-Command",
             "$ErrorActionPreference = 'Stop'; "
             "$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
             "$security = [System.Security.AccessControl.DirectorySecurity]::new(); "
-            '$security.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;OICI;FA;;;${sid})"); '
+            '$sddl = "O:${sid}D:P(A;OICI;FA;;;${sid})" + $env:AGENT_SUBPROCESS_TEST_PROFILE_ACE; '
+            "$security.SetSecurityDescriptorSddlForm($sddl); "
             "[void][System.IO.Directory]::CreateDirectory($env:AGENT_SUBPROCESS_TEST_PROFILE, $security)",
         ],
-        env={**os.environ, "AGENT_SUBPROCESS_TEST_PROFILE": str(path)},
-        check=True, timeout=120,
+        env={
+            **os.environ,
+            "AGENT_SUBPROCESS_TEST_PROFILE": str(path),
+            "AGENT_SUBPROCESS_TEST_PROFILE_ACE": extra_windows_ace,
+        },
+        capture_output=True, text=True, errors="replace", timeout=120,
     )
+    if result.returncode:
+        raise AssertionError(
+            f"Profile ACL setup exited with {result.returncode}\n{result.stderr}"
+        )
+
 
 class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     """Run trust maintenance through the actual Rust transaction and native adapters."""
@@ -287,13 +297,13 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 
-    def native(self, provider, default_profile=False):
+    def native(self, provider, default_profile=False, *, extra_windows_ace=""):
         core = real_core()
         workspace = self.root / ('work.with."quote\\and.ü' if sys.platform != "win32" else "work.with.ü")
         workspace.mkdir()
         (self.root / "undecided-sibling").mkdir()
         profile = self.root / "profile"
-        make_trust_profile(profile)
+        make_trust_profile(profile, extra_windows_ace=extra_windows_ace)
         (self.root / "policy").mkdir()
         make_trust_profile(self.root / "elsewhere")
         mode = profile / "fixture-mode"
@@ -689,25 +699,10 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
     @needs_debug_core
     @unittest.skipUnless(sys.platform == "win32", "Windows profile ACL")
     async def test_codex_refuses_inheritable_read_execute_grant_with_remedy(self):
-        client, workspace, store, _ = self.native("codex")
-        # Model the sandbox ACE with the built-in Users group. The fixture
-        # can exercise the ACL gate without provisioning a local account.
-        subprocess.run(
-            [
-                str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
-                "-NoProfile", "-NonInteractive", "-Command",
-                "$ErrorActionPreference = 'Stop'; "
-                "$path = $env:AGENT_SUBPROCESS_TEST_PROFILE; "
-                "$users = [System.Security.Principal.SecurityIdentifier]::new("
-                "[System.Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null); "
-                "$acl = Get-Acl -LiteralPath $path; "
-                "$rule = [System.Security.AccessControl.FileSystemAccessRule]::new("
-                "$users, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'); "
-                "$acl.AddAccessRule($rule); "
-                "Set-Acl -LiteralPath $path -AclObject $acl",
-            ],
-            env={**os.environ, "AGENT_SUBPROCESS_TEST_PROFILE": str(store.parent)},
-            check=True, timeout=120,
+        # Use the built-in Users SID so the refusal does not depend on a
+        # Codex sandbox group being provisioned on the test machine.
+        client, workspace, store, _ = self.native(
+            "codex", extra_windows_ace="(A;OICI;FRFX;;;BU)",
         )
         with self.assertRaises(WorkspaceTrustError) as failed:
             await client.inspect_workspace_trust("codex", workspace, maintenance_window=True)
