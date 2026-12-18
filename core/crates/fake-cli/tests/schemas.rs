@@ -1132,6 +1132,13 @@ impl ReferenceCodec<'_> {
                 {
                     return Err("resume error without a resume request".into());
                 }
+                if member == "result"
+                    && frame[member]["error"]["reason"] == "workspace_untrusted"
+                    && frame[member]["error"].get("tool").is_none()
+                    && context["workspace_trusted"] != true
+                {
+                    return Err("workspace trust reason without a configured run".into());
+                }
                 if credited {
                     let done = self.barrier.as_ref().ok_or("missing barrier")?;
                     if done["status"] != frame[member]["status"]

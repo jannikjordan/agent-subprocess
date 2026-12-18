@@ -202,7 +202,7 @@ impl Adapter for Claude<'_> {
         let encoded = doc.encode()?;
         #[cfg(unix)]
         if state != before.state {
-            replace::qualify(&paths.store)?;
+            replace::qualify(paths)?;
         }
         Document::parse(encoded.as_bytes(), &paths.workspace)?;
         Ok(Edit {

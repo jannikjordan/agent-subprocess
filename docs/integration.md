@@ -386,8 +386,9 @@ or its files in the maintenance window. Use a profile you can keep stable
 for the whole operation. On Unix, Claude's atomic replacement copies the
 store's mode and ACL. If the OS prevents retaining ownership, the
 replacement keeps the owner and group assigned at creation. Preview refuses
-a macOS store with BSD file flags or a Linux store with an SELinux label
-because the replacement cannot preserve those attributes.
+a macOS store with BSD file flags. On Linux, preview compares the store's
+SELinux label with an empty staging file's label and removes the probe.
+Apply checks the actual replacement's label before writing trust data.
 
 Pass an existing, canonical, absolute path to the exact folder the
 provider will trust. The operation refuses the home and filesystem roots,
@@ -409,7 +410,8 @@ serializes library calls and the host must enforce the wider window. The
 empty sidecar persists between calls. Codex uses
 `.agent-subprocess-config.toml.lock`. Keep it in place so overlapping calls
 lock the same file. On Unix, new locks take their read and write mode bits
-from the profile directory and use its group when group and other access differ.
+from the profile directory. If changing the group is denied, the new lock
+keeps its creation group and still uses those mode bits.
 On Windows, new locks inherit the profile's inheritable ACL entries.
 Existing locks retain their permissions. If a lock created by an older
 core blocks a worker, adjust its permissions during a maintenance window

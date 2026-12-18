@@ -6,10 +6,15 @@ import json
 import os
 import signal
 import subprocess
+import string
 import sys
 import time
 import tomllib
 from pathlib import Path
+
+
+def swap_ascii_case(path):
+    return path.translate(str.maketrans(string.ascii_letters, string.ascii_letters.swapcase()))
 
 
 def main():
@@ -80,7 +85,7 @@ def main():
                     pointer = (cwd / ".git").read_text("utf-8").strip().removeprefix("gitdir: ")
                     main = str(Path(pointer).parents[2])
                     main_entry = user.get("projects", {}).get(main)
-                    reported = main.swapcase() if mode.endswith("-case") else main
+                    reported = swap_ascii_case(main) if mode.endswith("-case") else main
                     if main_entry is not None:
                         effective["projects"][reported] = main_entry
                     elif mode.startswith("linked-revoke-stale") and after_write:

@@ -47,7 +47,7 @@ ENUMS = (
     ("TRUST_OUTCOMES", "workspace-trust", "/$defs/result/properties/outcome"),
     ("TRUST_MUTATIONS", "workspace-trust", "/$defs/result/properties/mutation_state"),
     ("TRUST_HELPERS", "workspace-trust", "/$defs/result/properties/helper_state"),
-    ("NATIVE_TOOL_ERROR_CODES", "common", "/$defs/error/then/properties/code"),
+    ("NATIVE_TOOL_ERROR_CODES", "common", "/$defs/run_error/then/properties/code"),
     ("NATIVE_TOOL_NAMES", "common", "/$defs/native_tools/items"),
     ("PROVIDERS", "common", "/$defs/provider"),
     ("ERROR_CODES", "common", "/$defs/error_code"),

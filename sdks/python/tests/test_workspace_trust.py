@@ -48,6 +48,13 @@ with open(sys.argv[1], "r+b") as lease:
     ).stdout.strip()
 
 
+class TrustFixtureTest(unittest.TestCase):
+    def test_windows_fixture_folds_only_ascii(self):
+        from _trust_app_server import swap_ascii_case
+
+        self.assertEqual(swap_ascii_case(r"C:\Work.ü"), r"c:\wORK.ü")
+
+
 class HostAdmission:
     """The host retains its lease across an uncertain SDK result."""
 

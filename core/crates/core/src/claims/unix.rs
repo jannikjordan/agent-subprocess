@@ -63,22 +63,24 @@ impl Namespace {
 
     /// Open a trust lock without imposing the session-claim ownership policy.
     pub(crate) fn open_workspace_lock(&self, path: &Path) -> io::Result<File> {
-        use std::{os::fd::AsRawFd, os::unix::fs::PermissionsExt};
+        use std::os::fd::AsRawFd;
 
         let profile = fs::symlink_metadata(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-        let mode = profile.mode() & 0o666;
-        let group_bits = (mode >> 3) & 0o6;
-        let other_bits = mode & 0o6;
         let file = match Self::lock_options().create_new(true).mode(0o600).open(path) {
             Ok(file) => {
-                if group_bits != other_bits && file.metadata()?.gid() != profile.gid() {
-                    // SAFETY: this is the newly created lock, and uid -1 leaves its owner alone.
-                    if unsafe { libc::fchown(file.as_raw_fd(), u32::MAX, profile.gid()) } != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                // Restore profile access masked by the process umask. Existing locks are untouched.
-                file.set_permissions(fs::Permissions::from_mode(mode))?;
+                Self::initialize_workspace_lock(
+                    &file,
+                    profile.mode(),
+                    profile.gid(),
+                    |file, group| {
+                        // SAFETY: this is the newly created lock, and uid -1 leaves its owner alone.
+                        if unsafe { libc::fchown(file.as_raw_fd(), u32::MAX, group) } == 0 {
+                            Ok(())
+                        } else {
+                            Err(io::Error::last_os_error())
+                        }
+                    },
+                )?;
                 file
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -88,6 +90,26 @@ impl Namespace {
         };
         Self::verify_lock(&file)?;
         Ok(file)
+    }
+
+    fn initialize_workspace_lock(
+        file: &File,
+        profile_mode: u32,
+        profile_group: u32,
+        set_group: impl FnOnce(&File, u32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = profile_mode & 0o666;
+        if (mode >> 3) & 0o6 != mode & 0o6
+            && file.metadata()?.gid() != profile_group
+            && let Err(error) = set_group(file, profile_group)
+            && error.kind() != io::ErrorKind::PermissionDenied
+        {
+            return Err(error);
+        }
+        // A named ACL can allow creation without granting chgrp. Apply the
+        // profile mode even then, so the creator does not strand a 0600 lock.
+        file.set_permissions(fs::Permissions::from_mode(mode))
     }
 
     fn lock_options() -> OpenOptions {
@@ -190,6 +212,35 @@ pub(crate) mod darwin_acl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_group_change_still_publishes_profile_lock_mode() {
+        let directory = platform::TemporaryDirectory::new().unwrap();
+        let security = Namespace::new().unwrap();
+        let path = directory.path().join("trust.lock");
+        let file = Namespace::lock_options()
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        let created_group = file.metadata().unwrap().gid();
+        let profile_group = created_group ^ 1;
+        let mut attempted = false;
+        Namespace::initialize_workspace_lock(&file, 0o770, profile_group, |_, group| {
+            attempted = true;
+            assert_eq!(group, profile_group);
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        })
+        .unwrap();
+        assert!(attempted);
+        let reopened = security
+            .open_workspace_lock(&path)
+            .unwrap()
+            .metadata()
+            .unwrap();
+        assert_eq!(reopened.mode() & 0o777, 0o660);
+        assert_eq!(reopened.gid(), created_group);
+    }
 
     #[test]
     fn ownership_and_exact_modes_remain_required() {
