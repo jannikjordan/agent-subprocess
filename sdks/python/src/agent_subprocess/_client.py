@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Literal
 
 from . import _protocol_tables
+from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_rules import preflight
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
@@ -280,11 +281,11 @@ class Client:
 
     async def list_providers(
         self, *, include_usage: bool = False, deadline_seconds: float = 15,
-        operation: Literal["run", "interactive"] | None = None
+        operation: Literal["run", "interactive", "auth"] | None = None
     ) -> tuple[ProviderInfo, ProviderInfo]:
         """Read provider snapshots without inference; operation opts into extra capability probes."""
-        if operation is not None and operation not in ("run", "interactive"):
-            raise ValueError("operation must be run or interactive.")
+        if operation is not None and operation not in ("run", "interactive", "auth"):
+            raise ValueError("operation must be run, interactive or auth.")
         if type(include_usage) is not bool:
             raise ValueError("include_usage must be a boolean.")
         try:
@@ -302,6 +303,43 @@ class Client:
             raise
         codex, claude = finished.result  # type: ignore[misc]
         return codex, claude
+
+    def _auth(self, provider: Provider, action: AuthAction, method: AuthMethod | None, seconds: float) -> AuthSession:
+        if not isinstance(provider, str) or provider not in _protocol_tables.PROVIDERS:
+            raise ValueError("provider must be codex or claude.")
+        try:
+            _deadline(seconds)
+        except WireError as error:
+            raise ValueError(error.message) from None
+        return AuthSession(self._core, provider, action, method, seconds, self._executables.get(provider))
+
+    @asynccontextmanager
+    async def start_sign_in(
+        self, provider: Provider, *, method: AuthMethod, deadline_seconds: float = 900,
+    ) -> AsyncIterator[AuthSession]:
+        """Start sign-in and cancel any pending attempt on context exit."""
+        if not isinstance(method, str) or method not in _protocol_tables.AUTH_METHODS:
+            raise ValueError("method must be browser, device or terminal.")
+        session = self._auth(provider, "sign_in", method, deadline_seconds)
+        try:
+            yield session
+        finally:
+            await session.cancel()
+
+    async def _auth_once(self, provider: Provider, action: AuthAction, seconds: float) -> AuthResult:
+        session = self._auth(provider, action, None, seconds)
+        try:
+            return await session.wait()
+        finally:
+            await session.cancel()
+
+    async def auth_status(self, provider: Provider, *, deadline_seconds: float = 15) -> AuthResult:
+        """Read account and subscription eligibility without refreshing credentials."""
+        return await self._auth_once(provider, "status", deadline_seconds)
+
+    async def sign_out(self, provider: Provider, *, deadline_seconds: float = 30) -> AuthResult:
+        """Sign out through the installed CLI and verify the resulting snapshot."""
+        return await self._auth_once(provider, "sign_out", deadline_seconds)
 
     async def inspect_workspace_trust(
         self, provider: Provider, folder: str | Path, *, maintenance_window: bool,

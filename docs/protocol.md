@@ -354,6 +354,50 @@ there is no cross-host coordination guarantee.
 Claims coordinate library processes running as the same OS user. Native
 CLI writers and writers under other OS accounts are outside this lock.
 
+### Host authentication
+
+The SDK requires `auth` in `hello.features` before sending an auth request
+or an auth inventory. The initial `auth` frame identifies its `auth_id`,
+`provider` and `action` (`status`, `sign_in` or `sign_out`). It carries
+`deadline_seconds` and may override the executable. Sign-in also requires
+`method` (`browser`, `device` or `terminal`). Authentication rejects
+executable argument prefixes. The route check can refuse a method before
+starting a CLI.
+
+Progress frames have type `auth_event`, repeat the auth identity and
+carry a contiguous `sequence` starting at 1. The core sends `started`
+before at most one `browser_challenge`, `device_challenge` or
+`terminal_started`. Sensitive challenge values exist only in the
+corresponding event payload. The core can send `{"type":"auth_keepalive"}`
+while waiting. This frame carries no progress or sequence number and lets
+the core detect a disconnected stdout reader. The last line has type
+`finished` with an
+`auth` member, exclusive of the run, inventory and session result members.
+It repeats the auth identity and carries `outcome`, `status`, `plan`,
+`error` and `cancellation`. See the [request and result
+schema](../protocol/schema/auth.schema.json) and the [event
+schema](../protocol/schema/auth-event.schema.json).
+
+`cancel` or stdin EOF stops the operation. Invalid attributable requests
+return `invalid_request`. Unattributable initial frames exit without a
+provider launch. Invalid mid-operation input stops the provider and reaps
+its process before settlement. On invalid core output, the SDK closes
+stdin, discards output and lets the existing watchdog settle the transfer.
+A watchdog expiry leaves the core responsible for its process tree and
+locks. Codex cancellation waits briefly for a late login ID when necessary,
+attempts the provider cancel RPC when it has an ID, and reaps the App Server
+before taking any follow-up snapshot.
+
+### Workspace trust
+
+The SDK requires `workspace_trust` in `hello.features` before sending a
+workspace trust request. The operation has its own `operation_id`,
+provider, action, workspace and deadline. It accepts cancel or stdin EOF
+and returns one `finished.workspace_trust` result. That result is exclusive
+of the run, inventory, session and auth result members. The [workspace
+trust schema](../protocol/schema/workspace-trust.schema.json) defines the
+request and the independent mutation and helper states.
+
 ### Provider inventory
 
 An inventory has no events. `finished.providers` always holds two entries,

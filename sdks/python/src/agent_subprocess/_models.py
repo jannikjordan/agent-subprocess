@@ -276,7 +276,7 @@ class ProviderInfo:
     def feature_status(
         self, *, permissions: Permission | Literal["user_cli"] = "prompt_only", session: SessionMode | None = None,
         resume: bool = False, selected: tuple[str, ...] = (),
-        operation: Literal["run", "interactive"] | None = None, approval_mode: str = "ask",
+        operation: Literal["run", "interactive", "auth"] | None = None, approval_mode: str = "ask",
     ) -> tuple[FeatureStatus, ...]:
         """Check feature eligibility without launching a process.
 

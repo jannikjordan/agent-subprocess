@@ -33,6 +33,7 @@ pub mod hooks;
 #[cfg(not(debug_assertions))]
 #[path = "hooks/disabled.rs"]
 mod hooks;
+mod host_auth;
 mod operation;
 pub mod platform;
 mod process;
@@ -162,6 +163,9 @@ async fn dispatch(
         }
         unreachable!();
     }
+    if matches!(&first, Inbound::Auth(..)) {
+        writer.monitor_auth_output(stop_handle.clone());
+    }
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             match frame {
@@ -178,6 +182,7 @@ async fn dispatch(
             process::settle_orphans().await;
             writer.finish_run(outcome.finish(&stop));
         }
+        Inbound::Auth(id, request) => host_auth::run(id, request, writer, &stop, start).await,
         Inbound::WorkspaceTrust(id, request) => {
             writer.finish_trust(trust::run(id, request, &stop, start).await)
         }

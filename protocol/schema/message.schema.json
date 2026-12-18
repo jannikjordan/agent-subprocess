@@ -4,6 +4,14 @@
   "title": "Protocol frame",
   "description": "Any single line of protocol version 1, in either direction.",
   "oneOf": [
+    {"$ref": "auth.schema.json"},
+    {"$ref": "auth-event.schema.json"},
+    {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {"type": {"const": "auth_keepalive"}}
+    },
     {
       "$ref": "hello.schema.json"
     },

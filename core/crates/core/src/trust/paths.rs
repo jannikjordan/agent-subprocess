@@ -1,6 +1,6 @@
 use super::{Action, DRIFT, LOCKED, Problem, Result, SCOPE, SIZE, UNQUALIFIED, UNSAFE};
 use crate::{
-    claims::Namespace,
+    claims::{LockedFile, Namespace},
     platform,
     providers::Provider,
     user_cli::{
@@ -38,16 +38,6 @@ pub(super) fn spelling(path: &Path) -> Result<()> {
         return Err(UNSAFE);
     }
     Ok(())
-}
-
-#[cfg_attr(test, derive(Debug))]
-pub(super) struct SidecarLock(File);
-
-impl Drop for SidecarLock {
-    fn drop(&mut self) {
-        // Windows can defer releasing the lock when the handle closes.
-        let _ = self.0.unlock();
-    }
 }
 
 pub(super) struct Paths {
@@ -141,7 +131,7 @@ impl Paths {
         Ok(file)
     }
 
-    pub(super) fn lock(&self) -> Result<SidecarLock> {
+    pub(super) fn lock(&self) -> Result<LockedFile> {
         let security = Namespace::new().map_err(|_| UNQUALIFIED)?;
         security
             .verify_directory(&self.profile, true)
@@ -157,11 +147,10 @@ impl Paths {
         if !single_link(&file) || dir_id(&self.profile)? != self.parent {
             return Err(UNQUALIFIED);
         }
-        file.try_lock().map_err(|error| match error {
+        LockedFile::try_lock(file).map_err(|error| match error {
             TryLockError::WouldBlock => LOCKED,
             TryLockError::Error(_) => UNQUALIFIED,
-        })?;
-        Ok(SidecarLock(file))
+        })
     }
 
     pub(super) fn scope(

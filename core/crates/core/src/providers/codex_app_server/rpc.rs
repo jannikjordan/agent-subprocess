@@ -190,6 +190,11 @@ impl Writer {
             .map(|(id, ())| id)
     }
 
+    pub(crate) fn request_without_params(&mut self, method: &str) -> io::Result<RequestId> {
+        self.request_with(|writer, id| writer.send(json!({"id":id, "method":method})))
+            .map(|(id, ())| id)
+    }
+
     pub(super) fn turn_start(
         &mut self,
         params: Value,

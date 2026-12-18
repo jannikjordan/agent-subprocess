@@ -13,7 +13,7 @@
     "type": {
       "const": "list_providers"
     },
-    "operation": {"type": "string", "pattern": "^(run|interactive)$"},
+    "operation": {"type": "string", "pattern": "^(run|interactive|auth)$"},
     "include_usage": {
       "type": "boolean"
     },
