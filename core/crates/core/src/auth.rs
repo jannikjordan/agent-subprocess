@@ -113,6 +113,7 @@ const CLAUDE_STATUS: Shape = Shape::Object(&[
     ("authMethod", Shape::Leaf),
     ("apiProvider", Shape::Leaf),
     ("subscriptionType", Shape::Leaf),
+    ("configDirectory", Shape::Leaf),
 ]);
 
 const CLAUDE_LIMIT: Shape = Shape::Object(&[
@@ -590,13 +591,20 @@ async fn check_codex(
     Ok(Subscription { plan, limits })
 }
 
-async fn check_claude(
+pub(crate) enum ClaudeAccount {
+    Out,
+    Eligible(String),
+    Ineligible,
+}
+
+/// Read bounded status using the same restricted argv for every Claude caller.
+pub(crate) async fn claude_account(
     argv: &[OsString],
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
-    include_usage: bool,
-) -> Result<Subscription> {
+    bound_store: Option<&crate::claims::Store>,
+) -> Result<ClaudeAccount> {
     let mut status = Vec::new();
     let mut collect = |record: &[u8]| {
         if status.len() + record.len() > MAX_STATUS_BYTES {
@@ -631,22 +639,73 @@ async fn check_claude(
         .complete()?
         .code;
     let data = object(&status, &CLAUDE_STATUS)?;
-    match data.get("loggedIn") {
-        Some(Value::Bool(false)) => return Err(signed_out(Provider::Claude).into()),
-        Some(Value::Bool(true)) if exit_code == 0 => {}
-        _ => return Err(unverified().into()),
+    if let Some(store) = bound_store {
+        let path = data
+            .get("configDirectory")
+            .and_then(Value::as_str)
+            .ok_or_else(unverified)?;
+        let store = store.clone();
+        let path = std::path::PathBuf::from(path);
+        crate::process::before_stop(
+            crate::process::bounded_fs(
+                "claude-auth-reported-store",
+                deadline,
+                "Claude Code's credential store could not be verified.",
+                move || store.verify_claude_status_store(&path),
+            ),
+            stop,
+            deadline,
+        )
+        .await??;
     }
-    if data.get("authMethod").and_then(Value::as_str) != Some("claude.ai")
-        || data.get("apiProvider").and_then(Value::as_str) != Some("firstParty")
-    {
-        return Err(subscription_required().into());
+    decode_claude_account(&data, exit_code, bound_store.is_some()).map_err(Into::into)
+}
+
+fn decode_claude_account(
+    data: &Map<String, Value>,
+    code: i32,
+    host_auth: bool,
+) -> std::result::Result<ClaudeAccount, Failure> {
+    let method = data.get("authMethod").and_then(Value::as_str);
+    let provider = data.get("apiProvider").and_then(Value::as_str);
+    let plan = data.get("subscriptionType").and_then(Value::as_str);
+    match (data.get("loggedIn"), code, method) {
+        (Some(Value::Bool(false)), 1, None | Some("none")) => {
+            if host_auth && (method.is_none() || plan.is_some_and(|plan| plan != "none")) {
+                return Err(unverified());
+            }
+            Ok(ClaudeAccount::Out)
+        }
+        (Some(Value::Bool(true)), 0, Some("claude.ai")) if provider == Some("firstParty") => {
+            let plan = plan.ok_or_else(unverified)?;
+            if plan_supported(plan, &CLAUDE_PLANS) {
+                Ok(ClaudeAccount::Eligible(plan.to_lowercase()))
+            } else {
+                Ok(ClaudeAccount::Ineligible)
+            }
+        }
+        (
+            Some(Value::Bool(true)),
+            0,
+            Some("oauth_token" | "api_key" | "api_key_helper" | "third_party"),
+        ) => Ok(ClaudeAccount::Ineligible),
+        (Some(Value::Bool(true)), 0, _) if !host_auth => Ok(ClaudeAccount::Ineligible),
+        _ => Err(unverified()),
     }
-    let Some(plan) = data.get("subscriptionType").and_then(Value::as_str) else {
-        return Err(unverified().into());
+}
+
+async fn check_claude(
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+    include_usage: bool,
+) -> Result<Subscription> {
+    let plan = match claude_account(argv, cwd, stop, deadline, None).await? {
+        ClaudeAccount::Out => return Err(signed_out(Provider::Claude).into()),
+        ClaudeAccount::Ineligible => return Err(subscription_required().into()),
+        ClaudeAccount::Eligible(plan) => plan,
     };
-    if !plan_supported(plan, &CLAUDE_PLANS) {
-        return Err(subscription_required().into());
-    }
     let mut limits = Vec::new();
     if include_usage {
         let mut probe = ClaudeUsageRead {
@@ -671,10 +730,7 @@ async fn check_claude(
             Err(_) => {}
         }
     }
-    Ok(Subscription {
-        plan: plan.to_lowercase(),
-        limits,
-    })
+    Ok(Subscription { plan, limits })
 }
 
 #[cfg(test)]

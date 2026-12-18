@@ -35,8 +35,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_EXECUTE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES,
-    OPEN_EXISTING,
+    CreateFileW, FILE_EXECUTE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -55,8 +55,8 @@ use windows_sys::Win32::System::Threading::{
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// The core is never a POSIX group leader on Windows; its job ties
@@ -98,6 +98,7 @@ impl Owned {
 }
 
 pub struct Tree {
+    suspended_thread: Option<Owned>,
     job: Option<Owned>,
     /// Every process seen in the job, by PID, with a handle that signals
     /// once it has terminated. The leader comes first.
@@ -666,27 +667,101 @@ fn process_ids(job: HANDLE) -> Option<Vec<u32>> {
     }
 }
 
+fn console_handles(inherit: bool) -> io::Result<(Owned, Owned)> {
+    use windows_sys::Win32::System::Console::GetConsoleMode;
+
+    fn open(name: &str, inherit: bool) -> io::Result<Owned> {
+        let path = wide(OsStr::new(name));
+        let security = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: ptr::null_mut(),
+            bInheritHandle: i32::from(inherit),
+        };
+        // SAFETY: the name and security attributes are live through CreateFileW.
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &security,
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = Owned(handle);
+        let mut mode = 0;
+        // SAFETY: the owned handle is open and mode is a writable DWORD.
+        check(unsafe { GetConsoleMode(handle.0, &mut mode) })?;
+        Ok(handle)
+    }
+
+    Ok((open("CONIN$", inherit)?, open("CONOUT$", inherit)?))
+}
+
+pub fn auth_terminal_available() -> bool {
+    console_handles(false).is_ok()
+}
+
+pub fn spawn_auth_terminal(spec: &Spec) -> Result<Child> {
+    spawn_process(spec, true)
+}
+
 pub fn spawn(spec: &Spec) -> Result<Child> {
+    spawn_process(spec, false)
+}
+
+fn spawn_process(spec: &Spec, terminal: bool) -> Result<Child> {
     let program = spec
         .argv
         .first()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     let job = create_job()?;
     let override_handle = assignment_override(&job)?;
-    let (stdin_server, stdin_child) = pipe(true)?;
-    let (stdout_server, stdout_child) = pipe(false)?;
-    let (stderr_server, stderr_child) = pipe(false)?;
-    let handles = [stdin_child.0, stdout_child.0, stderr_child.0];
+    let pipes = if terminal {
+        None
+    } else {
+        Some((pipe(true)?, pipe(false)?, pipe(false)?))
+    };
+    let console = if terminal {
+        Some(console_handles(true).map_err(|_| {
+            Failure::new("unsupported_setting", "The caller has no Windows console.")
+        })?)
+    } else {
+        None
+    };
+    let handles = if let Some((input, output)) = &console {
+        [input.0, output.0, output.0]
+    } else {
+        let ((_, input), (_, out), (_, err)) = pipes.as_ref().expect("piped mode has pipes");
+        [input.0, out.0, err.0]
+    };
+    let pass_handles = if terminal {
+        &handles[..2]
+    } else {
+        &handles[..]
+    };
     let job_handle = override_handle.as_ref().unwrap_or(&job).0;
-    let mut attributes = Attributes::new(&job_handle, &handles).map_err(|_| contain_error())?;
+    let mut attributes = Attributes::new(&job_handle, pass_handles).map_err(|_| contain_error())?;
 
     // SAFETY: an all-zero startup structure is valid before the fields are set.
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = handles[0];
-    startup.StartupInfo.hStdOutput = handles[1];
-    startup.StartupInfo.hStdError = handles[2];
+    [
+        startup.StartupInfo.hStdInput,
+        startup.StartupInfo.hStdOutput,
+        startup.StartupInfo.hStdError,
+    ] = handles;
+    // The console provider stays suspended until the core accepts ownership.
+    let creation = if terminal {
+        CREATE_SUSPENDED
+    } else {
+        CREATE_NO_WINDOW
+    };
     startup.lpAttributeList = attributes.list();
     let application = wide(program);
     let mut line = command_line(&spec.argv);
@@ -694,8 +769,8 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
     let directory = wide(spec.cwd.as_os_str());
     // SAFETY: a zeroed PROCESS_INFORMATION is a valid output buffer.
     let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: every pointer refers to a live, NUL-terminated buffer, and
-    // only the three listed pipe handles are inherited.
+    // SAFETY: the pointers refer to live buffers and the handle list allows
+    // only the explicit pipe handles in piped mode.
     let created = unsafe {
         CreateProcessW(
             application.as_ptr(),
@@ -703,7 +778,7 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
             ptr::null(),
             ptr::null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | creation,
             environment.as_ptr().cast(),
             directory.as_ptr(),
             &raw const startup.StartupInfo,
@@ -715,15 +790,22 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
     }
     drop(attributes);
     drop(override_handle);
-    // The child holds its own copies; closing ours lets EOF arrive.
-    drop((stdin_child, stdout_child, stderr_child));
-    drop(Owned(information.hThread));
+    let (stdin, stdout, stderr) =
+        pipes.map_or((None, None, None), |((input, _), (out, _), (err, _))| {
+            (
+                Some(input),
+                Some(Box::new(out) as ChildOutput),
+                Some(Box::new(err) as ChildOutput),
+            )
+        });
+    let thread = Owned(information.hThread);
     let leader = Owned(information.hProcess);
     Ok(Child {
-        stdin: Some(stdin_server),
-        stdout: Some(Box::new(stdout_server) as ChildOutput),
-        stderr: Some(Box::new(stderr_server) as ChildOutput),
+        stdin,
+        stdout,
+        stderr,
         tree: Tree {
+            suspended_thread: terminal.then_some(thread),
             job: Some(job),
             members: vec![(information.dwProcessId, leader)],
             unresolved: Vec::new(),
@@ -735,8 +817,14 @@ pub fn spawn(spec: &Spec) -> Result<Child> {
 }
 
 impl Tree {
-    /// `CreateProcessW` already finished start-up.
+    /// Release the console launch only after the core accepts the child.
     pub async fn start(&mut self) -> Result<()> {
+        if let Some(thread) = self.suspended_thread.take() {
+            // SAFETY: the thread is owned by this invocation and is still suspended.
+            if unsafe { ResumeThread(thread.0) } != 1 {
+                return Err(io::Error::other("could not resume the console process").into());
+            }
+        }
         Ok(())
     }
 

@@ -336,8 +336,7 @@ enable it.
 
 Browser sign-in is unavailable. Codex may cancel another login when it
 tries to claim the loopback callback on ports 1455 and 1457. Browser
-qualification needs a callback isolation mechanism. Claude host
-authentication has no routes in this bundle.
+qualification needs a callback isolation mechanism.
 [Codex callback implementation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/server.rs)
 
 The core binds the Codex executable, launch environment and home for the
@@ -351,6 +350,28 @@ The library exposes the URL and code only in the transient challenge event
 and redacts them from every other output it produces, including results,
 errors, logs and transcripts. Codex's own log files and SQLite traces under
 the Codex home are CLI state outside the library's redaction guarantee.
+
+Claude Code host auth requires 2.1.351 or newer. Status uses the restricted
+`auth status --json` probe and checks the reported configuration directory,
+exit code and signed-in state. The installed CLI must declare the mutation
+in its `auth --help` output. Logout requires a zero exit and a fresh
+signed-out snapshot, including when the account was already signed out.
+
+Terminal sign-in launches exactly `claude auth login` in the caller's
+controlling terminal on macOS and Linux or existing console on Windows.
+This includes terminals supplied by IDEs, terminal emulators, and SSH.
+With no controlling terminal or console, the operation returns
+`unsupported_setting`. The library passes direct handles and emits an empty
+terminal-started event. Whoever provides the terminal can see what Claude
+prints, just as when the user runs `claude auth login` there. The CLI owns
+the browser and any paste-back prompt. Discovery marks the terminal route
+and logout as `not live-verified` when their capability checks pass.
+[Claude CLI reference](https://code.claude.com/docs/en/cli-reference)
+
+Claude mutations use the same OS-backed locking as Codex. The locks cover
+the configuration directory identity and the provider's shared native
+credential namespace. The core owns cancellation, cleanup and the fresh
+status read after the SDK watchdog expires.
 
 ## Structured output
 

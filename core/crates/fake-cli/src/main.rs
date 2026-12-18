@@ -31,7 +31,7 @@ use std::thread;
 use std::time::Duration;
 
 /// Synthetic help by the exact subcommand whose help is probed.
-const HELP: [(&[&str], &str); 5] = [
+const HELP: [(&[&str], &str); 6] = [
     (
         &["exec"],
         include_str!("../../../../protocol/conformance/help/codex-exec.txt"),
@@ -47,6 +47,10 @@ const HELP: [(&[&str], &str); 5] = [
     (
         &[],
         include_str!("../../../../protocol/conformance/help/claude.txt"),
+    ),
+    (
+        &["auth"],
+        "Usage: claude auth [command]\n\nCommands:\n  login  Sign in\n  logout  Sign out\n  status  Print status\n",
     ),
     (
         &["auth", "status"],
@@ -96,6 +100,7 @@ fn main() {
         "account" if cli_args.first().map(String::as_str) == Some("app-server") => {
             codex_account(&context, &scenario, cli_args)
         }
+        "login" | "logout" => claude_mutation(&context, &scenario, cli_args, kind),
         "account" => claude_account(&context, &scenario, cli_args),
         "usage" => claude_usage(&context, &scenario, cli_args),
         "agents" => claude_agents(&context, &scenario, cli_args),
@@ -204,6 +209,10 @@ fn classify(scenario: &Value, args: &[String]) -> &'static str {
         "help"
     } else if (app_server || stream_json) && selected() {
         "session"
+    } else if strings == ["auth", "login"] {
+        "login"
+    } else if strings == ["auth", "logout"] {
+        "logout"
     } else if app_server || strings.ends_with(&["auth", "status", "--json"]) {
         "account"
     } else if stream_json {
@@ -363,6 +372,13 @@ fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outco
     let mut output = io::stdout();
     answer_probe(&mut output, account, |result| {
         // Pretty output checks that the reader accepts a multi-line document.
+        let mut result = result;
+        if account.get("report_config_dir") == Some(&Value::Bool(true))
+            && let Some(data) = result.as_object_mut()
+        {
+            data.entry("configDirectory")
+                .or_insert_with(|| json!(std::env::var("CLAUDE_CONFIG_DIR").ok()));
+        }
         Value::String(serde_json::to_string_pretty(&result).unwrap_or_default())
     });
     let signed_out = account
@@ -370,6 +386,22 @@ fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outco
         .and_then(|result| result.get("loggedIn"))
         == Some(&Value::Bool(false));
     exit_code(account, i32::from(signed_out))
+}
+
+fn claude_mutation(context: &Context, scenario: &Value, args: &[String], action: &str) -> Outcome {
+    use std::io::IsTerminal;
+
+    let spec = section(scenario, action).ok_or("no mutation configured")?;
+    check_argv(spec.get("expect_argv"), args)?;
+    if action == "login" {
+        context.record(json!({"direct_stdio": [
+            io::stdin().is_terminal(), io::stdout().is_terminal(), io::stderr().is_terminal()
+        ]}))?;
+    }
+    if let Some(code) = run_before(context, spec)? {
+        return Ok(code);
+    }
+    exit_code(spec, 0)
 }
 
 /// Answer the Claude `initialize` and `get_usage` control requests.

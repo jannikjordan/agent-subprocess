@@ -42,7 +42,7 @@ pub(super) async fn execute(
     snapshot: &mut Snapshot,
     cancellation: &mut Option<&'static str>,
 ) -> Result<()> {
-    if id.provider != Provider::Codex || request.method == Some(Method::Terminal) {
+    if request.method == Some(Method::Terminal) {
         return Err(unsupported("This provider authentication route is unavailable.").into());
     }
     if request.method == Some(Method::Browser) {
@@ -211,10 +211,6 @@ pub(crate) async fn inventory(
     stop: &Stop,
     deadline: Instant,
 ) {
-    if info.provider == Provider::Claude {
-        info.feature_checks = Some(json!({"auth":{}}));
-        return;
-    }
     let mut snapshot = Snapshot::default();
     let outcome = async {
         let bound = bind(executable, Action::Status, stop, deadline).await?;

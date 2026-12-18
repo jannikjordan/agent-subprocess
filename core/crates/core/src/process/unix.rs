@@ -239,6 +239,7 @@ pub fn install_panic_cleanup() {
 }
 
 pub struct Tree {
+    terminal: Option<controlling_terminal::Console>,
     /// The leader's PID, which is also the group ID.
     pid: i32,
     /// The registry slot: reserved until the group is registered.
@@ -767,7 +768,123 @@ fn own_proc_namespace(_own: i32) -> bool {
     true
 }
 
+/// Attach to the caller's controlling terminal independently of the SDK pipes.
+mod controlling_terminal {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    pub(super) struct Console {
+        file: File,
+        foreground: libc::pid_t,
+        settings: libc::termios,
+        child: Option<libc::pid_t>,
+    }
+
+    impl Console {
+        pub(super) fn open() -> io::Result<Self> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+                .open("/dev/tty")?;
+            let fd = file.as_raw_fd();
+            // SAFETY: this reads the current foreground group of the open terminal.
+            let foreground = unsafe { libc::tcgetpgrp(fd) };
+            if foreground <= 0 {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let mut settings = std::mem::MaybeUninit::uninit();
+            // SAFETY: tcgetattr initializes the output on success.
+            let settings = unsafe {
+                if libc::tcgetattr(fd, settings.as_mut_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                settings.assume_init()
+            };
+            Ok(Self {
+                file,
+                foreground,
+                settings,
+                child: None,
+            })
+        }
+
+        pub(super) fn fd(&self) -> libc::c_int {
+            self.file.as_raw_fd()
+        }
+
+        pub(super) fn foreground(&mut self, child: libc::pid_t) -> io::Result<()> {
+            let fd = self.fd();
+            if with_sigttou_blocked(|| {
+                // SAFETY: the owner keeps the terminal open for both syscalls.
+                unsafe { libc::tcgetpgrp(fd) == self.foreground && libc::tcsetpgrp(fd, child) == 0 }
+            }) {
+                self.child = Some(child);
+                Ok(())
+            } else {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+    }
+
+    impl Drop for Console {
+        fn drop(&mut self) {
+            let Some(child) = self.child else { return };
+            let fd = self.fd();
+            with_sigttou_blocked(|| {
+                // SAFETY: the console is live and settings came from tcgetattr.
+                unsafe {
+                    if libc::tcgetpgrp(fd) == child {
+                        libc::tcsetattr(fd, libc::TCSANOW, &self.settings);
+                        libc::tcsetpgrp(fd, self.foreground);
+                    }
+                }
+                true
+            });
+        }
+    }
+
+    fn with_sigttou_blocked(operation: impl FnOnce() -> bool) -> bool {
+        // SAFETY: sigemptyset and pthread_sigmask initialize their outputs.
+        unsafe {
+            let mut mask = std::mem::zeroed();
+            let mut old = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGTTOU);
+            if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old) != 0 {
+                return false;
+            }
+            let result = operation();
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            result
+        }
+    }
+}
+
+pub fn auth_terminal_available() -> bool {
+    controlling_terminal::Console::open().is_ok()
+}
+
+pub fn spawn_auth_terminal(spec: &Spec) -> crate::failure::Result<Child> {
+    let console = controlling_terminal::Console::open().map_err(|_| {
+        Failure::new(
+            "unsupported_setting",
+            "The caller has no controlling terminal.",
+        )
+    })?;
+    spawn_process(spec, Some(console))
+}
+
 pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
+    spawn_process(spec, None)
+}
+
+fn spawn_process(
+    spec: &Spec,
+    terminal: Option<controlling_terminal::Console>,
+) -> crate::failure::Result<Child> {
     if !processes_visible() {
         return Err(Failure::new(
             "provider_error",
@@ -787,14 +904,31 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
     // Everything that can fail is set up before the fork, so a started CLI
     // is only ever handed to the confirmed cleanup.
     let exits = signal(SignalKind::child()).ok();
-    let (stdin_read, stdin_write) = pipe()?;
-    let (stdout_read, stdout_write) = pipe()?;
-    let (stderr_read, stderr_write) = pipe()?;
+    let terminal_fd = terminal.as_ref().map(controlling_terminal::Console::fd);
+    let (stdin, stdout, stderr, child_pipes, stdio) = if let Some(fd) = terminal_fd {
+        (None, None, None, None, [fd; 3])
+    } else {
+        let (stdin_read, stdin_write) = pipe()?;
+        let (stdout_read, stdout_write) = pipe()?;
+        let (stderr_read, stderr_write) = pipe()?;
+        let stdin = tokio::net::unix::pipe::Sender::from_owned_fd(stdin_write)?;
+        let stdout = Receiver::from_owned_fd(stdout_read)?;
+        let stderr = Receiver::from_owned_fd(stderr_read)?;
+        let stdio = [
+            stdin_read.as_raw_fd(),
+            stdout_write.as_raw_fd(),
+            stderr_write.as_raw_fd(),
+        ];
+        (
+            Some(Box::new(stdin) as ChildInput),
+            Some(Box::new(stdout) as ChildOutput),
+            Some(Box::new(stderr) as ChildOutput),
+            Some((stdin_read, stdout_write, stderr_write)),
+            stdio,
+        )
+    };
     let (status_read, status_write) = pipe()?;
     let (gate_read, gate_write) = pipe()?;
-    let stdin = tokio::net::unix::pipe::Sender::from_owned_fd(stdin_write)?;
-    let stdout = Receiver::from_owned_fd(stdout_read)?;
-    let stderr = Receiver::from_owned_fd(stderr_read)?;
     let status = Receiver::from_owned_fd(status_read)?;
     let close_range = close_range_marks();
     let descriptors = match open_descriptors() {
@@ -823,11 +957,7 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
             .chain(Some(std::ptr::null()))
             .collect(),
         cwd: nul_free(spec.cwd.as_os_str())?,
-        stdio: [
-            stdin_read.as_raw_fd(),
-            stdout_write.as_raw_fd(),
-            stderr_write.as_raw_fd(),
-        ],
+        stdio,
         status: status_write.as_raw_fd(),
         gate: gate_read.as_raw_fd(),
         gate_writer: gate_write.as_raw_fd(),
@@ -850,20 +980,15 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
     }
     held.push(pid);
     drop(held);
-    drop((
-        stdin_read,
-        stdout_write,
-        stderr_write,
-        status_write,
-        gate_read,
-    ));
+    drop((child_pipes, status_write, gate_read));
     // The tree owns the reserved slot from here on.
     std::mem::forget(reservation);
     Ok(Child {
-        stdin: Some(Box::new(stdin) as ChildInput),
-        stdout: Some(Box::new(stdout) as ChildOutput),
-        stderr: Some(Box::new(stderr) as ChildOutput),
+        stdin,
+        stdout,
+        stderr,
         tree: Tree {
+            terminal,
             pid,
             slot: Some(slot),
             status: Some(status),
@@ -1166,6 +1291,9 @@ impl Tree {
             if PANICKING.load(Ordering::SeqCst) {
                 return Err(io::Error::other("the core is stopping").into());
             }
+            if let Some(terminal) = self.terminal.as_mut() {
+                terminal.foreground(self.pid)?;
+            }
             self.gated = true;
             let Some(gate) = self.gate.take() else {
                 return Err(io::Error::other("the exec gate is closed").into());
@@ -1240,6 +1368,7 @@ impl Tree {
             return;
         }
         let pid = self.pid;
+        drop(self.terminal.take());
         if exited {
             reap_blocking(pid);
         } else {

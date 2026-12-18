@@ -104,6 +104,7 @@ pub(crate) enum Progress {
     Started,
     Browser(String),
     Device(String, String),
+    Terminal,
 }
 
 pub(crate) struct Event<'a> {
@@ -137,6 +138,7 @@ impl Event<'_> {
 impl Progress {
     pub(crate) fn encode(self, mut envelope: Value, sequence: u64) -> Value {
         let (kind, data) = match self {
+            Self::Terminal => ("terminal_started", json!({})),
             Self::Started => ("started", json!({})),
             Self::Browser(url) => ("browser_challenge", json!({"url":url})),
             Self::Device(url, code) => ("device_challenge", json!({"url":url, "code":code})),
@@ -203,15 +205,22 @@ pub(crate) async fn run(
     let result = match request {
         Some(request) => {
             let deadline = operation::deadline_after(request.seconds, start);
-            codex::execute(
-                &id,
-                request,
-                &events,
-                deadline,
-                &mut snapshot,
-                &mut cancellation,
-            )
-            .await
+            match id.provider {
+                Provider::Codex => {
+                    codex::execute(
+                        &id,
+                        request,
+                        &events,
+                        deadline,
+                        &mut snapshot,
+                        &mut cancellation,
+                    )
+                    .await
+                }
+                Provider::Claude => {
+                    claude::execute(&id, request, &events, deadline, &mut snapshot).await
+                }
+            }
         }
         None => Err(Failure::invalid_frame().into()),
     };
@@ -239,5 +248,17 @@ pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
     result["error"] = error.map_or(Value::Null, |error| error.to_json());
 }
 
+mod claude;
 mod codex;
-pub(crate) use codex::inventory;
+
+pub(crate) async fn inventory(
+    info: &mut operation::ProviderInfo,
+    executable: Option<&[String]>,
+    stop: &Stop,
+    deadline: Instant,
+) {
+    match info.provider {
+        Provider::Codex => codex::inventory(info, executable, stop, deadline).await,
+        Provider::Claude => claude::inventory(info, executable, stop, deadline).await,
+    }
+}

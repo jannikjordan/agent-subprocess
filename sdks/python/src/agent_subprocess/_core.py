@@ -544,17 +544,28 @@ class _CorePipe(asyncio.Protocol):
         self._owner._on_flushed()
 
 
-def _spawn_core(core: Path) -> tuple[subprocess.Popen, tuple]:
+def _spawn_core(core: Path, *, inherit_terminal: bool = False) -> tuple[subprocess.Popen, tuple]:
     """Start the core with three pipes; return it and the SDK's pipe ends."""
+    group = _NEW_GROUP
     if os.name == "nt":
-        return _spawn_overlapped([str(core)], bufsize=0, **_NEW_GROUP)
+        if inherit_terminal:
+            import ctypes
+
+            if not ctypes.windll.kernel32.GetConsoleCP():
+                # Prevent Windows from allocating a console for a headless caller.
+                group = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+        return _spawn_overlapped([str(core)], bufsize=0, **group)
+    if inherit_terminal:
+        # Keep the caller's session and terminal. A separate process group
+        # keeps core shutdown signals scoped to the core.
+        group = {"process_group": 0}
     popen = subprocess.Popen(
         [str(core)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,
-        **_NEW_GROUP,
+        **group,
     )
     return popen, (popen.stdin, popen.stdout, popen.stderr)
 
@@ -843,7 +854,12 @@ class _CoreProcess:
         if not self._may_start():
             return None
         try:
-            popen, self._pipes = _spawn_core(core)
+            inherit_terminal = (
+                isinstance(operation, AuthOperation) and operation.method == "terminal"
+                or isinstance(operation, InventoryOperation) and operation.operation == "auth"
+            )
+            options = {"inherit_terminal": True} if inherit_terminal else {}
+            popen, self._pipes = _spawn_core(core, **options)
         except (OSError, NotImplementedError):
             return self._failure(RunError("core_error", _cannot_run(core)))
         self._popen, self.pid = popen, popen.pid

@@ -14,7 +14,7 @@ from _repository import REPOSITORY
 from _binaries import fake_cli, fake_core, needs_debug_core, real_core
 from _scenarios import install_sidecar, launches, observations, read_observations, wait_for_path, workspace_directory, write_scenario
 
-from agent_subprocess import AuthDeviceChallenge, AuthFinished, AuthStarted, Client
+from agent_subprocess import AuthDeviceChallenge, AuthFinished, AuthStarted, AuthTerminalStarted, Client
 from agent_subprocess._auth import AuthOperation
 from agent_subprocess._wire import WireError
 
@@ -127,19 +127,200 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             self.assertEqual((await client.sign_out("codex")).outcome, expected)
 
     async def test_discovery_and_static_refusals(self):
-        client = self.install(read_account(2, OUT))
+        self.install(read_account(2, OUT))
+        claude_binary = self.install_claude()
+        client = Client(executables={"codex": self.root / ("codex" + fake_cli().suffix),
+                                     "claude": claude_binary})
         codex, claude = await client.list_providers(operation="auth")
         checks = {check.name: check for check in codex.feature_status(operation="auth")}
         self.assertTrue(checks["auth_status"].available)
         self.assertEqual(checks["device_sign_in"].message, "not live-verified")
-        self.assertEqual(claude.feature_status(operation="auth"), ())
+        claude_checks = {check.name: check for check in claude.feature_status(operation="auth")}
+        self.assertTrue(claude_checks["auth_status"].available)
+        self.assertFalse(claude_checks["device_sign_in"].available)
         before = launches(self.root)
         async with client.start_sign_in("codex", method="browser") as session:
             result = await session.wait()
         self.assertEqual(result.error.code, "unsupported_setting")
         self.assertIn("1455", result.error.message)
-        self.assertEqual((await client.auth_status("claude")).error.code, "unsupported_setting")
         self.assertEqual(before, launches(self.root))
+
+    def install_claude(self, account=None, **scenario):
+        config = self.root / "claude-config"
+        config.mkdir(exist_ok=True)
+        self.enterContext(patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(config)}))
+        binary = self.root / ("claude" + fake_cli().suffix)
+        install_sidecar(fake_cli(), binary, {
+            "version": "2.1.352 (Claude Code)",
+            "record_env": ["CLAUDE_CONFIG_DIR"],
+            "account": {
+                "expect_argv": ["--safe-mode", "--restricted", "auth", "status", "--json"],
+                "report_config_dir": True,
+                "result": {"loggedIn": False, "authMethod": "none"},
+                **(account or {}),
+            },
+            "logout": {"expect_argv": ["auth", "logout"]},
+            **scenario,
+        }, "claude.observations.jsonl")
+        return binary
+
+    async def test_claude_status_contradictions_and_idempotent_logout(self):
+        for result, override, status in (
+            ({"loggedIn": False, "authMethod": "none"}, {}, "signed_out"),
+            ({"loggedIn": False, "authMethod": "none"}, {"exit_code": 0}, "unknown"),
+            ({"loggedIn": True, "authMethod": "none"}, {}, "unknown"),
+            ({"loggedIn": True, "authMethod": "api_key"}, {}, "signed_in_ineligible"),
+            ({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+              "subscriptionType": "max"}, {}, "signed_in_eligible"),
+        ):
+            with self.subTest(status=status):
+                cli = self.install_claude({"result": result, **override})
+                client = Client(executables={"claude": cli})
+                observed = await client.auth_status("claude")
+                self.assertEqual(observed.status, status)
+                if status == "signed_in_eligible":
+                    self.assertEqual(observed.plan, "max")
+        cli = self.install_claude()
+        client = Client(executables={"claude": cli})
+        before = len(launches(self.root, "claude"))
+        result = await client.sign_out("claude")
+        self.assertEqual((result.outcome, result.status), ("succeeded", "signed_out"))
+        operations = [row["argv"] for row in launches(self.root, "claude")[before:] if "--help" not in row["argv"]]
+        self.assertEqual(operations[-3:], [
+            ["--safe-mode", "--restricted", "auth", "status", "--json"],
+            ["auth", "logout"],
+            ["--safe-mode", "--restricted", "auth", "status", "--json"],
+        ])
+        cli = self.install_claude(logout={"expect_argv": ["auth", "logout"], "exit_code": 1})
+        result = await Client(executables={"claude": cli}).sign_out("claude")
+        self.assertEqual((result.outcome, result.status), ("failed", "signed_out"))
+
+    async def test_claude_logout_watchdog_keeps_cross_process_lock(self):
+        from agent_subprocess import _core
+
+        cli = self.install_claude(logout={
+            "before": [{"touch": "claude-logout"}, {"sleep_ms": 15000}],
+        })
+        client = Client(executables={"claude": cli})
+        transport = _core.CoreTransport
+
+        def short_watchdog(*args, **kwargs):
+            return transport(*args, watchdog_seconds=0.1, **kwargs)
+
+        with patch.object(_core, "CoreTransport", short_watchdog), patch.object(_core, "_KILL_AT_EXPIRY", True):
+            operation = asyncio.create_task(client.sign_out("claude", deadline_seconds=2))
+            try:
+                self.assertTrue(await wait_for_path(self.root / "claude-logout", 2))
+                sidecar = cli.with_name(cli.name + ".scenario.json")
+                data = json.loads(sidecar.read_text())
+                data["account"]["before"] = [{"touch": "post-logout"}, {"wait_for_file": "release-logout"}]
+                write_scenario(sidecar, data, "claude.observations.jsonl")
+                result = await asyncio.wait_for(operation, 6)
+                self.assertEqual((result.error.code, result.status), ("core_error", "unknown"))
+                self.assertTrue(await wait_for_path(self.root / "post-logout", 3))
+                self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "auth_busy")
+            finally:
+                (self.root / "release-logout").touch()
+                await asyncio.wait_for(operation, 6)
+
+    async def test_claude_missing_logout_and_unknown_terminal(self):
+        cli = self.install_claude(help={"raw": "Usage: claude auth [command]\nCommands:\n  status  Status"})
+        client = Client(executables={"claude": cli})
+        self.assertEqual((await client.sign_out("claude")).error.code, "unsupported_setting")
+        if sys.platform == "darwin" or (sys.platform == "linux" and not sys.stdin.isatty()):
+            async with client.start_sign_in("claude", method="terminal") as sign_in:
+                result = await sign_in.wait()
+            self.assertEqual(result.error.code, "unsupported_setting")
+        self.assertNotIn(["auth", "login"], [row["argv"] for row in launches(self.root, "claude")])
+        self.assertNotIn(["auth", "logout"], [row["argv"] for row in launches(self.root, "claude")])
+
+    async def run_in_test_terminal(self):
+        if os.name == "nt" or os.environ.get("AGENT_SUBPROCESS_TEST_PTY") == "1":
+            return False
+        import pty
+
+        master, slave = pty.openpty()
+        try:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-c",
+                "import fcntl, os, sys, termios, unittest; "
+                "fd = int(sys.argv[1]); "
+                "fcntl.ioctl(fd, termios.TIOCSCTTY, 0); "
+                "os.tcsetpgrp(fd, os.getpgrp()); "
+                "before = termios.tcgetattr(fd); "
+                "sys.path.insert(0, sys.argv[2]); "
+                "suite = unittest.defaultTestLoader.loadTestsFromName(sys.argv[3]); "
+                "result = unittest.TextTestRunner().run(suite); "
+                "assert os.tcgetpgrp(fd) == os.getpgrp(), 'foreground group was not restored'; "
+                "assert termios.tcgetattr(fd) == before, 'terminal settings were not restored'; "
+                "raise SystemExit(not result.wasSuccessful())",
+                str(slave), str(Path(__file__).parent),
+                f"{Path(__file__).stem}.{type(self).__name__}.{self._testMethodName}",
+                env={**os.environ, "AGENT_SUBPROCESS_TEST_PTY": "1"},
+                pass_fds=(slave,), start_new_session=True,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(process.communicate(), 30)
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+            self.assertEqual(process.returncode, 0, (stdout + stderr).decode(errors="replace"))
+        finally:
+            os.close(slave)
+            os.close(master)
+        return True
+
+    async def test_claude_terminal_cancel_cleans_descendant_and_locks_verification(self):
+        if await self.run_in_test_terminal():
+            return
+        cli = self.install_claude(login={
+            "expect_argv": ["auth", "login"],
+            "before": [
+                {"spawn": {"steps": [{"sleep_ms": 1800}, {"touch": "late-descendant"}]}},
+                {"touch": "login-open"},
+                {"sleep_ms": 15000},
+            ],
+        })
+        client = Client(executables={"claude": cli})
+        async with client.start_sign_in("claude", method="terminal") as sign_in:
+            events = sign_in.events()
+            first = await asyncio.wait_for(anext(events), 8)
+            if os.name == "nt" and isinstance(first, AuthFinished) and first.result.error.code == "unsupported_setting":
+                self.skipTest("the host has no qualified visible terminal")
+            self.assertIsInstance(first, AuthStarted)
+            terminal = await asyncio.wait_for(anext(events), 8)
+            self.assertIsInstance(terminal, AuthTerminalStarted)
+            self.assertTrue(await wait_for_path(self.root / "login-open", 5))
+            self.assertIn([True, True, True],
+                          [row.get("direct_stdio") for row in observations(self.root, "claude")])
+            sidecar = cli.with_name(cli.name + ".scenario.json")
+            data = json.loads(sidecar.read_text())
+            data["account"]["before"] = [{"touch": "claude-verifying"}, {"wait_for_file": "release-claude"}]
+            write_scenario(sidecar, data, "claude.observations.jsonl")
+            cancelling = asyncio.create_task(sign_in.cancel())
+            try:
+                self.assertTrue(await wait_for_path(self.root / "claude-verifying", 5))
+                self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "auth_busy")
+            finally:
+                (self.root / "release-claude").touch()
+                result = await asyncio.wait_for(cancelling, 8)
+        self.assertEqual((result.outcome, result.status), ("cancelled", "signed_out"))
+        self.assertFalse(await wait_for_path(self.root / "late-descendant", 2))
+
+    async def test_claude_terminal_revokes_delayed_launch(self):
+        if await self.run_in_test_terminal():
+            return
+        cli = self.install_claude(login={"before": [{"touch": "unexpected-login"}]})
+        client = Client(executables={"claude": cli})
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_SPAWN_DELAY": "claude-auth-terminal:1300"}):
+            async with client.start_sign_in("claude", method="terminal", deadline_seconds=1) as sign_in:
+                result = await sign_in.wait()
+        if os.name == "nt" and result.error.code == "unsupported_setting":
+            self.skipTest("the host has no existing Windows console")
+        self.assertEqual(result.outcome, "timed_out")
+        self.assertFalse((self.root / "unexpected-login").exists())
 
     async def test_cancel_reaps_acknowledging_server_and_holds_backend_lock(self):
         client = self.install([
@@ -460,14 +641,14 @@ async def _all_events(session):
     return [event async for event in session.events()]
 
 
-async def _second_sdk_sign_out(executable):
+async def _second_sdk_sign_out(executable, provider="codex"):
     """Run a separate Python host and its own core against the configured store."""
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-c",
         "import asyncio, json, sys; from agent_subprocess import Client; "
-        "result = asyncio.run(Client(executables={'codex': sys.argv[1]}).sign_out('codex')); "
+        "result = asyncio.run(Client(executables={sys.argv[2]: sys.argv[1]}).sign_out(sys.argv[2])); "
         "print(json.dumps(result.error.code if result.error else result.outcome))",
-        str(executable), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        str(executable), provider, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=12)
     assert process.returncode == 0, stderr

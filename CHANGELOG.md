@@ -4,6 +4,10 @@
 
 ### Added
 
+- Add Claude Code host authentication status and verified sign-out, plus
+  terminal sign-in through the caller's terminal on macOS and Linux or
+  existing console on Windows. Live authentication qualification is pending.
+
 - The Python SDK and core expose Codex device-code sign-in, account status
   and sign-out. Read discovery with `list_providers(operation="auth")`.
   Device sign-in and sign-out remain marked `not live-verified` in discovery.

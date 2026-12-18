@@ -756,3 +756,15 @@ panic cleanup watchdog. A run can legitimately expire before its fixture
 reaches a marker under starvation. The standard Windows job runs the suites
 without that competing load. Loaded Windows verification remains a separate
 check.
+
+## Claude host authentication
+
+Local fake-CLI checks cover the restricted status command, status
+contradictions, the exact logout command and idempotent logout. The Windows
+and Linux launchers are cross-checked from macOS. The POSIX lifecycle
+tests create a PTY and check direct handles, cancellation, descendant
+cleanup, and restoration of the foreground process group and terminal
+settings. The local sandbox denied access to `/dev/tty`, so the positive
+terminal lifecycle checks need a host that allows that device. The
+Windows lifecycle checks require an existing console. Isolated live
+sign-in and logout remain pending.

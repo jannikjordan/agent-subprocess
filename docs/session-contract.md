@@ -674,6 +674,14 @@ explicitly signs out the selected CLI account and succeeds only when a fresh
 snapshot verifies `signed_out`. Both accept `deadline_seconds`. These
 calls act on the worker's installed CLI and its credential store.
 
+The same status and sign-out calls accept `"claude"`. For Claude Code, use
+`client.start_sign_in("claude", method="terminal")` from a controlling
+terminal on macOS or Linux, or an existing console on Windows.
+`AuthTerminalStarted` signals that the core launched the CLI with direct
+terminal handles. Complete the sign-in there. Whoever provides the
+terminal, such as an IDE or SSH session, can see what Claude prints just as
+when you run `claude auth login` there.
+
 ```python
 from agent_subprocess import AuthDeviceChallenge, Client
 

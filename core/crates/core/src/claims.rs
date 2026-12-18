@@ -185,10 +185,23 @@ impl Store {
         {
             return Err(Failure::new(
                 "core_error",
-                "The Codex App Server reported a different session store.",
+                "The provider reported a different session store.",
             ));
         }
         Ok(())
+    }
+
+    /// Match the reported directory for a Claude read, including a fresh install.
+    pub(crate) fn verify_claude_status_store(&self, reported: &Path) -> Result<(), Failure> {
+        if reported.is_absolute()
+            && self.bound_path().is_none()
+            && self.path.as_deref() == Some(reported)
+            && std::fs::symlink_metadata(reported)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Ok(());
+        }
+        self.verify_reported(reported)
     }
 
     fn resolve(&self, resume: bool) -> Result<Binding, Failure> {
@@ -269,7 +282,7 @@ impl Store {
     }
 }
 
-/// Cover the file identity and every possible OS credential backend for Codex.
+/// Cover the file identity and the provider's shared native credential namespace.
 pub(crate) async fn auth_mutation(
     store: &Store,
     stop: &Stop,
