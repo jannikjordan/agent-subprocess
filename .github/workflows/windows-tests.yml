@@ -49,6 +49,8 @@ jobs:
         run: |
           cargo test --locked -p agent-subprocess-core --lib trust::native::claude::replace::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p agent-subprocess-core --lib trust::native::claude::replace::dacl::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p agent-subprocess-core --lib trust::tests::windows_stage_moved_into_live_store_survives_fence_refusal
       # The SDK and example tests start the debug core, as a deployment's
       # override would, and the fakes; the manifest is the core's identity.

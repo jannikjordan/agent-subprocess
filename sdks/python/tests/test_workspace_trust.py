@@ -901,6 +901,8 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         with self.assertRaises(WorkspaceTrustError) as failed:
             await client.inspect_workspace_trust("codex", workspace, maintenance_window=True)
         self.assertEqual(failed.exception.result.reason, "workspace_trust_path")
+        self.assertIn("profile path", failed.exception.result.message)
+        self.assertIn(str(store.parent), failed.exception.result.message)
         self.assertFalse((actual / ".agent-subprocess-config.toml.lock").exists())
 
     @needs_debug_core

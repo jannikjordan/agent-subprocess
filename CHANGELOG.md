@@ -27,6 +27,11 @@
 
 ### Fixed
 
+- Name the provider profile in trust path refusals, drop group permissions
+  when a Unix trust lock cannot take the profile's group, and accept a
+  Windows Claude trust store replacement with an inherited DACL that
+  grants no additional access. Closes #228.
+
 - Implement guarded Claude workspace trust replacement on Windows with
   ACL-aware staging and replacement verification. Windows activation awaits
   live qualification.

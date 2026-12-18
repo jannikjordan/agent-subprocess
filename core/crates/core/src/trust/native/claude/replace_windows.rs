@@ -32,6 +32,9 @@ use windows_sys::Win32::{
     },
 };
 
+#[path = "windows_dacl.rs"]
+mod dacl;
+
 const ACCESS: Problem = Problem(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
@@ -165,15 +168,7 @@ fn qualify_file(path: &Path, file: &File) -> Result<()> {
     if meta.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0 {
         return Err(ENCRYPTED);
     }
-    let label = Descriptor::read(file, LABEL_SECURITY_INFORMATION)?;
-    let (mut present, mut acl, mut defaulted) = (0, null_mut(), 0);
-    // SAFETY: the ACL, if present, belongs to the live descriptor.
-    if unsafe { GetSecurityDescriptorSacl(label.0, &mut present, &mut acl, &mut defaulted) } == 0 {
-        return Err(ACCESS);
-    }
-    if present != 0 && !acl.is_null() && unsafe { (*acl).AceCount } != 0 {
-        return Err(LABEL);
-    }
+    require_unlabeled(file)?;
 
     let path = platform::wide_path(path);
     let mut stream = WIN32_FIND_STREAM_DATA::default();
@@ -207,6 +202,19 @@ fn qualify_file(path: &Path, file: &File) -> Result<()> {
     } else {
         Err(ACCESS)
     }
+}
+
+fn require_unlabeled(file: &File) -> Result<()> {
+    let label = Descriptor::read(file, LABEL_SECURITY_INFORMATION)?;
+    let (mut present, mut acl, mut defaulted) = (0, null_mut(), 0);
+    // SAFETY: the ACL, if present, belongs to the live descriptor.
+    if unsafe { GetSecurityDescriptorSacl(label.0, &mut present, &mut acl, &mut defaulted) } == 0 {
+        return Err(ACCESS);
+    }
+    if present != 0 && !acl.is_null() && unsafe { (*acl).AceCount } != 0 {
+        return Err(LABEL);
+    }
+    Ok(())
 }
 
 impl Drop for Descriptor {
@@ -381,27 +389,46 @@ fn replace(
     }
     drop(probe);
 
-    let original_access = access(&source, SECURITY)?;
-    let original_dacl = access(&source, DACL_SECURITY_INFORMATION)?;
+    let original_descriptor = Descriptor::read(&source, SECURITY)?;
+    let original_access = original_descriptor.access(SECURITY)?;
+    let original_dacl = original_descriptor.access(DACL_SECURITY_INFORMATION)?;
     let mut staged = create(&paths.store, None)?;
-    if access(&staged.file, DACL_SECURITY_INFORMATION)? != original_dacl {
-        // Remove the empty inherited file before attempting a file with the original DACL.
-        staged.remove()?;
-        drop(staged);
-        let sddl = String::from_utf16(original_dacl.strip_suffix(&[0]).unwrap_or(&original_dacl))
-            .map_err(|_| DACL_MISMATCH)?;
-        let descriptor = platform::SecurityDescriptor::new(&sddl).map_err(|_| DACL_MISMATCH)?;
-        staged = create(&paths.store, Some(&descriptor)).map_err(|_| DACL_MISMATCH)?;
-        if !access(&staged.file, DACL_SECURITY_INFORMATION).is_ok_and(|dacl| dacl == original_dacl)
-            || open(&staged.path).is_err()
+    let stage_security = |stage: &Staged, inherited: bool| {
+        let candidate = Descriptor::read(&stage.file, SECURITY)?;
+        let security = candidate.access(SECURITY)?;
+        let exact = security == original_access;
+        if !(exact || inherited && dacl::no_broader(&original_descriptor, &candidate))
+            || require_unlabeled(&stage.file).is_err()
+            || open(&stage.path).is_err()
         {
+            return Err(DACL_MISMATCH);
+        }
+        Ok(security)
+    };
+    let staged_access = match stage_security(&staged, true) {
+        Ok(security) => security,
+        Err(_) => {
+            // Dispose of the empty inherited file before trying the original DACL.
             staged
                 .remove()
                 .map_err(|cleanup| with_cleanup(DACL_MISMATCH, cleanup))?;
-            return Err(DACL_MISMATCH);
+            drop(staged);
+            let sddl =
+                String::from_utf16(original_dacl.strip_suffix(&[0]).unwrap_or(&original_dacl))
+                    .map_err(|_| DACL_MISMATCH)?;
+            let descriptor = platform::SecurityDescriptor::new(&sddl).map_err(|_| DACL_MISMATCH)?;
+            staged = create(&paths.store, Some(&descriptor)).map_err(|_| DACL_MISMATCH)?;
+            match stage_security(&staged, false) {
+                Ok(security) => security,
+                Err(problem) => {
+                    staged
+                        .remove()
+                        .map_err(|cleanup| with_cleanup(problem, cleanup))?;
+                    return Err(DACL_MISMATCH);
+                }
+            }
         }
-    }
-    let staged_access = access(&staged.file, SECURITY)?;
+    };
     let outcome = (|| {
         write(&mut staged.file).map_err(|_| VERIFY)?;
         let staged_id = identity(&staged.file).map_err(|_| VERIFY)?;
@@ -409,6 +436,7 @@ fn replace(
         let to = platform::wide_path(&paths.store);
         begin(&mut || {
             qualify_file(&paths.store, &source)?;
+            require_unlabeled(&staged.file).map_err(|_| DRIFT)?;
             if access(&source, SECURITY)? != original_access
                 || access(&staged.file, SECURITY)? != staged_access
             {
@@ -566,8 +594,8 @@ mod tests {
         assert!(!moved.exists());
     }
 
-    fn protected_store(paths: &Paths) {
-        let acl = platform::SecurityDescriptor::new("D:P(A;;FA;;;OW)(A;;FR;;;SY)").unwrap();
+    fn protected_store(paths: &Paths, sddl: &str) {
+        let acl = platform::SecurityDescriptor::new(sddl).unwrap();
         let path = platform::wide_path(&paths.store);
         fs::remove_file(&paths.store).unwrap();
         // SAFETY: the live descriptor and pathname remain valid through CreateFileW.
@@ -592,7 +620,7 @@ mod tests {
     #[test]
     fn windows_replacement_preserves_explicit_protected_dacl() {
         let (_dir, paths) = fixture();
-        protected_store(&paths);
+        protected_store(&paths, "D:P(A;;FA;;;OW)(A;;FR;;;SY)");
         let before = access(&open(&paths.store).unwrap(), SECURITY).unwrap();
         commit(&paths, UPDATED, |check| check()).unwrap();
         assert_store(&paths, UPDATED);
@@ -603,7 +631,7 @@ mod tests {
     #[test]
     fn windows_unreproducible_protected_dacl_refuses_before_writing() {
         let (_dir, paths) = fixture();
-        protected_store(&paths);
+        protected_store(&paths, "D:P(A;;FA;;;OW)(A;;FR;;;SY)");
         let before = paths.read_store().unwrap();
         let original_access = store_access(&paths).unwrap();
         let copy_attempted = std::cell::Cell::new(false);
@@ -624,6 +652,29 @@ mod tests {
         assert!(paths.read_store().unwrap() == before);
         assert_eq!(store_access(&paths).unwrap(), original_access);
         assert_store(&paths, ORIGINAL);
+    }
+
+    #[test]
+    fn windows_replacement_accepts_narrower_inherited_dacl() {
+        let (_dir, paths) = fixture();
+        let inherited = store_access(&paths).unwrap();
+        protected_store(
+            &paths,
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;FR;;;AN)",
+        );
+        assert_ne!(store_access(&paths).unwrap(), inherited);
+        replace(
+            &paths,
+            |check| check(),
+            |store, descriptor| {
+                assert!(descriptor.is_none(), "the inherited DACL should qualify");
+                Staged::new(store, None)
+            },
+            |file| file.write_all(UPDATED),
+        )
+        .unwrap();
+        assert_eq!(store_access(&paths).unwrap(), inherited);
+        assert_store(&paths, UPDATED);
     }
 
     #[test]

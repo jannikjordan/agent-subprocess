@@ -99,16 +99,18 @@ impl Namespace {
         set_group: impl FnOnce(&File, u32) -> io::Result<()>,
     ) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let mode = profile_mode & 0o666;
+        let mut mode = profile_mode & 0o666;
         if (mode >> 3) & 0o6 != mode & 0o6
             && file.metadata()?.gid() != profile_group
             && let Err(error) = set_group(file, profile_group)
-            && error.kind() != io::ErrorKind::PermissionDenied
         {
-            return Err(error);
+            if error.kind() != io::ErrorKind::PermissionDenied {
+                return Err(error);
+            }
+            // A named ACL may allow creation without allowing chgrp.
+            // The profile's group bits must never authorize the creator's group.
+            mode &= !0o060;
         }
-        // A named ACL can allow creation without granting chgrp. Apply the
-        // profile mode even then, so the creator does not strand a 0600 lock.
         file.set_permissions(fs::Permissions::from_mode(mode))
     }
 
@@ -214,7 +216,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn denied_group_change_still_publishes_profile_lock_mode() {
+    fn denied_group_change_drops_permissions_for_the_unrelated_group() {
         let directory = platform::TemporaryDirectory::new().unwrap();
         let security = Namespace::new().unwrap();
         let path = directory.path().join("trust.lock");
@@ -238,7 +240,7 @@ mod tests {
             .unwrap()
             .metadata()
             .unwrap();
-        assert_eq!(reopened.mode() & 0o777, 0o660);
+        assert_eq!(reopened.mode() & 0o777, 0o600);
         assert_eq!(reopened.gid(), created_group);
     }
 

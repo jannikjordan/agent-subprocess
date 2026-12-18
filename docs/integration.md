@@ -380,6 +380,10 @@ Workspace trust maintenance inherits the CLI's filesystem permission
 model. Profile ownership, modes and ACLs are the user's responsibility.
 The process account needs OS access to read the store and acquire the
 sidecar lock, and the CLI or adapter needs OS access to apply changes.
+On Unix, if the creator cannot set a new lock's group to the profile's
+group, the lock drops its group permissions. Before sharing the profile
+across accounts, have an administrator set the lock's group and permissions
+while trust operations are stopped.
 Include every principal or process that can write or replace the profile
 or its files in the maintenance window. Use a profile you can keep stable
 for the whole operation. On Unix, Claude's atomic replacement copies the
@@ -388,18 +392,23 @@ replacement keeps the owner and group assigned at creation. Preview refuses
 a macOS store with BSD file flags. On Linux, preview compares the store's
 SELinux label with an empty staging file's label and removes the probe.
 Apply checks the actual replacement's label before writing trust data.
-On Windows, the staging file keeps the owner Windows assigns at creation.
-Apply requires the staging file to match the store's DACL before it writes
-trust data. The adapter flushes the file, checks the destination again, and
-uses a same-directory write-through rename. The host must exclude other writers
-through the rename and readback. Preview refuses encrypted stores and stores with alternate data
-streams or explicit integrity labels. Apply also refuses read-only stores and
-files held open in a way that blocks replacement. Windows activation requires
-live qualification.
+On Windows, the staging file must have the same owner as the store. Apply
+accepts the inherited DACL if it can prove that it grants no additional
+rights, accounting for deny entries and their order. Otherwise, apply
+requires an exact DACL match before writing trust data.
+[Windows access checks](https://learn.microsoft.com/en-us/windows/win32/secauthz/how-dacls-control-access-to-an-object)
+
+The adapter flushes the file, checks the destination again, and uses a
+same-directory write-through rename. The host must exclude other writers
+through the rename and readback. Preview refuses encrypted stores and
+stores with alternate data streams or explicit integrity labels. Apply also
+refuses read-only stores and files held open in a way that blocks
+replacement. Windows activation requires live qualification.
 
 Pass an existing, canonical, absolute path to the exact folder the
 provider will trust. The operation refuses the home and filesystem roots,
 aliases, ambiguous keys, redirected subfolders and linked checkouts. A
+profile alias refusal identifies the selected profile path. A
 scope error can provide an effective root for display and a new request.
 A main checkout with any registered linked checkout cannot receive a
 grant. Trust can cover descendants. A linked checkout created after a

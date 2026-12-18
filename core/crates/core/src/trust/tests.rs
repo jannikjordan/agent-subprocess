@@ -444,7 +444,11 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         #[cfg(windows)]
         fake_cli::executable::link_directory(&alias, &aliased.profile);
         aliased.profile = alias.clone();
-        reason(aliased.framed(&request).await, UNSAFE.1);
+        let refusal = aliased.framed(&request).await;
+        let message = refusal["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&format!("{alias:?}")), "{refusal}");
+        assert!(message.contains("profile path"), "{refusal}");
+        reason(refusal, UNSAFE.1);
         #[cfg(windows)]
         fs::remove_dir(&alias).unwrap();
         fs::remove_dir_all(registry).unwrap();

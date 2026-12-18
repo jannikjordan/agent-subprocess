@@ -104,7 +104,20 @@ impl Paths {
         filename: &str,
     ) -> Result<Self> {
         let workspace_id = canonical_directory(workspace)?;
-        let parent = canonical_directory(&profile)?;
+        let parent = canonical_directory(&profile).map_err(|problem| {
+            if problem.1 == UNSAFE.1 {
+                Problem(
+                    UNSAFE.0,
+                    UNSAFE.1,
+                    Cow::Owned(format!(
+                        "The provider profile path {profile:?} must be canonical and absolute."
+                    )),
+                    None,
+                )
+            } else {
+                problem
+            }
+        })?;
         if workspace_id == dir_id(home)?
             || profile
                 .ancestors()
