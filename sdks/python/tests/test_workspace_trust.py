@@ -525,14 +525,17 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
     @unittest.skipUnless(sys.platform == "win32", "Windows alternate streams")
     async def test_claude_preview_refuses_alternate_data_stream(self):
         client, workspace, store, _ = self.native("claude")
-        original = store.read_bytes()
+        original = b"{}"
+        store.write_bytes(original)
         stream = Path(f"{store}:Zone.Identifier")
         stream.write_bytes(b"fixture")
+        self.assertEqual(store.read_bytes(), original)
         with self.assertRaises(WorkspaceTrustError) as failed:
             await client.grant_workspace_trust("claude", workspace, dry_run=True, maintenance_window=True)
-        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
-        self.assertIn("alternate data streams", failed.exception.result.message)
-        self.assertEqual(failed.exception.result.mutation_state, "not_started")
+        result = failed.exception.result
+        self.assertEqual(result.reason, "workspace_trust_unqualified", result.message)
+        self.assertIn("alternate data streams", result.message)
+        self.assertEqual(result.mutation_state, "not_started", result.message)
         self.assertEqual(store.read_bytes(), original)
         self.assertEqual(stream.read_bytes(), b"fixture")
 
@@ -540,16 +543,22 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
     @unittest.skipUnless(sys.platform == "win32", "Windows read-only store")
     async def test_claude_readonly_store_refuses_apply_before_mutation(self):
         client, workspace, store, _ = self.native("claude")
-        original = store.read_bytes()
+        original = b"{}"
+        store.write_bytes(original)
         options = {"maintenance_window": True}
-        preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+        try:
+            preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+        except WorkspaceTrustError as error:
+            self.fail(f"Preview failed ({error.result.reason}): {error.result.message}")
         store.chmod(0o444)
         try:
             with self.assertRaises(WorkspaceTrustError) as failed:
                 await client.grant_workspace_trust("claude", workspace, consent=True,
                                                    preview_token=preview.report.preview_token, **options)
-            self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
-            self.assertEqual(failed.exception.result.mutation_state, "not_started")
+            result = failed.exception.result
+            self.assertEqual(result.reason, "workspace_trust_unqualified", result.message)
+            self.assertIn("read-only", result.message)
+            self.assertEqual(result.mutation_state, "not_started", result.message)
             self.assertEqual(store.read_bytes(), original)
             self.assertEqual(list(store.parent.glob("*.tmp")), [])
         finally:
