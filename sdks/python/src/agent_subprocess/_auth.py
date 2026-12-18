@@ -170,6 +170,11 @@ class AuthOperation:
     def budget(self) -> float:
         return self.deadline_seconds
 
+    @property
+    def needs_caller_terminal(self) -> bool:
+        """Whether the auth route uses the caller's terminal."""
+        return self.provider == "claude" and self.method == "terminal"
+
     def frame(self, seconds: float) -> bytes:
         frame = {"type": "auth", **self.identity(), "deadline_seconds": seconds}
         if self.executable is not None:

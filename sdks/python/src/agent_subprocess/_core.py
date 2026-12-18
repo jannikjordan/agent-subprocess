@@ -548,7 +548,8 @@ def _windows_has_console() -> bool:
     """Check attachment to the caller's Windows console."""
     import ctypes
 
-    return ctypes.windll.kernel32.GetConsoleCP() != 0
+    pid = ctypes.c_uint32()
+    return ctypes.windll.kernel32.GetConsoleProcessList(ctypes.byref(pid), 1) != 0
 
 
 def _spawn_core(core: Path, *, inherit_terminal: bool = False) -> tuple[subprocess.Popen, tuple]:
@@ -857,17 +858,15 @@ class _CoreProcess:
         # allows a late attachment, unless the loop gives up the claim.
         if not self._may_start():
             return None
-        terminal_sign_in = (
-            isinstance(operation, AuthOperation) and operation.provider == "claude" and operation.method == "terminal"
-        )
-        if os.name == "nt" and terminal_sign_in and not _windows_has_console():
+        needs_terminal = isinstance(operation, AuthOperation) and operation.needs_caller_terminal
+        if os.name == "nt" and needs_terminal and not _windows_has_console():
             return self._failure(
-                RunError("unsupported_setting", "Claude terminal sign-in needs an existing Windows console."),
+                RunError("unsupported_setting", "Terminal sign-in needs an existing Windows console."),
                 rejected=True,
             )
         try:
             inherit_terminal = (
-                terminal_sign_in or isinstance(operation, InventoryOperation) and operation.operation == "auth"
+                needs_terminal or isinstance(operation, InventoryOperation) and operation.operation == "auth"
             )
             options = {"inherit_terminal": True} if inherit_terminal else {}
             popen, self._pipes = _spawn_core(core, **options)
