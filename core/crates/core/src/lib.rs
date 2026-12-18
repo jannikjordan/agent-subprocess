@@ -49,6 +49,7 @@ mod run_test_hooks;
 mod schema_subset;
 mod session;
 mod time;
+mod trust;
 mod user_cli;
 
 use process::{Stop, StopHandle, StopReason, stop_channel};
@@ -176,6 +177,9 @@ async fn dispatch(
             // The run still owns resources the provider may be reading.
             process::settle_orphans().await;
             writer.finish_run(outcome.finish(&stop));
+        }
+        Inbound::WorkspaceTrust(id, request) => {
+            writer.finish_trust(trust::run(id, request, &stop, start).await)
         }
         Inbound::Inventory(request) => {
             let entries = operation::inventory(request, &stop, start).await;

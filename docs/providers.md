@@ -14,18 +14,17 @@ for chat.
 ## Feature support
 
 `S` = supported on a live-verified route. `R` = refused with
-`RunSettingError` at run entry. `N` = not live-verified in the evidence
-recorded here, even if the implementation supports it. A cell applies only
-to the limits below and the versions recorded in the linked details.
+`RunSettingError` at run entry. See the footnotes for coverage and limits.
 
 | Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
 | --- | --- | --- | --- | --- | --- | --- |
 | [Discovery, compatibility and sign-in checks](#compatibility-checks) [1] | S | S | N | N | N | N |
 | [One-shot runs with live events](#provider-compatibility) [2] | S | S | S | S | S | S |
-| [Persistent interactive chat](#interactive-compatibility) | S | S | N | N | N | N |
+| [Restricted `workspace_read` runs](#compatibility-checks) [2] | S | S | R | R | R | R |
+| [Persistent interactive chat](#interactive-compatibility) | S | S | S | S | S | S |
 | [Run resume by session ID](#codex) [3] | S | S | S | N | S | N |
-| [Interactive resume by session ID](#interactive-compatibility) | S | S | N | N | N | N |
-| [Ephemeral interactive chat](#interactive-compatibility) [4] | S | S | N | N | N | N |
+| [Interactive resume by session ID](#interactive-compatibility) | S | S | S | S | S | S |
+| [Ephemeral interactive chat](#interactive-compatibility) [4] | S | S | S | S | S | S |
 | [Clean run answer deltas (`answer_deltas=True`)](#answer-deltas) [5] | S | R | S | R | S | R |
 | [Configured ephemeral run and manual approvals](configured-runs.md) [9] | S | S | S | S | S | S |
 | [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
@@ -33,16 +32,19 @@ to the limits below and the versions recorded in the linked details.
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Structured output](#structured-output) [6] | S | S | S | S | S | S |
 | [Task reports](#task-reports) [6] | R | S | R | S | R | S |
-| [SDK to CLI TUI and back](#interactive-compatibility) [7] | S | S | N | N | N | N |
-| [Interactive `ask`, `accept_edits`, `plan`](#interactive-compatibility) | S | S | N | N | N | N |
-| [Interactive `auto_review`](#interactive-compatibility) [8] | S | S | N | N | N | N |
-| [Interactive `full_access`](#interactive-compatibility) [8] | S | S | N | N | N | N |
+| [SDK to native CLI and back](#interactive-compatibility) [7] | S | S | S | S | S | S |
+| [Interactive `ask`, `accept_edits`, `plan`](#interactive-compatibility) | S | S | S | S | S | S |
+| [Interactive `auto_review`](#interactive-compatibility) [8] | S | S | S | S | S | S |
+| [Interactive `full_access`](#interactive-compatibility) [8] | S | S | S | S | S | S |
+
+`N` means "not live-verified, not unsupported".
 
 1. Discovery paths exist on all three platforms. These docs record live
    discovery and account checks on macOS; Linux and Windows inference
    receipts do not separately establish every discovery path or inventory check.
-2. Restricted `prompt_only` runs. `workspace_read` is available only on
-   macOS. Events may be complete answer snapshots, without text deltas.
+2. The one-shot row covers restricted `prompt_only` runs. Both providers
+   refuse `workspace_read` on Linux and Windows with `unsupported_setting`
+   ("Workspace reads require macOS."). Events may be complete answer snapshots.
    Linux live evidence is x64; Windows live evidence is Windows 11. See
    [schemas](#structured-output), [reports](#task-reports) and
    [deltas](#answer-deltas) for those workflow checks.
@@ -59,11 +61,17 @@ to the limits below and the versions recorded in the linked details.
    do not work and are refused everywhere
    ([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
    Check mode eligibility with [feature_status](#static-run-feature-checks).
-7. [Handoff evidence](verification.md#interactive-release-evidence): Claude
-   passed both directions on 2.1.348 with a workspace already trusted in
-   the TUI. Codex passed on 0.175.0; the 0.177.0 TUI rerun was inconclusive.
+7. On macOS, Claude TUI handoff passed with a pre-trusted workspace.
+   The Codex `0.177.0` TUI rerun was inconclusive. Handoff via
+   `codex exec resume` passed. Claude used the TUI on Linux, accepting
+   the trust prompt before continuing.
+   Windows Claude used print-mode resume (`claude -p --resume`), not the
+   TUI. Linux and Windows Codex used `codex exec resume`, not the TUI.
+   The Linux and Windows checks provide no untrusted-workspace evidence.
    Close one writer before opening the other, using the same account,
    workspace and native store.
+   [Linux and Windows evidence](verification.md#interactive-rows-on-linux-and-windows-2026-12-18)
+   and [macOS evidence](verification.md#interactive-release-evidence)
 8. The library adds no isolation. Claude maps these modes to `auto` and
    `bypassPermissions`. Codex `auto_review` uses its `workspace-write`
    sandbox; `full_access` disables its sandbox.
@@ -115,8 +123,8 @@ Claude Code ignores unknown `--settings` keys. Administrator-managed
 configuration, including its hooks, is trusted and is the administrator's
 responsibility.
 
-`workspace_read` is available
-on macOS. The `prompt_only` process runner also targets Windows and Linux.
+The library refuses `workspace_read` on Windows and Linux before inference
+("Workspace reads require macOS."). The `prompt_only` runner supports both.
 Use `Prompt.from_file(...)` on either OS to send the contents of a trusted
 task file. Live inference checks cover the
 [verified routes](#structured-output) on macOS, Linux x64 and Windows 11.
@@ -193,7 +201,9 @@ Separate fixture runs check OS-specific startup, pipes and process cleanup.
   carries the outcome. Inspect it alongside the process exit status.
 - In `prompt_only` and `workspace_read`, Claude starts in safe and
   restricted modes with MCP and approval prompts disabled. The adapter
-  checks the capability report at session startup.
+  checks the capability report at session startup. With Claude Code 2.1.351
+  (2026-12-18), `--restricted` also skipped `CLAUDE.md`. When a clean run
+  needs instructions from a trusted file, include them in the request prompt.
   `prompt_only` exposes no built-in tools. `workspace_read`
   selects `Read`, `Glob` and `Grep` within the working directory. The live
   fixture read returned only the approved workspace marker and a fixture
@@ -228,9 +238,9 @@ Separate fixture runs check OS-specific startup, pipes and process cleanup.
 
 Compatible Claude Code and Codex installations advertise `interactive`.
 Version 0.5.0 supports `ask`, `accept_edits` and `plan`. Version 0.5.1 adds
-`auto_review` and `full_access` for both providers. Live checks ran on macOS.
-Linux and Windows have fake CLI coverage. Live checks on those platforms
-are planned.
+`auto_review` and `full_access` for both providers. Live checks cover macOS,
+Linux x64 and Windows 11. The table below records macOS checks.
+[Linux and Windows results](verification.md#interactive-rows-on-linux-and-windows-2026-12-18)
 
 | Provider | Tested CLI version | Live coverage |
 | --- | --- | --- |

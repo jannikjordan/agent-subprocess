@@ -1,0 +1,26 @@
+{
+  "workspace": "work & [literal]",
+  "store_before": "absent\nkeep",
+  "store_after": "trusted\nkeep",
+  "cancel": {"type": "cancel"},
+  "preview": {
+    "outcome": "success",
+    "mutation_state": "verified_unchanged",
+    "helper_state": "stopped",
+    "disposition": "previewed"
+  },
+  "cancelled": {
+    "outcome": "error",
+    "mutation_state": "verified_changed",
+    "helper_state": "stopped",
+    "error": {"code": "cancelled", "reason": "workspace_trust_cancelled", "message": "Workspace trust operation cancelled."}
+  },
+  "refused": {
+    "outcome": "error",
+    "mutation_state": "not_started",
+    "helper_state": "stopped",
+    "error": {"code": "invalid_request", "reason": "workspace_trust_preview", "message": "A current preview token for this change is required."}
+  },
+  "invalid_request": {"action": "inspect", "dry_run": true},
+  "invalid_success": {"mutation_state": "unknown"}
+}

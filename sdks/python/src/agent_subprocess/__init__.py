@@ -49,7 +49,12 @@ from ._session_events import (
     UsageUpdate,
 )
 
+from ._trust import WorkspaceTrustError, WorkspaceTrustReport, WorkspaceTrustResult
+
 __all__ = [
+    "WorkspaceTrustError",
+    "WorkspaceTrustReport",
+    "WorkspaceTrustResult",
     "AuthStatus",
     "Client",
     "EventKind",

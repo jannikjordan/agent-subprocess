@@ -281,9 +281,10 @@ working `flock`, with no cross-host guarantee.
 [Claim validation and recovery](protocol.md#session-writer-claims)
 
 Use the native resume command with the ID to hand off a persistent session.
-Close the current writer before opening the other app. For Claude, the
-workspace must already be trusted in the terminal UI.
-[Verified handoff configurations](verification.md#interactive-release-evidence)
+Close the current writer before opening the other app. A Claude TUI handoff
+requires accepting workspace trust before continuing the conversation.
+[macOS checks](verification.md#interactive-release-evidence)
+and [Linux and Windows checks](verification.md#interactive-rows-on-linux-and-windows-2026-12-18)
 [Titles and handoff contract](session-contract.md#closing-titles-and-resume)
 
 ## Run from an existing job queue

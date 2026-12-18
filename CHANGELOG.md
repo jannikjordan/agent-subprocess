@@ -10,6 +10,12 @@
 - Configured Codex uses the startup deadline to verify App Server's
   experimental API. A stalled probe reports a timeout. [Issue #199](https://github.com/jannikjordan/agent-subprocess/issues/199)
 
+### Documentation
+
+- Record verified Linux and Windows interactive routes and native CLI
+  handoff limits. Clarify `workspace_read` refusals, GitHub release
+  installation, and inherited settings for configured runs and chat.
+
 ## 0.8.0
 
 Released 2026-12-17.

@@ -17,9 +17,9 @@ from typing import Literal
 
 from . import _protocol_tables
 from ._run_rules import preflight
-from ._core import CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
+from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
-    EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, RunSettingError,
+    EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult,
     SessionRequest, TaskReport,
 )
 from ._session_api import AssistantSession, _ReceiptDispatcher, offer_session_event
@@ -27,6 +27,7 @@ from ._session_events import CommandResult, SessionError, SessionFailure, Sessio
 from ._session_wire import encode_command
 from ._session_queue import CreditedSessionQueue
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
+from ._trust import TrustOperation, WorkspaceTrustError, WorkspaceTrustResult
 from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
@@ -301,6 +302,65 @@ class Client:
             raise
         codex, claude = finished.result  # type: ignore[misc]
         return codex, claude
+
+    async def inspect_workspace_trust(
+        self, provider: Provider, folder: str | Path, *, maintenance_window: bool,
+        deadline_seconds: float = 15,
+    ) -> WorkspaceTrustResult:
+        """Read native workspace trust under a host-enforced maintenance window."""
+        return await self._workspace_trust(provider, folder, "inspect", maintenance_window, deadline_seconds)
+
+    async def grant_workspace_trust(
+        self, provider: Provider, folder: str | Path, *, maintenance_window: bool,
+        dry_run: bool = False, consent: bool = False, preview_token: str | None = None,
+        deadline_seconds: float = 15,
+    ) -> WorkspaceTrustResult:
+        """Preview or apply a grant of native workspace trust."""
+        return await self._workspace_trust(provider, folder, "grant", maintenance_window,
+                                           deadline_seconds, dry_run, consent, preview_token)
+
+    async def revoke_workspace_trust(
+        self, provider: Provider, folder: str | Path, *, maintenance_window: bool,
+        dry_run: bool = False, consent: bool = False, preview_token: str | None = None,
+        deadline_seconds: float = 15,
+    ) -> WorkspaceTrustResult:
+        """Preview or apply removal of the exact native workspace trust grant."""
+        return await self._workspace_trust(provider, folder, "revoke", maintenance_window,
+                                           deadline_seconds, dry_run, consent, preview_token)
+
+    async def _workspace_trust(
+        self, provider, folder, action, maintenance_window, deadline, dry_run=False,
+        consent=False, preview_token=None,
+    ) -> WorkspaceTrustResult:
+        operation = TrustOperation(provider, folder, action, deadline, maintenance_window,
+                                   dry_run, consent, preview_token, self._executables.get(provider))
+        transport = CoreTransport(self._core, operation, lambda frame: None)
+        cancel_by = None
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                result = (await transport.result()).result
+                break
+            except asyncio.CancelledError:
+                if cancel_by is None:
+                    cancel_by = loop.time() + WATCHDOG_SECONDS
+                transport.cancel()
+        assert isinstance(result, WorkspaceTrustResult)
+        if cancel_by is not None:
+            async with asyncio.timeout_at(cancel_by) as timeout:
+                while not timeout.expired():
+                    try:
+                        await transport.closed()
+                        break
+                    except asyncio.CancelledError:
+                        continue
+            # The transport keeps draining after cancellation. A lost frame cannot
+            # prove that the core's provider children have stopped.
+            result = replace(result, outcome="error", code="cancelled",
+                             reason="workspace_trust_cancelled", message="Workspace trust operation cancelled.")
+        if result.outcome == "error":
+            raise WorkspaceTrustError(result)
+        return result
 
     @asynccontextmanager
     async def start(self, request: RunRequest) -> AsyncIterator[Session]:

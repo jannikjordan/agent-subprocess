@@ -88,7 +88,7 @@ pub(crate) fn verified_drive(path: &Path) -> Option<u8> {
     mapped_drive(path, &mut vec![0; 32_768])
 }
 
-fn verified_volume_root(path: &Path) -> Option<&Path> {
+pub(crate) fn verified_volume_root(path: &Path) -> Option<&Path> {
     let mut buffer = vec![0u16; 32_768];
     let drive = mapped_drive(path, &mut buffer)?;
     let wide_path = platform::wide_path(path);
@@ -188,7 +188,7 @@ impl Namespace {
         Ok(())
     }
 
-    pub(super) fn verify_directory(&self, path: &Path, private: bool) -> io::Result<()> {
+    pub(crate) fn verify_directory(&self, path: &Path, private: bool) -> io::Result<()> {
         let file = OpenOptions::new()
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -197,7 +197,7 @@ impl Namespace {
         self.verify(&file, true, private, default_profile_container(path))
     }
 
-    pub(super) fn open_file(&self, path: &Path) -> io::Result<File> {
+    pub(crate) fn open_file(&self, path: &Path) -> io::Result<File> {
         let descriptor = self.descriptor("")?;
         let path = platform::wide_path(path);
         // SAFETY: the path and descriptor stay alive and a successful handle is ours.
