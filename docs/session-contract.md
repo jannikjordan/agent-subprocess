@@ -238,8 +238,8 @@ servers need in `env_passthrough`, up to 64 distinct names.
 
 Observed on 2026-12-18 with Codex 0.178.0 and Claude Code 2.1.351:
 
-- Codex's `workspace-write` also permits writes to `/tmp` and `$TMPDIR`
-  by default.
+- Codex's `workspace-write` may permit writes to `/tmp`. The SDK excludes
+  the inherited `$TMPDIR` as an implicit writable root.
 - Claude's `acceptEdits` can auto-allow file commands such as `rm`, `mv`,
   `mkdir` and `touch` inside the working directory.
 - Claude permission rules match the literal command. For example,

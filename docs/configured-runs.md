@@ -25,15 +25,17 @@ providers are refused. Provider rate limits remain classified failures; native
 retries are bounded by cancellation and the run deadline.
 
 The following observations were made on 2026-12-18 with Codex 0.178.0 and
-Claude Code 2.1.351. These settings also affect interactive `user_cli` sessions.
+Claude Code 2.1.351.
 
 - Codex user configuration can act outside the shell sandbox through
   execpolicy rules, MCP servers such as a JavaScript REPL, and app
   connectors. `-c mcp_servers={}` merges with the user's MCP configuration,
   leaving their servers enabled.
-- Claude user allow rules can widen the tool list passed via `--allowedTools`
-  under `dontAsk`. Review the inherited rules before relying on a host
-  approval policy.
+- In a standalone Claude CLI invocation, user allow rules widened the tool
+  list passed via `--allowedTools` under `dontAsk`. SDK configured runs and
+  interactive `ask` launch Claude in host `manual` mode. Both routes use
+  `user_cli` and inherit user allow rules. Review those rules before relying
+  on a host approval policy.
 
 Ordinary snapshots and explicit native answer deltas have independent
 qualification. Set `answer_deltas=True` only when the configured delta cell for

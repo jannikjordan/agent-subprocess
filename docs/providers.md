@@ -61,7 +61,10 @@ for chat.
    do not work and are refused everywhere
    ([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
    Check mode eligibility with [feature_status](#static-run-feature-checks).
-7. Claude used the TUI on Linux, accepting the trust prompt before continuing.
+7. On macOS, Claude TUI handoff passed with a pre-trusted workspace.
+   The Codex `0.177.0` TUI rerun was inconclusive. Handoff via
+   `codex exec resume` passed. Claude used the TUI on Linux, accepting
+   the trust prompt before continuing.
    Windows Claude used print-mode resume (`claude -p --resume`), not the
    TUI. Linux and Windows Codex used `codex exec resume`, not the TUI.
    The Linux and Windows checks provide no untrusted-workspace evidence.

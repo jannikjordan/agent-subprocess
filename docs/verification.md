@@ -190,7 +190,7 @@ from revision `1db7acc`. Codex used a process-local workspace trust entry.
 | Persistent chat, two turns with recall | Pass | Pass | Pass | Pass |
 | Interactive resume with the same native ID and recall | Pass | Pass | Pass | Pass |
 | Ephemeral chat | Pass | Pass | Pass | Pass |
-| `ask`, allowed write succeeds and denied write leaves no file | Pass | Pass on retry | Pass | Pass |
+| `ask`, approved write succeeds and deny or cancel leaves no file | Pass | Pass on retry | Pass | Pass |
 | `accept_edits`, write with zero host approvals | Pass | Pass | Pass | Pass |
 | `plan`, mode attested and no target file written | Pass | Pass | Pass | Pass |
 | `auto_review`, write with zero host approvals | Pass | Pass | Pass | Pass |
@@ -198,7 +198,8 @@ from revision `1db7acc`. Codex used a process-local workspace trust entry.
 | Switch from `ask` to `accept_edits` in a persistent chat | Pass | Pass | Pass | Pass |
 | SDK to native CLI and back with the same native ID | Pass (TUI) | Pass (`exec resume`) | Pass (print-mode resume) | Pass with note (`exec resume`) |
 
-- Linux Codex `ask` produced no approval card on the first attempt. The
+- Both Codex `ask` checks used cancel and both Claude checks used deny.
+  Linux Codex `ask` produced no approval card on the first attempt. The
   sandbox denied the write. Explicitly requesting escalation produced
   command approval cards on retry. Accept wrote the file and cancel
   interrupted the turn without writing it.
