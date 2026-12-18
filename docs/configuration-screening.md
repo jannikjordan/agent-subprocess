@@ -18,9 +18,13 @@ Screen in order, deduplicating canonical paths: user `CLAUDE_CONFIG_DIR/settings
 (or account-home `.claude/settings.json`), project workspace `.claude/settings.json`,
 then local `.claude/settings.local.json` at workspace, Git root and main checkout.
 Relative roots and ambiguous Git/worktree pointers refuse; no Git process starts.
-First refuse federation selector presence without reading contents: account-home
-`.config/anthropic/{active_config,configs/default.json}`, or `Anthropic` under the
-account Roaming AppData known folder on Windows. Fixtures never inspect real home.
+Claude Code resolves `active_config` and `configs/<profile>.json` in its
+Anthropic configuration directory. The scanner leaves those files unopened and
+reports no selector contents. The allowlisted environment preserves
+`ANTHROPIC_CONFIG_DIR`, `ANTHROPIC_PROFILE`, `XDG_CONFIG_HOME` and Windows
+`APPDATA`. Restricted Claude runs use a private Anthropic configuration
+directory, separate from the user's profiles.
+[Profile resolution](https://platform.claude.com/docs/en/manage-claude/wif-reference#profile-configuration-file)
 
 The ordered `REFUSED` registry covers auth/provider helpers, login controls,
 model overrides, telemetry and `processWrapper`. `env` uses the exact allowlist below;
@@ -77,8 +81,11 @@ Codex refuses ordinary `model_provider`, `model_providers` (the whole subtree),
 `openai_base_url`, `chatgpt_base_url`, `model_catalog_json`,
 `cli_auth_credentials_store`, `forced_login_method`, `analytics`,
 `feedback` and `otel`. Presence
-is enough, including false or empty values. Nonempty `profile`/`profiles`, includes
-and alternate loader selectors refuse without following them or enumerating home.
+is enough, including false or empty values. Nonempty legacy `profile`/`profiles`
+entries, includes and alternate loader selectors refuse without following them
+or enumerating home. Current Codex profiles use a separate config file selected
+with `--profile`.
+[Codex configuration reference](https://developers.openai.com/codex/config-reference/)
 String model and effort defaults are accepted; explicit caller selections override
 them and effective selections are checked. Non-string values refuse. Unused model aliases are
 allowed only when the caller explicitly selects a model absent from every alias

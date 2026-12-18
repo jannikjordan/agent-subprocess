@@ -900,6 +900,7 @@ pub struct RunOutcome {
     decoder: Decoder,
     claim: Option<Claim>,
     schema_file: Option<SchemaFile>,
+    claude_profile_directory: Option<platform::TemporaryDirectory>,
     structured_output: Option<Box<RawValue>>,
 }
 
@@ -908,6 +909,7 @@ impl RunOutcome {
     /// An invalid frame received during cleanup still wins.
     pub fn finish(self, stop: &Stop, cleanup: Option<Failure>) -> RunResult {
         drop(self.schema_file);
+        drop(self.claude_profile_directory);
         let release_error = Claim::release(self.claim).err();
         let error = if stop.reason() == Some(StopReason::Invalid) {
             Some(Failure::invalid_frame())
@@ -954,7 +956,29 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     };
     let guarded =
         request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas;
-    let execution = execute(&request, &mut state, stop, deadline);
+    let mut claude_profile_directory = None;
+    let execution = async {
+        if request.provider != Provider::Claude {
+            return execute(&request, &mut state, stop, deadline).await;
+        }
+        check_deadline(deadline)?;
+        // Claude can load Anthropic profiles even with --safe-mode --restricted.
+        // Keep subscription credentials in their usual store and isolate profiles.
+        let profiles =
+            claude_profile_directory.insert(platform::TemporaryDirectory::new_unicode()?);
+        let mut env = restricted_environment();
+        env.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR")
+                && !key.eq_ignore_ascii_case("ANTHROPIC_PROFILE")
+        });
+        env.push((
+            "ANTHROPIC_CONFIG_DIR".into(),
+            profiles.path().as_os_str().into(),
+        ));
+        crate::process::CHILD_ENVIRONMENT
+            .scope(env, execute(&request, &mut state, stop, deadline))
+            .await
+    };
     let outcome = if guarded {
         crate::process::CHECK_RUN_ARGUMENTS
             .scope((), execution)
@@ -973,6 +997,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         decoder: state.decoder,
         claim: state.claim,
         schema_file: state.schema_file,
+        claude_profile_directory,
         structured_output: state.structured_output,
     }
 }

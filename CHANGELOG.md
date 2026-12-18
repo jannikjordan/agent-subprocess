@@ -27,6 +27,10 @@
 
 ### Fixed
 
+- Let Claude Code resolve Anthropic profiles for configured runs without
+  reading selector files in the core. Restricted Claude runs use a private,
+  empty profile directory.
+
 - Codex workspace trust tolerates advisory App Server notifications and
   verifies unrelated settings against the on-disk config. Revoke removes
   trust-only project tables. Codex revoke verifies the loss of inherited

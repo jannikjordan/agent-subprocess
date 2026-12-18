@@ -823,6 +823,12 @@ The init must report the expected model, workspace, manual mode, session ID,
 tool and MCP arrays, and `apiKeySource="none"`. Missing or contradictory startup
 data refuses the run. The same checks apply to later init and mode reports.
 
+The installed CLI resolves Anthropic profiles in configured runs. The core
+leaves the selector files unopened. For restricted runs the core directs
+Claude Code to a private, empty Anthropic profile directory and keeps its
+usual Claude Code subscription store.
+[Claude Code environment variables](https://code.claude.com/docs/en/env-vars)
+
 The file-managed model guard reads `model` from the system
 `managed-settings.json`, then visible `*.json` fragments in
 `managed-settings.d` in alphabetical order. A later model replaces an earlier

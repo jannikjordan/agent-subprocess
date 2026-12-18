@@ -1,4 +1,5 @@
 use super::*;
+use crate::platform::Platform;
 use crate::user_cli::screen::codex::{self, Selection};
 
 fn settings(data: &str) -> Result<()> {
