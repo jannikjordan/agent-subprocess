@@ -21,8 +21,8 @@
 - The Python SDK and core add guarded workspace trust inspection, grant and
   revoke operations with native Codex and Claude adapters, and document
   preview, confirmation and recovery. Trust operations require a
-  host-enforced maintenance window. Provider and OS activation awaits live
-  qualification.
+  host-enforced maintenance window. The core enables workspace trust for
+  Codex on Linux, macOS and Windows, and Claude Code on Linux and macOS.
   [Workspace trust](docs/session-contract.md#workspace-trust-operations)
 
 ### Fixed
