@@ -174,9 +174,12 @@ impl Paths {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or(UNQUALIFIED)?;
-        let file = security
-            .open_workspace_lock(&self.profile.join(format!(".agent-subprocess-{name}.lock")))
-            .map_err(|_| Problem(
+        let name = format!(".agent-subprocess-{name}.lock");
+        #[cfg(unix)]
+        let opened = security.open_workspace_lock(&self.open_parent()?, name.as_ref());
+        #[cfg(windows)]
+        let opened = security.open_workspace_lock(&self.profile.join(name));
+        let file = opened.map_err(|_| Problem(
                 UNQUALIFIED.0,
                 UNQUALIFIED.1,
                 Cow::Borrowed("Could not open the profile's workspace trust lock as a writable, empty regular file with safe group permissions."),
