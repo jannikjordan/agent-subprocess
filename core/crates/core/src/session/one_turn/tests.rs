@@ -1090,6 +1090,32 @@ mod claude_configured {
         }
     }
     #[tokio::test]
+    async fn configured_claude_keeps_complete_answers_above_the_display_limit() {
+        for (size, terminal_text) in [
+            (256 * 1024 + 4, true),
+            (256 * 1024 + 4, false),
+            (crate::operation::MAX_ANSWER_BYTES - 64 * 1024, false),
+        ] {
+            let text = format!("{}tail", "x".repeat(size - 4));
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                steps[4]["send"]["message"]["content"][0]["text"] = json!(text);
+                if terminal_text {
+                    steps[5]["send"]["result"] = json!(text);
+                }
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(
+                result["result"]["status"], "succeeded",
+                "{}",
+                result["result"]["error"]
+            );
+            assert!(result["result"]["text"] == text, "answer was clipped");
+        }
+    }
+
+    #[tokio::test]
     async fn uc_alias_and_realistic_init_metadata_follow_the_configured_path() {
         for (requested, reported, managed, success) in [
             ("haiku", "claude-haiku-5-5", None, true),

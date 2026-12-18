@@ -1357,7 +1357,7 @@ impl<'a> Connection<'a> {
                     self.events,
                     turn.id,
                     "answer_snapshot",
-                    json!({"text":text}),
+                    json!({"text":text, "final":true}),
                 )
                 .await?;
             }

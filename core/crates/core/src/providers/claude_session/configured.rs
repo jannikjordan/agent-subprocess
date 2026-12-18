@@ -228,7 +228,7 @@ pub(super) struct Turn {
     pub terminal: Option<Value>,
     pub failure: Option<Failure>,
     snapshot: Option<String>,
-    final_assistant: bool,
+    final_assistant: Option<String>,
     pub answer_update: Option<String>,
 }
 
@@ -335,17 +335,24 @@ impl Turn {
         {
             return Err(codec::invalid().into());
         }
-        let text = super::events::assistant_text(frame);
-        if text.as_ref().map_or_else(
-            || super::events::provider_truncated(frame),
-            |text| text.truncated,
-        ) {
+        if super::events::provider_truncated(frame) {
             return Err(Failure::protocol("Claude reported a truncated assistant message.").into());
         }
-        self.final_assistant = text.is_some()
-            && frame["message"]["stop_reason"] != "tool_use"
-            && !content.iter().any(|block| block["type"] == "tool_use");
-        if let Some(text) = text {
+        self.final_assistant = None;
+        if let Some(text) = super::events::assistant_text(frame) {
+            if frame["message"]["stop_reason"] != "tool_use"
+                && !content.iter().any(|block| block["type"] == "tool_use")
+            {
+                self.final_assistant = Some(if text.truncated {
+                    content
+                        .iter()
+                        .filter(|block| block["type"] == "text")
+                        .filter_map(|block| block["text"].as_str())
+                        .collect()
+                } else {
+                    text.text.clone()
+                });
+            }
             self.snapshot = Some(text.text);
         }
         Ok(())
@@ -358,8 +365,7 @@ impl Turn {
         let previous = self.snapshot.as_deref().unwrap_or_default();
         let text = match frame.get("result") {
             Some(Value::String(text)) => text,
-            None if self.final_assistant => previous,
-            None => "",
+            None => self.final_assistant.as_deref().unwrap_or_default(),
             Some(_) => return Err(codec::invalid().into()),
         };
         if text != previous {
