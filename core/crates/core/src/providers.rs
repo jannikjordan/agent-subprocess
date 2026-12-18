@@ -1343,7 +1343,12 @@ impl CodexTurnAnswer {
             Some(AssistantItem {
                 phase: match item.get("phase") {
                     None | Some(Value::Null) => None,
-                    Some(phase) => Some(nonempty_text(phase)?),
+                    Some(phase)
+                        if matches!(phase.as_str(), Some("commentary" | "final_answer")) =>
+                    {
+                        phase.as_str()
+                    }
+                    Some(_) => return Err(invalid_record()),
                 },
                 completed_text: if completed {
                     Some(
@@ -1369,16 +1374,43 @@ impl CodexTurnAnswer {
         self.0.observe(scope, observation, terminal)
     }
 
-    /// True while a started assistant item of this turn awaits its completion.
-    pub(crate) fn streaming(&self, id: &str) -> bool {
-        matches!(
-            self.0.items.get(id),
-            Some(CodexItem::Assistant { phase, completion: None })
-                if phase.as_deref() != Some("commentary")
-        )
+    /// Validate a delta and return it if the assistant item can stream to callers.
+    pub(crate) fn delta<'a>(
+        &self,
+        params: &'a Value,
+        terminal: bool,
+    ) -> Result<Option<(&'a str, &'a str)>, Failure> {
+        let id = nonempty_text(&params["itemId"])?;
+        let text = params["delta"].as_str().ok_or_else(invalid_record)?;
+        if terminal {
+            return Err(invalid_record());
+        }
+        match self.0.items.get(id) {
+            Some(CodexItem::Assistant {
+                phase,
+                completion: None,
+            }) => Ok((phase.as_deref() != Some("commentary")).then_some((id, text))),
+            Some(CodexItem::Assistant { .. }) => Ok(None),
+            _ => Err(Failure::protocol(
+                "Codex sent a delta without a matching assistant item.",
+            )),
+        }
     }
 
     pub(crate) fn final_text(&self) -> Result<Option<&str>, Failure> {
+        if self.0.items.values().any(|item| {
+            matches!(
+                item,
+                CodexItem::Assistant {
+                    completion: None,
+                    ..
+                }
+            )
+        }) {
+            return Err(Failure::protocol(
+                "Codex completed the turn with an unfinished assistant item.",
+            ));
+        }
         let mut candidates = self.0.final_candidates();
         match (candidates.next(), candidates.next()) {
             (None, _) => Ok(None),

@@ -9,8 +9,10 @@ feature negotiation. Check the returned provider's
 
 A completed Codex or Claude turn can return `status="succeeded"` with
 `text=""`, for example when it performs a tool action without a final reply.
-The usual completion, exit and cleanup checks still apply. Read the
-`finished` result for the final text when streaming.
+Claude uses the native terminal text when supplied. For streams that omit
+it, only a final assistant message supplies fallback text. Unfinished or
+malformed answers and contradictory completion records fail the run.
+Read the `finished` result for the final text when streaming.
 
 The enabled cells cover ordinary ephemeral configured runs, native answer deltas
 and `auto_deny`; Claude also enables bounded `auto_approve`:

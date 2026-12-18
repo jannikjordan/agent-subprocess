@@ -297,6 +297,7 @@ while data := os.read(read, 65536):
             relay_processes.append(child)
             return child, pipes
         delivered, snapshots, events = [], [], []
+        watchdog = descriptor['deadline_seconds'] + _core.WATCHDOG_SECONDS
         selected = RunRequest(provider, descriptor['cwd'], Prompt.text('Synthetic\n"escaped"'),
                               permissions='user_cli', workspace_trusted=True, answer_deltas=True,
                               model=descriptor['model'], effort=descriptor['effort'],
@@ -307,7 +308,7 @@ while data := os.read(read, 65536):
             os.environ, {_core.CORE_PATH_VARIABLE: sys.executable}
         ):
             async with Client(executables={provider: tuple(executable)}).start(selected) as run:
-                async with asyncio.timeout(15):
+                async with asyncio.timeout(watchdog):
                     async for event in run.events():
                         events.append(event.kind)
                         if event.kind == 'answer_delta':
@@ -327,7 +328,7 @@ while data := os.read(read, 65536):
                         elif event.kind == 'answer_snapshot':
                             snapshots.append(event.text)
                     result = await run.wait()
-                await asyncio.wait_for(run._transport.closed(), 15)
+                await asyncio.wait_for(run._transport.closed(), watchdog)
         self.assertEqual(len(relay_processes), 1)
         self.assertEqual(relay_processes[0].returncode, 0, bytes(relay_stderr))
         self.assertEqual(bytes(relay_stderr), b'')

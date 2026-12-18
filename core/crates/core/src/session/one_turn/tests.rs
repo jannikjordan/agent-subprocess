@@ -1030,10 +1030,7 @@ mod claude_configured {
                 let steps = v["session"]["script"].as_array_mut().unwrap();
                 let mut terminal = steps.pop().unwrap();
                 if let Some(text) = result_text {
-                    // The interim text must not become the final result.
                     terminal["send"]["result"] = json!(text);
-                } else {
-                    steps.pop();
                 }
                 steps.extend([
                     json!({"send":{"type":"assistant","session_id":ID,"message":{
@@ -1054,6 +1051,42 @@ mod claude_configured {
                     .iter()
                     .any(|record| record["completed"] == true)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_claude_validates_and_reconciles_terminal_answers() {
+        for (result, truncated, expected) in [
+            (json!(17), false, None),
+            (json!({"text":"malformed"}), false, None),
+            (json!(""), true, None),
+            (json!("partial"), true, None),
+            (json!("Terminal answer"), false, Some("Terminal answer")),
+        ] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                steps[5]["send"]["result"] = result;
+                if truncated {
+                    steps[4]["send"]["message"]["stop_reason"] = json!("max_tokens");
+                    steps.extend([
+                        json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}),
+                        json!({"expect_eof":true}),
+                    ]);
+                } else if expected.is_some() {
+                    steps.remove(4);
+                }
+            });
+            let (result, _) = case.run(request, fixture).await;
+            if let Some(text) = expected {
+                assert_eq!(result["result"]["status"], "succeeded", "{result}");
+                assert_eq!(result["result"]["text"], text);
+            } else {
+                assert_eq!(
+                    result["result"]["error"]["code"], "protocol_error",
+                    "{result}"
+                );
+            }
         }
     }
     #[tokio::test]

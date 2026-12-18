@@ -809,11 +809,14 @@ impl<'a> Connection<'a> {
         loop {
             if closing {
                 if self.events.close_input(|| {}).await? {
+                    // The child can observe EOF as soon as the writer shuts down.
+                    let until = self
+                        .configured
+                        .then(|| *close_by.get_or_init(|| one_turn_close(self.events)));
                     self.writer.finish().await.map_err(write_failure)?;
-                    if self.configured {
+                    if let Some(until) = until {
                         // The worker already consumed this close, so a late failure is
                         // reported here and the connection still closes normally.
-                        let until = *close_by.get_or_init(|| one_turn_close(self.events));
                         let late = drain(
                             &mut self.reader,
                             Late {
@@ -1158,6 +1161,9 @@ impl<'a> Connection<'a> {
             if turn.ended() {
                 return Ok(());
             }
+            if self.configured && outcome == "completed" {
+                turn.check_success(&params["turn"]["error"])?;
+            }
             turn.outcome = Some(outcome);
             self.events.stop_grants(turn.id);
             if let Some(answer) = turn.answer.as_ref().filter(|_| outcome == "completed") {
@@ -1176,9 +1182,7 @@ impl<'a> Connection<'a> {
             }
         } else if self.configured && method == "error" {
             // A retried error does not end the turn; a final one explains the failure.
-            if turn.matches(&params) && params["willRetry"] == false {
-                turn.failure = turn_failure(&params["error"]).or(turn.failure.take());
-            }
+            turn.observe_error(&params)?;
         } else if !self.drifted() && turn.matches(&params) && !turn.ended() {
             if self.settings.mode == PermissionMode::AutoReview
                 && let Some(phase) = reviews::Phase::from_method(method)
@@ -1409,6 +1413,39 @@ struct Turn {
 }
 
 impl Turn {
+    fn observe_error(&mut self, params: &Value) -> Result<()> {
+        if !self.matches(params) {
+            return Ok(());
+        }
+        let retry = params["willRetry"]
+            .as_bool()
+            .filter(|_| params["error"].is_object())
+            .ok_or_else(|| Failure::protocol("Codex returned an invalid turn error."))?;
+        if !retry {
+            self.failure.get_or_insert_with(|| {
+                turn_failure(&params["error"]).unwrap_or_else(|| {
+                    Failure::new(
+                        "provider_error",
+                        "Codex reported a nonretryable turn error.",
+                    )
+                })
+            });
+            if self.outcome == Some("completed") {
+                return self.check_success(&Value::Null);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_success(&self, error: &Value) -> Result<()> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone().into());
+        }
+        if !error.is_null() {
+            return Err(Failure::protocol("Codex reported an error on a completed turn.").into());
+        }
+        Ok(())
+    }
     async fn revocation(turn: &mut Option<Self>) -> bool {
         match turn.as_mut().and_then(|turn| turn.revoked.as_mut()) {
             Some(revoked) => revoked.await.is_ok(),
@@ -1464,13 +1501,19 @@ impl Turn {
         events: &ProviderEvents,
     ) -> Result<()> {
         if method == "turn/completed" {
-            if self.native.as_deref() == Some(turn_id(params)?)
-                && self.outcome != Some(turn_outcome(params)?)
-            {
-                return Err(
-                    Failure::protocol("Codex reported conflicting turn completions.").into(),
-                );
+            if self.native.as_deref() == Some(turn_id(params)?) {
+                let outcome = turn_outcome(params)?;
+                if self.outcome != Some(outcome) {
+                    return Err(
+                        Failure::protocol("Codex reported conflicting turn completions.").into(),
+                    );
+                }
+                if outcome == "completed" {
+                    self.check_success(&params["turn"]["error"])?;
+                }
             }
+        } else if method == "error" {
+            self.observe_error(params)?;
         } else if self.matches(params)
             && let Some(answer) = self.answer.as_mut()
         {

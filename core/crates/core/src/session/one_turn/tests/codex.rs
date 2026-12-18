@@ -884,7 +884,19 @@ async fn configured_codex_applies_the_final_item_rule() {
         completed("completed"),
     ];
     let incomplete = vec![
-        message("item/started", "m1", Some("final_answer"), ""),
+        message("item/completed", "c1", Some("commentary"), "Working"),
+        message("item/started", "m1", None, ""),
+        completed("completed"),
+    ];
+    let unknown_phase = vec![
+        message("item/completed", "m1", Some("unknown"), "Unknown"),
+        completed("completed"),
+    ];
+    let orphan_delta = vec![
+        notify(
+            "item/agentMessage/delta",
+            json!({"threadId":ID,"turnId":TURN,"itemId":"missing","delta":"Orphan"}),
+        ),
         completed("completed"),
     ];
     for (name, traffic, text) in [
@@ -904,6 +916,8 @@ async fn configured_codex_applies_the_final_item_rule() {
         ("reasoning only", reasoning_only, Some("")),
         ("tool only", tool_only, Some("")),
         ("incomplete", incomplete, None),
+        ("unknown phase", unknown_phase, None),
+        ("orphan delta", orphan_delta, None),
     ] {
         let codex = Codex::new();
         codex.script(codex.turn(traffic));
@@ -1598,7 +1612,8 @@ async fn configured_codex_validates_stdout_after_closing_input() {
                         wait_file(&codex.base.join("waiting-for-late-reports"))
                             .await
                             .unwrap();
-                        // Exercise the post-answer allowance beyond the former 250 ms budget.
+                        // The adapter arms its deadline before the fake can observe stdin EOF.
+                        // Exercise that deadline beyond the former 250 ms allowance.
                         tokio::time::pause();
                         tokio::time::advance(Duration::from_millis(600)).await;
                         tokio::time::resume();
@@ -1722,6 +1737,25 @@ async fn configured_codex_reports_provider_limits_and_keeps_retries() {
             "quota_exceeded",
         ),
         (
+            "contradictory success",
+            vec![
+                notice(json!("rateLimitExceeded"), false),
+                completed("completed"),
+            ],
+            "quota_exceeded",
+        ),
+        (
+            "malformed notice",
+            vec![
+                notify(
+                    "error",
+                    json!({"threadId":ID,"turnId":TURN,"willRetry":false}),
+                ),
+                completed("completed"),
+            ],
+            "protocol_error",
+        ),
+        (
             "message",
             vec![failed_with(
                 json!({"message":"You've hit your usage limit.","codexErrorInfo":null}),
@@ -1764,6 +1798,18 @@ async fn configured_codex_reports_provider_limits_and_keeps_retries() {
     codex.script(codex.turn(traffic));
     let (result, _) = codex.run().await;
     assert_eq!(result["result"]["text"], "Recovered", "{result}");
+    let codex = Codex::new();
+    let mut steps = codex.turn(vec![completed("completed")]);
+    steps.extend([
+        notice(json!("usageLimitExceeded"), false),
+        json!({"exit":0}),
+    ]);
+    codex.script(steps);
+    let (result, _) = codex.run().await;
+    assert_eq!(
+        result["result"]["error"]["code"], "quota_exceeded",
+        "{result}"
+    );
     // A limit at turn entry is classified from the rejected request.
     let codex = Codex::new();
     let mut steps = codex.turn(vec![]);

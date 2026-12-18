@@ -227,6 +227,9 @@ pub(super) struct Turn {
     pub prompt: Option<String>,
     pub terminal: Option<Value>,
     pub failure: Option<Failure>,
+    snapshot: Option<String>,
+    final_assistant: bool,
+    pub answer_update: Option<String>,
 }
 
 /// Structured assistant errors outrank later prose or a nominal successful result.
@@ -282,6 +285,9 @@ impl Turn {
                     Failure::protocol("Claude reported contradictory terminal results.").into(),
                 );
             }
+            if frame["subtype"] == "success" && frame["is_error"] == false {
+                self.resolve_answer(frame)?;
+            }
             self.terminal = Some(frame.clone());
         } else if frame["session_id"].as_str() == native
             && self
@@ -289,6 +295,9 @@ impl Turn {
                 .as_deref()
                 .is_some_and(|id| codec::prompt_match(frame, id) != Some(false))
         {
+            if frame["isReplay"] == true {
+                return Ok(true);
+            }
             if let Some(failure) = assistant_error(&frame["error"]) {
                 return Err(failure.into());
             }
@@ -303,8 +312,60 @@ impl Turn {
                 )
                 .into());
             }
+            if frame["message"]["model"] != "<synthetic>" {
+                if self.terminal.is_some() {
+                    return Err(Failure::protocol(
+                        "Claude sent an assistant message after the turn ended.",
+                    )
+                    .into());
+                }
+                self.observe_assistant(frame)?;
+            }
         }
         Ok(false)
+    }
+
+    fn observe_assistant(&mut self, frame: &Value) -> Result<()> {
+        let content = frame["message"]["content"]
+            .as_array()
+            .ok_or_else(codec::invalid)?;
+        if content
+            .iter()
+            .any(|block| block["type"] == "text" && !block["text"].is_string())
+        {
+            return Err(codec::invalid().into());
+        }
+        let text = super::events::assistant_text(frame);
+        if text.as_ref().map_or_else(
+            || super::events::provider_truncated(frame),
+            |text| text.truncated,
+        ) {
+            return Err(Failure::protocol("Claude reported a truncated assistant message.").into());
+        }
+        self.final_assistant = text.is_some()
+            && frame["message"]["stop_reason"] != "tool_use"
+            && !content.iter().any(|block| block["type"] == "tool_use");
+        if let Some(text) = text {
+            self.snapshot = Some(text.text);
+        }
+        Ok(())
+    }
+
+    fn resolve_answer(&mut self, frame: &Value) -> Result<()> {
+        if super::events::provider_truncated(frame) {
+            return Err(Failure::protocol("Claude reported a truncated terminal result.").into());
+        }
+        let previous = self.snapshot.as_deref().unwrap_or_default();
+        let text = match frame.get("result") {
+            Some(Value::String(text)) => text,
+            None if self.final_assistant => previous,
+            None => "",
+            Some(_) => return Err(codec::invalid().into()),
+        };
+        if text != previous {
+            self.answer_update = Some(text.to_owned());
+        }
+        Ok(())
     }
 }
 

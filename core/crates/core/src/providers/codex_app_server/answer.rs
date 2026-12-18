@@ -36,11 +36,8 @@ impl Answer {
     ) -> Result<bool> {
         match method {
             "item/agentMessage/delta" => {
-                let item = params["itemId"]
-                    .as_str()
-                    .filter(|id| self.items.streaming(id));
-                if let (true, Some(item), Some(text)) =
-                    (self.deltas, item, params["delta"].as_str())
+                if let Some((item, text)) = self.items.delta(params, terminal)?
+                    && self.deltas
                 {
                     if self.shown.as_deref() != Some(item) {
                         // A new message replaces the display instead of extending the last one.
@@ -168,8 +165,6 @@ mod tests {
             item("item/started", "c", "agentMessage", Some("commentary"), ""),
             delta("c", "thinking aloud"),
             item("item/started", "r", "reasoning", None, ""),
-            delta("r", "reasoning text"),
-            delta("unknown", "never started"),
             item(
                 "item/started",
                 "f",
