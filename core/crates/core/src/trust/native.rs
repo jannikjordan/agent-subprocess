@@ -1,0 +1,211 @@
+use super::*;
+use crate::{
+    discovery,
+    platform::TemporaryDirectory,
+    process,
+    user_cli::filesystem::{identity, open},
+};
+use std::ffi::OsString;
+
+mod claude;
+mod codex;
+
+struct Launch {
+    argv: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+    neutral: TemporaryDirectory,
+    banner: Vec<u8>,
+}
+
+impl Launch {
+    fn installation(&self) -> Result<Value> {
+        let executable = Path::new(&self.argv[0]);
+        let file = open(executable).map_err(|_| DRIFT)?;
+        let metadata = file.metadata().map_err(|_| DRIFT)?;
+        if !metadata.is_file() || crate::user_cli::filesystem::alias(&metadata) {
+            return Err(DRIFT);
+        }
+        let modified = metadata.modified().map_err(|_| DRIFT)?;
+        Ok(json!([
+            self.argv
+                .first()
+                .and_then(|s| s.to_str())
+                .ok_or(UNQUALIFIED)?,
+            identity(&file).map_err(|_| DRIFT)?,
+            metadata.len(),
+            modified,
+            self.banner
+        ]))
+    }
+}
+
+pub(super) async fn run(
+    request: &Request,
+    provider: Provider,
+    platform: Platform,
+    stop: &Stop,
+    start: Instant,
+    progress: &mut Progress,
+) -> Result<Value> {
+    let deadline = deadline_after(request.deadline_seconds, start);
+    stopped(stop, deadline)?;
+    let executable = request
+        .executable
+        .as_ref()
+        .map_or_else(
+            || {
+                discovery::host_candidates(provider, platform)
+                    .into_iter()
+                    .find(|p| p.is_file())
+            },
+            |argv| Some(PathBuf::from(&argv[0])).filter(|p| p.is_file()),
+        )
+        .ok_or(MISSING)?;
+    let active = ACTIVATED.contains(&(provider, platform));
+    #[cfg(all(debug_assertions, feature = "schema-fixtures"))]
+    let fixture = fixture_root(request, &executable);
+    #[cfg(not(all(debug_assertions, feature = "schema-fixtures")))]
+    let fixture: Option<PathBuf> = None;
+    if !active && fixture.is_none() {
+        return Err(UNQUALIFIED);
+    }
+    let executable = platform::resolve(&executable).map_err(|_| UNQUALIFIED)?;
+    if fixture.is_none()
+        && request
+            .executable
+            .as_ref()
+            .is_some_and(|argv| argv.len() != 1)
+    {
+        return Err(UNQUALIFIED);
+    }
+    let argv = if fixture.is_some() {
+        let arguments = request.executable.as_ref().ok_or(UNQUALIFIED)?;
+        process::command(&[executable.into_os_string()], arguments.iter().skip(1))
+    } else {
+        vec![executable.into_os_string()]
+    };
+    let env = crate::auth::configured_environment(&platform::environment())
+        .map_err(|_| UNQUALIFIED)?
+        .into_iter()
+        .collect::<Vec<_>>();
+    let paths = Paths::from_launch(provider, Path::new(&request.folder), &env)?;
+    if let Some(root) = &fixture
+        && (paths.workspace.parent() != Some(root) || paths.profile != root.join("profile"))
+    {
+        return Err(UNQUALIFIED);
+    }
+    let neutral = TemporaryDirectory::new_unicode().map_err(|_| UNQUALIFIED)?;
+    if neutral.path().starts_with(&paths.workspace) || neutral.path().starts_with(&paths.profile) {
+        return Err(UNQUALIFIED);
+    }
+    let launch = Launch {
+        argv,
+        env,
+        neutral,
+        banner: Vec::new(),
+    };
+    let tx = Transaction {
+        request,
+        provider,
+        deadline,
+        stop,
+    };
+    match provider {
+        Provider::Codex => {
+            tx.run(&mut codex::Codex::new(launch, stop), paths, progress)
+                .await
+        }
+        Provider::Claude => {
+            tx.run(
+                &mut claude::Claude::new(launch, fixture, stop),
+                paths,
+                progress,
+            )
+            .await
+        }
+    }
+}
+
+#[cfg(all(debug_assertions, feature = "schema-fixtures"))]
+fn fixture_root(request: &Request, executable: &Path) -> Option<PathBuf> {
+    use crate::hooks;
+    let root = PathBuf::from(hooks::get(hooks::CONFINE)?);
+    let allowed = hooks::get("AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI")?;
+    let [_, script] = request.executable.as_deref()? else {
+        return None;
+    };
+    (executable.as_os_str() == allowed
+        && Path::new(script).parent() == Some(&root)
+        && Path::new(&request.folder).parent() == Some(&root))
+    .then_some(root)
+}
+
+async fn version(
+    launch: &mut Launch,
+    provider: Provider,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<()> {
+    if !launch.banner.is_empty() {
+        return Ok(());
+    }
+    let before = launch.installation()?;
+    let installation = crate::compat::Installation::new(
+        provider,
+        launch.argv.clone(),
+        launch.neutral.path(),
+        stop,
+        deadline,
+        Default::default(),
+    );
+    let mut env = launch.env.clone();
+    for name in ["HOME", "USERPROFILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+        env.retain(|(key, _)| key != name);
+        env.push((name.into(), launch.neutral.path().as_os_str().to_owned()));
+    }
+    let banner = process::CHILD_ENVIRONMENT
+        .scope(env, installation.version_facts())
+        .await
+        .map_err(|_| UNQUALIFIED)?
+        .output;
+    qualify(provider, true, Some(&banner))?;
+    if before != launch.installation()? {
+        return Err(DRIFT);
+    }
+    launch.banner = banner;
+    Ok(())
+}
+
+fn state(stored: &'static str) -> State {
+    State {
+        stored,
+        effective: if stored == "absent" {
+            "undecided"
+        } else {
+            stored
+        },
+        inherited_from: None,
+    }
+}
+
+/// Refuse alternate provider spellings and paths resolving to the same directory.
+fn exact_project(projects: &serde_json::Map<String, Value>, workspace: &Path) -> Result<String> {
+    let key = workspace.to_str().ok_or(UNSAFE)?;
+    let workspace_id = paths::canonical_directory(workspace)?;
+    for candidate in projects
+        .keys()
+        .filter(|candidate| candidate.as_str() != key)
+    {
+        if candidate
+            .trim_end_matches(std::path::is_separator)
+            .eq_ignore_ascii_case(key)
+            || platform::resolve(Path::new(candidate))
+                .ok()
+                .and_then(|path| paths::canonical_directory(&path).ok())
+                .is_some_and(|id| id == workspace_id)
+        {
+            return Err(CONFIG);
+        }
+    }
+    Ok(key.to_owned())
+}

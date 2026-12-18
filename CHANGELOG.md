@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add guarded native workspace trust adapters and document preview, confirmation
+  and recovery. Provider and OS activation awaits live qualification.
+- Accept trailing backslashes inside Git configuration comments during scope checks.
+
 ## 0.8.0
 
 Released 2026-12-17.

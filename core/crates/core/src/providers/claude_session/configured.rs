@@ -89,7 +89,7 @@ pub(crate) struct Sources(pub Option<PathBuf>);
 
 impl Sources {
     /// Resolve file policy without trusting a caller-supplied Windows environment variable.
-    fn root(&self) -> Option<PathBuf> {
+    pub(crate) fn root(&self) -> Option<PathBuf> {
         if let Some(root) = &self.0 {
             return Some(root.clone());
         }

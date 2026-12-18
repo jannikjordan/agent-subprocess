@@ -206,8 +206,8 @@ fn get<'a, 'i>(table: &'a DeTable<'i>, key: &str) -> Option<&'a DeValue<'i>> {
         .map(|(_, v)| v.get_ref())
 }
 
-/// Screen one source independently, including decoded dotted/quoted paths.
-pub(crate) fn settings(bytes: &[u8], source: Source, selection: Selection<'_>) -> Result<()> {
+/// Check the lexical allocation and nesting budget before parsing TOML.
+pub(crate) fn bounded_toml(bytes: &[u8]) -> Result<&str> {
     if bytes.len() > MAX_FILE {
         return Err(unsafe_file());
     }
@@ -216,6 +216,31 @@ pub(crate) fn settings(bytes: &[u8], source: Source, selection: Selection<'_>) -
         return Err(unsafe_file());
     }
     budget(text)?;
+    Ok(text)
+}
+
+/// Preserve every comment from the prior file, including its order and spelling.
+pub(crate) fn comments(mut bytes: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut comments = Vec::new();
+    while let Some(index) = bytes.iter().position(|b| matches!(b, b'\'' | b'"' | b'#')) {
+        bytes = &bytes[index..];
+        if bytes[0] == b'#' {
+            let end = bytes
+                .iter()
+                .position(|b| *b == b'\n')
+                .unwrap_or(bytes.len());
+            comments.push(&bytes[..end]);
+            bytes = &bytes[end..];
+        } else {
+            bytes = &bytes[string_end(bytes, 0)?..];
+        }
+    }
+    Ok(comments)
+}
+
+/// Screen one source independently, including decoded dotted/quoted paths.
+pub(crate) fn settings(bytes: &[u8], source: Source, selection: Selection<'_>) -> Result<()> {
+    let text = bounded_toml(bytes)?;
     let parsed = DeTable::parse(text).map_err(|_| unsafe_file())?;
     let table = parsed.get_ref();
     table_limits(table, 0, &mut 0)?;

@@ -221,7 +221,7 @@ fn project_decision(
     saved_decision(projects, original)
 }
 
-fn detect_wsl(launch_environment: &[(OsString, OsString)]) -> Option<bool> {
+pub(crate) fn detect_wsl(launch_environment: &[(OsString, OsString)]) -> Option<bool> {
     if !cfg!(target_os = "linux") {
         return Some(false);
     }

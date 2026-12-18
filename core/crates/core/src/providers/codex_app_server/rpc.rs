@@ -152,7 +152,7 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(output: impl Input) -> Self {
+    pub(crate) fn new(output: impl Input) -> Self {
         Self {
             wire: transport::Writer::new(
                 output,
@@ -230,7 +230,7 @@ impl Writer {
         )
     }
 
-    pub(super) async fn finish(self) -> io::Result<()> {
+    pub(crate) async fn finish(self) -> io::Result<()> {
         self.wire.finish().await
     }
 }
@@ -298,7 +298,7 @@ pub(crate) async fn receive<R: AsyncBufRead + Unpin>(
     }
 }
 
-pub(super) async fn receive_raw<R: AsyncBufRead + Unpin>(
+pub(crate) async fn receive_raw<R: AsyncBufRead + Unpin>(
     reader: &mut Reader<R>,
     writer: &mut Writer,
 ) -> Result<Option<Message>, ExchangeError> {

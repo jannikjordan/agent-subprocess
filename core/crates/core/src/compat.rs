@@ -267,7 +267,7 @@ impl HelpCache {
 /// Optional inventory facts, retained even when the version probe failed.
 pub(crate) struct VersionFacts {
     provider: Provider,
-    output: Vec<u8>,
+    pub(crate) output: Vec<u8>,
 }
 
 impl VersionFacts {

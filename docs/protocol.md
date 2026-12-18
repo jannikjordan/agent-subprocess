@@ -1584,3 +1584,26 @@ remaining events. A successful run uses `closed` in this control barrier and
 `succeeded` in its final run result; the SDK validates their equivalent outcomes.
 Failed run barriers carry the final error code. Older cores without the advertised
 credit capability keep the legacy configured control path.
+
+## Workspace trust
+
+The core advertises `workspace_trust` in its protocol 1 hello when it
+understands the operation. Clients check that bit before sending the
+[workspace trust request](../protocol/schema/workspace-trust.schema.json).
+The bit describes wire support. Each provider and OS combination has a
+separate activation gate.
+
+The single `workspace_trust` request carries an operation ID, provider,
+absolute folder, action, deadline and maintenance-window assertion.
+Actions are `inspect`, `grant` and `revoke`. A mutation preview sets
+`dry_run` and returns an opaque action-bound token. An apply request
+requires the matching token and `consent: true`. Cancel the operation
+using the usual control frame.
+
+The core emits one `finished` envelope with a `workspace_trust`
+result keyed by operation ID and provider. A success carries a typed
+report and a failure carries a redacted error. Every terminal result
+carries independent states for mutation and helper teardown. Partial
+dispatch or loss of the terminal envelope may leave both states
+uncertain. See [the SDK workflow](integration.md#maintain-native-workspace-trust)
+for admission and recovery.

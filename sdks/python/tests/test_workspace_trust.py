@@ -4,12 +4,13 @@ import asyncio
 import json
 import subprocess
 import sys
+import tomllib
 import unittest
 from itertools import count
 from pathlib import Path
 from unittest.mock import patch
 
-from _binaries import fake_core, real_core
+from _binaries import fake_core, needs_debug_core, real_core
 from _process_fixture import ProcessHandle, eventually, lock_byte, unlock_byte
 from _repository import REPOSITORY
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, wait_for_path, workspace_directory
@@ -253,3 +254,204 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             operation.accept(json.dumps({
                 "type": "finished", "workspace_trust": {**preview, **case["invalid_success"]},
             }).encode())
+
+
+class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
+    """Run trust maintenance through the actual Rust transaction and native adapters."""
+
+    def setUp(self):
+        temporary = workspace_directory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    def native(self, provider):
+        core = real_core()
+        workspace = self.root / ('work.with."quote\\and.ü' if sys.platform != "win32" else "work.with.ü")
+        workspace.mkdir()
+        (self.root / "undecided-sibling").mkdir()
+        profile = self.root / "profile"
+        profile.mkdir(mode=0o700)
+        (self.root / "policy").mkdir()
+        (self.root / "elsewhere").mkdir()
+        mode = profile / "fixture-mode"
+        mode.write_text("normal", encoding="utf-8")
+        script = self.root / "app-server.py"
+        source = Path(__file__).with_name("_trust_app_server.py").read_text("utf-8")
+        if provider == "claude":
+            source = (
+                "import sys\n"
+                "assert sys.argv[1:] == ['--version']\n"
+                "print('2.1.360 (Claude Code)')\n"
+            )
+        script.write_text(source, encoding="utf-8")
+        executable = str(Path(sys.executable).resolve())
+        client = Client(executables={provider: (executable, str(script))})
+        client._core = core
+        self.enterContext(patch.dict("os.environ", {
+            "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
+            "AGENT_SUBPROCESS_CORE_TEST_FIXTURE_CLI": executable,
+            "HOME": str(self.root / "elsewhere"),
+            "USERPROFILE": str(self.root / "elsewhere"),
+            "CODEX_HOME": str(profile),
+            "CLAUDE_CONFIG_DIR": str(profile),
+        }))
+        store = profile / ("config.toml" if provider == "codex" else ".claude.json")
+        store.touch(mode=0o600)
+        return client, workspace, store, mode
+
+    @needs_debug_core
+    async def test_native_codex_whole_layer_preview_grant_revoke_and_inverse(self):
+        client, workspace, store, mode = self.native("codex")
+        sibling = self.root / "undecided-sibling"
+        sibling_config = sibling / ".codex"
+        sibling_config.mkdir()
+        (sibling_config / "config.toml").write_text('model = "sibling-marker"\n', encoding="utf-8")
+        key = json.dumps(str(workspace), ensure_ascii=False)
+        denied = str(self.root / "denied-directory")
+        denial = f'[projects.{json.dumps(denied, ensure_ascii=False)}]\ntrust_level = "untrusted"\n'
+        original = '# preserve this comment\nmodel = "fixture"\n[projects]\n' + denial
+        store.write_text(original, encoding="utf-8")
+        options = {"maintenance_window": True}
+        result = await client.inspect_workspace_trust("codex", workspace, **options)
+        self.assertEqual(result.report.current.effective, "undecided")
+        for _ in range(2):
+            preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+            if _ == 0:
+                store.write_text(original + "# external\n", encoding="utf-8")
+                with self.assertRaises(WorkspaceTrustError) as failed:
+                    await client.grant_workspace_trust("codex", workspace, consent=True,
+                                                       preview_token=preview.report.preview_token, **options)
+                self.assertEqual(failed.exception.result.reason, "workspace_trust_preview")
+                self.assertIn(b"# external", store.read_bytes())
+                store.write_text(original, encoding="utf-8")
+                preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+            changed = await client.grant_workspace_trust("codex", workspace, consent=True,
+                                                        preview_token=preview.report.preview_token, **options)
+            self.assertEqual(changed.report.current.stored, "trusted")
+            self.assertEqual(tomllib.loads(store.read_text("utf-8")), {
+                "model": "fixture", "projects": {
+                    str(workspace): {"trust_level": "trusted"}, denied: {"trust_level": "untrusted"},
+                },
+            })
+            self.assertIn(b"# preserve this comment", store.read_bytes())
+            reverse = await client.revoke_workspace_trust("codex", workspace, dry_run=True, **options)
+            revoked = await client.revoke_workspace_trust("codex", workspace, consent=True,
+                                                          preview_token=reverse.report.preview_token, **options)
+            self.assertEqual(revoked.report.current.stored, "absent")
+            self.assertEqual(tomllib.loads(store.read_text("utf-8")), tomllib.loads(original))
+        self.assertTrue((store.parent / "known-side-effect").is_file())
+        store.write_text(original + f'[projects.{key}]\ntrust_level = "trusted"\nother = 17\n', encoding="utf-8")
+        before = store.read_bytes()
+        for bad in ("managed", "missing", "unknown", "origin", "old"):
+            mode.write_text(bad, encoding="utf-8")
+            with self.assertRaises(WorkspaceTrustError):
+                await client.revoke_workspace_trust("codex", workspace, dry_run=True, **options)
+            self.assertEqual(store.read_bytes(), before)
+        mode.write_text("conflict", encoding="utf-8")
+        preview = await client.revoke_workspace_trust("codex", workspace, dry_run=True, **options)
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.revoke_workspace_trust("codex", workspace, consent=True,
+                                               preview_token=preview.report.preview_token, **options)
+        self.assertEqual(failed.exception.result.mutation_state, "verified_unchanged")
+        self.assertEqual(store.read_bytes(), before)
+        mode.write_text("normal", encoding="utf-8")
+        preview = await client.revoke_workspace_trust("codex", workspace, dry_run=True, **options)
+        await client.revoke_workspace_trust("codex", workspace, consent=True,
+                                           preview_token=preview.report.preview_token, **options)
+        self.assertEqual(tomllib.loads(store.read_text("utf-8"))["projects"], {
+            str(workspace): {"other": 17}, denied: {"trust_level": "untrusted"},
+        })
+        alias = json.dumps(str(workspace) + "/", ensure_ascii=False)
+        for malformed in (b"malformed = [", f"[projects.{alias}]\n".encode()):
+            store.write_bytes(malformed)
+            with self.assertRaises(WorkspaceTrustError):
+                await client.inspect_workspace_trust("codex", workspace, **options)
+            self.assertEqual(store.read_bytes(), malformed)
+
+    @needs_debug_core
+    async def test_native_claude_lossless_edit_refusals_and_no_change(self):
+        client, workspace, store, _ = self.native("claude")
+        sentinel = "123456789012345678901234567890.14500"
+        key = json.dumps(str(workspace))
+        original = f'{{"account":{{"number":{sentinel}}},"projects":{{{key}:{{"untouched":3}}}}}}'
+        store.write_text(original, encoding="utf-8")
+        options = {"maintenance_window": True}
+        initial = await client.inspect_workspace_trust("claude", workspace, **options)
+        self.assertEqual(initial.report.current.effective, "undecided")
+        for action, expected, disposition in [
+            (client.grant_workspace_trust, "trusted", "changed"),
+            (client.grant_workspace_trust, "trusted", "no_change"),
+            (client.revoke_workspace_trust, "absent", "changed"),
+            (client.grant_workspace_trust, "trusted", "changed"),
+        ]:
+            preview = await action("claude", workspace, dry_run=True, **options)
+            result = await action("claude", workspace, consent=True,
+                                  preview_token=preview.report.preview_token, **options)
+            self.assertEqual((result.report.current.stored, result.report.disposition), (expected, disposition))
+            data = store.read_text("utf-8")
+            self.assertIn(sentinel, data)
+            self.assertEqual(json.loads(data)["projects"][str(workspace)]["untouched"], 3)
+        before = store.read_bytes()
+        policy = self.root / "policy"
+        settings = policy / "managed-settings.json"
+        cache = store.parent / "remote-settings.json"
+        dropins = policy / "managed-settings.d"
+        dropins.mkdir()
+        settings.touch()
+        cache.write_text('{"showTurnDuration":true}', encoding="utf-8")
+        preview = await client.revoke_workspace_trust("claude", workspace, dry_run=True, **options)
+        cache.write_text('{"showTurnDuration":false}', encoding="utf-8")
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.revoke_workspace_trust("claude", workspace, consent=True,
+                                               preview_token=preview.report.preview_token, **options)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_preview")
+        self.assertEqual(store.read_bytes(), before)
+
+        for source, policy_bytes in [
+            (settings, b'{"unknownPolicy": true}'),
+            (dropins / "10-policy.json", b'{"permissions": {"allow": []}}'),
+            (policy / "managed-mcp.json", b'{"mcpServers": {"fixture": {}}}'),
+            (cache, b'{"projects": {}}'),
+            (cache, b'{"broken": [}'),
+            (cache, json.dumps({"showTurnDuration": str(workspace)}).encode()),
+        ]:
+            source.write_bytes(policy_bytes)
+            with self.assertRaises(WorkspaceTrustError) as failed:
+                await client.revoke_workspace_trust("claude", workspace, dry_run=True, **options)
+            self.assertEqual(failed.exception.result.reason, "workspace_trust_managed")
+            self.assertEqual(store.read_bytes(), before)
+            source.unlink()
+
+        cache.mkdir()
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.inspect_workspace_trust("claude", workspace, **options)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_managed")
+        cache.rmdir()
+        self.assertEqual(store.read_bytes(), before)
+
+        if sys.platform == "darwin":
+            import plistlib
+
+            prefs = self.root / "managed-preferences"
+            (prefs / "worker").mkdir(parents=True)
+            domain = "com.anthropic.claudecode.plist"
+            (prefs / domain).write_bytes(plistlib.dumps({"showTurnDuration": True}, fmt=plistlib.FMT_BINARY))
+            await client.inspect_workspace_trust("claude", workspace, **options)
+            user_policy = prefs / "worker" / domain
+            for data in (plistlib.dumps({"permissions": {"deny": []}}), b"malformed plist"):
+                user_policy.write_bytes(data)
+                with self.assertRaises(WorkspaceTrustError) as failed:
+                    await client.inspect_workspace_trust("claude", workspace, **options)
+                self.assertEqual(failed.exception.result.reason, "workspace_trust_managed")
+                self.assertEqual(store.read_bytes(), before)
+            user_policy.unlink()
+
+        alias = json.dumps(str(workspace) + "/")
+        for malformed in (
+            b'{"x":{"dup":1,"dup":2}}', b'{"projects":[]}', b'{"x":',
+            f'{{"projects":{{{alias}:{{}}}}}}'.encode(),
+        ):
+            store.write_bytes(malformed)
+            with self.assertRaises(WorkspaceTrustError):
+                await client.inspect_workspace_trust("claude", workspace, **options)
+            self.assertEqual(store.read_bytes(), malformed)
