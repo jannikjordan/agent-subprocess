@@ -315,7 +315,6 @@ pub struct Installation<'a> {
     stop: &'a Stop,
     deadline: Instant,
     help: HelpCache,
-    codex_search_recognized: Option<bool>,
 }
 
 impl<'a> Installation<'a> {
@@ -336,7 +335,6 @@ impl<'a> Installation<'a> {
             stop,
             deadline,
             help,
-            codex_search_recognized: None,
         }
     }
 
@@ -378,16 +376,6 @@ impl<'a> Installation<'a> {
                     .map(|option| (option.to_owned(), scope.join(" "), feature)),
             );
         }
-        if absent.is_empty()
-            && launches
-                .iter()
-                .any(|launch| launch.needs_codex_search_probe())
-            && !self.recognizes_codex_web_search().await?
-        {
-            return Ok(Some(
-                "Codex did not recognize the live web_search setting.".to_owned(),
-            ));
-        }
         Ok((!absent.is_empty()).then(|| {
             let provider = match self.provider { Provider::Claude => "Claude", Provider::Codex => "Codex" };
             absent.into_iter().map(|(option, scope, feature)| {
@@ -395,45 +383,6 @@ impl<'a> Installation<'a> {
                 format!("{provider} {feature} requires {option} on {command}. This CLI does not declare it. Upgrade the CLI or select a compatible installation with Client(executables=...).")
             }).collect::<Vec<_>>().join(" ")
         }))
-    }
-
-    /// Confirm config parsing without starting a turn. A positive control
-    /// alone would accept a CLI that ignores unknown configuration keys.
-    async fn recognizes_codex_web_search(&mut self) -> Result<bool> {
-        if let Some(recognized) = self.codex_search_recognized {
-            return Ok(recognized);
-        }
-        let args = [
-            "-c",
-            crate::providers::CODEX_SEARCH_LIVE,
-            "features",
-            "list",
-        ]
-        .map(str::to_owned);
-        let accepted = self
-            .capture(&args, MAX_HELP_BYTES, self.deadline)
-            .await?
-            .is_some_and(|output| !output.is_empty());
-        let recognized = if accepted {
-            let args = [
-                "-c",
-                "web_search='agent_subprocess_invalid_mode'",
-                "features",
-                "list",
-            ]
-            .map(str::to_owned);
-            let (exit, _) = self
-                .capture_probe(&args, MAX_HELP_BYTES, self.deadline)
-                .await?;
-            exit.code != 0
-                && ["web_search", "agent_subprocess_invalid_mode", "live"]
-                    .iter()
-                    .all(|word| exit.stderr.contains(word))
-        } else {
-            false
-        };
-        self.codex_search_recognized = Some(recognized);
-        Ok(recognized)
     }
 
     /// Reserve both cleanup grace periods plus one grace period for the reply.

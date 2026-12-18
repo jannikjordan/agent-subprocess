@@ -271,32 +271,29 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             for provider in ('codex', 'claude'):
                 self.assertNotIn('run', {x['kind'] for x in launches(root, provider)})
 
-    async def test_codex_search_rejected_before_task_input_and_in_discovery(self):
+    async def test_codex_search_is_unavailable_in_discovery(self):
         from _binaries import real_core
         from _scenarios import codex_scenario, install_fake, launches
-        from agent_subprocess import Prompt, RunRequest
 
         real_core()
         async with self.case_directory() as directory:
             root = Path(directory).resolve()
-            scenario = dict(codex_scenario(), reject_live_search=True)
             client = Client(executables={
-                "codex": install_fake(root, "codex", scenario),
+                "codex": install_fake(root, "codex", codex_scenario()),
                 "claude": install_fake(root, "claude", {}),
             })
             codex, _ = await client.list_providers(operation="run")
-            search = statuses(codex)["web_search"]
-            self.assertFalse(search.available)
-            self.assertEqual(search.code, "unsupported_setting")
-            self.assertIn("live web_search", search.message)
-            result = await client.run(RunRequest("codex", root, Prompt.text("Never sent."), native_tools=["web_search"]))
-            self.assertEqual(result.status, "failed")
-            self.assertEqual(result.error.code, "unsupported_setting")
-            self.assertEqual(result.error.tool, "web_search")
-            self.assertEqual(result.error.reason, "capability_missing")
-            invocations = {call["kind"] for call in launches(root, "codex")}
-            self.assertIn("search_config", invocations)
-            self.assertNotIn("run", invocations)
+            self.assertTrue(statuses(codex)["text"].available)
+            routes = dict(dict(codex._feature_checks)["run"])["route_checks"]
+            self.assertFalse(any(key.endswith("/web_search") for key, _ in routes))
+            for permissions in ("prompt_only", "workspace_read"):
+                with self.subTest(permissions=permissions):
+                    search = statuses(codex, permissions=permissions)["web_search"]
+                    self.assertFalse(search.available)
+                    self.assertEqual(search.code, "unsupported_setting")
+                    self.assertEqual(search.reason, "unverified")
+                    self.assertIn("verify that the local exec tool is absent", search.message)
+            self.assertNotIn("run", {call["kind"] for call in launches(root, "codex")})
 
     async def test_missing_workspace_switch_is_unavailable(self):
         await self.missing_switch('--allowedTools')

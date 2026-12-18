@@ -179,35 +179,8 @@ impl Launch {
             .chain(nested)
     }
 
-    /// Select web search through the options already checked by the launch probe.
-    pub(crate) fn enable_web_search(&mut self, provider: Provider, permissions: Permission) {
-        match provider {
-            Provider::Claude => self.enable_claude_web_search(permissions),
-            Provider::Codex => {
-                let mode = self
-                    .args
-                    .iter()
-                    .position(|argument| argument == CODEX_SEARCH_DISABLED)
-                    .expect("restricted Codex launch sets web search mode");
-                self.args[mode] = CODEX_SEARCH_LIVE.to_owned();
-                // Model catalog overrides can still affect tool registration.
-                self.args.splice(
-                    mode + 1..mode + 1,
-                    [
-                        "--config".to_owned(),
-                        "features.standalone_web_search=false".to_owned(),
-                    ],
-                );
-            }
-        }
-    }
-
-    pub(crate) fn needs_codex_search_probe(&self) -> bool {
-        self.args.iter().any(|arg| arg == CODEX_SEARCH_LIVE)
-    }
-
     /// Update the restricted allowlist and let the existing help probe check both switches.
-    fn enable_claude_web_search(&mut self, permissions: Permission) {
+    pub(crate) fn enable_claude_web_search(&mut self, permissions: Permission) {
         let baseline: &[&str] = match permissions {
             Permission::WorkspaceRead => &CLAUDE_READ_TOOLS,
             Permission::PromptOnly => &[],
@@ -363,7 +336,6 @@ const CODEX_ROUTING_CONFIG: [&str; 5] = [
     "cli_auth_credentials_store='auto'",
     "check_for_update_on_startup=false",
 ];
-pub(crate) const CODEX_SEARCH_LIVE: &str = "web_search='live'";
 const CODEX_SEARCH_DISABLED: &str = "web_search='disabled'";
 const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 18] = [
     CODEX_SEARCH_DISABLED,
@@ -2101,7 +2073,6 @@ pub struct Decoder {
     pub terminal: bool,
     claude_initialized: bool,
     native_web_search: bool,
-    codex_search_completed: bool,
     output_schema: bool,
     codex_authority: Option<CodexAuthority>,
     reports: Option<ReportAdapter>,
@@ -2146,7 +2117,6 @@ impl Decoder {
             terminal: false,
             claude_initialized: false,
             native_web_search: false,
-            codex_search_completed: false,
             output_schema: false,
             codex_authority: None,
             reports: None,
@@ -2466,31 +2436,11 @@ impl Decoder {
             .and_then(|item| item.get("type"))
             .and_then(Value::as_str);
         let check_item = matches!(kind, "item.started" | "item.completed")
-            || (kind == "item.updated"
-                && (self.native_web_search || self.codex_authority.is_some()));
+            || (kind == "item.updated" && self.codex_authority.is_some());
         let activity = if check_item {
             let tool = item
                 .and_then(|item| item.get("tool"))
                 .and_then(Value::as_str);
-            if self.native_web_search && item_type == Some("web_search") {
-                let action = item.and_then(|item| item.get("action"));
-                let kind_of_action = action
-                    .and_then(|action| action.get("type"))
-                    .and_then(Value::as_str);
-                match kind_of_action {
-                    Some("search" | "open_page" | "find_in_page") => {
-                        self.codex_search_completed |= kind == "item.completed";
-                    }
-                    None if action.is_none() && kind != "item.completed" => {}
-                    _ => {
-                        return Err(self.restricted_tool_failure(
-                            "Codex reported an unknown hosted web search action.",
-                            Some("web_search"),
-                            "capability_mismatch",
-                        ));
-                    }
-                }
-            }
             let activity = self.codex_tool_activity(item_type, tool)?;
             if kind == "item.updated" {
                 None
@@ -2516,13 +2466,6 @@ impl Decoder {
                 return Ok(Some((EventKind::Activity, "turn_started".to_owned())));
             }
             "turn.completed" => {
-                if self.native_web_search && !self.codex_search_completed {
-                    return Err(self.restricted_tool_failure(
-                        "Codex did not report a completed hosted web search action.",
-                        Some("web_search"),
-                        "capability_missing",
-                    ));
-                }
                 self.complete()?;
                 self.usage = usage(event.get("usage"));
                 if let Some(authority) = &self.codex_authority {
@@ -2617,7 +2560,6 @@ impl Decoder {
             Some("command_execution") if self.permissions == Permission::WorkspaceRead => {
                 Ok(Some("command"))
             }
-            Some("web_search") if self.native_web_search => Ok(Some("web_search")),
             Some("todo_list") => Ok(Some("plan")),
             Some("agent_message" | "reasoning" | "error") => Ok(None),
             Some("command_execution" | "file_change" | "mcp_tool_call" | "web_search") => Err(self
@@ -2626,12 +2568,7 @@ impl Decoder {
                     tool.or(item_type),
                     "unexpected_tool",
                 )),
-            _ if !self.native_web_search => Ok(None),
-            _ => Err(self.restricted_tool_failure(
-                "Codex used a tool or item outside the requested profile.",
-                tool.or(item_type),
-                "unexpected_tool",
-            )),
+            _ => Ok(None),
         }
     }
 

@@ -876,20 +876,26 @@ provider's policy cell is qualified. See the
 ## Native tools
 
 An empty `native_tools` list adds no tools to a restricted run.
-The `web_search` selector is requestable with Claude and Codex for fresh ephemeral `prompt_only` runs
-on macOS, Linux and Windows and `workspace_read` runs on macOS. Discovery
-reports `live_verified=False` for these candidates. Persistent runs, resume,
+Claude accepts `web_search` for fresh ephemeral `prompt_only` runs on macOS,
+Linux and Windows and `workspace_read` runs on macOS. Discovery reports
+`live_verified=False` for these candidates. Persistent runs, resume,
 configured runs and combinations with structured output, task reports or
 explicit answer deltas are closed.
 
-Startup checks that the installed CLI declares the required options before
-sending the prompt. A no-task configuration probe checks that Codex accepts
-the live setting and rejects an invalid search mode. During the run the core
-monitors incoming tool events and
-checks Claude's registry, permission mode and MCP list as soon as init arrives.
-Codex requires a completed native search, page-opening or find-in-page event
-before reporting success. Both providers must finish draining native output before
-success. Ask the model to use search when selecting this tool.
+Restricted Codex runs refuse `web_search` before launch. The
+`features.shell_tool=false` setting can remove the shell command tools.
+Model metadata can still select Code Mode and expose its separate `exec`
+tool. `codex features list` reports configuration flags, so it cannot verify
+the absence of `exec` from the tools offered to the model. See the
+[Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference),
+[tool mode selection](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/tools/mod.rs#L82-L104)
+and [Code Mode registration](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/tools/spec_plan.rs#L1273-L1357).
+
+For Claude, startup checks that the installed CLI declares the required
+options before sending the prompt. The core monitors incoming tool events
+and checks the registry, permission mode and MCP list as soon as init
+arrives. The core drains native output before reporting success.
+Ask the model to use search when selecting this tool.
 An unexpected tool call can happen before the core sees it and stops the run.
 Stopping the process tree cannot undo effects that have already occurred.
 
@@ -899,7 +905,7 @@ verification. Tool output and delegated context can add to model usage.
 
 | Name | Provider candidates | Data and effects to verify |
 | --- | --- | --- |
-| `web_search` | Codex hosted web search and Claude `WebSearch` | Claude sends queries to Anthropic and returns titles and URLs. Codex sends search terms, page URLs or find patterns to OpenAI. Requests to public sites originate at the provider. Local shell networking remains disabled. |
+| `web_search` | Claude `WebSearch` | Claude sends queries to Anthropic and returns titles and URLs. Requests to public sites originate at the provider. |
 | `web_fetch` | Claude `WebFetch` | The tool fetches the supplied URL and returns page content for processing. Fetch stays closed until private-network denial can be enforced across DNS and redirects. Codex has no qualified independent fetch selector. |
 | `image_generation` | Codex native generation | An image prompt goes to OpenAI. Codex keeps its own copy under `$CODEX_HOME/generated_images`. The restricted exec stream emits a tool marker without image bytes or a saved path, so artifact publication stays closed. |
 | `sub_agents` | Codex delegation and Claude `Agent` | Delegated prompts and context go to child inference, which can use additional quota. Delegation stays closed until child filesystem, network, tool and approval restrictions and cancellation are enforceable. |

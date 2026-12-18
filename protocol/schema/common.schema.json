@@ -22,6 +22,7 @@
       "resume": "native_tools is unavailable when resuming a native session.",
       "unmapped": "The provider has no qualified mapping for this native tool.",
       "deferred": "This native tool is deferred pending reach and usage qualification.",
+      "codex_search_unavailable": "Restricted Codex web search requires a way to verify that the local exec tool is absent.",
       "unverified": "This native tool or its requested combination is unavailable on this route.",
       "remedy": "Omit native_tools or use a worker with verified support for the requested tool and route.",
       "configured_remedy": "Omit native_tools for a configured run or interactive user_cli session.",

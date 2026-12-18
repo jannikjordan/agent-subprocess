@@ -209,7 +209,10 @@ def native_tool_failure(
         reason = "unmapped"
     else:
         reason = "unverified"
-    return "unsupported_setting", f"{_NATIVE_MESSAGES[reason]} {remedy}", reason, tool, remedy
+    message_key = reason
+    if reason == "unverified" and provider == "codex" and tool == "web_search" and retention == "ephemeral":
+        message_key = "codex_search_unavailable"
+    return "unsupported_setting", f"{_NATIVE_MESSAGES[message_key]} {remedy}", reason, tool, remedy
 
 
 def preflight(request, *, eligible: Eligible = verified, os: str | None = None) -> None:
@@ -509,8 +512,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 return FeatureStatus(name, False, "unsupported_setting", routes[key], live_verified=False)
         return FeatureStatus(
             name, True, message="Requestable. Live verification is pending.",
-            deferred_checks=(*facts["deferred"], *(("effective_tools", "permissions", "mcp")
-                              if info.provider == "claude" else ("hosted_web_search_event",))),
+            deferred_checks=(*facts["deferred"], "effective_tools", "permissions", "mcp"),
             live_verified=False,
         )
 

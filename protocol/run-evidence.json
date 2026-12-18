@@ -4,11 +4,7 @@
     {"tool": "web_search", "provider": "claude", "os": "darwin", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "live_verified": false},
     {"tool": "web_search", "provider": "claude", "os": "linux", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "live_verified": false},
     {"tool": "web_search", "provider": "claude", "os": "win32", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "live_verified": false},
-    {"tool": "web_search", "provider": "claude", "os": "darwin", "operation": "run", "permissions": "workspace_read", "retention": "ephemeral", "live_verified": false},
-    {"tool": "web_search", "provider": "codex", "os": "darwin", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "live_verified": false},
-    {"tool": "web_search", "provider": "codex", "os": "linux", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "live_verified": false},
-    {"tool": "web_search", "provider": "codex", "os": "win32", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "live_verified": false},
-    {"tool": "web_search", "provider": "codex", "os": "darwin", "operation": "run", "permissions": "workspace_read", "retention": "ephemeral", "live_verified": false}
+    {"tool": "web_search", "provider": "claude", "os": "darwin", "operation": "run", "permissions": "workspace_read", "retention": "ephemeral", "live_verified": false}
   ],
   "routes": [
     {"feature": "output_schema", "provider": "claude", "os": "darwin", "permissions": "prompt_only", "retention": "ephemeral", "receipt": "2026-12-15 macOS live receipt, Claude Code 2.1.347"},

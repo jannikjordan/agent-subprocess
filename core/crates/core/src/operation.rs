@@ -692,7 +692,7 @@ async fn execute(
     let (_, session) = selection;
     let mut run = run_launch(&settings, &cwd, selection)?;
     if request.native_web_search {
-        run.enable_web_search(request.provider, selection.0);
+        run.enable_claude_web_search(selection.0);
         state.decoder.require_web_search();
     }
     let schema_operand = match opt_in {
@@ -731,12 +731,7 @@ async fn execute(
                 failure.with_native_tool(
                     "web_search",
                     "capability_missing",
-                    match request.provider {
-                        Provider::Claude => "Select a Claude CLI with --tools and --allowedTools.",
-                        Provider::Codex => {
-                            "Select a Codex CLI with --config and hosted web search."
-                        }
-                    },
+                    "Select a Claude CLI with --tools and --allowedTools.",
                 )
             } else {
                 failure
@@ -1155,7 +1150,7 @@ async fn probe_provider(
                             retention,
                         ) {
                             let mut launch = launch;
-                            launch.enable_web_search(provider, permission);
+                            launch.enable_claude_web_search(permission);
                             route_checks.insert(
                                 format!("{}/{retention}/web_search", permission.name()),
                                 json!(installation.missing(&[&account, &launch]).await?),

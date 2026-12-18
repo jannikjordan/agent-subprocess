@@ -4,7 +4,7 @@
 
 ### Added
 
-- Restricted ephemeral Claude and Codex runs support provisional `web_search` opt-in.
+- Restricted ephemeral Claude runs support provisional `web_search` opt-in.
   Operation-scoped discovery reports pending live verification. Startup checks and
   runtime tool monitoring enforce the selection. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
 
@@ -24,6 +24,8 @@
 ### Fixed
 
 - Accept trailing backslashes inside Git configuration comments during scope checks.
+- Restricted Codex runs refuse `web_search` before launch because the effective
+  tool list can still include local `exec`. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
 - Restricted Codex runs explicitly disable native image generation. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
 - Configured Codex and Claude runs can succeed with empty text when the native
   turn completes without a final answer. [Issue #201](https://github.com/jannikjordan/agent-subprocess/issues/201)
