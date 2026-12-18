@@ -155,7 +155,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         config = self.root / "claude-config"
         config.mkdir(exist_ok=True)
         self.enterContext(patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(config)}))
-        binary = self.root / ("claude" + fake_cli().suffix)
+        binary = self.root / f"claude-{uuid.uuid4().hex}{fake_cli().suffix}"
         install_sidecar(fake_cli(), binary, {
             "version": "2.1.352 (Claude Code)",
             "record_env": ["CLAUDE_CONFIG_DIR"],
@@ -197,9 +197,14 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             ["auth", "logout"],
             ["--safe-mode", "--restricted", "auth", "status", "--json"],
         ])
-        cli = self.install_claude(logout={"expect_argv": ["auth", "logout"], "exit_code": 1})
-        result = await Client(executables={"claude": cli}).sign_out("claude")
+        next_cli = self.install_claude(logout={"expect_argv": ["auth", "logout"], "exit_code": 1})
+        self.assertNotEqual(cli, next_cli)
+        result = await Client(executables={"claude": next_cli}).sign_out("claude")
         self.assertEqual((result.outcome, result.status), ("failed", "signed_out"))
+        self.assertEqual(
+            (result.error.code, result.error.message),
+            ("auth_flow_failed", "The authentication operation could not be verified. Check the CLI and try again."),
+        )
 
     async def test_claude_logout_watchdog_keeps_cross_process_lock(self):
         from agent_subprocess import _core

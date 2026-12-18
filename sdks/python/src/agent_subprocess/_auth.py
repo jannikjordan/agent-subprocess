@@ -30,7 +30,7 @@ _DEVICE_TIMEOUT = (
 _MESSAGES = {
     "auth_busy": "Another operation is changing this provider's credentials.",
     "auth_device_disabled": "Enable device code authorization for Codex in ChatGPT Settings > Security.",
-    "auth_flow_failed": "Codex could not verify the authentication operation. Check the CLI and try again.",
+    "auth_flow_failed": "The authentication operation could not be verified. Check the CLI and try again.",
     "auth_port_conflict": "Codex's browser callback port is in use.",
     "auth_superseded": "The Codex account changed before sign-in completed.",
     "cancelled": "The authentication operation was cancelled.",
