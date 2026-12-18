@@ -160,6 +160,11 @@ fn is_own_thread_listed() -> bool {
     std::path::Path::new(&format!("/proc/self/task/{thread}/children")).exists()
 }
 
+#[cfg(all(target_os = "linux", not(test)))]
+pub(super) fn orphan_adoption_available() -> bool {
+    ADOPTS_ORPHANS.load(Ordering::SeqCst)
+}
+
 /// One pass over the descendants the core adopted as child subreaper.
 /// True once the core has no child left at all.
 ///
@@ -314,6 +319,8 @@ pub fn install_panic_cleanup() {
 pub struct Tree {
     #[cfg(target_os = "macos")]
     descendants: Option<darwin_descendants::Descendants>,
+    #[cfg(target_os = "macos")]
+    pipe_observation_failed: Option<bool>,
     terminal: Option<controlling_terminal::Console>,
     /// The leader's PID, which is also the group ID.
     pid: i32,
@@ -1096,8 +1103,10 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
         stderr,
         tree: Tree {
             #[cfg(target_os = "macos")]
-            descendants: (mode == StdioMode::Terminal)
+            descendants: matches!(mode, StdioMode::Terminal | StdioMode::ObservedPipes)
                 .then(darwin_descendants::Descendants::default),
+            #[cfg(target_os = "macos")]
+            pipe_observation_failed: (mode == StdioMode::ObservedPipes).then_some(false),
             terminal,
             pid,
             slot: Some(slot),
@@ -1287,7 +1296,7 @@ mod darwin_descendants {
     #[derive(Clone, Copy, Eq, PartialEq)]
     struct Birth(u64, u64);
 
-    fn info(pid: i32) -> io::Result<Option<(Birth, i32)>> {
+    fn info(pid: i32) -> io::Result<Option<(Birth, i32, i32)>> {
         let mut data = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
         let size = size_of::<libc::proc_bsdinfo>() as i32;
         // SAFETY: proc_pidinfo writes at most size bytes to the supplied buffer.
@@ -1306,6 +1315,7 @@ mod darwin_descendants {
             return Ok(Some((
                 Birth(data.pbi_start_tvsec, data.pbi_start_tvusec),
                 data.pbi_ppid as i32,
+                data.pbi_pgid as i32,
             )));
         }
         let error = last_error();
@@ -1344,19 +1354,30 @@ mod darwin_descendants {
         }
     }
 
+    fn require_group(required: Option<i32>, actual: i32) -> io::Result<()> {
+        if required.is_some_and(|group| group != actual) {
+            return Err(io::Error::other(
+                "a provider descendant left its process group",
+            ));
+        }
+        Ok(())
+    }
+
     /// Retain the birth identity after a known child changes group or is reparented.
     #[derive(Default)]
     pub(super) struct Descendants(BTreeMap<i32, Birth>);
 
     impl Descendants {
+        #[cfg(test)]
         pub(super) fn observe(&mut self, leader: Option<i32>) -> io::Result<()> {
-            self.observe_until(leader, None)
+            self.observe_until(leader, None, None)
         }
 
         pub(super) fn observe_until(
             &mut self,
             leader: Option<i32>,
             deadline: Option<tokio::time::Instant>,
+            required_group: Option<i32>,
         ) -> io::Result<()> {
             let mut work: Vec<_> = leader.into_iter().map(|pid| (pid, None)).collect();
             work.extend(self.0.iter().map(|(&pid, &birth)| (pid, Some(birth))));
@@ -1365,13 +1386,18 @@ mod darwin_descendants {
                 if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
-                if let Some(birth) = expected
-                    && info(parent)?.map(|(birth, _)| birth) != Some(birth)
-                {
-                    if self.0.get(&parent) == Some(&birth) {
-                        self.0.remove(&parent);
+                if let Some(birth) = expected {
+                    match info(parent)? {
+                        Some((current, _, group)) if current == birth => {
+                            require_group(required_group, group)?;
+                        }
+                        _ => {
+                            if self.0.get(&parent) == Some(&birth) {
+                                self.0.remove(&parent);
+                            }
+                            continue;
+                        }
                     }
-                    continue;
                 }
                 if !walked.insert(parent) {
                     continue;
@@ -1380,10 +1406,12 @@ mod darwin_descendants {
                     if pid <= 1 || Some(pid) == leader {
                         continue;
                     }
-                    if let Some((birth, ppid)) = info(pid)?
+                    if let Some((birth, ppid, group)) = info(pid)?
                         && ppid == parent
-                        && (expected.is_none() || info(parent)?.map(|(birth, _)| birth) == expected)
+                        && (expected.is_none()
+                            || info(parent)?.map(|(birth, _, _)| birth) == expected)
                     {
+                        require_group(required_group, group)?;
                         self.0.insert(pid, birth);
                         work.push((pid, Some(birth)));
                     }
@@ -1457,7 +1485,7 @@ mod darwin_descendants {
 
         let mut stand_in = Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let pid = stand_in.id() as i32;
-        let (birth, _) = info(pid).unwrap().unwrap();
+        let (birth, _, _) = info(pid).unwrap().unwrap();
         let previous_birth = Birth(birth.0, birth.1 ^ 1);
         let mut descendants = Descendants(BTreeMap::from([(pid, previous_birth)]));
         let observed = descendants.observe(None);
@@ -1503,11 +1531,15 @@ impl Tree {
     }
 
     #[cfg(target_os = "macos")]
-    fn observe_descendants(&mut self) -> io::Result<()> {
-        if let Some(descendants) = self.descendants.as_mut() {
-            descendants.observe(Some(self.pid))?;
+    pub(super) fn observe_descendants(&mut self) -> io::Result<()> {
+        let group = self.pipe_observation_failed.map(|_| self.pid);
+        let result = self.descendants.as_mut().map_or(Ok(()), |descendants| {
+            descendants.observe_until(Some(self.pid), None, group)
+        });
+        if let Some(failed) = &mut self.pipe_observation_failed {
+            *failed |= result.is_err();
         }
-        Ok(())
+        result
     }
 
     /// Wait for the leader's exit code without reaping it. Cancel safe.
@@ -1542,6 +1574,10 @@ impl Tree {
     /// True when the leader exited and a scan shows no other member that
     /// counts. Conclusive only right after a SIGKILL to the group.
     fn empty(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.pipe_observation_failed.is_some() {
+            let _ = self.observe_descendants();
+        }
         if hooks::cleanup_fault(self.label) || self.exited().is_none() {
             return false;
         }
@@ -1550,7 +1586,9 @@ impl Tree {
             return true;
         }
         #[cfg(target_os = "macos")]
-        let _ = self.observe_descendants();
+        if self.pipe_observation_failed.is_none() {
+            let _ = self.observe_descendants();
+        }
         members(self.pid).is_ok_and(|found| only_leader_left(&found, self.pid))
     }
 
@@ -1669,14 +1707,22 @@ impl Tree {
 
     /// Confirm escaped descendants exited without signalling a reusable PID.
     #[cfg(target_os = "macos")]
-    pub async fn wait_for_auth_descendants(&mut self, deadline: tokio::time::Instant) -> bool {
+    pub async fn wait_for_observed_descendants(&mut self, deadline: tokio::time::Instant) -> bool {
+        if self.pipe_observation_failed == Some(true) {
+            return false;
+        }
         let Some(descendants) = self.descendants.as_mut() else {
             return true;
         };
         loop {
             // The group leader has been reaped. Only follow identities already observed.
-            if descendants.observe_until(None, Some(deadline)).is_ok() && descendants.is_empty() {
+            let group = self.pipe_observation_failed.map(|_| self.pid);
+            let observed = descendants.observe_until(None, Some(deadline), group);
+            if observed.is_ok() && descendants.is_empty() {
                 return true;
+            }
+            if group.is_some() && observed.is_err() {
+                return false;
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {

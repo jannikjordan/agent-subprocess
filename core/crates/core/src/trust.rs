@@ -156,6 +156,7 @@ struct Snapshot {
 
 struct Edit {
     semantic: Value,
+    alternate_semantic: Option<Value>,
     state: State,
     future_linked_checkouts: Option<&'static str>,
 }
@@ -171,7 +172,7 @@ trait Adapter {
     // After commit, read opens fresh native state independently of the write response.
     // The adapter attests effective trust for the target and required neighboring paths.
     async fn read(&mut self, paths: &Paths, raw: &[u8], deadline: Instant) -> Result<Snapshot>;
-    fn edit(&self, paths: &Paths, before: &Snapshot, action: Action) -> Result<Edit>;
+    fn edit(&self, paths: &Paths, before: &Snapshot, raw: &[u8], action: Action) -> Result<Edit>;
     async fn commit(
         &mut self,
         paths: &Paths,
@@ -313,7 +314,10 @@ impl Transaction<'_> {
         if adapter.writer_detected() {
             return Err(BUSY);
         }
-        let _lock = paths.lock()?;
+        let _lock = paths.lock(
+            self.provider == Provider::Codex
+                && (self.request.action == Action::Inspect || self.request.dry_run),
+        )?;
         stopped(self.stop, self.deadline)?;
         let scope = paths.scope(self.provider, self.request.action, self.deadline)?;
         // A read can start a helper even if it fails or the token later proves stale.
@@ -324,31 +328,31 @@ impl Transaction<'_> {
             .await;
         let cleanup_end = Instant::now() + Duration::from_secs(5);
         progress.helper_stopped = adapter.cleanup(cleanup_end).await;
-        let scope_drift = scope.recheck_namespace(cleanup_end).is_err();
-        if paths.recheck_store(&expected, cleanup_end).is_err() {
-            progress.mutation = "unknown";
-            return Err(VERIFY);
-        }
-        if scope_drift {
-            // A changed workspace does not undo proof that the original store stayed intact.
-            if progress.helper_stopped && progress.mutation == "not_started" && result.is_err() {
-                return Err(DRIFT);
+        if progress.helper_stopped {
+            let scope_drift = scope.recheck_namespace(cleanup_end).is_err();
+            if paths.recheck_store(&expected, cleanup_end).is_err() {
+                progress.mutation = "unknown";
+                return Err(VERIFY);
             }
+            if scope_drift {
+                // A changed workspace does not undo proof that the original store stayed intact.
+                if progress.mutation == "not_started" && result.is_err() {
+                    return Err(DRIFT);
+                }
+                progress.mutation = "unknown";
+                return Err(VERIFY);
+            }
+        } else if progress.mutation != "verified_changed" {
             progress.mutation = "unknown";
-            return Err(VERIFY);
         }
-        if !progress.helper_stopped && progress.mutation != "verified_changed" {
-            progress.mutation = "unknown";
-        }
-        let interruption = stopped(self.stop, self.deadline);
         if matches!(&result, Err(error) if error.1 == VERIFY.1) {
             return result;
         }
-        interruption?;
-        match result {
-            Ok(_) if !progress.helper_stopped => Err(TEARDOWN),
-            result => result,
+        stopped(self.stop, self.deadline)?;
+        if !progress.helper_stopped {
+            return result.and(Err(TEARDOWN));
         }
+        result
     }
 
     async fn apply(
@@ -373,11 +377,11 @@ impl Transaction<'_> {
             "disposition": "inspected",
         });
         if action != Action::Inspect {
-            let edit = adapter.edit(paths, &before, action)?;
+            let edit = adapter.edit(paths, &before, &expected.bytes, action)?;
             if let Some(path) = &edit.state.inherited_from {
                 paths::canonical_directory(path)?;
             }
-            let digest = json!([
+            let mut digest = json!([
                 1,
                 self.provider.name(),
                 before.inputs.installation,
@@ -395,6 +399,12 @@ impl Transaction<'_> {
                 edit.state,
                 edit.future_linked_checkouts
             ]);
+            if let Some(alternate) = &edit.alternate_semantic {
+                digest
+                    .as_array_mut()
+                    .expect("preview digest array")
+                    .push(alternate.clone());
+            }
             let token = format!(
                 "v1:{}",
                 sha256::hex(serde_json::to_vec(&digest).map_err(|_| VERIFY)?)
@@ -434,13 +444,17 @@ impl Transaction<'_> {
                 if progress.mutation == "not_started" {
                     return committed.and(Err(VERIFY));
                 }
+                if matches!(&committed, Err(error) if error.1 == TEARDOWN.1) {
+                    return Err(VERIFY);
+                }
                 let after_file = FileSnapshot::read(&paths.store).map_err(|_| VERIFY)?;
                 let after = adapter
                     .read(paths, &after_file.bytes, end)
                     .await
                     .map_err(|_| VERIFY)?;
                 paths.recheck(scope, &after_file, end).map_err(|_| VERIFY)?;
-                if after.semantic == edit.semantic
+                if (after.semantic == edit.semantic
+                    || edit.alternate_semantic.as_ref() == Some(&after.semantic))
                     && after.state == edit.state
                     && after.inputs == before.inputs
                     && after.outside_scope == before.outside_scope

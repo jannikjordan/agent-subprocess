@@ -126,6 +126,54 @@ fn default_profile_container(path: &Path) -> bool {
         })
 }
 
+/// Resolve the sandbox alias in this machine's account database only.
+fn codex_sandbox_sid() -> io::Result<Vec<usize>> {
+    use windows_sys::Win32::Security::{LookupAccountNameW, SidTypeAlias};
+    use windows_sys::Win32::System::WindowsProgramming::GetComputerNameW;
+
+    let mut machine = [0u16; 256];
+    let mut machine_len = machine.len() as u32;
+    // SAFETY: the name buffer is writable and its length is supplied in UTF-16 units.
+    if unsafe { GetComputerNameW(machine.as_mut_ptr(), &mut machine_len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let machine = &machine[..machine_len as usize];
+    let name = machine
+        .iter()
+        .copied()
+        .chain(r"\CodexSandboxUsers".encode_utf16())
+        .chain([0])
+        .collect::<Vec<_>>();
+    let mut sid = vec![0usize; 18];
+    let mut sid_len = size_of_val(sid.as_slice()) as u32;
+    let mut domain = [0u16; 256];
+    let mut domain_len = domain.len() as u32;
+    let mut use_kind = 0;
+    // SAFETY: the account name is NUL terminated and both output buffers have the given sizes.
+    if unsafe {
+        LookupAccountNameW(
+            std::ptr::null(),
+            name.as_ptr(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut use_kind,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let domain = domain.split(|unit| *unit == 0).next().unwrap_or_default();
+    if use_kind != SidTypeAlias
+        || !String::from_utf16_lossy(machine)
+            .eq_ignore_ascii_case(&String::from_utf16_lossy(domain))
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(sid)
+}
+
 pub(crate) struct Namespace(Vec<usize>);
 
 impl Namespace {
@@ -247,6 +295,23 @@ impl Namespace {
         default_container: bool,
         descriptor_check: impl FnOnce(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) -> bool,
     ) -> io::Result<()> {
+        Self::inspect_acl(
+            file,
+            |owner, acl| {
+                // SAFETY: both pointers are valid for the duration of this callback.
+                unsafe {
+                    self.trusted(owner, private) && self.safe_acl(acl, private, default_container)
+                }
+            },
+            descriptor_check,
+        )
+    }
+
+    fn inspect_acl(
+        file: &File,
+        allowed: impl FnOnce(PSID, *const ACL) -> bool,
+        descriptor_check: impl FnOnce(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) -> bool,
+    ) -> io::Result<()> {
         let (mut owner, mut acl, mut descriptor) = (null_mut(), null_mut(), null_mut());
         // SAFETY: the handle and out pointers are valid. Both outputs point into descriptor.
         let status = unsafe {
@@ -264,13 +329,104 @@ impl Namespace {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
-        // SAFETY: the returned owner and ACL are valid until descriptor is freed.
-        let allowed = unsafe {
-            self.trusted(owner, private) && self.safe_acl(acl, private, default_container)
-        } && descriptor_check(descriptor);
+        let allowed = allowed(owner, acl) && descriptor_check(descriptor);
         unsafe { LocalFree(descriptor) };
         if !allowed {
             return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_codex_profile_readers(
+        &self,
+        profile: &Path,
+        store: &Path,
+    ) -> io::Result<()> {
+        let sid = codex_sandbox_sid()?;
+        self.verify_codex_reader_acl(profile, store, sid.as_ptr().cast_mut().cast())
+    }
+
+    fn verify_codex_reader_acl(
+        &self,
+        profile: &Path,
+        store: &Path,
+        sandbox: PSID,
+    ) -> io::Result<()> {
+        use windows_sys::Win32::Security::{
+            CONTAINER_INHERIT_ACE, INHERITED_ACE, OBJECT_INHERIT_ACE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+        for (path, directory) in [(profile, true), (store, false)] {
+            let file = OpenOptions::new()
+                .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            let info = file.metadata()?;
+            if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || if directory {
+                    !info.is_dir()
+                } else {
+                    !info.is_file()
+                }
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Self::inspect_acl(
+                &file,
+                |owner, acl| {
+                    // SAFETY: the callback borrows the security descriptor that owns these records.
+                    unsafe {
+                        if !self.trusted(owner, true)
+                            || acl.is_null()
+                            || EqualSid(owner, sandbox) != 0
+                        {
+                            return false;
+                        }
+                        let mut group_seen = false;
+                        for index in 0..u32::from((*acl).AceCount) {
+                            let mut raw = null_mut::<c_void>();
+                            if GetAce(acl, index, &mut raw) == 0 {
+                                return false;
+                            }
+                            let header = &*raw.cast::<ACE_HEADER>();
+                            let offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                            if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+                                || usize::from(header.AceSize) < offset + 8
+                            {
+                                return false;
+                            }
+                            let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
+                            let sid = addr_of!(ace.SidStart).cast::<u8>();
+                            if usize::from(header.AceSize)
+                                < offset + 8 + usize::from(*sid.add(1)) * 4
+                            {
+                                return false;
+                            }
+                            let sid = sid.cast_mut().cast();
+                            if self.trusted(sid, true) {
+                                continue;
+                            }
+                            let flags = u32::from(header.AceFlags);
+                            let expected = if directory {
+                                CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+                            } else {
+                                0
+                            };
+                            if group_seen
+                                || EqualSid(sid, sandbox) == 0
+                                || ace.Mask != FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+                                || flags & !INHERITED_ACE != expected
+                            {
+                                return false;
+                            }
+                            group_seen = true;
+                        }
+                        group_seen
+                    }
+                },
+                |_| true,
+            )?;
         }
         Ok(())
     }
@@ -338,6 +494,98 @@ impl Namespace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trust_read_acl_checks_existing_store_and_rejects_extra_rights() {
+        use windows_sys::Win32::Security::CreateWellKnownSid;
+        use windows_sys::Win32::Storage::FileSystem::CREATE_NEW;
+
+        let temp = platform::TemporaryDirectory::new_unicode().unwrap();
+        let security = Namespace::new().unwrap();
+        let mut owner_text = null_mut();
+        // SAFETY: the owner SID and output pointer are valid.
+        assert_ne!(
+            unsafe { ConvertSidToStringSidW(security.user(), &mut owner_text) },
+            0
+        );
+        // SAFETY: the output is a NUL-terminated string allocated by Windows.
+        let owner = unsafe { platform::wide_string(owner_text) };
+        let owner = owner.to_str().unwrap();
+        unsafe { LocalFree(owner_text.cast()) };
+
+        // Inject a built-in SID to exercise the exact ACL checker without
+        // creating local groups or adding a production SID lookup override.
+        let mut sid = [0usize; 18];
+        let mut length = size_of_val(&sid) as u32;
+        // SAFETY: the aligned output SID buffer is writable.
+        assert_ne!(
+            unsafe {
+                CreateWellKnownSid(
+                    WinBuiltinUsersSid,
+                    null_mut(),
+                    sid.as_mut_ptr().cast(),
+                    &mut length,
+                )
+            },
+            0
+        );
+        let sid = sid.as_mut_ptr().cast();
+        for (index, rights, protected_store) in
+            [(0, "FRFX", false), (1, "FRFX", true), (2, "FRFXFW", false)]
+        {
+            let profile = temp.path().join(index.to_string());
+            let descriptor = platform::SecurityDescriptor::new(&format!(
+                "O:{owner}D:P(A;OICI;FA;;;{owner})(A;OICI;{rights};;;BU)"
+            ))
+            .unwrap();
+            let wide = platform::wide_path(&profile);
+            // SAFETY: the path and security attributes remain alive through this call.
+            assert_ne!(
+                unsafe { CreateDirectoryW(wide.as_ptr(), &descriptor.attributes()) },
+                0
+            );
+            let store = profile.join("config.toml");
+            if protected_store {
+                drop(security.open_file(&store).unwrap());
+            } else {
+                // Keep the inherited DACL while fixing ownership to the user SID.
+                // The runner's token default owner may be Administrators.
+                let owner_descriptor =
+                    platform::SecurityDescriptor::new(&format!("O:{owner}")).unwrap();
+                let wide_store = platform::wide_path(&store);
+                // SAFETY: the path and security attributes are valid for the call.
+                let handle = unsafe {
+                    CreateFileW(
+                        wide_store.as_ptr(),
+                        GENERIC_WRITE,
+                        FILE_SHARE_READ,
+                        &owner_descriptor.attributes(),
+                        CREATE_NEW,
+                        FILE_FLAG_OPEN_REPARSE_POINT,
+                        null_mut(),
+                    )
+                };
+                assert_ne!(
+                    handle,
+                    INVALID_HANDLE_VALUE,
+                    "{}",
+                    io::Error::last_os_error()
+                );
+                // SAFETY: the successful call returned a new owned file handle.
+                drop(unsafe { File::from_raw_handle(handle) });
+            }
+
+            let result = security.verify_codex_reader_acl(&profile, &store, sid);
+            assert_eq!(result.is_ok(), index == 0, "case {index}: {result:?}");
+            assert!(
+                security
+                    .verify_codex_profile_readers(&profile, &store)
+                    .is_err()
+            );
+            let lock = profile.join(".agent-subprocess-config.toml.lock");
+            assert!(security.open_file(&lock).is_ok());
+        }
+    }
 
     #[test]
     fn detects_a_substituted_drive_from_the_active_target() {

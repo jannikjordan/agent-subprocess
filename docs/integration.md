@@ -366,10 +366,30 @@ close it before opening the maintenance window. The library only sees
 server policy already delivered to that cache. Codex App Server startup
 may create ancillary files in the selected profile, even during preview
 or inspection. Trust-store verification covers `config.toml`, while the
-host maintenance window covers the entire profile. On Windows, Claude
-trust maintenance refuses apply before staging until its replacement
-failure behavior is qualified.
+host maintenance window covers the entire profile. On Unix, the profile
+directory must be owned by the current user with mode 0700. This protects
+the lock and replacement files in the profile. Set `chmod 700` on the
+directory and remove any extended ACL on macOS. Codex checks the parent
+and sibling directories for trust changes. Use a workspace parent with
+at most 128 entries and 31 sibling directories. Codex deletes project
+tables that contain only trust on revoke. Move comments attached to the
+trust entry or to a table that revoke would delete before requesting a
+preview. On Windows, Claude trust maintenance refuses apply before
+staging until its replacement failure behavior is qualified.
 [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
+
+On Windows, trust changes require a separate profile directory owned by
+your account with ACL inheritance disabled and access granted only to
+your account. Set `CODEX_HOME` or `CLAUDE_CONFIG_DIR` to its absolute path.
+Codex inspection and previews also accept the machine-local
+`CodexSandboxUsers` group when the directory grants exactly inheritable
+read and execute, the existing `config.toml` already grants the same
+rights, and both ACLs grant access only to the owner and that group.
+The sidecar lock stays owner-only. An owner-only store under an
+inheritable group grant fails this check. Codex does not expose a way to
+attest a staging file's DACL before writing config content to it, so
+the exception does not authorize applying a change. Leave the existing
+sandbox ACLs in place. [Windows file security and access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights)
 
 Pass an existing, canonical, absolute path to the exact folder the
 provider will trust. The operation refuses the home and filesystem roots,
@@ -377,9 +397,9 @@ aliases, ambiguous keys, redirected subfolders and linked checkouts. A
 scope error can provide an effective root for display and a new request.
 A main checkout with any registered linked checkout cannot receive a
 grant. Trust can cover descendants. A linked checkout created after a
-main-checkout grant inherited Codex trust in offline native probes.
-Claude's linked-checkout behavior is pending live qualification. Show
-the reported `future_linked_checkouts` effect when confirming a grant.
+main-checkout grant can inherit trust. Codex and Claude report
+`future_linked_checkouts="may_inherit"` in the grant preview for a main
+checkout. Show this effect when confirming a grant.
 
 The host must exclude all writers to the profile and its aliases before
 each call, including native, IDE, background, SDK and manual writers. Hold
@@ -416,6 +436,12 @@ stale entry needs native or manual cleanup.
 
 Read both states on the result, including `WorkspaceTrustError.result`.
 Keep profile admission closed while `helper_state` is `unconfirmed`.
+On macOS, the core polls helper descendants during Codex trust operations.
+If the core observes a descendant leave the helper's process group or
+cannot confirm settlement, it skips readback and reports an unknown
+mutation state. A descendant can keep running after the operation ends,
+including one that reparented before the core observed it. Helpers
+launched by `launchd` are outside the process tree.
 After confirmed teardown, an `unknown` mutation permits a new
 inspection under a verified window. Use that result to decide whether
 to offer another preview. Avoid automatic mutation retries after

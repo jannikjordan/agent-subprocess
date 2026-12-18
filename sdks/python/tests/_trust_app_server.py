@@ -4,7 +4,10 @@ import copy
 import hashlib
 import json
 import os
+import signal
+import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
@@ -33,14 +36,32 @@ def main():
             print(json.dumps({"event": event, "helper": helper, **fields}), file=output)
 
     record("start")
+    if mode == "slow-commit" and after_write:
+        commit = next(event for event in earlier if event["event"] == "commit-replied")
+        try:
+            os.kill(commit["pid"], 0)
+        except ProcessLookupError:
+            record("commit-settled")
+        else:
+            raise AssertionError("readback started while the commit helper was still alive")
+    remote_status = {"method": "remoteControl/status/changed",
+                     "params": {"status": "disabled"}, "emittedAtMs": 1}
     for line in sys.stdin:
         frame = json.loads(line)
+        if "error" in frame:
+            continue
         method = frame["method"]
         if method == "initialized":
+            if mode == "after-init-notice":
+                print(json.dumps(remote_status), flush=True)
             continue
         if method == "initialize":
+            if mode.startswith("startup-") or (mode == "readback-notice" and after_write):
+                print(json.dumps(remote_status), flush=True)
+            if mode == "startup-request":
+                print(json.dumps({"id": "fixture-request", "method": "fixture/request"}), flush=True)
             result = {
-                "codexHome": str(profile), "userAgent": "fixture",
+                "codexHome": str(profile.parent if mode == "startup-wrong-home" else profile), "userAgent": "fixture",
                 "platformFamily": "windows" if os.name == "nt" else "unix",
                 "platformOs": sys.platform,
             }
@@ -63,6 +84,16 @@ def main():
                     f"projects.{key}.trust_level": metadata
                     for key, project in projects.items() if "trust_level" in project
                 }
+                if mode == "config-warning":
+                    print(json.dumps({"method": "configWarning",
+                                      "params": {"summary": "Legacy setting"}}), flush=True)
+                if mode == "normalized":
+                    user = {key: value for key, value in user.items() if key != "notify"}
+                # This setting is irrelevant to trust and need not be representable
+                # in JSON. The native store still has to retain its exact value.
+                if mode in ("rewrite-inf", "preserve-inf"):
+                    user.pop("fixture_float")
+                    effective.pop("fixture_float")
                 layers = [{**metadata, "config": user}]
                 if mode == "managed":
                     layers.append({
@@ -103,6 +134,7 @@ def main():
                 elif tail:
                     assert params["value"] is None
                     project.pop("trust_level")
+                    assert project, "Removing the last project field must delete its table"
                 else:
                     assert params["value"] is None
                     del user["projects"][key]
@@ -114,15 +146,36 @@ def main():
                     for line in before.splitlines(keepends=True) if line.startswith(b"#")
                 )
                 lines = []
+                if mode in ("rewrite-inf", "preserve-inf"):
+                    user.pop("fixture_float")
+                    lines.append("fixture_float = " + ("-inf" if mode == "rewrite-inf" else "inf"))
                 lines.extend(f"{name} = {json.dumps(value)}" for name, value in user.items() if name != "projects")
-                lines.append("[projects]")
+                if mode != "prune-projects" or user["projects"]:
+                    lines.append("[projects]")
                 for path, values in user["projects"].items():
                     lines.append(f"[projects.{json.dumps(path, ensure_ascii=False)}]")
                     lines.extend(f"{name} = {json.dumps(value)}" for name, value in values.items())
                 store.write_bytes(comments + newline.join(line.encode() for line in lines) + newline)
                 result = {"status": "ok", "version": "new-version", "filePath": str(store)}
+        if method == "config/value/write" and mode == "slow-commit":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            record("commit-replied", pid=os.getpid())
+        if method == "config/value/write" and mode in ("escaped-commit", "short-escaped-commit"):
+            done = store.parent / "descendant-exited"
+            subprocess.Popen(
+                [sys.executable, "-c",
+                 "import pathlib, sys, time; time.sleep(float(sys.argv[2])); pathlib.Path(sys.argv[1]).touch()",
+                 str(done), "7" if mode == "escaped-commit" else "1"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            time.sleep(0.1)
         print(json.dumps({"id": frame["id"], "result": result}), flush=True)
+        if method == "config/value/write" and mode == "slow-commit":
+            time.sleep(8)
     record("exit")
+    if mode == "readback-nonzero" and after_write:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -200,12 +200,13 @@ impl Adapter for Fake {
         })
     }
 
-    fn edit(&self, _: &Paths, before: &Snapshot, action: Action) -> Result<Edit> {
+    fn edit(&self, _: &Paths, before: &Snapshot, _: &[u8], action: Action) -> Result<Edit> {
         let trust = action == Action::Grant;
         let (_, unrelated) = before.revision.split_once('\n').unwrap();
         let state = state(trust);
         let semantic = json!(format!("{}\n{unrelated}", state.stored));
         Ok(Edit {
+            alternate_semantic: None,
             semantic,
             state,
             future_linked_checkouts: None,
@@ -482,7 +483,7 @@ async fn cancellation_separates_readback_from_cleanup() {
         f.adapter.cleanup_check = Some(Box::new(move || {
             attempt_host_writer(paths.profile.clone());
             assert!(matches!(
-                paths.lock(),
+                paths.lock(false),
                 Err(Problem(_, "workspace_trust_lock_busy", _, _))
             ));
         }));
@@ -528,13 +529,13 @@ fn sidecar_serializes_processes_even_after_config_replacement() {
     if let Some(base) = std::env::var_os(CHILD).map(PathBuf::from) {
         let f = reopen(&base);
         let paths = Paths::new(&f.workspace, &base, f.profile, "config").unwrap();
-        assert_eq!(paths.lock().unwrap_err().1, LOCKED.1);
+        assert_eq!(paths.lock(false).unwrap_err().1, LOCKED.1);
         return;
     }
     let dir = TemporaryDirectory::new().unwrap();
     let f = Fixture::new(dir.path());
     let paths = Paths::new(&f.workspace, dir.path(), f.profile, "config").unwrap();
-    let lock = paths.lock().unwrap();
+    let lock = paths.lock(false).unwrap();
     fs::rename(&paths.store, paths.profile.join("before")).unwrap();
     fs::write(&paths.store, "absent\nkeep").unwrap();
     let result = std::process::Command::new(std::env::current_exe().unwrap())
@@ -551,7 +552,7 @@ fn sidecar_serializes_processes_even_after_config_replacement() {
         String::from_utf8_lossy(&result.stdout)
     );
     drop(lock);
-    assert!(paths.lock().is_ok());
+    assert!(paths.lock(false).is_ok());
 }
 
 #[tokio::test]
@@ -905,14 +906,14 @@ fn the_sidecar_requires_the_worker_only_profile_acl() {
     let dir = TemporaryDirectory::new().unwrap();
     let fixture = Fixture::new(dir.path());
     let permitted = Paths::new(&fixture.workspace, dir.path(), fixture.profile, "config").unwrap();
-    assert!(permitted.lock().is_ok());
+    assert!(permitted.lock(false).is_ok());
 
     // This directory grants SYSTEM and Administrators access in addition to Owner Rights.
     let profile = dir.path().join("probe-private");
     platform::create_private_directory(&profile).unwrap();
     let refused = Paths::new(&fixture.workspace, dir.path(), profile.clone(), "config").unwrap();
     fs::write(&refused.store, b"absent\nkeep").unwrap();
-    assert_eq!(refused.lock().unwrap_err().1, UNQUALIFIED.1);
+    assert_eq!(refused.lock(false).unwrap_err().1, UNQUALIFIED.1);
     assert!(!profile.join(".agent-subprocess-config.lock").exists());
     assert_eq!(fs::read(refused.store).unwrap(), b"absent\nkeep");
 }

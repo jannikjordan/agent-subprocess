@@ -27,6 +27,13 @@
 
 ### Fixed
 
+- Codex workspace trust tolerates advisory App Server notifications and
+  verifies unrelated settings against the on-disk config. Revoke removes
+  trust-only project tables. Trust refusals explain the profile permissions
+  and workspace parent limits. On Windows, Codex inspection and previews
+  accept the sandbox group's read and execute ACE when the existing store
+  grants the same access. Writes still require an owner-only profile.
+- Claude grant previews report that future linked checkouts may inherit trust.
 - Codex device sign-in reports disabled device authorization consistently
   and points users to ChatGPT Security settings on timeout.
 - Accept trailing backslashes inside Git configuration comments during scope checks.

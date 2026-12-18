@@ -258,26 +258,36 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
 
 
 
-def make_trust_profile(path):
-    """Match the core's owner-only claim directory permissions."""
+def make_trust_profile(path, *, extra_windows_ace=""):
+    """Create the profile with its final ACL before creating any files."""
     if sys.platform != "win32":
         path.mkdir(mode=0o700)
         return
     # Windows mkdir mode is ignored by Python 3.11. The trust sidecar requires
     # an explicit owner SID and rejects grants to other SIDs, including administrators.
-    subprocess.run(
+    result = subprocess.run(
         [
             str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
             "-NoProfile", "-NonInteractive", "-Command",
             "$ErrorActionPreference = 'Stop'; "
             "$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
             "$security = [System.Security.AccessControl.DirectorySecurity]::new(); "
-            '$security.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;OICI;FA;;;${sid})"); '
+            '$sddl = "O:${sid}D:P(A;OICI;FA;;;${sid})" + $env:AGENT_SUBPROCESS_TEST_PROFILE_ACE; '
+            "$security.SetSecurityDescriptorSddlForm($sddl); "
             "[void][System.IO.Directory]::CreateDirectory($env:AGENT_SUBPROCESS_TEST_PROFILE, $security)",
         ],
-        env={**os.environ, "AGENT_SUBPROCESS_TEST_PROFILE": str(path)},
-        check=True, timeout=120,
+        env={
+            **os.environ,
+            "AGENT_SUBPROCESS_TEST_PROFILE": str(path),
+            "AGENT_SUBPROCESS_TEST_PROFILE_ACE": extra_windows_ace,
+        },
+        capture_output=True, text=True, errors="replace", timeout=120,
     )
+    if result.returncode:
+        raise AssertionError(
+            f"Profile ACL setup exited with {result.returncode}\n{result.stderr}"
+        )
+
 
 class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     """Run trust maintenance through the actual Rust transaction and native adapters."""
@@ -287,13 +297,13 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 
-    def native(self, provider, default_profile=False):
+    def native(self, provider, default_profile=False, *, extra_windows_ace=""):
         core = real_core()
         workspace = self.root / ('work.with."quote\\and.ü' if sys.platform != "win32" else "work.with.ü")
         workspace.mkdir()
         (self.root / "undecided-sibling").mkdir()
         profile = self.root / "profile"
-        make_trust_profile(profile)
+        make_trust_profile(profile, extra_windows_ace=extra_windows_ace)
         (self.root / "policy").mkdir()
         make_trust_profile(self.root / "elsewhere")
         mode = profile / "fixture-mode"
@@ -375,9 +385,7 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             revoked = await client.revoke_workspace_trust("codex", workspace, consent=True,
                                                           preview_token=reverse.report.preview_token, **options)
             self.assertEqual(revoked.report.current.stored, "absent")
-            expected = tomllib.loads(original)
-            expected["projects"][str(workspace)] = {}
-            self.assertEqual(tomllib.loads(store.read_text("utf-8")), expected)
+            self.assertEqual(tomllib.loads(store.read_text("utf-8")), tomllib.loads(original))
         self.assertTrue((store.parent / "known-side-effect").is_file())
         store.write_text(original + f'[projects.{key}]\ntrust_level = "trusted"\nother = 17\n', encoding="utf-8")
         before = store.read_bytes()
@@ -416,6 +424,9 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         original = f'{{"account":{{"number":{sentinel}}},"projects":{{{key}:{{"untouched":3}}}}}}'
         store.write_text(original, encoding="utf-8")
         options = {"maintenance_window": True}
+        (workspace / ".git/objects").mkdir(parents=True)
+        (workspace / ".git/refs/heads").mkdir(parents=True)
+        (workspace / ".git/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
         initial = await client.inspect_workspace_trust("claude", workspace, **options)
         original_access = store.stat()
         self.assertEqual(initial.report.current.effective, "undecided")
@@ -426,6 +437,8 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             (client.grant_workspace_trust, "trusted", "changed"),
         ]:
             preview = await action("claude", workspace, dry_run=True, **options)
+            self.assertEqual(preview.report.future_linked_checkouts,
+                             "may_inherit" if action == client.grant_workspace_trust else None)
             result = await action("claude", workspace, consent=True,
                                   preview_token=preview.report.preview_token, **options)
             self.assertEqual((result.report.current.stored, result.report.disposition), (expected, disposition))
@@ -532,14 +545,185 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         preview = await client.revoke_workspace_trust("codex", workspace, dry_run=True, **options)
         await client.revoke_workspace_trust("codex", workspace, consent=True,
                                            preview_token=preview.report.preview_token, **options)
-        self.assertEqual(tomllib.loads(store.read_text("utf-8")), {"projects": {str(workspace): {}}})
+        self.assertEqual(tomllib.loads(store.read_text("utf-8")), {"projects": {}})
         store.write_bytes(before)
+        for index in range(32):
+            (self.root / f"sibling-{index}").mkdir()
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.inspect_workspace_trust("codex", workspace, **options)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
+        self.assertIn("31 sibling directories", failed.exception.result.message)
         for index in range(129):
             (self.root / f"entry-{index}").touch()
         with self.assertRaises(WorkspaceTrustError) as failed:
             await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
         self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
+        self.assertIn("128 entries", failed.exception.result.message)
         self.assertEqual(store.read_bytes(), before)
+
+    @needs_debug_core
+    async def test_codex_revoke_preview_preserves_attached_comments(self):
+        client, workspace, store, _ = self.native("codex")
+        key = json.dumps(str(workspace), ensure_ascii=False)
+        for config in (
+            f'# above table\n[projects.{key}]\ntrust_level = "trusted"\n',
+            f'[projects.{key}]\ntrust_level = "trusted" # inline\n',
+            f'[projects.{key}]\ntrust_level = "trusted" # inline\nother = 17\n',
+            f'projects.{key}.trust_level = "trusted" # dotted\n',
+        ):
+            store.write_text(config, encoding="utf-8")
+            with self.assertRaises(WorkspaceTrustError) as failed:
+                await client.revoke_workspace_trust("codex", workspace, dry_run=True,
+                                                    maintenance_window=True)
+            self.assertEqual(failed.exception.result.reason, "workspace_trust_config")
+            self.assertIn("Move those comments", failed.exception.result.message)
+            self.assertEqual(store.read_text("utf-8"), config)
+
+    @needs_debug_core
+    async def test_codex_advisory_notifications_and_normalized_user_layer(self):
+        client, workspace, store, mode = self.native("codex")
+        options = {"maintenance_window": True}
+        original = 'notify = ["true"]\napproval_policy = "never"\nservice_tier = "fast"\n'
+        for behavior in ("normalized", "config-warning", "startup-notice",
+                         "after-init-notice", "readback-notice", "readback-nonzero"):
+            (store.parent / "helper-events.jsonl").unlink(missing_ok=True)
+            mode.write_text(behavior, encoding="utf-8")
+            store.write_text(original, encoding="utf-8")
+            inspected = await client.inspect_workspace_trust("codex", workspace, **options)
+            self.assertEqual(inspected.report.current.stored, "absent")
+            preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+            applied = await client.grant_workspace_trust("codex", workspace, consent=True,
+                                                         preview_token=preview.report.preview_token, **options)
+            self.assertEqual(applied.mutation_state, "verified_changed")
+            for key, value in tomllib.loads(original).items():
+                self.assertEqual(tomllib.loads(store.read_text("utf-8"))[key], value)
+
+    @needs_debug_core
+    async def test_codex_preserves_nonfinite_values(self):
+        client, workspace, store, mode = self.native("codex")
+        options = {"maintenance_window": True}
+        for behavior in ("preserve-inf", "rewrite-inf"):
+            store.write_text("fixture_float = inf\n", encoding="utf-8")
+            mode.write_text(behavior, encoding="utf-8")
+            preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+            if behavior == "preserve-inf":
+                applied = await client.grant_workspace_trust("codex", workspace, consent=True,
+                                                             preview_token=preview.report.preview_token, **options)
+                self.assertEqual(applied.mutation_state, "verified_changed")
+            else:
+                with self.assertRaises(WorkspaceTrustError) as failed:
+                    await client.grant_workspace_trust("codex", workspace, consent=True,
+                                                       preview_token=preview.report.preview_token, **options)
+                self.assertEqual(failed.exception.result.mutation_state, "unknown")
+                self.assertIn("fixture_float = -inf", store.read_text("utf-8"))
+
+    @needs_debug_core
+    async def test_codex_can_prune_only_an_implicit_projects_parent(self):
+        client, workspace, store, mode = self.native("codex")
+        options = {"maintenance_window": True}
+        mode.write_text("prune-projects", encoding="utf-8")
+        key = json.dumps(str(workspace), ensure_ascii=False)
+        trust = f'[projects.{key}]\ntrust_level = "trusted"\n'
+        for explicit in ("", "[projects]\n", f'projects = {{{key} = {{trust_level = "trusted"}}}}\n'):
+            store.write_text(explicit if explicit.startswith("projects =") else explicit + trust,
+                             encoding="utf-8")
+            preview = await client.revoke_workspace_trust("codex", workspace, dry_run=True, **options)
+            if explicit:
+                with self.assertRaises(WorkspaceTrustError) as failed:
+                    await client.revoke_workspace_trust("codex", workspace, consent=True,
+                                                        preview_token=preview.report.preview_token, **options)
+                self.assertEqual(failed.exception.result.mutation_state, "unknown")
+            else:
+                revoked = await client.revoke_workspace_trust("codex", workspace, consent=True,
+                                                              preview_token=preview.report.preview_token, **options)
+                self.assertEqual(revoked.mutation_state, "verified_changed")
+
+    @needs_debug_core
+    async def test_codex_advisory_startup_keeps_handshake_refusals(self):
+        client, workspace, store, mode = self.native("codex")
+        events = store.parent / "helper-events.jsonl"
+        for behavior in ("startup-request", "startup-wrong-home"):
+            events.unlink(missing_ok=True)
+            mode.write_text(behavior, encoding="utf-8")
+            with self.assertRaises(WorkspaceTrustError) as failed:
+                await client.grant_workspace_trust("codex", workspace, dry_run=True,
+                                                   maintenance_window=True)
+            self.assertEqual(failed.exception.result.reason, "workspace_trust_verification_failed")
+            self.assertEqual(failed.exception.result.mutation_state, "not_started")
+            self.assertNotIn('"event": "read"', events.read_text("utf-8"))
+            self.assertEqual(store.read_bytes(), b"")
+
+    @needs_debug_core
+    @unittest.skipIf(os.name != "posix", "POSIX signal handling")
+    async def test_codex_commit_reply_survives_exit_timeout_after_teardown(self):
+        client, workspace, store, mode = self.native("codex")
+        mode.write_text("slow-commit", encoding="utf-8")
+        options = {"maintenance_window": True}
+        events = store.parent / "helper-events.jsonl"
+        preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+        events.unlink()
+        applied = await client.grant_workspace_trust("codex", workspace, consent=True,
+                                                     preview_token=preview.report.preview_token, **options)
+        self.assertEqual(applied.mutation_state, "verified_changed")
+        records = [json.loads(line) for line in events.read_text("utf-8").splitlines()]
+        self.assertIn({"event": "commit-settled", "helper": 2}, records)
+
+    @needs_debug_core
+    @unittest.skipUnless(sys.platform == "darwin", "macOS descendant observation")
+    async def test_codex_escaped_commit_descendant_blocks_readback(self):
+        client, workspace, store, mode = self.native("codex")
+        options = {"maintenance_window": True}
+        events = store.parent / "helper-events.jsonl"
+        done = store.parent / "descendant-exited"
+        for behavior in ("short-escaped-commit", "escaped-commit"):
+            with self.subTest(behavior=behavior):
+                events.unlink(missing_ok=True)
+                done.unlink(missing_ok=True)
+                store.write_bytes(b"")
+                mode.write_text(behavior, encoding="utf-8")
+                preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+                events.unlink()
+                try:
+                    with self.assertRaises(WorkspaceTrustError) as failed:
+                        await client.grant_workspace_trust("codex", workspace, consent=True,
+                                                           preview_token=preview.report.preview_token, **options)
+                    self.assertEqual(failed.exception.result.mutation_state, "unknown")
+                    self.assertEqual(failed.exception.result.helper_state, "unconfirmed")
+                    records = [json.loads(line) for line in events.read_text("utf-8").splitlines()]
+                    self.assertNotIn({"event": "start", "helper": 2}, records)
+                finally:
+                    async with asyncio.timeout(9):
+                        while not done.exists():
+                            await asyncio.sleep(0.05)
+
+    @needs_debug_core
+    @unittest.skipUnless(sys.platform == "win32", "Windows profile ACL")
+    async def test_codex_refuses_inheritable_read_execute_grant_with_remedy(self):
+        # Use the built-in Users SID so the refusal does not depend on a
+        # Codex sandbox group being provisioned on the test machine.
+        client, workspace, store, _ = self.native(
+            "codex", extra_windows_ace="(A;OICI;FRFX;;;BU)",
+        )
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.inspect_workspace_trust("codex", workspace, maintenance_window=True)
+        result = failed.exception.result
+        self.assertEqual(result.reason, "workspace_trust_unqualified")
+        self.assertEqual(result.mutation_state, "not_started")
+        self.assertIn("ACL inheritance disabled", result.message)
+        self.assertIn("CODEX_HOME or CLAUDE_CONFIG_DIR", result.message)
+        self.assertFalse((store.parent / ".agent-subprocess-config.toml.lock").exists())
+        self.assertFalse((store.parent / "helper-events.jsonl").exists())
+        self.assertEqual(store.read_bytes(), b"")
+
+    @needs_debug_core
+    @unittest.skipIf(os.name != "posix", "POSIX profile directory modes")
+    async def test_codex_profile_mode_refusal_names_remedy(self):
+        client, workspace, store, _ = self.native("codex")
+        store.parent.chmod(0o755)
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.inspect_workspace_trust("codex", workspace, maintenance_window=True)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
+        self.assertIn("chmod 700", failed.exception.result.message)
 
     @needs_debug_core
     async def test_claude_default_cache_blocks_confirmed_apply(self):

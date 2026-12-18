@@ -186,7 +186,7 @@ impl Adapter for Claude<'_> {
         })
     }
 
-    fn edit(&self, paths: &Paths, before: &Snapshot, action: Action) -> Result<Edit> {
+    fn edit(&self, paths: &Paths, before: &Snapshot, _: &[u8], action: Action) -> Result<Edit> {
         let mut doc = Document::parse(
             before.semantic.as_str().ok_or(CONFIG)?.as_bytes(),
             &paths.workspace,
@@ -205,9 +205,12 @@ impl Adapter for Claude<'_> {
         let encoded = doc.encode()?;
         Document::parse(encoded.as_bytes(), &paths.workspace)?;
         Ok(Edit {
+            alternate_semantic: None,
             state,
             semantic: json!(encoded),
-            future_linked_checkouts: None,
+            future_linked_checkouts: (action == Action::Grant
+                && paths.workspace.join(".git").is_dir())
+            .then_some("may_inherit"),
         })
     }
 
