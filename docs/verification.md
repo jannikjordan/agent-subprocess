@@ -867,9 +867,12 @@ federation fix in this release.
 
 ### Windows Claude Code activation
 
-Windows live qualification on dev revision `0d4f2c2` passed with elevated
-and filtered tokens and covered an Administrators-owned store. Claude Code's
-native trust check reported trusted after grant and untrusted after revoke.
+Windows live qualification on dev revision `0d4f2c2` passed with Claude
+Code 2.1.352. Testing covered elevated and filtered tokens and an
+Administrators-owned store. Claude Code's native trust check reported
+trusted after grant and untrusted after revoke. Preview and apply
+consistently refused a read-only store. Every call, including refusals,
+left no staging or temporary files.
 
 ## Claude host authentication
 

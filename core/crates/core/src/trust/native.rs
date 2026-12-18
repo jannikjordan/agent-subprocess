@@ -58,15 +58,6 @@ pub(super) async fn run(
         .and_then(|executable| fixture_root(request, Path::new(executable)));
     #[cfg(not(all(debug_assertions, feature = "schema-fixtures")))]
     let fixture: Option<PathBuf> = None;
-    if !active
-        && fixture.is_none()
-        && platform == Platform::Win32
-        && provider == Provider::Claude
-        && request.action != Action::Inspect
-        && !request.dry_run
-    {
-        return Err(UNQUALIFIED);
-    }
     let executable = request
         .executable
         .as_ref()
