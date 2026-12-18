@@ -785,7 +785,10 @@ async fn configured_and_clean_serve_routes_keep_separate_environments_in_both_or
                 let root = Path::new(frame["env"]["ANTHROPIC_CONFIG_DIR"].as_str().unwrap());
                 assert_ne!(root, profiles);
                 assert!(root.is_absolute());
-                assert!(!root.exists(), "restricted profile directory leaked");
+                assert!(
+                    !root.parent().unwrap().exists(),
+                    "restricted profile directory leaked"
+                );
                 assert!(frame["env"]["ANTHROPIC_PROFILE"].is_null());
                 assert!(
                     frame["argv"]
@@ -875,7 +878,8 @@ async fn restricted_claude_removes_profile_directory_after_failure_and_cancellat
                     .is_some_and(|argv| argv.iter().any(|arg| arg == "--print"))
             })
             .unwrap();
-        assert!(!Path::new(run["env"]["ANTHROPIC_CONFIG_DIR"].as_str().unwrap()).exists());
+        let profile = Path::new(run["env"]["ANTHROPIC_CONFIG_DIR"].as_str().unwrap());
+        assert!(!profile.parent().unwrap().exists());
     }
 }
 

@@ -828,8 +828,13 @@ leaves the selector files unopened. For restricted runs the core directs
 Claude Code's automatic profile discovery to a private, empty directory.
 The usual subscription store remains available. The `workspace_read` tools
 can read profile files within the allowed workspace. The core removes the
-private run directory after provider cleanup. A later core start checks for
-and removes abandoned directories when their leases are free.
+private run directory after provider cleanup. A hard abort or watchdog kill
+can leave an `agent-subprocess-claude-profiles-*` directory in `/private/tmp`
+or `/private/var/tmp` on macOS, `/tmp`, `/var/tmp` or `/dev/shm` on Linux,
+or `%LOCALAPPDATA%\Temp` on Windows. Debug cores can also use validated
+`TMPDIR`, `TEMP` or `TMP` paths. Apart from the core's ownership marker, it
+holds only files written by that restricted Claude run. You can delete the
+directory once the run's processes have exited.
 [Claude Code environment variables](https://code.claude.com/docs/en/env-vars)
 
 The file-managed model guard reads `model` from the system
