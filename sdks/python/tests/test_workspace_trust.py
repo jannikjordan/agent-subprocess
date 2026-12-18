@@ -207,7 +207,7 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         preview = {**data, **case["preview"]}
         preview["report"] = dict(workspace=str(folder), profile=str(self.root),
                                  disposition=preview.pop("disposition"), prior=state, current=state,
-                                 preview_token=TOKEN)
+                                 preview_token=TOKEN, preview_note="Writing can still fail if the disk is full.")
         options = dict(maintenance_window=True)
         with patch("agent_subprocess._trust.uuid4") as identifier:
             identifier.return_value.hex = "fixed"
@@ -216,6 +216,7 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                                       {"emit": {"type": "finished", "workspace_trust": preview}})
                 result = await client.grant_workspace_trust("codex", folder, dry_run=True, **options)
             self.assertEqual((result.report.workspace, result.report.preview_token), (str(folder), TOKEN))
+            self.assertEqual(result.report.preview_note, preview["report"]["preview_note"])
             for sensitive in (str(folder), str(self.root), TOKEN):
                 self.assertNotIn(sensitive, repr(result))
                 self.assertNotIn(sensitive, repr(result.report))
@@ -550,6 +551,8 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
         except WorkspaceTrustError as error:
             self.fail(f"Preview failed ({error.result.reason}): {error.result.message}")
+        self.assertIn("write, flush and rename", preview.report.preview_note)
+        self.assertIn("Disk space", preview.report.preview_note)
         store.chmod(0o444)
         try:
             with self.assertRaises(WorkspaceTrustError) as refused_preview:
@@ -623,36 +626,42 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             events.unlink()
 
     @needs_debug_core
-    async def test_claude_grant_then_revoke_restores_empty_and_missing_projects(self):
+    async def test_claude_revoke_preserves_the_exact_entry_without_provenance(self):
         client, workspace, store, _ = self.native("claude")
         options = {"maintenance_window": True}
-        key = json.dumps(workspace.as_posix())
-        for original in (
-            b"{}", b"{ \t }\n", b'{"projects": {}}', b'{\n"projects": {}\n}',
-            br'{"\u0070rojects": {}}', b'{"projects": { \t }}',
-            f'{{"projects": {{{key}: {{ \t }}}}}}'.encode(),
-            b'{\r\n\t"projects": {\r\n\t\t"other": {}\r\n\t}\r\n}\r\n',
-        ):
+        for original in ({}, {workspace.as_posix(): {}}, {workspace.as_posix(): {"hasTrustDialogAccepted": True}}):
             with self.subTest(original=original):
-                store.write_bytes(original)
-                for action in (client.grant_workspace_trust, client.revoke_workspace_trust):
+                store.write_text(json.dumps({"projects": original}), encoding="utf-8")
+                prior = store.read_bytes()
+                actions = (client.revoke_workspace_trust,)
+                if not original.get(workspace.as_posix()):
+                    actions = (client.grant_workspace_trust, *actions)
+                for action in actions:
                     preview = await action("claude", workspace, dry_run=True, **options)
                     result = await action("claude", workspace, consent=True,
                                           preview_token=preview.report.preview_token, **options)
                     self.assertEqual(result.mutation_state, "verified_changed")
-                self.assertEqual(store.read_bytes(), original)
+                self.assertEqual(json.loads(store.read_bytes()), {"projects": {workspace.as_posix(): {}}})
+                if original == {workspace.as_posix(): {}}:
+                    self.assertEqual(store.read_bytes(), prior)
 
     @needs_debug_core
     async def test_claude_neutral_directory_can_be_inside_home(self):
         client, workspace, store, _ = self.native("claude", default_profile=True)
         settings = store.parent / ".claude"
         safe = store.parent / "AppData" / "Local" / "Temp"
-        for directory in (settings, safe):
+        checkout = store.parent / "checkout" / "Temp"
+        project = store.parent / "project" / "Temp"
+        for directory in (settings, safe, checkout, project):
             directory.mkdir(parents=True)
+        (checkout.parent / ".git").mkdir()
+        (project.parent / ".claude").mkdir()
         options = {"maintenance_window": True}
         store.write_bytes(b"{}")
         for directory, refusal in (
             (safe, None), (settings, "provider settings directory"), (workspace, "requested workspace"),
+            (checkout, "checkout or Claude project configuration"),
+            (project, "checkout or Claude project configuration"),
         ):
             with self.subTest(directory=directory), patch.dict("os.environ", {"TMPDIR": str(directory)}):
                 if refusal is None:
@@ -725,15 +734,8 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
                 self.assertEqual(result.report.current.stored, "denied" if state == "denied" else "absent")
                 projects[legacy].pop(field)
                 if state == "trusted":
-                    del projects[key]
+                    projects[key].pop(field)
                 self.assertEqual(json.loads(store.read_bytes())["projects"], projects)
-        projects = {legacy: {field: True}, child: {field: True}}
-        store.write_text(json.dumps({"projects": projects}), encoding="utf-8")
-        preview = await client.revoke_workspace_trust("claude", workspace, dry_run=True, **options)
-        await client.revoke_workspace_trust(
-            "claude", workspace, consent=True, preview_token=preview.report.preview_token, **options,
-        )
-        self.assertEqual(json.loads(store.read_bytes())["projects"], {child: {field: True}})
 
     @needs_debug_core
     @unittest.skipUnless(sys.platform == "win32", "Windows project paths")

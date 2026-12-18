@@ -1,22 +1,36 @@
 use super::{
-    ACCESS, DACL_MISMATCH, Descriptor, OWNER_MISMATCH, OWNER_SECURITY_INFORMATION, Result, SECURITY,
+    ACCESS, DACL_MISMATCH, Descriptor, INHERITANCE_MISMATCH, OWNER_MISMATCH,
+    OWNER_SECURITY_INFORMATION, Result, SECURITY,
 };
 use std::{collections::HashSet, mem::offset_of, ptr::null_mut, slice};
 use windows_sys::Win32::{
     Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, GetAce, GetLengthSid, GetSecurityDescriptorControl,
-        GetSecurityDescriptorDacl, INHERIT_ONLY_ACE, IsValidAcl, IsValidSid, IsWellKnownSid,
-        SE_DACL_PROTECTED, WinCreatorOwnerRightsSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, DeleteAce, GetAce, GetLengthSid,
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, INHERIT_ONLY_ACE, INHERITED_ACE,
+        IsValidAcl, IsValidSid, IsWellKnownSid, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        WinCreatorOwnerRightsSid,
     },
     Storage::FileSystem::FILE_ALL_ACCESS,
     System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
 };
 
+#[derive(PartialEq, Eq)]
 struct Ace<'a> {
     sid: &'a [u8],
     mask: u32,
     allow: bool,
     owner_rights: bool,
+    flags: u8,
+}
+
+impl Ace<'_> {
+    fn explicit(&self) -> bool {
+        u32::from(self.flags) & INHERITED_ACE == 0
+    }
+
+    fn effective(&self) -> bool {
+        u32::from(self.flags) & INHERIT_ONLY_ACE == 0
+    }
 }
 
 enum Dacl<'a> {
@@ -46,9 +60,6 @@ impl<'a> Dacl<'a> {
                     return None;
                 }
                 let header = &*raw.cast::<ACE_HEADER>();
-                if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
-                    continue;
-                }
                 let allow = match u32::from(header.AceType) {
                     ACCESS_ALLOWED_ACE_TYPE => true,
                     ACCESS_DENIED_ACE_TYPE => false,
@@ -69,7 +80,9 @@ impl<'a> Dacl<'a> {
                 let mask = (*raw.cast::<ACCESS_ALLOWED_ACE>()).Mask;
                 // File ACEs normally contain mapped rights. Unmapped or special
                 // bits cannot be evaluated with this comparison.
-                if mask & !FILE_ALL_ACCESS != 0 {
+                if u32::from(header.AceFlags) & INHERIT_ONLY_ACE == 0
+                    && mask & !FILE_ALL_ACCESS != 0
+                {
                     return None;
                 }
                 aces.push(Ace {
@@ -77,11 +90,41 @@ impl<'a> Dacl<'a> {
                     mask,
                     allow,
                     owner_rights,
+                    flags: header.AceFlags,
                 });
             }
             Some(Self::Entries(aces))
         }
     }
+}
+
+/// Leave inherited ACEs to the parent when Windows creates an unprotected stage.
+pub(super) unsafe fn remove_inherited(descriptor: PSECURITY_DESCRIPTOR) -> Result<()> {
+    let (mut present, mut acl, mut defaulted) = (0, null_mut(), 0);
+    // SAFETY: the caller passes a live, exclusively owned descriptor.
+    unsafe {
+        if GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted) == 0 {
+            return Err(ACCESS);
+        }
+        if present == 0 || acl.is_null() {
+            return Ok(());
+        }
+        if IsValidAcl(acl) == 0 {
+            return Err(ACCESS);
+        }
+        for index in (0..u32::from((*acl).AceCount)).rev() {
+            let mut raw = null_mut();
+            if GetAce(acl, index, &mut raw) == 0 || raw.is_null() {
+                return Err(ACCESS);
+            }
+            if u32::from((*raw.cast::<ACE_HEADER>()).AceFlags) & INHERITED_ACE != 0
+                && DeleteAce(acl, index) == 0
+            {
+                return Err(ACCESS);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn protected(descriptor: &Descriptor) -> Result<bool> {
@@ -115,25 +158,37 @@ pub(super) fn replacement_access(
 }
 
 fn no_broader(original: &Descriptor, candidate: &Descriptor, same_owner: bool) -> Result<bool> {
-    if protected(original)? && !protected(candidate)? {
-        return Ok(false);
+    if protected(original)? != protected(candidate)? {
+        return Err(INHERITANCE_MISMATCH);
     }
     Ok(match (Dacl::read(original), Dacl::read(candidate)) {
-        (Some(Dacl::Unrestricted), Some(_)) => true,
         (Some(Dacl::Entries(original)), Some(Dacl::Entries(mut candidate))) => {
-            let original_owner_rights = original.iter().any(|ace| ace.owner_rights);
-            let candidate_owner_rights = candidate.iter().any(|ace| ace.owner_rights);
+            let owner_rights = |ace: &Ace<'_>| ace.owner_rights && ace.effective();
+            let original_owner_rights = original.iter().any(owner_rights);
+            let candidate_owner_rights = candidate.iter().any(owner_rights);
             if !same_owner || original_owner_rights != candidate_owner_rights {
                 // A deny-only OWNER RIGHTS ACE suppresses the new owner's implicit
                 // READ_CONTROL and WRITE_DAC. Ignoring its denials for the subset proof
                 // is conservative and avoids treating the abstract SID as the old owner.
                 if original_owner_rights
-                    || !candidate_owner_rights
-                    || candidate.iter().any(|ace| ace.owner_rights && ace.allow)
+                    || !candidate
+                        .iter()
+                        .any(|ace| owner_rights(ace) && ace.explicit())
+                    || candidate.iter().any(|ace| owner_rights(ace) && ace.allow)
                 {
                     return Ok(false);
                 }
-                candidate.retain(|ace| !ace.owner_rights);
+                candidate.retain(|ace| !owner_rights(ace));
+            }
+            // Parent ACL propagation can remove inherited ACEs. Preserve
+            // the entire explicit sequence so current inherited permissions
+            // cannot stand in for a durable file-level restriction.
+            if original
+                .iter()
+                .filter(|ace| ace.explicit())
+                .ne(candidate.iter().filter(|ace| ace.explicit()))
+            {
+                return Err(INHERITANCE_MISMATCH);
             }
             (0..u32::BITS).all(|bit| {
                 let right = 1 << bit;
@@ -152,11 +207,11 @@ fn grants_subset(original: &[Ace<'_>], inherited: &[Ace<'_>], right: u32, maximu
         denies.extend(
             inherited
                 .iter()
-                .filter(|ace| !ace.allow && ace.mask & right != 0)
+                .filter(|ace| ace.effective() && !ace.allow && ace.mask & right != 0)
                 .map(|ace| ace.sid),
         );
     }
-    let relevant = |ace: &&Ace<'_>| ace.mask & right != 0;
+    let relevant = |ace: &&Ace<'_>| ace.effective() && ace.mask & right != 0;
     for ace in inherited.iter().filter(relevant) {
         if !ace.allow {
             denies.insert(ace.sid);
@@ -212,7 +267,7 @@ mod tests {
     }
 
     fn no_broader_same_owner(original: &Descriptor, candidate: &Descriptor) -> bool {
-        no_broader(original, candidate, true).unwrap()
+        no_broader(original, candidate, true).unwrap_or(false)
     }
 
     #[test]
@@ -220,7 +275,7 @@ mod tests {
         let original = "O:SYD:(A;;FR;;;SY)";
         assert!(with_descriptors(
             original,
-            "O:SYD:(D;OIIO;FA;;;WD)(A;;FR;;;SY)(A;OIIO;FA;;;WD)",
+            "O:SYD:(D;OIIOID;FA;;;WD)(A;;FR;;;SY)(A;OIIOID;FA;;;WD)",
             no_broader_same_owner,
         ));
         assert!(!with_descriptors(
@@ -284,12 +339,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inherited_deny_cannot_replace_the_same_explicit_deny() {
+        let source = "O:BAD:AI(D;;0x20;;;AU)(A;ID;FA;;;AU)";
+        let candidate = "O:SYD:AI(D;;WO;;;OW)(D;ID;0x20;;;AU)(A;ID;FA;;;AU)";
+        with_descriptors(source, candidate, |source, candidate| {
+            let access = source.access(SECURITY).unwrap();
+            assert_eq!(
+                replacement_access(source, &access, candidate)
+                    .unwrap_err()
+                    .2,
+                INHERITANCE_MISMATCH.2,
+            );
+        });
+    }
+
     fn allow(sid: &[u8], mask: u32) -> Ace<'_> {
         Ace {
             sid,
             mask,
             allow: true,
             owner_rights: false,
+            flags: 0,
         }
     }
 
@@ -299,6 +370,7 @@ mod tests {
             mask,
             allow: false,
             owner_rights: false,
+            flags: 0,
         }
     }
 

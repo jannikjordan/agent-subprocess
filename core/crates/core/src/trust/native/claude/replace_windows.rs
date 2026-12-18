@@ -49,6 +49,12 @@ const DACL_MISMATCH: Problem = Problem(
     ),
     None,
 );
+const INHERITANCE_MISMATCH: Problem = Problem(
+    UNQUALIFIED.0,
+    UNQUALIFIED.1,
+    Cow::Borrowed("Explicit Windows ACEs or DACL inheritance protection changed."),
+    None,
+);
 const OWNER_MISMATCH: Problem = Problem(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
@@ -497,15 +503,41 @@ fn prepare(
     // ACL because the filesystem may merge inherited ACEs into the copy.
     let first_ace = restricted.find('(').unwrap_or(restricted.len());
     restricted.insert_str(first_ace, "(D;;WO;;;OW)");
+    let protected = dacl::protected(&original_descriptor)?;
+    let candidates = [
+        ("Inherited", None),
+        ("Copied owner and DACL", Some(copied.as_str())),
+        (
+            "Default owner with restricted DACL",
+            Some(restricted.as_str()),
+        ),
+    ];
+    let mut diagnostics = Vec::new();
     let mut refusal = DACL_MISMATCH;
-    for candidate in [None, Some(copied.as_str()), Some(restricted.as_str())] {
-        let descriptor = candidate
-            .map(platform::SecurityDescriptor::new)
-            .transpose()
-            .map_err(|_| DACL_MISMATCH)?;
-        let mut staged = match create(&paths.store, descriptor.as_ref()) {
+    for (name, sddl) in candidates {
+        let stage = (|| {
+            let descriptor = sddl
+                .map(platform::SecurityDescriptor::new)
+                .transpose()
+                .map_err(|error| {
+                    with_windows_error(
+                        ACCESS,
+                        "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                        error.raw_os_error().unwrap_or_default(),
+                    )
+                })?;
+            if let Some(descriptor) = &descriptor
+                && !protected
+            {
+                // SAFETY: this candidate descriptor is owned here and is not shared.
+                unsafe { dacl::remove_inherited(descriptor.attributes().lpSecurityDescriptor) }?;
+            }
+            create(&paths.store, descriptor.as_ref())
+        })();
+        let mut staged = match stage {
             Ok(staged) => staged,
             Err(error) => {
+                diagnostics.push(format!("{name}: {}", error.2));
                 refusal = error;
                 continue;
             }
@@ -521,14 +553,17 @@ fn prepare(
                     staged_access,
                 });
             }
-            Err(problem) => {
+            Err(mut problem) => {
+                diagnostics.push(format!("{name}: {}", problem.2));
                 if let Err(cleanup) = staged.remove() {
+                    problem.2 = Cow::Owned(diagnostics.join(" "));
                     return Err(with_cleanup(problem, cleanup));
                 }
                 refusal = problem;
             }
         }
     }
+    refusal.2 = Cow::Owned(diagnostics.join(" "));
     Err(refusal)
 }
 
@@ -569,12 +604,13 @@ mod tests {
     use std::{fs, os::windows::io::OwnedHandle};
     use windows_sys::Win32::{
         Security::{
-            CheckTokenMembership, CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE,
+            Authorization::SetNamedSecurityInfoW, CheckTokenMembership, CreateRestrictedToken,
+            CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, GetSecurityDescriptorDacl,
             GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf, SID_AND_ATTRIBUTES,
             SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_OWNER, TOKEN_QUERY,
             TOKEN_USER, TokenOwner, TokenUser, WinBuiltinAdministratorsSid,
         },
-        Storage::FileSystem::CreateDirectoryW,
+        Storage::FileSystem::{CreateDirectoryW, FILE_EXECUTE, WRITE_DAC},
     };
 
     const ORIGINAL: &[u8] = b"{}";
@@ -634,19 +670,22 @@ mod tests {
             },
             0
         );
-        if !admin_enabled() {
-            // The descriptor comparison test covers the same ACLs on standard-user runners.
-            return;
-        }
+        assert!(
+            admin_enabled(),
+            "the filtered-token test requires an enabled Administrators SID before restriction"
+        );
 
         let dir = TemporaryDirectory::for_test();
         let workspace = dir.path().join("workspace");
         let profile = dir.path().join("profile");
         fs::create_dir(&workspace).unwrap();
-        let security = platform::SecurityDescriptor::new(
-            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)",
-        )
-        .unwrap();
+        // The account can manage the directory. Its inherited file grant is
+        // FR | FW | FX | DELETE, which omits WRITE_DAC.
+        const PARENT_ALLOWS: &str =
+            "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;AU)(A;OIIO;FRFWFXSD;;;AU)";
+        let security =
+            platform::SecurityDescriptor::new(&format!("D:P(D;OIIO;0x20;;;AU){PARENT_ALLOWS}"))
+                .unwrap();
         let wide = platform::wide_path(&profile);
         // SAFETY: the path and security attributes live through creation.
         assert_ne!(
@@ -655,7 +694,7 @@ mod tests {
         );
         let paths = Paths::new(&workspace, dir.path(), profile, ".claude.json").unwrap();
         fs::write(&paths.store, ORIGINAL).unwrap();
-        protected_store(&paths, "O:BA");
+        create_store(&paths, "O:BAD:(D;;0x20;;;AU)");
         let original = Descriptor::read(&open(&paths.store).unwrap(), SECURITY).unwrap();
         let original_access = original.access(SECURITY).unwrap();
 
@@ -732,6 +771,14 @@ mod tests {
         assert!(!admin_enabled());
 
         let mut inherited = Staged::new(&paths.store, None).unwrap();
+        let open_with = |path: &Path, rights| {
+            OpenOptions::new()
+                .access_mode(rights)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+        };
+        // Windows grants WRITE_DAC to the new owner even with no allow ACE for it.
+        drop(open_with(&inherited.path, WRITE_DAC).unwrap());
         assert_eq!(
             stage_security(&original, &original_access, &inherited)
                 .unwrap_err()
@@ -751,12 +798,66 @@ mod tests {
             narrowed.access(OWNER_SECURITY_INFORMATION).unwrap()
         );
         dacl::replacement_access(&original, &original_access, &narrowed).unwrap();
+        assert_eq!(
+            open_with(&paths.store, WRITE_DAC)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_ACCESS_DENIED as i32),
+        );
 
         commit(&paths, ORIGINAL, |check| check()).unwrap();
         assert_store(&paths, ORIGINAL);
         assert_eq!(
             store_access(&paths).unwrap(),
             narrowed.access(SECURITY).unwrap()
+        );
+
+        let control = paths.profile.join("inheritance-control");
+        fs::write(&control, b"").unwrap();
+        for path in [&control, &paths.store] {
+            assert_eq!(
+                open_with(path, FILE_EXECUTE).unwrap_err().raw_os_error(),
+                Some(ERROR_ACCESS_DENIED as i32)
+            );
+        }
+        let parent_dacl =
+            platform::SecurityDescriptor::new(&format!("D:P{PARENT_ALLOWS}")).unwrap();
+        let (mut present, mut acl, mut defaulted) = (0, null_mut(), 0);
+        // SAFETY: the live descriptor owns the DACL returned through the out pointer.
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(
+                    parent_dacl.attributes().lpSecurityDescriptor,
+                    &mut present,
+                    &mut acl,
+                    &mut defaulted,
+                )
+            },
+            0
+        );
+        assert_ne!(present, 0);
+        assert!(!acl.is_null());
+        // SAFETY: the path and ACL remain live through the call and propagation.
+        assert_eq!(
+            unsafe {
+                SetNamedSecurityInfoW(
+                    wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    acl,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        drop(open_with(&control, FILE_EXECUTE).unwrap());
+        assert_eq!(
+            open_with(&paths.store, FILE_EXECUTE)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_ACCESS_DENIED as i32)
         );
     }
 
@@ -831,7 +932,7 @@ mod tests {
         assert!(!moved.exists());
     }
 
-    fn protected_store(paths: &Paths, sddl: &str) {
+    fn create_store(paths: &Paths, sddl: &str) {
         let acl = platform::SecurityDescriptor::new(sddl).unwrap();
         let path = platform::wide_path(&paths.store);
         fs::remove_file(&paths.store).unwrap();
@@ -857,7 +958,7 @@ mod tests {
     #[test]
     fn windows_replacement_preserves_explicit_protected_dacl() {
         let (_dir, paths) = fixture();
-        protected_store(&paths, "D:P(A;;FA;;;OW)(A;;FR;;;SY)");
+        create_store(&paths, "D:P(A;;FA;;;OW)(A;;FR;;;SY)");
         let before = access(&open(&paths.store).unwrap(), SECURITY).unwrap();
         commit(&paths, UPDATED, |check| check()).unwrap();
         assert_store(&paths, UPDATED);
@@ -868,7 +969,7 @@ mod tests {
     #[test]
     fn windows_unreproducible_protected_dacl_refuses_before_writing() {
         let (_dir, paths) = fixture();
-        protected_store(&paths, "D:P(A;;FA;;;OW)(A;;FR;;;SY)");
+        create_store(&paths, "D:P(A;;FA;;;OW)(A;;FR;;;SY)");
         let before = paths.read_store().unwrap();
         let original_access = store_access(&paths).unwrap();
         let copy_attempted = std::cell::Cell::new(false);
@@ -885,29 +986,28 @@ mod tests {
         .unwrap_err();
         assert!(copy_attempted.get());
         assert_eq!(error.1, DACL_MISMATCH.1);
-        assert_eq!(error.2, DACL_MISMATCH.2);
+        assert_eq!(error.2.matches(INHERITANCE_MISMATCH.2.as_ref()).count(), 3);
+        for attempt in [
+            "Inherited",
+            "Copied owner and DACL",
+            "Default owner with restricted DACL",
+        ] {
+            assert!(error.2.contains(attempt));
+        }
         assert!(paths.read_store().unwrap() == before);
         assert_eq!(store_access(&paths).unwrap(), original_access);
         assert_store(&paths, ORIGINAL);
     }
 
     #[test]
-    fn windows_replacement_accepts_narrower_inherited_dacl() {
+    fn windows_replacement_keeps_explicit_aces_alongside_inheritance() {
         let (_dir, paths) = fixture();
         let inherited = store_access(&paths).unwrap();
-        protected_store(&paths, "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;FR;;;AN)");
-        assert_ne!(store_access(&paths).unwrap(), inherited);
-        replace(
-            &paths,
-            |check| check(),
-            |store, descriptor| {
-                assert!(descriptor.is_none(), "the inherited DACL should qualify");
-                Staged::new(store, None)
-            },
-            |file| file.write_all(UPDATED),
-        )
-        .unwrap();
-        assert_eq!(store_access(&paths).unwrap(), inherited);
+        create_store(&paths, "D:(A;;FR;;;AN)");
+        let before = store_access(&paths).unwrap();
+        assert_ne!(before, inherited);
+        commit(&paths, UPDATED, |check| check()).unwrap();
+        assert_eq!(store_access(&paths).unwrap(), before);
         assert_store(&paths, UPDATED);
     }
 

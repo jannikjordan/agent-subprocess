@@ -199,8 +199,8 @@ trait Adapter {
     // The adapter attests effective trust for the target and required neighboring paths.
     async fn read(&mut self, paths: &Paths, raw: &[u8], deadline: Instant) -> Result<Snapshot>;
     fn edit(&self, paths: &Paths, before: &Snapshot, raw: &[u8], action: Action) -> Result<Edit>;
-    fn qualify_preview(&self, _paths: &Paths) -> Result<()> {
-        Ok(())
+    fn qualify_preview(&self, _paths: &Paths) -> Result<Option<&'static str>> {
+        Ok(None)
     }
     async fn commit(
         &mut self,
@@ -422,9 +422,11 @@ impl Transaction<'_> {
         });
         if action != Action::Inspect {
             let edit = adapter.edit(paths, &before, &expected.bytes, action)?;
-            if self.request.dry_run && before.semantic != edit.semantic {
-                adapter.qualify_preview(paths)?;
-            }
+            let preview_note = if self.request.dry_run && before.semantic != edit.semantic {
+                adapter.qualify_preview(paths)?
+            } else {
+                None
+            };
             if let Some(path) = &edit.state.inherited_from {
                 paths::canonical_directory(path)?;
             }
@@ -474,6 +476,9 @@ impl Transaction<'_> {
                 report["current"] = json!(edit.state);
                 report["preview_token"] = json!(token);
                 report["future_linked_checkouts"] = json!(edit.future_linked_checkouts);
+                if let Some(note) = preview_note {
+                    report["preview_note"] = json!(note);
+                }
                 progress.mutation = "verified_unchanged";
                 return Ok(report);
             }

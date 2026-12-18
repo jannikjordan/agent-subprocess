@@ -11,10 +11,6 @@ pub(in crate::trust) mod replace;
 mod policy;
 
 const FIELD: &str = "hasTrustDialogAccepted";
-// Alternate JSON spellings let revoke restore an existing empty project and
-// distinguish an added projects object without adding provider-visible fields.
-const EXISTING_EMPTY_FIELD: &str = r#""\u0068asTrustDialogAccepted""#;
-const ADDED_PROJECTS_FIELD: &str = r#""has\u0054rustDialogAccepted""#;
 type Object<'a> = BTreeMap<String, &'a RawValue>;
 
 struct UniqueObject<'a>(Object<'a>);
@@ -144,40 +140,23 @@ impl<'a> Document<'a> {
     fn edit(&self, action: Action) -> Result<String> {
         let layout = Layout::from_root(self.root);
         let projects = self.projects.map_or("{}", RawValue::get);
-        let mut added_projects = false;
         let amended = match (action, stored(&self.exact)?) {
             (Action::Grant, "denied") => return Err(DENIED),
             (Action::Grant, "absent") => {
                 let names = members(projects)?;
-                let existing = names.get(&self.key);
-                let target = existing.map_or("{}", |v| v.get());
-                let spelling = if self.projects.is_none() {
-                    Some(ADDED_PROJECTS_FIELD)
-                } else if existing.is_some() && self.exact.is_empty() {
-                    Some(EXISTING_EMPTY_FIELD)
-                } else {
-                    None
-                };
-                let target =
-                    edit_member_spelled(target, FIELD, Some("true"), 2, layout, spelling)?;
+                let target = names.get(&self.key).map_or("{}", |v| v.get());
+                let target = edit_member(target, FIELD, Some("true"), 2, layout)?;
                 edit_member(projects, &self.key, Some(&target), 1, layout)?
             }
             (Action::Revoke, _) => {
                 let mut amended = projects.to_owned();
                 for key in [Some(self.key.as_str()), self.legacy].into_iter().flatten() {
                     let names = members(&amended)?;
-                    if let Some(target) = names.get(key) {
-                        let fields = object(target)?;
-                        if let Some(trust) = fields.get(FIELD).filter(|v| v.get() == "true") {
-                            added_projects |=
-                                member_spelling(target.get(), trust, ADDED_PROJECTS_FIELD);
-                            let keep = fields.len() > 1
-                                || member_spelling(target.get(), trust, EXISTING_EMPTY_FIELD);
-                            let target = keep
-                                .then(|| edit_member(target.get(), FIELD, None, 2, layout))
-                                .transpose()?;
-                            amended = edit_member(&amended, key, target.as_deref(), 1, layout)?;
-                        }
+                    if let Some(target) = names.get(key)
+                        && stored(&object(target)?)? == "trusted"
+                    {
+                        let target = edit_member(target.get(), FIELD, None, 2, layout)?;
+                        amended = edit_member(&amended, key, Some(&target), 1, layout)?;
                     }
                 }
                 amended
@@ -187,25 +166,11 @@ impl<'a> Document<'a> {
         if amended == projects {
             return Ok(self.source.to_owned());
         }
-        let prune_projects = added_projects && members(&amended)?.is_empty();
-        let root = edit_member(
-            self.root,
-            "projects",
-            (!prune_projects).then_some(amended.as_str()),
-            0,
-            layout,
-        )?;
+        let root = edit_member(self.root, "projects", Some(&amended), 0, layout)?;
         let mut edited = self.source.to_owned();
         edited.replace_range(span(self.source, self.root), &root);
         Ok(edited)
     }
-}
-
-fn member_spelling(source: &str, value: &RawValue, spelling: &str) -> bool {
-    source[..span(source, value.get()).start]
-        .trim_end()
-        .strip_suffix(':')
-        .is_some_and(|prefix| prefix.trim_end().ends_with(spelling))
 }
 
 fn members(source: &str) -> Result<Object<'_>> {
@@ -258,17 +223,6 @@ fn edit_member(
     depth: usize,
     layout: Layout<'_>,
 ) -> Result<String> {
-    edit_member_spelled(source, key, value, depth, layout, None)
-}
-
-fn edit_member_spelled(
-    source: &str,
-    key: &str,
-    value: Option<&str>,
-    depth: usize,
-    layout: Layout<'_>,
-    spelling: Option<&str>,
-) -> Result<String> {
     let entries = members(source)?;
     let mut edited = source.to_owned();
     let ranges = || entries.values().map(|value| span(source, value.get()));
@@ -303,10 +257,7 @@ fn edit_member_spelled(
             edited.replace_range(removal, "");
         }
     } else if let Some(value) = value {
-        let key = match spelling {
-            Some(spelling) => Cow::Borrowed(spelling),
-            None => Cow::Owned(serde_json::to_string(key).map_err(|_| CONFIG)?),
-        };
+        let key = serde_json::to_string(key).map_err(|_| CONFIG)?;
         if let Some(last) = ranges().max_by_key(|range| range.end) {
             let leading_start = match previous_end(last.start) {
                 Some(previous) => after_comma(previous)?,
@@ -387,6 +338,9 @@ impl Adapter for Claude<'_> {
         let source = std::str::from_utf8(bytes).map_err(|_| CONFIG)?;
         let doc = Document::parse(source, &paths.workspace)?;
         let state = state(stored(&doc.exact)?);
+        if self.launch.banner.is_empty() {
+            check_claude_probe_ancestors(paths, self.launch.neutral.path())?;
+        }
         version(&mut self.launch, Provider::Claude, self.stop, deadline).await?;
         Ok(Snapshot {
             revision: sha256::hex(bytes.to_vec()),
@@ -412,8 +366,14 @@ impl Adapter for Claude<'_> {
         })
     }
 
-    fn qualify_preview(&self, paths: &Paths) -> Result<()> {
-        replace::qualify(paths)
+    fn qualify_preview(&self, paths: &Paths) -> Result<Option<&'static str>> {
+        replace::qualify(paths)?;
+        #[cfg(windows)]
+        return Ok(Some(
+            "Apply still has to write, flush and rename the replacement. Disk space or other I/O failures can prevent the change.",
+        ));
+        #[cfg(unix)]
+        Ok(None)
     }
 
     async fn commit(
@@ -511,5 +471,8 @@ mod tests {
             edit_member(&granted, FIELD, None, 0, layout).unwrap(),
             empty
         );
+        let layout = Layout::from_root("{\n\"projects\": {}\n}");
+        let granted = edit_member("{}", FIELD, Some("true"), 2, layout).unwrap();
+        assert_eq!(edit_member(&granted, FIELD, None, 2, layout).unwrap(), "{}");
     }
 }

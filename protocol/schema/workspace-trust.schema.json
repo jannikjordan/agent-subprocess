@@ -49,11 +49,12 @@
         "prior": {"$ref": "#/$defs/state"},
         "current": {"$ref": "#/$defs/state"},
         "preview_token": {"$ref": "#/$defs/token"},
+        "preview_note": {"type": "string", "minLength": 1, "maxLength": 256},
         "future_linked_checkouts": {"anyOf": [{"type": "null"}, {"enum": ["may_inherit", "does_not_inherit"]}]}
       },
       "if": {"properties": {"disposition": {"const": "previewed"}}},
       "then": {"required": ["preview_token"]},
-      "else": {"not": {"required": ["preview_token"]}}
+      "else": {"not": {"anyOf": [{"required": ["preview_token"]}, {"required": ["preview_note"]}]}}
     },
     "error": {
       "type": "object",
@@ -68,7 +69,7 @@
           "workspace_trust_profile_busy", "workspace_trust_teardown", "workspace_trust_lock_busy",
           "workspace_trust_scope", "workspace_trust_config", "workspace_trust_denied"
         ]},
-        "message": {"type": "string", "minLength": 1, "maxLength": 256},
+        "message": {"type": "string", "minLength": 1, "maxLength": 768},
         "effective_root": {"type": "string"}
       }
     },

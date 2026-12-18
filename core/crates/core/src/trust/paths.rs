@@ -42,6 +42,7 @@ pub(super) fn spelling(path: &Path) -> Result<()> {
 
 pub(super) struct Paths {
     pub workspace: PathBuf,
+    pub home: PathBuf,
     pub profile: PathBuf,
     pub store: PathBuf,
     pub settings: PathBuf,
@@ -133,6 +134,7 @@ impl Paths {
         let store = profile.join(filename);
         Ok(Self {
             workspace: workspace.into(),
+            home: home.into(),
             settings: profile.clone(),
             profile,
             store,

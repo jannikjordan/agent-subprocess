@@ -35,6 +35,7 @@ class WorkspaceTrustReport:
     current: WorkspaceTrustState = field(repr=False)
     preview_token: str | None = field(default=None, repr=False)
     future_linked_checkouts: str | None = field(default=None, repr=False)
+    preview_note: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,11 +95,13 @@ _REPORT = {
     "preview_token": Field(lambda value: isinstance(value, str) and bool(_TOKEN.fullmatch(value)),
                            required=False, unique=True),
     "future_linked_checkouts": _optional(_choice(tables.TRUST_LINKED_EFFECTS)),
+    "preview_note": Field(lambda value: isinstance(value, str) and 0 < len(value) <= 256,
+                          required=False, unique=True),
 }
 _ERROR = {
     "code": Field(_choice(tables.TRUST_CODES), unique=True),
     "reason": Field(_choice(tables.TRUST_REASONS), unique=True),
-    "message": Field(lambda value: isinstance(value, str) and 0 < len(value) <= 256, unique=True),
+    "message": Field(lambda value: isinstance(value, str) and 0 < len(value) <= 768, unique=True),
     "effective_root": Field(_display, required=False, unique=True),
 }
 _RESULT = {
@@ -180,7 +183,8 @@ class TrustOperation:
                         {"previewed"} if self.dry_run else {"changed", "no_change"})
             mutation = "verified_changed" if disposition == "changed" else "verified_unchanged"
             if (disposition not in expected or data["mutation_state"] != mutation
-                    or ("preview_token" in report) != self.dry_run):
+                    or ("preview_token" in report) != self.dry_run
+                    or ("preview_note" in report and not self.dry_run)):
                 raise _bad_frame("Workspace trust report disagrees with the request.")
             for key in ("prior", "current"):
                 report[key] = WorkspaceTrustState(**report[key])

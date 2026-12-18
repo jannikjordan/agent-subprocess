@@ -175,6 +175,40 @@ fn check_neutral(provider: Provider, paths: &Paths, neutral: &Path) -> Result<()
     Ok(())
 }
 
+fn check_claude_probe_ancestors(paths: &Paths, neutral: &Path) -> Result<()> {
+    let user_settings = paths.home.join(".claude");
+    if contains(&user_settings, neutral) {
+        return Err(neutral_problem(
+            "The temporary directory for the provider version check is inside the provider settings directory.",
+        ));
+    }
+    for (depth, ancestor) in neutral.ancestors().enumerate() {
+        if depth >= 128 {
+            return Err(neutral_problem(
+                "The provider version check directory has too many ancestors.",
+            ));
+        }
+        for marker in [".git", ".claude", "CLAUDE.md", "CLAUDE.local.md", ".mcp.json"] {
+            let path = ancestor.join(marker);
+            // The probe replaces the default user settings source. The other
+            // markers still apply at the home boundary, including a Git root.
+            if marker == ".claude" && contains(&user_settings, &path) && contains(&path, &user_settings) {
+                continue;
+            }
+            match path.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => return Err(neutral_problem(
+                    "The provider version check directory has a checkout or Claude project configuration in its ancestry.",
+                )),
+                Err(_) => return Err(neutral_problem(
+                    "Could not screen the provider version check directory for checkout configuration.",
+                )),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn contains(directory: &Path, path: &Path) -> bool {
     #[cfg(windows)]
     {
