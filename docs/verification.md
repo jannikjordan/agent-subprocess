@@ -789,3 +789,16 @@ that succeeds after grant and refuses after revoke. Claude requires
 explicit Haiku and a trust-sensitive project permission rule with
 observable deny, allow and deny outcomes. Repeat with each mutation
 omitted as a negative control.
+
+## Claude host authentication
+
+Local fake-CLI checks cover restricted status, malformed post-logout
+status, logout with null handles, and idempotent logout. The Windows and
+Linux launchers cross-compile from macOS. Their native tests check direct
+handles, terminal restoration, cancellation during launch, and descendant
+cleanup. The macOS and Linux tests use a PTY and a fake descendant that
+calls `setsid()`. macOS also has an independent process-enumeration test
+that runs without a controlling terminal. The Windows tests use an
+isolated console for Ctrl+C delivery. The local macOS sandbox denies
+opening `/dev/tty`, so the positive PTY cases require a separate host.
+Isolated live sign-in and logout remain pending.

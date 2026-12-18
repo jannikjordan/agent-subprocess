@@ -1077,7 +1077,7 @@ async fn run_open(
                 // Discovery owns its process until the probe has been reaped.
                 cancel.request(StopReason::Cancel);
                 let _ = prep.await;
-                crate::process::settle_orphans().await;
+                crate::process::settle_orphans(startup).await?;
                 if stop.is_set() {
                     return Err(input_stop(stop, &mut frames, &close, &HashSet::new()));
                 }
@@ -1169,8 +1169,14 @@ async fn run_open(
             } else {
                 outcome
             };
-            crate::process::settle_orphans().await;
-            let outcome = outcome.and(claim.release());
+            let cleanup_deadline = session
+                .gate
+                .lock()
+                .unwrap()
+                .graceful_close_deadline
+                .unwrap_or_else(Instant::now);
+            let cleanup = crate::process::settle_orphans(cleanup_deadline).await;
+            let outcome = outcome.and(cleanup).and(claim.release());
             let outcome = if stop.reason() == Some(StopReason::Invalid) {
                 Err(invalid())
             } else {

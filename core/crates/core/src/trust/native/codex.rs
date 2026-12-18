@@ -118,9 +118,10 @@ async fn exchange<T>(
         |_| Some(deadline.min(Instant::now() + process::GRACE)),
     )
     .await;
-    let settled = tokio::time::timeout_at(deadline, process::settle_orphans())
-        .await
-        .is_ok();
+    let settled = matches!(
+        tokio::time::timeout_at(deadline, process::settle_orphans(deadline)).await,
+        Ok(Ok(()))
+    );
     (operation.unwrap_or(Err(VERIFY)), settled)
 }
 
@@ -537,9 +538,10 @@ impl Adapter for Codex<'_> {
 
     async fn cleanup(&mut self, deadline: Instant) -> bool {
         self.settled
-            || tokio::time::timeout_at(deadline, process::settle_orphans())
-                .await
-                .is_ok()
+            || matches!(
+                tokio::time::timeout_at(deadline, process::settle_orphans(deadline)).await,
+                Ok(Ok(()))
+            )
     }
 }
 

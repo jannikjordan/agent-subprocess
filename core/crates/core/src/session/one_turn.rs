@@ -539,7 +539,8 @@ pub(crate) async fn run(
             screen.check_async(environment).await?;
             Ok(())
         }.await;
-        crate::process::settle_orphans().await;
+        let cleanup = crate::process::settle_orphans(deadline).await;
+        let execution = execution.and(cleanup);
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             let failure = if stop.reason() == Some(StopReason::Invalid) {

@@ -179,17 +179,18 @@ async fn dispatch(
             let deadline = operation::deadline_after(request.deadline_seconds, start);
             let outcome = operation::run(request, writer, &stop, deadline).await;
             // The run still owns resources the provider may be reading.
-            process::settle_orphans().await;
-            writer.finish_run(outcome.finish(&stop));
+            let cleanup = process::settle_orphans(deadline).await;
+            writer.finish_run(outcome.finish(&stop, cleanup.err()));
         }
         Inbound::Auth(id, request) => host_auth::run(id, request, writer, &stop, start).await,
         Inbound::WorkspaceTrust(id, request) => {
             writer.finish_trust(trust::run(id, request, &stop, start).await)
         }
         Inbound::Inventory(request) => {
+            let deadline = operation::deadline_after(request.deadline_seconds, start);
             let entries = operation::inventory(request, &stop, start).await;
-            process::settle_orphans().await;
-            writer.finish_inventory(operation::finish_inventory(entries, &stop));
+            let cleanup = process::settle_orphans(deadline).await;
+            writer.finish_inventory(operation::finish_inventory(entries, &stop, cleanup.err()));
         }
         Inbound::InvalidRun {
             run_id,

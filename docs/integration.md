@@ -40,6 +40,14 @@ through your account.
    when the CLI itself should open a file relative to its working directory.
    Python-side file loading uses the application's own permissions.
 
+## Sign in to the provider CLI
+
+**Prerequisite.** Codex device-code sign-in must be enabled in ChatGPT
+Settings > Security (device code authorization). The library cannot enable it.
+
+See [host authentication](session-contract.md#host-authentication) for the
+sign-in, status, and sign-out APIs.
+
 ## Wait for a one-shot result
 
 This example loads instructions from a trusted file chosen by the application.

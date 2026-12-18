@@ -909,16 +909,15 @@ pub struct RunOutcome {
 }
 
 impl RunOutcome {
-    /// The `finished` result. Call it only after the last process of the
-    /// operation is gone: an invalid frame that arrives until then still
-    /// turns the result into `invalid_request` (docs/protocol.md).
-    pub fn finish(self, stop: &Stop) -> RunResult {
+    /// Build the `finished` result after cleanup settles or reaches its bound.
+    /// An invalid frame received during cleanup still wins.
+    pub fn finish(self, stop: &Stop, cleanup: Option<Failure>) -> RunResult {
         drop(self.schema_file);
         let release_error = Claim::release(self.claim).err();
         let error = if stop.reason() == Some(StopReason::Invalid) {
             Some(Failure::invalid_frame())
         } else {
-            self.error.or(release_error)
+            self.error.or(cleanup).or(release_error)
         };
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
@@ -1405,15 +1404,24 @@ pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> 
     vec![codex, claude]
 }
 
-/// The `finished` inventory entries, built after the last probe process is
-/// gone, so that an invalid frame until then fails every entry.
-pub fn finish_inventory(entries: Vec<ProviderInfo>, stop: &Stop) -> Vec<Value> {
+/// Build inventory entries after cleanup so an invalid frame during cleanup
+/// still fails every entry.
+pub fn finish_inventory(
+    entries: Vec<ProviderInfo>,
+    stop: &Stop,
+    cleanup: Option<Failure>,
+) -> Vec<Value> {
     let invalid = stop.reason() == Some(StopReason::Invalid);
     entries
         .into_iter()
         .map(|mut info| {
             if invalid {
                 info.error = Some(Failure::invalid_frame());
+            } else if let Some(failure) = &cleanup {
+                info.error = Some(failure.clone());
+                info.compatible = false;
+                info.auth_status = "unknown";
+                info.plan = None;
             }
             info.to_json()
         })

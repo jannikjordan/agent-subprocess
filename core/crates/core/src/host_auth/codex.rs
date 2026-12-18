@@ -42,7 +42,7 @@ pub(super) async fn execute(
     snapshot: &mut Snapshot,
     cancellation: &mut Option<&'static str>,
 ) -> Result<()> {
-    if id.provider != Provider::Codex || request.method == Some(Method::Terminal) {
+    if request.method == Some(Method::Terminal) {
         return Err(unsupported("This provider authentication route is unavailable.").into());
     }
     if request.method == Some(Method::Browser) {
@@ -74,15 +74,17 @@ pub(super) async fn execute(
         cancellation,
     )
     .await;
+    let mut cleanup_deadline = deadline;
     if id.action != Action::Status && (cancellation.is_some() || result.is_err()) {
-        process::settle_orphans().await;
+        process::settle_orphans(deadline).await?;
         let (_handle, clean_stop) = process::stop_channel();
+        cleanup_deadline = Instant::now() + SNAPSHOT_GRACE;
         let _ = exchange(
             &bound,
             Exchange {
                 action: Action::Status,
                 method: None,
-                deadline: Instant::now() + SNAPSHOT_GRACE,
+                deadline: cleanup_deadline,
                 stop: &clean_stop,
                 emit: &|_| Ok(()),
             },
@@ -91,8 +93,8 @@ pub(super) async fn execute(
         )
         .await;
     }
-    process::settle_orphans().await;
-    result
+    let cleanup = process::settle_orphans(cleanup_deadline).await;
+    result.and(cleanup.map_err(Into::into))
 }
 
 struct Bound {
@@ -211,10 +213,6 @@ pub(crate) async fn inventory(
     stop: &Stop,
     deadline: Instant,
 ) {
-    if info.provider == Provider::Claude {
-        info.feature_checks = Some(json!({"auth":{}}));
-        return;
-    }
     let mut snapshot = Snapshot::default();
     let outcome = async {
         let bound = bind(executable, Action::Status, stop, deadline).await?;
@@ -397,8 +395,10 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                         )
                     } else if login == Some(Method::Device)
                         && error.code == -32600
-                        && error.message
-                            == "device code login is not enabled for this Codex server. Use the browser login or verify the server URL."
+                        && error
+                            .message
+                            .to_ascii_lowercase()
+                            .contains("device code login is not enabled")
                     {
                         Failure::new(
                             "auth_device_disabled",

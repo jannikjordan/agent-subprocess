@@ -104,6 +104,7 @@ pub(crate) enum Progress {
     Started,
     Browser(String),
     Device(String, String),
+    Terminal,
 }
 
 pub(crate) struct Event<'a> {
@@ -137,6 +138,7 @@ impl Event<'_> {
 impl Progress {
     pub(crate) fn encode(self, mut envelope: Value, sequence: u64) -> Value {
         let (kind, data) = match self {
+            Self::Terminal => ("terminal_started", json!({})),
             Self::Started => ("started", json!({})),
             Self::Browser(url) => ("browser_challenge", json!({"url":url})),
             Self::Device(url, code) => ("device_challenge", json!({"url":url, "code":code})),
@@ -146,6 +148,10 @@ impl Progress {
         envelope["data"] = data;
         envelope["sequence"] = json!(sequence);
         envelope
+    }
+
+    pub(crate) fn timeout_failure(&self) -> Failure {
+        auth_timeout(matches!(self, Self::Device(..)))
     }
 
     pub(crate) fn is_challenge(&self) -> bool {
@@ -186,6 +192,16 @@ pub(crate) fn interruption(stop: &Stop) -> Failure {
     }
 }
 
+fn auth_timeout(device: bool) -> Failure {
+    if device {
+        return Failure::new(
+            "timeout",
+            "The authentication operation exceeded its deadline. If the verification page reported an error, check that device code authorization is enabled in ChatGPT Settings > Security.",
+        );
+    }
+    Failure::timeout()
+}
+
 pub(crate) async fn run(
     id: Identity,
     request: Option<Request>,
@@ -200,18 +216,29 @@ pub(crate) async fn run(
     };
     let mut snapshot = Snapshot::default();
     let mut cancellation = None;
+    let device = id.provider == Provider::Codex
+        && request
+            .as_ref()
+            .is_some_and(|request| request.method == Some(Method::Device));
     let result = match request {
         Some(request) => {
             let deadline = operation::deadline_after(request.seconds, start);
-            codex::execute(
-                &id,
-                request,
-                &events,
-                deadline,
-                &mut snapshot,
-                &mut cancellation,
-            )
-            .await
+            match id.provider {
+                Provider::Codex => {
+                    codex::execute(
+                        &id,
+                        request,
+                        &events,
+                        deadline,
+                        &mut snapshot,
+                        &mut cancellation,
+                    )
+                    .await
+                }
+                Provider::Claude => {
+                    claude::execute(&id, request, &events, deadline, &mut snapshot).await
+                }
+            }
         }
         None => Err(Failure::invalid_frame().into()),
     };
@@ -225,6 +252,13 @@ pub(crate) async fn run(
     result["status"] = json!(snapshot.status.name());
     result["plan"] = json!(snapshot.plan);
     result["cancellation"] = json!(cancellation);
+    let error = error.map(|error| {
+        if device && error.code == "timeout" {
+            auth_timeout(true)
+        } else {
+            error
+        }
+    });
     set_outcome(&mut result, error);
     writer.finish_auth(result);
 }
@@ -239,5 +273,17 @@ pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
     result["error"] = error.map_or(Value::Null, |error| error.to_json());
 }
 
+mod claude;
 mod codex;
-pub(crate) use codex::inventory;
+
+pub(crate) async fn inventory(
+    info: &mut operation::ProviderInfo,
+    executable: Option<&[String]>,
+    stop: &Stop,
+    deadline: Instant,
+) {
+    match info.provider {
+        Provider::Codex => codex::inventory(info, executable, stop, deadline).await,
+        Provider::Claude => claude::inventory(info, executable, stop, deadline).await,
+    }
+}
