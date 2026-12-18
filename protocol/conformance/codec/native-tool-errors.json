@@ -1,0 +1,19 @@
+{
+  "$schema": "../../schema/codec-vectors.schema.json",
+  "description": "Native tool errors only carry details on the permitted codes.",
+  "context": {"operation": "run", "run_id": "r1", "provider": "codex", "native_tools": true},
+  "vectors": [
+    {
+      "name": "native tool details on permission denial",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"permission_denied\",\"message\":\"Unexpected tool.\",\"tool\":\"web_search\",\"reason\":\"unexpected_tool\",\"remedy\":\"Review the tool set.\"}}}",
+      "expect": {"accept": true, "fields": {"result.error.code": "permission_denied"}}
+    },
+    {
+      "name": "native tool details on timeout",
+      "direction": "inbound",
+      "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"timed_out\",\"text\":null,\"error\":{\"code\":\"timeout\",\"message\":\"Deadline.\",\"tool\":\"web_search\",\"reason\":\"unexpected_tool\",\"remedy\":\"Review the tool set.\"}}}",
+      "expect": {"accept": false, "code": "core_error"}
+    }
+  ]
+}

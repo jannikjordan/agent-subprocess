@@ -82,6 +82,12 @@
   "properties": {
     "event_window": {"$ref": "open-session.schema.json#/properties/event_window"},
     "workspace_trusted": {"type": "boolean", "description": "Required true for user_cli. Acknowledges workspace and CLI setup."},
+    "artifact_dir": {
+      "description": "Caller-owned destination for published images. Requires image_generation in native_tools.",
+      "type": "string",
+      "minLength": 1
+    },
+    "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
     "approval_policy": {"type": "string", "enum": ["auto_approve", "auto_deny"]},
     "approval_timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
     "type": {

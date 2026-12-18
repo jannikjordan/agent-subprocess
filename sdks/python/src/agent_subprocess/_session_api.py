@@ -170,6 +170,17 @@ class AssistantSession:
     def __init__(
         self, core: CoreLocation, request: SessionRequest, executable: tuple[str, ...] | None,
     ):
+        from ._models import RunSettingError
+        from ._run_rules import native_tool_failure, native_tool_selection
+
+        try:
+            tools = native_tool_selection(request.native_tools)
+        except RunSettingError as error:
+            raise SessionError(SessionFailure(error.code, error.message, error.reason, error.tool, error.remedy)) from None
+        if tools:
+            failed = native_tool_failure(request.provider, tools[0], configured=True, resume=False)
+            assert failed is not None
+            raise SessionError(SessionFailure(*failed))
         from ._approval_policy import check
         failed = check(request.approval_policy, operation="interactive", provider=request.provider,
                        mode=request.approval_mode, retention="resume" if request.resume_session_id else request.session)

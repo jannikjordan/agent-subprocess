@@ -152,6 +152,66 @@ def host_os() -> str:
     return "linux" if sys.platform.startswith("linux") else sys.platform
 
 
+_NATIVE_RULES = _tables.NATIVE_TOOL_RULES
+_NATIVE_MESSAGES = _NATIVE_RULES["messages"]
+
+
+def native_tool_selection(value: object) -> tuple[str, ...]:
+    """Check the closed vocabulary before using selection values in diagnostics."""
+    if type(value) not in (tuple, list) or any(
+        type(name) is not str or name not in _tables.NATIVE_TOOL_NAMES for name in value
+    ) or len(set(value)) != len(value):
+        from ._models import RunSettingError
+
+        raise RunSettingError("invalid_request", _NATIVE_MESSAGES["invalid"],
+                              "invalid", "native_tools", _NATIVE_MESSAGES["invalid_remedy"])
+    return tuple(value)
+
+
+def native_artifact_dir(value: object, tools: tuple[str, ...]) -> str | None:
+    """Check the destination spelling without accessing the filesystem."""
+    from ._models import RunSettingError
+    from ._wire import WireError, _path_text
+
+    image = "image_generation" in tools
+    if value is None and not image:
+        return None
+    if image:
+        try:
+            path = _path_text(value, "artifact directory")
+        except WireError:
+            pass
+        else:
+            if path and "\0" not in path:
+                return path
+    raise RunSettingError("invalid_request", _NATIVE_MESSAGES["artifact_dir"],
+                          "invalid", "image_generation", _NATIVE_MESSAGES["artifact_remedy"])
+
+
+def native_tool_failure(
+    provider: str, tool: str, *, configured: bool, resume: bool,
+    permissions: str = "prompt_only", retention: str = "ephemeral", composed: bool = False,
+) -> tuple[str, ...] | None:
+    """Give requests and discovery the same native tool policy."""
+    if not (configured or resume or composed) and (
+        tool, provider, host_os(), "run", permissions, retention
+    ) in _tables.NATIVE_TOOL_CANDIDATES:
+        return None
+    candidates = _NATIVE_RULES["tools"][tool]
+    remedy = _NATIVE_MESSAGES["remedy"]
+    if configured:
+        reason, remedy = "configured", _NATIVE_MESSAGES["configured_remedy"]
+    elif resume:
+        reason, remedy = "resume", _NATIVE_MESSAGES["resume_remedy"]
+    elif not candidates:
+        reason = "deferred"
+    elif provider not in candidates:
+        reason = "unmapped"
+    else:
+        reason = "unverified"
+    return "unsupported_setting", f"{_NATIVE_MESSAGES[reason]} {remedy}", reason, tool, remedy
+
+
 def preflight(request, *, eligible: Eligible = verified, os: str | None = None) -> None:
     """Refuse excluded S/T/D requests before allocating an operation or reading specs."""
     from ._models import RunSettingError
@@ -160,6 +220,27 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
     features = tuple(name for name in FEATURES if (
         request.answer_deltas is True if name == "answer_deltas" else getattr(request, name) is not None
     ))
+    tools = native_tool_selection(request.native_tools)
+    if tools or request.artifact_dir is not None:
+        try:
+            _provider(request.provider)
+            _working_directory(request.cwd)
+            _deadline(request.deadline_seconds)
+        except WireError as error:
+            raise RunSettingError(error.code, error.message) from None
+        if type(request.permissions) is not str or request.permissions not in _tables.RUN_LABELS["permissions"]:
+            raise RunSettingError(*invalid_selector("permissions"))
+        configured = request.permissions == "user_cli"
+        resume = request.resume_session_id is not None
+        if not (tools and (configured or resume)):
+            native_artifact_dir(request.artifact_dir, tools)
+        for tool in tools:
+            failed = native_tool_failure(
+                request.provider, tool, configured=configured, resume=resume,
+                permissions=request.permissions, retention=request.session, composed=bool(features),
+            )
+            if failed:
+                raise RunSettingError(*failed)
     if request.permissions == "user_cli":
         failed = configured_failure(request)
         if failed:
@@ -273,7 +354,7 @@ def freeze_facts(raw: dict) -> tuple:
     return tuple(result)
 
 
-def operation_status(info, operation, permissions, session, resume, selected, approval_mode):
+def operation_status(info, operation, permissions, session, resume, selected, approval_mode, native_tools=()):
     """Project one inventory's facts, without probing or authorizing a launch."""
     from ._models import FeatureStatus
 
@@ -399,8 +480,45 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             return facts["ephemeral_error"]
         return None
 
+    tools = native_tool_selection(native_tools)
+
+    def native_status(name, names, selection):
+        profile = "user_cli" if "user_cli" in names or operation == "interactive" else (
+            "workspace_read" if "workspace_read" in names else permissions
+        )
+        keep = "resume" if "resume" in names else "persistent" if "persistent" in names else retention
+        for tool in selection:
+            failed = native_tool_failure(
+                info.provider, tool, configured=profile == "user_cli", resume=keep == "resume",
+                permissions=profile, retention=keep, composed=bool(set(names) & set(FEATURES)),
+            )
+            if failed:
+                code, message, reason, _, remedy = failed
+                return FeatureStatus(name, False, code, message, reason=reason, remedy=remedy, live_verified=False)
+        if "native_tools" not in hello:
+            message = _NATIVE_MESSAGES["worker"]
+            return FeatureStatus(name, False, "core_error", message, reason="worker", remedy=message, live_verified=False)
+        if failed := evaluate(names or ("text",)):
+            return FeatureStatus(name, False, *failed, live_verified=False)
+        routes = dict(facts["route_checks"])
+        for tool in selection:
+            key = f"{profile}/{keep}/{tool}"
+            if key not in routes:
+                return FeatureStatus(name, False, "core_error", "The worker did not report this native tool route.", live_verified=False)
+            if routes[key] is not None:
+                return FeatureStatus(name, False, "unsupported_setting", routes[key], live_verified=False)
+        return FeatureStatus(
+            name, True, message="Requestable. Live verification is pending.",
+            deferred_checks=(*facts["deferred"], *(("effective_tools", "permissions", "mcp")
+                              if info.provider == "claude" else ("hosted_web_search_event",))),
+            live_verified=False,
+        )
+
     checks = []
     for name in registry:
+        if tools:
+            checks.append(native_status(name, (*selected, name), tools))
+            continue
         failed = evaluate((*selected, name))
         deferred = () if failed else tuple(facts["deferred"])
         message = failed[1] if failed else None
@@ -410,6 +528,9 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         checks.append(FeatureStatus(name, failed is None, failed[0] if failed else None, message,
                                     facts.get("minimum_version") if operation == "interactive" and retention == "ephemeral" else None,
                                     deferred))
+    if operation == "run" or tools:
+        checks.extend(native_status(name, selected, tuple(dict.fromkeys((*tools, name)))) for name in _NATIVE_RULES["tools"])
+
     return tuple(checks)
 
 

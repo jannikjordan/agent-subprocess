@@ -691,6 +691,10 @@ async fn execute(
     };
     let (_, session) = selection;
     let mut run = run_launch(&settings, &cwd, selection)?;
+    if request.native_web_search {
+        run.enable_web_search(request.provider, selection.0);
+        state.decoder.require_web_search();
+    }
     let schema_operand = match opt_in {
         Some((_, OptIn::Schema(schema))) => {
             state.schema = Some(SchemaRun::new(schema));
@@ -722,7 +726,22 @@ async fn execute(
         )
         .await?;
         if let Some(problem) = installation.problem {
-            return Err(Failure::new("unsupported_setting", problem).into());
+            let failure = Failure::new("unsupported_setting", problem);
+            return Err(if request.native_web_search {
+                failure.with_native_tool(
+                    "web_search",
+                    "capability_missing",
+                    match request.provider {
+                        Provider::Claude => "Select a Claude CLI with --tools and --allowedTools.",
+                        Provider::Codex => {
+                            "Select a Codex CLI with --config and hosted web search."
+                        }
+                    },
+                )
+            } else {
+                failure
+            }
+            .into());
         }
         check_subscription(
             request.provider,
@@ -770,7 +789,11 @@ async fn execute(
         cwd: &cwd,
         input: prompt.as_bytes().to_vec(),
         interactive: false,
-        blank_records: false,
+        records: if request.native_web_search {
+            crate::process::RecordMode::StrictJson
+        } else {
+            crate::process::RecordMode::Json
+        },
         label: hook_label!("run"),
     };
     let exit = run_child(
@@ -791,10 +814,10 @@ async fn execute(
         return Ok(());
     }
     // A terminal result decoded within the budget stands, however the
-    // drain after the exit ended; without one, the output missing at the
-    // end could have decided the run.
+    // drain ended on legacy routes. A monitored run needs complete output
+    // because a later record can still report a forbidden tool.
     if let Some(failure) = exit.incomplete()
-        && !decoder.terminal
+        && (request.native_web_search || !decoder.terminal)
     {
         return Err(failure.into());
     }
@@ -1124,6 +1147,20 @@ async fn probe_provider(
                             format!("{}/{retention}", permission.name()),
                             json!(installation.missing(&[&account, &launch]).await?),
                         );
+                        if crate::run_rules::native_tool_candidate(
+                            "web_search",
+                            provider.name(),
+                            platform.name(),
+                            permission.name(),
+                            retention,
+                        ) {
+                            let mut launch = launch;
+                            launch.enable_web_search(provider, permission);
+                            route_checks.insert(
+                                format!("{}/{retention}/web_search", permission.name()),
+                                json!(installation.missing(&[&account, &launch]).await?),
+                            );
+                        }
                         for opt_in in RunOptIn::ALL {
                             let mut launch = base_run(permission, session)?;
                             if !(provider == Provider::Codex && opt_in == RunOptIn::Reports) {
@@ -2035,6 +2072,7 @@ mod schema_tests {
     tokio::task_local! {
         /// The report specification a wire test sends in its run frame.
         pub(super) static WIRE_REPORTS: Box<RawValue>;
+        static WIRE_NATIVE_SEARCH: ();
     }
 
     pub(super) async fn run_wire_with<W: Write, F: Future<Output = Vec<u8>>>(
@@ -2096,6 +2134,7 @@ mod schema_tests {
             persistent: false,
             resume_session_id: None,
             selector_failure: None,
+            native_web_search: WIRE_NATIVE_SEARCH.try_with(|_| ()).is_ok(),
             output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),
             reports: WIRE_REPORTS.try_with(Clone::clone).ok(),
             answer_deltas: false,
@@ -2942,6 +2981,70 @@ mod schema_tests {
             });
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn native_tools_reject_a_trailing_record_held_across_drain_cutoff() {
+        let Some(gate) = crate::hooks::exit_gate_directory("run") else {
+            let gate = platform::TemporaryDirectory::for_test();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "operation::schema_tests::native_tools_reject_a_trailing_record_held_across_drain_cutoff"])
+                .env(crate::hooks::EXIT_GATE, format!("run:{}", gate.path().display()))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        };
+        use std::io::BufRead;
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let budget = Duration::from_secs(3);
+            let steps = vec![
+                json!({"emit":{"type":"system","subtype":"init","session_id":"fixture","tools":["WebSearch"],"mcp_servers":[],"permissionMode":"dontAsk"}}),
+                json!({"emit":{"type":"result","subtype":"success","is_error":false,"result":"Ready."}}),
+                json!({"wait_for_file":"allow-exit","timeout_ms":4000}),
+                json!({"spawn":{"steps":[
+                    {"stdout":r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash""#},
+                    {"touch":"partial-written"},
+                    {"wait_for_file":"release-tail","timeout_ms":8000},
+                    {"stdout":"}]}}\n"}
+                ]}}),
+                json!({"wait_for_file":"partial-written","timeout_ms":4000}),
+            ];
+            let bytes = WIRE_NATIVE_SEARCH.scope((), run_wire_with(
+                Provider::Claude, None, steps, budget, |sink| sink,
+                |_, fixture, output| async move {
+                    tokio::task::spawn_blocking(move || {
+                        let mut reader = std::io::BufReader::new(output);
+                        let mut bytes = Vec::new();
+                        loop {
+                            let mut line = Vec::new();
+                            assert!(reader.read_until(b'\n', &mut line).unwrap() > 0);
+                            let frame: Value = serde_json::from_slice(&line).unwrap();
+                            bytes.extend(line);
+                            assert_ne!(frame["type"], "finished");
+                            if frame["kind"] == "answer_snapshot" { break; }
+                        }
+                        std::fs::write(fixture.join("allow-exit"), b"").unwrap();
+                        let until = std::time::Instant::now() + budget;
+                        while !gate.join("exited").exists() && std::time::Instant::now() < until {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        let exited = gate.join("exited").exists();
+                        std::thread::sleep(budget);
+                        std::fs::write(gate.join("resume"), b"").unwrap();
+                        assert!(exited, "provider never reached the drain gate");
+                        reader.read_to_end(&mut bytes).unwrap();
+                        bytes
+                    }).await.unwrap()
+                },
+            )).await;
+            assert_error(&terminal(&bytes), "timeout");
+        });
+    }
+
     #[tokio::test]
     async fn schema_writer_keeps_escaped_prose_and_raw_object_at_native_record_cap() {
         let schema = r#"{"type":"object","properties":{"n":{"type":"number"},"blob":{"type":"string"}},"required":["n","blob"],"additionalProperties":false}"#;
@@ -3559,7 +3662,7 @@ mod report_tests {
                 cwd: root.path(),
                 input: Vec::new(),
                 interactive: false,
-                blank_records: false,
+                records: crate::process::RecordMode::Json,
                 label: "run",
             },
             &mut |record: &[u8]| seen.read(&mut decoder, record),
@@ -3710,6 +3813,26 @@ mod report_tests {
         );
         seen.output(events);
         assert_eq!(seen.reports, vec![milestone("café")]);
+    }
+
+    #[tokio::test]
+    async fn claude_legacy_reports_ignore_blocks_in_a_streamed_message_start() {
+        let bytes = WIRE_REPORTS
+            .scope(
+                report_spec(SPEC),
+                wire(Provider::Claude, None, vec![
+                    emit(init()),
+                    emit(stream(json!({
+                        "type": "message_start",
+                        "message": {"id": "m", "content": [{"type": "tool_use", "name": "Bash"}]}
+                    }))),
+                    emit(result("Queued success.")),
+                ]),
+            )
+            .await;
+        let result = terminal(&bytes);
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_eq!(result["text"], "Queued success.");
     }
 
     #[test]
@@ -4266,7 +4389,7 @@ mod report_tests {
                     cwd,
                     input: b"Synthetic prompt".to_vec(),
                     interactive: false,
-                    blank_records: false,
+                    records: crate::process::RecordMode::Json,
                     label: "run",
                 },
                 &mut |_| Ok(Reply::Nothing),

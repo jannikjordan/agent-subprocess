@@ -15,6 +15,7 @@ your Python SDK and core setup before signing in to a provider.
 | Request a validated final object | [Structured output](session-contract.md#structured-output) |
 | Display model-reported milestones | [Task reports and route limits](session-contract.md#task-reports) |
 | Continue a chat in the native CLI | [Handoff contract](session-contract.md#closing-titles-and-resume) |
+| Check one-shot native tool eligibility | [Native tools](providers.md#native-tools) |
 | Require native live text | [Answer deltas and current refusals](session-contract.md#answer-deltas) |
 | Look up request fields, events and error codes | [Python session contract](session-contract.md) |
 | Check CLI versions, installation paths or permission modes | [Provider compatibility](providers.md) |

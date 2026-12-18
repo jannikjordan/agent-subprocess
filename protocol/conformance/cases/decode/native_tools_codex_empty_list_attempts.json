@@ -1,0 +1,87 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Synthetic task input."
+    },
+    "native_tools": []
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.178.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "contains": [
+            "web_search='disabled'"
+          ],
+          "absent": [
+            "web_search='live'",
+            "features.standalone_web_search=false"
+          ]
+        },
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Synthetic task input."
+            }
+          },
+          {
+            "emit": {
+              "type": "item.updated",
+              "item": {
+                "type": "command_execution"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "tool_call",
+                "tool": "image_generation"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Synthetic result."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "description": "An empty Codex selection preserves dev's ignored plain item updates and unknown item kinds.",
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "text": "Synthetic result.",
+      "error": null
+    },
+    "observed": {
+      "codex": {
+        "run_stdin": "Synthetic task input."
+      }
+    }
+  }
+}

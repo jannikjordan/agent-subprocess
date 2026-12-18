@@ -306,6 +306,34 @@ Use the app's transcript retention and access rules. Keep raw tool output and
 provider diagnostics out of browser responses. See the [integration checks](verification.md#consuming-project-checks)
 before enabling a live entry point.
 
+### Check native tools for a background run
+
+Use the operation-scoped inventory for the worker and provider that will
+run the job.
+
+```python
+_, claude = await client.list_providers(operation="run")
+checks = {
+    item.name: item
+    for item in claude.feature_status(operation="run", permissions="prompt_only")
+}
+search = checks["web_search"]
+if search.available:
+    result = await client.run(RunRequest(
+        "claude",
+        workspace,
+        Prompt.text("Use web search to find the official Python documentation on context managers."),
+        native_tools=["web_search"],
+    ))
+else:
+    print(search.message)
+```
+
+Pass a candidate list to `feature_status(native_tools=[...], operation="run")`
+to check it against the rest of the selection. Treat `live_verified=False`
+as a provisional route. See the [provider tool table](providers.md#native-tools)
+for tool reach and runtime limits.
+
 ## Maintain native workspace trust
 
 The Python SDK exposes async `Client.inspect_workspace_trust`,

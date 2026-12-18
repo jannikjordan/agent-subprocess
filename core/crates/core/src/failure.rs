@@ -12,6 +12,7 @@ pub struct Failure {
     pub code: &'static str,
     pub message: String,
     reason: Option<&'static str>,
+    native_tool: Option<Box<(String, &'static str)>>,
 }
 
 impl Failure {
@@ -20,6 +21,7 @@ impl Failure {
             code,
             message: message.into(),
             reason: None,
+            native_tool: None,
         }
     }
 
@@ -45,10 +47,25 @@ impl Failure {
         self
     }
 
+    pub(crate) fn with_native_tool(
+        mut self,
+        tool: impl Into<String>,
+        reason: &'static str,
+        remedy: &'static str,
+    ) -> Self {
+        self.reason = Some(reason);
+        self.native_tool = Some(Box::new((tool.into(), remedy)));
+        self
+    }
+
     pub fn to_json(&self) -> Value {
         let mut frame = json!({ "code": self.code, "message": self.message });
         if let Some(reason) = self.reason {
             frame["reason"] = json!(reason);
+        }
+        if let Some((tool, remedy)) = self.native_tool.as_deref() {
+            frame["tool"] = json!(tool);
+            frame["remedy"] = json!(remedy);
         }
         frame
     }

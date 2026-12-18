@@ -103,7 +103,7 @@ impl Fixture {
                     cwd: &self.cwd,
                     input: b"Synthetic".to_vec(),
                     interactive: false,
-                    blank_records: false,
+                    records: crate::process::RecordMode::Json,
                     label: "run",
                 },
                 &mut |_| Ok(Reply::Nothing),
