@@ -30,6 +30,14 @@ TARGETS = {
 
 # Table name, schema file and JSON pointer of an enum or const.
 ENUMS = (
+    ("AUTH_ACTIONS", "auth", "/$defs/action"),
+    ("AUTH_METHODS", "auth", "/$defs/method"),
+    ("AUTH_STATES", "auth", "/$defs/state"),
+    ("AUTH_OUTCOMES", "auth", "/$defs/outcome"),
+    ("AUTH_CANCELLATIONS", "auth", "/$defs/cancellation"),
+    ("AUTH_PLANS", "auth", "/$defs/plan"),
+    ("AUTH_ERROR_CODES", "auth", "/$defs/error_code"),
+    ("AUTH_FEATURES", "auth", "/$defs/feature"),
     ("PROVIDERS", "common", "/$defs/provider"),
     ("ERROR_CODES", "common", "/$defs/error_code"),
     ("RUN_ONLY_ERROR_CODES", "common", "/$defs/run_error_code/anyOf/1"),
@@ -474,6 +482,7 @@ def render_rust(data: dict) -> str:
     ]
     for name in ("EVENT_WINDOW_FRAMES", "EVENT_WINDOW_BYTES", "RECEIPT_BYTES", "RECEIPT_FRAMES", "TITLE_PERMITS"):
         lines.append(f"pub(crate) const {name}: usize = {data[name]};")
+    lines.append(f"pub(crate) const AUTH_PLANS: &[&str] = {rust_strs(load('auth')['$defs']['plan']['enum'])};")
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
     for name, message in load("run")["x-configured-run"].items():
         lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
