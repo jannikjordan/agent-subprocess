@@ -39,6 +39,12 @@ runs use a private, empty directory for automatic profile discovery. The
 `workspace_read` tools can still read selectors inside the allowed workspace.
 [Claude Code authentication](https://code.claude.com/docs/en/authentication#anthropic-profiles-and-federation-credentials)
 
+On Unix, cleanup stops at mount boundaries and checks directory identity
+after renaming a directory within its parent. If the mount or entry cannot
+be verified, the core reports incomplete cleanup and temporary entries may
+remain. Linux uses the mount ID returned by `statx`.
+[Linux mount IDs](https://man7.org/linux/man-pages/man2/statx.2.html)
+
 The following observations were made on 2026-12-18 with Codex 0.178.0 and
 Claude Code 2.1.351.
 

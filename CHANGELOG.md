@@ -30,10 +30,12 @@
 - Name the provider profile in trust path refusals, drop group permissions
   when a Unix trust lock cannot take the profile's group, and accept a
   Windows Claude trust store replacement with an inherited DACL that
-  grants no additional access (part of #228).
+  grants no additional access.
 - Use Claude's forward-slash project keys on Windows and clean up exact
-  legacy backslash keys on revoke. Keep unrelated bytes in Claude's trust store
-  (part of #228).
+  legacy backslash keys on revoke. Keep unrelated bytes in Claude's trust store.
+- Keep restricted Claude profile cleanup inside the original Unix mount.
+  Recheck directory identity after a same-parent rename before removing it.
+  Closes #228.
 
 - Let Claude Code resolve Anthropic profiles for configured runs without
   reading selector files in the core. Restricted Claude runs use a private,
