@@ -11,6 +11,8 @@ every `WireError` is raised outside the `except` block that caught the
 underlying exception, so no traceback or exception chain carries them.
 """
 
+from __future__ import annotations
+
 import decimal
 import json
 import os
@@ -21,7 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from . import _protocol_tables
 from ._run_rules import invalid_selector
@@ -115,6 +117,10 @@ _USAGE_STATUSES = ("not_requested", "available", "unavailable")
 _LIMIT_KINDS = ("session", "weekly")
 # Reserved for the SDK: the core reports its own overflow in `finished`.
 _SDK_ACTIVITY = "stream_truncated"
+
+
+if TYPE_CHECKING:
+    from ._trust import WorkspaceTrustResult
 
 
 class WireError(Exception):
@@ -1173,11 +1179,13 @@ _FINISHED = {
         "truncated": Field(_is_bool, required=False),
         "providers": _FORBIDDEN,
         "session": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN,
     },
     "inventory": {
         "providers": Field(_is_list, inner=(_PROVIDER_INFO,)),
         "result": _FORBIDDEN,
         "session": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN,
     },
 }
 # The tables of each operation, by frame type.
@@ -1268,7 +1276,7 @@ class Finished:
     `truncated` is the core's own writer overflow and only a run reports it.
     """
 
-    result: RunResult | tuple[ProviderInfo, ...] | SessionResult
+    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | "WorkspaceTrustResult"
     truncated: bool = False
     opt_ins: frozenset[str] = frozenset()
 

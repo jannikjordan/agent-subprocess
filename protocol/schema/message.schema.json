@@ -7,6 +7,7 @@
     {
       "$ref": "hello.schema.json"
     },
+    {"$ref": "workspace-trust.schema.json"},
     {
       "$ref": "run.schema.json"
     },
