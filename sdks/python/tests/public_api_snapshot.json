@@ -513,7 +513,7 @@
         "start_sign_in": {
           "kind": "function",
           "signature": "(self, provider: Literal['codex', 'claude'], *, method: Literal['browser', 'device', 'terminal'], deadline_seconds: float = 900) -> collections.abc.AsyncIterator[agent_subprocess.AuthSession]",
-          "doc": "Start sign-in and cancel any pending attempt on context exit."
+          "doc": "Start sign-in and cancel any pending attempt on context exit.\n\nCodex device-code sign-in must be enabled in ChatGPT Settings > Security\n(device code authorization). The library cannot enable it."
         },
         "__init__": {
           "kind": "function",

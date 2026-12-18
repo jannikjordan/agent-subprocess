@@ -459,6 +459,23 @@ impl<'a> Installation<'a> {
         Ok(())
     }
 
+    /// Read commands declared in the named parent's Commands section.
+    pub(crate) async fn declared_commands(&self, parent: &str) -> Result<BTreeSet<String>> {
+        let args = [parent.to_owned(), "--help".to_owned()];
+        let output = self.capture(&args, MAX_HELP_BYTES, self.deadline).await?;
+        let text = String::from_utf8(output.unwrap_or_default()).unwrap_or_default();
+        if !Help::parse(self.provider, &text).names(&[parent.to_owned()], &[]) {
+            return Ok(BTreeSet::new());
+        }
+        Ok(text
+            .lines()
+            .skip_while(|line| line.trim() != "Commands:")
+            .skip(1)
+            .take_while(|line| line.is_empty() || line.starts_with(char::is_whitespace))
+            .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+            .collect())
+    }
+
     async fn read_help(&self, scope: &[String]) -> Result<Option<Help>> {
         let mut args = scope.to_vec();
         args.push("--help".to_owned());

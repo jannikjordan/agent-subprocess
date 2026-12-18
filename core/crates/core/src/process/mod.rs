@@ -226,7 +226,20 @@ pub struct Child {
     tree: sys::Tree,
 }
 
-type SpawnRequest = (Spec, oneshot::Sender<Result<Child>>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StdioMode {
+    Pipes,
+    Null,
+    Terminal,
+}
+
+type SpawnRequest = (
+    Spec,
+    StdioMode,
+    Stop,
+    Instant,
+    oneshot::Sender<Result<Child>>,
+);
 static SPAWNER: OnceLock<std::sync::Mutex<sync_mpsc::Sender<SpawnRequest>>> = OnceLock::new();
 
 /// Start the thread that creates every provider process.
@@ -240,13 +253,28 @@ pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
         .name("spawner".to_owned())
         .spawn(move || {
             let _context = runtime.enter();
-            for (spec, reply) in receiver {
+            for (spec, mode, stop, deadline, reply) in receiver {
                 #[cfg(debug_assertions)]
                 let delay = hooks::spawn_delay(spec.label);
-                let started = sys::spawn(&spec);
                 #[cfg(debug_assertions)]
-                if let (Ok(_), Some(delay)) = (&started, delay) {
-                    std::thread::sleep(delay);
+                if mode == StdioMode::Terminal {
+                    hooks::exit_gate("claude-terminal-before-spawn");
+                }
+                let started = if mode != StdioMode::Pipes && stop.is_set() {
+                    Err(Failure::cancelled().into())
+                } else if mode != StdioMode::Pipes && Instant::now() >= deadline {
+                    Err(Failure::timeout().into())
+                } else {
+                    sys::spawn(&spec, mode)
+                };
+                #[cfg(debug_assertions)]
+                if started.is_ok() {
+                    if mode == StdioMode::Terminal {
+                        hooks::exit_gate("claude-terminal-after-spawn");
+                    }
+                    if let Some(delay) = delay {
+                        std::thread::sleep(delay);
+                    }
                 }
                 // Nobody waits for an unclaimed process; dropping its tree
                 // kills and reaps it.
@@ -276,7 +304,12 @@ pub(crate) fn start_test_spawner() {
     });
 }
 
-fn request_spawn(spec: Spec) -> io::Result<oneshot::Receiver<Result<Child>>> {
+fn request_spawn(
+    spec: Spec,
+    mode: StdioMode,
+    stop: Stop,
+    deadline: Instant,
+) -> io::Result<oneshot::Receiver<Result<Child>>> {
     let (reply, receiver) = oneshot::channel();
     let spawner = SPAWNER
         .get()
@@ -284,7 +317,7 @@ fn request_spawn(spec: Spec) -> io::Result<oneshot::Receiver<Result<Child>>> {
     spawner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .send((spec, reply))
+        .send((spec, mode, stop, deadline, reply))
         .map_err(|_| io::Error::other("the spawner stopped"))?;
     Ok(receiver)
 }
@@ -460,7 +493,7 @@ async fn start_child(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child
     }
     #[cfg(test)]
     crate::run_test_hooks::before_spawn(&spec)?;
-    let mut child = spawn_contained(spec, stop, deadline).await?;
+    let mut child = spawn_contained(spec, stop, deadline, StdioMode::Pipes).await?;
     let started = before_stop(child.tree.start(), stop, deadline)
         .await
         .map_err(Error::from)
@@ -670,13 +703,29 @@ async fn wait_for_session_exit<Fut: Future<Output = bool>>(
     }
 }
 
-async fn spawn_contained(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
-    let mut spawn = request_spawn(spec)?;
+async fn spawn_contained(
+    spec: Spec,
+    stop: &Stop,
+    deadline: Instant,
+    mode: StdioMode,
+) -> Result<Child> {
+    let mut spawn = request_spawn(spec, mode, stop.clone(), deadline)?;
     match before_stop(&mut spawn, stop, deadline).await {
         Ok(Ok(Ok(child))) => Ok(child),
         Ok(Ok(Err(error))) => Err(error),
         Ok(Err(_)) => Err(Error::Os(io::Error::other("the spawner stopped"))),
         Err(failure) => {
+            #[cfg(debug_assertions)]
+            if mode == StdioMode::Terminal {
+                for stage in [
+                    "claude-terminal-before-spawn",
+                    "claude-terminal-after-spawn",
+                ] {
+                    if let Some(directory) = hooks::exit_gate_directory(stage) {
+                        let _ = hooks::touch(&directory.join("cancel-observed"));
+                    }
+                }
+            }
             // The OS may still be creating the process. Keep the handle so
             // the tree is reaped before the failure is reported.
             if let Ok(Ok(mut child)) = spawn.await {
@@ -685,6 +734,90 @@ async fn spawn_contained(spec: Spec, stop: &Stop, deadline: Instant) -> Result<C
             Err(failure.into())
         }
     }
+}
+
+/// Check whether the core can safely supervise a launch in the caller's terminal.
+pub(crate) fn native_auth_terminal() -> bool {
+    sys::auth_terminal_available()
+}
+
+pub(crate) const AUTH_VERIFICATION_UNSAFE: &str = "A Claude Code descendant may still be running. Verification is unsafe and the account state is unknown.";
+
+/// Run a contained authentication command without installing stream readers.
+pub(crate) async fn run_auth_command(
+    spec: Spec,
+    stop: &Stop,
+    deadline: Instant,
+    started: Option<&dyn Fn() -> Result<()>>,
+) -> Result<()> {
+    let fixed = |error: Error| match error {
+        Error::Fail(failure)
+            if matches!(
+                failure.code,
+                "cancelled" | "timeout" | "unsupported_setting"
+            ) =>
+        {
+            failure
+        }
+        _ => Failure::new(
+            "auth_flow_failed",
+            "Claude Code could not run the authentication command.",
+        ),
+    };
+    let mode = if started.is_some() {
+        StdioMode::Terminal
+    } else {
+        StdioMode::Null
+    };
+    let mut child = spawn_contained(spec, stop, deadline, mode)
+        .await
+        .map_err(fixed)?;
+    let result = async {
+        let check = || {
+            if stop.is_set() {
+                return Err(Failure::cancelled());
+            }
+            check_deadline(deadline)
+        };
+        check()?;
+        before_stop(child.tree.start(), stop, deadline).await??;
+        check()?;
+        if let Some(started) = started {
+            started()?;
+        }
+        let code = before_stop(child.tree.wait(), stop, deadline).await?;
+        check()?;
+        if code != 0 {
+            return Err(Failure::new(
+                "auth_flow_failed",
+                "Claude Code authentication command exited unsuccessfully.",
+            )
+            .into());
+        }
+        Ok(())
+    }
+    .await;
+    cleanup(&mut child).await;
+    #[cfg(target_os = "macos")]
+    let restoration = child.tree.restore_terminal();
+    let orphans = settle_orphans(deadline).await;
+    #[cfg(not(target_os = "macos"))]
+    let restoration = child.tree.restore_terminal();
+    orphans.map_err(|_| Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE))?;
+    #[cfg(target_os = "macos")]
+    let verification_safe = child.tree.wait_for_auth_descendants(deadline + GRACE).await;
+    #[cfg(target_os = "macos")]
+    if !verification_safe {
+        return Err(Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE).into());
+    }
+    if restoration.is_err() {
+        return Err(Failure::new(
+            "auth_flow_failed",
+            "The caller's terminal settings could not be restored.",
+        )
+        .into());
+    }
+    result.map_err(|error| fixed(error).into())
 }
 
 #[cfg(debug_assertions)]
@@ -1283,30 +1416,31 @@ pub(crate) fn provider_writer_detected(
     }
 }
 
-/// End every descendant the core adopted during an operation.
-///
-/// Called once per operation, after all its provider trees were confirmed
-/// and released and before `finished`. On Linux the core is a child
-/// subreaper, so a descendant that left its group or lost its parent is
-/// the core's child; this kills and reaps those until the core has no
-/// child left. Like tree cleanup it retries without limit. Elsewhere it
-/// has nothing to do.
-pub async fn settle_orphans() {
+/// Drain adopted children by the operation deadline plus a short cleanup grace.
+pub async fn settle_orphans(deadline: Instant) -> std::result::Result<(), Failure> {
+    let end = deadline + GRACE;
     #[cfg(test)]
-    crate::run_test_hooks::pause_settlement().await;
+    let _ = timeout_at(end, crate::run_test_hooks::pause_settlement()).await;
     #[cfg(debug_assertions)]
     if let Some((hold, marker)) = hooks::settle_hold() {
         let _ = std::fs::write(marker, b"");
-        tokio::time::sleep(hold).await;
+        tokio::time::sleep_until((Instant::now() + hold).min(end)).await;
     }
     let started = Instant::now();
-    while !sys::orphans_gone() {
+    loop {
+        if sys::orphans_gone() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= end {
+            return Err(Failure::timeout());
+        }
         let pause = if started.elapsed() < BACKOFF_AFTER {
             POLL
         } else {
             SLOW_POLL
         };
-        tokio::time::sleep(pause).await;
+        tokio::time::sleep_until((now + pause).min(end)).await;
     }
 }
 
@@ -1771,7 +1905,7 @@ mod tests {
             env: vec![("PROBE".into(), value.into())],
             label: "version",
         };
-        let mut child = super::sys::spawn(&spec).unwrap();
+        let mut child = super::sys::spawn(&spec, super::StdioMode::Pipes).unwrap();
         child.tree.start().await.unwrap();
         let mut output = Vec::new();
         let mut stdout = child.stdout.take().unwrap();

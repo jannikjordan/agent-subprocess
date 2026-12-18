@@ -544,17 +544,33 @@ class _CorePipe(asyncio.Protocol):
         self._owner._on_flushed()
 
 
-def _spawn_core(core: Path) -> tuple[subprocess.Popen, tuple]:
+def _windows_has_console() -> bool:
+    """Check attachment to the caller's Windows console."""
+    import ctypes
+
+    pid = ctypes.c_uint32()
+    return ctypes.windll.kernel32.GetConsoleProcessList(ctypes.byref(pid), 1) != 0
+
+
+def _spawn_core(core: Path, *, inherit_terminal: bool = False) -> tuple[subprocess.Popen, tuple]:
     """Start the core with three pipes; return it and the SDK's pipe ends."""
+    group = _NEW_GROUP
     if os.name == "nt":
-        return _spawn_overlapped([str(core)], bufsize=0, **_NEW_GROUP)
+        if inherit_terminal and not _windows_has_console():
+            # Keep headless auth inventory detached from a console.
+            group = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+        return _spawn_overlapped([str(core)], bufsize=0, **group)
+    if inherit_terminal:
+        # Keep the caller's session and terminal. A separate process group
+        # keeps core shutdown signals scoped to the core.
+        group = {"process_group": 0}
     popen = subprocess.Popen(
         [str(core)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,
-        **_NEW_GROUP,
+        **group,
     )
     return popen, (popen.stdin, popen.stdout, popen.stderr)
 
@@ -842,8 +858,18 @@ class _CoreProcess:
         # allows a late attachment, unless the loop gives up the claim.
         if not self._may_start():
             return None
+        needs_terminal = isinstance(operation, AuthOperation) and operation.needs_caller_terminal
+        if os.name == "nt" and needs_terminal and not _windows_has_console():
+            return self._failure(
+                RunError("unsupported_setting", "Terminal sign-in needs an existing Windows console."),
+                rejected=True,
+            )
         try:
-            popen, self._pipes = _spawn_core(core)
+            inherit_terminal = (
+                needs_terminal or isinstance(operation, InventoryOperation) and operation.operation == "auth"
+            )
+            options = {"inherit_terminal": True} if inherit_terminal else {}
+            popen, self._pipes = _spawn_core(core, **options)
         except (OSError, NotImplementedError):
             return self._failure(RunError("core_error", _cannot_run(core)))
         self._popen, self.pid = popen, popen.pid

@@ -363,12 +363,11 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 
     if operation == "auth":
         facts = dict(dict(getattr(info, "_feature_checks", ())).get("auth", ()))
-        if info.provider == "claude":
-            return ()
+        minimum = "2.1.351" if info.provider == "claude" else "0.178.0"
         if not facts:
             facts = dict.fromkeys(_tables.AUTH_FEATURES, "Request an auth inventory for this candidate.")
         return tuple(FeatureStatus(name, problem is None, None if problem is None else "unsupported_setting",
-                                   problem, minimum_version="0.178.0")
+                                   problem, minimum_version=minimum)
                      for name, problem in sorted(facts.items()))
     registry = _tables.DISCOVERY_FEATURES
     if operation not in ("run", "interactive"):

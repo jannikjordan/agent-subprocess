@@ -324,20 +324,20 @@ changes still affect what the provider accepts when a job starts.
 
 ### Host authentication
 
+**Prerequisite.** Codex device-code sign-in must be enabled in ChatGPT
+Settings > Security (device code authorization). The library cannot enable it.
+
 Codex host authentication uses a dedicated restricted App Server over
 stdio. The core checks App Server help and requires Codex 0.178.0 or newer.
 It validates account RPC responses at runtime. `account/read` sets
 `refreshToken` to `false`. Device sign-in starts `chatgptDeviceCode` and
 the user completes it in ChatGPT. If Codex reports device code
-authorization is disabled, enable the Codex device-code setting in
-ChatGPT Settings > Security. The host chooses whether to ask the user to
-enable it.
+authorization is disabled, the library returns `auth_device_disabled`.
 [Codex App Server authentication](https://learn.chatgpt.com/docs/app-server#authentication)
 
 Browser sign-in is unavailable. Codex may cancel another login when it
 tries to claim the loopback callback on ports 1455 and 1457. Browser
-qualification needs a callback isolation mechanism. Claude host
-authentication has no routes in this bundle.
+qualification needs a callback isolation mechanism.
 [Codex callback implementation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/server.rs)
 
 The core binds the Codex executable, launch environment and home for the
@@ -351,6 +351,36 @@ The library exposes the URL and code only in the transient challenge event
 and redacts them from every other output it produces, including results,
 errors, logs and transcripts. Codex's own log files and SQLite traces under
 the Codex home are CLI state outside the library's redaction guarantee.
+
+Claude Code host auth requires 2.1.351 or newer. Status uses the restricted
+`auth status --json` probe and checks the reported configuration directory,
+exit code and signed-in state. The installed CLI must declare the mutation
+in its `auth --help` output. Logout requires a zero exit and a fresh
+signed-out snapshot, including when the account was already signed out.
+
+Terminal sign-in launches exactly `claude auth login` in the caller's
+foreground controlling terminal on macOS and Linux or existing console on
+Windows. This includes terminals supplied by IDEs, terminal emulators, and
+SSH. A missing terminal or a background caller on POSIX returns
+`unsupported_setting`. Linux also refuses sign-in if child subreaper support
+is unavailable. The library passes direct handles and emits an empty
+terminal-started event. Whoever provides the terminal can see what Claude
+prints, just as when the user runs `claude auth login` there.
+
+On macOS, the core repeatedly lists descendants during sign-in and cleanup.
+It watches observed descendants that leave Claude's process group without
+signalling their reusable process IDs. If any remains after the sign-in
+deadline and a short grace period, sign-in fails with unknown account state
+and skips the status probe. A descendant can keep running after sign-in
+ends, including one that reparented before the core observed it. Helpers
+launched by `launchd` are outside the login process tree.
+[Claude CLI reference](https://code.claude.com/docs/en/cli-reference)
+
+Claude mutations use the same OS-backed locking as Codex. The locks cover
+the configuration directory identity and the provider's shared native
+credential namespace. The core owns cancellation, cleanup, terminal mode
+restoration and the fresh status read after the SDK watchdog expires. Logout
+uses null handles. A failed terminal restore makes sign-in fail.
 
 ## Structured output
 

@@ -10,8 +10,8 @@ AUTH_OUTCOMES = frozenset({"cancelled", "failed", "succeeded", "timed_out"})
 AUTH_CANCELLATIONS = frozenset({"accepted", "missing_acknowledgment", "missing_attempt"})
 AUTH_PLANS = frozenset({"business", "edu", "edu_plus", "edu_pro", "ent26", "enterprise",
     "enterprise_cbp_automation", "enterprise_cbp_usage_based", "finserv", "free", "go",
-    "hc_consumption", "law", "plus", "pro", "prolite", "promax", "sci", "sci_plus",
-    "self_serve_business_prolite", "self_serve_business_usage_based", "team", "unknown"})
+    "hc_consumption", "law", "max", "plus", "pro", "prolite", "promax", "sci", "sci_plus",
+    "self_serve_business_prolite", "self_serve_business_usage_based", "team", "ultra", "unknown"})
 AUTH_ERROR_CODES = frozenset({"auth_busy", "auth_device_disabled", "auth_flow_failed",
     "auth_port_conflict", "auth_superseded", "cancelled", "cli_missing", "core_error",
     "invalid_request", "permission_denied", "protocol_error", "provider_error", "timeout",
