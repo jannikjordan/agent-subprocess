@@ -117,20 +117,35 @@ pub(super) async fn execute(
         cancellation,
     )
     .await;
-    if id.action != Action::Status
-        && result.is_err()
-        && !events.stop.is_set()
-        && Instant::now() < deadline
-    {
+    let recover = match id.action {
+        Action::SignIn => cancellation.is_some() || result.is_err(),
+        Action::SignOut => result.is_err() && !events.stop.is_set() && Instant::now() < deadline,
+        Action::Status => false,
+    };
+    let mut cleanup_deadline = deadline;
+    if recover {
         process::settle_orphans(deadline).await?;
-        if !events.stop.is_set() && Instant::now() < deadline {
+        let clean_stop;
+        let recovery = match id.action {
+            Action::SignIn => {
+                // A device login can complete while its cancellation is in flight.
+                clean_stop = process::stop_channel();
+                cleanup_deadline = Instant::now() + SNAPSHOT_GRACE;
+                Some((&clean_stop.1, cleanup_deadline))
+            }
+            Action::SignOut if !events.stop.is_set() && Instant::now() < deadline => {
+                Some((events.stop, (Instant::now() + SNAPSHOT_GRACE).min(deadline)))
+            }
+            _ => None,
+        };
+        if let Some((stop, deadline)) = recovery {
             let _ = exchange(
                 &bound,
                 Exchange {
                     action: Action::Status,
                     method: None,
-                    deadline: (Instant::now() + SNAPSHOT_GRACE).min(deadline),
-                    stop: events.stop,
+                    deadline,
+                    stop,
                     emit: &|_| Ok(()),
                 },
                 snapshot,
@@ -139,7 +154,7 @@ pub(super) async fn execute(
             .await;
         }
     }
-    let cleanup = process::settle_orphans(deadline).await;
+    let cleanup = process::settle_orphans(cleanup_deadline).await;
     result.and(cleanup.map_err(Into::into))
 }
 

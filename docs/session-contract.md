@@ -674,7 +674,8 @@ explicitly signs out the selected CLI account and succeeds only when a fresh
 snapshot verifies `signed_out`. If the Codex profile is already signed out,
 the call succeeds without a logout request. After a successful logout reply,
 the core retries status verification for up to three seconds within the
-operation deadline. Logout RPC errors report a fixed description for
+operation deadline. Sign-out stops reading account status on cancellation
+or deadline expiry. Logout RPC errors report a fixed description for
 recognized causes. The failure excludes provider error text and data.
 Both calls accept `deadline_seconds`. These
 calls act on the worker's installed CLI and its credential store.
@@ -712,9 +713,9 @@ unfinished attempt.
 `plan` and an optional structured `error`. Status is `signed_out`,
 `signed_in_eligible`, `signed_in_ineligible` or `unknown`. A successful
 sign-in requires an eligible account. On cancellation, `cancellation` can
-report `accepted`, `missing_attempt` or `missing_acknowledgment`. Codex
-stops reading account status on cancellation or deadline expiry. The result
-reports `unknown` when the core has no verified snapshot.
+report `accepted`, `missing_attempt` or `missing_acknowledgment`. The
+snapshot can show an account that finished signing in during cleanup.
+The terminal outcome still reflects the cancellation or timeout.
 
 Use `list_providers(operation="auth")` and
 `entry.feature_status(operation="auth")` for the worker's candidate checks.

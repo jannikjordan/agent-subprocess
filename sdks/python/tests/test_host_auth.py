@@ -696,30 +696,58 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             {"sleep_ms": 15000},
         ])
         competing = self.install(read_account(2, OUT), name="competing")
-        marker = self.root / "cancel-settling"
-        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_SETTLE_HOLD": f"4000:{marker}"}):
-            session = await self.enterAsyncContext(client.start_sign_in("codex", method="device"))
+        async with client.start_sign_in("codex", method="device") as session:
             events = session.events()
             await anext(events)
             await anext(events)
-        alias = self.home / ".." / self.home.name
-        with patch.dict(os.environ, {"CODEX_HOME": str(alias)}):
-            busy = await _second_sdk_sign_out(self.root / ("competing" + fake_cli().suffix))
-        self.assertEqual(busy, "auth_busy")
-        cancelling = asyncio.create_task(session.cancel())
-        try:
-            self.assertTrue(await wait_for_path(marker, 8))
-            shared = self.root / "other-home"
-            shared.mkdir()
-            with patch.dict(os.environ, {"CODEX_HOME": str(shared)}):
+            alias = self.home / ".." / self.home.name
+            with patch.dict(os.environ, {"CODEX_HOME": str(alias)}):
                 busy = await _second_sdk_sign_out(self.root / ("competing" + fake_cli().suffix))
             self.assertEqual(busy, "auth_busy")
-        finally:
-            result = await asyncio.wait_for(cancelling, timeout=12)
+            sidecar = self.root / ("codex" + fake_cli().suffix + ".scenario.json")
+            write_scenario(sidecar, {"version": "codex-cli 0.178.0", "session": {"script": [
+                *HANDSHAKE,
+                {"touch": "snapshot-started"},
+                {"wait_for_file": "release-snapshot"},
+                *read_account(2, ELIGIBLE),
+            ]}}, "codex.observations.jsonl")
+            cancelling = asyncio.create_task(session.cancel())
+            try:
+                self.assertTrue(await wait_for_path(self.root / "snapshot-started", 8))
+                shared = self.root / "other-home"
+                shared.mkdir()
+                with patch.dict(os.environ, {"CODEX_HOME": str(shared)}):
+                    busy = await _second_sdk_sign_out(self.root / ("competing" + fake_cli().suffix))
+                self.assertEqual(busy, "auth_busy")
+            finally:
+                (self.root / "release-snapshot").touch()
+                result = await asyncio.wait_for(cancelling, timeout=12)
         self.assertEqual((result.outcome, result.cancellation, result.status),
-                         ("cancelled", "accepted", "unknown"))
+                         ("cancelled", "accepted", "signed_in_eligible"))
         self.assertEqual((await competing.sign_out("codex")).outcome, "succeeded")
         self.assertNotIn(self.sentinel, repr((result, observations(self.root))))
+
+    async def test_sign_in_recovers_login_that_completed_during_cancellation(self):
+        client = self.install([
+            start(),
+            challenge(self.sentinel),
+            {"expect": {"id": 3, "method": "account/login/cancel", "params": {"loginId": LOGIN_ID}}, "exact": True},
+            completed(LOGIN_ID, True),
+            {"send": {"id": 3, "result": {"status": "notFound"}}},
+        ])
+        async with client.start_sign_in("codex", method="device") as session:
+            events = session.events()
+            self.assertIsInstance(await anext(events), AuthStarted)
+            self.assertIsInstance(await anext(events), AuthDeviceChallenge)
+            cli = self.root / ("codex" + fake_cli().suffix)
+            write_scenario(cli.with_name(cli.name + ".scenario.json"),
+                           {"session": {"script": [*HANDSHAKE, *read_account(2, ELIGIBLE)]}},
+                           "codex.observations.jsonl")
+            result = await asyncio.wait_for(session.cancel(), timeout=12)
+        self.assertEqual((result.outcome, result.cancellation, result.status, result.plan),
+                         ("cancelled", "missing_attempt", "signed_in_eligible", "plus"))
+        self.assertIn(read_account(2, ELIGIBLE)[0]["expect"],
+                      [entry.get("received") for entry in observations(self.root)])
 
     async def test_cancel_with_late_id_missing_id_or_acknowledgment(self):
         for number, (tail, expected) in enumerate((
@@ -739,21 +767,27 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                     events = session.events()
                     await anext(events)
                     await anext(events)
+                sidecar = self.root / (f"codex-{name}" + fake_cli().suffix + ".scenario.json")
+                write_scenario(sidecar, {"session": {"script": [*HANDSHAKE, *read_account(2, OUT)]}},
+                               f"codex-{name}.observations.jsonl")
                 result = await asyncio.wait_for(session.cancel(), timeout=12)
             self.assertEqual((result.outcome, result.cancellation, result.status),
-                             ("cancelled", expected, "unknown"))
+                             ("cancelled", expected, "signed_out"))
             self.assertNotIn(self.sentinel, repr(result))
 
-    async def test_sign_in_timeout_skips_status_read(self):
+    async def test_timeout_keeps_winning_outcome_after_fresh_snapshot(self):
         client = self.install([start(), {"touch": "started-login"}, {"sleep_ms": 15000}])
         async with client.start_sign_in("codex", method="device", deadline_seconds=3) as session:
             self.assertTrue(await wait_for_path(self.root / "started-login", 5))
+            cli = self.root / ("codex" + fake_cli().suffix)
+            write_scenario(cli.with_name(cli.name + ".scenario.json"),
+                           {"session": {"script": [*HANDSHAKE, *read_account(2, ELIGIBLE)]}},
+                           "codex.observations.jsonl")
             events = await asyncio.wait_for(_all_events(session), timeout=12)
         self.assertEqual(list(map(type, events)), [AuthStarted, AuthFinished])
         result = events[-1].result
         self.assertEqual((result.outcome, result.cancellation, result.status),
-                         ("timed_out", "missing_attempt", "unknown"))
-        self.assertEqual(len([row for row in launches(self.root) if "--listen" in row["argv"]]), 1)
+                         ("timed_out", "missing_attempt", "signed_in_eligible"))
         self.assertEqual(result.error.message, f"The authentication operation exceeded its deadline. {DEVICE_TIMEOUT_HINT}")
 
     async def test_watchdog_leaves_active_auth_lock_with_core(self):
@@ -772,21 +806,24 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         def short_watchdog(*args, **kwargs):
             return transport_type(*args, watchdog_seconds=0.1, **kwargs)
 
-        marker = self.root / "watchdog-settling"
-        with (patch.object(_core, "CoreTransport", short_watchdog),
-              patch.object(_core, "_KILL_AT_EXPIRY", True),
-              patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_SETTLE_HOLD": f"4000:{marker}"})):
+        with patch.object(_core, "CoreTransport", short_watchdog), patch.object(_core, "_KILL_AT_EXPIRY", True):
             async with client.start_sign_in("codex", method="device") as session:
                 events = session.events()
                 await anext(events)
                 await anext(events)
+                cli = self.root / ("codex" + fake_cli().suffix)
+                write_scenario(cli.with_name(cli.name + ".scenario.json"), {"session": {"script": [
+                    *HANDSHAKE, {"touch": "watchdog-snapshot"}, {"wait_for_file": "release-watchdog"},
+                    *read_account(2, ELIGIBLE),
+                ]}}, "codex.observations.jsonl")
                 try:
                     result = await asyncio.wait_for(session.cancel(), timeout=6)
                     self.assertEqual((result.error.code, result.status), ("core_error", "unknown"))
-                    self.assertTrue(await wait_for_path(marker, 8))
+                    self.assertTrue(await wait_for_path(self.root / "watchdog-snapshot", 8))
                     other = self.root / ("watchdog-competing" + fake_cli().suffix)
                     self.assertEqual(await _second_sdk_sign_out(other), "auth_busy")
                 finally:
+                    (self.root / "release-watchdog").touch()
                     await asyncio.wait_for(session._transport.closed(), timeout=10)
         self.assertEqual((await competing.sign_out("codex")).outcome, "succeeded")
 
@@ -826,6 +863,9 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         await core.stdin.drain()
         self.assertEqual((await _next_auth_frame(core.stdout))["kind"], "started")
         self.assertEqual((await _next_auth_frame(core.stdout))["kind"], "device_challenge")
+        write_scenario(cli.with_name(cli.name + ".scenario.json"),
+                       {"session": {"script": [*HANDSHAKE, *read_account(2, OUT)]}},
+                       "codex.observations.jsonl")
         terminal, diagnostics = await asyncio.wait_for(
             core.communicate(b'{"type":"cancel","unexpected":true}\n'), timeout=12,
         )
@@ -837,7 +877,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         self.assertEqual(frames[0]["type"], "finished")
         result = frames[0]["auth"]
         self.assertEqual(result["error"]["code"], "invalid_request")
-        self.assertEqual((result["cancellation"], result["status"]), ("accepted", "unknown"))
+        self.assertEqual((result["cancellation"], result["status"]), ("accepted", "signed_out"))
 
     async def test_stdout_disconnect_cancels_active_provider(self):
         client = self.install([
@@ -858,6 +898,9 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             await core.stdin.drain()
             while json.loads(await core.stdout.readline()).get("kind") != "device_challenge":
                 pass
+            write_scenario(cli.with_name(cli.name + ".scenario.json"), {"session": {"script": [
+                *HANDSHAKE, *read_account(2, OUT),
+            ]}}, "codex.observations.jsonl")
             core.stdout._transport.close()
             self.assertTrue(await wait_for_path(self.root / "provider-cancelled", 5))
             self.assertEqual(await asyncio.wait_for(core.wait(), 8), 0)
