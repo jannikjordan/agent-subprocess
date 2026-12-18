@@ -643,6 +643,17 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["expect_anthropic_profiles"],
+          "properties": {
+            "expect_anthropic_profiles": {
+              "description": "Check for an empty override directory in restricted mode or the synthetic selectors in configured mode.",
+              "const": true
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["record_env_names"],
           "properties": {
             "record_env_names": {

@@ -9,7 +9,7 @@ use crate::evidence::Retention;
 use crate::evidence::{self, RunOptIn, RunRoute};
 use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
-use crate::platform::schema_file::SchemaFile;
+use crate::platform::schema_file::{SchemaFile, profile_directory::ProfileDirectory};
 use crate::platform::{self, Platform};
 use crate::process::{
     Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment, run_child,
@@ -900,7 +900,7 @@ pub struct RunOutcome {
     decoder: Decoder,
     claim: Option<Claim>,
     schema_file: Option<SchemaFile>,
-    claude_profile_directory: Option<platform::TemporaryDirectory>,
+    claude_profile_directory: Option<ProfileDirectory>,
     structured_output: Option<Box<RawValue>>,
 }
 
@@ -909,12 +909,14 @@ impl RunOutcome {
     /// An invalid frame received during cleanup still wins.
     pub fn finish(self, stop: &Stop, cleanup: Option<Failure>) -> RunResult {
         drop(self.schema_file);
-        drop(self.claude_profile_directory);
+        let profile_cleanup = self
+            .claude_profile_directory
+            .and_then(|directory| directory.cleanup().err());
         let release_error = Claim::release(self.claim).err();
         let error = if stop.reason() == Some(StopReason::Invalid) {
             Some(Failure::invalid_frame())
         } else {
-            self.error.or(cleanup).or(release_error)
+            self.error.or(cleanup).or(profile_cleanup).or(release_error)
         };
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
@@ -964,8 +966,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         check_deadline(deadline)?;
         // Claude can load Anthropic profiles even with --safe-mode --restricted.
         // Keep subscription credentials in their usual store and isolate profiles.
-        let profiles =
-            claude_profile_directory.insert(platform::TemporaryDirectory::new_unicode()?);
+        let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
         let mut env = restricted_environment();
         env.retain(|(key, _)| {
             !key.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR")

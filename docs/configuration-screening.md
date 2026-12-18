@@ -22,8 +22,9 @@ Claude Code resolves `active_config` and `configs/<profile>.json` in its
 Anthropic configuration directory. The scanner leaves those files unopened and
 reports no selector contents. The allowlisted environment preserves
 `ANTHROPIC_CONFIG_DIR`, `ANTHROPIC_PROFILE`, `XDG_CONFIG_HOME` and Windows
-`APPDATA`. Restricted Claude runs use a private Anthropic configuration
-directory, separate from the user's profiles.
+`APPDATA`. Restricted Claude runs use a private directory for automatic
+profile discovery. The `workspace_read` tools can still read selector files
+inside the allowed workspace.
 [Profile resolution](https://platform.claude.com/docs/en/manage-claude/wif-reference#profile-configuration-file)
 
 The ordered `REFUSED` registry covers auth/provider helpers, login controls,
@@ -83,8 +84,9 @@ Codex refuses ordinary `model_provider`, `model_providers` (the whole subtree),
 `feedback` and `otel`. Presence
 is enough, including false or empty values. Nonempty legacy `profile`/`profiles`
 entries, includes and alternate loader selectors refuse without following them
-or enumerating home. Current Codex profiles use a separate config file selected
-with `--profile`.
+or enumerating home. Codex 0.179.0 rejects the legacy `profile` selector at
+startup. Its legacy `profiles` tables do not activate a profile. Current Codex
+profiles use a separate config file selected with `--profile`.
 [Codex configuration reference](https://developers.openai.com/codex/config-reference/)
 String model and effort defaults are accepted; explicit caller selections override
 them and effective selections are checked. Non-string values refuse. Unused model aliases are

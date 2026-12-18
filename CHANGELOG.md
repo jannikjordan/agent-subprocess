@@ -29,7 +29,7 @@
 
 - Let Claude Code resolve Anthropic profiles for configured runs without
   reading selector files in the core. Restricted Claude runs use a private,
-  empty profile directory.
+  empty directory for automatic profile discovery.
 
 - Codex workspace trust tolerates advisory App Server notifications and
   verifies unrelated settings against the on-disk config. Revoke removes

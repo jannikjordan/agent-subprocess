@@ -825,8 +825,11 @@ data refuses the run. The same checks apply to later init and mode reports.
 
 The installed CLI resolves Anthropic profiles in configured runs. The core
 leaves the selector files unopened. For restricted runs the core directs
-Claude Code to a private, empty Anthropic profile directory and keeps its
-usual Claude Code subscription store.
+Claude Code's automatic profile discovery to a private, empty directory.
+The usual subscription store remains available. The `workspace_read` tools
+can read profile files within the allowed workspace. The core removes the
+private run directory after provider cleanup. A later core start checks for
+and removes abandoned directories when their leases are free.
 [Claude Code environment variables](https://code.claude.com/docs/en/env-vars)
 
 The file-managed model guard reads `model` from the system

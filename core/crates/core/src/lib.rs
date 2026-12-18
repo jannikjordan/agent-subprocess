@@ -69,6 +69,7 @@ const STARTUP_EXIT: i32 = 70;
 pub fn main_entry() -> ! {
     process::lead_own_group();
     process::install_panic_cleanup();
+    platform::schema_file::profile_directory::sweep();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

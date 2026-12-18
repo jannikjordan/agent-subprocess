@@ -699,13 +699,19 @@ async fn configured_blocked_input_early_eof_and_descendants_settle() {
 
 #[tokio::test]
 async fn configured_and_clean_serve_routes_keep_separate_environments_in_both_orders_and_overlap() {
-    for (reverse, overlap) in [(false, false), (true, false), (false, true)] {
+    for (reverse, overlap, override_root) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+    ] {
         let case = Case::new(success());
         let setup = case.home.join(".claude");
         fs::create_dir_all(&setup).unwrap();
         fs::write(setup.join("settings.json"), "{}").unwrap();
         let profiles = if cfg!(windows) {
             case.home.join("roaming/Anthropic")
+        } else if reverse {
+            case.home.join("xdg/anthropic")
         } else {
             case.home.join(".config/anthropic")
         };
@@ -715,9 +721,9 @@ async fn configured_and_clean_serve_routes_keep_separate_environments_in_both_or
         }
         fs::write(case.root.path().join("native.json"), json!({
             "observe":"native-observed.jsonl",
-            "record_env":["CLAUDE_CONFIG_DIR", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE", "ANTHROPIC_API_KEY"],
+            "record_env":["HOME", "XDG_CONFIG_HOME", "APPDATA", "CLAUDE_CONFIG_DIR", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE", "ANTHROPIC_API_KEY"],
             "account":{"result":{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}},
-            "run":{"steps":[{"read_stdin":{"expect":"Synthetic\n\"escaped\""}},
+            "run":{"steps":[{"expect_anthropic_profiles":true},{"read_stdin":{"expect":"Synthetic\n\"escaped\""}},
                 {"emit":{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}},
                 {"emit":{"type":"result","subtype":"success","is_error":false,"result":"Answer"}}]}
         }).to_string()).unwrap();
@@ -731,11 +737,21 @@ async fn configured_and_clean_serve_routes_keep_separate_environments_in_both_or
             let mut fixture = case.fixture();
             let mut source = fixture.environment.clone();
             source.insert("CLAUDE_CONFIG_DIR".into(), setup.clone().into_os_string());
-            source.insert(
-                "ANTHROPIC_CONFIG_DIR".into(),
-                profiles_ref.as_os_str().into(),
-            );
-            source.insert("ANTHROPIC_PROFILE".into(), "default".into());
+            if cfg!(windows) {
+                source.insert("APPDATA".into(), case.home.join("roaming").into_os_string());
+            } else if reverse {
+                source.insert(
+                    "XDG_CONFIG_HOME".into(),
+                    case.home.join("xdg").into_os_string(),
+                );
+            }
+            if override_root {
+                source.insert(
+                    "ANTHROPIC_CONFIG_DIR".into(),
+                    profiles_ref.as_os_str().into(),
+                );
+                source.insert("ANTHROPIC_PROFILE".into(), "default".into());
+            }
             source.insert("ANTHROPIC_API_KEY".into(), "synthetic-api-key".into());
             fixture.environment = configured_run_environment(&source, Provider::Claude).unwrap();
             if !configured {
@@ -765,8 +781,8 @@ async fn configured_and_clean_serve_routes_keep_separate_environments_in_both_or
         assert!(!observations.contains("SYNTHETIC_SELECTOR"));
         for frame in &runs {
             assert!(frame["env"]["ANTHROPIC_API_KEY"].is_null());
-            let root = Path::new(frame["env"]["ANTHROPIC_CONFIG_DIR"].as_str().unwrap());
             if frame["env"]["CLAUDE_CONFIG_DIR"].is_null() {
+                let root = Path::new(frame["env"]["ANTHROPIC_CONFIG_DIR"].as_str().unwrap());
                 assert_ne!(root, profiles);
                 assert!(root.is_absolute());
                 assert!(!root.exists(), "restricted profile directory leaked");
@@ -778,9 +794,26 @@ async fn configured_and_clean_serve_routes_keep_separate_environments_in_both_or
                         .iter()
                         .any(|a| a == "--restricted")
                 );
-            } else {
-                assert_eq!(root, profiles);
+            } else if override_root {
+                assert_eq!(
+                    Path::new(frame["env"]["ANTHROPIC_CONFIG_DIR"].as_str().unwrap()),
+                    profiles
+                );
                 assert_eq!(frame["env"]["ANTHROPIC_PROFILE"], "default");
+            } else {
+                assert!(frame["env"]["ANTHROPIC_CONFIG_DIR"].is_null());
+                assert!(frame["env"]["ANTHROPIC_PROFILE"].is_null());
+                let (key, suffix) = if cfg!(windows) {
+                    ("APPDATA", "Anthropic")
+                } else if reverse {
+                    ("XDG_CONFIG_HOME", "anthropic")
+                } else {
+                    ("HOME", ".config/anthropic")
+                };
+                assert_eq!(
+                    Path::new(frame["env"][key].as_str().unwrap()).join(suffix),
+                    profiles
+                );
             }
         }
         if overlap {
@@ -795,6 +828,54 @@ async fn configured_and_clean_serve_routes_keep_separate_environments_in_both_or
         for (frame, configured) in runs.iter().zip([reverse, !reverse]) {
             assert_eq!(!frame["env"]["CLAUDE_CONFIG_DIR"].is_null(), configured);
         }
+    }
+}
+
+#[tokio::test]
+async fn restricted_claude_removes_profile_directory_after_failure_and_cancellation() {
+    for cancel in [false, true] {
+        let case = Case::new(success());
+        let next = if cancel {
+            json!({"wait_for_file":"never-released"})
+        } else {
+            json!({"exit":1})
+        };
+        fs::write(case.root.path().join("native.json"), json!({
+            "observe":"native-observed.jsonl",
+            "record_env":["ANTHROPIC_CONFIG_DIR"],
+            "account":{"result":{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}},
+            "run":{"steps":[{"expect_anthropic_profiles":true}, {"touch":"profile-checked"}, next]}
+        }).to_string()).unwrap();
+        let mut request = case.request();
+        request.permissions = "prompt_only".into();
+        let marker = case.root.path().join("profile-checked");
+        let (result, _) = case
+            .run_controlled(request, case.fixture(), vec![], |_, stop, _| async move {
+                if cancel {
+                    while !marker.is_file() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    stop.request(StopReason::Cancel);
+                }
+            })
+            .await;
+        assert_eq!(
+            result["result"]["status"],
+            if cancel { "cancelled" } else { "failed" }
+        );
+        assert!(case.root.path().join("profile-checked").is_file());
+        let observations =
+            fs::read_to_string(case.root.path().join("native-observed.jsonl")).unwrap();
+        let run = observations
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|frame| {
+                frame["argv"]
+                    .as_array()
+                    .is_some_and(|argv| argv.iter().any(|arg| arg == "--print"))
+            })
+            .unwrap();
+        assert!(!Path::new(run["env"]["ANTHROPIC_CONFIG_DIR"].as_str().unwrap()).exists());
     }
 }
 

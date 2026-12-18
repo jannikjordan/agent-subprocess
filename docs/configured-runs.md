@@ -35,7 +35,8 @@ Claude Code resolves the user's Anthropic profile for configured runs.
 The core leaves selector files unopened and passes the allowlisted profile
 name and config directory overrides through to Claude. The selected account
 must still pass the subscription and first-party checks. Restricted Claude
-runs use a private, empty Anthropic profile directory.
+runs use a private, empty directory for automatic profile discovery. The
+`workspace_read` tools can still read selectors inside the allowed workspace.
 [Claude Code authentication](https://code.claude.com/docs/en/authentication#anthropic-profiles-and-federation-credentials)
 
 The following observations were made on 2026-12-18 with Codex 0.178.0 and
