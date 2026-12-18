@@ -322,6 +322,36 @@ changes still affect what the provider accepts when a job starts.
 [Codex account status](https://learn.chatgpt.com/docs/app-server#1-check-auth-state)
 [Claude CLI authentication](https://code.claude.com/docs/en/cli-reference)
 
+### Host authentication
+
+Codex host authentication uses a dedicated restricted App Server over
+stdio. The core checks App Server help and requires Codex 0.178.0 or newer.
+It validates account RPC responses at runtime. `account/read` sets
+`refreshToken` to `false`. Device sign-in starts `chatgptDeviceCode` and
+the user completes it in ChatGPT. If Codex reports device code
+authorization is disabled, enable the Codex device-code setting in
+ChatGPT Settings > Security. The host chooses whether to ask the user to
+enable it.
+[Codex App Server authentication](https://learn.chatgpt.com/docs/app-server#authentication)
+
+Browser sign-in is unavailable. Codex may cancel another login when it
+tries to claim the loopback callback on ports 1455 and 1457. Browser
+qualification needs a callback isolation mechanism. Claude host
+authentication has no routes in this bundle.
+[Codex callback implementation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/server.rs)
+
+The core binds the Codex executable, launch environment and home for the
+operation. Sign-in and sign-out hold OS-backed locks through process cleanup
+and verification. The locks cover the native file-store identity and the
+provider's OS account credential namespace, including when `auto` falls
+back to files. The shared native lock conservatively serializes mutations
+for different Codex homes in the same OS account. A CLI launched outside
+the library can still change the account. Codex manages its credentials.
+The library exposes the URL and code only in the transient challenge event
+and redacts them from every other output it produces, including results,
+errors, logs and transcripts. Codex's own log files and SQLite traces under
+the Codex home are CLI state outside the library's redaction guarantee.
+
 ## Structured output
 
 On December 15, 2026, fresh ephemeral `prompt_only` runs passed on

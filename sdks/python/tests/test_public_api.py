@@ -18,7 +18,7 @@ import agent_subprocess
 
 SNAPSHOT = Path(__file__).with_name("public_api_snapshot.json")
 # Session handles are obtained from the client.
-UNLISTED_CONSTRUCTORS = {"AssistantSession", "Session"}
+UNLISTED_CONSTRUCTORS = {"AssistantSession", "AuthSession", "Session"}
 
 
 def public_names(text: str) -> str:
@@ -127,6 +127,8 @@ def describe(name: str):
         return describe_class(name, value)
     if typing.get_origin(value) is typing.Literal:
         return {"kind": "literal", "values": list(typing.get_args(value))}
+    if typing.get_origin(value) in (typing.Union, UnionType):
+        return {"kind": "union", "members": [annotation(member) for member in typing.get_args(value)]}
     raise TypeError(f"{name} is neither a class nor a Literal alias: describe it here.")
 
 

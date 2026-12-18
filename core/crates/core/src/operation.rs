@@ -210,7 +210,7 @@ async fn configured_version(provider: Provider, installation: &Installation<'_>)
 
 /// The private directory the probes of `provider` run in. Codex settings
 /// name it in text, so only Codex needs a Unicode path.
-fn probe_directory(provider: Provider) -> std::io::Result<platform::TemporaryDirectory> {
+pub(crate) fn probe_directory(provider: Provider) -> std::io::Result<platform::TemporaryDirectory> {
     match provider {
         Provider::Codex => platform::TemporaryDirectory::new_unicode(),
         Provider::Claude => platform::TemporaryDirectory::new(),
@@ -981,19 +981,19 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
 
 /// One inventory entry, built up as the probes succeed.
 pub struct ProviderInfo {
-    provider: Provider,
-    executable: Option<String>,
-    version: Option<String>,
-    compatible: bool,
+    pub(crate) provider: Provider,
+    pub(crate) executable: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) compatible: bool,
     /// The run opt-ins requestable on the local fresh prompt_only route.
     features: Vec<&'static str>,
     interactive: bool,
-    feature_checks: Option<Value>,
-    auth_status: &'static str,
-    plan: Option<String>,
+    pub(crate) feature_checks: Option<Value>,
+    pub(crate) auth_status: &'static str,
+    pub(crate) plan: Option<String>,
     limits: Vec<Window>,
     usage_status: &'static str,
-    error: Option<Failure>,
+    pub(crate) error: Option<Failure>,
 }
 
 impl ProviderInfo {
@@ -1330,6 +1330,10 @@ async fn provider_info_for(
         },
         error: None,
     };
+    if operation == Some("auth") {
+        crate::host_auth::inventory(&mut info, executable, stop, deadline).await;
+        return info;
+    }
     match probe_provider(
         &mut info,
         executable,

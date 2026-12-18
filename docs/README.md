@@ -10,6 +10,8 @@ your Python SDK and core setup before signing in to a provider.
 | Task | Guide |
 | --- | --- |
 | Call the library from a script, personal assistant or job worker | [Integration guide](integration.md) |
+| Sign in to Codex, check account status or sign out | [Host authentication](session-contract.md#host-authentication) |
+| Inspect or manage native workspace trust | [Workspace trust operations](session-contract.md#workspace-trust-operations) |
 | Request a validated final object | [Structured output](session-contract.md#structured-output) |
 | Display model-reported milestones | [Task reports and route limits](session-contract.md#task-reports) |
 | Continue a chat in the native CLI | [Handoff contract](session-contract.md#closing-titles-and-resume) |

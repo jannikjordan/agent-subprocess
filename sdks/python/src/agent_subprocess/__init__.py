@@ -1,6 +1,11 @@
 """Run and observe local Codex and Claude Code sessions."""
 
-from ._core import core_path as _core_path
+from ._auth import (
+    AuthAction, AuthBrowserChallenge, AuthCancellation, AuthDeviceChallenge, AuthEvent,
+    AuthFinished, AuthMethod, AuthOutcome, AuthResult, AuthSession, AuthStarted,
+    AuthState, AuthTerminalStarted,
+)
+from . import _core
 from ._client import Client, Session
 from ._models import (
     AuthStatus,
@@ -53,6 +58,9 @@ from ._session_events import (
 from ._trust import WorkspaceTrustError, WorkspaceTrustReport, WorkspaceTrustResult
 
 __all__ = [
+    "AuthAction", "AuthBrowserChallenge", "AuthCancellation", "AuthDeviceChallenge", "AuthEvent",
+    "AuthFinished", "AuthMethod", "AuthOutcome", "AuthResult", "AuthSession", "AuthStarted",
+    "AuthState", "AuthTerminalStarted",
     "WorkspaceTrustError",
     "WorkspaceTrustReport",
     "WorkspaceTrustResult",
@@ -102,3 +110,5 @@ __all__ = [
     "TurnStarted",
     "UsageUpdate",
 ]
+
+_core_path = _core.core_path

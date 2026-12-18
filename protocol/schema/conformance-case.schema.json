@@ -1229,6 +1229,7 @@
     },
     "feature": {
       "enum": [
+        "auth",
         "run_user_cli",
         "session",
         "interactive",

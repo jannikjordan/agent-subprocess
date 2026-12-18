@@ -3,6 +3,21 @@
 Regenerate with `python scripts/gen_protocol_tables.py write`.
 """
 
+AUTH_ACTIONS = frozenset({"sign_in", "sign_out", "status"})
+AUTH_METHODS = frozenset({"browser", "device", "terminal"})
+AUTH_STATES = frozenset({"signed_in_eligible", "signed_in_ineligible", "signed_out", "unknown"})
+AUTH_OUTCOMES = frozenset({"cancelled", "failed", "succeeded", "timed_out"})
+AUTH_CANCELLATIONS = frozenset({"accepted", "missing_acknowledgment", "missing_attempt"})
+AUTH_PLANS = frozenset({"business", "edu", "edu_plus", "edu_pro", "ent26", "enterprise",
+    "enterprise_cbp_automation", "enterprise_cbp_usage_based", "finserv", "free", "go",
+    "hc_consumption", "law", "plus", "pro", "prolite", "promax", "sci", "sci_plus",
+    "self_serve_business_prolite", "self_serve_business_usage_based", "team", "unknown"})
+AUTH_ERROR_CODES = frozenset({"auth_busy", "auth_device_disabled", "auth_flow_failed",
+    "auth_port_conflict", "auth_superseded", "cancelled", "cli_missing", "core_error",
+    "invalid_request", "permission_denied", "protocol_error", "provider_error", "timeout",
+    "unsupported_setting"})
+AUTH_FEATURES = frozenset({"auth_status", "browser_sign_in", "device_sign_in", "sign_out",
+    "terminal_sign_in"})
 TRUST_STORED = frozenset({"absent", "denied", "trusted"})
 TRUST_EFFECTIVE = frozenset({"denied", "trusted", "undecided"})
 TRUST_DISPOSITIONS = frozenset({"changed", "inspected", "no_change", "previewed"})
