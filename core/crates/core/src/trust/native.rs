@@ -111,10 +111,10 @@ pub(super) async fn run(
     {
         return Err(UNQUALIFIED);
     }
-    let neutral = TemporaryDirectory::new_unicode().map_err(|_| UNQUALIFIED)?;
-    if neutral.path().starts_with(&paths.workspace) || neutral.path().starts_with(&paths.profile) {
-        return Err(UNQUALIFIED);
-    }
+    let neutral = TemporaryDirectory::new_unicode().map_err(|_| {
+        neutral_problem("Could not create a private temporary directory for the provider version check.")
+    })?;
+    check_neutral(provider, &paths, neutral.path())?;
     let launch = Launch {
         argv,
         env,
@@ -141,6 +141,55 @@ pub(super) async fn run(
             .await
         }
     }
+}
+
+fn neutral_problem(message: &'static str) -> Problem {
+    Problem(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None)
+}
+
+fn check_neutral(provider: Provider, paths: &Paths, neutral: &Path) -> Result<()> {
+    if contains(&paths.workspace, neutral) {
+        return Err(neutral_problem(
+            "The temporary directory for the provider version check is inside the requested workspace.",
+        ));
+    }
+    let configuration = match provider {
+        Provider::Codex => paths.profile.clone(),
+        // The default Claude profile root is the home directory. The store
+        // itself is a file, and Claude's settings are in a separate directory.
+        Provider::Claude => platform::simplify(
+            crate::user_cli::filesystem::resolve_nearest(&paths.settings)
+                .map_err(|_| {
+                    neutral_problem(
+                        "Could not resolve the Claude settings directory for the provider version check.",
+                    )
+                })?
+                .target,
+        ),
+    };
+    if contains(&paths.settings, neutral) || contains(&configuration, neutral) {
+        return Err(neutral_problem(
+            "The temporary directory for the provider version check is inside the provider settings directory.",
+        ));
+    }
+    Ok(())
+}
+
+fn contains(directory: &Path, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt as _;
+
+        // Windows keeps the extended prefix on long paths. Compare both
+        // canonical paths in that namespace regardless of their length.
+        let extended = |path: &Path| {
+            let wide = platform::wide_path(path);
+            PathBuf::from(OsString::from_wide(&wide[..wide.len() - 1]))
+        };
+        extended(path).starts_with(extended(directory))
+    }
+    #[cfg(unix)]
+    path.starts_with(directory)
 }
 
 #[cfg(all(debug_assertions, feature = "schema-fixtures"))]
@@ -177,7 +226,13 @@ async fn version(
     );
     let mut env = launch.env.clone();
     for name in ["HOME", "USERPROFILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
-        env.retain(|(key, _)| key != name);
+        env.retain(|(key, _)| {
+            if cfg!(windows) {
+                !key.eq_ignore_ascii_case(name)
+            } else {
+                key != name
+            }
+        });
         env.push((name.into(), launch.neutral.path().as_os_str().to_owned()));
     }
     let banner = process::CHILD_ENVIRONMENT

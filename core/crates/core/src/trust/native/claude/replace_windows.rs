@@ -44,7 +44,17 @@ const ACCESS: Problem = Problem(
 const DACL_MISMATCH: Problem = Problem(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
-    Cow::Borrowed("Could not reproduce the Claude trust store's Windows DACL on the replacement."),
+    Cow::Borrowed(
+        "The Windows replacement DACL could not be verified to preserve or narrow store access.",
+    ),
+    None,
+);
+const OWNER_MISMATCH: Problem = Problem(
+    UNQUALIFIED.0,
+    UNQUALIFIED.1,
+    Cow::Borrowed(
+        "Windows assigned the replacement a different owner. Its DACL could not be verified to prevent new access.",
+    ),
     None,
 );
 const READ_ONLY: Problem = Problem(
@@ -99,7 +109,7 @@ impl Descriptor {
             )
         };
         if status != 0 || descriptor.is_null() {
-            return Err(ACCESS);
+            return Err(with_windows_error(ACCESS, "GetSecurityInfo", status as i32));
         }
         Ok(Self(descriptor))
     }
@@ -118,7 +128,13 @@ impl Descriptor {
             )
         } == 0
         {
-            return Err(ACCESS);
+            return Err(with_windows_error(
+                ACCESS,
+                "ConvertSecurityDescriptorToStringSecurityDescriptorW",
+                io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or_default(),
+            ));
         }
         // SAFETY: conversion allocated size UTF-16 units, including the terminator.
         let access = unsafe { std::slice::from_raw_parts(text, size as usize).to_vec() };
@@ -156,8 +172,8 @@ impl Replacement {
 }
 
 pub(super) fn qualify(paths: &Paths) -> Result<()> {
-    let source = open(&paths.store).map_err(|e| replacement_error(&e, CONFIG))?;
-    qualify_file(&paths.store, &source)
+    let mut prepared = prepare(paths, Staged::new)?;
+    prepared.staged.remove()
 }
 
 fn qualify_file(path: &Path, file: &File) -> Result<()> {
@@ -245,7 +261,7 @@ impl Staged {
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                GENERIC_WRITE | READ_CONTROL | DELETE,
+                GENERIC_WRITE | READ_CONTROL | FILE_READ_ATTRIBUTES | DELETE,
                 FILE_SHARE_READ | FILE_SHARE_DELETE,
                 security
                     .as_ref()
@@ -256,7 +272,13 @@ impl Staged {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(replacement_error(&io::Error::last_os_error(), ACCESS));
+            let error = io::Error::last_os_error();
+            let refusal = replacement_error(&error, ACCESS);
+            return Err(with_windows_error(
+                refusal,
+                "CreateFileW (staging)",
+                error.raw_os_error().unwrap_or_default(),
+            ));
         }
         // SAFETY: CreateFileW returned a new owned handle.
         let file = unsafe { File::from_raw_handle(handle) };
@@ -344,6 +366,14 @@ fn replacement_error(error: &io::Error, otherwise: Problem) -> Problem {
     otherwise
 }
 
+fn with_windows_error(mut problem: Problem, call: &str, code: i32) -> Problem {
+    problem.2 = Cow::Owned(format!(
+        "{} {call} reported Windows error {code}.",
+        problem.2
+    ));
+    problem
+}
+
 pub(in crate::trust) fn commit(
     paths: &Paths,
     bytes: &[u8],
@@ -361,75 +391,14 @@ fn replace(
     create: impl Fn(&Path, Option<&platform::SecurityDescriptor>) -> Result<Staged>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<Replacement> {
-    let _parent = paths.open_parent()?;
-    let source = open(&paths.store).map_err(|e| replacement_error(&e, CONFIG))?;
-    qualify_file(&paths.store, &source)?;
-    if source
-        .metadata()
-        .map_err(|_| CONFIG)?
-        .permissions()
-        .readonly()
-    {
-        return Err(READ_ONLY);
-    }
-    let original = paths.read_store()?;
-    if identity(&source).map_err(|_| DRIFT)? != original.id {
-        return Err(DRIFT);
-    }
-
-    // Probe delete sharing without marking the destination for deletion.
-    let probe = OpenOptions::new()
-        .access_mode(DELETE)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&paths.store)
-        .map_err(|e| replacement_error(&e, VERIFY))?;
-    if identity(&probe).map_err(|_| DRIFT)? != identity(&source).map_err(|_| DRIFT)? {
-        return Err(DRIFT);
-    }
-    drop(probe);
-
-    let original_descriptor = Descriptor::read(&source, SECURITY)?;
-    let original_access = original_descriptor.access(SECURITY)?;
-    let original_dacl = original_descriptor.access(DACL_SECURITY_INFORMATION)?;
-    let mut staged = create(&paths.store, None)?;
-    let stage_security = |stage: &Staged, inherited: bool| {
-        let candidate = Descriptor::read(&stage.file, SECURITY)?;
-        let security = dacl::replacement_access(
-            &original_descriptor,
-            &original_access,
-            &candidate,
-            inherited,
-        )?;
-        if require_unlabeled(&stage.file).is_err() || open(&stage.path).is_err() {
-            return Err(DACL_MISMATCH);
-        }
-        Ok(security)
-    };
-    let staged_access = match stage_security(&staged, true) {
-        Ok(security) => security,
-        Err(_) => {
-            // Dispose of the empty inherited file before trying the original DACL.
-            staged
-                .remove()
-                .map_err(|cleanup| with_cleanup(DACL_MISMATCH, cleanup))?;
-            drop(staged);
-            let sddl =
-                String::from_utf16(original_dacl.strip_suffix(&[0]).unwrap_or(&original_dacl))
-                    .map_err(|_| DACL_MISMATCH)?;
-            let descriptor = platform::SecurityDescriptor::new(&sddl).map_err(|_| DACL_MISMATCH)?;
-            staged = create(&paths.store, Some(&descriptor)).map_err(|_| DACL_MISMATCH)?;
-            match stage_security(&staged, false) {
-                Ok(security) => security,
-                Err(problem) => {
-                    staged
-                        .remove()
-                        .map_err(|cleanup| with_cleanup(problem, cleanup))?;
-                    return Err(DACL_MISMATCH);
-                }
-            }
-        }
-    };
+    let Prepared {
+        _parent,
+        source,
+        original,
+        original_access,
+        mut staged,
+        staged_access,
+    } = prepare(paths, create)?;
     let outcome = (|| {
         write(&mut staged.file).map_err(|_| VERIFY)?;
         let staged_id = identity(&staged.file).map_err(|_| VERIFY)?;
@@ -478,6 +447,112 @@ fn replace(
     }
 }
 
+struct Prepared {
+    _parent: File,
+    source: File,
+    original: FileSnapshot,
+    original_access: Vec<u16>,
+    staged: Staged,
+    staged_access: Vec<u16>,
+}
+
+fn prepare(
+    paths: &Paths,
+    create: impl Fn(&Path, Option<&platform::SecurityDescriptor>) -> Result<Staged>,
+) -> Result<Prepared> {
+    let parent = paths.open_parent()?;
+    let source = open(&paths.store).map_err(|e| replacement_error(&e, CONFIG))?;
+    qualify_file(&paths.store, &source)?;
+    if source
+        .metadata()
+        .map_err(|_| CONFIG)?
+        .permissions()
+        .readonly()
+    {
+        return Err(READ_ONLY);
+    }
+    let original = paths.read_store()?;
+    if identity(&source).map_err(|_| DRIFT)? != original.id {
+        return Err(DRIFT);
+    }
+
+    // Probe delete sharing without marking the destination for deletion.
+    let probe = OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&paths.store)
+        .map_err(|e| replacement_error(&e, VERIFY))?;
+    if identity(&probe).map_err(|_| DRIFT)? != identity(&source).map_err(|_| DRIFT)? {
+        return Err(DRIFT);
+    }
+    drop(probe);
+
+    let original_descriptor = Descriptor::read(&source, SECURITY)?;
+    let original_access = original_descriptor.access(SECURITY)?;
+    let copied = sddl(&original_access)?;
+    let mut restricted = sddl(&original_descriptor.access(DACL_SECURITY_INFORMATION)?)?;
+    // Let Windows assign the owner. An OW deny suppresses implicit owner
+    // rights without denying the rights the writer needs. Check the applied
+    // ACL because the filesystem may merge inherited ACEs into the copy.
+    let first_ace = restricted.find('(').unwrap_or(restricted.len());
+    restricted.insert_str(first_ace, "(D;;WO;;;OW)");
+    let mut refusal = DACL_MISMATCH;
+    for candidate in [None, Some(copied.as_str()), Some(restricted.as_str())] {
+        let descriptor = candidate
+            .map(platform::SecurityDescriptor::new)
+            .transpose()
+            .map_err(|_| DACL_MISMATCH)?;
+        let mut staged = match create(&paths.store, descriptor.as_ref()) {
+            Ok(staged) => staged,
+            Err(error) => {
+                refusal = error;
+                continue;
+            }
+        };
+        match stage_security(&original_descriptor, &original_access, &staged) {
+            Ok(staged_access) => {
+                return Ok(Prepared {
+                    _parent: parent,
+                    source,
+                    original,
+                    original_access,
+                    staged,
+                    staged_access,
+                });
+            }
+            Err(problem) => {
+                if let Err(cleanup) = staged.remove() {
+                    return Err(with_cleanup(problem, cleanup));
+                }
+                refusal = problem;
+            }
+        }
+    }
+    Err(refusal)
+}
+
+fn sddl(access: &[u16]) -> Result<String> {
+    String::from_utf16(access.strip_suffix(&[0]).unwrap_or(access)).map_err(|_| DACL_MISMATCH)
+}
+
+fn stage_security(original: &Descriptor, access: &[u16], stage: &Staged) -> Result<Vec<u16>> {
+    let candidate = Descriptor::read(&stage.file, SECURITY)?;
+    let security = dacl::replacement_access(original, access, &candidate)?;
+    require_unlabeled(&stage.file)?;
+    let reopened = open(&stage.path).map_err(|error| {
+        with_windows_error(
+            ACCESS,
+            "CreateFileW (staging readback)",
+            error.raw_os_error().unwrap_or_default(),
+        )
+    })?;
+    if identity(&reopened).map_err(|_| DRIFT)? != identity(&stage.file).map_err(|_| DRIFT)? {
+        return Err(DRIFT);
+    }
+    Ok(security)
+}
+
 fn with_cleanup(mut problem: Problem, cleanup: Problem) -> Problem {
     problem.2 = Cow::Owned(format!("{} {}", problem.2, cleanup.2));
     problem
@@ -491,7 +566,16 @@ pub(in crate::trust) fn store_access(paths: &Paths) -> Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, os::windows::io::OwnedHandle};
+    use windows_sys::Win32::{
+        Security::{
+            CheckTokenMembership, CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE,
+            GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf, SID_AND_ATTRIBUTES,
+            SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_OWNER, TOKEN_QUERY,
+            TOKEN_USER, TokenOwner, TokenUser, WinBuiltinAdministratorsSid,
+        },
+        Storage::FileSystem::CreateDirectoryW,
+    };
 
     const ORIGINAL: &[u8] = b"{}";
     const UPDATED: &[u8] = br#"{"fixture":true}"#;
@@ -522,6 +606,158 @@ mod tests {
         assert!(paths.read_store().unwrap().id != before.id);
         let after = access(&open(&paths.store).unwrap(), SECURITY).unwrap();
         assert_eq!(after, original_access);
+    }
+
+    #[test]
+    fn windows_replacement_with_administrators_deny_only() {
+        let mut sid = [0u32; 17];
+        let mut sid_size = size_of_val(&sid) as u32;
+        let sid_pointer = sid.as_mut_ptr().cast();
+        let admin_enabled = || {
+            let mut member = 0;
+            // SAFETY: the SID is initialized below and the out parameter is live.
+            assert_ne!(
+                unsafe { CheckTokenMembership(null_mut(), sid_pointer, &mut member) },
+                0
+            );
+            member != 0
+        };
+        // SAFETY: the output buffer is aligned and can hold a maximum-length SID.
+        assert_ne!(
+            unsafe {
+                CreateWellKnownSid(
+                    WinBuiltinAdministratorsSid,
+                    null_mut(),
+                    sid_pointer,
+                    &mut sid_size,
+                )
+            },
+            0
+        );
+        if !admin_enabled() {
+            // The descriptor comparison test covers the same ACLs on standard-user runners.
+            return;
+        }
+
+        let dir = TemporaryDirectory::for_test();
+        let workspace = dir.path().join("workspace");
+        let profile = dir.path().join("profile");
+        fs::create_dir(&workspace).unwrap();
+        let security = platform::SecurityDescriptor::new(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)",
+        )
+        .unwrap();
+        let wide = platform::wide_path(&profile);
+        // SAFETY: the path and security attributes live through creation.
+        assert_ne!(
+            unsafe { CreateDirectoryW(wide.as_ptr(), &security.attributes()) },
+            0
+        );
+        let paths = Paths::new(&workspace, dir.path(), profile, ".claude.json").unwrap();
+        fs::write(&paths.store, ORIGINAL).unwrap();
+        protected_store(&paths, "O:BA");
+        let original = Descriptor::read(&open(&paths.store).unwrap(), SECURITY).unwrap();
+        let original_access = original.access(SECURITY).unwrap();
+
+        let process =
+            platform::process_token(TOKEN_ADJUST_DEFAULT | TOKEN_DUPLICATE | TOKEN_QUERY).unwrap();
+        let disable = SID_AND_ATTRIBUTES {
+            Sid: sid_pointer,
+            Attributes: 0,
+        };
+        let mut restricted = null_mut();
+        // SAFETY: the token, SID array and out pointer are valid through the call.
+        assert_ne!(
+            unsafe {
+                CreateRestrictedToken(
+                    process.as_raw_handle(),
+                    DISABLE_MAX_PRIVILEGE,
+                    1,
+                    &disable,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    &mut restricted,
+                )
+            },
+            0
+        );
+        // SAFETY: the API returned an independent owned token handle.
+        let restricted = unsafe { OwnedHandle::from_raw_handle(restricted) };
+        let mut user_info = [0usize; 32];
+        let mut needed = 0;
+        // SAFETY: the aligned buffer holds TOKEN_USER and the copied SID.
+        assert_ne!(
+            unsafe {
+                GetTokenInformation(
+                    process.as_raw_handle(),
+                    TokenUser,
+                    user_info.as_mut_ptr().cast(),
+                    size_of_val(&user_info) as u32,
+                    &mut needed,
+                )
+            },
+            0
+        );
+        // SAFETY: GetTokenInformation initialized TOKEN_USER and its SID pointer.
+        let owner = TOKEN_OWNER {
+            Owner: unsafe { (*user_info.as_ptr().cast::<TOKEN_USER>()).User.Sid },
+        };
+        // SAFETY: the token and owner SID are live. Match a UAC limited token's default owner.
+        assert_ne!(
+            unsafe {
+                SetTokenInformation(
+                    restricted.as_raw_handle(),
+                    TokenOwner,
+                    std::ptr::from_ref(&owner).cast(),
+                    size_of::<TOKEN_OWNER>() as u32,
+                )
+            },
+            0
+        );
+        struct Revert;
+        impl Drop for Revert {
+            fn drop(&mut self) {
+                // SAFETY: restore this test thread's original security context.
+                assert_ne!(unsafe { RevertToSelf() }, 0);
+            }
+        }
+        // SAFETY: the handle is valid and the guard rolls back thread impersonation.
+        assert_ne!(
+            unsafe { ImpersonateLoggedOnUser(restricted.as_raw_handle()) },
+            0
+        );
+        let _revert = Revert;
+        assert!(!admin_enabled());
+
+        let mut inherited = Staged::new(&paths.store, None).unwrap();
+        assert_eq!(
+            stage_security(&original, &original_access, &inherited)
+                .unwrap_err()
+                .2,
+            OWNER_MISMATCH.2
+        );
+        inherited.remove().unwrap();
+        drop(inherited);
+        qualify(&paths).unwrap();
+        assert_store(&paths, ORIGINAL);
+        assert_eq!(store_access(&paths).unwrap(), original_access);
+        commit(&paths, UPDATED, |check| check()).unwrap();
+        assert_store(&paths, UPDATED);
+        let narrowed = Descriptor::read(&open(&paths.store).unwrap(), SECURITY).unwrap();
+        assert_ne!(
+            original.access(OWNER_SECURITY_INFORMATION).unwrap(),
+            narrowed.access(OWNER_SECURITY_INFORMATION).unwrap()
+        );
+        dacl::replacement_access(&original, &original_access, &narrowed).unwrap();
+
+        commit(&paths, ORIGINAL, |check| check()).unwrap();
+        assert_store(&paths, ORIGINAL);
+        assert_eq!(
+            store_access(&paths).unwrap(),
+            narrowed.access(SECURITY).unwrap()
+        );
     }
 
     #[test]
@@ -659,10 +895,7 @@ mod tests {
     fn windows_replacement_accepts_narrower_inherited_dacl() {
         let (_dir, paths) = fixture();
         let inherited = store_access(&paths).unwrap();
-        protected_store(
-            &paths,
-            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;FR;;;AN)",
-        );
+        protected_store(&paths, "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;FR;;;AN)");
         assert_ne!(store_access(&paths).unwrap(), inherited);
         replace(
             &paths,
@@ -736,6 +969,7 @@ mod tests {
             })
         };
         let error = refused().unwrap_err();
+        assert_eq!(qualify(&paths).unwrap_err().2, error.2);
         fs::set_permissions(&paths.store, permissions).unwrap();
         assert_eq!(error.2, READ_ONLY.2);
 
@@ -745,6 +979,7 @@ mod tests {
             .open(&paths.store)
             .unwrap();
         assert_eq!(refused().unwrap_err().1, LOCKED.1);
+        assert_eq!(qualify(&paths).unwrap_err().1, LOCKED.1);
         drop(reader);
         assert_store(&paths, ORIGINAL);
     }

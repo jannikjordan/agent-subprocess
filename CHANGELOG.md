@@ -27,6 +27,14 @@
 
 ### Fixed
 
+- Claude workspace trust on Windows accepts the default temporary directory
+  under the user's home and checks replacement access during preview. A
+  filtered token can stage a replacement when the DACL preserves or
+  narrows access. Claude revoke removes exact trust-only project entries
+  and restores the original bytes after adding and revoking a grant
+  without intervening store edits. Windows activation awaits live
+  qualification.
+
 - Name the provider profile in trust path refusals, drop group permissions
   when a Unix trust lock cannot take the profile's group, and accept a
   Windows Claude trust store replacement with an inherited DACL that

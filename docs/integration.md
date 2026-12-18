@@ -373,15 +373,15 @@ and sibling directories for trust changes. Use a workspace parent with at
 most 128 entries and 31 sibling directories. Codex deletes project tables
 that contain only trust on revoke. Move comments attached to the trust entry
 or to a table that revoke would delete before requesting a preview. Claude
-revoke removes the trust field and keeps the project entry, even if it
-becomes empty. The store does not record who created a project entry.
-Trust edits preserve the order, whitespace and final newline of unrelated
-content. Claude normally writes two-space JSON with no final newline.
+revoke removes an exact project entry that contains only the grant. It
+keeps other project fields. When the exact workspace has no existing
+grant, granting and then revoking without intervening store edits restores
+the original bytes, including any pre-existing empty entry. Trust edits
+preserve the order, whitespace and final newline of unrelated content.
 On Windows, the library uses Claude's forward-slash project key and
 preserves its case. It refuses paths whose Unicode spelling would change
 under Claude's NFC normalization. Inspect ignores legacy backslash trust entries.
-Revoke clears a legacy grant only for the exact workspace and keeps other
-settings on that entry.
+Revoke applies the same cleanup to the exact legacy backslash key.
 [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
 
 Workspace trust maintenance inherits the CLI's filesystem permission
@@ -403,18 +403,28 @@ replacement keeps the owner and group assigned at creation. Preview refuses
 a macOS store with BSD file flags. On Linux, preview compares the store's
 SELinux label with an empty staging file's label and removes the probe.
 Apply checks the actual replacement's label before writing trust data.
-On Windows, the staging file must have the same owner as the store. Apply
-accepts the inherited DACL if it can prove that it grants no additional
-rights, accounting for deny entries and their order. Otherwise, apply
-requires an exact DACL match before writing trust data.
+On Windows, the adapter verifies that the replacement preserves or narrows
+store access before writing trust data. It retains existing DACL inheritance
+protection.
+If a filtered token cannot retain the store owner, the replacement can
+keep the owner assigned by Windows with an OWNER RIGHTS deny entry. This
+suppresses implicit owner rights. The other ACEs must still pass the
+access comparison, which accounts for deny entries and their order.
 [Windows access checks](https://learn.microsoft.com/en-us/windows/win32/secauthz/how-dacls-control-access-to-an-object)
+[Windows owner rights](https://learn.microsoft.com/en-us/windows/security/identity-protection/access-control/security-identifiers)
 
 The adapter flushes the file, checks the destination again, and uses a
 same-directory write-through rename. The host must exclude other writers
 through the rename and readback. Preview refuses encrypted stores and
-stores with alternate data streams or explicit integrity labels. Apply also
-refuses read-only stores and files held open in a way that blocks
-replacement. Windows activation requires live qualification.
+stores with alternate data streams or explicit integrity labels. Preview
+also checks read-only attributes and delete sharing, verifies the DACL of
+an empty staging file and removes it. Apply repeats these checks with its
+own replacement. Windows activation requires live qualification.
+
+The private directory for Claude's version check can be under the user's
+home, including the default Windows temporary directory. If the selected
+temporary directory is inside the workspace or Claude's settings
+directory, the operation refuses and identifies the overlap.
 
 Pass an existing, canonical, absolute path to the exact folder the
 provider will trust. The operation refuses the home and filesystem roots,

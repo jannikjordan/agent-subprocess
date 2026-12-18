@@ -1,9 +1,12 @@
-use super::{DACL_MISMATCH, Descriptor, OWNER_SECURITY_INFORMATION, Result, SECURITY};
+use super::{
+    ACCESS, DACL_MISMATCH, Descriptor, OWNER_MISMATCH, OWNER_SECURITY_INFORMATION, Result, SECURITY,
+};
 use std::{collections::HashSet, mem::offset_of, ptr::null_mut, slice};
 use windows_sys::Win32::{
     Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, GetAce, GetLengthSid, GetSecurityDescriptorDacl,
-        INHERIT_ONLY_ACE, IsValidAcl, IsValidSid, IsWellKnownSid, WinCreatorOwnerRightsSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, GetAce, GetLengthSid, GetSecurityDescriptorControl,
+        GetSecurityDescriptorDacl, INHERIT_ONLY_ACE, IsValidAcl, IsValidSid, IsWellKnownSid,
+        SE_DACL_PROTECTED, WinCreatorOwnerRightsSid,
     },
     Storage::FileSystem::FILE_ALL_ACCESS,
     System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
@@ -13,14 +16,12 @@ struct Ace<'a> {
     sid: &'a [u8],
     mask: u32,
     allow: bool,
+    owner_rights: bool,
 }
 
 enum Dacl<'a> {
     Unrestricted,
-    Entries {
-        aces: Vec<Ace<'a>>,
-        owner_rights: bool,
-    },
+    Entries(Vec<Ace<'a>>),
 }
 
 impl<'a> Dacl<'a> {
@@ -39,7 +40,6 @@ impl<'a> Dacl<'a> {
                 return None;
             }
             let mut aces = Vec::new();
-            let mut owner_rights = false;
             for index in 0..u32::from((*acl).AceCount) {
                 let mut raw = null_mut();
                 if GetAce(acl, index, &mut raw) == 0 || raw.is_null() {
@@ -65,7 +65,7 @@ impl<'a> Dacl<'a> {
                 {
                     return None;
                 }
-                owner_rights |= IsWellKnownSid(sid.cast(), WinCreatorOwnerRightsSid) != 0;
+                let owner_rights = IsWellKnownSid(sid.cast(), WinCreatorOwnerRightsSid) != 0;
                 let mask = (*raw.cast::<ACCESS_ALLOWED_ACE>()).Mask;
                 // File ACEs normally contain mapped rights. Unmapped or special
                 // bits cannot be evaluated with this comparison.
@@ -76,58 +76,73 @@ impl<'a> Dacl<'a> {
                     sid: slice::from_raw_parts(sid, GetLengthSid(sid.cast()) as usize),
                     mask,
                     allow,
+                    owner_rights,
                 });
             }
-            Some(Self::Entries { aces, owner_rights })
+            Some(Self::Entries(aces))
         }
     }
 }
 
-/// Qualify the access descriptor for an inherited or explicitly copied stage.
+pub(super) fn protected(descriptor: &Descriptor) -> Result<bool> {
+    let (mut control, mut revision) = (0, 0);
+    // SAFETY: the live descriptor and output buffers are valid for the call.
+    if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0 {
+        return Err(ACCESS);
+    }
+    Ok(control & SE_DACL_PROTECTED != 0)
+}
+
+/// Keep the store's access descriptor or prove that the stage grants no new rights.
 pub(super) fn replacement_access(
     original: &Descriptor,
     original_access: &[u16],
     candidate: &Descriptor,
-    inherited: bool,
 ) -> Result<Vec<u16>> {
     let access = candidate.access(SECURITY)?;
-    if access == original_access || inherited && no_broader(original, candidate) {
+    if access == original_access {
+        return Ok(access);
+    }
+    let same_owner = original.access(OWNER_SECURITY_INFORMATION)?
+        == candidate.access(OWNER_SECURITY_INFORMATION)?;
+    if no_broader(original, candidate, same_owner)? {
         Ok(access)
+    } else if !same_owner {
+        Err(OWNER_MISMATCH)
     } else {
         Err(DACL_MISMATCH)
     }
 }
 
-fn no_broader(original: &Descriptor, inherited: &Descriptor) -> bool {
-    let owner = |descriptor: &Descriptor| descriptor.access(OWNER_SECURITY_INFORMATION);
-    if !matches!((owner(original), owner(inherited)), (Ok(a), Ok(b)) if a == b) {
-        return false;
+fn no_broader(original: &Descriptor, candidate: &Descriptor, same_owner: bool) -> Result<bool> {
+    if protected(original)? && !protected(candidate)? {
+        return Ok(false);
     }
-    match (Dacl::read(original), Dacl::read(inherited)) {
+    Ok(match (Dacl::read(original), Dacl::read(candidate)) {
         (Some(Dacl::Unrestricted), Some(_)) => true,
-        (
-            Some(Dacl::Entries {
-                aces: original,
-                owner_rights: original_owner_rights,
-            }),
-            Some(Dacl::Entries {
-                aces: inherited,
-                owner_rights: inherited_owner_rights,
-            }),
-        ) => {
-            // OWNER RIGHTS changes implicit READ_CONTROL and WRITE_DAC. The same
-            // owner and matching presence make implicit rights and SID matching stable.
-            if original_owner_rights != inherited_owner_rights {
-                return false;
+        (Some(Dacl::Entries(original)), Some(Dacl::Entries(mut candidate))) => {
+            let original_owner_rights = original.iter().any(|ace| ace.owner_rights);
+            let candidate_owner_rights = candidate.iter().any(|ace| ace.owner_rights);
+            if !same_owner || original_owner_rights != candidate_owner_rights {
+                // A deny-only OWNER RIGHTS ACE suppresses the new owner's implicit
+                // READ_CONTROL and WRITE_DAC. Ignoring its denials for the subset proof
+                // is conservative and avoids treating the abstract SID as the old owner.
+                if original_owner_rights
+                    || !candidate_owner_rights
+                    || candidate.iter().any(|ace| ace.owner_rights && ace.allow)
+                {
+                    return Ok(false);
+                }
+                candidate.retain(|ace| !ace.owner_rights);
             }
             (0..u32::BITS).all(|bit| {
                 let right = 1 << bit;
-                grants_subset(&original, &inherited, right, false)
-                    && grants_subset(&original, &inherited, right, true)
+                grants_subset(&original, &candidate, right, false)
+                    && grants_subset(&original, &candidate, right, true)
             })
         }
         _ => false,
-    }
+    })
 }
 
 fn grants_subset(original: &[Ace<'_>], inherited: &[Ace<'_>], right: u32, maximum: bool) -> bool {
@@ -196,23 +211,27 @@ mod tests {
         check(&original_view, &inherited_view)
     }
 
+    fn no_broader_same_owner(original: &Descriptor, candidate: &Descriptor) -> bool {
+        no_broader(original, candidate, true).unwrap()
+    }
+
     #[test]
     fn native_inherit_only_aces_do_not_grant_or_deny_file_access() {
         let original = "O:SYD:(A;;FR;;;SY)";
         assert!(with_descriptors(
             original,
             "O:SYD:(D;OIIO;FA;;;WD)(A;;FR;;;SY)(A;OIIO;FA;;;WD)",
-            no_broader,
+            no_broader_same_owner,
         ));
         assert!(!with_descriptors(
             original,
             "O:SYD:(A;;FR;;;SY)(A;OI;FA;;;WD)",
-            no_broader
+            no_broader_same_owner
         ));
         assert!(!with_descriptors(
             "O:SYD:(D;OIIO;FA;;;WD)(A;OIIO;FR;;;SY)",
             original,
-            no_broader,
+            no_broader_same_owner,
         ));
     }
 
@@ -222,19 +241,47 @@ mod tests {
         let generic = "O:SYD:(A;;GR;;;SY)";
         with_descriptors(generic, mapped, |original, candidate| {
             let access = original.access(SECURITY).unwrap();
-            assert!(!no_broader(original, candidate));
+            assert!(!no_broader_same_owner(original, candidate));
             assert_eq!(
-                replacement_access(original, &access, candidate, true)
+                replacement_access(original, &access, candidate)
                     .unwrap_err()
                     .2,
                 DACL_MISMATCH.2
             );
             assert_eq!(
-                replacement_access(original, &access, original, false).unwrap(),
+                replacement_access(original, &access, original).unwrap(),
                 access
             );
         });
-        assert!(!with_descriptors(mapped, generic, no_broader));
+        assert!(!with_descriptors(mapped, generic, no_broader_same_owner));
+    }
+
+    #[test]
+    fn administrators_owned_store_can_use_a_narrower_user_owned_dacl() {
+        let original = "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;S-1-5-21-1-2-3-1001)";
+        let aces = "(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;S-1-5-21-1-2-3-1001)";
+        let user_owned = format!("O:S-1-5-21-1-2-3-1001D:AI{aces}");
+        let restricted = format!("O:S-1-5-21-1-2-3-1001D:AI(D;;WO;;;OW){aces}");
+        let extra_trustee = format!("{restricted}(A;;FR;;;WD)");
+        let owner_allow = format!("{restricted}(A;;WD;;;OW)");
+        let protected_source = original.replace("D:AI", "D:PAI");
+        let original_owner_rights = format!("{original}(D;;WO;;;OW)");
+        for (source, candidate, allowed) in [
+            (original, user_owned.as_str(), false),
+            (original, restricted.as_str(), true),
+            (original, extra_trustee.as_str(), false),
+            (original, owner_allow.as_str(), false),
+            (protected_source.as_str(), restricted.as_str(), false),
+            (original_owner_rights.as_str(), restricted.as_str(), false),
+        ] {
+            with_descriptors(source, candidate, |source, candidate| {
+                let access = source.access(SECURITY).unwrap();
+                assert_eq!(
+                    replacement_access(source, &access, candidate).is_ok(),
+                    allowed,
+                );
+            });
+        }
     }
 
     fn allow(sid: &[u8], mask: u32) -> Ace<'_> {
@@ -242,6 +289,7 @@ mod tests {
             sid,
             mask,
             allow: true,
+            owner_rights: false,
         }
     }
 
@@ -250,6 +298,7 @@ mod tests {
             sid,
             mask,
             allow: false,
+            owner_rights: false,
         }
     }
 
