@@ -6,7 +6,7 @@ macOS 27.2 on 2026-12-08. Both CLIs used their existing signed-in accounts and
 synthetic inputs. See [interactive compatibility](#interactive-compatibility)
 for chat.
 
-| Provider | CLI version | Model and effort requested | Verified profiles | Answer events |
+| Provider | Tested CLI version | Model and effort requested | Verified profiles | Answer events |
 | --- | --- | --- | --- | --- |
 | Codex | `0.174.0` | `gpt-6-luna`, `low` | `prompt_only`, `workspace_read` | Completed snapshots |
 | Claude Code | `2.1.339` | `haiku`, `low` | `prompt_only`, `workspace_read` | Text deltas and completed snapshots |
@@ -230,7 +230,7 @@ Version 0.5.0 supports `ask`, `accept_edits` and `plan`. Version 0.5.1 adds
 Linux and Windows have fake CLI coverage. Live checks on those platforms
 are planned.
 
-| Provider | CLI version | Live coverage |
+| Provider | Tested CLI version | Live coverage |
 | --- | --- | --- |
 | Claude Code | `2.1.340` | Multiple turns, mode reports, host tool and question replies, interrupt and persistent resume with Haiku. Terminal UI handoff in both directions passed separately on `2.1.348`: [evidence and trust precondition](verification.md#claude-code-terminal-handoff). |
 | Codex | `0.177.0` | App Server startup, command and file approvals, and cold `ask` resume with a same-connection locality check before the first turn. [Live and fake resume evidence](verification.md#interactive-release-evidence) |
