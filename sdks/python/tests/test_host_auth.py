@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
+from _repository import REPOSITORY
 from _binaries import fake_cli, fake_core, needs_debug_core, real_core
 from _scenarios import install_sidecar, launches, observations, read_observations, wait_for_path, workspace_directory, write_scenario
 
@@ -299,8 +300,8 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         request = AuthOperation("mid", "codex", "sign_in", "device", 20, (str(cli),))
         core.stdin.write(request.frame(20))
         await core.stdin.drain()
-        self.assertEqual(json.loads(await core.stdout.readline())["kind"], "started")
-        self.assertEqual(json.loads(await core.stdout.readline())["kind"], "device_challenge")
+        self.assertEqual((await _next_auth_frame(core.stdout))["kind"], "started")
+        self.assertEqual((await _next_auth_frame(core.stdout))["kind"], "device_challenge")
         write_scenario(cli.with_name(cli.name + ".scenario.json"),
                        {"session": {"script": [*HANDSHAKE, *read_account(2, OUT)]}},
                        "codex.observations.jsonl")
@@ -312,6 +313,103 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         result = json.loads(terminal)["auth"]
         self.assertEqual(result["error"]["code"], "invalid_request")
         self.assertEqual((result["cancellation"], result["status"]), ("accepted", "signed_out"))
+
+    async def test_stdout_disconnect_cancels_active_provider(self):
+        client = self.install([
+            start(), challenge(self.sentinel),
+            {"expect": {"method": "account/login/cancel", "params": {"loginId": LOGIN_ID}}},
+            {"touch": "provider-cancelled"},
+            {"send": {"id": 3, "result": {"status": "canceled"}}},
+            {"sleep_ms": 15000},
+        ])
+        cli = self.root / ("codex" + fake_cli().suffix)
+        core = await asyncio.create_subprocess_exec(
+            str(real_core()), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            await core.stdout.readline()
+            core.stdin.write(AuthOperation("disconnect", "codex", "sign_in", "device", 60, (str(cli),)).frame(60))
+            await core.stdin.drain()
+            while json.loads(await core.stdout.readline()).get("kind") != "device_challenge":
+                pass
+            write_scenario(cli.with_name(cli.name + ".scenario.json"), {"session": {"script": [
+                *HANDSHAKE, *read_account(2, OUT),
+            ]}}, "codex.observations.jsonl")
+            core.stdout._transport.close()
+            self.assertTrue(await wait_for_path(self.root / "provider-cancelled", 5))
+            self.assertEqual(await asyncio.wait_for(core.wait(), 8), 0)
+            self.assertNotIn(self.sentinel.encode(), await core.stderr.read())
+        finally:
+            core.stdin.close()
+            await asyncio.wait_for(core.wait(), 12)
+        write_scenario(cli.with_name(cli.name + ".scenario.json"), {
+            "version": "codex-cli 0.178.0", "session": {"script": [
+                *HANDSHAKE, {"expect": {"method": "account/logout"}},
+                {"send": {"id": 2, "result": {}}}, *read_account(3, OUT),
+            ]},
+        }, "codex.observations.jsonl")
+        self.assertEqual((await client.sign_out("codex")).outcome, "succeeded")
+
+    async def test_gated_store_revalidation_can_be_abandoned(self):
+        client = self.install([])
+        gate = self.root / "verify-gate"
+        gate.mkdir()
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"auth-verify-reported:{gate}"}):
+            async with client.start_sign_in("codex", method="device", deadline_seconds=30) as session:
+                try:
+                    self.assertTrue(await wait_for_path(gate / "exited", 5))
+                    result = await asyncio.wait_for(session.cancel(), 8)
+                    self.assertEqual(result.outcome, "cancelled")
+                    other = self.install([
+                        {"expect": {"method": "account/logout"}},
+                        {"send": {"id": 2, "result": {}}}, *read_account(3, OUT),
+                    ], name="reacquire")
+                    with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": ""}):
+                        self.assertEqual((await other.sign_out("codex")).outcome, "succeeded")
+                finally:
+                    (gate / "resume").touch()
+
+    async def test_timeout_removes_challenge_for_a_slow_consumer(self):
+        client = self.install([
+            start(), challenge(self.sentinel),
+            {"expect": {"method": "account/login/cancel"}},
+            {"send": {"id": 3, "result": {"status": "canceled"}}},
+        ])
+        async with client.start_sign_in("codex", method="device", deadline_seconds=2) as session:
+            result = await asyncio.wait_for(session.wait(), 10)
+            events = await _all_events(session)
+        self.assertEqual(result.outcome, "timed_out")
+        self.assertEqual(list(map(type, events)), [AuthStarted, AuthFinished])
+
+    async def test_delayed_writer_omits_expired_challenge(self):
+        self.install([
+            start(), challenge(self.sentinel),
+            {"expect": {"method": "account/login/cancel"}},
+            {"touch": "deadline-cancelled"},
+            {"send": {"id": 3, "result": {"status": "canceled"}}},
+        ])
+        gate = self.root / "writer-gate"
+        gate.mkdir()
+        cli = self.root / ("codex" + fake_cli().suffix)
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_WRITER_GATE": str(gate)}):
+            core = await asyncio.create_subprocess_exec(
+                str(real_core()), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        await core.stdout.readline()
+        core.stdin.write(AuthOperation("delayed", "codex", "sign_in", "device", 2, (str(cli),)).frame(2))
+        await core.stdin.drain()
+        try:
+            self.assertTrue(await wait_for_path(gate / "writer-paused", 4))
+            self.assertTrue(await wait_for_path(self.root / "deadline-cancelled", 6))
+        finally:
+            (gate / "resume").touch()
+        stdout = await asyncio.wait_for(core.stdout.read(), 10)
+        await asyncio.wait_for(core.wait(), 5)
+        core.stdin.close()
+        self.assertNotIn(self.sentinel.encode(), stdout)
+        self.assertEqual(json.loads(stdout.splitlines()[-1])["auth"]["outcome"], "timed_out")
 
     async def test_raw_provider_failures_are_fixed(self):
         for number, (step, code) in enumerate((
@@ -345,6 +443,13 @@ def test_sdk_invalid_auth_frame_is_redacted():
         assert error.__cause__ is None and error.__context__ is None
     else:
         raise AssertionError("Invalid challenge was accepted")
+
+
+async def _next_auth_frame(stream):
+    while True:
+        frame = json.loads(await stream.readline())
+        if frame["type"] != "auth_keepalive":
+            return frame
 
 
 async def _all_events(session):
@@ -399,3 +504,25 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
             self.assertNotIn(secret, repr(result))
             entries = read_observations(root / "core.observations.jsonl")
             self.assertTrue(any(entry["event"] == "eof" for entry in entries))
+
+
+def test_shared_auth_contradictions_violate_the_sdk_contract():
+    frames = json.loads((REPOSITORY / "protocol/conformance/auth-invalid-frames.json").read_text())
+    for frame in frames:
+        identity = frame.get("auth", frame)
+        operation = AuthOperation("id", "codex", identity["action"],
+                                  "device" if identity["action"] == "sign_in" else None, 10, None)
+        decoder = operation.inbound()
+        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.8.0","features":["auth"]}')
+        decoder.accept(json.dumps({"type": "auth_event", **operation.identity(), "sequence": 1,
+                                   "kind": "started", "data": {}}).encode())
+        if identity["action"] == "sign_in" and frame["type"] == "finished":
+            decoder.accept(json.dumps({
+                "type": "auth_event", **operation.identity(), "sequence": 2, "kind": "device_challenge",
+                "data": {"url": "https://auth.openai.com/codex/device", "code": "CODE-1234"},
+            }).encode())
+        try:
+            decoder.accept(json.dumps(frame).encode())
+        except WireError:
+            continue
+        raise AssertionError(f"Accepted contradictory auth frame: {frame['type']}")

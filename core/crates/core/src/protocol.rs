@@ -1023,7 +1023,12 @@ enum Pending {
     Hello,
     Barrier(Value),
     Session(Value, SessionCapacity),
-    Auth(Value, crate::host_auth::Progress, crate::process::Stop),
+    Auth(
+        Value,
+        crate::host_auth::Progress,
+        crate::process::Stop,
+        Instant,
+    ),
     Event(RunEvent),
 }
 
@@ -1189,6 +1194,8 @@ struct Queue {
     truncated: bool,
     /// No `finished` will come; stop after the queued frames.
     closed: bool,
+    auth_output: Option<StopHandle>,
+    output_closed: bool,
 }
 
 impl Queue {
@@ -1515,6 +1522,17 @@ impl Writer {
             .name("stdout".to_owned())
             .spawn(move || {
                 write_frames(&mut sink(), &shared, &identity);
+                let auth = {
+                    let mut queue = shared
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    queue.output_closed = true;
+                    queue.auth_output.take()
+                };
+                if let Some(stop) = auth {
+                    stop.request(StopReason::Cancel);
+                }
                 command_slots.close();
             })?;
         writer.push_hello();
@@ -1663,18 +1681,30 @@ impl Writer {
         self.with_queue(|queue| queue.closed = true);
     }
 
+    pub(crate) fn monitor_auth_output(&self, stop: StopHandle) {
+        self.with_queue(|queue| {
+            if queue.output_closed {
+                stop.request(StopReason::Cancel);
+            } else {
+                queue.auth_output = Some(stop);
+            }
+        });
+    }
+
     pub(crate) fn auth_event(
         &self,
         identity: Value,
         progress: crate::host_auth::Progress,
         stop: crate::process::Stop,
+        deadline: Instant,
     ) -> bool {
         let mut delivered = false;
         self.with_queue(|queue| {
-            if !queue.full() && !stop.is_set() {
+            if !queue.full() && !queue.output_closed && !stop.is_set() && Instant::now() < deadline
+            {
                 queue
                     .frames
-                    .push_back(Pending::Auth(identity, progress, stop));
+                    .push_back(Pending::Auth(identity, progress, stop, deadline));
                 delivered = true;
             }
         });
@@ -1683,6 +1713,10 @@ impl Writer {
 
     pub(crate) fn finish_auth(&self, result: Value) {
         self.with_queue(|queue| {
+            queue.auth_output = None;
+            if result["outcome"] == "timed_out" {
+                queue.frames.retain(|frame| !matches!(frame, Pending::Auth(_, progress, ..) if progress.is_challenge()));
+            }
             queue.finished = Some(Finished::Other(json!({"type":"finished", "auth":result})));
         });
     }
@@ -1721,6 +1755,7 @@ fn write_frames(
 ) {
     let (lock, ready) = shared;
     let mut sequence = 0u64;
+    let mut undelivered_auth = None;
     #[cfg(debug_assertions)]
     let mut frame_gate = crate::hooks::get(crate::hooks::WRITER_GATE).map(std::path::PathBuf::from);
     loop {
@@ -1744,6 +1779,17 @@ fn write_frames(
                 if queue.closed {
                     return;
                 }
+                if queue.auth_output.is_some() {
+                    let (guard, waited) = ready
+                        .wait_timeout(queue, std::time::Duration::from_millis(250))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    queue = guard;
+                    if waited.timed_out() && queue.auth_output.is_some() && queue.frames.is_empty()
+                    {
+                        break (None, None);
+                    }
+                    continue;
+                }
                 queue = if let Some(deadline) = queue.discard_at {
                     ready
                         .wait_timeout(queue, deadline.saturating_duration_since(Instant::now()))
@@ -1760,9 +1806,18 @@ fn write_frames(
         let mut command_credit = None;
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
-            (Some(Pending::Auth(identity, progress, stop)), _) => {
-                if progress.is_challenge() && stop.is_set() {
-                    continue;
+            (Some(Pending::Auth(identity, progress, stop, deadline)), _) => {
+                if progress.is_challenge() {
+                    undelivered_auth = if stop.is_set() {
+                        Some(crate::host_auth::interruption(&stop))
+                    } else if Instant::now() >= deadline {
+                        Some(Failure::timeout())
+                    } else {
+                        None
+                    };
+                    if undelivered_auth.is_some() {
+                        continue;
+                    }
                 }
                 sequence += 1;
                 progress.encode(identity, sequence)
@@ -1828,11 +1883,16 @@ fn write_frames(
                 }
                 continue;
             }
-            (None, Some(finished)) => {
+            (None, Some(mut finished)) => {
+                if let (Some(error), Finished::Other(frame)) = (undelivered_auth, &mut finished)
+                    && frame["auth"]["outcome"] == "succeeded"
+                {
+                    crate::host_auth::set_outcome(&mut frame["auth"], Some(error));
+                }
                 let _ = write_line(output, &finished);
                 return;
             }
-            (None, None) => continue,
+            (None, None) => json!({"type":"auth_keepalive"}),
         };
         // A closed or failed stdout ends the writer; cleanup never waits on it.
         if write_line(output, &value).is_err() {
@@ -1841,7 +1901,11 @@ fn write_frames(
         drop(reservation);
         drop(command_credit);
         #[cfg(debug_assertions)]
-        if !after_writer_start(value["kind"] == "turn_started", &mut frame_gate) {
+        if !after_writer_start(
+            value["kind"] == "turn_started"
+                || (value["type"] == "auth_event" && value["kind"] == "started"),
+            &mut frame_gate,
+        ) {
             return;
         }
     }

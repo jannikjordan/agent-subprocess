@@ -60,7 +60,7 @@ pub(super) async fn execute(
     } else {
         None
     };
-    events.emit(Progress::Started)?;
+    events.emit(Progress::Started, deadline)?;
     let result = exchange(
         &bound,
         Exchange {
@@ -68,7 +68,7 @@ pub(super) async fn execute(
             method: request.method,
             deadline,
             stop: events.stop,
-            emit: &|progress| events.emit(progress),
+            emit: &|progress| events.emit(progress, deadline),
         },
         snapshot,
         cancellation,
@@ -277,7 +277,10 @@ async fn exchange(
         env: bound.env.clone(),
         label: "host-auth",
     };
-    bound.store.verify_launch_path()?;
+    let store = bound.store.clone();
+    operation
+        .verify_store("auth-verify-launch", move || store.verify_launch_path())
+        .await?;
     process::with_auth_child(
         spec,
         operation.stop,
@@ -296,9 +299,12 @@ async fn exchange(
             )
             .await?
             .map_err(|_| unsupported("The Codex App Server handshake is incompatible."))?;
-            bound
-                .store
-                .verify_reported(Path::new(&initialized.codex_home))?;
+            let store = bound.store.clone();
+            operation
+                .verify_store("auth-verify-reported", move || {
+                    store.verify_reported(Path::new(&initialized.codex_home))
+                })
+                .await?;
             let mut connection = Connection {
                 reader,
                 writer,
@@ -329,6 +335,20 @@ async fn exchange(
 }
 
 impl Exchange<'_> {
+    async fn verify_store(
+        &self,
+        stage: &'static str,
+        verify: impl FnOnce() -> std::result::Result<(), Failure> + Send + 'static,
+    ) -> Result<()> {
+        self.until(process::bounded_fs(
+            stage,
+            self.deadline,
+            "The Codex credential store could not be verified.",
+            verify,
+        ))
+        .await?
+    }
+
     fn check(&self) -> Result<()> {
         if self.stop.is_set() {
             return Err(interruption(self.stop).into());

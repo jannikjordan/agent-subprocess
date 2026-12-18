@@ -1856,6 +1856,8 @@ class CoreTransport:
         # Frames arrive only from a launched core, which needs a valid request.
         assert self._inbound is not None
         frame = self._inbound.accept(line)
+        if frame is None:
+            return
         if isinstance(frame, Hello):
             self._on_hello(frame)
             return

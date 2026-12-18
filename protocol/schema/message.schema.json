@@ -7,6 +7,12 @@
     {"$ref": "auth.schema.json"},
     {"$ref": "auth-event.schema.json"},
     {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {"type": {"const": "auth_keepalive"}}
+    },
+    {
       "$ref": "hello.schema.json"
     },
     {"$ref": "workspace-trust.schema.json"},

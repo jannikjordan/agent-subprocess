@@ -254,7 +254,42 @@
             }
           ]
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"outcome": {"const": "succeeded"}}},
+          "then": {"properties": {"error": {"type": "null"}, "cancellation": {"type": "null"}}},
+          "else": {"properties": {"error": {"type": "object"}}}
+        },
+        {
+          "if": {"properties": {"outcome": {"const": "succeeded"}, "action": {"const": "sign_in"}}},
+          "then": {"properties": {"status": {"const": "signed_in_eligible"}}}
+        },
+        {
+          "if": {"properties": {"outcome": {"const": "succeeded"}, "action": {"const": "sign_out"}}},
+          "then": {"properties": {"status": {"const": "signed_out"}}}
+        },
+        {
+          "if": {"properties": {"action": {"not": {"const": "sign_in"}}}},
+          "then": {"properties": {"cancellation": {"type": "null"}}}
+        },
+        {
+          "if": {"properties": {"status": {"enum": ["unknown", "signed_out"]}}},
+          "then": {"properties": {"plan": {"type": "null"}}}
+        },
+        {
+          "if": {"properties": {"outcome": {"const": "timed_out"}}},
+          "then": {"properties": {"error": {"properties": {"code": {"const": "timeout"}}}}}
+        },
+        {
+          "if": {"properties": {"outcome": {"const": "cancelled"}}},
+          "then": {"properties": {"error": {"properties": {"code": {"const": "cancelled"}}}}}
+        },
+        {
+          "if": {"properties": {"outcome": {"const": "failed"}}},
+          "then": {"properties": {"error": {"properties": {"code": {"not": {"enum": ["timeout", "cancelled"]}}}}}}
+        }
+      ]
     }
   }
 }

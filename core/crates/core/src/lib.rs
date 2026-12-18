@@ -163,6 +163,9 @@ async fn dispatch(
         }
         unreachable!();
     }
+    if matches!(&first, Inbound::Auth(..)) {
+        writer.monitor_auth_output(stop_handle.clone());
+    }
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             match frame {

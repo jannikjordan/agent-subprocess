@@ -113,17 +113,24 @@ pub(crate) struct Event<'a> {
 }
 
 impl Event<'_> {
-    fn emit(&self, progress: Progress) -> Result<()> {
-        self.writer
-            .auth_event(self.identity.envelope(), progress, self.stop.clone())
-            .then_some(())
-            .ok_or_else(|| {
-                Failure::new(
-                    "auth_flow_failed",
-                    "The sign-in challenge could not be delivered.",
-                )
-                .into()
-            })
+    fn emit(&self, progress: Progress, deadline: Instant) -> Result<()> {
+        if self.writer.auth_event(
+            self.identity.envelope(),
+            progress,
+            self.stop.clone(),
+            deadline,
+        ) {
+            return Ok(());
+        }
+        crate::process::check_deadline(deadline)?;
+        if self.stop.is_set() {
+            return Err(interruption(self.stop).into());
+        }
+        Err(Failure::new(
+            "auth_flow_failed",
+            "The sign-in challenge could not be delivered.",
+        )
+        .into())
     }
 }
 
@@ -172,7 +179,7 @@ impl Status {
     }
 }
 
-fn interruption(stop: &Stop) -> Failure {
+pub(crate) fn interruption(stop: &Stop) -> Failure {
     match stop.reason() {
         Some(StopReason::Invalid) => Failure::invalid_frame(),
         _ => Failure::cancelled(),
@@ -218,6 +225,11 @@ pub(crate) async fn run(
     result["status"] = json!(snapshot.status.name());
     result["plan"] = json!(snapshot.plan);
     result["cancellation"] = json!(cancellation);
+    set_outcome(&mut result, error);
+    writer.finish_auth(result);
+}
+
+pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
     result["outcome"] = json!(match error.as_ref().map(|error| error.code) {
         None => "succeeded",
         Some("cancelled") => "cancelled",
@@ -225,7 +237,6 @@ pub(crate) async fn run(
         _ => "failed",
     });
     result["error"] = error.map_or(Value::Null, |error| error.to_json());
-    writer.finish_auth(result);
 }
 
 mod codex;

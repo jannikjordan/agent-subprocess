@@ -200,6 +200,8 @@ class AuthFrames(InboundFrames):
                 raise MissingCoreFeature("unsupported_setting", "The bundled core does not support authentication.")
             return hello
         frame = _decode(line) if len(line) <= 64 * 1024 else None
+        if not self._finished and frame == {"type": "auth_keepalive"}:
+            return None
         if frame is not None and not self._finished:
             result = self._result(frame) if frame.get("type") == "finished" else self._event(frame)
             if result is not None:
@@ -220,7 +222,7 @@ class AuthFrames(InboundFrames):
         event = None
         if sequence == 1 and kind == "started" and not data:
             event = AuthStarted(sequence)
-        if sequence == 2 and kind == _CHALLENGE_KIND.get(self.operation.method):
+        if sequence == 2 and self.operation.action == "sign_in" and kind == _CHALLENGE_KIND.get(self.operation.method):
             url = data.get("url")
             if kind == "browser_challenge" and set(data) == {"url"} and type(url) is str and _browser_url(url):
                 event = AuthBrowserChallenge(sequence, url)
@@ -282,6 +284,7 @@ class AuthSession:
                  method: AuthMethod | None, seconds: float, executable: tuple[str, ...] | None):
         from ._core import CoreTransport
 
+        self._deadline = asyncio.get_running_loop().time() + seconds
         self._events: asyncio.Queue[AuthEvent] = asyncio.Queue(maxsize=3)
         self._accept_challenges = True
         self._transport = CoreTransport(
@@ -292,10 +295,12 @@ class AuthSession:
 
     def _finished(self, terminal: Finished) -> None:
         assert isinstance(terminal.result, AuthResult)
+        if terminal.result.outcome == "timed_out":
+            self._discard_challenges()
         self._receive(AuthFinished(terminal.result))
 
     def _receive(self, event: AuthEvent | Finished) -> None:
-        if isinstance(event, Finished) or (isinstance(event, _Challenge) and not self._accept_challenges):
+        if isinstance(event, Finished) or (isinstance(event, _Challenge) and not self._challenge_live()):
             return
         self._events.put_nowait(event)
 
@@ -306,6 +311,8 @@ class AuthSession:
         self._consumer = True
         while True:
             event = await self._events.get()
+            if isinstance(event, _Challenge) and not self._challenge_live():
+                continue
             yield event
             if isinstance(event, AuthFinished):
                 return
@@ -316,12 +323,18 @@ class AuthSession:
         assert isinstance(result, AuthResult)
         return result
 
-    async def cancel(self) -> AuthResult:
-        """Cancel an unfinished operation and wait for cleanup."""
+    def _challenge_live(self) -> bool:
+        return self._accept_challenges and asyncio.get_running_loop().time() < self._deadline
+
+    def _discard_challenges(self) -> None:
         self._accept_challenges = False
         for _ in range(self._events.qsize()):
             event = self._events.get_nowait()
             if not isinstance(event, _Challenge):
                 self._events.put_nowait(event)
+
+    async def cancel(self) -> AuthResult:
+        """Cancel an unfinished operation and wait for cleanup."""
+        self._discard_challenges()
         self._transport.cancel()
         return await self.wait()

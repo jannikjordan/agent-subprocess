@@ -46,6 +46,7 @@
   "oneOf": [
     {
       "properties": {
+        "sequence": {"const": 1},
         "kind": {
           "const": "started"
         },
@@ -59,6 +60,8 @@
     },
     {
       "properties": {
+        "sequence": {"const": 2},
+        "action": {"const": "sign_in"},
         "kind": {
           "const": "browser_challenge"
         },
@@ -79,6 +82,8 @@
     },
     {
       "properties": {
+        "sequence": {"const": 2},
+        "action": {"const": "sign_in"},
         "kind": {
           "const": "device_challenge"
         },
@@ -103,6 +108,8 @@
     },
     {
       "properties": {
+        "sequence": {"const": 2},
+        "action": {"const": "sign_in"},
         "kind": {
           "const": "terminal_started"
         },

@@ -30,15 +30,43 @@ const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = [".agent-subprocess", "claims"];
 #[cfg(not(target_os = "linux"))]
 const CLAIM_DIRECTORY_COMPONENTS: [&str; 2] = ["agent-subprocess", "claims"];
 
+#[derive(Debug)]
+pub(crate) struct LockedFile {
+    file: File,
+    locked: bool,
+}
+
+impl LockedFile {
+    pub(crate) fn try_lock(file: File) -> Result<Self, TryLockError> {
+        file.try_lock()?;
+        Ok(Self { file, locked: true })
+    }
+
+    fn unlock(&mut self) -> io::Result<()> {
+        // Windows can defer releasing a lock when its handle closes.
+        if self.locked {
+            self.file.unlock()?;
+            self.locked = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = self.unlock();
+    }
+}
+
 /// Keep the file open until the provider and its children have been cleaned up.
 pub(crate) struct Claim {
-    file: File,
+    file: LockedFile,
     id: String,
 }
 
 impl Claim {
     pub(crate) fn release(claim: Option<Self>) -> Result<(), Failure> {
-        if let Some(claim) = claim {
+        if let Some(mut claim) = claim {
             claim.unlock()?;
         }
         Ok(())
@@ -54,8 +82,7 @@ impl Claim {
         }
     }
 
-    fn unlock(&self) -> Result<(), Failure> {
-        // Windows can defer releasing a lock when its handle closes.
+    fn unlock(&mut self) -> Result<(), Failure> {
         self.file.unlock().map_err(|_| claim_error())
     }
 }
@@ -247,7 +274,7 @@ pub(crate) async fn auth_mutation(
     store: &Store,
     stop: &Stop,
     deadline: Instant,
-) -> crate::failure::Result<Vec<File>> {
+) -> crate::failure::Result<Vec<LockedFile>> {
     let store = store.clone();
     let task = process::bounded_fs(
         "auth-claim",
@@ -263,30 +290,65 @@ pub(crate) async fn auth_mutation(
                     sha256::hex(format!("host-auth:{}:native", store.provider.name()).into_bytes())
                 ),
             ];
-            keys.iter()
-                .map(|key| {
-                    let file = open_claim(key).map_err(|_| {
-                        Failure::new(
-                            "unsupported_setting",
-                            "The credential-store lock namespace is unavailable.",
-                        )
-                    })?;
-                    file.try_lock().map_err(|error| match error {
-                        TryLockError::WouldBlock => Failure::new(
-                            "auth_busy",
-                            "Another operation is changing this provider's credentials.",
-                        ),
-                        TryLockError::Error(_) => Failure::new(
-                            "unsupported_setting",
-                            "The credential store cannot be locked.",
-                        ),
-                    })?;
-                    Ok(file)
-                })
-                .collect()
+            lock_auth_keys(&keys, open_claim)
         },
     );
     process::before_stop(task, stop, deadline).await?
+}
+
+fn lock_auth_keys(
+    keys: &[String],
+    open: impl Fn(&str) -> io::Result<File>,
+) -> Result<Vec<LockedFile>, Failure> {
+    keys.iter()
+        .map(|key| {
+            let file = open(key).map_err(|_| {
+                Failure::new(
+                    "unsupported_setting",
+                    "The credential-store lock namespace is unavailable.",
+                )
+            })?;
+            LockedFile::try_lock(file).map_err(|error| match error {
+                TryLockError::WouldBlock => Failure::new(
+                    "auth_busy",
+                    "Another operation is changing this provider's credentials.",
+                ),
+                TryLockError::Error(_) => Failure::new(
+                    "unsupported_setting",
+                    "The credential store cannot be locked.",
+                ),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn auth_file_identity_and_partial_acquisition_release_independently() {
+    let root = platform::TemporaryDirectory::new().unwrap();
+    let canonical = resolve_path(root.path()).unwrap();
+    let alias = resolve_path(&root.path().join(".")).unwrap();
+    let key = |binding: &Binding| claim_key(Provider::Codex, &binding.identity, "host-auth");
+    let keys = [key(&canonical), "native.lock".into()];
+    assert_eq!(key(&alias), keys[0]);
+    let open = |name: &str| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.path().join(name))
+    };
+    let native = LockedFile::try_lock(open(&keys[1]).unwrap()).unwrap();
+    assert_eq!(lock_auth_keys(&keys, open).unwrap_err().code, "auth_busy");
+    let file = lock_auth_keys(&[key(&alias)], open).unwrap();
+    assert_eq!(
+        lock_auth_keys(&keys[..1], open).unwrap_err().code,
+        "auth_busy"
+    );
+    drop(file);
+    drop(native);
+    drop(lock_auth_keys(&keys, open).unwrap());
+    assert!(lock_auth_keys(&keys, open).is_ok());
 }
 
 fn check_claim(stop: &Stop, abandoned: bool, deadline: Instant) -> Result<(), Failure> {
@@ -302,8 +364,8 @@ fn lock_claim(
     check: impl Fn() -> Result<(), Failure>,
 ) -> Result<Claim, Failure> {
     check()?;
-    match file.try_lock() {
-        Ok(()) => {
+    match LockedFile::try_lock(file) {
+        Ok(file) => {
             let claim = Claim {
                 file,
                 id: id.into(),
@@ -503,9 +565,8 @@ mod tests {
         let directory = platform::TemporaryDirectory::new().unwrap();
         let path = directory.path().join("claim");
         let writer = fs::File::create(&path).unwrap();
-        writer.try_lock().unwrap();
-        let claim = Claim {
-            file: writer,
+        let mut claim = Claim {
+            file: LockedFile::try_lock(writer).unwrap(),
             id: String::new(),
         };
         claim.unlock().unwrap();

@@ -344,9 +344,11 @@ and verification. The locks cover the native file-store identity and the
 provider's OS account credential namespace, including when `auto` falls
 back to files. The shared native lock conservatively serializes mutations
 for different Codex homes in the same OS account. A CLI launched outside
-the library can still change the account. Codex manages its credentials,
-diagnostic logs and SQLite trace database in its own state. The library's
-redaction applies to the library's own output.
+the library can still change the account. Codex manages its credentials.
+The library exposes the URL and code only in the transient challenge event
+and redacts them from every other output it produces, including results,
+errors, logs and transcripts. Codex's own log files and SQLite traces under
+the Codex home are CLI state outside the library's redaction guarantee.
 
 ## Structured output
 

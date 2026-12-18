@@ -368,7 +368,10 @@ Progress frames have type `auth_event`, repeat the auth identity and
 carry a contiguous `sequence` starting at 1. The core sends `started`
 before at most one `browser_challenge`, `device_challenge` or
 `terminal_started`. Sensitive challenge values exist only in the
-corresponding event payload. The last line has type `finished` with an
+corresponding event payload. The core can send `{"type":"auth_keepalive"}`
+while waiting. This frame carries no progress or sequence number and lets
+the core detect a disconnected stdout reader. The last line has type
+`finished` with an
 `auth` member, exclusive of the run, inventory and session result members.
 It repeats the auth identity and carries `outcome`, `status`, `plan`,
 `error` and `cancellation`. See the [request and result
