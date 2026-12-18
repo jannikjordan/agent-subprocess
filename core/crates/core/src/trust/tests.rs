@@ -1129,13 +1129,7 @@ async fn windows_stage_moved_into_live_store_survives_fence_refusal() {
     let result = f.framed(confirm(request, &preview)).await;
     assert_eq!(result["outcome"], "error", "{result}");
     assert_eq!(result["mutation_state"], "unknown", "{result}");
-    assert!(
-        result["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains(STAGE_CLEANUP_SKIPPED.2.as_ref()),
-        "{result}"
-    );
+    assert_eq!(result["error"]["reason"], VERIFY.1, "{result}");
     assert_eq!(
         fs::read(base.join("profile/config")).unwrap(),
         b"trusted\nkeep"

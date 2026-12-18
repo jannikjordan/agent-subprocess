@@ -140,14 +140,6 @@ problems! {
     SIZE => ("provider_error", "config", "The provider config exceeds the workspace trust size limit."),
 }
 
-#[cfg(windows)]
-const STAGE_CLEANUP_SKIPPED: Problem = Problem::new(
-    VERIFY.0,
-    VERIFY.1,
-    Cow::Borrowed("Staging cleanup was skipped because the file could be the live trust store."),
-    None,
-);
-
 #[cfg(any(unix, test))]
 const DURABILITY: Problem = Problem::new(
     VERIFY.0,
@@ -379,13 +371,6 @@ impl Transaction<'_> {
             .await;
         let cleanup_end = Instant::now() + Duration::from_secs(5);
         progress.helper_stopped = adapter.cleanup(cleanup_end).await;
-        #[cfg(windows)]
-        if matches!(&result, Err(error) if error.2.ends_with(STAGE_CLEANUP_SKIPPED.2.as_ref())) {
-            if !progress.helper_stopped || paths.recheck_store(&expected, cleanup_end).is_err() {
-                progress.mutation = "unknown";
-            }
-            return result;
-        }
         let dispatch_blocked_by_lock = progress.mutation == "not_started"
             && matches!(&result, Err(error) if error.1 == LOCKED.1);
         if progress.helper_stopped {

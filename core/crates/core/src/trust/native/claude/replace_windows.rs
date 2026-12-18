@@ -13,12 +13,11 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, GENERIC_WRITE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
+        CREATE_NEW, CreateFileW, DELETE, DeleteFileW, FILE_ATTRIBUTE_NORMAL,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo, FindClose,
-        FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, GetFinalPathNameByHandleW,
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
-        WIN32_FIND_STREAM_DATA,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfo, FindClose, FindFirstStreamW,
+        FindNextStreamW, FindStreamInfoStandard, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        MoveFileExW, SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
     },
 };
 
@@ -135,15 +134,12 @@ fn probe_delete_access(path: &Path, source: &File) -> Result<()> {
 }
 
 struct Staged {
-    store: PathBuf,
     path: PathBuf,
-    file: File,
     owned: bool,
-    existing_store: bool,
 }
 
 impl Staged {
-    fn new(store: &Path, existing_store: bool) -> Result<Self> {
+    fn new(store: &Path, existing_store: bool) -> Result<(Self, File)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = store.parent().ok_or(CONFIG)?.join(format!(
             ".agent-subprocess-trust-{}-{}.tmp",
@@ -177,53 +173,10 @@ impl Staged {
         }
         // SAFETY: CreateFileW returned a new owned handle.
         let file = unsafe { File::from_raw_handle(handle) };
-        Ok(Self {
-            store: store.into(),
-            path,
-            file,
-            owned: true,
-            existing_store,
-        })
+        Ok((Self { path, owned: true }, file))
     }
 
-    fn protect_live_store(&self) -> Result<Option<File>> {
-        let staged_id = identity(&self.file).map_err(|_| STAGE_CLEANUP_SKIPPED)?;
-        // Pin the live entry against replacement while marking our handle for
-        // removal. The stage's DACL or a swapped name may prevent reopening it.
-        let store = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&self.store);
-        if let Ok(store) = store {
-            if identity(&store).map_err(|_| STAGE_CLEANUP_SKIPPED)? == staged_id {
-                return Err(STAGE_CLEANUP_SKIPPED);
-            }
-            if !alias(&store.metadata().map_err(|_| STAGE_CLEANUP_SKIPPED)?) {
-                return Ok(Some(store));
-            }
-        }
-        // A missing or unreadable destination cannot prevent removal of a
-        // stage that still has its original sibling name.
-        let expected = platform::wide_path(&self.path);
-        let mut current = vec![0; expected.len()];
-        // SAFETY: the live handle and output buffer are valid. Zero requests
-        // the normalized DOS path, the format used by wide_path.
-        let len = unsafe {
-            GetFinalPathNameByHandleW(
-                self.file.as_raw_handle(),
-                current.as_mut_ptr(),
-                current.len() as u32,
-                0,
-            )
-        } as usize;
-        if len != expected.len() - 1 || current != expected {
-            return Err(STAGE_CLEANUP_SKIPPED);
-        }
-        Ok(None)
-    }
-
-    fn publish_new(&self, destination: &[u16]) -> io::Result<()> {
+    fn publish_new(file: &File, destination: &[u16]) -> io::Result<()> {
         let bytes = std::mem::size_of_val(destination);
         let size = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + bytes;
         let mut buffer = vec![
@@ -242,7 +195,7 @@ impl Staged {
                 destination.len(),
             );
             SetFileInformationByHandle(
-                self.file.as_raw_handle(),
+                file.as_raw_handle(),
                 FileRenameInfo,
                 info.cast(),
                 size as u32,
@@ -257,27 +210,15 @@ impl Staged {
 
     fn remove(&mut self) -> Result<()> {
         if self.owned {
-            // A first-write stage excludes other rename handles until publication.
-            let _store = if self.existing_store {
-                self.protect_live_store()
-                    .inspect_err(|_| self.owned = false)?
-            } else {
-                None
-            };
-            let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-            // SAFETY: the live handle names our file even if its pathname was swapped.
-            if unsafe {
-                SetFileInformationByHandle(
-                    self.file.as_raw_handle(),
-                    FileDispositionInfo,
-                    (&disposition as *const FILE_DISPOSITION_INFO).cast(),
-                    size_of::<FILE_DISPOSITION_INFO>() as u32,
-                )
-            } == 0
+            self.owned = false;
+            // The staging handle could now refer to the live store after a rename.
+            let path = platform::wide_path(&self.path);
+            // SAFETY: the temporary pathname is terminated and valid through the call.
+            if unsafe { DeleteFileW(path.as_ptr()) } == 0
+                && io::Error::last_os_error().kind() != io::ErrorKind::NotFound
             {
                 return Err(STAGE_CLEANUP);
             }
-            self.owned = false;
         }
         Ok(())
     }
@@ -344,10 +285,10 @@ fn replace(
         return Err(DRIFT);
     }
 
-    let mut staged = Staged::new(&paths.store, source.is_some())?;
+    let (mut staged, mut file) = Staged::new(&paths.store, source.is_some())?;
     let outcome = (|| {
-        write(&mut staged.file).map_err(|_| VERIFY)?;
-        let staged_id = identity(&staged.file).map_err(|_| VERIFY)?;
+        write(&mut file).map_err(|_| VERIFY)?;
+        let staged_id = identity(&file).map_err(|_| VERIFY)?;
         let from = platform::wide_path(&staged.path);
         let to = platform::wide_path(&paths.store);
         begin(&mut || {
@@ -367,9 +308,7 @@ fn replace(
             Ok(())
         })?;
         if source.is_none() {
-            staged
-                .publish_new(&to)
-                .map_err(|error| replacement_error(&error, VERIFY))?;
+            Staged::publish_new(&file, &to).map_err(|error| replacement_error(&error, VERIFY))?;
             staged.owned = false;
             return Ok(Replacement { id: staged_id });
         }
@@ -389,6 +328,8 @@ fn replace(
         staged.owned = false;
         Ok(Replacement { id: staged_id })
     })();
+    // A first-write stage's handle excludes deletion until it is closed.
+    drop(file);
     match (outcome, staged.remove()) {
         (Err(problem), Err(cleanup)) => Err(with_cleanup(problem, cleanup)),
         (outcome, Ok(())) => outcome,
@@ -464,16 +405,12 @@ mod tests {
     fn windows_first_publication_keeps_a_competing_store() {
         let (_dir, paths) = fixture();
         fs::remove_file(&paths.store).unwrap();
-        let mut stage = Staged::new(&paths.store, false).unwrap();
-        stage.file.write_all(UPDATED).unwrap();
+        let (mut stage, mut file) = Staged::new(&paths.store, false).unwrap();
+        file.write_all(UPDATED).unwrap();
         fs::write(&paths.store, ORIGINAL).unwrap();
-        assert!(
-            stage
-                .publish_new(&platform::wide_path(&paths.store))
-                .is_err()
-        );
+        assert!(Staged::publish_new(&file, &platform::wide_path(&paths.store)).is_err());
+        drop(file);
         stage.remove().unwrap();
-        drop(stage);
         assert_store(&paths, ORIGINAL);
     }
 
@@ -543,8 +480,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.1, DRIFT.1);
         assert_eq!(fs::read(&paths.store).unwrap(), ORIGINAL);
-        assert_eq!(fs::read(substitute.unwrap()).unwrap(), b"foreign");
-        assert!(!moved.exists());
+        assert!(!substitute.unwrap().exists());
+        assert_eq!(fs::read(moved).unwrap(), UPDATED);
     }
 
     #[test]
@@ -576,22 +513,15 @@ mod tests {
     }
 
     #[test]
-    fn windows_empty_stage_cleanup_needs_no_path_lookup() {
+    fn windows_cleanup_leaves_stage_moved_into_live_store() {
         let (_dir, paths) = fixture();
-        let mut staged = Staged::new(&paths.store, true).unwrap();
-        let moved = paths.profile.join("moved");
-        assert_eq!(staged.file.metadata().unwrap().len(), 0);
-        fs::rename(&staged.path, &moved).unwrap();
-        assert_eq!(
-            open_entry(&staged.path).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        fs::create_dir(&staged.path).unwrap();
-        let substitute = staged.path.clone();
+        let (mut staged, mut file) = Staged::new(&paths.store, true).unwrap();
+        file.write_all(UPDATED).unwrap();
+        fs::remove_file(&paths.store).unwrap();
+        fs::rename(&staged.path, &paths.store).unwrap();
+        drop(file);
         staged.remove().unwrap();
-        drop(staged);
-        fs::remove_dir(substitute).unwrap();
-        assert_store(&paths, ORIGINAL);
+        assert_store(&paths, UPDATED);
     }
 
     #[test]
@@ -625,21 +555,21 @@ mod tests {
     #[test]
     fn windows_cleanup_removes_sibling_when_the_store_disappears_or_is_locked() {
         let (_dir, paths) = fixture();
-        let mut staged = Staged::new(&paths.store, true).unwrap();
+        let (mut staged, file) = Staged::new(&paths.store, true).unwrap();
         fs::remove_file(&paths.store).unwrap();
+        drop(file);
         staged.remove().unwrap();
-        drop(staged);
         assert_eq!(fs::read_dir(&paths.profile).unwrap().count(), 0);
 
         fs::write(&paths.store, ORIGINAL).unwrap();
-        let mut staged = Staged::new(&paths.store, true).unwrap();
+        let (mut staged, file) = Staged::new(&paths.store, true).unwrap();
         let locked = OpenOptions::new()
             .read(true)
             .share_mode(0)
             .open(&paths.store)
             .unwrap();
+        drop(file);
         staged.remove().unwrap();
-        drop(staged);
         drop(locked);
         assert_store(&paths, ORIGINAL);
     }
