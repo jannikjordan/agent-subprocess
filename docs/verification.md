@@ -831,10 +831,10 @@ through inspection, preview and refused apply.
 | Linked checkout inheritance and loss after revoke | Live | Live | Live | Live | Accepted via native CLI message | Apply refused |
 | Fresh App Server read and configured-run preflight after grant and revoke | Live | Live | Live | Codex only | Codex only | Codex only |
 | Explicit Haiku and project rule deny, allow, deny | Claude only | Claude only | Claude only | Live | Haiku live. Native CLI message accepted for trust state | Haiku and untrusted run live, apply refused |
-| Omit grant and omit revoke as separate controls | Fixture-only. Live pre-grant baseline | Fixture-only. Live pre-grant baseline | Grant omission live, revoke omission fixture-only | Fixture-only. Live pre-grant baseline | Fixture-only. Live pre-grant baseline | Untrusted control live, apply refused |
+| Omit grant and omit revoke as separate controls | Both open. Live pre-grant baseline | Both open. Live pre-grant baseline | Grant omission live, revoke omission open | Both open. Live pre-grant baseline | Both open. Live pre-grant baseline | Untrusted control live, apply refused |
 
 For the five enabled pairs, activation accepted the live results above
-with fixture coverage for the open boundary and omission checks. Live
+with fixture coverage for the open boundary checks. Live
 contention and cancellation at commit remain open. The fake adapter
 exercises these cases in `dispatch_reattests_policy_installation_and_writer_before_writing`,
 `scope_denies_subfolders_registrations_managed_and_last_boundary_drift`,
@@ -842,11 +842,10 @@ exercises these cases in `dispatch_reattests_policy_installation_and_writer_befo
 `cleanup_cancellation_keeps_verified_write_and_teardown`.
 [Rust trust fixtures](../core/crates/core/src/trust/tests.rs)
 
-The omission fixtures check that trust stays at its prior state when apply
-does not occur, including refused grant or revoke, in
+The refusal and preview fixtures check that trust stays at its prior
+state in
 `test_native_codex_whole_layer_preview_grant_revoke_and_inverse` and
-`test_native_claude_lossless_edit_refusals_and_no_change`. Dedicated live
-omission controls remain open wherever the table records fixture coverage.
+`test_native_claude_lossless_edit_refusals_and_no_change`.
 [Python trust fixtures](../sdks/python/tests/test_workspace_trust.py)
 
 On macOS, the Claude sentinel ran in every state. The native CLI trust
