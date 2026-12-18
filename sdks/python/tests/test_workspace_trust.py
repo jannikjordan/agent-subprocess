@@ -94,18 +94,14 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
         client._core = binary
         return client
 
-    async def test_real_core_refuses_disabled_cell_and_missing_executable(self):
-        core = real_core()
-        for exe, code, reason in [
-            (core, "unsupported_setting", "workspace_trust_unqualified"),
-            (self.root / "missing", "cli_missing", "workspace_trust_executable"),
-        ]:
-            client = Client(executables={"codex": exe})
-            with self.assertRaises(WorkspaceTrustError) as failed:
-                await client.inspect_workspace_trust("codex", self.root, maintenance_window=True)
-            result = failed.exception.result
-            self.assertEqual((result.code, result.reason, result.mutation_state, result.helper_state),
-                             (code, reason, "not_started", "stopped"))
+    async def test_real_core_refuses_missing_executable(self):
+        client = Client(executables={"codex": self.root / "missing"})
+        client._core = real_core()
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.inspect_workspace_trust("codex", self.root, maintenance_window=True)
+        result = failed.exception.result
+        self.assertEqual((result.code, result.reason, result.mutation_state, result.helper_state),
+                         ("cli_missing", "workspace_trust_executable", "not_started", "stopped"))
 
     async def test_missing_hello_bit_rejects_before_request(self):
         client = self.fixture({"emit": {**HELLO, "features": []}}, {"sleep_ms": 200})

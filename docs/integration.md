@@ -352,16 +352,17 @@ load workspace settings, instructions, hooks and tool servers based on
 that trust. The separate `workspace_trusted` run acknowledgement still
 applies to each configured run.
 
-All provider and OS combinations currently report
-`workspace_trust_unqualified`. Qualification starts at Codex 0.178.0 and
-Claude Code 2.1.351 on macOS, Linux and Windows. Each eligible build must
-also pass runtime store, policy and readback checks. The core expects an
-existing Codex `config.toml` in the default or absolute `CODEX_HOME` and an
-existing Claude `.claude.json` in the home directory or the absolute
-`CLAUDE_CONFIG_DIR`. Managed policy takes precedence. Claude trust maintenance
-checks system policy files, macOS managed preferences or Windows registry
-policy where applicable, and the profile's local server-managed settings
-cache. Run Claude once in this profile so the cache is current, then
+Workspace trust is available for Codex on Linux, macOS and Windows, and
+for Claude Code on Linux and macOS. Claude Code on Windows returns
+`workspace_trust_unqualified`. The core refuses trust mutations there.
+The minimum versions are Codex 0.178.0 and Claude Code 2.1.351. Each eligible
+build must also pass runtime store, policy and readback checks. The core
+expects an existing Codex `config.toml` in the default or absolute
+`CODEX_HOME` and an existing Claude `.claude.json` in the home directory
+or the absolute `CLAUDE_CONFIG_DIR`. Managed policy takes precedence. Claude
+trust maintenance checks system policy files, macOS managed preferences
+or Windows registry policy where applicable, and the profile's local
+server-managed settings cache. Run Claude once in this profile so the cache is current, then
 close it before opening the maintenance window. The library only sees
 server policy already delivered to that cache. The cache file can be
 absent when the profile receives no server-managed policy. Codex App
@@ -463,6 +464,6 @@ inspection under a verified window. Use that result to decide whether
 to offer another preview. Avoid automatic mutation retries after
 cancellation, caller loss or an uncertain result.
 
-See the [core protocol](protocol.md#workspace-trust) for wire details and
-[verification](verification.md#workspace-trust-qualification) for the
-qualification checks.
+The [core protocol](protocol.md#workspace-trust) describes the wire format.
+The [2026-12-18 live checks](verification.md#live-signed-in-checks-2026-12-18)
+record the tested CLI versions and results for each operating system.

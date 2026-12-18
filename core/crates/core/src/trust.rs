@@ -24,7 +24,13 @@ use std::{
 use tokio::time::{Duration, Instant};
 
 // Activation is independent of the CLI version and requires A3 through A6 evidence.
-const ACTIVATED: &[(Provider, Platform)] = &[];
+const ACTIVATED: &[(Provider, Platform)] = &[
+    (Provider::Codex, Platform::Linux),
+    (Provider::Codex, Platform::Darwin),
+    (Provider::Codex, Platform::Win32),
+    (Provider::Claude, Platform::Linux),
+    (Provider::Claude, Platform::Darwin),
+];
 
 fn minimum_version(provider: Provider) -> [u32; 3] {
     match provider {
