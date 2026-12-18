@@ -373,9 +373,7 @@ most 128 entries and 31 sibling directories. Codex deletes project tables
 that contain only trust on revoke. Move comments attached to the trust entry
 or to a table that revoke would delete before requesting a preview. Claude
 revoke removes the trust field and keeps the project entry, even if it
-becomes empty. The store does not record who created a project entry. On Windows,
-Claude trust maintenance refuses apply before staging until its replacement
-failure behavior is qualified. [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
+becomes empty. The store does not record who created a project entry. [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
 
 Workspace trust maintenance inherits the CLI's filesystem permission
 model. Profile ownership, modes and ACLs are the user's responsibility.
@@ -389,6 +387,12 @@ replacement keeps the owner and group assigned at creation. Preview refuses
 a macOS store with BSD file flags. On Linux, preview compares the store's
 SELinux label with an empty staging file's label and removes the probe.
 Apply checks the actual replacement's label before writing trust data.
+On Windows, the adapter verifies that a staging file in the profile has the
+store's owner and DACL before writing data. It flushes the file, replaces the
+store with a same-directory write-through rename, and verifies the result.
+Apply refuses read-only or encrypted stores, files in use that block
+replacement, and access settings Windows cannot reproduce. Windows
+activation requires live qualification.
 
 Pass an existing, canonical, absolute path to the exact folder the
 provider will trust. The operation refuses the home and filesystem roots,

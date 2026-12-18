@@ -170,6 +170,9 @@ struct Edit {
     future_linked_checkouts: Option<&'static str>,
 }
 
+// The final check runs after shared revalidation and before marking mutation dispatched.
+type Begin<'a, A> = dyn FnMut(&A, &mut dyn FnMut() -> Result<()>) -> Result<()> + 'a;
+
 /// An adapter owns the qualified namespace and admission protection through cleanup.
 /// Reads attest native state independently. Commit dispatches at most one exact edit.
 trait Adapter {
@@ -188,7 +191,7 @@ trait Adapter {
         before: &Snapshot,
         edit: &Edit,
         deadline: Instant,
-        begin: &mut dyn FnMut(&Self) -> Result<()>,
+        begin: &mut Begin<'_, Self>,
     ) -> Result<()>;
     fn preserves_bytes(&self, _prior: &[u8], _current: &[u8]) -> bool {
         true
@@ -446,9 +449,10 @@ impl Transaction<'_> {
                 // write response or when the caller cancels during dispatch.
                 let end = Instant::now() + Duration::from_secs(5);
                 let committed = adapter
-                    .commit(paths, &before, &edit, end, &mut |adapter| {
+                    .commit(paths, &before, &edit, end, &mut |adapter, final_check| {
                         paths.recheck(scope, expected, self.deadline)?;
                         revalidate_inputs(adapter, paths, &before.inputs)?;
+                        final_check()?;
                         stopped(self.stop, self.deadline)?;
                         if progress.mutation != "not_started" {
                             return Err(VERIFY);
@@ -489,6 +493,7 @@ impl Transaction<'_> {
                     {
                         progress.mutation = "verified_unchanged";
                         *expected = after_file;
+                        return committed.and(Err(VERIFY));
                     }
                     return Err(VERIFY);
                 }

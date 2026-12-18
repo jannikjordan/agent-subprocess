@@ -4,6 +4,9 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 #[cfg(unix)]
 mod replace;
+#[cfg(windows)]
+#[path = "claude/replace_windows.rs"]
+mod replace;
 
 mod policy;
 
@@ -221,20 +224,14 @@ impl Adapter for Claude<'_> {
         _: &Snapshot,
         edit: &Edit,
         _: Instant,
-        begin: &mut dyn FnMut(&Self) -> Result<()>,
+        begin: &mut Begin<'_, Self>,
     ) -> Result<()> {
+        let bytes = edit.semantic.as_str().ok_or(CONFIG)?.as_bytes();
         #[cfg(unix)]
-        return replace::commit(
-            paths,
-            edit.semantic.as_str().ok_or(CONFIG)?.as_bytes(),
-            || begin(self),
-        );
+        let fence = || begin(self, &mut || Ok(()));
         #[cfg(windows)]
-        {
-            let _ = (paths, edit, begin);
-            // ReplaceFileW can fail after modifying the original and ACLs.
-            Err(UNQUALIFIED)
-        }
+        let fence = |final_check: &mut dyn FnMut() -> Result<()>| begin(self, final_check);
+        replace::commit(paths, bytes, fence)
     }
 
     async fn cleanup(&mut self, deadline: Instant) -> bool {

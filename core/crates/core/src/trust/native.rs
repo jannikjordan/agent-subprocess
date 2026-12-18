@@ -49,14 +49,6 @@ pub(super) async fn run(
 ) -> Result<Value> {
     let deadline = deadline_after(request.deadline_seconds, start);
     stopped(stop, deadline)?;
-    if platform == Platform::Win32
-        && provider == Provider::Claude
-        && request.action != Action::Inspect
-        && !request.dry_run
-    {
-        // Refuse unqualified replacement before taking the profile sidecar lock.
-        return Err(UNQUALIFIED);
-    }
     let executable = request
         .executable
         .as_ref()
@@ -224,7 +216,7 @@ fn exact_project(projects: &serde_json::Map<String, Value>, workspace: &Path) ->
 
 #[cfg(test)]
 #[tokio::test]
-async fn windows_claude_apply_refuses_before_filesystem_setup() {
+async fn unactivated_windows_claude_apply_refuses_before_filesystem_setup() {
     let dir = TemporaryDirectory::for_test();
     let workspace = dir.path().join("workspace");
     let profile = dir.path().join("profile");
@@ -239,7 +231,7 @@ async fn windows_claude_apply_refuses_before_filesystem_setup() {
             "operation_id": "trust", "folder": workspace, "action": action,
             "deadline_seconds": 10.0, "maintenance_window": true, "consent": true,
             "preview_token": format!("v1:{}", "a".repeat(64)),
-            "executable": [dir.path().join("nonexistent")],
+            "executable": [std::env::current_exe().unwrap()],
         }))
         .unwrap();
         let mut progress = Progress::new();

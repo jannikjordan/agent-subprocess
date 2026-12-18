@@ -220,7 +220,7 @@ impl Adapter for Fake {
         _: &Snapshot,
         edit: &Edit,
         _: Instant,
-        begin: &mut dyn FnMut(&Self) -> Result<()>,
+        begin: &mut Begin<'_, Self>,
     ) -> Result<()> {
         if let Some(hook) = self.before_commit.take() {
             hook();
@@ -231,7 +231,7 @@ impl Adapter for Fake {
             Some("writer") => self.busy = true,
             _ => {}
         }
-        begin(self)?;
+        begin(self, &mut || Ok(()))?;
         if let Some(hook) = self.during_commit.take() {
             hook();
         }
