@@ -29,6 +29,11 @@
 
 - Codex sign-out succeeds for an already signed-out profile and retries
   status verification briefly after a successful logout reply (#217).
+
+- Implement guarded Claude workspace trust replacement on Windows with
+  ACL-aware staging and replacement verification. Windows activation awaits
+  live qualification.
+
 - Codex workspace trust tolerates advisory App Server notifications and
   verifies unrelated settings against the on-disk config. Revoke removes
   trust-only project tables. Codex revoke verifies the loss of inherited

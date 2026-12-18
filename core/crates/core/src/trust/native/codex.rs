@@ -561,7 +561,7 @@ impl Adapter for Codex<'_> {
         before: &Snapshot,
         edit: &Edit,
         deadline: Instant,
-        begin: &mut dyn FnMut(&Self) -> Result<()>,
+        begin: &mut Begin<'_, Self>,
     ) -> Result<()> {
         let key = paths.workspace.to_str().ok_or(UNSAFE)?;
         let proposed = disk_from_semantic(&edit.semantic)?;
@@ -584,7 +584,7 @@ impl Adapter for Codex<'_> {
             {
                 return Err(DRIFT);
             }
-            begin(self)?;
+            begin(self, &mut || Ok(()))?;
             let result = connection
                 .call(
                     "config/value/write",
