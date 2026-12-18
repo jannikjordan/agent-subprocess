@@ -23,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
     FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
-    GetVolumePathNameW, OPEN_ALWAYS, QueryDosDeviceW, READ_CONTROL,
+    GetVolumePathNameW, OPEN_ALWAYS, OPEN_EXISTING, QueryDosDeviceW, READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
@@ -199,29 +199,42 @@ impl Namespace {
 
     pub(crate) fn open_file(&self, path: &Path) -> io::Result<File> {
         let descriptor = self.descriptor("")?;
-        let file = Self::open_lock(path, &descriptor.attributes())?;
+        let file = Self::open_lock(
+            path,
+            &descriptor.attributes(),
+            GENERIC_READ | GENERIC_WRITE,
+            OPEN_ALWAYS,
+        )?;
         self.verify_acl(&file, true, false, |_| true)?;
         Ok(file)
     }
 
     /// Open a trust lock without imposing the session-claim ownership policy.
-    pub(crate) fn open_workspace_lock(&self, path: &Path) -> io::Result<File> {
-        Self::open_lock(path, null_mut())
+    pub(crate) fn open_workspace_lock(path: &Path) -> io::Result<File> {
+        let open_existing = |access| Self::open_lock(path, null_mut(), access, OPEN_EXISTING);
+        match Self::open_lock(path, null_mut(), GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                open_existing(GENERIC_READ).or_else(|_| open_existing(GENERIC_WRITE))
+            }
+            result => result,
+        }
     }
 
     fn open_lock(
         path: &Path,
         security: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+        access: u32,
+        disposition: u32,
     ) -> io::Result<File> {
         let path = platform::wide_path(path);
         // SAFETY: the path and descriptor stay alive and a successful handle is ours.
         let handle = unsafe {
             CreateFileW(
                 path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 security,
-                OPEN_ALWAYS,
+                disposition,
                 FILE_FLAG_OPEN_REPARSE_POINT,
                 null_mut(),
             )

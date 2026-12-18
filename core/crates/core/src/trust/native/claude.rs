@@ -366,12 +366,14 @@ impl Adapter for Claude<'_> {
         })
     }
 
-    fn qualify_preview(&self, paths: &Paths) -> Result<Option<&'static str>> {
-        replace::qualify(paths)?;
+    fn qualify_preview(&self, _paths: &Paths) -> Result<Option<&'static str>> {
         #[cfg(windows)]
-        return Ok(Some(
-            "Apply writes and flushes a temporary file beside the store, then renames it over the original.",
-        ));
+        {
+            replace::qualify(_paths)?;
+            return Ok(Some(
+                "Apply writes and flushes a temporary file beside the store, then renames it into place.",
+            ));
+        }
         #[cfg(unix)]
         Ok(None)
     }

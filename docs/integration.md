@@ -384,39 +384,25 @@ under Claude's NFC normalization. Inspect ignores legacy backslash trust entries
 Revoke removes the trust field from the exact legacy backslash entry.
 [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
 
-Workspace trust maintenance inherits the CLI's filesystem permission
-model. Profile ownership, modes and ACLs are the user's responsibility.
 The process account needs OS access to read the store and acquire the
-sidecar lock, and the CLI or adapter needs OS access to apply changes.
-On Unix, if the creator cannot set a new lock's group to the profile's
-group, the lock drops its group permissions. When reopening an older lock,
-the core clears those permissions if it runs as the lock owner. Other
-callers receive a refusal if the lock still grants additional rights to
-the wrong group. Before sharing the profile
-across accounts, have an administrator set the lock's group and permissions
-while trust operations are stopped.
-Include every principal or process that can write or replace the profile
-or its files in the maintenance window. Use a profile you can keep stable
-for the whole operation. On Unix, the Claude adapter's atomic replacement
-copies the store's mode and ACL. If the OS prevents retaining ownership, the
-replacement keeps the owner and group assigned at creation. Preview refuses
-a macOS store with BSD file flags. On Linux, preview compares the store's
-SELinux label with an empty staging file's label and removes the probe.
-Apply checks the actual replacement's label before writing trust data.
-On Windows, the adapter writes the trust store the way Claude Code does.
-It stages a file beside the store and renames it over the original. Windows
-assigns the replacement's owner and permissions when the file is created.
-[Claude Code 2.1.352 Windows package](https://registry.npmjs.org/@anthropic-ai%2fclaude-code-win32-x64/2.1.352)
+sidecar lock. The CLI or adapter needs OS access to apply changes.
+The adapter follows profile and store symlinks and checks that they still
+resolve to the same target before writing. A missing store represents empty
+trust state. A confirmed change initializes it through the provider's
+writer. Preview and inspection leave the store file absent.
 
-The adapter flushes the file, checks the destination again, and uses a
-same-directory write-through rename. The host must exclude other writers
-through the rename and readback. The adapter refuses alternate data streams
-because replacement would discard them. It refuses hard-linked stores
-because replacement would split the linked paths into different stores.
-Preview describes the planned write and apply checks actual I/O results.
-Cleanup uses the original staging handle and checks that it identifies a
-different file from the live store. Windows activation requires live
-qualification.
+Claude stages a file beside the resolved store, flushes it, and renames it
+into place. On Unix, the replacement keeps the existing mode or starts
+at `0600` for a new file. The OS assigns ownership, ACLs and labels.
+Windows assigns the replacement's owner and permissions. The Windows
+adapter refuses alternate data streams because replacement would discard
+them. Windows activation requires live qualification.
+[Claude Code 2.1.352 package](https://registry.npmjs.org/@anthropic-ai%2fclaude-code/2.1.352)
+[Codex config writer](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/utils/path-utils/src/lib.rs#L86)
+
+A replacement updates the selected store path. Other hard links retain the
+previous file. The SDK sets `report.splits_hard_links` when a preview
+proposes this split or a verified change completes it.
 
 The private directory for Claude's version check can be under the user's
 home, including the default Windows temporary directory. If the selected
@@ -427,9 +413,9 @@ configuration in its ancestry.
 
 Pass an existing, canonical, absolute path to the exact folder the
 provider will trust. The operation refuses the home and filesystem roots,
-aliases, ambiguous keys, redirected subfolders and linked checkouts. A
-profile alias refusal identifies the selected profile path. A
-scope error can provide an effective root for display and a new request.
+workspace aliases, ambiguous keys, redirected subfolders and linked
+checkouts. A scope error can provide an effective root for display and a
+new request.
 A main checkout with any registered linked checkout cannot receive a
 grant. Trust can cover descendants. A linked checkout created after a
 main-checkout grant can inherit trust. Codex and Claude report
@@ -441,17 +427,13 @@ the expected loss of inherited trust in its parent and sibling readbacks.
 The host must exclude all writers to the profile and its aliases before
 each call, including native, IDE, background, SDK and manual writers. Hold
 that exclusion, including protection against workspace and profile path
-replacement, through readback and helper shutdown. The sidecar lock
-serializes library calls and the host must enforce the wider window. The
-empty sidecar persists between calls. Codex uses
-`.agent-subprocess-config.toml.lock`. Keep it in place so overlapping calls
-lock the same file. On Unix, new locks take their read and write mode bits
-from the profile directory. If changing the group is denied, the new lock
-keeps its creation group and still uses those mode bits.
-On Windows, new locks inherit the profile's inheritable ACL entries.
-Existing locks retain their permissions. If a lock created by an older
-core blocks a worker, adjust its permissions during a maintenance window
-with all workers stopped. [Windows file security and access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights)
+replacement, through readback and helper shutdown. The sidecar serializes
+library writes and the host must enforce the wider window. Inspection and
+preview check the store without creating or acquiring a sidecar. The empty
+sidecar persists beside the resolved store, for example
+`.agent-subprocess-config.toml.lock`. Keep it in place so overlapping
+calls lock the same file. New locks use OS-assigned permissions and
+existing locks keep their permissions.
 
 For each mutation, preview the selected action with `dry_run=True`.
 Render the workspace and profile paths literally with direction isolation,

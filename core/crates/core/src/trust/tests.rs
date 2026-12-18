@@ -71,7 +71,7 @@ impl Fixture {
         let workspace = base.join("workspace");
         let profile = base.join("profile");
         fs::create_dir(&workspace).unwrap();
-        // The sidecar verifies the claims namespace ACL, which names the worker SID on Windows.
+        // Make a private synthetic profile before opening its sidecar.
         crate::claims::Namespace::new()
             .unwrap()
             .create_directory(&profile)
@@ -444,11 +444,9 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         #[cfg(windows)]
         fake_cli::executable::link_directory(&alias, &aliased.profile);
         aliased.profile = alias.clone();
-        let refusal = aliased.framed(&request).await;
-        let message = refusal["error"]["message"].as_str().unwrap();
-        assert!(message.contains(alias.to_str().unwrap()), "{refusal}");
-        assert!(message.contains("profile path"), "{refusal}");
-        reason(refusal, UNSAFE.1);
+        let inspection = aliased.framed(&external_request).await;
+        assert_eq!(inspection["report"]["profile"], json!(base.join("profile")));
+        assert_eq!(inspection["report"]["current"], before["report"]["current"]);
         #[cfg(windows)]
         fs::remove_dir(&alias).unwrap();
         fs::remove_dir_all(registry).unwrap();

@@ -781,21 +781,43 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
                 self.assertEqual(store.read_bytes(), before)
 
     @needs_debug_core
-    async def test_codex_missing_store_names_config(self):
-        await self.assert_missing_store_remedy("codex", "config.toml", "CODEX_HOME")
+    async def test_missing_codex_store_is_created_only_on_apply(self):
+        await self.assert_missing_store_is_created_only_on_apply("codex")
 
     @needs_debug_core
-    async def test_claude_uninitialized_profile_names_store_and_cache_remedy(self):
-        await self.assert_missing_store_remedy("claude", ".claude.json", "policy cache")
+    async def test_missing_claude_store_is_created_only_on_apply(self):
+        await self.assert_missing_store_is_created_only_on_apply("claude")
 
-    async def assert_missing_store_remedy(self, provider, filename, remedy):
+    @needs_debug_core
+    async def test_missing_claude_profile_stays_absent_until_confirmation(self):
+        client, workspace, store, mode = self.native("claude")
+        store.unlink()
+        mode.unlink()
+        store.parent.rmdir()
+        options = {"maintenance_window": True}
+        preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+        self.assertFalse(store.parent.exists())
+        result = await client.grant_workspace_trust(
+            "claude", workspace, consent=True, preview_token=preview.report.preview_token, **options,
+        )
+        self.assertEqual(result.mutation_state, "verified_changed")
+        self.assertTrue(store.is_file())
+
+    async def assert_missing_store_is_created_only_on_apply(self, provider):
         client, workspace, store, _ = self.native(provider)
         store.unlink()
-        with self.assertRaises(WorkspaceTrustError) as failed:
-            await client.inspect_workspace_trust(provider, workspace, maintenance_window=True)
-        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
-        self.assertIn(filename, failed.exception.result.message)
-        self.assertIn(remedy, failed.exception.result.message)
+        options = {"maintenance_window": True}
+        inspected = await client.inspect_workspace_trust(provider, workspace, **options)
+        self.assertEqual(inspected.report.prior.stored, "absent")
+        preview = await client.grant_workspace_trust(provider, workspace, dry_run=True, **options)
+        self.assertFalse(store.exists())
+        result = await client.grant_workspace_trust(
+            provider, workspace, consent=True, preview_token=preview.report.preview_token, **options,
+        )
+        self.assertEqual(result.mutation_state, "verified_changed")
+        self.assertTrue(store.is_file())
+        if os.name == "posix" and provider == "claude":
+            self.assertEqual(store.stat().st_mode & 0o777, 0o600)
 
     @needs_debug_core
     async def test_codex_commit_attestation_and_fresh_failed_readback(self):
@@ -1024,6 +1046,7 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         result = await client.grant_workspace_trust("codex", workspace, consent=True,
                                                     preview_token=preview.report.preview_token, **options)
         self.assertEqual(result.mutation_state, "verified_changed")
+        return preview, result
 
     @needs_debug_core
     @unittest.skipUnless(os.name == "posix", "POSIX profile modes")
@@ -1038,17 +1061,53 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
 
     @needs_debug_core
     @unittest.skipUnless(os.name == "posix", "POSIX symlink fixture")
-    async def test_symlinked_profile_is_still_refused(self):
+    async def test_codex_writes_through_symlinked_profile_and_store(self):
         client, workspace, store, _ = self.native("codex")
         actual = store.parent.with_name("actual-profile")
         store.parent.rename(actual)
         store.parent.symlink_to(actual, target_is_directory=True)
-        with self.assertRaises(WorkspaceTrustError) as failed:
-            await client.inspect_workspace_trust("codex", workspace, maintenance_window=True)
-        self.assertEqual(failed.exception.result.reason, "workspace_trust_path")
-        self.assertIn("profile path", failed.exception.result.message)
-        self.assertIn(str(store.parent), failed.exception.result.message)
-        self.assertFalse((actual / ".agent-subprocess-config.toml.lock").exists())
+        target = self.root / "target.toml"
+        (actual / store.name).rename(target)
+        (actual / store.name).symlink_to("../target.toml")
+        linked = self.root / "linked.toml"
+        os.link(target, linked)
+        preview, result = await self.assert_codex_profile_usable(client, workspace)
+        self.assertTrue(preview.report.splits_hard_links)
+        self.assertTrue(result.report.splits_hard_links)
+        self.assertEqual(linked.read_bytes(), b"")
+        self.assertIn(b"trust_level", target.read_bytes())
+        self.assertTrue(store.parent.is_symlink())
+        self.assertTrue(store.is_symlink())
+        self.assertTrue((target.parent / ".agent-subprocess-target.toml.lock").exists())
+
+    @needs_debug_core
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink fixture")
+    async def test_claude_initializes_symlink_target_and_reports_hard_link_split(self):
+        client, workspace, store, _ = self.native("claude")
+        store.unlink()
+        actual = store.parent.with_name("actual-profile")
+        store.parent.rename(actual)
+        store.parent.symlink_to(actual, target_is_directory=True)
+        target = self.root / "target.json"
+        (actual / store.name).symlink_to("../target.json")
+        options = {"maintenance_window": True}
+        preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+        self.assertFalse(target.exists())
+        await client.grant_workspace_trust(
+            "claude", workspace, consent=True, preview_token=preview.report.preview_token, **options,
+        )
+        self.assertTrue(store.is_symlink())
+        linked = self.root / "linked.json"
+        os.link(target, linked)
+        original = linked.read_bytes()
+        preview = await client.revoke_workspace_trust("claude", workspace, dry_run=True, **options)
+        self.assertTrue(preview.report.splits_hard_links)
+        result = await client.revoke_workspace_trust(
+            "claude", workspace, consent=True, preview_token=preview.report.preview_token, **options,
+        )
+        self.assertTrue(result.report.splits_hard_links)
+        self.assertEqual(linked.read_bytes(), original)
+        self.assertNotEqual(target.read_bytes(), original)
 
     @needs_debug_core
     async def test_claude_default_cache_blocks_confirmed_apply(self):
@@ -1106,44 +1165,12 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             self.assertEqual(store.stat().st_mode & 0o777, 0o664)
 
     @needs_debug_core
-    @unittest.skipUnless(sys.platform == "darwin", "macOS extended ACLs")
-    async def test_claude_accepts_profile_acl_and_preserves_store_acl(self):
-        client, workspace, store, _ = self.native("claude")
-        store.write_bytes(b"{}")
-        subprocess.run(["/bin/chmod", "+a", "group:everyone deny delete", str(store.parent)], check=True)
-        self.addCleanup(
-            subprocess.run, ["/bin/chmod", "-a", "group:everyone deny delete", str(store.parent)], check=True,
-        )
-        subprocess.run(["/bin/chmod", "+a", "group:everyone allow read", str(store)], check=True)
-        options = {"maintenance_window": True}
-        preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
-        result = await client.grant_workspace_trust("claude", workspace, consent=True,
-                                                    preview_token=preview.report.preview_token, **options)
-        self.assertEqual(result.mutation_state, "verified_changed")
-        acl = subprocess.run(["/bin/ls", "-le", str(store)], capture_output=True, text=True, check=True)
-        self.assertIn("group:everyone allow read", acl.stdout)
-
-    @needs_debug_core
-    @unittest.skipUnless(sys.platform == "darwin", "macOS BSD flags")
-    async def test_claude_preview_names_bsd_flags(self):
-        import stat
-
-        client, workspace, store, _ = self.native("claude")
-        store.write_bytes(b"{}")
-        os.chflags(store, stat.UF_HIDDEN)
-        self.addCleanup(os.chflags, store, 0)
-        await client.inspect_workspace_trust("claude", workspace, maintenance_window=True)
-        with self.assertRaises(WorkspaceTrustError) as failed:
-            await client.grant_workspace_trust("claude", workspace, dry_run=True, maintenance_window=True)
-        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
-        self.assertIn("BSD file flags", failed.exception.result.message)
-
-    @needs_debug_core
     @unittest.skipUnless(os.name == "posix", "POSIX profile modes")
-    async def test_new_trust_lock_uses_profile_write_permissions(self):
+    async def test_existing_group_writable_lock_keeps_its_mode(self):
         client, workspace, store, _ = self.native("codex")
         store.parent.chmod(0o770)
-        await client.inspect_workspace_trust("codex", workspace, maintenance_window=True)
         lock = store.parent / ".agent-subprocess-config.toml.lock"
-        self.assertEqual(lock.stat().st_mode & 0o777, 0o660)
-        self.assertEqual(lock.stat().st_gid, store.parent.stat().st_gid)
+        lock.touch()
+        lock.chmod(0o664)
+        await self.assert_codex_profile_usable(client, workspace)
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o664)

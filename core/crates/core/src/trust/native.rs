@@ -104,10 +104,11 @@ pub(super) async fn run(
     let paths = Paths::from_launch(provider, Path::new(&request.folder), &env)?;
     if let Some(root) = &fixture
         && (paths.workspace.parent() != Some(root)
-            || !(paths.profile == root.join("profile")
-                || (provider == Provider::Claude
-                    && paths.profile == root.join("elsewhere")
-                    && paths.settings == paths.profile.join(".claude"))))
+            || !(paths.profile_input == root.join("profile")
+                || (provider == Provider::Claude && paths.profile_input == root.join("elsewhere")))
+            || [&paths.profile, &paths.store, &paths.settings]
+                .iter()
+                .any(|path| !path.starts_with(root)))
     {
         return Err(UNQUALIFIED);
     }

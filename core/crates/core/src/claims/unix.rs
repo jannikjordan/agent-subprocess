@@ -64,21 +64,20 @@ impl Namespace {
         Ok(file)
     }
 
-    /// Open a trust lock relative to the already verified profile directory.
-    pub(crate) fn open_workspace_lock(&self, parent: &File, name: &OsStr) -> io::Result<File> {
-        let profile = parent.metadata()?;
-        if !profile.is_dir() || Path::new(name).file_name() != Some(name) {
+    /// Open a trust lock relative to the verified store directory.
+    pub(crate) fn open_workspace_lock(parent: &File, name: &OsStr) -> io::Result<File> {
+        if !parent.metadata()?.is_dir() || Path::new(name).file_name() != Some(name) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let name = CString::new(name.as_bytes())?;
-        let open = |flags| {
+        let open = |access| {
             // SAFETY: parent and the terminated component stay live during openat.
             let fd = unsafe {
                 libc::openat(
                     parent.as_raw_fd(),
                     name.as_ptr(),
-                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | flags,
-                    0o600,
+                    libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | access,
+                    0o666,
                 )
             };
             if fd < 0 {
@@ -87,69 +86,14 @@ impl Namespace {
             // SAFETY: openat returned a new, owned descriptor.
             Ok(unsafe { File::from_raw_fd(fd) })
         };
-        let file = match open(libc::O_CREAT | libc::O_EXCL) {
-            Ok(file) => {
-                Self::initialize_workspace_lock(
-                    &file,
-                    profile.mode(),
-                    profile.gid(),
-                    |file, group| {
-                        // SAFETY: this is the newly created lock, and uid -1 leaves its owner alone.
-                        if unsafe { libc::fchown(file.as_raw_fd(), u32::MAX, group) } == 0 {
-                            Ok(())
-                        } else {
-                            Err(io::Error::last_os_error())
-                        }
-                    },
-                )?;
-                file
+        let file = match open(libc::O_RDWR | libc::O_CREAT) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                open(libc::O_RDONLY).or_else(|_| open(libc::O_WRONLY))?
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let file = open(0)?;
-                self.tighten_workspace_lock(&file, profile.gid())?;
-                return Ok(file);
-            }
-            Err(error) => return Err(error),
+            result => result?,
         };
         Self::verify_lock(&file)?;
         Ok(file)
-    }
-
-    fn tighten_workspace_lock(&self, file: &File, profile_group: u32) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let info = Self::verify_lock(file)?;
-        let mode = info.mode() & 0o7777;
-        if info.gid() != profile_group && mode & 0o060 != 0 && (mode >> 3) & 0o6 != mode & 0o6 {
-            if info.uid() != self.0 || info.nlink() != 1 {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            // Older versions copied the profile's group bits after a denied chgrp.
-            file.set_permissions(fs::Permissions::from_mode(mode & !0o060))?;
-        }
-        Ok(())
-    }
-
-    fn initialize_workspace_lock(
-        file: &File,
-        profile_mode: u32,
-        profile_group: u32,
-        set_group: impl FnOnce(&File, u32) -> io::Result<()>,
-    ) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let mut mode = profile_mode & 0o666;
-        if (mode >> 3) & 0o6 != mode & 0o6
-            && file.metadata()?.gid() != profile_group
-            && let Err(error) = set_group(file, profile_group)
-        {
-            if error.kind() != io::ErrorKind::PermissionDenied {
-                return Err(error);
-            }
-            // A named ACL may allow creation without allowing chgrp.
-            // The profile's group bits must never authorize the creator's group.
-            mode &= !0o060;
-        }
-        file.set_permissions(fs::Permissions::from_mode(mode))
     }
 
     fn lock_options() -> OpenOptions {
@@ -254,60 +198,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn denied_group_change_drops_permissions_for_the_unrelated_group() {
-        let directory = platform::TemporaryDirectory::new().unwrap();
-        let security = Namespace::new().unwrap();
-        let path = directory.path().join("trust.lock");
-        let file = Namespace::lock_options()
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap();
-        let created_group = file.metadata().unwrap().gid();
-        let profile_group = created_group ^ 1;
-        let mut attempted = false;
-        Namespace::initialize_workspace_lock(&file, 0o770, profile_group, |_, group| {
-            attempted = true;
-            assert_eq!(group, profile_group);
-            Err(io::Error::from_raw_os_error(libc::EPERM))
-        })
-        .unwrap();
-        assert!(attempted);
-        let reopened = security
-            .open_workspace_lock(
-                &File::open(directory.path()).unwrap(),
-                OsStr::new("trust.lock"),
-            )
-            .unwrap()
-            .metadata()
-            .unwrap();
-        assert_eq!(reopened.mode() & 0o777, 0o600);
-        assert_eq!(reopened.gid(), created_group);
-    }
-
-    #[test]
-    fn reopening_a_legacy_lock_removes_unrelated_group_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = platform::TemporaryDirectory::new().unwrap();
-        let security = Namespace::new().unwrap();
-        let path = directory.path().join("trust.lock");
-        let file = File::create(&path).unwrap();
-        file.set_permissions(fs::Permissions::from_mode(0o664))
-            .unwrap();
-        let info = file.metadata().unwrap();
-        let profile_group = info.gid() ^ 1;
-        let other = Namespace(info.uid() ^ 1);
-        assert!(other.tighten_workspace_lock(&file, profile_group).is_err());
-        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o664);
-        security
-            .tighten_workspace_lock(&file, profile_group)
-            .unwrap();
-        let tightened = file.metadata().unwrap();
-        assert_eq!(tightened.gid(), info.gid());
-        assert_eq!(tightened.mode() & 0o777, 0o604);
-    }
-
-    #[test]
     fn workspace_lock_open_remains_bound_to_the_verified_profile() {
         use std::os::unix::fs::PermissionsExt;
         let temp = platform::TemporaryDirectory::for_test();
@@ -324,10 +214,7 @@ mod tests {
             .set_permissions(fs::Permissions::from_mode(0o660))
             .unwrap();
 
-        let reopened = Namespace::new()
-            .unwrap()
-            .open_workspace_lock(&parent, name)
-            .unwrap();
+        let reopened = Namespace::open_workspace_lock(&parent, name).unwrap();
         assert_eq!(
             reopened.metadata().unwrap().ino(),
             original.metadata().unwrap().ino()

@@ -37,8 +37,12 @@
 - Codex sign-out succeeds for an already signed-out profile and retries
   status verification briefly after a successful logout reply (#217).
 
-- Name the provider profile in trust path refusals, drop group permissions
-  when a Unix trust lock cannot take the profile's group (part of #228).
+- Follow profile and store symlinks for workspace trust. Initialize
+  missing stores on confirmed writes and report when replacement splits
+  hard links.
+- Preserve Claude's Unix trust store mode on replacement and let the OS
+  assign ownership, ACLs and labels. Trust locks use filesystem permissions
+  without requiring specific owners, groups or modes.
 - Use Claude's forward-slash project keys on Windows and clean up exact
   legacy backslash keys on revoke. Keep unrelated bytes in Claude's trust store
   (part of #228).
@@ -54,8 +58,7 @@
   Configured Codex runs report
   `workspace_untrusted` when trust is required.
 - Workspace trust follows the installed CLI's profile permission model.
-  The host controls profile ownership, modes and ACLs. Trust refusals
-  identify missing stores and explain how to initialize them.
+  The host controls profile ownership, modes and ACLs.
 - Claude grant previews report that future linked checkouts may inherit trust.
   Claude revoke keeps the project entry, including when removing trust leaves it empty.
 - Codex device sign-in reports disabled device authorization consistently

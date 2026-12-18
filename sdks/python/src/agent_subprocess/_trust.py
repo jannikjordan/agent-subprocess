@@ -36,6 +36,7 @@ class WorkspaceTrustReport:
     preview_token: str | None = field(default=None, repr=False)
     future_linked_checkouts: str | None = field(default=None, repr=False)
     preview_note: str | None = field(default=None, repr=False)
+    splits_hard_links: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +101,7 @@ _REPORT = {
                            required=False, unique=True),
     "future_linked_checkouts": _optional(_choice(tables.TRUST_LINKED_EFFECTS)),
     "preview_note": Field(_short_message, required=False, unique=True),
+    "splits_hard_links": Field(lambda value: value is True, required=False, unique=True),
 }
 _ERROR = {
     "code": Field(_choice(tables.TRUST_CODES), unique=True),

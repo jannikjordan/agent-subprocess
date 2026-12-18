@@ -49,6 +49,7 @@
         "prior": {"$ref": "#/$defs/state"},
         "current": {"$ref": "#/$defs/state"},
         "preview_token": {"$ref": "#/$defs/token"},
+        "splits_hard_links": {"const": true},
         "preview_note": {"type": "string", "minLength": 1, "maxLength": 256},
         "future_linked_checkouts": {"anyOf": [{"type": "null"}, {"enum": ["may_inherit", "does_not_inherit"]}]}
       },

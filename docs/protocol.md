@@ -1676,7 +1676,10 @@ using the usual control frame.
 
 The core emits one `finished` envelope with a `workspace_trust`
 result keyed by operation ID and provider. A success carries a typed
-report and a failure carries a redacted error. The error's `message` has
+report and a failure carries a redacted error. The optional report field
+`splits_hard_links` is true when the preview proposes replacing a
+hard-linked store or a verified change has split its links.
+The error's `message` has
 a 256-character limit.
 Every terminal result carries independent states for mutation and helper
 teardown. Partial dispatch or loss of the terminal envelope may leave

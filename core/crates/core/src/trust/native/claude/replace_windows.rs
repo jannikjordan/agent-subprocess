@@ -14,10 +14,10 @@ use windows_sys::Win32::{
     Foundation::{ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, GENERIC_WRITE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
         CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileDispositionInfo, FindClose, FindFirstStreamW, FindNextStreamW,
-        FindStreamInfoStandard, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo, FindClose,
+        FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
     },
 };
 
@@ -49,10 +49,10 @@ impl Replacement {
     pub(in crate::trust) fn verify(&self, paths: &Paths, current: &FileSnapshot) -> Result<()> {
         let file = open(&paths.store).map_err(|_| VERIFY)?;
         let meta = file.metadata().map_err(|_| VERIFY)?;
-        if current.id != self.id
+        if current.id.as_ref() != Some(&self.id)
             || !meta.is_file()
             || alias(&meta)
-            || !paths::single_link(&file)
+            || paths::link_count(&file).map_err(|_| VERIFY)? != 1
             || identity(&file).map_err(|_| VERIFY)? != self.id
         {
             return Err(VERIFY);
@@ -62,13 +62,23 @@ impl Replacement {
 }
 
 pub(super) fn qualify(paths: &Paths) -> Result<()> {
-    let source = open(&paths.store).map_err(|error| replacement_error(&error, CONFIG))?;
-    qualify_file(&paths.store, &source)
+    let source = open_source(paths)?;
+    source
+        .as_ref()
+        .map_or(Ok(()), |file| qualify_file(&paths.store, file))
+}
+
+fn open_source(paths: &Paths) -> Result<Option<File>> {
+    match open(&paths.store) {
+        Ok(source) => Ok(Some(source)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(replacement_error(&error, CONFIG)),
+    }
 }
 
 fn qualify_file(path: &Path, file: &File) -> Result<()> {
     let meta = file.metadata().map_err(|_| CONFIG)?;
-    if !meta.is_file() || alias(&meta) || !paths::single_link(file) {
+    if !meta.is_file() || alias(&meta) {
         return Err(DRIFT);
     }
     let path = platform::wide_path(path);
@@ -110,10 +120,11 @@ struct Staged {
     path: PathBuf,
     file: File,
     owned: bool,
+    existing_store: bool,
 }
 
 impl Staged {
-    fn new(store: &Path) -> Result<Self> {
+    fn new(store: &Path, existing_store: bool) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = store.parent().ok_or(CONFIG)?.join(format!(
             ".agent-subprocess-trust-{}-{}.tmp",
@@ -121,13 +132,15 @@ impl Staged {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let wide = platform::wide_path(&path);
+        // For first publication, exclude other delete handles and rename by handle.
+        let share = FILE_SHARE_READ | if existing_store { FILE_SHARE_DELETE } else { 0 };
         // Claude Code lets Windows assign the new file's owner and DACL.
         // SAFETY: the path is terminated and valid through the call.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
                 GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
-                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                share,
                 std::ptr::null(),
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL,
@@ -150,6 +163,7 @@ impl Staged {
             path,
             file,
             owned: true,
+            existing_store,
         })
     }
 
@@ -171,11 +185,49 @@ impl Staged {
         Ok(store)
     }
 
+    fn publish_new(&self, destination: &[u16]) -> io::Result<()> {
+        let bytes = std::mem::size_of_val(destination);
+        let size = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + bytes;
+        let mut buffer = vec![
+            0usize;
+            size.max(size_of::<FILE_RENAME_INFO>())
+                .div_ceil(size_of::<usize>())
+        ];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: the aligned buffer holds the header and the full terminated path.
+        // Zero initialization leaves ReplaceIfExists false and RootDirectory null.
+        let renamed = unsafe {
+            (*info).FileNameLength = (bytes - size_of::<u16>()) as u32;
+            std::ptr::copy_nonoverlapping(
+                destination.as_ptr(),
+                std::ptr::addr_of_mut!((*info).FileName).cast(),
+                destination.len(),
+            );
+            SetFileInformationByHandle(
+                self.file.as_raw_handle(),
+                FileRenameInfo,
+                info.cast(),
+                size as u32,
+            )
+        };
+        if renamed == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
     fn remove(&mut self) -> Result<()> {
         if self.owned {
-            let _store = self
-                .protect_live_store()
-                .inspect_err(|_| self.owned = false)?;
+            // A first-write stage excludes other rename handles until publication.
+            let _store = if self.existing_store {
+                Some(
+                    self.protect_live_store()
+                        .inspect_err(|_| self.owned = false)?,
+                )
+            } else {
+                None
+            };
             let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
             // SAFETY: the live handle names our file even if its pathname was swapped.
             if unsafe {
@@ -244,35 +296,41 @@ fn replace(
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<Replacement> {
     let _parent = paths.open_parent()?;
-    let source = open(&paths.store).map_err(|e| replacement_error(&e, CONFIG))?;
-    qualify_file(&paths.store, &source)?;
+    let source = open_source(paths)?;
     let original = paths.read_store()?;
-    if identity(&source).map_err(|_| DRIFT)? != original.id {
+    if let Some(source) = &source {
+        qualify_file(&paths.store, source)?;
+        // Probe delete sharing without marking the destination for deletion.
+        let probe = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&paths.store)
+            .map_err(|error| replacement_error(&error, VERIFY))?;
+        if Some(identity(&source).map_err(|_| DRIFT)?) != original.id
+            || Some(identity(&probe).map_err(|_| DRIFT)?) != original.id
+        {
+            return Err(DRIFT);
+        }
+    } else if original.id.is_some() {
         return Err(DRIFT);
     }
 
-    // Probe delete sharing without marking the destination for deletion.
-    let probe = OpenOptions::new()
-        .access_mode(DELETE)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&paths.store)
-        .map_err(|e| replacement_error(&e, VERIFY))?;
-    if identity(&probe).map_err(|_| DRIFT)? != original.id {
-        return Err(DRIFT);
-    }
-    drop(probe);
-
-    let mut staged = Staged::new(&paths.store)?;
+    let mut staged = Staged::new(&paths.store, source.is_some())?;
     let outcome = (|| {
         write(&mut staged.file).map_err(|_| VERIFY)?;
         let staged_id = identity(&staged.file).map_err(|_| VERIFY)?;
         let from = platform::wide_path(&staged.path);
         let to = platform::wide_path(&paths.store);
         begin(&mut || {
-            qualify_file(&paths.store, &source)?;
+            paths.recheck_selection()?;
+            if let Some(source) = &source {
+                qualify_file(&paths.store, source)?;
+            }
             let entry = open_entry(&staged.path).map_err(|_| DRIFT)?;
-            if !paths::single_link(&entry) || identity(&entry).map_err(|_| DRIFT)? != staged_id {
+            if paths::link_count(&entry).map_err(|_| DRIFT)? != 1
+                || identity(&entry).map_err(|_| DRIFT)? != staged_id
+            {
                 return Err(DRIFT);
             }
             if paths.read_store()? != original {
@@ -280,6 +338,13 @@ fn replace(
             }
             Ok(())
         })?;
+        if source.is_none() {
+            staged
+                .publish_new(&to)
+                .map_err(|error| replacement_error(&error, VERIFY))?;
+            staged.owned = false;
+            return Ok(Replacement { id: staged_id });
+        }
         // Traditional Windows rename can refuse when the destination is open.
         drop(source);
         // SAFETY: both absolute paths are NUL-terminated. No cross-volume copy is allowed.
@@ -344,6 +409,44 @@ mod tests {
         assert!(current.id != original.id);
         replacement.verify(&paths, &current).unwrap();
         assert_store(&paths, UPDATED);
+    }
+
+    #[test]
+    fn windows_first_write_is_atomic_and_refusal_cleans_staging() {
+        let (_dir, paths) = fixture();
+        fs::remove_file(&paths.store).unwrap();
+        qualify(&paths).unwrap();
+        assert!(!paths.store.exists());
+        let error = replace(
+            &paths,
+            |_| panic!("failed staging reached the fence"),
+            |_| Err(io::Error::other("simulated write error")),
+        )
+        .unwrap_err();
+        assert_eq!(error.1, VERIFY.1);
+        assert_eq!(fs::read_dir(&paths.profile).unwrap().count(), 0);
+        let replacement = commit(&paths, UPDATED, |check| check()).unwrap();
+        replacement
+            .verify(&paths, &paths.read_store().unwrap())
+            .unwrap();
+        assert_store(&paths, UPDATED);
+    }
+
+    #[test]
+    fn windows_first_publication_keeps_a_competing_store() {
+        let (_dir, paths) = fixture();
+        fs::remove_file(&paths.store).unwrap();
+        let mut stage = Staged::new(&paths.store, false).unwrap();
+        stage.file.write_all(UPDATED).unwrap();
+        fs::write(&paths.store, ORIGINAL).unwrap();
+        assert!(
+            stage
+                .publish_new(&platform::wide_path(&paths.store))
+                .is_err()
+        );
+        stage.remove().unwrap();
+        drop(stage);
+        assert_store(&paths, ORIGINAL);
     }
 
     #[test]
@@ -432,24 +535,22 @@ mod tests {
     }
 
     #[test]
-    fn windows_preview_and_apply_refuse_a_hard_linked_store() {
+    fn windows_replacing_a_hard_linked_store_keeps_the_other_file() {
         let (_dir, paths) = fixture();
         let other_name = paths.profile.join("linked-store");
         fs::hard_link(&paths.store, &other_name).unwrap();
-        assert_eq!(qualify(&paths).unwrap_err().1, DRIFT.1);
-        let refusal = commit(&paths, UPDATED, |_| {
-            panic!("hard link reached the mutation fence")
-        });
-        assert_eq!(refusal.unwrap_err().1, DRIFT.1);
+        qualify(&paths).unwrap();
+        assert_eq!(paths.read_store().unwrap().links, 2);
+        commit(&paths, UPDATED, |check| check()).unwrap();
         assert_eq!(fs::read(other_name).unwrap(), ORIGINAL);
-        assert_eq!(fs::read(&paths.store).unwrap(), ORIGINAL);
+        assert_eq!(fs::read(&paths.store).unwrap(), UPDATED);
         assert_eq!(fs::read_dir(&paths.profile).unwrap().count(), 2);
     }
 
     #[test]
     fn windows_empty_stage_cleanup_needs_no_path_lookup() {
         let (_dir, paths) = fixture();
-        let mut staged = Staged::new(&paths.store).unwrap();
+        let mut staged = Staged::new(&paths.store, true).unwrap();
         let moved = paths.profile.join("moved");
         assert_eq!(staged.file.metadata().unwrap().len(), 0);
         fs::rename(&staged.path, &moved).unwrap();

@@ -8,6 +8,7 @@ import signal
 import subprocess
 import string
 import sys
+import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -71,7 +72,7 @@ def main():
                 "platformOs": sys.platform,
             }
         else:
-            before = store.read_bytes()
+            before = store.read_bytes() if store.exists() else b""
             user = tomllib.loads(before.decode())
             version = hashlib.sha256(json.dumps(user, sort_keys=True).encode()).hexdigest()
             metadata = {"name": {"type": "user", "file": str(store)}, "version": version}
@@ -170,7 +171,10 @@ def main():
                 for path, values in user["projects"].items():
                     lines.append(f"[projects.{json.dumps(path, ensure_ascii=False)}]")
                     lines.extend(f"{name} = {json.dumps(value)}" for name, value in values.items())
-                store.write_bytes(comments + newline.join(line.encode() for line in lines) + newline)
+                target = store.resolve()
+                with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as pending:
+                    pending.write(comments + newline.join(line.encode() for line in lines) + newline)
+                Path(pending.name).replace(target)
                 result = {"status": "ok", "version": "new-version", "filePath": str(store)}
         if method == "config/value/write" and mode == "slow-commit":
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
