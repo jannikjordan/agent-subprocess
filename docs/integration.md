@@ -47,9 +47,10 @@ Settings > Security (device code authorization). The library cannot enable it.
 
 Use the host authentication API for Codex device sign-in or Claude
 terminal sign-in, and for account status and sign-out. Codex sign-out also
-succeeds when the profile is already signed out. On Linux without a Secret
-Service keyring, Codex logout fails and the library reports the provider's
-reason. [Host authentication](session-contract.md#host-authentication)
+succeeds when the profile is already signed out. Codex logout failed on
+the tested Linux profile without a Secret Service keyring. The library
+returned a fixed explanation for the provider's recognized failure reason.
+[Host authentication](session-contract.md#host-authentication)
 
 ## Wait for a one-shot result
 
@@ -355,9 +356,12 @@ load workspace settings, instructions, hooks and tool servers based on
 that trust. The separate `workspace_trusted` run acknowledgement still
 applies to each configured run.
 
-Workspace trust is available and live verified for Codex and Claude Code
+Native trust grants and revocations passed live for Codex and Claude Code
 on Linux, macOS and Windows. Windows checks covered elevated and filtered
-tokens. [Trust verification](verification.md#workspace-trust-qualification)
+tokens. Claude's configured-run deny, allow, deny sequence passed on Linux
+and macOS. On Windows, the native CLI confirmed that a linked checkout
+inherited and lost trust. Claude's configured-run sequence on Windows
+remains unverified. [Trust verification](verification.md#follow-up-trust-checks-2026-12-18)
 The minimum versions are Codex 0.178.0 and Claude Code 2.1.351. Each eligible
 build must also pass runtime store, policy and readback checks. Codex
 uses `config.toml` in its default profile or the absolute `CODEX_HOME`.

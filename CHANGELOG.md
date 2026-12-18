@@ -2,13 +2,15 @@
 
 ## Unreleased
 
-## 0.9.0 (2026-12-18)
+## 0.9.0
+
+Released 2026-12-18.
 
 ### Added
 
-- Codex adds device-code sign-in, account status and sign-out. The sign-in stream exposes the short-lived challenge and the timeout message points to ChatGPT Security settings. Device sign-in passed live on Linux and macOS, and sign-out passed on macOS. On Linux without a Secret Service keyring, Codex logout fails and the library reports the provider's reason. [Host authentication](docs/session-contract.md#host-authentication)
-- Claude Code adds account status, verified sign-out and terminal sign-in from a foreground macOS or Linux terminal or an existing Windows console. Linux requires child subreaper support. All three operations passed live on Linux. [Claude host authentication](docs/verification.md#claude-host-authentication)
-- Both providers add native workspace trust inspection, grant and revoke behind a host-enforced maintenance window, with a preview and explicit consent for changes. Both passed live checks on Linux, macOS and Windows, including elevated and filtered Windows tokens. [Workspace trust](docs/session-contract.md#workspace-trust-operations)
+- Codex adds device-code sign-in, account status and sign-out. The sign-in stream exposes the short-lived challenge and the timeout message points to ChatGPT Security settings. Device sign-in passed live on Linux and macOS, and sign-out passed on macOS. Codex logout failed on the tested Linux profile without a Secret Service keyring. The library returned a fixed explanation for the provider's recognized failure reason. [Host authentication](https://github.com/jannikjordan/agent-subprocess/blob/v0.9.0/docs/session-contract.md#host-authentication)
+- Claude Code adds account status, verified sign-out and terminal sign-in from a foreground macOS or Linux terminal or an existing Windows console. Linux requires child subreaper support. All three operations passed live on Linux. [Claude host authentication](https://github.com/jannikjordan/agent-subprocess/blob/v0.9.0/docs/verification.md#claude-host-authentication)
+- Both providers add native workspace trust inspection, grant and revoke behind a host-enforced maintenance window, with a preview and explicit consent for changes. Native grant and revoke passed live for both providers on Linux, macOS and Windows, including elevated and filtered Windows tokens. Claude's configured-run trust check passed on Linux and macOS and remains unverified on Windows. [Workspace trust](https://github.com/jannikjordan/agent-subprocess/blob/v0.9.0/docs/session-contract.md#workspace-trust-operations)
 - Restricted ephemeral Claude runs offer provisional opt-in `web_search` for `prompt_only` on Linux, macOS and Windows and `workspace_read` on macOS. Startup checks and runtime tool monitoring enforce the selection. These routes still need live verification. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
 
 ### Changes for consumers
@@ -17,7 +19,7 @@
 - Trust previews can return `preview_note`, and previews and verified changes can report `splits_hard_links`. Show these effects during confirmation and remove any UI or parser dependency on Windows staging diagnostics such as `staging_attempts`.
 - A Codex sign-out request succeeds when the profile is already signed out. After a successful logout reply, the core briefly retries status verification. Treat an already signed-out result as success. [Issue #217](https://github.com/jannikjordan/agent-subprocess/issues/217)
 - Configured Codex runs report the `workspace_untrusted` reason when the native CLI requires trust. Use that reason to direct users to workspace trust setup.
-- A completed configured Codex or Claude turn can succeed with empty text, such as a tool-only turn. Use the result status to detect success. [Issue #201](https://github.com/jannikjordan/agent-subprocess/issues/201)
+- A completed configured Codex or Claude turn can succeed with empty text, such as a tool-only turn. Use the result status to detect success and handle `protocol_error` for incomplete or ambiguous Codex answers and native Claude answer truncation. [Issue #201](https://github.com/jannikjordan/agent-subprocess/issues/201) [Pull request #210](https://github.com/jannikjordan/agent-subprocess/pull/210)
 
 ### Fixed
 

@@ -334,8 +334,9 @@ It validates account RPC responses at runtime. `account/read` sets
 the user completes it in ChatGPT. If Codex reports device code
 authorization is disabled, the library returns `auth_device_disabled`.
 Device sign-in passed live on Linux and macOS. Sign-out passed on macOS.
-On Linux without a Secret Service keyring, Codex logout fails and the
-library reports a fixed message for the provider's reason.
+Codex logout failed on the tested Linux profile without a Secret Service
+keyring. The library returned a fixed explanation for the provider's
+recognized failure reason.
 [Codex App Server authentication](https://learn.chatgpt.com/docs/app-server#authentication)
 
 Browser sign-in is unavailable. Codex may cancel another login when it

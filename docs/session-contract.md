@@ -724,8 +724,9 @@ sign-out. Codex offers device sign-in and Claude offers terminal sign-in.
 Discovery can still report `not live-verified` for eligible sign-in and
 sign-out routes. The recorded live checks cover Codex device sign-in on
 Linux and macOS, Codex sign-out on macOS, and Claude terminal sign-in,
-status and sign-out on Linux. On Linux without a Secret Service keyring,
-Codex logout fails and the library reports the provider's reason.
+status and sign-out on Linux. Codex logout failed on the tested Linux
+profile without a Secret Service keyring. The library returned a fixed
+explanation for the provider's recognized failure reason.
 [Authentication verification](verification.md#host-authentication-qualification)
 
 ## Workspace trust operations

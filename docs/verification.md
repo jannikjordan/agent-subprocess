@@ -527,8 +527,9 @@ status read.
 [Tagged logout handler](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/account_processor.rs)
 
 On 2026-12-18, Codex device sign-in passed live on Linux and macOS, and
-sign-out passed on macOS. On Linux without a Secret Service keyring, Codex
-logout failed and the library reported the provider's reason.
+sign-out passed on macOS. Codex logout failed on the tested Linux profile
+without a Secret Service keyring. The library returned a fixed explanation
+for the provider's recognized failure reason.
 
 Windows device sign-in and sign-out, successful Linux sign-out with a
 working Secret Service keyring, cancellation during a live device sign-in,
@@ -846,12 +847,11 @@ through inspection, preview and refused apply.
 | Linked checkout inheritance and loss after revoke | Live | Live | Live | Live | Accepted via native CLI message | Apply refused |
 | Fresh App Server read and configured-run preflight after grant and revoke | Live | Live | Live | Codex only | Codex only | Codex only |
 | Explicit Haiku and project rule deny, allow, deny | Claude only | Claude only | Claude only | Live | Haiku live. Native CLI message accepted for trust state | Haiku and untrusted run live, apply refused |
-| Omit grant and omit revoke as separate controls | Both open. Live pre-grant baseline | Both open. Live pre-grant baseline | Grant omission live, revoke omission open | Both open. Live pre-grant baseline | Both open. Live pre-grant baseline | Untrusted control live, apply refused |
+| Separate omission controls exercised | Live pre-grant baseline | Live pre-grant baseline | Grant omitted live | Live pre-grant baseline | Live pre-grant baseline | Untrusted control live, apply refused |
 
 The initial activation covered five pairs, using the live results above
-and fixtures for the open boundary checks. Live contention and cancellation
-at commit remain open. The fake adapter
-exercises these cases in `dispatch_reattests_policy_installation_and_writer_before_writing`,
+and fake-adapter fixtures for contention and cancellation at commit. Those
+fixtures exercise the boundary in `dispatch_reattests_policy_installation_and_writer_before_writing`,
 `scope_denies_subfolders_registrations_managed_and_last_boundary_drift`,
 `cancellation_separates_readback_from_cleanup` and
 `cleanup_cancellation_keeps_verified_write_and_teardown`.
@@ -863,25 +863,22 @@ state in
 `test_native_claude_lossless_edit_refusals_and_no_change`.
 [Python trust fixtures](../sdks/python/tests/test_workspace_trust.py)
 
-On macOS, the Claude sentinel ran in every state. The native CLI trust
-message tracked the effect of grant and revoke, including in the linked
-checkout. The SDK refused the configured run in that initial test because
-of profile federation. After the fix that lets the CLI resolve Anthropic
-profile selectors, a configured Claude run with those selectors passed
-live on macOS on 2026-12-18. A repeat of the SDK-level deny, allow, deny
-sequence with the fixed profile remains unverified.
+### Follow-up trust checks (2026-12-18)
 
-### Windows Claude Code activation (2026-12-18)
+The Claude configured-run check used the library and observed an approval
+card before grant, no card after grant, and a card again after revoke.
 
-Windows live qualification on dev revision `0d4f2c2` passed with Claude
-Code 2.1.352. Testing covered elevated and filtered tokens and an
-Administrators-owned store. Claude Code's native trust check reported
-trusted after grant and untrusted after revoke. Preview and apply
-consistently refused a read-only store. Every call, including refusals,
-left no staging or temporary files. Claude workspace trust is enabled on
-Windows starting with revision `b3f3a83`. This follow-up verified native
-trust after grant and revoke. The Windows Claude linked-checkout
-inheritance and configured-run deny, allow, deny sequence remain unverified.
+| OS | Revision | Live results |
+| --- | --- | --- |
+| macOS | `2ff76b4` and `0d4f2c2` | Claude passed three configured-run trust cycles on each revision. A linked checkout inherited trust and lost it after revoke. Configured Claude runs with Anthropic profile selectors also passed. |
+| Linux | `0d4f2c2` | Claude passed three configured-run trust cycles. A linked checkout inherited trust and lost it after revoke. Codex passed three trust cycles. |
+| Windows | `0d4f2c2` | The library granted and revoked trust with elevated and filtered tokens. Claude Code 2.1.352's native trust check reported trusted after grant and untrusted after revoke in three cycles per token. The native check confirmed that a linked checkout inherited trust and lost it after revoke. |
+
+Windows testing covered an Administrators-owned store. Preview and apply
+refused a read-only store, and all calls left no staging or temporary
+files. Claude workspace trust is enabled on Windows starting with
+revision `b3f3a83`. The library's Claude configured-run deny, allow, deny
+sequence on Windows remains unverified.
 
 ## Claude host authentication
 
