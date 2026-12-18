@@ -11,24 +11,24 @@ pub(in crate::trust) mod replace;
 mod policy;
 
 const FIELD: &str = "hasTrustDialogAccepted";
-type Object = BTreeMap<String, Box<RawValue>>;
+type Object<'a> = BTreeMap<String, &'a RawValue>;
 
-struct UniqueObject(Object);
+struct UniqueObject<'a>(Object<'a>);
 
-impl<'de> Deserialize<'de> for UniqueObject {
+impl<'de> Deserialize<'de> for UniqueObject<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         struct Fields;
         impl<'de> Visitor<'de> for Fields {
-            type Value = UniqueObject;
+            type Value = UniqueObject<'de>;
             fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
                 out.write_str("a JSON object with unique keys")
             }
             fn visit_map<M: MapAccess<'de>>(
                 self,
                 mut map: M,
-            ) -> std::result::Result<UniqueObject, M::Error> {
+            ) -> std::result::Result<UniqueObject<'de>, M::Error> {
                 let mut fields = Object::new();
                 while let Some((key, raw)) = map.next_entry()? {
                     if fields.insert(key, raw).is_some() {
@@ -42,10 +42,8 @@ impl<'de> Deserialize<'de> for UniqueObject {
     }
 }
 
-fn object(value: &RawValue) -> Result<Object> {
-    serde_json::from_str::<UniqueObject>(value.get())
-        .map(|doc| doc.0)
-        .map_err(|_| CONFIG)
+fn object(value: &RawValue) -> Result<Object<'_>> {
+    members(value.get())
 }
 
 fn validate(raw: &RawValue, depth: u8, budget: &mut usize) -> Result<()> {
@@ -73,60 +71,219 @@ fn validate(raw: &RawValue, depth: u8, budget: &mut usize) -> Result<()> {
     Ok(())
 }
 
-fn raw(value: &impl serde::Serialize) -> Result<Box<RawValue>> {
-    serde_json::value::to_raw_value(value).map_err(|_| CONFIG)
+// Paths has already qualified a canonical native spelling.
+#[cfg(windows)]
+fn project_key(native: &str) -> Result<String> {
+    use windows_sys::Win32::Globalization::{IsNormalizedString, NormalizationC};
+
+    // Claude composes Unicode before converting the separators. Rewriting
+    // an existing directory's Unicode spelling can identify another path.
+    let wide: Vec<u16> = native.encode_utf16().chain([0]).collect();
+    // SAFETY: the UTF-16 input is live and NUL-terminated.
+    if unsafe { IsNormalizedString(NormalizationC, wide.as_ptr(), -1) } == 0 {
+        return Err(Problem(
+            UNSAFE.0,
+            UNSAFE.1,
+            Cow::Borrowed("Use a Windows Claude workspace path whose Unicode spelling is in NFC."),
+            None,
+        ));
+    }
+    Ok(native.replace('\\', "/"))
 }
 
-struct Document {
-    root: Object,
-    projects: Object,
-    exact: Object,
+struct Document<'a> {
+    source: &'a str,
+    root: &'a str,
+    projects: Option<&'a RawValue>,
+    exact: Object<'a>,
     key: String,
+    legacy: Option<&'a str>,
 }
 
-impl Document {
-    fn parse(bytes: &[u8], workspace: &Path) -> Result<Self> {
-        if bytes.len() > crate::user_cli::screen::MAX_FILE {
+impl<'a> Document<'a> {
+    fn parse(source: &'a str, workspace: &'a Path) -> Result<Self> {
+        if source.len() > crate::user_cli::screen::MAX_FILE {
             return Err(SIZE);
         }
-        let doc: &RawValue = serde_json::from_slice(bytes).map_err(|_| CONFIG)?;
+        let doc: &RawValue = serde_json::from_str(source).map_err(|_| CONFIG)?;
         validate(doc, 0, &mut 16_384)?;
         let root = object(doc)?;
-        let projects = root
-            .get("projects")
-            .map(|v| object(v))
-            .transpose()?
-            .unwrap_or_default();
-        let names = projects
-            .keys()
-            .map(|name| (name.clone(), Value::Null))
-            .collect();
-        let key = exact_project(&names, workspace)?;
-        for project in projects.values() {
+        let projects = root.get("projects").copied();
+        let names = projects.map(object).transpose()?.unwrap_or_default();
+        let native = workspace.to_str().ok_or(UNSAFE)?;
+        #[cfg(windows)]
+        let key = project_key(native)?;
+        #[cfg(unix)]
+        let key = native.to_owned();
+        let legacy = (key != native).then_some(native);
+        reject_project_aliases(names.keys().map(String::as_str), workspace, |candidate| {
+            candidate == key || legacy == Some(candidate)
+        })?;
+        for project in names.values() {
             stored(&object(project)?)?;
         }
-        let exact = projects
+        let exact = names
             .get(&key)
             .map(|v| object(v))
             .transpose()?
             .unwrap_or_default();
         Ok(Self {
-            root,
+            source,
+            root: doc.get(),
             projects,
             exact,
             key,
+            legacy,
         })
     }
 
-    fn encode(mut self) -> Result<String> {
-        if self.projects.contains_key(&self.key) || !self.exact.is_empty() {
-            self.projects.insert(self.key, raw(&self.exact)?);
+    fn edit(&self, action: Action) -> Result<String> {
+        let layout = Layout::from_root(self.root);
+        let projects = self.projects.map_or("{}", RawValue::get);
+        let amended = match (action, stored(&self.exact)?) {
+            (Action::Grant, "denied") => return Err(DENIED),
+            (Action::Grant, "absent") => {
+                let names = members(projects)?;
+                let target = names.get(&self.key).map_or("{}", |v| v.get());
+                let target = edit_member(target, FIELD, Some("true"), 2, layout)?;
+                edit_member(projects, &self.key, Some(&target), 1, layout)?
+            }
+            (Action::Revoke, _) => {
+                let mut amended = projects.to_owned();
+                for key in [Some(self.key.as_str()), self.legacy].into_iter().flatten() {
+                    let names = members(&amended)?;
+                    if let Some(target) = names.get(key)
+                        && stored(&object(target)?)? == "trusted"
+                    {
+                        let target = edit_member(target.get(), FIELD, None, 2, layout)?;
+                        amended = edit_member(&amended, key, Some(&target), 1, layout)?;
+                    }
+                }
+                amended
+            }
+            _ => return Ok(self.source.to_owned()),
+        };
+        if amended == projects {
+            return Ok(self.source.to_owned());
         }
-        if self.root.contains_key("projects") || !self.projects.is_empty() {
-            self.root.insert("projects".into(), raw(&self.projects)?);
-        }
-        serde_json::to_string(&self.root).map_err(|_| CONFIG)
+        let root = edit_member(self.root, "projects", Some(&amended), 0, layout)?;
+        let mut edited = self.source.to_owned();
+        edited.replace_range(span(self.source, self.root), &root);
+        Ok(edited)
     }
+}
+
+fn members(source: &str) -> Result<Object<'_>> {
+    serde_json::from_str::<UniqueObject>(source)
+        .map(|doc| doc.0)
+        .map_err(|_| CONFIG)
+}
+
+fn span(source: &str, value: &str) -> std::ops::Range<usize> {
+    // RawValue borrows its complete value from the input string.
+    let start = value.as_ptr().addr() - source.as_ptr().addr();
+    start..start + value.len()
+}
+
+#[derive(Clone, Copy)]
+struct Layout<'a> {
+    newline: &'static str,
+    indent: &'a str,
+}
+
+impl<'a> Layout<'a> {
+    fn from_root(root: &'a str) -> Self {
+        let leading = &root[1..root.find('"').unwrap_or(root.len() - 1)];
+        if let Some((before, indent)) = leading.rsplit_once('\n') {
+            let newline = if before.ends_with('\r') { "\r\n" } else { "\n" };
+            Self { newline, indent }
+        } else if root == "{}" {
+            Self {
+                newline: "\n",
+                indent: "  ",
+            }
+        } else {
+            Self {
+                newline: "",
+                indent: "",
+            }
+        }
+    }
+
+    fn line(self, depth: usize) -> String {
+        format!("{}{}", self.newline, self.indent.repeat(depth))
+    }
+}
+
+/// Change one member without reserializing the remaining values or keys.
+fn edit_member(
+    source: &str,
+    key: &str,
+    value: Option<&str>,
+    depth: usize,
+    layout: Layout<'_>,
+) -> Result<String> {
+    let entries = members(source)?;
+    let mut edited = source.to_owned();
+    let ranges = || entries.values().map(|value| span(source, value.get()));
+    let previous_end = |start| {
+        ranges()
+            .filter(|range| range.end < start)
+            .map(|range| range.end)
+            .max()
+    };
+    let after_comma = |from: usize| source[from..].find(',').map(|i| from + i + 1).ok_or(CONFIG);
+    if let Some(current) = entries.get(key) {
+        let current = span(source, current.get());
+        if let Some(value) = value {
+            edited.replace_range(current, value);
+        } else {
+            let previous = previous_end(current.start);
+            let next = ranges().any(|range| range.start > current.end);
+            let removal = match (previous, next) {
+                (Some(previous), true) => after_comma(previous)?..after_comma(current.end)?,
+                (None, true) => 1..after_comma(current.end)?,
+                (Some(previous), false) => previous..current.end,
+                (None, false) => {
+                    let leading = &source[1..source.find('"').ok_or(CONFIG)?];
+                    let trailing = &source[current.end..source.len() - 1];
+                    if leading == trailing {
+                        1..current.end
+                    } else {
+                        1..source.len() - 1
+                    }
+                }
+            };
+            edited.replace_range(removal, "");
+        }
+    } else if let Some(value) = value {
+        let key = serde_json::to_string(key).map_err(|_| CONFIG)?;
+        if let Some(last) = ranges().max_by_key(|range| range.end) {
+            let leading_start = match previous_end(last.start) {
+                Some(previous) => after_comma(previous)?,
+                None => 1,
+            };
+            let existing = &source[leading_start..last.start];
+            let (leading, name) = existing.split_once('"').ok_or(CONFIG)?;
+            let (_, colon) = name.rsplit_once('"').ok_or(CONFIG)?;
+            edited.insert_str(last.end, &format!(",{leading}{key}{colon}{value}"));
+        } else {
+            let padding = &source[1..source.len() - 1];
+            let colon = if layout.newline.is_empty() { ":" } else { ": " };
+            let member = if padding.is_empty() {
+                format!(
+                    "{}{key}{colon}{value}{}",
+                    layout.line(depth + 1),
+                    layout.line(depth)
+                )
+            } else {
+                // Symmetric padding lets a subsequent revoke restore the empty object.
+                format!("{padding}{key}{colon}{value}{padding}")
+            };
+            edited.replace_range(1..source.len() - 1, &member);
+        }
+    }
+    Ok(edited)
 }
 
 fn stored(project: &Object) -> Result<&'static str> {
@@ -176,13 +333,14 @@ impl Adapter for Claude<'_> {
     }
 
     async fn read(&mut self, paths: &Paths, bytes: &[u8], deadline: Instant) -> Result<Snapshot> {
-        let doc = Document::parse(bytes, &paths.workspace)?;
+        let source = std::str::from_utf8(bytes).map_err(|_| CONFIG)?;
+        let doc = Document::parse(source, &paths.workspace)?;
         let state = state(stored(&doc.exact)?);
         version(&mut self.launch, Provider::Claude, self.stop, deadline).await?;
         Ok(Snapshot {
             revision: sha256::hex(bytes.to_vec()),
             inputs: self.inputs(paths)?,
-            semantic: json!(doc.encode()?),
+            semantic: json!(source),
             outside_scope: Value::Null,
             outside_scope_after_revoke: None,
             state,
@@ -190,27 +348,12 @@ impl Adapter for Claude<'_> {
     }
 
     fn edit(&self, paths: &Paths, before: &Snapshot, _: &[u8], action: Action) -> Result<Edit> {
-        let mut doc = Document::parse(
-            before.semantic.as_str().ok_or(CONFIG)?.as_bytes(),
-            &paths.workspace,
-        )?;
-        match (action, before.state.stored) {
-            (Action::Grant, "denied") => return Err(DENIED),
-            (Action::Grant, "absent") => {
-                doc.exact.insert(FIELD.into(), raw(&true)?);
-            }
-            (Action::Revoke, "trusted") => {
-                doc.exact.remove(FIELD);
-                // Native trust entries carry no provenance for the project object.
-            }
-            _ => {}
-        }
-        let state = state(stored(&doc.exact)?);
-        let encoded = doc.encode()?;
-        if state != before.state {
+        let source = before.semantic.as_str().ok_or(CONFIG)?;
+        let encoded = Document::parse(source, &paths.workspace)?.edit(action)?;
+        let state = state(stored(&Document::parse(&encoded, &paths.workspace)?.exact)?);
+        if encoded != source {
             replace::qualify(paths)?;
         }
-        Document::parse(encoded.as_bytes(), &paths.workspace)?;
         Ok(Edit {
             alternate_semantic: None,
             state,
@@ -253,5 +396,54 @@ impl Adapter for Claude<'_> {
             tokio::time::timeout_at(deadline, process::settle_orphans(deadline)).await,
             Ok(Ok(()))
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_project_keys_use_forward_slashes_and_refuse_decomposed_unicode() {
+        assert_eq!(project_key(r"C:\Users\Name").unwrap(), "C:/Users/Name");
+        assert_eq!(project_key("C:\\Café").unwrap(), "C:/Café");
+        assert_eq!(project_key("C:\\Cafe\u{301}").unwrap_err().1, UNSAFE.1);
+    }
+
+    #[test]
+    fn removing_any_member_keeps_other_members_verbatim() {
+        let input = r#"{"first": true, "second": {"x": "]"}, "last": 1.2300}"#;
+        for (remove, expected) in [
+            ("first", r#"{ "second": {"x": "]"}, "last": 1.2300}"#),
+            ("second", r#"{"first": true, "last": 1.2300}"#),
+            ("last", r#"{"first": true, "second": {"x": "]"}}"#),
+            ("missing", input),
+        ] {
+            assert_eq!(
+                edit_member(input, remove, None, 2, Layout::from_root(input)).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn removing_first_or_middle_members_keeps_following_crlf_indentation() {
+        let input = "{\r\n\t\"a\": 0 ,\r\n \t  \"b\": 1 ,\r\n    \"c\": 2\r\n}";
+        let layout = Layout::from_root(input);
+        assert_eq!(
+            edit_member(input, "a", None, 0, layout).unwrap(),
+            "{\r\n \t  \"b\": 1 ,\r\n    \"c\": 2\r\n}"
+        );
+        assert_eq!(
+            edit_member(input, "b", None, 0, layout).unwrap(),
+            "{\r\n\t\"a\": 0 ,\r\n    \"c\": 2\r\n}"
+        );
+        let empty = "{ \t }";
+        let granted = edit_member(empty, FIELD, Some("true"), 0, layout).unwrap();
+        assert_eq!(
+            edit_member(&granted, FIELD, None, 0, layout).unwrap(),
+            empty
+        );
     }
 }

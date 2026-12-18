@@ -208,23 +208,58 @@ fn state(stored: &'static str) -> State {
 /// Refuse alternate provider spellings and paths resolving to the same directory.
 fn exact_project(projects: &serde_json::Map<String, Value>, workspace: &Path) -> Result<String> {
     let key = workspace.to_str().ok_or(UNSAFE)?;
+    reject_project_aliases(
+        projects.keys().map(String::as_str),
+        workspace,
+        |candidate| candidate == key,
+    )?;
+    Ok(key.to_owned())
+}
+
+fn reject_project_aliases<'a>(
+    projects: impl Iterator<Item = &'a str>,
+    workspace: &Path,
+    exact: impl Fn(&str) -> bool,
+) -> Result<()> {
     let workspace_id = paths::canonical_directory(workspace)?;
-    for candidate in projects
-        .keys()
-        .filter(|candidate| candidate.as_str() != key)
-    {
-        if candidate
-            .trim_end_matches(std::path::is_separator)
-            .eq_ignore_ascii_case(key)
-            || platform::resolve(Path::new(candidate))
-                .ok()
-                .and_then(|path| paths::canonical_directory(&path).ok())
-                .is_some_and(|id| id == workspace_id)
+    for candidate in projects.filter(|candidate| !exact(candidate)) {
+        if platform::resolve(Path::new(candidate))
+            .ok()
+            .and_then(|path| paths::canonical_directory(&path).ok())
+            .is_some_and(|id| id == workspace_id)
         {
             return Err(CONFIG);
         }
     }
-    Ok(key.to_owned())
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn case_distinct_project_paths_are_only_aliases_if_their_identities_match() {
+    let temp = TemporaryDirectory::for_test();
+    let workspace = temp.path().join("workspace");
+    let distinct = temp.path().join("Workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let distinct_identity = match std::fs::create_dir(&distinct) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(error) => panic!("could not create the distinct casing fixture: {error}"),
+    };
+    let suffix = format!("{}/", workspace.display());
+    assert_eq!(
+        reject_project_aliases([distinct.to_str().unwrap()].into_iter(), &workspace, |_| {
+            false
+        })
+        .is_ok(),
+        distinct_identity
+    );
+    assert_eq!(
+        reject_project_aliases([suffix.as_str()].into_iter(), &workspace, |_| false)
+            .unwrap_err()
+            .1,
+        CONFIG.1
+    );
 }
 
 #[cfg(test)]
