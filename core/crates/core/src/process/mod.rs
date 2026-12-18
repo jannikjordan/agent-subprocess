@@ -486,7 +486,30 @@ pub(crate) async fn run_child_in<T>(
 }
 
 async fn start_child(spec: Spec, stop: &Stop, deadline: Instant) -> Result<Child> {
-    start_child_in_mode(spec, stop, deadline, StdioMode::Pipes).await
+    start_child_in_mode(spec, stop, deadline, StdioMode::Pipes)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+struct StartFailure {
+    error: Error,
+    child_may_have_started: bool,
+}
+
+impl StartFailure {
+    fn before_spawn(error: impl Into<Error>) -> Self {
+        Self {
+            error: error.into(),
+            child_may_have_started: false,
+        }
+    }
+
+    fn after_spawn(error: impl Into<Error>) -> Self {
+        Self {
+            error: error.into(),
+            child_may_have_started: true,
+        }
+    }
 }
 
 async fn start_child_in_mode(
@@ -494,28 +517,29 @@ async fn start_child_in_mode(
     stop: &Stop,
     deadline: Instant,
     mode: StdioMode,
-) -> Result<Child> {
+) -> std::result::Result<Child, StartFailure> {
     if stop.is_set() {
-        return Err(Failure::cancelled().into());
+        return Err(StartFailure::before_spawn(Failure::cancelled()));
     }
-    check_deadline(deadline)?;
+    check_deadline(deadline).map_err(StartFailure::before_spawn)?;
     if CHECK_RUN_ARGUMENTS.try_with(|_| ()).is_ok() {
-        spec.check_argument_size()?;
+        spec.check_argument_size()
+            .map_err(StartFailure::before_spawn)?;
     }
     #[cfg(test)]
-    crate::run_test_hooks::before_spawn(&spec)?;
-    let mut child = spawn_contained(spec, stop, deadline, mode).await?;
+    crate::run_test_hooks::before_spawn(&spec).map_err(StartFailure::before_spawn)?;
+    let mut child = spawn_contained_with_status(spec, stop, deadline, mode).await?;
     let started = before_stop(child.tree.start(), stop, deadline)
         .await
         .map_err(Error::from)
         .and_then(|started| started);
     if let Err(error) = started {
         cleanup(&mut child).await;
-        return Err(error);
+        return Err(StartFailure::after_spawn(error));
     }
     if stop.is_set() {
         cleanup(&mut child).await;
-        return Err(Failure::cancelled().into());
+        return Err(StartFailure::after_spawn(Failure::cancelled()));
     }
     Ok(child)
 }
@@ -549,13 +573,23 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    #[cfg(all(target_os = "linux", not(test)))]
+    if !sys::orphan_adoption_available() {
+        return (
+            Err(
+                Failure::protocol("The core cannot observe reparented configuration helpers.")
+                    .into(),
+            ),
+            true,
+        );
+    }
     #[cfg(target_os = "macos")]
     let mode = StdioMode::ObservedPipes;
     #[cfg(not(target_os = "macos"))]
     let mode = StdioMode::Pipes;
     let mut child = match start_child_in_mode(spec, stop, deadline, mode).await {
         Ok(child) => child,
-        Err(error) => return (Err(error), false),
+        Err(failure) => return (Err(failure.error), !failure.child_may_have_started),
     };
     let input = child.stdin.take().expect("the spawner supplies stdin");
     let output = child.stdout.take().expect("the spawner supplies stdout");
@@ -569,10 +603,16 @@ where
     let outcome = {
         tokio::pin!(outcome);
         let mut scans = tokio::time::interval(POLL);
+        scans.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                biased;
+                _ = scans.tick() => {
+                    if child.tree.observe_descendants().is_err() {
+                        break Err(Failure::protocol("The configuration helper's process group could not be verified."));
+                    }
+                }
                 result = &mut outcome => break result,
-                _ = scans.tick() => { let _ = child.tree.observe_descendants(); }
             }
         }
     };
@@ -783,11 +823,25 @@ async fn spawn_contained(
     deadline: Instant,
     mode: StdioMode,
 ) -> Result<Child> {
-    let mut spawn = request_spawn(spec, mode, stop.clone(), deadline)?;
+    spawn_contained_with_status(spec, stop, deadline, mode)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+async fn spawn_contained_with_status(
+    spec: Spec,
+    stop: &Stop,
+    deadline: Instant,
+    mode: StdioMode,
+) -> std::result::Result<Child, StartFailure> {
+    let mut spawn =
+        request_spawn(spec, mode, stop.clone(), deadline).map_err(StartFailure::before_spawn)?;
     match before_stop(&mut spawn, stop, deadline).await {
         Ok(Ok(Ok(child))) => Ok(child),
-        Ok(Ok(Err(error))) => Err(error),
-        Ok(Err(_)) => Err(Error::Os(io::Error::other("the spawner stopped"))),
+        Ok(Ok(Err(error))) => Err(StartFailure::before_spawn(error)),
+        Ok(Err(_)) => Err(StartFailure::after_spawn(io::Error::other(
+            "the spawner stopped",
+        ))),
         Err(failure) => {
             #[cfg(debug_assertions)]
             if mode == StdioMode::Terminal {
@@ -802,10 +856,14 @@ async fn spawn_contained(
             }
             // The OS may still be creating the process. Keep the handle so
             // the tree is reaped before the failure is reported.
-            if let Ok(Ok(mut child)) = spawn.await {
-                cleanup(&mut child).await;
+            match spawn.await {
+                Ok(Ok(mut child)) => {
+                    cleanup(&mut child).await;
+                    Err(StartFailure::after_spawn(failure))
+                }
+                Ok(Err(_)) => Err(StartFailure::before_spawn(failure)),
+                Err(_) => Err(StartFailure::after_spawn(failure)),
             }
-            Err(failure.into())
         }
     }
 }

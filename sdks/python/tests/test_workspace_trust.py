@@ -660,41 +660,31 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
 
     @needs_debug_core
     @unittest.skipUnless(sys.platform == "darwin", "macOS descendant observation")
-    async def test_codex_readback_waits_for_escaped_descendant(self):
-        client, workspace, store, mode = self.native("codex")
-        mode.write_text("short-escaped-commit", encoding="utf-8")
-        options = {"maintenance_window": True}
-        events = store.parent / "helper-events.jsonl"
-        preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
-        events.unlink()
-        applied = await client.grant_workspace_trust("codex", workspace, consent=True,
-                                                     preview_token=preview.report.preview_token, **options)
-        self.assertEqual(applied.mutation_state, "verified_changed")
-        records = [json.loads(line) for line in events.read_text("utf-8").splitlines()]
-        self.assertIn({"event": "descendant-settled", "helper": 2}, records)
-
-    @needs_debug_core
-    @unittest.skipUnless(sys.platform == "darwin", "macOS descendant observation")
     async def test_codex_escaped_commit_descendant_blocks_readback(self):
         client, workspace, store, mode = self.native("codex")
-        mode.write_text("escaped-commit", encoding="utf-8")
         options = {"maintenance_window": True}
         events = store.parent / "helper-events.jsonl"
         done = store.parent / "descendant-exited"
-        preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
-        events.unlink()
-        try:
-            with self.assertRaises(WorkspaceTrustError) as failed:
-                await client.grant_workspace_trust("codex", workspace, consent=True,
-                                                   preview_token=preview.report.preview_token, **options)
-            self.assertEqual(failed.exception.result.mutation_state, "unknown")
-            self.assertEqual(failed.exception.result.helper_state, "unconfirmed")
-            records = [json.loads(line) for line in events.read_text("utf-8").splitlines()]
-            self.assertNotIn({"event": "start", "helper": 2}, records)
-        finally:
-            async with asyncio.timeout(9):
-                while not done.exists():
-                    await asyncio.sleep(0.05)
+        for behavior in ("short-escaped-commit", "escaped-commit"):
+            with self.subTest(behavior=behavior):
+                events.unlink(missing_ok=True)
+                done.unlink(missing_ok=True)
+                store.write_bytes(b"")
+                mode.write_text(behavior, encoding="utf-8")
+                preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+                events.unlink()
+                try:
+                    with self.assertRaises(WorkspaceTrustError) as failed:
+                        await client.grant_workspace_trust("codex", workspace, consent=True,
+                                                           preview_token=preview.report.preview_token, **options)
+                    self.assertEqual(failed.exception.result.mutation_state, "unknown")
+                    self.assertEqual(failed.exception.result.helper_state, "unconfirmed")
+                    records = [json.loads(line) for line in events.read_text("utf-8").splitlines()]
+                    self.assertNotIn({"event": "start", "helper": 2}, records)
+                finally:
+                    async with asyncio.timeout(9):
+                        while not done.exists():
+                            await asyncio.sleep(0.05)
 
     @needs_debug_core
     @unittest.skipUnless(sys.platform == "win32", "Windows profile ACL")

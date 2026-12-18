@@ -622,6 +622,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trust_helper_failure_before_spawn_keeps_mutation_not_started_and_helper_stopped() {
+        let temp = TemporaryDirectory::new_unicode().unwrap();
+        let profile = temp.path().join("profile");
+        platform::create_private_directory(&profile).unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let paths = Paths::new(&workspace, temp.path(), profile, "config.toml").unwrap();
+        std::fs::write(&paths.store, "").unwrap();
+        let launch = Launch {
+            argv: vec!["/usr/bin/env".into(), "fixture".into()],
+            neutral: TemporaryDirectory::new_unicode().unwrap(),
+            env: Vec::new(),
+            banner: b"codex-cli 0.178.0".to_vec(),
+        };
+        let request = serde_json::from_value(json!({
+            "type": "workspace_trust", "operation_id": "pre-spawn", "provider": "codex",
+            "folder": workspace, "action": "inspect", "deadline_seconds": 20,
+            "maintenance_window": true,
+        }))
+        .unwrap();
+        let (_handle, stop) = process::stop_channel();
+        let tx = Transaction {
+            request: &request,
+            provider: Provider::Codex,
+            deadline: Instant::now() + Duration::from_secs(20),
+            stop: &stop,
+        };
+        let mut progress = Progress::new();
+        let result = crate::run_test_hooks::BEFORE_SPAWN
+            .scope(
+                Box::new(|spec| {
+                    assert_eq!(spec.label, "workspace-trust");
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                }),
+                tx.run(&mut Codex::new(launch, &stop), paths, &mut progress),
+            )
+            .await;
+        assert_eq!(result.unwrap_err().1, VERIFY.1);
+        assert_eq!(progress.mutation, "not_started");
+        assert!(progress.helper_stopped);
+    }
+
+    #[tokio::test]
     async fn real_codex_trust_round_trip_without_sign_in() {
         let Some(executable) = platform::environment()
             .get(std::ffi::OsStr::new("PATH"))

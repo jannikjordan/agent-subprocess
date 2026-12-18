@@ -44,9 +44,6 @@ def main():
             record("commit-settled")
         else:
             raise AssertionError("readback started while the commit helper was still alive")
-    if mode == "short-escaped-commit" and after_write:
-        assert (store.parent / "descendant-exited").exists(), "readback preceded descendant exit"
-        record("descendant-settled")
     remote_status = {"method": "remoteControl/status/changed",
                      "params": {"status": "disabled"}, "emittedAtMs": 1}
     for line in sys.stdin:

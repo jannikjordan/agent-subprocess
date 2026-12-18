@@ -314,7 +314,10 @@ impl Transaction<'_> {
         if adapter.writer_detected() {
             return Err(BUSY);
         }
-        let _lock = paths.lock()?;
+        let _lock = paths.lock(
+            self.provider == Provider::Codex
+                && (self.request.action == Action::Inspect || self.request.dry_run),
+        )?;
         stopped(self.stop, self.deadline)?;
         let scope = paths.scope(self.provider, self.request.action, self.deadline)?;
         // A read can start a helper even if it fails or the token later proves stale.

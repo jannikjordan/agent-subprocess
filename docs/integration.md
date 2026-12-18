@@ -377,15 +377,18 @@ preview. On Windows, Claude trust maintenance refuses apply before
 staging until its replacement failure behavior is qualified.
 [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
 
-On Windows, use a separate profile directory owned by your account with
-ACL inheritance disabled and access granted only to your account. Set
-`CODEX_HOME` or `CLAUDE_CONFIG_DIR` to its absolute path. Trust maintenance
-refuses profiles with grants to other identities, including the
-`CodexSandboxUsers` read and execute ACE. That ACE can let sandbox accounts
-read newly created replacement files if the provider uses an inherited
-DACL. Resolving the group SID can identify the account but cannot protect
-those files. Leave the existing sandbox ACLs in place and use a separate
-private profile. [Windows file security and access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights)
+On Windows, trust changes require a separate profile directory owned by
+your account with ACL inheritance disabled and access granted only to
+your account. Set `CODEX_HOME` or `CLAUDE_CONFIG_DIR` to its absolute path.
+Codex inspection and previews also accept the machine-local
+`CodexSandboxUsers` group when the directory grants exactly inheritable
+read and execute, the existing `config.toml` already grants the same
+rights, and both ACLs grant access only to the owner and that group.
+The sidecar lock stays owner-only. An owner-only store under an
+inheritable group grant fails this check. Codex does not expose a way to
+attest a staging file's DACL before writing config content to it, so
+the exception does not authorize applying a change. Leave the existing
+sandbox ACLs in place. [Windows file security and access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights)
 
 Pass an existing, canonical, absolute path to the exact folder the
 provider will trust. The operation refuses the home and filesystem roots,
@@ -432,9 +435,12 @@ stale entry needs native or manual cleanup.
 
 Read both states on the result, including `WorkspaceTrustError.result`.
 Keep profile admission closed while `helper_state` is `unconfirmed`.
-On macOS, Codex readback waits for observed helper descendants to exit,
-including processes that left the helper's group. If settlement cannot
-be confirmed by the deadline, the mutation state is unknown.
+On macOS, the core polls helper descendants during Codex trust operations.
+If the core observes a descendant leave the helper's process group or
+cannot confirm settlement, it skips readback and reports an unknown
+mutation state. A descendant can keep running after the operation ends,
+including one that reparented before the core observed it. Helpers
+launched by `launchd` are outside the process tree.
 After confirmed teardown, an `unknown` mutation permits a new
 inspection under a verified window. Use that result to decide whether
 to offer another preview. Avoid automatic mutation retries after

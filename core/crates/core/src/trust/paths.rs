@@ -46,6 +46,8 @@ pub(super) struct Paths {
     pub store: PathBuf,
     pub settings: PathBuf,
     parent: Identity,
+    #[cfg(windows)]
+    codex_readers: std::cell::Cell<bool>,
 }
 
 impl Paths {
@@ -119,6 +121,8 @@ impl Paths {
             profile,
             store,
             parent,
+            #[cfg(windows)]
+            codex_readers: std::cell::Cell::new(false),
         })
     }
 
@@ -131,26 +135,38 @@ impl Paths {
         Ok(file)
     }
 
-    pub(super) fn lock(&self) -> Result<LockedFile> {
+    pub(super) fn lock(&self, allow_codex_readers: bool) -> Result<LockedFile> {
+        #[cfg(not(windows))]
+        let _ = allow_codex_readers;
+        #[cfg(windows)]
+        self.codex_readers.set(false);
         let security = Namespace::new().map_err(|_| UNQUALIFIED)?;
-        security
-            .verify_directory(&self.profile, true)
-            .map_err(|_| {
-                #[cfg(unix)]
-                return Problem(
-                    UNQUALIFIED.0,
-                    UNQUALIFIED.1,
-                    "Use a provider profile directory owned by the current user with mode 0700. Set chmod 700 on the profile and remove any extended ACL.",
-                    None,
-                );
-                #[cfg(windows)]
-                return Problem(
+        if security.verify_directory(&self.profile, true).is_err() {
+            #[cfg(windows)]
+            if allow_codex_readers
+                && security
+                    .verify_codex_profile_readers(&self.profile, &self.store)
+                    .is_ok()
+            {
+                self.codex_readers.set(true);
+            }
+            #[cfg(windows)]
+            if !self.codex_readers.get() {
+                return Err(Problem(
                     UNQUALIFIED.0,
                     UNQUALIFIED.1,
                     "Use a separate profile directory owned by your Windows account with ACL inheritance disabled and access granted only to your account. Set CODEX_HOME or CLAUDE_CONFIG_DIR to its absolute path.",
                     None,
-                );
-            })?;
+                ));
+            }
+            #[cfg(unix)]
+            return Err(Problem(
+                UNQUALIFIED.0,
+                UNQUALIFIED.1,
+                "Use a provider profile directory owned by the current user with mode 0700. Set chmod 700 on the profile and remove any extended ACL.",
+                None,
+            ));
+        }
         let name = self
             .store
             .file_name()
@@ -206,6 +222,14 @@ impl Paths {
 
     pub(super) fn recheck_store(&self, current: &FileSnapshot, deadline: Instant) -> Result<()> {
         crate::process::check_deadline(deadline).map_err(|_| DRIFT)?;
+        #[cfg(windows)]
+        if self.codex_readers.get() {
+            Namespace::new()
+                .and_then(|security| {
+                    security.verify_codex_profile_readers(&self.profile, &self.store)
+                })
+                .map_err(|_| DRIFT)?;
+        }
         if canonical_directory(&self.profile).map_err(|_| DRIFT)? != self.parent
             || &FileSnapshot::read(&self.store)? != current
         {
