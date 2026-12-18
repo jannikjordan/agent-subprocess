@@ -306,7 +306,9 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
         return Inbound::Invalid;
     };
     let scoped = frame.get("permissions").and_then(Value::as_str) == Some("user_cli")
-        || frame.contains_key("native_tools")
+        || frame
+            .get("native_tools")
+            .is_some_and(|tools| !tools.as_array().is_some_and(Vec::is_empty))
         || frame.contains_key("artifact_dir")
         || frame.contains_key("approval_policy")
         || frame.contains_key("approval_timeout_seconds")

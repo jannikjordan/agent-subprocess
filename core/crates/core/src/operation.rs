@@ -3816,7 +3816,7 @@ mod report_tests {
     }
 
     #[tokio::test]
-    async fn claude_reports_refuse_forbidden_blocks_in_a_streamed_message_start() {
+    async fn claude_legacy_reports_ignore_blocks_in_a_streamed_message_start() {
         let bytes = WIRE_REPORTS
             .scope(
                 report_spec(SPEC),
@@ -3831,9 +3831,8 @@ mod report_tests {
             )
             .await;
         let result = terminal(&bytes);
-        assert_eq!(result["status"], "failed");
-        assert_eq!(result["error"]["code"], "permission_denied");
-        assert!(result["text"].is_null());
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_eq!(result["text"], "Queued success.");
     }
 
     #[test]

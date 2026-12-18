@@ -5,7 +5,10 @@
     "provider": "claude",
     "prompt": {
       "text": "Synthetic task input."
-    }
+    },
+    "native_tools": [
+      "web_search"
+    ]
   },
   "fake": {
     "claude": {
@@ -57,7 +60,9 @@
               "type": "system",
               "subtype": "init",
               "session_id": "fixture",
-              "tools": [],
+              "tools": [
+                "WebSearch"
+              ],
               "mcp_servers": [],
               "permissionMode": "dontAsk"
             }
@@ -89,18 +94,23 @@
       }
     }
   },
-  "description": "The empty-list route fails closed on an unfamiliar aggregate block and settles the tree.",
+  "description": "A native Claude search run rejects an unfamiliar aggregate block and settles the tree.",
   "expect": {
     "result": {
       "status": "failed",
       "text": null,
       "error": {
-        "code": "permission_denied"
+        "code": "permission_denied",
+        "tool": "unrecognized_block",
+        "reason": "unexpected_tool"
       }
     },
     "released_locks": [
       "leader.lock",
       "grandchild.lock"
     ]
-  }
+  },
+  "requires": [
+    "native_tools"
+  ]
 }

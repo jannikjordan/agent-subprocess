@@ -861,12 +861,7 @@ const USAGE_SHAPE: Shape = Shape::Object(&[
     ("reasoning_output_tokens", Shape::Count),
 ]);
 
-const CODEX_ITEM: Shape = Shape::Object(&[
-    ("type", Shape::Leaf),
-    ("text", Shape::Leaf),
-    ("tool", Shape::Leaf),
-    ("action", Shape::Object(&[("type", Shape::Leaf)])),
-]);
+const CODEX_ITEM: Shape = Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]);
 const CODEX_EVENT: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
     ("thread_id", Shape::Leaf),
@@ -896,11 +891,9 @@ const IDENTIFIED_CODEX_EVENT: Shape = Shape::Extended(
 );
 
 const CLAUDE_BLOCK: Shape = Shape::Object(&[("type", Shape::Leaf), ("name", Shape::Leaf)]);
-const CLAUDE_MESSAGE: Shape = Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]);
 const CLAUDE_PARTIAL: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
     ("content_block", CLAUDE_BLOCK),
-    ("message", CLAUDE_MESSAGE),
     (
         "delta",
         Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]),
@@ -913,9 +906,6 @@ const CLAUDE_EVENT: Shape = Shape::Object(&[
     ("session_id", Shape::Leaf),
     ("model", Shape::Leaf),
     ("tools", Shape::Array(&Shape::Leaf)),
-    ("permissionMode", Shape::Leaf),
-    ("tool_name", Shape::Leaf),
-    ("task_type", Shape::Leaf),
     ("mcp_servers", Shape::Array(&Shape::Leaf)),
     ("parent_tool_use_id", Shape::Leaf),
     ("result", Shape::Leaf),
@@ -923,7 +913,10 @@ const CLAUDE_EVENT: Shape = Shape::Object(&[
     ("errors", Shape::Array(&Shape::Leaf)),
     ("usage", USAGE_SHAPE),
     ("event", CLAUDE_PARTIAL),
-    ("message", CLAUDE_MESSAGE),
+    (
+        "message",
+        Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]),
+    ),
 ]);
 
 const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
@@ -947,13 +940,7 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
                 &CLAUDE_PARTIAL,
                 &[
                     ("index", Shape::Leaf),
-                    (
-                        "message",
-                        Shape::Object(&[
-                            ("id", Shape::Identity),
-                            ("content", Shape::Array(&CLAUDE_BLOCK)),
-                        ]),
-                    ),
+                    ("message", Shape::Object(&[("id", Shape::Identity)])),
                     ("content_block", REPORT_CLAUDE_BLOCK),
                 ],
             ),
@@ -964,6 +951,39 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
                 ("id", Shape::Identity),
                 ("content", Shape::Array(&REPORT_CLAUDE_BLOCK)),
             ]),
+        ),
+    ],
+);
+
+const NATIVE_CODEX_EVENT: Shape = Shape::Extended(
+    &CODEX_EVENT,
+    &[(
+        "item",
+        Shape::Extended(
+            &CODEX_ITEM,
+            &[
+                ("tool", Shape::Leaf),
+                ("action", Shape::Object(&[("type", Shape::Leaf)])),
+            ],
+        ),
+    )],
+);
+
+const NATIVE_CLAUDE_EVENT: Shape = Shape::Extended(
+    &CLAUDE_EVENT,
+    &[
+        ("permissionMode", Shape::Leaf),
+        ("tool_name", Shape::Leaf),
+        ("task_type", Shape::Leaf),
+        (
+            "event",
+            Shape::Extended(
+                &CLAUDE_PARTIAL,
+                &[(
+                    "message",
+                    Shape::Object(&[("content", Shape::Array(&CLAUDE_BLOCK))]),
+                )],
+            ),
         ),
     ],
 );
@@ -2222,17 +2242,15 @@ impl Decoder {
         name: Option<&str>,
         reason: &'static str,
     ) -> Failure {
-        let tool = tool_label(name);
-        let failure = Failure::new("permission_denied", format!("{message} Tool: {tool}."));
-        if self.native_web_search {
-            failure.with_native_tool(
-                tool,
-                reason,
-                "Review the CLI's effective tools and permissions before retrying.",
-            )
-        } else {
-            failure
+        if !self.native_web_search {
+            return Failure::new("permission_denied", message);
         }
+        let tool = tool_label(name);
+        Failure::new("permission_denied", format!("{message} Tool: {tool}.")).with_native_tool(
+            tool,
+            reason,
+            "Review the CLI's effective tools and permissions before retrying.",
+        )
     }
 
     fn allows_claude_tool(&self, name: &str) -> bool {
@@ -2280,6 +2298,11 @@ impl Decoder {
             }
         } else {
             shape
+        };
+        let shape = match (self.native_web_search, self.provider) {
+            (true, Provider::Codex) => &NATIVE_CODEX_EVENT,
+            (true, Provider::Claude) => &NATIVE_CLAUDE_EVENT,
+            (false, _) => shape,
         };
         let Some(Value::Object(event)) = parse_projection(
             text,
@@ -2442,7 +2465,10 @@ impl Decoder {
         let item_type = item
             .and_then(|item| item.get("type"))
             .and_then(Value::as_str);
-        let activity = if matches!(kind, "item.started" | "item.updated" | "item.completed") {
+        let check_item = matches!(kind, "item.started" | "item.completed")
+            || (kind == "item.updated"
+                && (self.native_web_search || self.codex_authority.is_some()));
+        let activity = if check_item {
             let tool = item
                 .and_then(|item| item.get("tool"))
                 .and_then(Value::as_str);
@@ -2594,6 +2620,13 @@ impl Decoder {
             Some("web_search") if self.native_web_search => Ok(Some("web_search")),
             Some("todo_list") => Ok(Some("plan")),
             Some("agent_message" | "reasoning" | "error") => Ok(None),
+            Some("command_execution" | "file_change" | "mcp_tool_call" | "web_search") => Err(self
+                .restricted_tool_failure(
+                    "Codex used a tool outside the requested profile.",
+                    tool.or(item_type),
+                    "unexpected_tool",
+                )),
+            _ if !self.native_web_search => Ok(None),
             _ => Err(self.restricted_tool_failure(
                 "Codex used a tool or item outside the requested profile.",
                 tool.or(item_type),
@@ -2619,11 +2652,9 @@ impl Decoder {
                 "capability_mismatch",
             ));
         }
-        if kind == "tool_progress" {
+        if self.native_web_search && kind == "tool_progress" {
             let name = event.get("tool_name").and_then(Value::as_str);
-            if !name.is_some_and(|name| {
-                self.allows_claude_tool(name) || (self.native_web_search && name == "web_search")
-            }) {
+            if !name.is_some_and(|name| self.allows_claude_tool(name) || name == "web_search") {
                 return Err(self.restricted_tool_failure(
                     "Claude reported progress for an unrequested tool.",
                     name,
@@ -2631,7 +2662,9 @@ impl Decoder {
                 ));
             }
         }
-        if kind == "system" && event.get("subtype").and_then(Value::as_str) == Some("task_started")
+        if self.native_web_search
+            && kind == "system"
+            && event.get("subtype").and_then(Value::as_str) == Some("task_started")
         {
             return Err(self.restricted_tool_failure(
                 "Claude started an unrequested background task.",
@@ -2641,6 +2674,14 @@ impl Decoder {
         }
         if kind == "result" {
             return self.claude_result(event);
+        }
+        // A plain legacy run only checks tool records after the registry arrives.
+        if !(self.native_web_search
+            || self.claude_initialized
+            || self.output_schema
+            || self.reports.is_some())
+        {
+            return Ok(None);
         }
         let primary =
             self.claude_initialized && event.get("parent_tool_use_id").is_none_or(Value::is_null);
@@ -2653,7 +2694,7 @@ impl Decoder {
                 };
             };
             let stream_type = stream.get("type").and_then(Value::as_str);
-            if stream_type == Some("message_start") {
+            if self.native_web_search && stream_type == Some("message_start") {
                 self.check_claude_message(stream.get("message"), false)?;
             }
             if stream_type == Some("content_block_start") {
@@ -2692,7 +2733,9 @@ impl Decoder {
                 return Ok(Some((EventKind::Activity, "tool_started".to_owned())));
             }
         } else if kind == "user" {
-            self.check_claude_message(event.get("message"), true)?;
+            if self.native_web_search {
+                self.check_claude_message(event.get("message"), true)?;
+            }
             if primary
                 && event
                     .get("message")
@@ -2918,6 +2961,9 @@ impl Decoder {
         let block_type = block
             .and_then(|block| block.get("type"))
             .and_then(Value::as_str);
+        if !self.native_web_search && !matches!(block_type, Some("tool_use" | "server_tool_use")) {
+            return Ok(false);
+        }
         let name = block
             .and_then(|block| block.get("name"))
             .and_then(Value::as_str);
@@ -2933,9 +2979,9 @@ impl Decoder {
             _ => false,
         };
         if !allowed
-            || (!self.claude_initialized
-                && name != Some(CLAUDE_WEB_SEARCH)
-                && name != Some("web_search"))
+            || !(self.claude_initialized
+                || (self.native_web_search
+                    && matches!(name, Some(CLAUDE_WEB_SEARCH | "web_search"))))
         {
             return Err(self.restricted_tool_failure(
                 "Claude used a tool outside the requested profile.",

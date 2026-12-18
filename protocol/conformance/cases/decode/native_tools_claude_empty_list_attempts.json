@@ -1,0 +1,119 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An empty Claude selection preserves dev's ignored tool attempts before init in both forms.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Synthetic task input."
+    },
+    "native_tools": []
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.351 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "pro"
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "options": {
+            "--tools": ""
+          },
+          "absent": [
+            "--allowedTools"
+          ]
+        },
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Synthetic task input."
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_start",
+                "content_block": {
+                  "type": "tool_use",
+                  "name": "Bash"
+                }
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "assistant",
+              "message": {
+                "content": [
+                  {
+                    "type": "tool_use",
+                    "name": "Bash"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "tool_progress",
+              "tool_name": "Bash"
+            }
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": []
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event"
+            }
+          },
+          {
+            "emit": {
+              "type": "assistant",
+              "message": {
+                "content": [
+                  {
+                    "type": "unrecognized_block"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "result": "Ready."
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "text": "Ready.",
+      "error": null
+    }
+  }
+}
