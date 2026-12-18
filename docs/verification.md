@@ -779,15 +779,14 @@ revoke with an empty config and with user settings for notifications,
 approval policy, and service tier. It checks that revoke removes the
 trust-only table and restores the original config.
 
-Windows live checks used a separate profile with an owner-only DACL.
-The signed-in profiles were refused at the directory ACL check. The SDK
+Earlier Windows live checks used a separate profile with an owner-only
+DACL after the directory ACL check refused the signed-in profiles. The SDK
 fixture sends `remoteControl/status/changed` on both sides of the
 initialize reply and from a fresh readback helper. The notification is
 accepted in those cases. Its role in the earlier Windows flakes remains
 unconfirmed.
 
-Activation requires live rows on controlled disposable profiles. For
-each provider and OS, prove writer admission and namespace exclusion
+For new activation rows, verify writer admission and namespace exclusion
 at the commit boundary, including during cancellation. Check that the
 user layer has only the intended change, the parent and sibling retain
 their decisions, and future linked checkouts behave as reported. Codex
@@ -796,6 +795,31 @@ that succeeds after grant and refuses after revoke. Claude requires
 explicit Haiku and a trust-sensitive project permission rule with
 observable deny, allow and deny outcomes. Repeat with each mutation
 omitted as a negative control.
+
+### Live signed-in checks (2026-12-18)
+
+The public Python SDK ran against revision `3ac90b9` with the tested
+provider and OS pairs enabled in scratch builds. Tests used real signed-in
+profiles, disposable workspaces and a maintenance window for each trust
+operation. The tests left profile permissions unchanged and selected
+Haiku for Claude Code. The CLI versions below record the builds tested.
+
+| OS | Provider and tested CLI | Inspect, grant and revoke | Run and linked checkout evidence |
+| --- | --- | --- | --- |
+| Linux | Codex 0.179.0 | 10 successful inspections and 3 verified grant/revoke cycles | Configured runs refused before grant and after revoke and succeeded after grant. A linked checkout inherited trust and lost it after revocation. |
+| Linux | Claude Code 2.1.352 | 10 successful inspections and 3 verified grant/revoke cycles | Configured runs requested approval without producing the sentinel before grant and after revoke. After grant, the project permission rule allowed the sentinel without an approval card. A linked checkout inherited trust and lost it after revocation. |
+| macOS | Codex 0.179.0 | 10 successful inspections and 3 verified grant/revoke cycles | Configured runs refused before grant and after revoke and succeeded after grant. A linked checkout inherited trust and lost it after revocation. |
+| macOS | Claude Code 2.1.352 | 10 successful inspections and 3 verified grant/revoke cycles | The native CLI reported that it ignored the project permission rule before grant and after revoke. The message cleared after grant, including in the linked checkout, and returned there after revoke. The SDK configured run refused this profile because it used an unverified federation configuration source. |
+| Windows | Codex 0.178.0 | 10 successful inspections and 3 verified grant/revoke cycles with each of the elevated and filtered tokens | On both tokens, configured runs refused before grant and after revoke and succeeded after grant. A linked checkout inherited trust and lost it after revocation. |
+| Windows | Claude Code 2.1.352 | 10 successful inspections with each token in a scratch build that also enabled preview. Apply refused grant and revoke before staging. | Grant/revoke cycles and linked checkout inheritance could not be exercised. The core excludes this pair from activation. |
+
+Parent and sibling trust decisions stayed unchanged. Codex `config.toml`
+was byte-identical to its pre-grant contents after revoke on all three
+operating systems. Claude's trust-managed entries returned to their prior
+state on Linux and macOS. Claude Code itself wrote other `.claude.json`
+data during the runs, so the whole file matched byte for byte only after
+restoring the backup. On Windows, Claude's config files stayed byte-identical
+through inspection, preview and refused apply.
 
 ## Claude host authentication
 
