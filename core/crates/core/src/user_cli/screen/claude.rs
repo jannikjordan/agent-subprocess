@@ -1,7 +1,6 @@
 //! Claude ordinary sources. Managed policy is deliberately never opened.
 
 use super::*;
-use crate::platform::Platform;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -390,28 +389,10 @@ pub(crate) fn effort_caps(
     Ok(())
 }
 
-/// Discover federation selectors for the OS, using the account known folder on Windows.
-pub(crate) fn federation_root(
-    platform: Platform,
-    home: &Path,
-    roaming: Option<&Path>,
-) -> Result<PathBuf> {
-    if platform == Platform::Win32 {
-        roaming
-            .filter(|p| p.is_absolute())
-            .map(|p| p.join("Anthropic"))
-            .ok_or_else(|| refusal(Provider::Claude, Refusal::Discovery))
-    } else {
-        Ok(home.join(".config/anthropic"))
-    }
-}
-
 /// Bind Claude sources in discovery order. Inputs come from resolved account roots.
 pub(crate) fn discover(
     cwd: &Path,
     home: &Path,
-    roaming: Option<&Path>,
-    platform: Platform,
     environment: Environment,
     model: Option<&str>,
     effort: Option<&str>,
@@ -419,25 +400,6 @@ pub(crate) fn discover(
 ) -> Result<Screen> {
     let mut screen = Screen::new(Provider::Claude, environment.clone(), deadline);
     screen.directory(home)?;
-    let federation = federation_root(platform, home, roaming)?;
-    // Presence suffices: federation selectors can contain credentials and are never read.
-    for path in [
-        federation.join("active_config"),
-        federation.join("configs/default.json"),
-    ] {
-        screen.parents(&path)?;
-        screen.witness(&path, false)?;
-        if screen
-            .witnesses
-            .iter()
-            .find(|w| w.path == path)
-            .unwrap()
-            .handle
-            .is_some()
-        {
-            return Err(screen.error(Refusal::Federation));
-        }
-    }
     let (root, main) = screen.roots(cwd)?;
     let user = environment
         .get(OsStr::new("CLAUDE_CONFIG_DIR"))

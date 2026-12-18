@@ -5,6 +5,7 @@ use crate::protocol::{RunEvent, RunFrame, RunResult};
 use crate::providers::EventKind;
 use crate::user_cli::screen::{self, Screen};
 use std::cell::RefCell;
+#[cfg(test)]
 use std::path::PathBuf;
 
 // A 120-second fixture deadline leaves headroom over the observed 71-second
@@ -413,33 +414,37 @@ pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Resul
         .map_err(crate::failure::Error::into_failure)
 }
 
+fn configured_run_environment(
+    source: &crate::platform::Environment,
+    provider: Provider,
+) -> Result<crate::platform::Environment> {
+    let mut environment = crate::auth::configured_environment(source)?;
+    if provider == Provider::Claude {
+        for name in ["ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE"] {
+            if let Some(value) = source.get(std::ffi::OsStr::new(name)) {
+                environment.insert(name.into(), value.clone());
+            }
+        }
+    }
+    Ok(environment)
+}
+
 /// The single screening seam for configured runs, before any provider help, version,
 /// account or inference child. Fixtures isolate the Codex system root under home.
 fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::platform::Environment)> {
-    let environment = crate::auth::configured_environment(&crate::platform::environment())?;
+    let environment =
+        configured_run_environment(&crate::platform::environment(), request.provider)?;
     let home = crate::platform::home_directory().ok_or_else(invalid)?;
-    let roaming = environment
-        .get(std::ffi::OsStr::new("APPDATA"))
-        .map(PathBuf::from);
     let system = screen::codex::system_root(crate::operation::check_platform()?)?;
     #[cfg(test)]
-    let (environment, home, roaming, system) = FIXTURE
-        .try_with(|f| {
-            (
-                f.environment.clone(),
-                f.home.clone(),
-                Some(f.home.join("roaming")),
-                f.home.join("system"),
-            )
-        })
-        .unwrap_or((environment, home, roaming, system));
+    let (environment, home, system) = FIXTURE
+        .try_with(|f| (f.environment.clone(), f.home.clone(), f.home.join("system")))
+        .unwrap_or((environment, home, system));
     {
         let selected = match request.provider {
             Provider::Claude => screen::claude::discover(
                 Path::new(&request.cwd),
                 &home,
-                roaming.as_deref(),
-                crate::operation::check_platform()?,
                 environment.clone(),
                 request.selection.model.as_deref(),
                 request.selection.effort.as_deref(),

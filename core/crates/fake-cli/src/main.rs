@@ -644,6 +644,42 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
         {
             return Err(format!("stdin does not start with {prefix:?}"));
         }
+    } else if step.contains_key("expect_anthropic_profiles") {
+        let root = std::env::var_os("ANTHROPIC_CONFIG_DIR").map(PathBuf::from);
+        if std::env::args_os().any(|arg| arg == "--restricted") {
+            let root = root.ok_or("missing Anthropic profile directory override")?;
+            if !root.is_absolute()
+                || fs::read_dir(root)
+                    .map_err(|error| error.to_string())?
+                    .next()
+                    .is_some()
+            {
+                return Err(
+                    "isolated Anthropic profile directory must be absolute and empty".into(),
+                );
+            }
+        } else {
+            let root = root
+                .or_else(|| {
+                    if cfg!(windows) {
+                        std::env::var_os("APPDATA")
+                            .map(|base| PathBuf::from(base).join("Anthropic"))
+                    } else {
+                        std::env::var_os("XDG_CONFIG_HOME")
+                            .map(PathBuf::from)
+                            .or_else(|| {
+                                std::env::var_os("HOME")
+                                    .map(|home| PathBuf::from(home).join(".config"))
+                            })
+                            .map(|base| base.join("anthropic"))
+                    }
+                })
+                .ok_or("missing default Anthropic profile directory")?;
+            if !root.join("active_config").is_file() || !root.join("configs/default.json").is_file()
+            {
+                return Err("expected synthetic Anthropic selectors".into());
+            }
+        }
     } else if step.contains_key("ignore_sigterm") {
         ignore_sigterm();
     } else if step.contains_key("close_stdio") {

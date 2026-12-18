@@ -19,6 +19,8 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
+pub(crate) mod profile_directory;
+
 const FILE_NAME: &str = "schema.json";
 
 const OVERLAY_STORAGE_MESSAGE: &str = "The core could not prepare a private schema file: an OverlayFS temporary base was refused because stable file identity is not verified. For Codex structured output, mount a tmpfs for TMPDIR or set TMPDIR to a native ext4, btrfs or xfs volume outside the workspace.";
