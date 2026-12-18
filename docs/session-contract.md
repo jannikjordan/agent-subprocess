@@ -649,6 +649,48 @@ directions with a workspace already trusted in the terminal UI.
   any child whose process creation or pipe attachment outlasts the watchdog,
   even if the loop has stopped.
 
+## Host authentication
+
+`await client.auth_status("codex")` reads a snapshot. `await client.sign_out("codex")`
+explicitly signs out the selected CLI account and succeeds only when a fresh
+snapshot verifies `signed_out`. Both accept `deadline_seconds`. These
+calls act on the worker's installed CLI and its credential store.
+
+```python
+from agent_subprocess import AuthDeviceChallenge, Client
+
+async def sign_in(client: Client, show_device_challenge):
+    async with client.start_sign_in(
+        "codex", method="device", deadline_seconds=300,
+    ) as sign_in:
+        async for event in sign_in.events():
+            if isinstance(event, AuthDeviceChallenge):
+                show_device_challenge(event.url, event.code)
+        return await sign_in.wait()
+```
+
+Show the challenge to the user who requested the login. Treat both values as
+transient and keep them out of host logs, transcripts and serialized
+application state. The event stream ends with one `AuthFinished`. You can
+call `wait()` without consuming the stream, and `cancel()` explicitly
+ends a pending attempt. Leaving the context cancels and cleans up an
+unfinished attempt.
+
+`AuthResult` includes the operation's `outcome`, a `status`, an optional
+`plan` and an optional structured `error`. Status is `signed_out`,
+`signed_in_eligible`, `signed_in_ineligible` or `unknown`. A successful
+sign-in requires an eligible account. On cancellation, `cancellation` can
+report `accepted`, `missing_attempt` or `missing_acknowledgment`. The
+snapshot can show an account that finished signing in during cleanup.
+The terminal outcome still reflects the cancellation or timeout.
+
+Use `list_providers(operation="auth")` and
+`entry.feature_status(operation="auth")` for the worker's candidate checks.
+Codex has status, browser, device, terminal and sign-out entries. Device
+sign-in and sign-out are marked `not live-verified` pending isolated live
+checks. Browser and terminal sign-in are unavailable. Claude returns no
+auth entries in this bundle.
+
 ## Provider inventory
 
 Use `await client.list_providers(include_usage=False, deadline_seconds=15)` to

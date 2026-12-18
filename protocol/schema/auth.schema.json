@@ -1,0 +1,260 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/auth.schema.json",
+  "title": "auth",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "type",
+    "auth_id",
+    "provider",
+    "action",
+    "deadline_seconds"
+  ],
+  "properties": {
+    "type": {
+      "const": "auth"
+    },
+    "auth_id": {
+      "$ref": "common.schema.json#/$defs/wire_id"
+    },
+    "provider": {
+      "$ref": "common.schema.json#/$defs/provider"
+    },
+    "action": {
+      "$ref": "auth.schema.json#/$defs/action"
+    },
+    "method": {
+      "$ref": "auth.schema.json#/$defs/method"
+    },
+    "deadline_seconds": {
+      "$ref": "common.schema.json#/$defs/deadline_seconds"
+    },
+    "executable": {
+      "$ref": "common.schema.json#/$defs/executable"
+    }
+  },
+  "if": {
+    "properties": {
+      "action": {
+        "const": "sign_in"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "method"
+    ]
+  },
+  "else": {
+    "not": {
+      "required": [
+        "method"
+      ]
+    }
+  },
+  "$defs": {
+    "action": {
+      "enum": [
+        "status",
+        "sign_in",
+        "sign_out"
+      ]
+    },
+    "method": {
+      "enum": [
+        "browser",
+        "device",
+        "terminal"
+      ]
+    },
+    "state": {
+      "enum": [
+        "signed_out",
+        "signed_in_eligible",
+        "signed_in_ineligible",
+        "unknown"
+      ]
+    },
+    "outcome": {
+      "enum": [
+        "succeeded",
+        "failed",
+        "cancelled",
+        "timed_out"
+      ]
+    },
+    "cancellation": {
+      "enum": [
+        "accepted",
+        "missing_attempt",
+        "missing_acknowledgment"
+      ]
+    },
+    "plan": {
+      "enum": [
+        "free",
+        "go",
+        "plus",
+        "pro",
+        "prolite",
+        "promax",
+        "team",
+        "self_serve_business_prolite",
+        "self_serve_business_usage_based",
+        "business",
+        "ent26",
+        "hc_consumption",
+        "law",
+        "finserv",
+        "enterprise_cbp_automation",
+        "enterprise_cbp_usage_based",
+        "enterprise",
+        "edu",
+        "edu_plus",
+        "edu_pro",
+        "sci",
+        "sci_plus",
+        "unknown"
+      ]
+    },
+    "error_code": {
+      "enum": [
+        "auth_busy",
+        "auth_device_disabled",
+        "auth_flow_failed",
+        "auth_port_conflict",
+        "auth_superseded",
+        "cancelled",
+        "cli_missing",
+        "core_error",
+        "invalid_request",
+        "permission_denied",
+        "protocol_error",
+        "provider_error",
+        "timeout",
+        "unsupported_setting"
+      ]
+    },
+    "feature": {
+      "enum": [
+        "auth_status",
+        "browser_sign_in",
+        "device_sign_in",
+        "terminal_sign_in",
+        "sign_out"
+      ]
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "auth_status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "browser_sign_in": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "device_sign_in": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "terminal_sign_in": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sign_out": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "auth_id",
+        "provider",
+        "action",
+        "outcome",
+        "status",
+        "plan",
+        "cancellation",
+        "error"
+      ],
+      "properties": {
+        "auth_id": {
+          "$ref": "common.schema.json#/$defs/wire_id"
+        },
+        "provider": {
+          "$ref": "common.schema.json#/$defs/provider"
+        },
+        "action": {
+          "$ref": "auth.schema.json#/$defs/action"
+        },
+        "outcome": {
+          "$ref": "auth.schema.json#/$defs/outcome"
+        },
+        "status": {
+          "$ref": "auth.schema.json#/$defs/state"
+        },
+        "plan": {
+          "anyOf": [
+            {
+              "$ref": "auth.schema.json#/$defs/plan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cancellation": {
+          "anyOf": [
+            {
+              "$ref": "auth.schema.json#/$defs/cancellation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "code",
+                "message"
+              ],
+              "properties": {
+                "code": {
+                  "$ref": "auth.schema.json#/$defs/error_code"
+                },
+                "message": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

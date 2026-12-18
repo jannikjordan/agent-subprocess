@@ -33,6 +33,7 @@ pub mod hooks;
 #[cfg(not(debug_assertions))]
 #[path = "hooks/disabled.rs"]
 mod hooks;
+mod host_auth;
 mod operation;
 pub mod platform;
 mod process;
@@ -177,6 +178,7 @@ async fn dispatch(
             process::settle_orphans().await;
             writer.finish_run(outcome.finish(&stop));
         }
+        Inbound::Auth(id, request) => host_auth::run(id, request, writer, &stop, start).await,
         Inbound::Inventory(request) => {
             let entries = operation::inventory(request, &stop, start).await;
             process::settle_orphans().await;

@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/auth-event.schema.json",
+  "title": "auth-event",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "type",
+    "auth_id",
+    "provider",
+    "action",
+    "sequence",
+    "kind",
+    "data"
+  ],
+  "properties": {
+    "type": {
+      "const": "auth_event"
+    },
+    "auth_id": {
+      "$ref": "common.schema.json#/$defs/wire_id"
+    },
+    "provider": {
+      "$ref": "common.schema.json#/$defs/provider"
+    },
+    "action": {
+      "$ref": "auth.schema.json#/$defs/action"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2
+    },
+    "kind": {
+      "enum": [
+        "started",
+        "browser_challenge",
+        "device_challenge",
+        "terminal_started"
+      ]
+    },
+    "data": {
+      "type": "object"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "kind": {
+          "const": "started"
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [],
+          "properties": {}
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "browser_challenge"
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "url"
+          ],
+          "properties": {
+            "url": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "device_challenge"
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "url",
+            "code"
+          ],
+          "properties": {
+            "url": {
+              "const": "https://auth.openai.com/codex/device"
+            },
+            "code": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9-]{4,32}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "terminal_started"
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [],
+          "properties": {}
+        }
+      }
+    }
+  ]
+}

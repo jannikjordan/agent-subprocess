@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- The Python SDK and core expose Codex device-code sign-in, account status
+  and sign-out. Read discovery with `list_providers(operation="auth")`.
+  Device sign-in and sign-out remain marked `not live-verified` in discovery.
+  The SDK surfaces the short-lived challenge only on the sign-in event stream.
+  [Host authentication](docs/session-contract.md#host-authentication)
+
 ## 0.8.0
 
 Released 2026-12-17.

@@ -242,6 +242,53 @@ impl Store {
     }
 }
 
+/// Cover the file identity and every possible OS credential backend for Codex.
+pub(crate) async fn auth_mutation(
+    store: &Store,
+    stop: &Stop,
+    deadline: Instant,
+) -> crate::failure::Result<Vec<File>> {
+    let store = store.clone();
+    let task = process::bounded_fs(
+        "auth-claim",
+        deadline,
+        "The auth lock lookup did not finish.",
+        move || {
+            store.verify()?;
+            let binding = store.binding.get().ok_or_else(store_error)?;
+            let keys = [
+                claim_key(store.provider, &binding.identity, "host-auth"),
+                format!(
+                    "{}.lock",
+                    sha256::hex(format!("host-auth:{}:native", store.provider.name()).into_bytes())
+                ),
+            ];
+            keys.iter()
+                .map(|key| {
+                    let file = open_claim(key).map_err(|_| {
+                        Failure::new(
+                            "unsupported_setting",
+                            "The credential-store lock namespace is unavailable.",
+                        )
+                    })?;
+                    file.try_lock().map_err(|error| match error {
+                        TryLockError::WouldBlock => Failure::new(
+                            "auth_busy",
+                            "Another operation is changing this provider's credentials.",
+                        ),
+                        TryLockError::Error(_) => Failure::new(
+                            "unsupported_setting",
+                            "The credential store cannot be locked.",
+                        ),
+                    })?;
+                    Ok(file)
+                })
+                .collect()
+        },
+    );
+    process::before_stop(task, stop, deadline).await?
+}
+
 fn check_claim(stop: &Stop, abandoned: bool, deadline: Instant) -> Result<(), Failure> {
     if abandoned || stop.is_set() {
         return Err(Failure::cancelled());

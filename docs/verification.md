@@ -459,6 +459,26 @@ loader.exec_module(live_run)
 - Compare paths in resolved form (on macOS the temp root resolves under
   `/private`).
 
+## Host authentication qualification
+
+S1 verified the installed Codex 0.178.0 App Server schema against the tagged
+source. The schema covers the stable handshake, `account/login/start`
+for both ChatGPT variants, the matching completion notification,
+`account/read` without refresh, `account/login/cancel` with `canceled` and
+`notFound`, and `account/logout` without parameters and with an empty
+result. Tagged source establishes the approved HTTPS issuer and paths and the
+browser callback ports. The browser route stays unavailable because the
+provider can cancel another login on the same host when the port is occupied.
+[App Server reference](https://learn.chatgpt.com/docs/app-server)
+[Tagged account types](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
+[Tagged callback implementation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/server.rs)
+
+Fake App Server checks run without touching a provider account. Live device
+sign-in, cancellation, status and sign-out need a disposable account and a
+proven isolated credential backend or OS identity. Sign-out qualification
+also needs a second lab session to check whether the operation revokes
+other sessions. Live rows and Linux and Windows results are pending.
+
 ## Consuming project checks
 
 - Start with a fixture request through the application's normal entry

@@ -22,6 +22,7 @@ pub const PROTOCOL: u32 = 1;
 /// The opt-in request features this core implements on the wire, sent in
 /// `hello`. An SDK sends an opt-in field only when its feature is listed.
 pub const FEATURES: &[&str] = &[
+    "auth",
     "run_user_cli",
     "session",
     "interactive",
@@ -86,6 +87,10 @@ pub struct InventoryFrame {
 pub enum Inbound {
     Run(RunFrame),
     Inventory(InventoryFrame),
+    Auth(
+        crate::host_auth::Identity,
+        Option<crate::host_auth::Request>,
+    ),
     OpenSession(RunIdentity, Option<Map<String, Value>>),
     /// An empty map carries a rejected frame with a usable command ID.
     Command(String, Map<String, Value>),
@@ -156,7 +161,7 @@ fn persistent(frame: &Map<String, Value>) -> Result<bool, ()> {
     }
 }
 
-fn deadline(frame: &Map<String, Value>) -> Result<f64, ()> {
+pub(crate) fn deadline(frame: &Map<String, Value>) -> Result<f64, ()> {
     match frame.get("deadline_seconds").and_then(Value::as_f64) {
         Some(seconds) if seconds > 0.0 && seconds.is_finite() => Ok(seconds),
         _ => Err(()),
@@ -397,7 +402,9 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
         };
         let operation = match frame.get("operation") {
             None => None,
-            Some(Value::String(value)) if matches!(value.as_str(), "run" | "interactive") => {
+            Some(Value::String(value))
+                if matches!(value.as_str(), "run" | "interactive" | "auth") =>
+            {
                 Some(value.clone())
             }
             _ => return Err(()),
@@ -580,6 +587,12 @@ fn members(text: &str, fields: &'static [Field]) -> Option<Map<String, Value>> {
     .read(text)
 }
 
+const AUTH_IDENTITY: &[Field] = &[
+    plain("type"),
+    plain("auth_id"),
+    plain("provider"),
+    plain("action"),
+];
 const HEADER: &[Field] = &[plain("type"), plain("run_id"), plain("provider")];
 const SESSION_IDENTITY: &[Field] = &[plain("session_ref"), plain("provider")];
 const WINDOW: &[Field] = &[plain("frames"), plain("bytes")];
@@ -775,6 +788,26 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
         return Inbound::Invalid;
     };
     match (header.get("type").and_then(Value::as_str), first) {
+        (Some("auth"), true) => {
+            let mut repeated = false;
+            let header = Members {
+                fields: AUTH_IDENTITY,
+                repeated: Some(&mut repeated),
+                presence_only: false,
+            }
+            .read(text);
+            if repeated {
+                return Inbound::Invalid;
+            }
+            header
+                .and_then(crate::host_auth::Identity::parse)
+                .map_or(Inbound::Invalid, |id| {
+                    let request =
+                        crate::providers::parse_object(text, &crate::providers::Shape::Unique)
+                            .and_then(|frame| crate::host_auth::Request::parse(&id, frame));
+                    Inbound::Auth(id, request)
+                })
+        }
         (Some("run"), true) => parse_run_frame(text, header),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
@@ -852,10 +885,29 @@ pub(crate) fn read_frames(
     let mut first = true;
     let mut session = false;
     let mut configured = false;
+    let mut auth = false;
     let mut overflow = false;
     loop {
         let mut frame = match read_line(input) {
             Ok(Some(line)) if session => parse_operation_frame(&line, false, true),
+            Ok(Some(line)) if auth => {
+                if std::str::from_utf8(&line)
+                    .ok()
+                    .and_then(|text| {
+                        crate::providers::parse_object(text, &crate::providers::Shape::Unique)
+                    })
+                    .is_some_and(|frame| {
+                        frame.len() == 1
+                            && frame.get("type").and_then(Value::as_str) == Some("cancel")
+                    })
+                {
+                    stop.request(StopReason::Cancel);
+                    Inbound::Cancel
+                } else {
+                    stop.request(StopReason::Invalid);
+                    Inbound::Invalid
+                }
+            }
             Ok(Some(line)) => parse_frame(&line, first),
             Ok(None) => Inbound::Eof,
             Err(()) => Inbound::Invalid,
@@ -933,6 +985,7 @@ pub(crate) fn read_frames(
             continue;
         }
         first = false;
+        auth |= matches!(&frame, Inbound::Auth(..));
         configured = matches!(&frame, Inbound::Run(request) if request.permissions == "user_cli");
         session |= matches!(frame, Inbound::OpenSession(..)) || configured;
         let last = matches!(
@@ -953,6 +1006,7 @@ enum Pending {
     Hello,
     Barrier(Value),
     Session(Value, SessionCapacity),
+    Auth(Value, crate::host_auth::Progress, crate::process::Stop),
     Event(RunEvent),
 }
 
@@ -1592,6 +1646,30 @@ impl Writer {
         self.with_queue(|queue| queue.closed = true);
     }
 
+    pub(crate) fn auth_event(
+        &self,
+        identity: Value,
+        progress: crate::host_auth::Progress,
+        stop: crate::process::Stop,
+    ) -> bool {
+        let mut delivered = false;
+        self.with_queue(|queue| {
+            if !queue.full() && !stop.is_set() {
+                queue
+                    .frames
+                    .push_back(Pending::Auth(identity, progress, stop));
+                delivered = true;
+            }
+        });
+        delivered
+    }
+
+    pub(crate) fn finish_auth(&self, result: Value) {
+        self.with_queue(|queue| {
+            queue.finished = Some(Finished::Other(json!({"type":"finished", "auth":result})));
+        });
+    }
+
     /// Queue the inventory's `finished` frame.
     pub fn finish_inventory(&self, providers: Vec<Value>) {
         self.with_queue(|queue| {
@@ -1657,6 +1735,13 @@ fn write_frames(
         let mut command_credit = None;
         let value = match (frame, last) {
             (Some(Pending::Hello), _) => hello(),
+            (Some(Pending::Auth(identity, progress, stop)), _) => {
+                if progress.is_challenge() && stop.is_set() {
+                    continue;
+                }
+                sequence += 1;
+                progress.encode(identity, sequence)
+            }
             (Some(Pending::Barrier(frame)), _) => frame,
             (Some(Pending::Session(mut frame, capacity)), _) => {
                 match capacity {
@@ -2138,6 +2223,7 @@ mod tests {
         while let Some(frame) = queue.next() {
             kinds.push(match frame {
                 Pending::Hello => "hello",
+                Pending::Auth(..) => "auth",
                 Pending::Barrier(_) => "commands_done",
                 Pending::Event(RunEvent::Plain(kind, _)) => kind.name(),
                 Pending::Event(RunEvent::Report(_)) => "report",

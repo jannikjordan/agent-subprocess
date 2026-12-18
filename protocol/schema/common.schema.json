@@ -350,7 +350,8 @@
           "type": "object",
           "properties": {
             "run": {"$ref": "#/$defs/run_candidate_checks"},
-            "interactive": {"$ref": "#/$defs/interactive_candidate_checks"}
+            "interactive": {"$ref": "#/$defs/interactive_candidate_checks"},
+            "auth": {"$ref": "auth.schema.json#/$defs/checks"}
           }
         },
         "auth_status": {

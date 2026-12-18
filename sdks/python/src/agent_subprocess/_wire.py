@@ -11,6 +11,8 @@ every `WireError` is raised outside the `except` block that caught the
 underlying exception, so no traceback or exception chain carries them.
 """
 
+from __future__ import annotations
+
 import decimal
 import json
 import os
@@ -21,7 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from . import _protocol_tables
 from ._run_rules import invalid_selector
@@ -59,6 +61,9 @@ _MIN_INTEGER = -(2**63)
 _MAX_INTEGER = 2**63 - 1
 # Counts on the wire (sequence, usage, window minutes) are unsigned 64-bit.
 MAX_COUNT = 2**64 - 1
+if TYPE_CHECKING:
+    from ._auth import AuthResult
+
 CANCEL_FRAME = b'{"type":"cancel"}\n'
 
 _PROVIDERS = _protocol_tables.INVENTORY_PROVIDERS
@@ -313,8 +318,8 @@ def encode_list_providers(
         "deadline_seconds": _deadline(deadline_seconds),
     }
     if operation is not None:
-        if operation not in ("run", "interactive"):
-            raise _bad_request("operation must be run or interactive.")
+        if operation not in ("run", "interactive", "auth"):
+            raise _bad_request("operation must be run, interactive or auth.")
         frame["operation"] = operation
     if executables is not None and not isinstance(executables, Mapping):
         raise _bad_request("The executable overrides must map providers to paths.")
@@ -1173,11 +1178,13 @@ _FINISHED = {
         "truncated": Field(_is_bool, required=False),
         "providers": _FORBIDDEN,
         "session": _FORBIDDEN,
+        "auth": _FORBIDDEN,
     },
     "inventory": {
         "providers": Field(_is_list, inner=(_PROVIDER_INFO,)),
         "result": _FORBIDDEN,
         "session": _FORBIDDEN,
+        "auth": _FORBIDDEN,
     },
 }
 # The tables of each operation, by frame type.
@@ -1268,7 +1275,7 @@ class Finished:
     `truncated` is the core's own writer overflow and only a run reports it.
     """
 
-    result: RunResult | tuple[ProviderInfo, ...] | SessionResult
+    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult
     truncated: bool = False
     opt_ins: frozenset[str] = frozenset()
 

@@ -406,6 +406,14 @@ impl ControlProbe for CodexAccountRead {
     }
 }
 
+/// Keep provider-controlled plan text out of public auth results.
+pub(crate) fn public_codex_plan(plan: &str) -> Option<&'static str> {
+    crate::run_rules::AUTH_PLANS
+        .iter()
+        .copied()
+        .find(|known| *known == plan)
+}
+
 /// Accept only a signed-in subscription account from an `account/read` result.
 /// The restricted probe and the configured App Server connection share this rule.
 pub(crate) fn codex_account_plan(

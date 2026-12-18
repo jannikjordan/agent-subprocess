@@ -1,5 +1,18 @@
 {
   "all": [
+    "AuthAction",
+    "AuthBrowserChallenge",
+    "AuthCancellation",
+    "AuthDeviceChallenge",
+    "AuthEvent",
+    "AuthFinished",
+    "AuthMethod",
+    "AuthOutcome",
+    "AuthResult",
+    "AuthSession",
+    "AuthStarted",
+    "AuthState",
+    "AuthTerminalStarted",
     "AuthStatus",
     "Client",
     "EventKind",
@@ -46,6 +59,241 @@
     "UsageUpdate"
   ],
   "members": {
+    "AuthAction": {
+      "kind": "literal",
+      "values": [
+        "status",
+        "sign_in",
+        "sign_out"
+      ]
+    },
+    "AuthBrowserChallenge": {
+      "kind": "class",
+      "doc": "A transient sign-in URL for the caller to show or open.",
+      "methods": {
+        "url": {
+          "kind": "property",
+          "doc": "Read the URL for immediate presentation.",
+          "signature": "(self) -> str"
+        },
+        "__init__": {
+          "kind": "function",
+          "signature": "(self, sequence: int, url: str)",
+          "doc": "Initialize self.  See help(type(self)) for accurate signature."
+        }
+      }
+    },
+    "AuthCancellation": {
+      "kind": "literal",
+      "values": [
+        "accepted",
+        "missing_attempt",
+        "missing_acknowledgment"
+      ]
+    },
+    "AuthDeviceChallenge": {
+      "kind": "class",
+      "doc": "A transient verification URL and user code for immediate presentation.",
+      "methods": {
+        "code": {
+          "kind": "property",
+          "doc": "Read the short-lived code for immediate presentation.",
+          "signature": "(self) -> str"
+        },
+        "url": {
+          "kind": "property",
+          "doc": "Read the URL for immediate presentation.",
+          "signature": "(self) -> str"
+        },
+        "__init__": {
+          "kind": "function",
+          "signature": "(self, sequence: int, url: str, code: str)",
+          "doc": "Initialize self.  See help(type(self)) for accurate signature."
+        }
+      }
+    },
+    "AuthEvent": {
+      "kind": "union",
+      "members": [
+        "agent_subprocess.AuthStarted",
+        "agent_subprocess.AuthBrowserChallenge",
+        "agent_subprocess.AuthDeviceChallenge",
+        "agent_subprocess.AuthTerminalStarted",
+        "agent_subprocess.AuthFinished"
+      ]
+    },
+    "AuthFinished": {
+      "kind": "class",
+      "doc": "The one terminal event after provider cleanup.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(result: agent_subprocess.AuthResult) -> None",
+        "fields": [
+          {
+            "name": "result",
+            "type": "agent_subprocess.AuthResult",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "AuthMethod": {
+      "kind": "literal",
+      "values": [
+        "browser",
+        "device",
+        "terminal"
+      ]
+    },
+    "AuthOutcome": {
+      "kind": "literal",
+      "values": [
+        "succeeded",
+        "failed",
+        "cancelled",
+        "timed_out"
+      ]
+    },
+    "AuthResult": {
+      "kind": "class",
+      "doc": "The terminal outcome and the last verified account snapshot.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(auth_id: str, provider: Literal['codex', 'claude'], action: Literal['status', 'sign_in', 'sign_out'], outcome: Literal['succeeded', 'failed', 'cancelled', 'timed_out'], status: Literal['signed_out', 'signed_in_eligible', 'signed_in_ineligible', 'unknown'], plan: str | None = None, error: agent_subprocess.RunError | None = None, cancellation: Literal['accepted', 'missing_attempt', 'missing_acknowledgment'] | None = None) -> None",
+        "fields": [
+          {
+            "name": "auth_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "action",
+            "type": "Literal['status', 'sign_in', 'sign_out']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "Literal['succeeded', 'failed', 'cancelled', 'timed_out']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "status",
+            "type": "Literal['signed_out', 'signed_in_eligible', 'signed_in_ineligible', 'unknown']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "plan",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.RunError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "cancellation",
+            "type": "Literal['accepted', 'missing_attempt', 'missing_acknowledgment'] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "AuthSession": {
+      "kind": "class",
+      "doc": "Manage a pending sign-in and consume its single progress stream.",
+      "methods": {
+        "cancel": {
+          "kind": "coroutine",
+          "signature": "(self) -> agent_subprocess.AuthResult",
+          "doc": "Cancel an unfinished operation and wait for cleanup."
+        },
+        "events": {
+          "kind": "async generator",
+          "signature": "(self) -> collections.abc.AsyncIterator[agent_subprocess.AuthStarted | agent_subprocess.AuthBrowserChallenge | agent_subprocess.AuthDeviceChallenge | agent_subprocess.AuthTerminalStarted | agent_subprocess.AuthFinished]",
+          "doc": "Yield progress and one terminal event."
+        },
+        "wait": {
+          "kind": "coroutine",
+          "signature": "(self) -> agent_subprocess.AuthResult",
+          "doc": "Wait for the result without consuming progress."
+        }
+      }
+    },
+    "AuthStarted": {
+      "kind": "class",
+      "doc": "The core prepared the selected authentication operation.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(sequence: int) -> None",
+        "fields": [
+          {
+            "name": "sequence",
+            "type": "int",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "AuthState": {
+      "kind": "literal",
+      "values": [
+        "signed_out",
+        "signed_in_eligible",
+        "signed_in_ineligible",
+        "unknown"
+      ]
+    },
+    "AuthTerminalStarted": {
+      "kind": "class",
+      "doc": "The provider's terminal login started.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(sequence: int) -> None",
+        "fields": [
+          {
+            "name": "sequence",
+            "type": "int",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
     "AuthStatus": {
       "kind": "literal",
       "values": [
@@ -59,9 +307,14 @@
       "kind": "class",
       "doc": "Launch local official provider CLIs with a shared session API.",
       "methods": {
+        "auth_status": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 15) -> agent_subprocess.AuthResult",
+          "doc": "Read account and subscription eligibility without refreshing credentials."
+        },
         "list_providers": {
           "kind": "coroutine",
-          "signature": "(self, *, include_usage: bool = False, deadline_seconds: float = 15, operation: Literal['run', 'interactive'] | None = None) -> tuple[agent_subprocess.ProviderInfo, agent_subprocess.ProviderInfo]",
+          "signature": "(self, *, include_usage: bool = False, deadline_seconds: float = 15, operation: Literal['run', 'interactive', 'auth'] | None = None) -> tuple[agent_subprocess.ProviderInfo, agent_subprocess.ProviderInfo]",
           "doc": "Read provider snapshots without inference; operation opts into extra capability probes."
         },
         "open_session": {
@@ -74,10 +327,20 @@
           "signature": "(self, request: agent_subprocess.RunRequest) -> agent_subprocess.RunResult",
           "doc": "Run one request, fresh or resumed, and wait for its terminal result."
         },
+        "sign_out": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 30) -> agent_subprocess.AuthResult",
+          "doc": "Sign out through the installed CLI and verify the resulting snapshot."
+        },
         "start": {
           "kind": "function",
           "signature": "(self, request: agent_subprocess.RunRequest) -> collections.abc.AsyncIterator[agent_subprocess.Session]",
           "doc": "Start one run and clean it up when leaving the context."
+        },
+        "start_sign_in": {
+          "kind": "function",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, method: Literal['browser', 'device', 'terminal'], deadline_seconds: float = 900) -> collections.abc.AsyncIterator[agent_subprocess.AuthSession]",
+          "doc": "Start sign-in and cancel any pending attempt on context exit."
         },
         "__init__": {
           "kind": "function",
@@ -148,7 +411,7 @@
       "methods": {
         "feature_status": {
           "kind": "function",
-          "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] | Literal['user_cli'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] | None = None, resume: bool = False, selected: tuple[str, ...] = (), operation: Literal['run', 'interactive'] | None = None, approval_mode: str = 'ask') -> tuple[agent_subprocess.FeatureStatus, ...]",
+          "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] | Literal['user_cli'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] | None = None, resume: bool = False, selected: tuple[str, ...] = (), operation: Literal['run', 'interactive', 'auth'] | None = None, approval_mode: str = 'ask') -> tuple[agent_subprocess.FeatureStatus, ...]",
           "doc": "Check feature eligibility without launching a process.\n\nOmit operation for the legacy static schema, report and delta rules.\nExplicit run or interactive queries use this inventory's worker and\ncandidate facts. Interactive defaults to user_cli, persistent and ask. Each feature\nis checked together with selected. Availability means eligible to\nrequest, with deferred_checks still required at launch. Workspace trust\nis a launch prerequisite and is never authorized by discovery."
         }
       },
