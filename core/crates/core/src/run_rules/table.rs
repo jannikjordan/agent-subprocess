@@ -16,12 +16,13 @@ pub(crate) const CONFIGURED_CONSENT: &str = "Configured runs require workspace_t
 pub(crate) const CONFIGURED_SHAPE: &str = "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.";
 pub(crate) const CONFIGURED_TIMEOUT: &str = "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.";
 pub(super) const NATIVE_TOOLS: &[(&str, &[&str])] = &[("web_search", &["codex", "claude"]), ("web_fetch", &["claude"]), ("image_generation", &["codex"]), ("sub_agents", &["codex", "claude"]), ("codex_browser_use", &[]), ("codex_computer_use", &[]), ("codex_memories", &[]), ("codex_view_image", &[])];
-pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[("web_search", "claude", "darwin", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "linux", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "win32", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "darwin", "run", "workspace_read", "ephemeral"), ("web_search", "codex", "darwin", "run", "prompt_only", "ephemeral"), ("web_search", "codex", "linux", "run", "prompt_only", "ephemeral"), ("web_search", "codex", "win32", "run", "prompt_only", "ephemeral"), ("web_search", "codex", "darwin", "run", "workspace_read", "ephemeral")];
+pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[("web_search", "claude", "darwin", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "linux", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "win32", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "darwin", "run", "workspace_read", "ephemeral")];
 pub(super) const NATIVE_INVALID: &str = "native_tools must contain distinct registered tool names.";
 pub(super) const NATIVE_CONFIGURED: &str = "native_tools is unavailable with permissions=\"user_cli\".";
 pub(super) const NATIVE_RESUME: &str = "native_tools is unavailable when resuming a native session.";
 pub(super) const NATIVE_UNMAPPED: &str = "The provider has no qualified mapping for this native tool.";
 pub(super) const NATIVE_DEFERRED: &str = "This native tool is deferred pending reach and usage qualification.";
+pub(super) const NATIVE_CODEX_SEARCH_UNAVAILABLE: &str = "Restricted Codex web search requires a way to verify that the local exec tool is absent.";
 pub(super) const NATIVE_UNVERIFIED: &str = "This native tool or its requested combination is unavailable on this route.";
 pub(super) const NATIVE_REMEDY: &str = "Omit native_tools or use a worker with verified support for the requested tool and route.";
 pub(super) const NATIVE_CONFIGURED_REMEDY: &str = "Omit native_tools for a configured run or interactive user_cli session.";

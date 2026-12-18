@@ -57,18 +57,29 @@ class NativeToolTest(unittest.IsolatedAsyncioTestCase):
     def test_search_discovery_marks_live_evidence_pending(self):
         from test_operation_discovery import BITS, entry
 
-        for provider, check in (("claude", "effective_tools"), ("codex", "hosted_web_search_event")):
-            with self.subTest(provider=provider):
-                info = entry(provider, bits=(*BITS, "native_tools"))
-                checks = dict(dict(info._feature_checks)["run"])
-                checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/web_search", None))
-                object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
-                statuses = {row.name: row for row in info.feature_status(operation="run")}
-                self.assertTrue(statuses["web_search"].available)
-                self.assertIs(statuses["web_search"].live_verified, False)
-                self.assertIn(check, statuses["web_search"].deferred_checks)
-                mixed = {row.name: row for row in info.feature_status(operation="run", selected=("output_schema",))}
-                self.assertFalse(mixed["web_search"].available)
+        info = entry("claude", bits=(*BITS, "native_tools"))
+        checks = dict(dict(info._feature_checks)["run"])
+        checks["route_checks"] = (*checks["route_checks"], ("prompt_only/ephemeral/web_search", None))
+        object.__setattr__(info, "_feature_checks", (("run", tuple(checks.items())),))
+        statuses = {row.name: row for row in info.feature_status(operation="run")}
+        self.assertTrue(statuses["web_search"].available)
+        self.assertIs(statuses["web_search"].live_verified, False)
+        self.assertIn("effective_tools", statuses["web_search"].deferred_checks)
+        mixed = {row.name: row for row in info.feature_status(operation="run", selected=("output_schema",))}
+        self.assertFalse(mixed["web_search"].available)
+
+    async def test_codex_restricted_search_refuses_before_core_launch(self):
+        for permissions in ("prompt_only", "workspace_read"):
+            with self.subTest(permissions=permissions):
+                request = RunRequest("codex", ".", Prompt.text("Never sent."),
+                                     permissions=permissions, native_tools=["web_search"])
+                with patch("agent_subprocess._client.CoreTransport", side_effect=AssertionError("run reached launch")):
+                    with self.assertRaises(RunSettingError) as refused:
+                        await Client().run(request)
+                error = refused.exception
+                self.assertEqual((error.code, error.tool, error.reason),
+                                 ("unsupported_setting", "web_search", "unverified"))
+                self.assertIn("verify that the local exec tool is absent", error.message)
 
     def test_artifact_metadata_is_decoded_only_for_an_image_destination(self):
         request = RunRequest("codex", ".", Prompt.text("Synthetic."), native_tools=["image_generation"],
