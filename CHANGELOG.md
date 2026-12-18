@@ -35,6 +35,10 @@
   legacy backslash keys on revoke. Keep unrelated bytes in Claude's trust store
   (part of #228).
 
+- Let Claude Code resolve Anthropic profiles for configured runs without
+  reading selector files in the core. Restricted Claude runs use a private,
+  empty directory for automatic profile discovery.
+
 - Implement guarded Claude workspace trust replacement on Windows with
   ACL-aware staging and replacement verification. Windows activation awaits
   live qualification.

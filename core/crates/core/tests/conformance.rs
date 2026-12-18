@@ -2723,6 +2723,44 @@ fn debug_only_features() -> Vec<String> {
     expected_features_of("debug_only")
 }
 
+#[test]
+fn hello_leaves_abandoned_profile_directories_alone() {
+    if release_core().is_some() {
+        return;
+    }
+    let root = TempDir::new("profile-hello");
+    #[cfg(unix)]
+    let pool = {
+        // SAFETY: getuid takes no arguments and returns the account ID.
+        let uid = unsafe { libc::getuid() };
+        root.path
+            .join(format!("agent-subprocess-claude-profiles-{uid}"))
+    };
+    #[cfg(windows)]
+    let pool = root.path.join("agent-subprocess-claude-profiles");
+    platform::create_private_directory(&pool).unwrap();
+    let abandoned = pool.join("0");
+    platform::create_private_directory(&abandoned).unwrap();
+    let sentinel = abandoned.join("sentinel");
+    fs::write(&sentinel, b"preserve").unwrap();
+    let mut lock = fs::OpenOptions::new();
+    lock.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock.mode(0o600);
+    }
+    lock.open(pool.join("0.lock")).unwrap();
+    let core = Core::start(Launch {
+        env: confined_env(&root.path, None, &[]),
+        native_env: vec![("TMPDIR".into(), root.path.as_os_str().into())],
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    assert_eq!(fs::read(sentinel).unwrap(), b"preserve");
+}
+
 /// The features the core under test lists in `hello.features`, read once.
 fn core_features() -> &'static [String] {
     static FEATURES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
