@@ -106,13 +106,18 @@ def main():
                     del user["projects"][key]
                 if mode == "wrong-disk":
                     user["model"] = "unexpected"
-                lines = [line for line in before.decode().splitlines() if line.startswith("#")]
+                newline = b"\r\n" if b"\r\n" in before else b"\n"
+                comments = b"".join(
+                    line if line.endswith(b"\n") else line + newline
+                    for line in before.splitlines(keepends=True) if line.startswith(b"#")
+                )
+                lines = []
                 lines.extend(f"{name} = {json.dumps(value)}" for name, value in user.items() if name != "projects")
                 lines.append("[projects]")
                 for path, values in user["projects"].items():
                     lines.append(f"[projects.{json.dumps(path, ensure_ascii=False)}]")
                     lines.extend(f"{name} = {json.dumps(value)}" for name, value in values.items())
-                store.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+                store.write_bytes(comments + newline.join(line.encode() for line in lines) + newline)
                 result = {"status": "ok", "version": "new-version", "filePath": str(store)}
         print(json.dumps({"id": frame["id"], "result": result}), flush=True)
     record("exit")

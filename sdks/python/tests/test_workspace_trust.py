@@ -257,6 +257,28 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             }).encode())
 
 
+
+def make_trust_profile(path):
+    """Match the core's owner-only claim directory permissions."""
+    if sys.platform != "win32":
+        path.mkdir(mode=0o700)
+        return
+    # Windows mkdir mode is ignored by Python 3.11. The trust sidecar requires
+    # an explicit owner SID and rejects grants to other SIDs, including administrators.
+    subprocess.run(
+        [
+            str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+            "-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference = 'Stop'; "
+            "$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
+            "$security = [System.Security.AccessControl.DirectorySecurity]::new(); "
+            '$security.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;OICI;FA;;;${sid})"); '
+            "[void][System.IO.Directory]::CreateDirectory($env:AGENT_SUBPROCESS_TEST_PROFILE, $security)",
+        ],
+        env={**os.environ, "AGENT_SUBPROCESS_TEST_PROFILE": str(path)},
+        check=True, timeout=15,
+    )
+
 class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     """Run trust maintenance through the actual Rust transaction and native adapters."""
 
@@ -271,9 +293,9 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         workspace.mkdir()
         (self.root / "undecided-sibling").mkdir()
         profile = self.root / "profile"
-        profile.mkdir(mode=0o700)
+        make_trust_profile(profile)
         (self.root / "policy").mkdir()
-        (self.root / "elsewhere").mkdir(mode=0o700)
+        make_trust_profile(self.root / "elsewhere")
         mode = profile / "fixture-mode"
         mode.write_text("normal", encoding="utf-8")
         script = self.root / "app-server.py"
@@ -316,20 +338,20 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         denied = str(self.root / "denied-directory")
         denial = f'[projects.{json.dumps(denied, ensure_ascii=False)}]\ntrust_level = "untrusted"\n'
         original = '# preserve this comment\nmodel = "fixture"\n[projects]\n' + denial
-        store.write_text(original, encoding="utf-8")
+        store.write_text(original, encoding="utf-8", newline="\r\n")
         options = {"maintenance_window": True}
         result = await client.inspect_workspace_trust("codex", workspace, **options)
         self.assertEqual(result.report.current.effective, "undecided")
         for _ in range(2):
             preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
             if _ == 0:
-                store.write_text(original + "# external\n", encoding="utf-8")
+                store.write_text(original + "# external\n", encoding="utf-8", newline="\r\n")
                 with self.assertRaises(WorkspaceTrustError) as failed:
                     await client.grant_workspace_trust("codex", workspace, consent=True,
                                                        preview_token=preview.report.preview_token, **options)
                 self.assertEqual(failed.exception.result.reason, "workspace_trust_preview")
                 self.assertIn(b"# external", store.read_bytes())
-                store.write_text(original, encoding="utf-8")
+                store.write_text(original, encoding="utf-8", newline="\r\n")
                 preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
             events = store.parent / "helper-events.jsonl"
             events.unlink()
@@ -348,7 +370,7 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
                     str(workspace): {"trust_level": "trusted"}, denied: {"trust_level": "untrusted"},
                 },
             })
-            self.assertIn(b"# preserve this comment", store.read_bytes())
+            self.assertIn(b"# preserve this comment\r\n", store.read_bytes())
             reverse = await client.revoke_workspace_trust("codex", workspace, dry_run=True, **options)
             revoked = await client.revoke_workspace_trust("codex", workspace, consent=True,
                                                           preview_token=reverse.report.preview_token, **options)
@@ -535,10 +557,22 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         options = {"maintenance_window": True}
         preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
         (settings / "remote-settings.json").write_text('{"permissions":{}}', encoding="utf-8")
+        if sys.platform == "win32":
+            # Apply has a separate platform gate. Exercise the policy lookup
+            # through preview, where policy attestation is available.
+            with self.assertRaises(WorkspaceTrustError) as failed:
+                await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+            self.assertEqual(failed.exception.result.code, "unsupported_setting")
+            self.assertEqual(failed.exception.result.reason, "workspace_trust_managed")
+        entries = set(store.parent.iterdir())
         with self.assertRaises(WorkspaceTrustError) as failed:
             await client.grant_workspace_trust("claude", workspace, consent=True,
                                                preview_token=preview.report.preview_token, **options)
-        self.assertEqual(failed.exception.result.reason, "workspace_trust_managed")
+        expected = "workspace_trust_unqualified" if sys.platform == "win32" else "workspace_trust_managed"
+        self.assertEqual(failed.exception.result.code, "unsupported_setting")
+        self.assertEqual(failed.exception.result.reason, expected)
+        self.assertEqual(failed.exception.result.mutation_state, "not_started")
+        self.assertEqual(set(store.parent.iterdir()), entries)
         self.assertEqual(store.read_bytes(), b"{}")
 
     @needs_debug_core
@@ -548,7 +582,9 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         store.write_bytes(document)
         with self.assertRaises(WorkspaceTrustError) as failed:
             await client.grant_workspace_trust("claude", workspace, dry_run=True, maintenance_window=True)
+        self.assertEqual(failed.exception.result.code, "provider_error")
         self.assertEqual(failed.exception.result.reason, "workspace_trust_config")
+        self.assertEqual(failed.exception.result.mutation_state, "not_started")
         self.assertEqual(store.read_bytes(), document)
         self.assertEqual(list(store.parent.glob("*.tmp")), [])
 
