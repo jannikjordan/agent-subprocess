@@ -27,13 +27,26 @@
 
 ### Fixed
 
+- Write Claude's Windows trust store the way Claude Code does. The core
+  creates a temporary file beside the store with Windows-assigned
+  permissions and renames it over the original. Preview refuses read-only
+  or delete-locked stores. Failed writes clean up the sibling temporary
+  file even if the original store disappears. Windows activation awaits
+  live qualification.
+- Claude workspace trust on Windows accepts the default temporary directory
+  under the user's home.
+
 - Codex sign-out succeeds for an already signed-out profile and retries
   status verification briefly after a successful logout reply (#217).
 
-- Name the provider profile in trust path refusals, drop group permissions
-  when a Unix trust lock cannot take the profile's group, and accept a
-  Windows Claude trust store replacement with an inherited DACL that
-  grants no additional access (part of #228).
+- Follow profile and store symlinks for workspace trust. Initialize
+  missing stores on confirmed writes and report when replacement splits
+  hard links.
+- Preserve Claude's Unix trust store mode, including special bits, with
+  Claude Code's fallback to creation permissions for `fchmod` errors it
+  treats as unsupported. The OS assigns ownership, ACLs and labels.
+  Trust locks use filesystem permissions without requiring specific
+  owners, groups or modes.
 - Use Claude's forward-slash project keys on Windows and clean up exact
   legacy backslash keys on revoke. Keep unrelated bytes in Claude's trust store
   (part of #228).
@@ -42,10 +55,6 @@
   reading selector files in the core. Restricted Claude runs use a private,
   empty directory for automatic profile discovery.
 
-- Implement guarded Claude workspace trust replacement on Windows with
-  ACL-aware staging and replacement verification. Windows activation awaits
-  live qualification.
-
 - Codex workspace trust tolerates advisory App Server notifications and
   verifies unrelated settings against the on-disk config. Revoke removes
   trust-only project tables. Codex revoke verifies the loss of inherited
@@ -53,8 +62,7 @@
   Configured Codex runs report
   `workspace_untrusted` when trust is required.
 - Workspace trust follows the installed CLI's profile permission model.
-  The host controls profile ownership, modes and ACLs. Trust refusals
-  identify missing stores and explain how to initialize them.
+  The host controls profile ownership, modes and ACLs.
 - Claude grant previews report that future linked checkouts may inherit trust.
   Claude revoke keeps the project entry, including when removing trust leaves it empty.
 - Codex device sign-in reports disabled device authorization consistently

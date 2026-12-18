@@ -316,7 +316,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(workspace: str, profile: str, disposition: str, prior: agent_subprocess.WorkspaceTrustState, current: agent_subprocess.WorkspaceTrustState, preview_token: str | None = None, future_linked_checkouts: str | None = None) -> None",
+        "signature": "(workspace: str, profile: str, disposition: str, prior: agent_subprocess.WorkspaceTrustState, current: agent_subprocess.WorkspaceTrustState, preview_token: str | None = None, future_linked_checkouts: str | None = None, preview_note: str | None = None, splits_hard_links: bool = False) -> None",
         "fields": [
           {
             "name": "workspace",
@@ -366,6 +366,20 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "preview_note",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "splits_hard_links",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }

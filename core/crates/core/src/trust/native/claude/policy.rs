@@ -33,20 +33,24 @@ pub(super) fn attest(paths: &Paths, fixture: Option<&Path>) -> Result<Value> {
             return Err(MANAGED);
         }
     }
-    if let Some(bytes) = screen
+    let mut remote = Screen::new(Provider::Claude, Default::default(), deadline);
+    let remote_config = remote
         .read(&paths.settings.join("remote-settings.json"))
-        .map_err(|_| Problem(
+        .map_err(|_| Problem::new(
             MANAGED.0,
             MANAGED.1,
             Cow::Borrowed("The Claude server-managed policy cache could not be read safely. Open Claude Code in this profile to refresh remote-settings.json, then close it before retrying."),
             None,
-        ))?
-    {
-        classify(&bytes)?;
+        ))?;
+    if let Some(bytes) = &remote_config {
+        classify(bytes)?;
     }
     let os = os_policy(&mut screen, fixture)?;
     screen.recheck_namespace(deadline).map_err(|_| MANAGED)?;
-    Ok(json!([screen.namespace_revision(), os]))
+    remote.recheck_namespace(deadline).map_err(|_| MANAGED)?;
+    // Creating an empty profile adds directory witnesses without adding a policy source.
+    let remote_revision = remote_config.is_some().then(|| remote.namespace_revision());
+    Ok(json!([screen.namespace_revision(), os, remote_revision]))
 }
 
 fn classify(bytes: &[u8]) -> Result<()> {

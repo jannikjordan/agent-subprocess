@@ -8,7 +8,7 @@ use serde_json::Map;
 use tokio::io::BufReader;
 
 const FIELD: &str = "trust_level";
-const CROWDED_PARENT: Problem = Problem(
+const CROWDED_PARENT: Problem = Problem::new(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
     Cow::Borrowed(
@@ -111,7 +111,10 @@ async fn exchange<T>(
 fn same_path(value: &Value, path: &Path) -> bool {
     value.as_str().is_some_and(|reported| {
         Path::new(reported).is_absolute()
-            && platform::resolve(Path::new(reported)).is_ok_and(|resolved| resolved == path)
+            && (platform::resolve(Path::new(reported)).is_ok_and(|resolved| resolved == path)
+                || (path.file_name().is_some()
+                    && paths::resolve_store(Path::new(reported), true)
+                        .is_ok_and(|target| target == path)))
     })
 }
 
@@ -313,7 +316,7 @@ fn check_removal(bytes: &[u8], key: &str, remove_table: bool) -> Result<bool> {
         let offset = comment.as_ptr() as usize - bytes.as_ptr() as usize;
         removed.iter().any(|range| range.contains(&offset))
     }) {
-        return Err(Problem(
+        return Err(Problem::new(
             CONFIG.0,
             CONFIG.1,
             Cow::Borrowed(
@@ -712,15 +715,17 @@ mod tests {
         ];
         use std::os::unix::fs::PermissionsExt as _;
         for (config, link_after_grant, mode) in [
-            ("", false, 0o755),
-            ("notify = [\"true\"]\n", false, 0o775),
-            ("approval_policy = \"on-request\"\n", false, 0o777),
-            ("service_tier = \"fast\"\n", false, 0o700),
-            ("# keep the parent table\n[projects]\n", false, 0o700),
-            ("", true, 0o700),
+            (None, false, 0o755),
+            (Some("notify = [\"true\"]\n"), false, 0o775),
+            (Some("approval_policy = \"on-request\"\n"), false, 0o777),
+            (Some("service_tier = \"fast\"\n"), false, 0o700),
+            (Some("# keep the parent table\n[projects]\n"), false, 0o700),
+            (Some(""), true, 0o700),
         ] {
             std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(mode)).unwrap();
-            std::fs::write(&store, config).unwrap();
+            if let Some(config) = config {
+                std::fs::write(&store, config).unwrap();
+            }
             let git = workspace.join(".git");
             if link_after_grant {
                 std::fs::create_dir_all(git.join("objects")).unwrap();
@@ -773,6 +778,9 @@ mod tests {
                 request.preview_token = None;
                 let (preview, _) = execute(&request).await;
                 assert_eq!(preview["current"]["stored"], expected);
+                if config.is_none() && action == Action::Grant {
+                    assert!(!store.exists());
+                }
                 request.dry_run = false;
                 request.consent = true;
                 request.preview_token = Some(preview["preview_token"].as_str().unwrap().into());
@@ -795,7 +803,10 @@ mod tests {
                     std::fs::write(registration.join("commondir"), "../..\n").unwrap();
                 }
             }
-            assert_eq!(std::fs::read_to_string(&store).unwrap(), config);
+            assert_eq!(
+                std::fs::read_to_string(&store).unwrap(),
+                config.unwrap_or_default()
+            );
         }
     }
 }

@@ -81,7 +81,7 @@ fn project_key(native: &str) -> Result<String> {
     let wide: Vec<u16> = native.encode_utf16().chain([0]).collect();
     // SAFETY: the UTF-16 input is live and NUL-terminated.
     if unsafe { IsNormalizedString(NormalizationC, wide.as_ptr(), -1) } == 0 {
-        return Err(Problem(
+        return Err(Problem::new(
             UNSAFE.0,
             UNSAFE.1,
             Cow::Borrowed("Use a Windows Claude workspace path whose Unicode spelling is in NFC."),
@@ -270,7 +270,9 @@ fn edit_member(
         } else {
             let padding = &source[1..source.len() - 1];
             let colon = if layout.newline.is_empty() { ":" } else { ": " };
-            let member = if padding.is_empty() {
+            let member = if padding.is_empty() && layout.indent.is_empty() {
+                format!("{key}{colon}{value}")
+            } else if padding.is_empty() {
                 format!(
                     "{}{key}{colon}{value}{}",
                     layout.line(depth + 1),
@@ -336,6 +338,9 @@ impl Adapter for Claude<'_> {
         let source = std::str::from_utf8(bytes).map_err(|_| CONFIG)?;
         let doc = Document::parse(source, &paths.workspace)?;
         let state = state(stored(&doc.exact)?);
+        if self.launch.banner.is_empty() {
+            check_claude_probe_ancestors(paths, self.launch.neutral.path())?;
+        }
         version(&mut self.launch, Provider::Claude, self.stop, deadline).await?;
         Ok(Snapshot {
             revision: sha256::hex(bytes.to_vec()),
@@ -351,9 +356,6 @@ impl Adapter for Claude<'_> {
         let source = before.semantic.as_str().ok_or(CONFIG)?;
         let encoded = Document::parse(source, &paths.workspace)?.edit(action)?;
         let state = state(stored(&Document::parse(&encoded, &paths.workspace)?.exact)?);
-        if encoded != source {
-            replace::qualify(paths)?;
-        }
         Ok(Edit {
             alternate_semantic: None,
             state,
@@ -362,6 +364,18 @@ impl Adapter for Claude<'_> {
                 && paths.workspace.join(".git").is_dir())
             .then_some("may_inherit"),
         })
+    }
+
+    fn qualify_preview(&self, _paths: &Paths) -> Result<Option<&'static str>> {
+        #[cfg(windows)]
+        {
+            replace::qualify(_paths)?;
+            return Ok(Some(
+                "Apply writes and flushes a temporary file beside the store, then renames it into place. Windows checks permission to create and rename that file during apply.",
+            ));
+        }
+        #[cfg(unix)]
+        Ok(None)
     }
 
     async fn commit(
@@ -405,6 +419,20 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn neutral_containment_matches_plain_and_extended_windows_paths() {
+        let workspace = Path::new(r"C:\workspace");
+        assert!(super::super::contains(
+            workspace,
+            Path::new(r"\\?\C:\workspace\temp"),
+        ));
+        assert!(!super::super::contains(
+            workspace,
+            Path::new(r"\\?\C:\workspace-other\temp"),
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_project_keys_use_forward_slashes_and_refuse_decomposed_unicode() {
         assert_eq!(project_key(r"C:\Users\Name").unwrap(), "C:/Users/Name");
         assert_eq!(project_key("C:\\Café").unwrap(), "C:/Café");
@@ -445,5 +473,8 @@ mod tests {
             edit_member(&granted, FIELD, None, 0, layout).unwrap(),
             empty
         );
+        let layout = Layout::from_root("{\n\"projects\": {}\n}");
+        let granted = edit_member("{}", FIELD, Some("true"), 2, layout).unwrap();
+        assert_eq!(edit_member(&granted, FIELD, None, 2, layout).unwrap(), "{}");
     }
 }

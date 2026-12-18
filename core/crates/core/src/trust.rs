@@ -7,7 +7,7 @@ mod tests;
 
 use crate::user_cli::screen::Screen;
 use crate::{
-    claims::sha256,
+    claims::{LockedFile, sha256},
     operation::{check_executable, deadline_after},
     platform::{self, Platform},
     process::{Stop, StopReason, check_deadline},
@@ -102,6 +102,17 @@ struct Problem(
     Option<PathBuf>,
 );
 
+impl Problem {
+    const fn new(
+        code: &'static str,
+        reason: &'static str,
+        message: Cow<'static, str>,
+        root: Option<PathBuf>,
+    ) -> Self {
+        Self(code, reason, message, root)
+    }
+}
+
 macro_rules! problems {
     ($($name:ident => ($code:literal, $reason:literal, $message:literal)),+ $(,)?) => {
         $(const $name: Problem = Problem($code, concat!("workspace_trust_", $reason), Cow::Borrowed($message), None);)+
@@ -129,16 +140,8 @@ problems! {
     SIZE => ("provider_error", "config", "The provider config exceeds the workspace trust size limit."),
 }
 
-#[cfg(windows)]
-const STAGE_CLEANUP_SKIPPED: Problem = Problem(
-    VERIFY.0,
-    VERIFY.1,
-    Cow::Borrowed("Staging cleanup was skipped because the file could be the live trust store."),
-    None,
-);
-
 #[cfg(any(unix, test))]
-const DURABILITY: Problem = Problem(
+const DURABILITY: Problem = Problem::new(
     VERIFY.0,
     VERIFY.1,
     Cow::Borrowed("The workspace trust change was verified, but directory sync failed."),
@@ -199,6 +202,9 @@ trait Adapter {
     // The adapter attests effective trust for the target and required neighboring paths.
     async fn read(&mut self, paths: &Paths, raw: &[u8], deadline: Instant) -> Result<Snapshot>;
     fn edit(&self, paths: &Paths, before: &Snapshot, raw: &[u8], action: Action) -> Result<Edit>;
+    fn qualify_preview(&self, _paths: &Paths) -> Result<Option<&'static str>> {
+        Ok(None)
+    }
     async fn commit(
         &mut self,
         paths: &Paths,
@@ -240,7 +246,10 @@ impl Progress {
                 frame["outcome"] = json!("success");
                 frame["report"] = report;
             }
-            Err(Problem(code, reason, message, root)) => {
+            Err(Problem(code, reason, mut message, root)) => {
+                if let Some((end, _)) = message.char_indices().nth(256) {
+                    message.to_mut().truncate(end);
+                }
                 frame["outcome"] = json!("error");
                 frame["error"] = json!({"code": code, "reason": reason, "message": message});
                 if let Some(root) = root {
@@ -336,31 +345,32 @@ impl Transaction<'_> {
     async fn run(
         &self,
         adapter: &mut impl Adapter,
-        paths: Paths,
+        mut paths: Paths,
         progress: &mut Progress,
     ) -> Result<Value> {
         adapter.protect(&paths.workspace, &paths.store)?;
         if adapter.writer_detected() {
             return Err(BUSY);
         }
-        let _lock = paths.lock()?;
+        stopped(self.stop, self.deadline)?;
+        let mut lock = None;
         stopped(self.stop, self.deadline)?;
         let scope = paths.scope(self.provider, self.request.action, self.deadline)?;
         // A read can start a helper even if it fails or the token later proves stale.
         let mut expected = paths.read_store()?;
         paths.recheck(&scope, &expected, self.deadline)?;
         let result = self
-            .apply(adapter, &paths, &scope, &mut expected, progress)
+            .apply(
+                adapter,
+                &mut paths,
+                &scope,
+                &mut expected,
+                progress,
+                &mut lock,
+            )
             .await;
         let cleanup_end = Instant::now() + Duration::from_secs(5);
         progress.helper_stopped = adapter.cleanup(cleanup_end).await;
-        #[cfg(windows)]
-        if matches!(&result, Err(error) if error.2.ends_with(STAGE_CLEANUP_SKIPPED.2.as_ref())) {
-            if !progress.helper_stopped || paths.recheck_store(&expected, cleanup_end).is_err() {
-                progress.mutation = "unknown";
-            }
-            return result;
-        }
         let dispatch_blocked_by_lock = progress.mutation == "not_started"
             && matches!(&result, Err(error) if error.1 == LOCKED.1);
         if progress.helper_stopped {
@@ -399,10 +409,11 @@ impl Transaction<'_> {
     async fn apply(
         &self,
         adapter: &mut impl Adapter,
-        paths: &Paths,
+        paths: &mut Paths,
         scope: &Screen,
         expected: &mut FileSnapshot,
         progress: &mut Progress,
+        lock: &mut Option<LockedFile>,
     ) -> Result<Value> {
         let before = adapter.read(paths, &expected.bytes, self.deadline).await?;
         if before.inputs.managed.is_null() {
@@ -419,6 +430,11 @@ impl Transaction<'_> {
         });
         if action != Action::Inspect {
             let edit = adapter.edit(paths, &before, &expected.bytes, action)?;
+            let preview_note = if self.request.dry_run && before.semantic != edit.semantic {
+                adapter.qualify_preview(paths)?
+            } else {
+                None
+            };
             if let Some(path) = &edit.state.inherited_from {
                 paths::canonical_directory(path)?;
             }
@@ -433,9 +449,12 @@ impl Transaction<'_> {
                 before.inputs.installation,
                 action,
                 paths.workspace,
+                paths.profile_input,
                 paths.store,
+                paths.selection_revision(),
                 scope.namespace_revision(),
                 expected.id,
+                expected.links,
                 sha256::hex(expected.bytes.clone()),
                 before.revision,
                 before.inputs.managed,
@@ -468,6 +487,14 @@ impl Transaction<'_> {
                 report["current"] = json!(edit.state);
                 report["preview_token"] = json!(token);
                 report["future_linked_checkouts"] = json!(edit.future_linked_checkouts);
+                if expected.links > 1
+                    && (before.semantic != edit.semantic || before.state != edit.state)
+                {
+                    report["splits_hard_links"] = json!(true);
+                }
+                if let Some(note) = preview_note {
+                    report["preview_note"] = json!(note);
+                }
                 progress.mutation = "verified_unchanged";
                 return Ok(report);
             }
@@ -477,6 +504,9 @@ impl Transaction<'_> {
             if before.semantic == edit.semantic && before.state == edit.state {
                 report["disposition"] = json!("no_change");
             } else {
+                paths.prepare_directories()?;
+                *lock = Some(paths.lock()?);
+                paths.recheck(scope, expected, self.deadline)?;
                 // Commit has been authorized. Readback and cleanup run even on a failed
                 // write response or when the caller cancels during dispatch.
                 let end = Instant::now() + Duration::from_secs(5);
@@ -505,8 +535,9 @@ impl Transaction<'_> {
                     .await
                     .map_err(|_| VERIFY)?;
                 paths.recheck(scope, &after_file, end).map_err(|_| VERIFY)?;
-                if (after.semantic == edit.semantic
-                    || edit.alternate_semantic.as_ref() == Some(&after.semantic))
+                if after_file.id.is_some()
+                    && (after.semantic == edit.semantic
+                        || edit.alternate_semantic.as_ref() == Some(&after.semantic))
                     && after.state == edit.state
                     && after.inputs == before.inputs
                     && &after.outside_scope == expected_outside_scope
@@ -516,6 +547,9 @@ impl Transaction<'_> {
                     progress.mutation = "verified_changed";
                     report["disposition"] = json!("changed");
                     report["current"] = json!(after.state);
+                    if expected.links > 1 && after_file.id != expected.id {
+                        report["splits_hard_links"] = json!(true);
+                    }
                     *expected = after_file;
                 } else {
                     if before.semantic == after.semantic

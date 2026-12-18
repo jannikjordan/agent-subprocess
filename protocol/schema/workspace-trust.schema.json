@@ -49,11 +49,16 @@
         "prior": {"$ref": "#/$defs/state"},
         "current": {"$ref": "#/$defs/state"},
         "preview_token": {"$ref": "#/$defs/token"},
+        "splits_hard_links": {"const": true},
+        "preview_note": {"type": "string", "minLength": 1, "maxLength": 256},
         "future_linked_checkouts": {"anyOf": [{"type": "null"}, {"enum": ["may_inherit", "does_not_inherit"]}]}
       },
       "if": {"properties": {"disposition": {"const": "previewed"}}},
       "then": {"required": ["preview_token"]},
-      "else": {"not": {"required": ["preview_token"]}}
+      "else": {"not": {"anyOf": [{"required": ["preview_token"]}, {"required": ["preview_note"]}]}},
+      "dependentSchemas": {
+        "splits_hard_links": {"properties": {"disposition": {"enum": ["previewed", "changed"]}}}
+      }
     },
     "error": {
       "type": "object",

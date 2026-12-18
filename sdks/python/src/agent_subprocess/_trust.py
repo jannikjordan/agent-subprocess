@@ -35,6 +35,8 @@ class WorkspaceTrustReport:
     current: WorkspaceTrustState = field(repr=False)
     preview_token: str | None = field(default=None, repr=False)
     future_linked_checkouts: str | None = field(default=None, repr=False)
+    preview_note: str | None = field(default=None, repr=False)
+    splits_hard_links: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +82,10 @@ def _optional(check):
     return Field(lambda value: value is None or check(value), required=False, unique=True)
 
 
+def _short_message(value):
+    return isinstance(value, str) and 0 < len(value) <= 256
+
+
 _STATE = {
     "stored": Field(_choice(tables.TRUST_STORED), unique=True),
     "effective": Field(_choice(tables.TRUST_EFFECTIVE), unique=True),
@@ -94,11 +100,13 @@ _REPORT = {
     "preview_token": Field(lambda value: isinstance(value, str) and bool(_TOKEN.fullmatch(value)),
                            required=False, unique=True),
     "future_linked_checkouts": _optional(_choice(tables.TRUST_LINKED_EFFECTS)),
+    "preview_note": Field(_short_message, required=False, unique=True),
+    "splits_hard_links": Field(lambda value: value is True, required=False, unique=True),
 }
 _ERROR = {
     "code": Field(_choice(tables.TRUST_CODES), unique=True),
     "reason": Field(_choice(tables.TRUST_REASONS), unique=True),
-    "message": Field(lambda value: isinstance(value, str) and 0 < len(value) <= 256, unique=True),
+    "message": Field(_short_message, unique=True),
     "effective_root": Field(_display, required=False, unique=True),
 }
 _RESULT = {
@@ -180,7 +188,9 @@ class TrustOperation:
                         {"previewed"} if self.dry_run else {"changed", "no_change"})
             mutation = "verified_changed" if disposition == "changed" else "verified_unchanged"
             if (disposition not in expected or data["mutation_state"] != mutation
-                    or ("preview_token" in report) != self.dry_run):
+                    or ("preview_token" in report) != self.dry_run
+                    or ("preview_note" in report and not self.dry_run)
+                    or ("splits_hard_links" in report and disposition not in {"previewed", "changed"})):
                 raise _bad_frame("Workspace trust report disagrees with the request.")
             for key in ("prior", "current"):
                 report[key] = WorkspaceTrustState(**report[key])

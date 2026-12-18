@@ -71,7 +71,7 @@ impl Fixture {
         let workspace = base.join("workspace");
         let profile = base.join("profile");
         fs::create_dir(&workspace).unwrap();
-        // The sidecar verifies the claims namespace ACL, which names the worker SID on Windows.
+        // Make a private synthetic profile before opening its sidecar.
         crate::claims::Namespace::new()
             .unwrap()
             .create_directory(&profile)
@@ -444,11 +444,9 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         #[cfg(windows)]
         fake_cli::executable::link_directory(&alias, &aliased.profile);
         aliased.profile = alias.clone();
-        let refusal = aliased.framed(&request).await;
-        let message = refusal["error"]["message"].as_str().unwrap();
-        assert!(message.contains(alias.to_str().unwrap()), "{refusal}");
-        assert!(message.contains("profile path"), "{refusal}");
-        reason(refusal, UNSAFE.1);
+        let inspection = aliased.framed(&external_request).await;
+        assert_eq!(inspection["report"]["profile"], json!(base.join("profile")));
+        assert_eq!(inspection["report"]["current"], before["report"]["current"]);
         #[cfg(windows)]
         fs::remove_dir(&alias).unwrap();
         fs::remove_dir_all(registry).unwrap();
@@ -523,7 +521,7 @@ async fn cancellation_separates_readback_from_cleanup() {
             attempt_host_writer(paths.profile.clone());
             assert!(matches!(
                 paths.lock(),
-                Err(Problem(_, "workspace_trust_lock_busy", _, _))
+                Err(Problem(_, "workspace_trust_lock_busy", ..))
             ));
         }));
         let mut progress = Progress::new();
@@ -875,6 +873,61 @@ async fn shared_trust_frames_match_schema_and_keep_refused_store_intact() {
     assert_eq!(fs::read_to_string(&store).unwrap(), case["store_after"]);
 }
 
+#[test]
+fn trust_error_preserves_the_protocol_one_message_limit() {
+    let mut problem = UNQUALIFIED;
+    problem.2 = Cow::Owned("é".repeat(300));
+    let result = Progress::new().finish(
+        RunIdentity {
+            run_id: "message-limit".into(),
+            provider: Provider::Claude,
+        },
+        Err(problem),
+    );
+    assert_eq!(result["error"]["message"], "é".repeat(256));
+    let registry = fake_cli::schemas::registry().unwrap();
+    let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
+    assert!(validator.is_valid(&json!({"type": "finished", "workspace_trust": result})));
+}
+
+#[test]
+fn trust_schema_allows_hard_link_splits_only_when_previewed_or_changed() {
+    let registry = fake_cli::schemas::registry().unwrap();
+    let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
+    let state = json!({"stored": "absent", "effective": "undecided"});
+    for (disposition, valid) in [
+        ("inspected", false),
+        ("no_change", false),
+        ("previewed", true),
+        ("changed", true),
+    ] {
+        let mut report = json!({
+            "workspace": "fixture",
+            "profile": "fixture",
+            "disposition": disposition,
+            "prior": state,
+            "current": state,
+            "splits_hard_links": true,
+        });
+        if disposition == "previewed" {
+            report["preview_token"] = json!(format!("v1:{}", "a".repeat(64)));
+        }
+        let frame = json!({
+            "type": "finished",
+            "workspace_trust": {
+                "operation_id": "hard-link", "provider": "claude", "outcome": "success",
+                "helper_state": "stopped", "report": report,
+                "mutation_state": if disposition == "changed" {
+                    "verified_changed"
+                } else {
+                    "verified_unchanged"
+                },
+            },
+        });
+        assert_eq!(validator.is_valid(&frame), valid, "{disposition}");
+    }
+}
+
 #[tokio::test]
 async fn registry_rejects_populated_and_non_directory_paths_at_both_checks() {
     for directory in [true, false] {
@@ -1025,7 +1078,6 @@ async fn windows_reader_after_probe_refuses_rename_and_cleans_stage() {
     let mut f = reopen(base);
     let paths = Paths::new(&f.workspace, &f.home, f.profile.clone(), "config").unwrap();
     let before = paths.read_store().unwrap();
-    let access = native::claude::replace::store_access(&paths).unwrap();
     let reader = Rc::new(RefCell::new(None));
     let held = reader.clone();
     let store = paths.store.clone();
@@ -1044,10 +1096,6 @@ async fn windows_reader_after_probe_refuses_rename_and_cleans_stage() {
     assert_eq!(result["outcome"], "error", "{result}");
     assert_eq!(result["mutation_state"], "verified_unchanged", "{result}");
     assert!(paths.read_store().unwrap() == before);
-    assert_eq!(
-        native::claude::replace::store_access(&paths).unwrap(),
-        access
-    );
     assert!(fs::read_dir(&paths.profile).unwrap().all(|entry| {
         entry
             .unwrap()
@@ -1081,13 +1129,7 @@ async fn windows_stage_moved_into_live_store_survives_fence_refusal() {
     let result = f.framed(confirm(request, &preview)).await;
     assert_eq!(result["outcome"], "error", "{result}");
     assert_eq!(result["mutation_state"], "unknown", "{result}");
-    assert!(
-        result["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains(STAGE_CLEANUP_SKIPPED.2.as_ref()),
-        "{result}"
-    );
+    assert_eq!(result["error"]["reason"], VERIFY.1, "{result}");
     assert_eq!(
         fs::read(base.join("profile/config")).unwrap(),
         b"trusted\nkeep"
