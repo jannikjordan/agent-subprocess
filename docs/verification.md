@@ -526,11 +526,15 @@ status read.
 [Tagged account types](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
 [Tagged logout handler](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/account_processor.rs)
 
-Fake App Server checks run without touching a provider account. Live device
-sign-in, cancellation, status and sign-out need a disposable account and a
-proven isolated credential backend or OS identity. Sign-out qualification
-also needs a second lab session to check whether the operation revokes
-other sessions. Live rows and Linux and Windows results are pending.
+On 2026-12-18, Codex device sign-in passed live on Linux and macOS, and
+sign-out passed on macOS. On Linux without a Secret Service keyring, Codex
+logout failed and the library reported the provider's reason.
+
+Windows device sign-in and sign-out, successful Linux sign-out with a
+working Secret Service keyring, cancellation during a live device sign-in,
+and the effect of logout on other signed-in sessions remain unverified.
+Use a disposable account and an isolated credential backend or OS identity
+for those checks. Use a second session to check the scope of logout.
 
 ## Consuming project checks
 
@@ -809,10 +813,10 @@ omitted as a negative control.
 
 ### Live signed-in checks (2026-12-18)
 
-The public Python SDK ran against revision `3ac90b9` with the tested
-provider and OS pairs enabled in scratch builds. Tests used real signed-in
-profiles, disposable workspaces and a maintenance window for each trust
-operation. The tests left profile permissions unchanged and selected
+The initial checks used the public Python SDK against revision `3ac90b9`
+with the tested provider and OS pairs enabled in scratch builds. Tests used
+real signed-in profiles, disposable workspaces and a maintenance window
+for each trust operation. The tests left profile permissions unchanged and selected
 Haiku for Claude Code. The CLI versions below record the builds tested.
 
 | OS | Provider and tested CLI | Inspect, grant and revoke | Run and linked checkout evidence |
@@ -861,18 +865,23 @@ state in
 
 On macOS, the Claude sentinel ran in every state. The native CLI trust
 message tracked the effect of grant and revoke, including in the linked
-checkout. The SDK refused the configured run because of profile federation.
-The macOS library-level Claude deny, allow, deny check is pending the
-federation fix in this release.
+checkout. The SDK refused the configured run in that initial test because
+of profile federation. After the fix that lets the CLI resolve Anthropic
+profile selectors, a configured Claude run with those selectors passed
+live on macOS on 2026-12-18. A repeat of the SDK-level deny, allow, deny
+sequence with the fixed profile remains unverified.
 
-### Windows Claude Code activation
+### Windows Claude Code activation (2026-12-18)
 
 Windows live qualification on dev revision `0d4f2c2` passed with Claude
 Code 2.1.352. Testing covered elevated and filtered tokens and an
 Administrators-owned store. Claude Code's native trust check reported
 trusted after grant and untrusted after revoke. Preview and apply
 consistently refused a read-only store. Every call, including refusals,
-left no staging or temporary files.
+left no staging or temporary files. Claude workspace trust is enabled on
+Windows starting with revision `b3f3a83`. This follow-up verified native
+trust after grant and revoke. The Windows Claude linked-checkout
+inheritance and configured-run deny, allow, deny sequence remain unverified.
 
 ## Claude host authentication
 
@@ -885,4 +894,6 @@ calls `setsid()`. macOS also has an independent process-enumeration test
 that runs without a controlling terminal. The Windows tests use an
 isolated console for Ctrl+C delivery. The local macOS sandbox denies
 opening `/dev/tty`, so the positive PTY cases require a separate host.
-Isolated live sign-in and logout remain pending.
+Terminal sign-in, account status and sign-out passed live on Linux on
+2026-12-18. Live terminal sign-in and logout on macOS and Windows remain
+unverified.

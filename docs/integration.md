@@ -45,8 +45,11 @@ through your account.
 **Prerequisite.** Codex device-code sign-in must be enabled in ChatGPT
 Settings > Security (device code authorization). The library cannot enable it.
 
-See [host authentication](session-contract.md#host-authentication) for the
-sign-in, status, and sign-out APIs.
+Use the host authentication API for Codex device sign-in or Claude
+terminal sign-in, and for account status and sign-out. Codex sign-out also
+succeeds when the profile is already signed out. On Linux without a Secret
+Service keyring, Codex logout fails and the library reports the provider's
+reason. [Host authentication](session-contract.md#host-authentication)
 
 ## Wait for a one-shot result
 
@@ -352,8 +355,9 @@ load workspace settings, instructions, hooks and tool servers based on
 that trust. The separate `workspace_trusted` run acknowledgement still
 applies to each configured run.
 
-Workspace trust is available for Codex and Claude Code on Linux, macOS
-and Windows.
+Workspace trust is available and live verified for Codex and Claude Code
+on Linux, macOS and Windows. Windows checks covered elevated and filtered
+tokens. [Trust verification](verification.md#workspace-trust-qualification)
 The minimum versions are Codex 0.178.0 and Claude Code 2.1.351. Each eligible
 build must also pass runtime store, policy and readback checks. Codex
 uses `config.toml` in its default profile or the absolute `CODEX_HOME`.
@@ -448,8 +452,9 @@ For each mutation, preview the selected action with `dry_run=True`.
 Render the workspace and profile paths literally with direction isolation,
 without parsing markup or control sequences. Show the action, the prior
 and proposed stored and effective decisions, any inherited source, and the
-effect on future checkouts. Ask for explicit confirmation of that preview.
-Keep paths, tokens and reports out of logs. For example, inside exclusive
+effect on future checkouts. Show `report.preview_note` when present and
+explain the effect if `report.splits_hard_links` is true. Ask for explicit
+confirmation of that preview. Keep paths, tokens and reports out of logs. For example, inside exclusive
 maintenance windows held by the host:
 
 ```python

@@ -333,6 +333,9 @@ It validates account RPC responses at runtime. `account/read` sets
 `refreshToken` to `false`. Device sign-in starts `chatgptDeviceCode` and
 the user completes it in ChatGPT. If Codex reports device code
 authorization is disabled, the library returns `auth_device_disabled`.
+Device sign-in passed live on Linux and macOS. Sign-out passed on macOS.
+On Linux without a Secret Service keyring, Codex logout fails and the
+library reports a fixed message for the provider's reason.
 [Codex App Server authentication](https://learn.chatgpt.com/docs/app-server#authentication)
 
 Browser sign-in is unavailable. Codex may cancel another login when it
@@ -380,7 +383,9 @@ Claude mutations use the same OS-backed locking as Codex. The locks cover
 the configuration directory identity and the provider's shared native
 credential namespace. The core owns cancellation, cleanup, terminal mode
 restoration and the fresh status read after the SDK watchdog expires. Logout
-uses null handles. A failed terminal restore makes sign-in fail.
+uses null handles. A failed terminal restore makes sign-in fail. Terminal
+sign-in, status and sign-out passed live on Linux.
+[Claude authentication verification](verification.md#claude-host-authentication)
 
 ## Structured output
 
@@ -824,7 +829,8 @@ tool and MCP arrays, and `apiKeySource="none"`. Missing or contradictory startup
 data refuses the run. The same checks apply to later init and mode reports.
 
 The installed CLI resolves Anthropic profiles in configured runs. The core
-leaves the selector files unopened. For restricted runs the core directs
+leaves the selector files unopened. Configured runs with Anthropic profile
+selectors passed live on macOS. For restricted runs the core directs
 Claude Code's automatic profile discovery to a private, empty directory.
 The usual subscription store remains available. The `workspace_read` tools
 can read profile files within the allowed workspace. The core removes the

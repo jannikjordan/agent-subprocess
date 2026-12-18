@@ -9,10 +9,11 @@ triggers, size limits, API differences and prompt files.
 ## Feature vocabulary
 
 - The [case schema](../protocol/schema/conformance-case.schema.json) defines
-  the feature names allowed in `requires`. The 0.8.0 core advertises
-  `run_user_cli`, `session`, `interactive`, `interactive_event_credit`,
+  the feature names allowed in `requires`. The 0.9.0 core advertises
+  `auth`, `run_user_cli`, `session`, `interactive`, `interactive_event_credit`,
   `interactive_permission_modes`, `interactive_ephemeral`, `output_schema`,
-  `reports`, `answer_deltas` and `approval_policy` in `hello.features`.
+  `reports`, `answer_deltas`, `workspace_trust`, `approval_policy` and
+  `native_tools` in `hello.features`.
 - Provider inventory flags never appear in `requires`.
   `interactive_auto_review` and `interactive_full_access` indicate verified
   modes for a specific provider. The SDK uses the wire feature
