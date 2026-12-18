@@ -515,6 +515,17 @@ provider can cancel another login on the same host when the port is occupied.
 [Tagged account types](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
 [Tagged callback implementation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/server.rs)
 
+Codex 0.179.0 retains the parameterless `account/logout` request and empty
+object result. The handler then emits `account/updated` with a null plan
+and, when signed out, a null auth mode. The normal logout path can return
+success when there is no stored account to remove. The core confirms sign-out
+with `account/read`. Fake App Server tests cover immediate and delayed
+status updates, an already signed-out profile, invalid replies and a stalled
+status read.
+[Tagged request](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/common.rs)
+[Tagged account types](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
+[Tagged logout handler](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/account_processor.rs)
+
 Fake App Server checks run without touching a provider account. Live device
 sign-in, cancellation, status and sign-out need a disposable account and a
 proven isolated credential backend or OS identity. Sign-out qualification
