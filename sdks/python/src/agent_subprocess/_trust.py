@@ -52,6 +52,7 @@ class WorkspaceTrustResult:
     reason: str | None = None
     message: str | None = field(default=None, repr=False)
     effective_root: str | None = field(default=None, repr=False)
+    staging_attempts: tuple[str, ...] = field(default=(), repr=False)
 
 
 class WorkspaceTrustError(Exception):
@@ -81,6 +82,10 @@ def _optional(check):
     return Field(lambda value: value is None or check(value), required=False, unique=True)
 
 
+def _short_message(value):
+    return isinstance(value, str) and 0 < len(value) <= 256
+
+
 _STATE = {
     "stored": Field(_choice(tables.TRUST_STORED), unique=True),
     "effective": Field(_choice(tables.TRUST_EFFECTIVE), unique=True),
@@ -95,14 +100,17 @@ _REPORT = {
     "preview_token": Field(lambda value: isinstance(value, str) and bool(_TOKEN.fullmatch(value)),
                            required=False, unique=True),
     "future_linked_checkouts": _optional(_choice(tables.TRUST_LINKED_EFFECTS)),
-    "preview_note": Field(lambda value: isinstance(value, str) and 0 < len(value) <= 256,
-                          required=False, unique=True),
+    "preview_note": Field(_short_message, required=False, unique=True),
 }
 _ERROR = {
     "code": Field(_choice(tables.TRUST_CODES), unique=True),
     "reason": Field(_choice(tables.TRUST_REASONS), unique=True),
-    "message": Field(lambda value: isinstance(value, str) and 0 < len(value) <= 768, unique=True),
+    "message": Field(_short_message, unique=True),
     "effective_root": Field(_display, required=False, unique=True),
+    "staging_attempts": Field(
+        lambda value: isinstance(value, list) and 1 <= len(value) <= 3 and all(map(_short_message, value)),
+        inner=(None,), required=False, unique=True,
+    ),
 }
 _RESULT = {
     "operation_id": Field(lambda value: isinstance(value, str), unique=True),
@@ -190,6 +198,8 @@ class TrustOperation:
                 report[key] = WorkspaceTrustState(**report[key])
             data["report"] = WorkspaceTrustReport(**report)
         elif error is not None and report is None:
+            if "staging_attempts" in error:
+                error["staging_attempts"] = tuple(error["staging_attempts"])
             data.update(error)
         else:
             raise _bad_frame("Invalid workspace trust error.")

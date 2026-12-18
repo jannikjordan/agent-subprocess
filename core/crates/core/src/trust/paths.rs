@@ -107,7 +107,7 @@ impl Paths {
         let workspace_id = canonical_directory(workspace)?;
         let parent = canonical_directory(&profile).map_err(|problem| {
             if problem.1 == UNSAFE.1 {
-                Problem(
+                Problem::new(
                     UNSAFE.0,
                     UNSAFE.1,
                     if spelling(&profile).is_ok() {
@@ -181,7 +181,7 @@ impl Paths {
         let opened = security.open_workspace_lock(&self.open_parent()?, name.as_ref());
         #[cfg(windows)]
         let opened = security.open_workspace_lock(&self.profile.join(name));
-        let file = opened.map_err(|_| Problem(
+        let file = opened.map_err(|_| Problem::new(
                 UNQUALIFIED.0,
                 UNQUALIFIED.1,
                 Cow::Borrowed("Could not open the profile's workspace trust lock as a writable, empty regular file with safe group permissions."),
@@ -206,7 +206,7 @@ impl Paths {
         let (root, main) = screen.roots(&self.workspace).map_err(|_| UNSAFE)?;
         let main = platform::simplify(main);
         screen.attest_main_checkout(&main).map_err(|_| UNSAFE)?;
-        let mismatch = |root| Problem(SCOPE.0, SCOPE.1, SCOPE.2, root);
+        let mismatch = |root| Problem::new(SCOPE.0, SCOPE.1, SCOPE.2, root);
         if root != self.workspace || main != root {
             canonical_directory(&main)?;
             return Err(mismatch(Some(main)));
@@ -252,7 +252,7 @@ impl Paths {
             if error.kind() == io::ErrorKind::NotFound {
                 missing_store(&self.store)
             } else {
-                Problem(
+                Problem::new(
                     UNQUALIFIED.0,
                     UNQUALIFIED.1,
                     Cow::Borrowed("Could not open the provider trust store. Check that the CLI can read this file from the selected profile."),
@@ -304,7 +304,7 @@ fn missing_store(path: &Path) -> Problem {
     } else {
         "This Claude profile is missing .claude.json. Run Claude Code once in the selected profile to initialize its store and refresh any server-managed policy cache, then close it before retrying."
     };
-    Problem(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None)
+    Problem::new(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None)
 }
 
 pub(super) fn canonical_directory(path: &Path) -> Result<Identity> {
@@ -361,7 +361,7 @@ pub(super) fn store_lock_error(error: &io::Error) -> Option<Problem> {
         error.raw_os_error().map(|code| code as u32),
         Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
     )
-    .then_some(Problem(
+    .then_some(Problem::new(
         LOCKED.0,
         LOCKED.1,
         Cow::Borrowed("Another process has locked the provider trust store."),

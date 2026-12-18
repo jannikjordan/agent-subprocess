@@ -100,11 +100,29 @@ struct Problem(
     &'static str,
     Cow<'static, str>,
     Option<PathBuf>,
+    Option<Vec<String>>,
 );
+
+impl Problem {
+    const fn new(
+        code: &'static str,
+        reason: &'static str,
+        message: Cow<'static, str>,
+        root: Option<PathBuf>,
+    ) -> Self {
+        Self(code, reason, message, root, None)
+    }
+
+    #[cfg(windows)]
+    fn with_staging_attempts(mut self, attempts: Vec<String>) -> Self {
+        self.4 = Some(attempts);
+        self
+    }
+}
 
 macro_rules! problems {
     ($($name:ident => ($code:literal, $reason:literal, $message:literal)),+ $(,)?) => {
-        $(const $name: Problem = Problem($code, concat!("workspace_trust_", $reason), Cow::Borrowed($message), None);)+
+        $(const $name: Problem = Problem($code, concat!("workspace_trust_", $reason), Cow::Borrowed($message), None, None);)+
     };
 }
 problems! {
@@ -130,7 +148,7 @@ problems! {
 }
 
 #[cfg(windows)]
-const STAGE_CLEANUP_SKIPPED: Problem = Problem(
+const STAGE_CLEANUP_SKIPPED: Problem = Problem::new(
     VERIFY.0,
     VERIFY.1,
     Cow::Borrowed("Staging cleanup was skipped because the file could be the live trust store."),
@@ -138,7 +156,7 @@ const STAGE_CLEANUP_SKIPPED: Problem = Problem(
 );
 
 #[cfg(any(unix, test))]
-const DURABILITY: Problem = Problem(
+const DURABILITY: Problem = Problem::new(
     VERIFY.0,
     VERIFY.1,
     Cow::Borrowed("The workspace trust change was verified, but directory sync failed."),
@@ -243,11 +261,17 @@ impl Progress {
                 frame["outcome"] = json!("success");
                 frame["report"] = report;
             }
-            Err(Problem(code, reason, message, root)) => {
+            Err(Problem(code, reason, mut message, root, staging_attempts)) => {
+                if let Some((end, _)) = message.char_indices().nth(256) {
+                    message.to_mut().truncate(end);
+                }
                 frame["outcome"] = json!("error");
                 frame["error"] = json!({"code": code, "reason": reason, "message": message});
                 if let Some(root) = root {
                     frame["error"]["effective_root"] = json!(root);
+                }
+                if let Some(staging_attempts) = staging_attempts {
+                    frame["error"]["staging_attempts"] = json!(staging_attempts);
                 }
             }
         }

@@ -35,13 +35,13 @@ use windows_sys::Win32::{
 #[path = "windows_dacl.rs"]
 mod dacl;
 
-const ACCESS: Problem = Problem(
+const ACCESS: Problem = Problem::new(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
     Cow::Borrowed("Could not read the Claude trust store's Windows access settings."),
     None,
 );
-const DACL_MISMATCH: Problem = Problem(
+const DACL_MISMATCH: Problem = Problem::new(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
     Cow::Borrowed(
@@ -49,13 +49,13 @@ const DACL_MISMATCH: Problem = Problem(
     ),
     None,
 );
-const INHERITANCE_MISMATCH: Problem = Problem(
+const INHERITANCE_MISMATCH: Problem = Problem::new(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
     Cow::Borrowed("Explicit Windows ACEs or DACL inheritance protection changed."),
     None,
 );
-const OWNER_MISMATCH: Problem = Problem(
+const OWNER_MISMATCH: Problem = Problem::new(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
     Cow::Borrowed(
@@ -63,31 +63,31 @@ const OWNER_MISMATCH: Problem = Problem(
     ),
     None,
 );
-const READ_ONLY: Problem = Problem(
+const READ_ONLY: Problem = Problem::new(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
     Cow::Borrowed("The Claude trust store is read-only or cannot be replaced with current access."),
     None,
 );
-const ENCRYPTED: Problem = Problem(
+const ENCRYPTED: Problem = Problem::new(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
     Cow::Borrowed("The Claude trust store is encrypted and cannot be safely replaced."),
     None,
 );
-const STREAMS: Problem = Problem(
+const STREAMS: Problem = Problem::new(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
     Cow::Borrowed("The Claude trust store has alternate data streams."),
     None,
 );
-const LABEL: Problem = Problem(
+const LABEL: Problem = Problem::new(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
     Cow::Borrowed("The Claude trust store has an explicit Windows integrity label."),
     None,
 );
-const STAGE_CLEANUP: Problem = Problem(
+const STAGE_CLEANUP: Problem = Problem::new(
     VERIFY.0,
     VERIFY.1,
     Cow::Borrowed("The private workspace trust staging file could not be removed."),
@@ -501,8 +501,10 @@ fn prepare(
     // Let Windows assign the owner. An OW deny suppresses implicit owner
     // rights without denying the rights the writer needs. Check the applied
     // ACL because the filesystem may merge inherited ACEs into the copy.
-    let first_ace = restricted.find('(').unwrap_or(restricted.len());
-    restricted.insert_str(first_ace, "(D;;WO;;;OW)");
+    if !restricted.ends_with("NO_ACCESS_CONTROL") {
+        let first_ace = restricted.find('(').unwrap_or(restricted.len());
+        restricted.insert_str(first_ace, "(D;;WO;;;OW)");
+    }
     let protected = dacl::protected(&original_descriptor)?;
     let candidates = [
         ("Inherited", None),
@@ -553,18 +555,16 @@ fn prepare(
                     staged_access,
                 });
             }
-            Err(mut problem) => {
+            Err(problem) => {
                 diagnostics.push(format!("{name}: {}", problem.2));
                 if let Err(cleanup) = staged.remove() {
-                    problem.2 = Cow::Owned(diagnostics.join(" "));
-                    return Err(with_cleanup(problem, cleanup));
+                    return Err(with_cleanup(problem, cleanup).with_staging_attempts(diagnostics));
                 }
                 refusal = problem;
             }
         }
     }
-    refusal.2 = Cow::Owned(diagnostics.join(" "));
-    Err(refusal)
+    Err(refusal.with_staging_attempts(diagnostics))
 }
 
 fn sddl(access: &[u16]) -> Result<String> {
@@ -670,10 +670,18 @@ mod tests {
             },
             0
         );
-        assert!(
-            admin_enabled(),
-            "the filtered-token test requires an enabled Administrators SID before restriction"
-        );
+        if !admin_enabled() {
+            let reason = "The filtered-token test requires an enabled Administrators SID before restriction.";
+            assert_ne!(
+                std::env::var("AGENT_SUBPROCESS_REQUIRE_FILTERED_TOKEN_TEST")
+                    .as_deref()
+                    .ok(),
+                Some("1"),
+                "{reason}",
+            );
+            eprintln!("Skipping the filtered-token test because Administrators is disabled.");
+            return;
+        }
 
         let dir = TemporaryDirectory::for_test();
         let workspace = dir.path().join("workspace");
@@ -986,14 +994,18 @@ mod tests {
         .unwrap_err();
         assert!(copy_attempted.get());
         assert_eq!(error.1, DACL_MISMATCH.1);
-        assert_eq!(error.2.matches(INHERITANCE_MISMATCH.2.as_ref()).count(), 3);
-        for attempt in [
-            "Inherited",
-            "Copied owner and DACL",
-            "Default owner with restricted DACL",
-        ] {
-            assert!(error.2.contains(attempt));
-        }
+        assert_eq!(error.2, INHERITANCE_MISMATCH.2);
+        assert_eq!(
+            error.4.unwrap(),
+            [
+                format!("Inherited: {}", INHERITANCE_MISMATCH.2),
+                format!("Copied owner and DACL: {}", INHERITANCE_MISMATCH.2),
+                format!(
+                    "Default owner with restricted DACL: {}",
+                    INHERITANCE_MISMATCH.2
+                ),
+            ]
+        );
         assert!(paths.read_store().unwrap() == before);
         assert_eq!(store_access(&paths).unwrap(), original_access);
         assert_store(&paths, ORIGINAL);

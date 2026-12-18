@@ -81,7 +81,7 @@ fn project_key(native: &str) -> Result<String> {
     let wide: Vec<u16> = native.encode_utf16().chain([0]).collect();
     // SAFETY: the UTF-16 input is live and NUL-terminated.
     if unsafe { IsNormalizedString(NormalizationC, wide.as_ptr(), -1) } == 0 {
-        return Err(Problem(
+        return Err(Problem::new(
             UNSAFE.0,
             UNSAFE.1,
             Cow::Borrowed("Use a Windows Claude workspace path whose Unicode spelling is in NFC."),

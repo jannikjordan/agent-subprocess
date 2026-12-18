@@ -1676,8 +1676,10 @@ using the usual control frame.
 
 The core emits one `finished` envelope with a `workspace_trust`
 result keyed by operation ID and provider. A success carries a typed
-report and a failure carries a redacted error. Every terminal result
-carries independent states for mutation and helper teardown. Partial
-dispatch or loss of the terminal envelope may leave both states
-uncertain. See [the SDK workflow](integration.md#maintain-native-workspace-trust)
+report and a failure carries a redacted error. The error's `message` has
+a 256-character limit. A Windows replacement failure can also include
+`staging_attempts`, an ordered array of redacted candidate refusals.
+Every terminal result carries independent states for mutation and helper
+teardown. Partial dispatch or loss of the terminal envelope may leave
+both states uncertain. See [the SDK workflow](integration.md#maintain-native-workspace-trust)
 for admission and recovery.

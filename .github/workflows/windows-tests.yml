@@ -46,6 +46,8 @@ jobs:
       - name: Claude trust replacement tests
         if: matrix.python == '3.11'
         working-directory: core
+        env:
+          AGENT_SUBPROCESS_REQUIRE_FILTERED_TOKEN_TEST: '1'
         run: |
           cargo test --locked -p agent-subprocess-core --lib trust::native::claude::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

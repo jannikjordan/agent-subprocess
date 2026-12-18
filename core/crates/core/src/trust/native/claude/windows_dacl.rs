@@ -162,6 +162,7 @@ fn no_broader(original: &Descriptor, candidate: &Descriptor, same_owner: bool) -
         return Err(INHERITANCE_MISMATCH);
     }
     Ok(match (Dacl::read(original), Dacl::read(candidate)) {
+        (Some(Dacl::Unrestricted), Some(_)) => true,
         (Some(Dacl::Entries(original)), Some(Dacl::Entries(mut candidate))) => {
             let owner_rights = |ace: &Ace<'_>| ace.owner_rights && ace.effective();
             let original_owner_rights = original.iter().any(owner_rights);
@@ -246,7 +247,11 @@ fn grants_subset(original: &[Ace<'_>], inherited: &[Ace<'_>], right: u32, maximu
 mod tests {
     use super::*;
     use std::mem::ManuallyDrop;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA};
+    use windows_sys::Win32::{
+        Security::{SE_DACL_PRESENT, SECURITY_DESCRIPTOR},
+        Storage::FileSystem::{FILE_READ_DATA, FILE_WRITE_DATA},
+        System::SystemServices::SECURITY_DESCRIPTOR_REVISION,
+    };
 
     const USER: &[u8] = b"user";
     const GROUP: &[u8] = b"group";
@@ -268,6 +273,27 @@ mod tests {
 
     fn no_broader_same_owner(original: &Descriptor, candidate: &Descriptor) -> bool {
         no_broader(original, candidate, true).unwrap_or(false)
+    }
+
+    #[test]
+    fn null_dacl_allows_narrowing_with_unchanged_protection_and_another_owner() {
+        let mut null_dacl = SECURITY_DESCRIPTOR {
+            Revision: SECURITY_DESCRIPTOR_REVISION as u8,
+            Control: SE_DACL_PRESENT,
+            ..Default::default()
+        };
+        let original = ManuallyDrop::new(Descriptor(std::ptr::from_mut(&mut null_dacl).cast()));
+        with_descriptors(
+            "O:SYD:(A;;FR;;;SY)",
+            "O:SYD:P(A;;FR;;;SY)",
+            |inherited, protected| {
+                assert!(no_broader(&original, inherited, false).unwrap());
+                assert_eq!(
+                    no_broader(&original, protected, false).unwrap_err().2,
+                    INHERITANCE_MISMATCH.2,
+                );
+            },
+        );
     }
 
     #[test]

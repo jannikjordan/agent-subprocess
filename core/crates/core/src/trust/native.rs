@@ -144,7 +144,7 @@ pub(super) async fn run(
 }
 
 fn neutral_problem(message: &'static str) -> Problem {
-    Problem(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None)
+    Problem::new(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None)
 }
 
 fn check_neutral(provider: Provider, paths: &Paths, neutral: &Path) -> Result<()> {

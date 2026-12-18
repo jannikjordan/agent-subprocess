@@ -384,7 +384,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(operation_id: str, provider: Literal['codex', 'claude'], outcome: str, mutation_state: str, helper_state: str, report: agent_subprocess.WorkspaceTrustReport | None = None, code: str | None = None, reason: str | None = None, message: str | None = None, effective_root: str | None = None) -> None",
+        "signature": "(operation_id: str, provider: Literal['codex', 'claude'], outcome: str, mutation_state: str, helper_state: str, report: agent_subprocess.WorkspaceTrustReport | None = None, code: str | None = None, reason: str | None = None, message: str | None = None, effective_root: str | None = None, staging_attempts: tuple[str, ...] = ()) -> None",
         "fields": [
           {
             "name": "operation_id",
@@ -453,6 +453,13 @@
             "name": "effective_root",
             "type": "str | None",
             "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "staging_attempts",
+            "type": "tuple[str, ...]",
+            "default": "()",
             "default_factory": false,
             "repr": false
           }

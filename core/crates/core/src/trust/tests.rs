@@ -523,7 +523,7 @@ async fn cancellation_separates_readback_from_cleanup() {
             attempt_host_writer(paths.profile.clone());
             assert!(matches!(
                 paths.lock(),
-                Err(Problem(_, "workspace_trust_lock_busy", _, _))
+                Err(Problem(_, "workspace_trust_lock_busy", ..))
             ));
         }));
         let mut progress = Progress::new();
@@ -873,6 +873,26 @@ async fn shared_trust_frames_match_schema_and_keep_refused_store_intact() {
         assert_eq!(cancelled[key], case["cancelled"][key], "{cancelled}");
     }
     assert_eq!(fs::read_to_string(&store).unwrap(), case["store_after"]);
+}
+
+#[test]
+fn staging_attempts_preserve_the_protocol_one_error_message_limit() {
+    let attempts = vec!["Inherited: access refused.".to_owned(); 3];
+    let mut problem = UNQUALIFIED;
+    problem.2 = Cow::Owned("é".repeat(300));
+    problem.4 = Some(attempts.clone());
+    let result = Progress::new().finish(
+        RunIdentity {
+            run_id: "staging-test".into(),
+            provider: Provider::Claude,
+        },
+        Err(problem),
+    );
+    assert_eq!(result["error"]["message"], "é".repeat(256));
+    assert_eq!(result["error"]["staging_attempts"], json!(attempts));
+    let registry = fake_cli::schemas::registry().unwrap();
+    let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
+    assert!(validator.is_valid(&json!({"type": "finished", "workspace_trust": result})));
 }
 
 #[tokio::test]

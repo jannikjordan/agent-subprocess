@@ -39,7 +39,7 @@ pub(super) fn qualify(paths: &Paths) -> Result<()> {
 }
 
 fn qualify_file(source: &File) -> Result<()> {
-    let refuse = |message| Problem(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None);
+    let refuse = |message| Problem::new(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None);
     #[cfg(target_os = "macos")]
     {
         use std::os::macos::fs::MetadataExt as _;
@@ -129,7 +129,7 @@ fn compare_labels(
     staged: &File,
     read: impl Fn(&File) -> io::Result<Option<Vec<u8>>>,
 ) -> Result<()> {
-    let refuse = |message| Problem(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None);
+    let refuse = |message| Problem::new(UNQUALIFIED.0, UNQUALIFIED.1, Cow::Borrowed(message), None);
     let unreadable =
         |_| refuse("Could not compare the Claude store and replacement security.selinux labels.");
     if read(source).map_err(unreadable)? != read(staged).map_err(unreadable)? {
@@ -217,7 +217,7 @@ struct Staged<'a> {
     owned: bool,
 }
 
-const STAGE_CLEANUP: Problem = Problem(
+const STAGE_CLEANUP: Problem = Problem::new(
     VERIFY.0,
     VERIFY.1,
     Cow::Borrowed("The private workspace trust staging file could not be removed."),
@@ -344,7 +344,7 @@ fn replace(
     qualify_file(&source)?;
     let mut staged = Staged::new(&parent)?;
     let outcome = (|| {
-        copy_access(&source, &staged.file).map_err(|_| Problem(
+        copy_access(&source, &staged.file).map_err(|_| Problem::new(
             VERIFY.0,
             VERIFY.1,
             Cow::Borrowed("Could not copy the Claude trust store's access settings to its replacement file."),

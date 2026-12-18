@@ -8,7 +8,7 @@ use serde_json::Map;
 use tokio::io::BufReader;
 
 const FIELD: &str = "trust_level";
-const CROWDED_PARENT: Problem = Problem(
+const CROWDED_PARENT: Problem = Problem::new(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
     Cow::Borrowed(
@@ -313,7 +313,7 @@ fn check_removal(bytes: &[u8], key: &str, remove_table: bool) -> Result<bool> {
         let offset = comment.as_ptr() as usize - bytes.as_ptr() as usize;
         removed.iter().any(|range| range.contains(&offset))
     }) {
-        return Err(Problem(
+        return Err(Problem::new(
             CONFIG.0,
             CONFIG.1,
             Cow::Borrowed(

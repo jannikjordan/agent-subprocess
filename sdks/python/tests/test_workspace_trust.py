@@ -15,7 +15,7 @@ from _binaries import fake_core, needs_debug_core, real_core
 from _process_fixture import ProcessHandle, eventually, lock_byte, unlock_byte
 from _repository import REPOSITORY
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, wait_for_path, workspace_directory
-from agent_subprocess import Client, WorkspaceTrustError, _core
+from agent_subprocess import Client, WorkspaceTrustError, _core, _trust
 from agent_subprocess._trust import TrustOperation
 from agent_subprocess._wire import WireError
 
@@ -49,6 +49,31 @@ with open(sys.argv[1], "r+b") as lease:
 
 
 class TrustFixtureTest(unittest.TestCase):
+    def test_staging_attempts_are_optional_to_protocol_one_readers(self):
+        attempts = ["Inherited: " + "DACL comparison failed. " * 7] * 3
+        message = "Could not verify access to the replacement."
+        envelope = {"type": "finished", "workspace_trust": {
+            "operation_id": "fixed", "provider": "claude",
+            "outcome": "error", "mutation_state": "not_started", "helper_state": "stopped",
+            "error": {"code": "unsupported_setting", "reason": "workspace_trust_unqualified",
+                      "message": message, "staging_attempts": attempts},
+        }}
+
+        def decode():
+            operation = TrustOperation("claude", Path.cwd(), "grant", 10, True, True,
+                                       False, None, None, operation_id="fixed")
+            operation.accept(json.dumps(HELLO).encode())
+            return operation.accept(json.dumps(envelope).encode()).result
+
+        self.assertEqual(decode().staging_attempts, tuple(attempts))
+        old_fields = {key: value for key, value in _trust._ERROR.items() if key != "staging_attempts"}
+        with patch.dict(_trust._ERROR, old_fields, clear=True):
+            self.assertEqual(decode().message, message)
+            self.assertEqual(decode().staging_attempts, ())
+        envelope["workspace_trust"]["error"]["message"] = "x" * 257
+        with self.assertRaises(WireError):
+            decode()
+
     def test_windows_fixture_folds_only_ascii(self):
         from _trust_app_server import swap_ascii_case
 

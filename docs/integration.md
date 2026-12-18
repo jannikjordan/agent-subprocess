@@ -421,8 +421,8 @@ also checks read-only attributes and delete sharing, verifies the DACL of
 an empty staging file and removes it. The preview report's `preview_note`
 explains that writing, flushing and renaming can still fail, including
 when the volume is full. Apply repeats the checks with its own replacement.
-A refusal after trying candidate DACLs includes the outcome of each
-attempt. Windows activation requires live qualification.
+If staging fails, `WorkspaceTrustError.result.staging_attempts` lists the
+candidate refusals in order. Windows activation requires live qualification.
 
 The private directory for Claude's version check can be under the user's
 home, including the default Windows temporary directory. If the selected
