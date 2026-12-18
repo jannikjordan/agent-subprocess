@@ -172,7 +172,14 @@ impl Paths {
         deadline: Instant,
     ) -> Result<()> {
         scope.recheck_namespace(deadline).map_err(|_| DRIFT)?;
-        if dir_id(&self.profile)? != self.parent || &FileSnapshot::read(&self.store)? != current {
+        self.recheck_store(current, deadline)
+    }
+
+    pub(super) fn recheck_store(&self, current: &FileSnapshot, deadline: Instant) -> Result<()> {
+        crate::process::check_deadline(deadline).map_err(|_| DRIFT)?;
+        if canonical_directory(&self.profile).map_err(|_| DRIFT)? != self.parent
+            || &FileSnapshot::read(&self.store)? != current
+        {
             return Err(DRIFT);
         }
         Ok(())

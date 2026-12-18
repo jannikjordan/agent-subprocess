@@ -331,7 +331,16 @@ impl Transaction<'_> {
             .await;
         let cleanup_end = Instant::now() + Duration::from_secs(5);
         progress.helper_stopped = adapter.cleanup(cleanup_end).await;
-        if paths.recheck(&scope, &expected, cleanup_end).is_err() {
+        let scope_drift = scope.recheck_namespace(cleanup_end).is_err();
+        if paths.recheck_store(&expected, cleanup_end).is_err() {
+            progress.mutation = "unknown";
+            return Err(VERIFY);
+        }
+        if scope_drift {
+            // A changed workspace does not undo proof that the original store stayed intact.
+            if progress.helper_stopped && progress.mutation == "not_started" && result.is_err() {
+                return Err(DRIFT);
+            }
             progress.mutation = "unknown";
             return Err(VERIFY);
         }

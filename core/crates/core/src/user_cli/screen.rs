@@ -130,6 +130,87 @@ fn same_source(left: &Path, right: &Path) -> bool {
         .is_some_and(|(left, right)| left == right)
 }
 
+// Recognize the local Git config forms we can attest without following includes.
+fn ordinary_git_config(raw: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    let mut section = String::new();
+    for line in text.lines() {
+        if line.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+            return false;
+        }
+        let line = line.trim_ascii();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        // A continued line or inline assignment after a header can obscure the next directive.
+        if line.ends_with('\\') {
+            return false;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            let Some((header, trailing)) = header.rsplit_once(']') else {
+                return false;
+            };
+            if !trailing.trim_ascii().is_empty()
+                && !trailing.trim_ascii_start().starts_with(['#', ';'])
+            {
+                return false;
+            }
+            let name_end = header
+                .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '.'))
+                .unwrap_or(header.len());
+            let (name, subsection) = header.split_at(name_end);
+            let name = name.split('.').next().unwrap_or_default();
+            if name.is_empty()
+                || (!subsection.is_empty()
+                    && !subsection
+                        .trim_ascii()
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .is_some_and(|s| !s.contains('"')))
+            {
+                return false;
+            }
+            section = name.to_ascii_lowercase();
+            if matches!(section.as_str(), "include" | "includeif") {
+                return false;
+            }
+            continue;
+        }
+        let entry = line.split(['#', ';']).next().unwrap_or_default();
+        let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
+        let key = key.trim_ascii();
+        if section.is_empty()
+            || !key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        let key = key.to_ascii_lowercase();
+        match (section.as_str(), key.as_str()) {
+            ("core", "worktree") | ("extensions", "worktreeconfig" | "relativeworktrees") => {
+                return false;
+            }
+            ("core", "bare") => {
+                let value = value.trim_ascii();
+                let value = value
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(value);
+                if !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "false" | "no" | "off" | "0"
+                ) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Stamp {
     id: Identity,
@@ -501,7 +582,13 @@ impl Screen {
         let malformed = refusal(self.provider, Refusal::Discovery);
         self.directory(&git.join("objects"))?;
         self.directory(&git.join("refs"))?;
-        self.read(&git.join("config"))?;
+        if self
+            .read(&git.join("config"))?
+            .is_some_and(|raw| !ordinary_git_config(&raw))
+            || self.read(&git.join("config.worktree"))?.is_some()
+        {
+            return Err(malformed);
+        }
         let head = self
             .read(&git.join("HEAD"))?
             .ok_or_else(|| malformed.clone())?;

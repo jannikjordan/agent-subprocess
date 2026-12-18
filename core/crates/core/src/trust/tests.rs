@@ -145,6 +145,17 @@ fn state(trusted: bool) -> State {
     }
 }
 
+const ORDINARY_CONFIG: &str = "[core]\nrepositoryformatversion = 0\nbare = false\n";
+
+fn ordinary_checkout(workspace: &Path) -> PathBuf {
+    let git = workspace.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(git.join("config"), ORDINARY_CONFIG).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    git
+}
+
 impl Adapter for Fake {
     fn protect(&mut self, _: &Path, _: &Path) -> Result<()> {
         Ok(())
@@ -167,12 +178,20 @@ impl Adapter for Fake {
             return Err(VERIFY);
         }
         let text = std::str::from_utf8(raw).map_err(|_| VERIFY)?;
+        let external = text.lines().find_map(|line| {
+            let (checkout, stored) = line.strip_prefix("external\t")?.split_once('\t')?;
+            Some((Path::new(checkout), state(stored == "trusted")))
+        });
+        let effective = match &external {
+            Some((checkout, trust)) if *checkout == paths.workspace => trust.clone(),
+            _ => state(text.starts_with("trusted\n")),
+        };
         Ok(Snapshot {
             revision: text.into(),
             inputs: self.inputs(paths)?,
             semantic: json!(text),
-            outside_scope: json!(self.wrote && self.unexpected_scope),
-            state: state(text.starts_with("trusted\n")),
+            outside_scope: json!([external, self.wrote && self.unexpected_scope]),
+            state: effective,
         })
     }
 
@@ -292,16 +311,21 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         let dir = TemporaryDirectory::new().unwrap();
         let base = dir.path();
         let f = Fixture::new(base);
-        let git = f.workspace.join(".git");
-        fs::create_dir_all(git.join("objects")).unwrap();
-        fs::create_dir_all(git.join("refs/heads")).unwrap();
-        fs::write(
-            git.join("config"),
-            "[core]\nrepositoryformatversion = 0\nbare = false\n",
-        )
-        .unwrap();
+        let git = ordinary_checkout(&f.workspace);
         let head = git.join("HEAD");
+        let store = f.profile.join("config");
+        let external = base.join("external");
+        ordinary_checkout(&external);
+        let original = format!("absent\nkeep\nexternal\t{}\ttrusted", external.display());
+        fs::write(&store, &original).unwrap();
+        let mut external_request = f.request(provider, "inspect");
+        external_request["folder"] = json!(external);
+        let inspect_external = || reopen(base).framed(&external_request);
+        let before = inspect_external().await;
+        assert_eq!(before["report"]["current"]["effective"], "trusted");
+
         let request = f.request(provider, "grant");
+        fs::remove_file(&head).unwrap();
         reason(f.framed(&request).await, UNSAFE.1);
         fs::write(&head, "invalid marker").unwrap();
         reason(reopen(base).framed(&request).await, UNSAFE.1);
@@ -309,24 +333,28 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         let apply = confirm(request.clone(), &reopen(base).framed(&request).await);
         let mut f = reopen(base);
         f.adapter.before_commit = Some(Box::new(move || {
-            fs::write(head, "ref: refs/heads/raced\n").unwrap()
+            // Keep the HEAD bytes the same so the witness must catch the replacement.
+            fs::rename(&head, head.with_extension("before")).unwrap();
+            fs::write(head, "ref: refs/heads/main\n").unwrap();
         }));
-        assert_eq!(f.framed(&apply).await["error"]["reason"], VERIFY.1);
+        let refused = f.framed(&apply).await;
+        assert_eq!(refused["mutation_state"], "not_started");
+        assert_eq!(refused["helper_state"], "stopped");
+        reason(refused, DRIFT.1);
+        assert_eq!(fs::read_to_string(&store).unwrap(), original);
         fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         let apply = confirm(request.clone(), &reopen(base).framed(&request).await);
         let mut f = reopen(base);
         f.adapter.before_commit = Some(Box::new(move || {
             fs::create_dir_all(git.join("worktrees/another")).unwrap()
         }));
-        assert_eq!(f.framed(&apply).await["error"]["reason"], VERIFY.1);
-        reason(reopen(base).framed(&request).await, "workspace_trust_scope");
+        reason(f.framed(&apply).await, DRIFT.1);
+        reason(reopen(base).framed(&request).await, SCOPE.1);
         let sub = base.join("workspace/sub");
         fs::create_dir(&sub).unwrap();
         let mut child = request.clone();
         let linked = base.join("linked");
         fs::create_dir(&linked).unwrap();
-        let external = linked.join("trust-sentinel");
-        fs::write(&external, b"external checkout state").unwrap();
         let admin = base.join("workspace/.git/worktrees/another");
         fs::write(
             linked.join(".git"),
@@ -353,16 +381,27 @@ async fn scope_denies_subfolders_registrations_managed_and_last_boundary_drift()
         reason(aliased.framed(&request).await, UNSAFE.1);
         #[cfg(windows)]
         fs::remove_dir(&alias).unwrap();
-        assert_eq!(fs::read(external).unwrap(), b"external checkout state");
         fs::remove_dir_all(base.join("workspace/.git/worktrees")).unwrap();
         for managed in [None, Some("unknown"), Some("conflict")] {
             let mut f = reopen(base);
             f.adapter.managed = managed;
             assert_eq!(f.framed(&request).await["error"]["reason"], MANAGED.1);
         }
+        assert_eq!(fs::read_to_string(&store).unwrap(), original);
         assert_eq!(
-            fs::read_to_string(base.join("profile/config")).unwrap(),
-            "absent\nkeep"
+            inspect_external().await["report"]["current"],
+            before["report"]["current"]
+        );
+        let preview = reopen(base).framed(&request).await;
+        let granted = reopen(base).framed(confirm(request, &preview)).await;
+        assert_eq!(granted["mutation_state"], "verified_changed");
+        assert_eq!(
+            fs::read_to_string(&store).unwrap(),
+            original.replacen("absent", "trusted", 1)
+        );
+        assert_eq!(
+            inspect_external().await["report"]["current"],
+            before["report"]["current"]
         );
     }
 }
@@ -505,7 +544,7 @@ async fn stale_revision_detected_writer_and_namespace_replacement_refuse() {
         #[cfg(windows)]
         fake_cli::executable::link_directory(&workspace, &old);
     }));
-    reason(f.framed(&apply).await, VERIFY.1);
+    reason(f.framed(&apply).await, DRIFT.1);
     let alias = base.join("workspace");
     #[cfg(unix)]
     fs::remove_file(&alias).unwrap();
@@ -762,29 +801,70 @@ async fn registry_rejects_populated_and_non_directory_paths_at_both_checks() {
         let temp = TemporaryDirectory::new().unwrap();
         let base = temp.path();
         let f = Fixture::new(base);
-        let git = f.workspace.join(".git");
-        fs::create_dir_all(git.join("objects")).unwrap();
-        fs::create_dir_all(git.join("refs")).unwrap();
-        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let registry = ordinary_checkout(&f.workspace).join("worktrees");
+        let identity = directory.then(|| {
+            fs::create_dir(&registry).unwrap();
+            paths::canonical_directory(&registry).unwrap()
+        });
         let request = f.request("codex", "grant");
         let preview = f.framed(&request).await;
         let apply = confirm(request.clone(), &preview);
-        let registry = git.join("worktrees");
+        let changed_registry = registry.clone();
         let mut f = reopen(base);
         f.adapter.before_commit = Some(Box::new(move || {
             if directory {
-                fs::create_dir_all(registry.join("other")).unwrap();
+                fs::create_dir(changed_registry.join("other")).unwrap();
             } else {
-                fs::write(registry, b"not a directory").unwrap();
+                fs::write(changed_registry, b"not a directory").unwrap();
             }
         }));
         let refused = f.framed(apply).await;
-        reason(refused, VERIFY.1);
+        assert_eq!(refused["mutation_state"], "not_started");
+        reason(refused, DRIFT.1);
+        if let Some(identity) = identity {
+            assert_eq!(paths::canonical_directory(&registry).unwrap(), identity);
+        }
         let refused = reopen(base).framed(request).await;
         reason(refused, if directory { SCOPE.1 } else { UNSAFE.1 });
         assert_eq!(
             fs::read(base.join("profile/config")).unwrap(),
             b"absent\nkeep"
         );
+    }
+}
+
+#[tokio::test]
+async fn nonordinary_git_config_refuses_both_providers_without_touching_store() {
+    for provider in ["codex", "claude"] {
+        let temp = TemporaryDirectory::new().unwrap();
+        let base = temp.path();
+        let f = Fixture::new(base);
+        let git = ordinary_checkout(&f.workspace);
+        let request = f.request(provider, "grant");
+        let store = f.profile.join("config");
+        let original = fs::read(&store).unwrap();
+        let preview = f.framed(&request).await;
+        assert_eq!(preview["report"]["disposition"], "previewed");
+        for config in [
+            "[CoRe]\n WoRkTrEe = ../separate\n",
+            "[core]\n bare = true\n",
+            "[extensions]\n worktreeConfig = true\n",
+            "[includeIf \"gitdir:~/checkout/\"]\n path = redirect.conf\n",
+            "[core] worktree = ../separate\n",
+        ] {
+            fs::write(git.join("config"), config).unwrap();
+            let refused = reopen(base).framed(&request).await;
+            assert_eq!(refused["mutation_state"], "not_started");
+            reason(refused, UNSAFE.1);
+            assert_eq!(fs::read(&store).unwrap(), original);
+        }
+        fs::write(git.join("config"), ORDINARY_CONFIG).unwrap();
+        fs::write(
+            git.join("config.worktree"),
+            "[core]\nworktree = ../separate\n",
+        )
+        .unwrap();
+        reason(reopen(base).framed(request).await, UNSAFE.1);
+        assert_eq!(fs::read(&store).unwrap(), original);
     }
 }
