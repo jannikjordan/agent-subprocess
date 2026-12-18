@@ -822,7 +822,7 @@ Haiku for Claude Code. The CLI versions below record the builds tested.
 | macOS | Codex 0.179.0 | 10 successful inspections and 3 verified grant/revoke cycles | Configured runs refused before grant and after revoke and succeeded after grant. A linked checkout inherited trust and lost it after revocation. |
 | macOS | Claude Code 2.1.352 | 10 successful inspections and 3 verified grant/revoke cycles | The native CLI reported that it ignored the project permission rule before grant and after revoke. The message cleared after grant, including in the linked checkout, and returned there after revoke. The SDK configured run refused this profile because it used an unverified federation configuration source. |
 | Windows | Codex 0.178.0 | 10 successful inspections and 3 verified grant/revoke cycles with each of the elevated and filtered tokens | On both tokens, configured runs refused before grant and after revoke and succeeded after grant. A linked checkout inherited trust and lost it after revocation. |
-| Windows | Claude Code 2.1.352 | 10 successful inspections with each token in a scratch build that also enabled preview. Apply refused grant and revoke before staging. | Grant/revoke cycles and linked checkout inheritance could not be exercised. The core excludes this pair from activation. |
+| Windows | Claude Code 2.1.352 | 10 successful inspections with each token in a scratch build that also enabled preview. Apply refused grant and revoke before staging. | Grant/revoke cycles and linked checkout inheritance could not be exercised. |
 
 Parent and sibling trust decisions stayed unchanged. Codex `config.toml`
 was byte-identical to its pre-grant contents after revoke on all three
@@ -832,7 +832,7 @@ data during the runs, so the whole file matched byte for byte only after
 restoring the backup. On Windows, Claude's config files stayed byte-identical
 through inspection, preview and refused apply.
 
-### Evidence accepted for activation and open checks
+### Evidence from the initial activation checks
 
 | Qualification check | Codex Linux | Codex macOS | Codex Windows | Claude Linux | Claude macOS | Claude Windows |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -844,9 +844,9 @@ through inspection, preview and refused apply.
 | Explicit Haiku and project rule deny, allow, deny | Claude only | Claude only | Claude only | Live | Haiku live. Native CLI message accepted for trust state | Haiku and untrusted run live, apply refused |
 | Omit grant and omit revoke as separate controls | Both open. Live pre-grant baseline | Both open. Live pre-grant baseline | Grant omission live, revoke omission open | Both open. Live pre-grant baseline | Both open. Live pre-grant baseline | Untrusted control live, apply refused |
 
-For the five enabled pairs, activation accepted the live results above
-with fixture coverage for the open boundary checks. Live
-contention and cancellation at commit remain open. The fake adapter
+The initial activation covered five pairs, using the live results above
+and fixtures for the open boundary checks. Live contention and cancellation
+at commit remain open. The fake adapter
 exercises these cases in `dispatch_reattests_policy_installation_and_writer_before_writing`,
 `scope_denies_subfolders_registrations_managed_and_last_boundary_drift`,
 `cancellation_separates_readback_from_cleanup` and
@@ -864,6 +864,12 @@ message tracked the effect of grant and revoke, including in the linked
 checkout. The SDK refused the configured run because of profile federation.
 The macOS library-level Claude deny, allow, deny check is pending the
 federation fix in this release.
+
+### Windows Claude Code activation
+
+Windows live qualification on dev revision `0d4f2c2` passed with elevated
+and filtered tokens and covered an Administrators-owned store. Claude Code's
+native trust check reported trusted after grant and untrusted after revoke.
 
 ## Claude host authentication
 

@@ -22,7 +22,10 @@
   revoke operations with native Codex and Claude adapters, and document
   preview, confirmation and recovery. Trust operations require a
   host-enforced maintenance window. The core enables workspace trust for
-  Codex on Linux, macOS and Windows, and Claude Code on Linux and macOS.
+  Codex and Claude Code on Linux, macOS and Windows.
+  Windows live qualification on dev revision `0d4f2c2` passed with elevated
+  and filtered tokens and covered an Administrators-owned store. Claude Code's
+  native trust check reported trusted after grant and untrusted after revoke.
   [Workspace trust](docs/session-contract.md#workspace-trust-operations)
 
 ### Fixed
@@ -31,8 +34,7 @@
   creates a temporary file beside the store with Windows-assigned
   permissions and renames it over the original. Preview refuses read-only
   or delete-locked stores. Failed writes clean up the sibling temporary
-  file even if the original store disappears. Windows activation awaits
-  live qualification.
+  file even if the original store disappears.
 - Claude workspace trust on Windows accepts the default temporary directory
   under the user's home.
 

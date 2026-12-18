@@ -354,7 +354,7 @@ fn case_distinct_project_paths_are_only_aliases_if_their_identities_match() {
 
 #[cfg(test)]
 #[tokio::test]
-async fn unactivated_windows_claude_apply_refuses_before_filesystem_setup() {
+async fn windows_claude_apply_requires_executable_before_filesystem_setup() {
     let dir = TemporaryDirectory::for_test();
     let workspace = dir.path().join("workspace");
     let profile = dir.path().join("profile");
@@ -383,7 +383,7 @@ async fn unactivated_windows_claude_apply_refuses_before_filesystem_setup() {
         )
         .await
         .unwrap_err();
-        assert_eq!((failure.0, failure.1), (UNQUALIFIED.0, UNQUALIFIED.1));
+        assert_eq!((failure.0, failure.1), (MISSING.0, MISSING.1));
         assert_eq!(progress.mutation, "not_started");
         assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 1);
         assert_eq!(std::fs::read(&store).unwrap(), b"{}");

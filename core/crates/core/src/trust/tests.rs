@@ -715,11 +715,7 @@ fn trust_activates_the_live_verified_provider_platform_pairs() {
         for platform in [Platform::Linux, Platform::Darwin, Platform::Win32] {
             let active = ACTIVATED.contains(&(provider, platform));
             let result = qualify(provider, active, Some(banner));
-            if provider == Provider::Claude && platform == Platform::Win32 {
-                assert_eq!(result.unwrap_err().1, UNQUALIFIED.1);
-            } else {
-                assert!(result.is_ok(), "{provider:?} on {platform:?}");
-            }
+            assert!(result.is_ok(), "{provider:?} on {platform:?}");
         }
     }
 }

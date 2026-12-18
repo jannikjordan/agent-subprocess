@@ -30,6 +30,7 @@ const ACTIVATED: &[(Provider, Platform)] = &[
     (Provider::Codex, Platform::Win32),
     (Provider::Claude, Platform::Linux),
     (Provider::Claude, Platform::Darwin),
+    (Provider::Claude, Platform::Win32),
 ];
 
 fn minimum_version(provider: Provider) -> [u32; 3] {

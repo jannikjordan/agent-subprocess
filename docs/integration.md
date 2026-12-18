@@ -352,9 +352,8 @@ load workspace settings, instructions, hooks and tool servers based on
 that trust. The separate `workspace_trusted` run acknowledgement still
 applies to each configured run.
 
-Workspace trust is available for Codex on Linux, macOS and Windows, and
-for Claude Code on Linux and macOS. Claude Code on Windows returns
-`workspace_trust_unqualified`. The core refuses trust mutations there.
+Workspace trust is available for Codex and Claude Code on Linux, macOS
+and Windows.
 The minimum versions are Codex 0.178.0 and Claude Code 2.1.351. Each eligible
 build must also pass runtime store, policy and readback checks. Codex
 uses `config.toml` in its default profile or the absolute `CODEX_HOME`.
@@ -401,7 +400,12 @@ errors stop the atomic write. The OS assigns ownership, ACLs and labels.
 Windows assigns the replacement's owner and permissions. Preview refuses
 read-only or delete-locked stores. Windows checks staging and rename access
 during apply. The adapter refuses alternate data streams because replacement
-would discard them. Windows activation requires live qualification.
+would discard them.
+
+Windows live qualification on dev revision `0d4f2c2` passed with elevated
+and filtered tokens and covered an Administrators-owned store. Claude Code's
+native trust check reported trusted after grant and untrusted after revoke.
+
 [Claude Code 2.1.352 package](https://registry.npmjs.org/@anthropic-ai%2fclaude-code/2.1.352)
 [Codex config writer](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/utils/path-utils/src/lib.rs#L86)
 
