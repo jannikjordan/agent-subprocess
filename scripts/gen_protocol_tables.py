@@ -39,6 +39,7 @@ ENUMS = (
     ("TRUST_OUTCOMES", "workspace-trust", "/$defs/result/properties/outcome"),
     ("TRUST_MUTATIONS", "workspace-trust", "/$defs/result/properties/mutation_state"),
     ("TRUST_HELPERS", "workspace-trust", "/$defs/result/properties/helper_state"),
+    ("NATIVE_TOOL_NAMES", "common", "/$defs/native_tools/items"),
     ("PROVIDERS", "common", "/$defs/provider"),
     ("ERROR_CODES", "common", "/$defs/error_code"),
     ("RUN_ONLY_ERROR_CODES", "common", "/$defs/run_error_code/anyOf/1"),
@@ -379,6 +380,8 @@ def render_python(data: dict) -> str:
     lines.append(f"DROPPABLE = frozenset({{{rules}}})")
     lines.append(f"PERSISTENT_SESSION_COMMANDS = {tuple(load('common')['x-persistent-session-commands'])!r}")
     lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
+    lines.append(f"NATIVE_TOOL_RULES = {native_tool_rules()!r}")
+    lines.append(f"NATIVE_TOOL_CANDIDATES = frozenset({native_tool_candidates()!r})")
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
     lines.append(f"POLICY_DISABLED = {dict((row[:6], row[6]) for row in policy_tables()[1])!r}")
@@ -397,6 +400,38 @@ def render_python(data: dict) -> str:
     lines.extend(f"    {key!r}," for key in run["evidence"])
     lines.append("})")
     return "\n".join(lines) + "\n"
+
+
+def native_tool_candidates() -> tuple:
+    """Provisional routes approved for runtime checks, with their live status."""
+    keys = ("tool", "provider", "os", "operation", "permissions", "retention")
+    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["native_tool_candidates"]
+    candidates = []
+    for row in rows:
+        key = tuple(row[name] for name in keys)
+        tool, provider, os, operation, permissions, retention = key
+        # A registry row cannot activate a tool without a launch and decoder mapping.
+        if (tool != "web_search"
+                or provider not in native_tool_rules()["tools"].get(tool, ())
+                or os not in ("darwin", "linux", "win32") or operation != "run"
+                or permissions not in ("prompt_only", "workspace_read")
+                or (permissions == "workspace_read" and os != "darwin")
+                or retention != "ephemeral" or row["live_verified"] is not False
+                or key in candidates):
+            raise ValueError(f"Invalid provisional native tool route: {key}")
+        candidates.append(key)
+    return tuple(candidates)
+
+
+def native_tool_rules() -> dict:
+    """Read the shared native tool catalog and check its selector domain."""
+    rules = load("common")["x-native-tool-rules"]
+    names = load("common")["$defs"]["native_tools"]["items"]["enum"]
+    if list(rules["tools"]) != names or any(
+        not set(providers) <= {"codex", "claude"} for providers in rules["tools"].values()
+    ):
+        raise ValueError("Native tool catalog and selector domain disagree")
+    return rules
 
 
 def policy_evidence() -> tuple:
@@ -478,7 +513,7 @@ def render_rust(data: dict) -> str:
         "//! Generated from protocol/schema/run.schema.json and protocol/run-evidence.json.",
         "//! Do not edit. Regenerate with `python scripts/gen_protocol_tables.py write`.",
         "",
-        "use super::{Feature, Rule, Route};",
+        "use super::{Feature, NativeToolRoute, Rule, Route};",
         "",
     ]
     for name in ("EVENT_WINDOW_FRAMES", "EVENT_WINDOW_BYTES", "RECEIPT_BYTES", "RECEIPT_FRAMES", "TITLE_PERMITS"):
@@ -486,6 +521,14 @@ def render_rust(data: dict) -> str:
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
     for name, message in load("run")["x-configured-run"].items():
         lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
+    native = native_tool_rules()
+    tools = ", ".join(f"({rust_str(name)}, {rust_strs(providers)})" for name, providers in native["tools"].items())
+    lines.append(f"pub(super) const NATIVE_TOOLS: &[(&str, &[&str])] = &[{tools}];")
+    candidates = ", ".join("(" + ", ".join(map(rust_str, row)) + ")" for row in native_tool_candidates())
+    lines.append(f"pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[{candidates}];")
+    for name, message in native["messages"].items():
+        if name != "worker":
+            lines.append(f"pub(super) const NATIVE_{name.upper()}: &str = {rust_str(message)};")
     config = load("run")["x-approval-policy"]
     for name in ("invalid", "elevated", "unavailable"):
         lines.append(f"pub(crate) const POLICY_{name.upper()}: &str = {rust_str(config[name])};")

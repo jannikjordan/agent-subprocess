@@ -83,7 +83,7 @@ def one_of(*values) -> frozenset:
 # What each runner exercises, member by member, over the whole case: a
 # member, value or variant missing here fails the case instead of passing
 # unchecked. Lists apply their spec to each item.
-ERROR = keys("code", "message", "message_contains")
+ERROR = keys("code", "message", "message_contains", "reason", "tool", "remedy")
 RESULT = keys("status", "text", "text_repeat", "structured_output_json", error=ERROR)
 EVENT = keys("kind", "text", "activity", "report")
 CANCEL = keys("at", "after_file")
@@ -96,7 +96,7 @@ SUPPORTED = {
         operation=one_of("run", "list_providers"),
         request=keys(
             "provider", "deadline_seconds", "include_usage", "opt_in", "session", "resume_session_id", "output_schema_json",
-            "reports", "answer_deltas", prompt=keys("text", repeat=keys("text", "count")),
+            "reports", "answer_deltas", "native_tools", prompt=keys("text", repeat=keys("text", "count")),
         ),
         core=keys("scenario", "missing", "not_executable"),
         fake=keys("codex", "claude"),

@@ -1,0 +1,77 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "operation": "run",
+  "requires": [
+    "native_tools"
+  ],
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Synthetic task input."
+    },
+    "native_tools": [
+      "web_search"
+    ]
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.351 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "pro"
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "options": {
+            "--tools": "WebSearch",
+            "--allowedTools": "WebSearch",
+            "--permission-mode": "dontAsk"
+          }
+        },
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Synthetic task input."
+            }
+          },
+          {
+            "emit": {
+              "type": "stream_event",
+              "event": {
+                "type": "content_block_start",
+                "content_block": {
+                  "type": "future_tool_call",
+                  "name": "FutureTool"
+                }
+              }
+            }
+          },
+          {
+            "sleep_ms": 60000
+          }
+        ]
+      }
+    }
+  },
+  "description": "An unknown tool kind before the registry stops the run.",
+  "expect": {
+    "result": {
+      "status": "failed",
+      "text": null,
+      "error": {
+        "code": "permission_denied",
+        "tool": "FutureTool",
+        "reason": "unexpected_tool"
+      }
+    },
+    "observed": {
+      "claude": {
+        "run_stdin": "Synthetic task input."
+      }
+    }
+  }
+}

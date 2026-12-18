@@ -133,7 +133,9 @@ class OperationDiscoveryTest(unittest.TestCase):
                           'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage')
         a = entry()
         run = statuses(a)
-        self.assertEqual(tuple(run), expected_names)
+        self.assertEqual(tuple(run), (*expected_names, 'web_search', 'web_fetch', 'image_generation',
+                                     'sub_agents', 'codex_browser_use', 'codex_computer_use',
+                                     'codex_memories', 'codex_view_image'))
         self.assertEqual({name for name, value in run.items() if value.available},
                          {'text', 'reports', 'persistent', 'resume', 'timeout'} |
                          ({'workspace_read'} if sys.platform == 'darwin' else set()))

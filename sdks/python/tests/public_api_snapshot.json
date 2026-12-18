@@ -15,6 +15,7 @@
     "RateLimitWindow",
     "ReportSpec",
     "ReportType",
+    "RunArtifact",
     "RunError",
     "RunEvent",
     "RunRequest",
@@ -320,7 +321,7 @@
       "methods": {
         "feature_status": {
           "kind": "function",
-          "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] | Literal['user_cli'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] | None = None, resume: bool = False, selected: tuple[str, ...] = (), operation: Literal['run', 'interactive'] | None = None, approval_mode: str = 'ask') -> tuple[agent_subprocess.FeatureStatus, ...]",
+          "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] | Literal['user_cli'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] | None = None, resume: bool = False, selected: tuple[str, ...] = (), operation: Literal['run', 'interactive'] | None = None, approval_mode: str = 'ask', native_tools: tuple[str, ...] | list[str] = ()) -> tuple[agent_subprocess.FeatureStatus, ...]",
           "doc": "Check feature eligibility without launching a process.\n\nOmit operation for the legacy static schema, report and delta rules.\nExplicit run or interactive queries use this inventory's worker and\ncandidate facts. Interactive defaults to user_cli, persistent and ask. Each feature\nis checked together with selected. Availability means eligible to\nrequest, with deferred_checks still required at launch. Workspace trust\nis a launch prerequisite and is never authorized by discovery."
         }
       },
@@ -430,7 +431,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(name: str, available: bool, code: str | None = None, message: str | None = None, minimum_version: str | None = None, deferred_checks: tuple[str, ...] = ()) -> None",
+        "signature": "(name: str, available: bool, code: str | None = None, message: str | None = None, minimum_version: str | None = None, deferred_checks: tuple[str, ...] = (), reason: str | None = None, remedy: str | None = None, live_verified: bool | None = None) -> None",
         "fields": [
           {
             "name": "name",
@@ -471,6 +472,27 @@
             "name": "deferred_checks",
             "type": "tuple[str, ...]",
             "default": "()",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "reason",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remedy",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "live_verified",
+            "type": "bool | None",
+            "default": "None",
             "default_factory": false,
             "repr": true
           }
@@ -569,6 +591,39 @@
         ]
       }
     },
+    "RunArtifact": {
+      "kind": "class",
+      "doc": "A published image file owned by the caller.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(path: pathlib.Path, media_type: str, byte_count: int) -> None",
+        "fields": [
+          {
+            "name": "path",
+            "type": "pathlib.Path",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "media_type",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "byte_count",
+            "type": "int",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
     "RunError": {
       "kind": "class",
       "doc": "A stable error code and a summary free of raw provider diagnostics.",
@@ -576,7 +631,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(code: str, message: str) -> None",
+        "signature": "(code: str, message: str, reason: str | None = None, tool: str | None = None, remedy: str | None = None) -> None",
         "fields": [
           {
             "name": "code",
@@ -589,6 +644,27 @@
             "name": "message",
             "type": "str",
             "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "reason",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tool",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remedy",
+            "type": "str | None",
+            "default": "None",
             "default_factory": false,
             "repr": true
           }
@@ -670,7 +746,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -776,6 +852,20 @@
             "default": "False",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "native_tools",
+            "type": "tuple[str, ...] | list[str]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "artifact_dir",
+            "type": "str | pathlib.Path | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
@@ -787,7 +877,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None) -> None",
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = ()) -> None",
         "fields": [
           {
             "name": "run_id",
@@ -851,6 +941,13 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "artifacts",
+            "type": "tuple[agent_subprocess.RunArtifact, ...]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -871,7 +968,7 @@
         },
         "__init__": {
           "kind": "function",
-          "signature": "(self, code: str, message: str)",
+          "signature": "(self, code: str, message: str, reason: str | None = None, tool: str | None = None, remedy: str | None = None)",
           "doc": "Store the stable code and safe explanation for the selection."
         }
       }
@@ -1544,6 +1641,16 @@
           "doc": "Return the optional error reason.",
           "signature": "(self) -> str | None"
         },
+        "remedy": {
+          "kind": "property",
+          "doc": "Return how the caller can address the refusal.",
+          "signature": "(self) -> str | None"
+        },
+        "tool": {
+          "kind": "property",
+          "doc": "Return the native tool or setting involved in the refusal.",
+          "signature": "(self) -> str | None"
+        },
         "__init__": {
           "kind": "function",
           "signature": "(self, failure: agent_subprocess.SessionFailure)",
@@ -1605,7 +1712,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(code: str, message: str, reason: str | None = None) -> None",
+        "signature": "(code: str, message: str, reason: str | None = None, tool: str | None = None, remedy: str | None = None) -> None",
         "fields": [
           {
             "name": "code",
@@ -1623,6 +1730,20 @@
           },
           {
             "name": "reason",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tool",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remedy",
             "type": "str | None",
             "default": "None",
             "default_factory": false,
@@ -1781,7 +1902,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool, permissions: Literal['user_cli'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool, permissions: Literal['user_cli'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = ()) -> None",
         "fields": [
           {
             "name": "provider",
@@ -1906,6 +2027,13 @@
             "name": "approval_policy",
             "type": "Literal['auto_approve', 'auto_deny'] | None",
             "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "native_tools",
+            "type": "tuple[str, ...] | list[str]",
+            "default": "()",
             "default_factory": false,
             "repr": true
           }

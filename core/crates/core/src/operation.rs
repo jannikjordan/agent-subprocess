@@ -691,6 +691,10 @@ async fn execute(
     };
     let (_, session) = selection;
     let mut run = run_launch(&settings, &cwd, selection)?;
+    if request.native_web_search {
+        run.enable_web_search(request.provider, selection.0);
+        state.decoder.require_web_search();
+    }
     let schema_operand = match opt_in {
         Some((_, OptIn::Schema(schema))) => {
             state.schema = Some(SchemaRun::new(schema));
@@ -722,7 +726,22 @@ async fn execute(
         )
         .await?;
         if let Some(problem) = installation.problem {
-            return Err(Failure::new("unsupported_setting", problem).into());
+            let failure = Failure::new("unsupported_setting", problem);
+            return Err(if request.native_web_search {
+                failure.with_native_tool(
+                    "web_search",
+                    "capability_missing",
+                    match request.provider {
+                        Provider::Claude => "Select a Claude CLI with --tools and --allowedTools.",
+                        Provider::Codex => {
+                            "Select a Codex CLI with --config and hosted web search."
+                        }
+                    },
+                )
+            } else {
+                failure
+            }
+            .into());
         }
         check_subscription(
             request.provider,
@@ -1124,6 +1143,20 @@ async fn probe_provider(
                             format!("{}/{retention}", permission.name()),
                             json!(installation.missing(&[&account, &launch]).await?),
                         );
+                        if crate::run_rules::native_tool_candidate(
+                            "web_search",
+                            provider.name(),
+                            platform.name(),
+                            permission.name(),
+                            retention,
+                        ) {
+                            let mut launch = launch;
+                            launch.enable_web_search(provider, permission);
+                            route_checks.insert(
+                                format!("{}/{retention}/web_search", permission.name()),
+                                json!(installation.missing(&[&account, &launch]).await?),
+                            );
+                        }
                         for opt_in in RunOptIn::ALL {
                             let mut launch = base_run(permission, session)?;
                             if !(provider == Provider::Codex && opt_in == RunOptIn::Reports) {
@@ -2092,6 +2125,7 @@ mod schema_tests {
             persistent: false,
             resume_session_id: None,
             selector_failure: None,
+            native_web_search: false,
             output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),
             reports: WIRE_REPORTS.try_with(Clone::clone).ok(),
             answer_deltas: false,

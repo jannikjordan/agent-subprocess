@@ -14,6 +14,7 @@
     "approval_mode"
   ],
   "properties": {
+    "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
     "approval_policy": {
       "type": "string",
       "enum": [
