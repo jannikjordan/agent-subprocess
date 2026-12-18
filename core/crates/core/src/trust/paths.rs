@@ -40,6 +40,16 @@ pub(super) fn spelling(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(test, derive(Debug))]
+pub(super) struct SidecarLock(File);
+
+impl Drop for SidecarLock {
+    fn drop(&mut self) {
+        // Windows can defer releasing the lock when the handle closes.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct Paths {
     pub workspace: PathBuf,
     pub profile: PathBuf,
@@ -116,7 +126,7 @@ impl Paths {
         })
     }
 
-    pub(super) fn lock(&self) -> Result<File> {
+    pub(super) fn lock(&self) -> Result<SidecarLock> {
         let security = Namespace::new().map_err(|_| UNQUALIFIED)?;
         security
             .verify_directory(&self.profile, true)
@@ -136,7 +146,7 @@ impl Paths {
             TryLockError::WouldBlock => LOCKED,
             TryLockError::Error(_) => UNQUALIFIED,
         })?;
-        Ok(file)
+        Ok(SidecarLock(file))
     }
 
     pub(super) fn scope(

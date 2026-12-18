@@ -11,7 +11,7 @@ from unittest.mock import patch
 from _binaries import fake_core, real_core
 from _process_fixture import ProcessHandle, eventually, lock_byte, unlock_byte
 from _repository import REPOSITORY
-from _scenarios import install_sidecar, read_observations, wait_for_path, workspace_directory
+from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, wait_for_path, workspace_directory
 from agent_subprocess import Client, WorkspaceTrustError, _core
 from agent_subprocess._trust import TrustOperation
 from agent_subprocess._wire import WireError
@@ -68,7 +68,7 @@ class HostAdmission:
         self.stream.close()
 
 
-class WorkspaceTrustTest(unittest.IsolatedAsyncioTestCase):
+class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temporary = workspace_directory()
         self.addCleanup(temporary.cleanup)
@@ -104,33 +104,34 @@ class WorkspaceTrustTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_partial_dispatch_and_lost_terminal_are_unknown(self):
         for partial in (True, False):
-            with self.subTest(partial=partial):
-                steps = [{"emit": HELLO}, {"read_stdin": {"bytes": 1} if partial else {"lines": 1}}]
-                if not partial:
-                    steps.append({"spawn": {"hold_ms": 10000, "ready": "live", "release": "release", "done": "done"}})
-                client = self.fixture(*steps)
-                write = _core.CoreTransport._write
-
-                def prefix(transport, data):
-                    return write(transport, data[:1] if partial else data)
-
-                try:
-                    with (patch.object(_core.CoreTransport, "_write", prefix),
-                          patch("agent_subprocess._client.CoreTransport",
-                                side_effect=lambda *args: _core.CoreTransport(*args, watchdog_seconds=1))):
-                        with self.assertRaises(WorkspaceTrustError) as failed:
-                            await client.grant_workspace_trust("codex", self.root, maintenance_window=True,
-                                                               consent=True, preview_token=TOKEN)
-                    result = failed.exception.result
-                    self.assertEqual((result.mutation_state, result.helper_state), ("unknown", "unconfirmed"))
+            async with self.core_scope():
+                with self.subTest(partial=partial):
+                    steps = [{"emit": HELLO}, {"read_stdin": {"bytes": 1} if partial else {"lines": 1}}]
                     if not partial:
-                        self.assertTrue((self.root / "live").exists())
-                        self.assertFalse((self.root / "done").exists())
-                finally:
-                    if not partial:
-                        (self.root / "release").touch()
-                        if (self.root / "live").exists():
-                            self.assertTrue(await wait_for_path(self.root / "done", 5))
+                        steps.append({"spawn": {"hold_ms": 10000, "ready": "live", "release": "release", "done": "done"}})
+                    client = self.fixture(*steps)
+                    write = _core.CoreTransport._write
+
+                    def prefix(transport, data):
+                        return write(transport, data[:1] if partial else data)
+
+                    try:
+                        with (patch.object(_core.CoreTransport, "_write", prefix),
+                              patch("agent_subprocess._client.CoreTransport",
+                                    side_effect=lambda *args: self.scoped_transport(*args, watchdog_seconds=1))):
+                            with self.assertRaises(WorkspaceTrustError) as failed:
+                                await client.grant_workspace_trust("codex", self.root, maintenance_window=True,
+                                                                   consent=True, preview_token=TOKEN)
+                        result = failed.exception.result
+                        self.assertEqual((result.mutation_state, result.helper_state), ("unknown", "unconfirmed"))
+                        if not partial:
+                            self.assertTrue((self.root / "live").exists())
+                            self.assertFalse((self.root / "done").exists())
+                    finally:
+                        if not partial:
+                            (self.root / "release").touch()
+                            if (self.root / "live").exists():
+                                self.assertTrue(await wait_for_path(self.root / "done", 5))
 
     async def test_cancellation_keeps_validated_commit_and_teardown_states(self):
         terminal = {"type": "finished", "workspace_trust": {
@@ -165,7 +166,7 @@ class WorkspaceTrustTest(unittest.IsolatedAsyncioTestCase):
         )
         self.addCleanup((self.root / "release").touch)
         with patch("agent_subprocess._client.CoreTransport",
-                   side_effect=lambda *args: _core.CoreTransport(*args, watchdog_seconds=1)):
+                   side_effect=lambda *args: self.scoped_transport(*args, watchdog_seconds=1)):
             with self.assertRaises(WorkspaceTrustError) as failed:
                 await client.grant_workspace_trust(
                     "codex", self.root, maintenance_window=True, consent=True, preview_token=TOKEN)
@@ -201,9 +202,10 @@ class WorkspaceTrustTest(unittest.IsolatedAsyncioTestCase):
         options = dict(maintenance_window=True)
         with patch("agent_subprocess._trust.uuid4") as identifier:
             identifier.return_value.hex = "fixed"
-            client = self.fixture({"emit": HELLO}, {"read_stdin": {"lines": 1}}, {"check_frame": True},
-                                  {"emit": {"type": "finished", "workspace_trust": preview}})
-            result = await client.grant_workspace_trust("codex", folder, dry_run=True, **options)
+            async with self.core_scope():
+                client = self.fixture({"emit": HELLO}, {"read_stdin": {"lines": 1}}, {"check_frame": True},
+                                      {"emit": {"type": "finished", "workspace_trust": preview}})
+                result = await client.grant_workspace_trust("codex", folder, dry_run=True, **options)
             self.assertEqual((result.report.workspace, result.report.preview_token), (str(folder), TOKEN))
             for sensitive in (str(folder), str(self.root), TOKEN):
                 self.assertNotIn(sensitive, repr(result))
@@ -214,16 +216,17 @@ class WorkspaceTrustTest(unittest.IsolatedAsyncioTestCase):
                 steps = [{"emit": HELLO}, {"read_stdin": {"lines": 1}}]
                 if frame is not None:
                     steps += [{"touch": "written"}, {"read_stdin": {"lines": 1}}]
-                client = self.fixture(*steps, {"emit": terminal})
-                with patch.object(_core.CoreTransport, "_write", autospec=True,
-                                  side_effect=_core.CoreTransport._write) as writes:
-                    task = asyncio.create_task(client.grant_workspace_trust(
-                        "codex", folder, consent=True, preview_token=TOKEN, **options))
-                    if frame is not None:
-                        self.assertTrue(await wait_for_path(self.root / "written", 5))
-                        task.cancel()
-                    with self.assertRaises(WorkspaceTrustError) as failed:
-                        await task
+                async with self.core_scope():
+                    client = self.fixture(*steps, {"emit": terminal})
+                    with patch.object(_core.CoreTransport, "_write", autospec=True,
+                                      side_effect=_core.CoreTransport._write) as writes:
+                        task = asyncio.create_task(client.grant_workspace_trust(
+                            "codex", folder, consent=True, preview_token=TOKEN, **options))
+                        if frame is not None:
+                            self.assertTrue(await wait_for_path(self.root / "written", 5))
+                            task.cancel()
+                        with self.assertRaises(WorkspaceTrustError) as failed:
+                            await task
                 observed = failed.exception.result
                 for field in ("outcome", "mutation_state", "helper_state"):
                     self.assertEqual(getattr(observed, field), case[key][field])

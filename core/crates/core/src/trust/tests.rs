@@ -65,7 +65,11 @@ impl Fixture {
         let workspace = base.join("workspace");
         let profile = base.join("profile");
         fs::create_dir(&workspace).unwrap();
-        platform::create_private_directory(&profile).unwrap();
+        // The sidecar verifies the claims namespace ACL, which names the worker SID on Windows.
+        crate::claims::Namespace::new()
+            .unwrap()
+            .create_directory(&profile)
+            .unwrap();
         fs::write(profile.join("config"), "absent\nkeep").unwrap();
         reopen(base)
     }
@@ -867,4 +871,22 @@ async fn nonordinary_git_config_refuses_both_providers_without_touching_store() 
         reason(reopen(base).framed(request).await, UNSAFE.1);
         assert_eq!(fs::read(&store).unwrap(), original);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn the_sidecar_requires_the_worker_only_profile_acl() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let fixture = Fixture::new(dir.path());
+    let permitted = Paths::new(&fixture.workspace, dir.path(), fixture.profile, "config").unwrap();
+    assert!(permitted.lock().is_ok());
+
+    // This directory grants SYSTEM and Administrators access in addition to Owner Rights.
+    let profile = dir.path().join("probe-private");
+    platform::create_private_directory(&profile).unwrap();
+    let refused = Paths::new(&fixture.workspace, dir.path(), profile.clone(), "config").unwrap();
+    fs::write(&refused.store, b"absent\nkeep").unwrap();
+    assert_eq!(refused.lock().unwrap_err().1, UNQUALIFIED.1);
+    assert!(!profile.join(".agent-subprocess-config.lock").exists());
+    assert_eq!(fs::read(refused.store).unwrap(), b"absent\nkeep");
 }
