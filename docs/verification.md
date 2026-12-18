@@ -821,6 +821,40 @@ data during the runs, so the whole file matched byte for byte only after
 restoring the backup. On Windows, Claude's config files stayed byte-identical
 through inspection, preview and refused apply.
 
+### Evidence accepted for activation and open checks
+
+| Qualification check | Codex Linux | Codex macOS | Codex Windows | Claude Linux | Claude macOS | Claude Windows |
+| --- | --- | --- | --- | --- | --- | --- |
+| Writer admission and namespace exclusion at commit | Live pre-call writer check, boundary contention fixture-only | Same | Same, both tokens | Same | Same | Live pre-call check, apply refused |
+| Writer and namespace checks during cancellation | Fixture-only | Fixture-only | Fixture-only | Fixture-only | Fixture-only | Apply refused |
+| Intended user-layer change and unchanged parent and sibling decisions | Live | Live | Live | Live | Live | Live unchanged with apply refused |
+| Linked checkout inheritance and loss after revoke | Live | Live | Live | Live | Accepted via native CLI message | Apply refused |
+| Fresh App Server read and configured-run preflight after grant and revoke | Live | Live | Live | Codex only | Codex only | Codex only |
+| Explicit Haiku and project rule deny, allow, deny | Claude only | Claude only | Claude only | Live | Haiku live. Native CLI message accepted for trust state | Haiku and untrusted run live, apply refused |
+| Omit grant and omit revoke as separate controls | Fixture-only. Live pre-grant baseline | Fixture-only. Live pre-grant baseline | Grant omission live, revoke omission fixture-only | Fixture-only. Live pre-grant baseline | Fixture-only. Live pre-grant baseline | Untrusted control live, apply refused |
+
+For the five enabled pairs, activation accepted the live results above
+with fixture coverage for the open boundary and omission checks. Live
+contention and cancellation at commit remain open. The fake adapter
+exercises these cases in `dispatch_reattests_policy_installation_and_writer_before_writing`,
+`scope_denies_subfolders_registrations_managed_and_last_boundary_drift`,
+`cancellation_separates_readback_from_cleanup` and
+`cleanup_cancellation_keeps_verified_write_and_teardown`.
+[Rust trust fixtures](../core/crates/core/src/trust/tests.rs)
+
+The omission fixtures check that trust stays at its prior state when apply
+does not occur, including refused grant or revoke, in
+`test_native_codex_whole_layer_preview_grant_revoke_and_inverse` and
+`test_native_claude_lossless_edit_refusals_and_no_change`. Dedicated live
+omission controls remain open wherever the table records fixture coverage.
+[Python trust fixtures](../sdks/python/tests/test_workspace_trust.py)
+
+On macOS, the Claude sentinel ran in every state. The native CLI trust
+message tracked the effect of grant and revoke, including in the linked
+checkout. The SDK refused the configured run because of profile federation.
+The macOS library-level Claude deny, allow, deny check is pending the
+federation fix in this release.
+
 ## Claude host authentication
 
 Local fake-CLI checks cover restricted status, malformed post-logout
