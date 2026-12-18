@@ -35,6 +35,8 @@ struct Fake {
     reject_replacement_evidence: bool,
     #[cfg(windows)]
     windows_replace: bool,
+    #[cfg(windows)]
+    windows_before_fence: Option<Box<dyn FnOnce()>>,
     before_commit: Option<Box<dyn FnOnce()>>,
     during_commit: Option<Box<dyn FnOnce()>>,
     cleanup_check: Option<Box<dyn FnOnce()>>,
@@ -237,11 +239,17 @@ impl Adapter for Fake {
         #[cfg(windows)]
         if self.windows_replace {
             let hook = self.during_commit.take();
+            let mut before_fence = self.windows_before_fence.take();
             return native::claude::replace::commit(
                 paths,
                 edit.semantic.as_str().unwrap().as_bytes(),
                 |check| {
-                    begin(self, check)?;
+                    begin(self, &mut || {
+                        if let Some(hook) = before_fence.take() {
+                            hook();
+                        }
+                        check()
+                    })?;
                     if let Some(hook) = hook {
                         hook();
                     }
@@ -1033,6 +1041,47 @@ async fn windows_reader_after_probe_refuses_rename_and_cleans_stage() {
             .extension()
             .is_none_or(|extension| extension != "tmp")
     }));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_stage_moved_into_live_store_survives_fence_refusal() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let base = dir.path();
+    let f = Fixture::new(base);
+    let request = f.request("claude", "grant");
+    let preview = f.framed(&request).await;
+    let mut f = reopen(base);
+    let profile = f.profile.clone();
+    let store = profile.join("config");
+    f.adapter.windows_replace = true;
+    f.adapter.windows_before_fence = Some(Box::new(move || {
+        let staged = fs::read_dir(&profile)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+            .unwrap();
+        fs::rename(&store, profile.join("original")).unwrap();
+        fs::rename(staged, store).unwrap();
+    }));
+    let result = f.framed(confirm(request, &preview)).await;
+    assert_eq!(result["outcome"], "error", "{result}");
+    assert_eq!(result["mutation_state"], "unknown", "{result}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(STAGE_CLEANUP_SKIPPED.2.as_ref()),
+        "{result}"
+    );
+    assert_eq!(
+        fs::read(base.join("profile/config")).unwrap(),
+        b"trusted\nkeep"
+    );
+    assert_eq!(
+        fs::read(base.join("profile/original")).unwrap(),
+        b"absent\nkeep"
+    );
 }
 
 #[tokio::test]

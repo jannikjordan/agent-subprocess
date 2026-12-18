@@ -217,15 +217,16 @@ impl Drop for Descriptor {
 }
 
 struct Staged {
+    store: PathBuf,
     path: PathBuf,
     file: File,
     owned: bool,
 }
 
 impl Staged {
-    fn new(profile: &Path, descriptor: Option<&platform::SecurityDescriptor>) -> Result<Self> {
+    fn new(store: &Path, descriptor: Option<&platform::SecurityDescriptor>) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = profile.join(format!(
+        let path = store.parent().ok_or(CONFIG)?.join(format!(
             ".agent-subprocess-trust-{}-{}.tmp",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -252,14 +253,46 @@ impl Staged {
         // SAFETY: CreateFileW returned a new owned handle.
         let file = unsafe { File::from_raw_handle(handle) };
         Ok(Self {
+            store: store.into(),
             path,
             file,
             owned: true,
         })
     }
 
+    fn protect_live_store(&self) -> Result<File> {
+        let staged_id = identity(&self.file).map_err(|_| STAGE_CLEANUP_SKIPPED)?;
+        let entry_id = match open_entry(&self.path) {
+            Ok(file) => Some(identity(&file).map_err(|_| STAGE_CLEANUP_SKIPPED)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return Err(STAGE_CLEANUP_SKIPPED),
+        };
+        let live = open_entry(&self.store).map_err(|_| STAGE_CLEANUP_SKIPPED)?;
+        let store_id = identity(&live).map_err(|_| STAGE_CLEANUP_SKIPPED)?;
+        if staged_id == store_id || entry_id.as_ref() == Some(&store_id) {
+            return Err(STAGE_CLEANUP_SKIPPED);
+        }
+
+        // Pin the verified live entry against replacement while marking the stage for removal.
+        let store = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&self.store)
+            .map_err(|_| STAGE_CLEANUP_SKIPPED)?;
+        if identity(&store).map_err(|_| STAGE_CLEANUP_SKIPPED)? != store_id
+            || alias(&store.metadata().map_err(|_| STAGE_CLEANUP_SKIPPED)?)
+        {
+            return Err(STAGE_CLEANUP_SKIPPED);
+        }
+        Ok(store)
+    }
+
     fn remove(&mut self) -> Result<()> {
         if self.owned {
+            let _store = self
+                .protect_live_store()
+                .inspect_err(|_| self.owned = false)?;
             let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
             // SAFETY: the live handle names our file even if its pathname was swapped.
             if unsafe {
@@ -350,7 +383,7 @@ fn replace(
 
     let original_access = access(&source, SECURITY)?;
     let original_dacl = access(&source, DACL_SECURITY_INFORMATION)?;
-    let mut staged = create(&paths.profile, None)?;
+    let mut staged = create(&paths.store, None)?;
     if access(&staged.file, DACL_SECURITY_INFORMATION)? != original_dacl {
         // Remove the empty inherited file before attempting a file with the original DACL.
         staged.remove()?;
@@ -358,7 +391,7 @@ fn replace(
         let sddl = String::from_utf16(original_dacl.strip_suffix(&[0]).unwrap_or(&original_dacl))
             .map_err(|_| DACL_MISMATCH)?;
         let descriptor = platform::SecurityDescriptor::new(&sddl).map_err(|_| DACL_MISMATCH)?;
-        staged = create(&paths.profile, Some(&descriptor)).map_err(|_| DACL_MISMATCH)?;
+        staged = create(&paths.store, Some(&descriptor)).map_err(|_| DACL_MISMATCH)?;
         if !access(&staged.file, DACL_SECURITY_INFORMATION).is_ok_and(|dacl| dacl == original_dacl)
             || open(&staged.path).is_err()
         {
@@ -577,10 +610,10 @@ mod tests {
         let error = replace(
             &paths,
             |_| panic!("a mismatched DACL reached the mutation fence"),
-            |profile, descriptor| {
+            |store, descriptor| {
                 copy_attempted.set(copy_attempted.get() || descriptor.is_some());
                 // Simulate Windows accepting creation but returning its default inherited ACL.
-                Staged::new(profile, None)
+                Staged::new(store, None)
             },
             |_| panic!("trust data reached a file with a mismatched DACL"),
         )
@@ -625,7 +658,7 @@ mod tests {
     #[test]
     fn windows_empty_stage_cleanup_needs_no_path_lookup() {
         let (_dir, paths) = fixture();
-        let mut staged = Staged::new(&paths.profile, None).unwrap();
+        let mut staged = Staged::new(&paths.store, None).unwrap();
         let moved = paths.profile.join("moved");
         assert_eq!(staged.file.metadata().unwrap().len(), 0);
         fs::rename(&staged.path, &moved).unwrap();
