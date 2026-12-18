@@ -24,7 +24,7 @@ impl ProfileDirectory {
     pub(crate) fn new() -> Result<Self, Failure> {
         candidates()
             .iter()
-            .find_map(|candidate| Self::create(candidate, &random_name("agent-subprocess-claude-profiles")).ok())
+            .find_map(|candidate| Self::create(candidate, &random_name()).ok())
             .ok_or_else(|| Failure::new(
                 "core_error",
                 "The core could not reserve an isolated Claude profile directory. Check temporary directory ownership, permissions and available space.",
@@ -76,7 +76,9 @@ impl ProfileDirectory {
         let marker = match marker {
             Ok(marker) => marker,
             Err(error) => {
-                if os::remove_empty_profile_directory(base.handle(), name, &root).is_err() {
+                // Initialization did not establish ownership. Only unlink the
+                // directory if the checked entry is still empty.
+                if os::remove(base.handle(), name, &root, Kind::Directory).is_err() {
                     cleanup_diagnostic();
                 }
                 return Err(error);
@@ -86,7 +88,7 @@ impl ProfileDirectory {
             let removed = os::remove(&root.handle, marker_name, &marker, Kind::File);
             drop(marker);
             if removed
-                .and_then(|()| os::remove_empty_profile_directory(base.handle(), name, &root))
+                .and_then(|()| os::remove(base.handle(), name, &root, Kind::Directory))
                 .is_err()
             {
                 cleanup_diagnostic();
@@ -132,7 +134,7 @@ impl ProfileDirectory {
             cleanup_diagnostic();
             Failure::new(
                 "core_error",
-                "The core could not clean up an isolated Claude profile directory. Temporary entries may remain.",
+                "The core could not clean up an isolated Claude profile directory.",
             )
         })
     }
@@ -173,10 +175,10 @@ impl ProfileDirectory {
     }
 }
 
-pub(super) fn random_name(prefix: &str) -> std::ffi::OsString {
+fn random_name() -> std::ffi::OsString {
     let a = RandomState::new().hash_one(0);
     let b = RandomState::new().hash_one(1);
-    format!("{prefix}-{a:016x}{b:016x}").into()
+    format!("agent-subprocess-claude-profiles-{a:016x}{b:016x}").into()
 }
 
 fn candidates() -> Vec<PathBuf> {
@@ -204,7 +206,7 @@ fn candidates() -> Vec<PathBuf> {
 fn cleanup_diagnostic() {
     let _ = writeln!(
         io::stderr(),
-        "The core could not clean up an isolated Claude profile directory. Temporary entries may remain."
+        "The core could not clean up an isolated Claude profile directory."
     );
 }
 

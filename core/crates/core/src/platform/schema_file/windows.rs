@@ -353,14 +353,6 @@ fn open_for_cleanup(parent: &File, name: &OsStr, kind: Kind, access: u32) -> io:
     )
 }
 
-pub(super) fn remove_empty_profile_directory(
-    parent: &File,
-    name: &OsStr,
-    root: &Node,
-) -> io::Result<()> {
-    remove(parent, name, root, Kind::Directory)
-}
-
 pub(super) fn remove_tree(_parent: &File, _name: &OsStr, root: &Node) -> io::Result<()> {
     remove_contents(&root.handle, root.id.0, 0)?;
     unlink_handle(&root.handle)
