@@ -847,7 +847,9 @@ through inspection, preview and refused apply.
 | Linked checkout inheritance and loss after revoke | Live | Live | Live | Live | Accepted via native CLI message | Apply refused |
 | Fresh App Server read and configured-run preflight after grant and revoke | Live | Live | Live | Codex only | Codex only | Codex only |
 | Explicit Haiku and project rule deny, allow, deny | Claude only | Claude only | Claude only | Live | Haiku live. Native CLI message accepted for trust state | Haiku and untrusted run live, apply refused |
-| Separate omission controls exercised | Live pre-grant baseline | Live pre-grant baseline | Grant omitted live | Live pre-grant baseline | Live pre-grant baseline | Untrusted control live, apply refused |
+| Baselines and separate omission controls | Live pre-grant baseline | Live pre-grant baseline | Grant omitted live | Live pre-grant baseline | Live pre-grant baseline | Live untrusted baseline, apply refused |
+
+The separate revoke-omission control remains open for all six pairs.
 
 The initial activation covered five pairs, using the live results above
 and fake-adapter fixtures for contention and cancellation at commit. Those
@@ -872,12 +874,12 @@ card before grant, no card after grant, and a card again after revoke.
 | --- | --- | --- |
 | macOS | `2ff76b4` and `0d4f2c2` | Claude passed three configured-run trust cycles on each revision. A linked checkout inherited trust and lost it after revoke. Configured Claude runs with Anthropic profile selectors also passed. |
 | Linux | `0d4f2c2` | Claude passed three configured-run trust cycles. A linked checkout inherited trust and lost it after revoke. Codex passed three trust cycles. |
-| Windows | `0d4f2c2` | The library granted and revoked trust with elevated and filtered tokens. Claude Code 2.1.352's native trust check reported trusted after grant and untrusted after revoke in three cycles per token. The native check confirmed that a linked checkout inherited trust and lost it after revoke. |
+| Windows | Local test build of `0d4f2c2` with `(Claude, Win32)` enabled | The library granted and revoked trust with elevated and filtered tokens. Claude Code 2.1.352's native trust check reported trusted after grant and untrusted after revoke in three cycles per token. The native check confirmed that a linked checkout inherited trust and lost it after revoke. |
 
 Windows testing covered an Administrators-owned store. Preview and apply
 refused a read-only store, and all calls left no staging or temporary
-files. Claude workspace trust is enabled on Windows starting with
-revision `b3f3a83`. The library's Claude configured-run deny, allow, deny
+files. Windows Claude workspace trust activation shipped in `b3f3a83`
+(#232). The library's Claude configured-run deny, allow, deny
 sequence on Windows remains unverified.
 
 ## Claude host authentication
