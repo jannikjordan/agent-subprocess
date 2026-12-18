@@ -320,9 +320,9 @@ each with conformance cases:
   every probe and run. Discovery fixtures cover the search order.
 - The CLI's help must declare every option about to be passed, and the
   subscription sign-in is checked, before the prompt is sent.
-- `workspace_read` stays limited to the verified combinations, including
-  the macOS-only rule. The Codex project-config refusal and the Claude
-  capability checks on init carry over unchanged.
+- `workspace_read` stays limited to macOS. Linux and Windows refuse it
+  ("Workspace reads require macOS."). The Codex project-config refusal and
+  the Claude capability checks on init carry over unchanged.
 - Prompts, provider output and tool output are data. Raw provider records
   and stderr stay out of protocol errors and default logs.
 - The project never signs its binaries with an Apple or Microsoft

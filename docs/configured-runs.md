@@ -7,6 +7,13 @@ macOS, Linux and Windows. Route eligibility is checked separately from wire
 feature negotiation. Check the returned provider's
 `feature_status(operation="run", permissions="user_cli")` before offering it.
 
+A completed Codex or Claude turn can return `status="succeeded"` with
+`text=""`, for example when it performs a tool action without a final reply.
+Claude uses the native terminal text when supplied. For streams that omit
+it, only a final assistant message supplies fallback text. Unfinished or
+malformed answers and contradictory completion records fail the run.
+Read the `finished` result for the final text when streaming.
+
 The enabled cells cover ordinary ephemeral configured runs, native answer deltas
 and `auto_deny`; Claude also enables bounded `auto_approve`:
 
@@ -23,6 +30,19 @@ cause external effects. Native account spending settings, including paid overage
 remain the account owner's choice. API-key authentication and other inference
 providers are refused. Provider rate limits remain classified failures; native
 retries are bounded by cancellation and the run deadline.
+
+The following observations were made on 2026-12-18 with Codex 0.178.0 and
+Claude Code 2.1.351.
+
+- Codex user configuration can act outside the shell sandbox through
+  execpolicy rules, MCP servers such as a JavaScript REPL, and app
+  connectors. `-c mcp_servers={}` merges with the user's MCP configuration,
+  leaving their servers enabled.
+- In a standalone Claude CLI invocation, user allow rules widened the tool
+  list passed via `--allowedTools` under `dontAsk`. SDK configured runs and
+  interactive `ask` launch Claude in host `manual` mode. Both routes use
+  `user_cli` and inherit user allow rules. Review those rules before relying
+  on a host approval policy.
 
 Ordinary snapshots and explicit native answer deltas have independent
 qualification. Set `answer_deltas=True` only when the configured delta cell for

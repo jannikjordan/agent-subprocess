@@ -172,14 +172,56 @@ one writer at a time:
 3. A fresh Python client resumed the same ID, recalled the terminal turn's
    value, completed its turn and closed.
 
-This proves Python-to-terminal and terminal-to-Python continuation for that
-configuration. It does not establish untrusted-workspace behavior or
-handoff on Linux or Windows.
+This check establishes both directions on macOS with a pre-trusted workspace.
+
+### Interactive rows on Linux and Windows (2026-12-18)
+
+A driver exercised the public Python SDK with synthetic prompts and fresh
+scratch workspaces. It used the release build of core v0.8.0 and the SDK
+from revision `1db7acc`. Codex used a process-local workspace trust entry.
+
+| Platform | Tested with Claude Code, Haiku | Tested with Codex, `gpt-6-luna` (low) |
+| --- | --- | --- |
+| Linux x64 (Debian 13) | `2.1.352` | `0.179.0` |
+| Windows 11 | `2.1.351` | `0.178.0` |
+
+| Check | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
+| --- | --- | --- | --- | --- |
+| Persistent chat, two turns with recall | Pass | Pass | Pass | Pass |
+| Interactive resume with the same native ID and recall | Pass | Pass | Pass | Pass |
+| Ephemeral chat | Pass | Pass | Pass | Pass |
+| `ask`, approved write succeeds and deny or cancel leaves no file | Pass | Pass on retry | Pass | Pass |
+| `accept_edits`, write with zero host approvals | Pass | Pass | Pass | Pass |
+| `plan`, mode attested and no target file written | Pass | Pass | Pass | Pass |
+| `auto_review`, write with zero host approvals | Pass | Pass | Pass | Pass |
+| `full_access`, write with zero host approvals | Pass | Pass | Pass | Pass |
+| Switch from `ask` to `accept_edits` in a persistent chat | Pass | Pass | Pass | Pass |
+| SDK to native CLI and back with the same native ID | Pass (TUI) | Pass (`exec resume`) | Pass (print-mode resume) | Pass with note (`exec resume`) |
+
+- Both Codex `ask` checks used cancel and both Claude checks used deny.
+  Linux Codex `ask` produced no approval card on the first attempt. The
+  sandbox denied the write. Explicitly requesting escalation produced
+  command approval cards on retry. Accept wrote the file and cancel
+  interrupted the turn without writing it.
+- Claude `plan` requested a plan exit, which the app denied. Claude wrote
+  its plan file and left the workspace target absent. Codex offered a patch
+  approval, which the app declined. Mode switching succeeded in persistent
+  chats after the first attempts returned `unsupported_operation` in
+  ephemeral chats.
+- Linux Claude completed TUI handoff after the driver accepted the trust
+  prompt. Windows Claude used `claude -p --resume`, not the TUI. Codex
+  used `codex exec resume` on both platforms, not the TUI. On Windows,
+  Codex resumed the same native ID and recalled the terminal value. Two
+  attempts failed the driver's strict word-order check because the prompt
+  was ambiguous.
+- This campaign did not test untrusted-workspace behavior, Codex TUI
+  handoff, Windows Claude TUI handoff, or Claude hook and MCP isolation.
+  The interactive sessions loaded the lab accounts' native configurations.
 
 ## Live checks
 
-Live checks confirm behavior that fake CLI cases already cover. They run on
-macOS, outside CI, with the maintainer's signed-in Claude Code and Codex
+Live checks confirm behavior that fake CLI cases already cover. The runners
+below use macOS, outside CI, with the maintainer's signed-in Claude Code and Codex
 installs. Interactive checks can load the user's hooks, MCP servers and
 plugins. The runners below pass additional controls. Live Claude Code
 checks select `--model haiku` explicitly. Live Codex checks use `gpt-6-luna`
@@ -671,13 +713,29 @@ This gives the provider eight times the scheduling allowance while staying below
 the session's five-second close grace. Measuring from a provider close signal
 would not bound a provider that never sends that signal.
 
-Codex still shares one deadline for stdout EOF, zero exit and descendant
+Codex shares one deadline for stdout EOF, zero exit and descendant
 settlement, capped by the session close deadline. Claude uses the same two-second
 exit and settlement allowance after stdout drain, capped by the run deadline.
-The two Codex tests delay successful close and nonzero exit by 600 ms, so restoring
-250 ms fails them. Unreleased-file waits exercise output that never closes,
-including an unfinished frame. Cleanup still confirms the entire tree is gone
-before reporting a result. Loaded Windows verification remains a separate check.
+The Codex fixtures use stdin EOF to order late output and exit. One advances
+the test clock past the former 250 ms bound before releasing late output.
+Unreleased-file waits exercise stdout that stays open, including an unfinished
+frame. The fixtures start the descendant that holds stdout before completing
+the turn.
+Cleanup still confirms the entire tree is gone before reporting a result.
+
+The configured Codex experimental API check waits within the startup deadline
+for the required response. A fake waits for a release marker while virtual time
+passes the former one-second probe window. Stalled interruption tests advance
+to the input cutoff and let the fake observe EOF on the real clock.
+
+The loaded Windows lab run in #199 overlapped process-heavy suites. Tests that
+exercise real deadlines still depend on the OS scheduling all participating
+processes within those bounds. This includes provider startup in the lifecycle
+and inventory deadline cases, native exit and cleanup after a turn, and the
+panic cleanup watchdog. A run can legitimately expire before its fixture
+reaches a marker under starvation. The standard Windows job runs the suites
+without that competing load. Loaded Windows verification remains a separate
+check.
 
 ## Workspace trust qualification
 

@@ -147,7 +147,10 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
     async def test_configured_credit_reply_and_barrier(self):
         await self.reply_case(True)
 
-    async def reply_case(self, credited):
+    async def test_configured_tool_only_result_preserves_the_approval_receipt(self):
+        await self.reply_case(True, text='')
+
+    async def reply_case(self, credited, text='Answer'):
         for provider in ('claude', 'codex'):
             with self.subTest(provider=provider):
                 async with self.case_directory() as directory:
@@ -160,12 +163,13 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                         {'read_stdin': {'lines': 1}},
                         {'emit': control(provider, 2, 'approval_resolved', request_id='a1', reason='answered', decision='allow')},
                         {'emit': control(provider, 3, 'command_result', command_id='reply', outcome='accepted', error=None)},
-                        {'emit': dict(type='event', run_id=RUN, provider=provider, sequence=4, kind='answer_snapshot', text='Answer')},
-                        {'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider, status='succeeded', text='Answer', error=None))},
                     ]
                     if credited:
                         steps[3]['read_stdin']['lines'] = 2
-                        steps.insert(6, {'emit': dict(type='commands_done', session_ref=RUN, provider=provider, last_sequence=3, ordinary_count=1, close_id=None, status='closed', error_code=None)})
+                        steps.append({'emit': dict(type='commands_done', session_ref=RUN, provider=provider, last_sequence=3, ordinary_count=1, close_id=None, status='closed', error_code=None)})
+                    if text:
+                        steps.append({'emit': dict(type='event', run_id=RUN, provider=provider, sequence=4, kind='answer_snapshot', text=text)})
+                    steps.append({'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider, status='succeeded', text=text, error=None))})
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
                     evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
                     ids = iter([RUN, 'reply'])
@@ -181,7 +185,9 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                                         self.assertEqual(receipt.outcome, 'accepted')
                                 result = await run.wait()
                             self.assertEqual(result.status, 'succeeded', result.error)
-                            self.assertEqual(events, ['approval_request', 'approval_resolved', 'command_result', 'answer_snapshot', 'finished'])
+                            self.assertEqual(result.text, text)
+                            self.assertEqual(events, ['approval_request', 'approval_resolved', 'command_result',
+                                                      *(['answer_snapshot'] if text else []), 'finished'])
 
     async def test_missing_run_bit_leaves_core_stdin_untouched(self):
         from _scenarios import read_observations

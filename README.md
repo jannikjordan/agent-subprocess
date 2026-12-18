@@ -20,7 +20,7 @@ requested permissions.
 - Consume typed events and handle stable error codes.
 - Get JSON output validated against your schema, and structured task reports
   from Codex, on the [verified routes](docs/providers.md#feature-support).
-- Continue a saved session in the CLI's own terminal UI and back.
+- Continue a saved session in the native CLI and back.
 - Check installation, CLI compatibility and sign-in before sending a prompt.
 
 ## Run a prompt with Python
@@ -74,7 +74,8 @@ supports `auto_approve` for eligible workspace file tools. Codex configured
 
 ## Install
 
-To use the Python SDK, download the wheel for your platform from
+The Python SDK is distributed through GitHub release assets. It is
+unavailable on PyPI. Download the wheel for your platform from
 [GitHub Releases](https://github.com/jannikjordan/agent-subprocess/releases),
 check it against the release's `SHA256SUMS`, then install it in a Python
 virtual environment. For example, on macOS Apple Silicon:

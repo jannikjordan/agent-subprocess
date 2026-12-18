@@ -168,14 +168,21 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
                 let Some(text) = frame["data"]["text"].as_str() else {
                     return false;
                 };
-                if let Err(failure) = crate::operation::check_answer_bytes(
-                    text.len(),
-                    crate::operation::MAX_ANSWER_BYTES - state.bytes,
-                ) {
+                let final_answer = kind == "answer_snapshot" && frame["data"]["final"] == true;
+                let limit = crate::operation::MAX_ANSWER_BYTES;
+                // A final reconciliation replaces streamed previews, which have their own budget.
+                let remaining = if final_answer {
+                    limit
+                } else {
+                    limit - state.bytes
+                };
+                if let Err(failure) = crate::operation::check_answer_bytes(text.len(), remaining) {
                     state.failure.get_or_insert(failure);
                     return false;
                 }
-                state.bytes += text.len();
+                if !final_answer {
+                    state.bytes += text.len();
+                }
                 // Snapshots are authoritative; forward only native deltas explicitly requested.
                 if kind == "answer_snapshot" {
                     state.text = text.to_owned();
@@ -542,7 +549,7 @@ pub(crate) async fn run(
             } else {
                 execution.err().or_else(|| state.failure.take()).or_else(|| {
                     if state.interrupted { Some(cancelled()) } else {
-                        (!state.completed || state.text.trim().is_empty()).then(|| Failure::protocol("The CLI ended without a usable completed answer."))
+                        (!state.completed).then(|| Failure::protocol("The CLI ended without a completed turn."))
                     }
                 })
             };

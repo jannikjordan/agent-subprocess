@@ -36,11 +36,8 @@ impl Answer {
     ) -> Result<bool> {
         match method {
             "item/agentMessage/delta" => {
-                let item = params["itemId"]
-                    .as_str()
-                    .filter(|id| self.items.streaming(id));
-                if let (true, Some(item), Some(text)) =
-                    (self.deltas, item, params["delta"].as_str())
+                if let Some((item, text)) = self.items.delta(params, terminal)?
+                    && self.deltas
                 {
                     if self.shown.as_deref() != Some(item) {
                         // A new message replaces the display instead of extending the last one.
@@ -72,14 +69,17 @@ impl Answer {
 
     /// Publish the authoritative final answer of a successfully completed turn.
     pub async fn complete(&self, turn: u64, events: &ProviderEvents) -> Result<()> {
-        let text = self
-            .items
-            .final_text()
-            .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| {
-                Failure::protocol("Codex completed the turn without one final answer.")
-            })?;
-        emit(events, turn, "answer_snapshot", json!({"text":text})).await
+        let text = self.items.final_text()?;
+        if text.is_some() || self.shown.is_some() {
+            emit(
+                events,
+                turn,
+                "answer_snapshot",
+                json!({"text":text.unwrap_or_default()}),
+            )
+            .await?;
+        }
+        Ok(())
     }
 }
 
@@ -165,8 +165,6 @@ mod tests {
             item("item/started", "c", "agentMessage", Some("commentary"), ""),
             delta("c", "thinking aloud"),
             item("item/started", "r", "reasoning", None, ""),
-            delta("r", "reasoning text"),
-            delta("unknown", "never started"),
             item(
                 "item/started",
                 "f",

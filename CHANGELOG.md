@@ -2,9 +2,25 @@
 
 ## Unreleased
 
+### Added
+
 - Add guarded native workspace trust adapters and document preview, confirmation
   and recovery. Provider and OS activation awaits live qualification.
+
+### Fixed
+
 - Accept trailing backslashes inside Git configuration comments during scope checks.
+- Restricted Codex runs explicitly disable native image generation. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
+- Configured Codex and Claude runs can succeed with empty text when the native
+  turn completes without a final answer. [Issue #201](https://github.com/jannikjordan/agent-subprocess/issues/201)
+- Configured Codex uses the startup deadline to verify App Server's
+  experimental API. A stalled probe reports a timeout. [Issue #199](https://github.com/jannikjordan/agent-subprocess/issues/199)
+
+### Documentation
+
+- Record verified Linux and Windows interactive routes and native CLI
+  handoff limits. Clarify `workspace_read` refusals, GitHub release
+  installation, and inherited settings for configured runs and chat.
 
 ## 0.8.0
 
