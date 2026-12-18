@@ -7,6 +7,7 @@ import pickle
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -208,9 +209,12 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         })
         client = Client(executables={"claude": cli})
         transport = _core.CoreTransport
+        transports = []
 
         def short_watchdog(*args, **kwargs):
-            return transport(*args, watchdog_seconds=0.1, **kwargs)
+            instance = transport(*args, watchdog_seconds=0.1, **kwargs)
+            transports.append(instance)
+            return instance
 
         with patch.object(_core, "CoreTransport", short_watchdog), patch.object(_core, "_KILL_AT_EXPIRY", True):
             operation = asyncio.create_task(client.sign_out("claude", deadline_seconds=2))
@@ -226,7 +230,11 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "auth_busy")
             finally:
                 (self.root / "release-logout").touch()
-                await asyncio.wait_for(operation, 6)
+                try:
+                    await asyncio.wait_for(operation, 6)
+                finally:
+                    if transports:
+                        await asyncio.wait_for(transports[0].closed(), 10)
 
     async def test_claude_logout_discards_output_and_rejects_malformed_post_status(self):
         for malformed in (7, {"unexpected": True}):
@@ -253,7 +261,10 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         flags = ({"creationflags": subprocess.DETACHED_PROCESS} if os.name == "nt"
                  else {"start_new_session": True})
         code = (
-            "import asyncio, sys; from agent_subprocess import Client\n"
+            "import asyncio, os, sys; from agent_subprocess import Client\n"
+            "if os.name == 'nt':\n"
+            "    import ctypes\n"
+            "    assert not ctypes.windll.kernel32.GetConsoleCP(), 'worker is not detached'\n"
             "async def main():\n"
             "    async with Client(executables={'claude': sys.argv[1]}).start_sign_in('claude', method='terminal') as op:\n"
             "        print((await op.wait()).error.code)\n"
@@ -869,9 +880,37 @@ async def _next_auth_frame(stream):
             return frame
 
 
+@contextmanager
+def _windows_console_handle(name):
+    """Borrow a console device directly, without CPython's stream access rules."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    generic_read_write = 0xC0000000
+    share_read_write = 3
+    open_existing = 3
+    handle = create(name, generic_read_write, share_read_write, None, open_existing, 0, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield ctypes.c_void_p(handle)
+    finally:
+        if not close(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
 def _windows_console_text():
     import ctypes
-    import msvcrt
 
     class Coord(ctypes.Structure):
         _fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short)]
@@ -883,8 +922,7 @@ def _windows_console_text():
         ]
 
     kernel = ctypes.windll.kernel32
-    with open("CONOUT$", "rb", buffering=0) as device:
-        handle = ctypes.c_void_p(msvcrt.get_osfhandle(device.fileno()))
+    with _windows_console_handle("CONOUT$") as handle:
         info = BufferInfo()
         assert kernel.GetConsoleScreenBufferInfo(handle, ctypes.byref(info))
         start = max(0, info.cursor.y - 2)
@@ -901,7 +939,6 @@ def _terminal_test_worker(test, fd, background):
     foreground_job = None
     if os.name == "nt":
         import ctypes
-        import msvcrt
 
         kernel = ctypes.windll.kernel32
         assert kernel.SetConsoleCtrlHandler(None, 1)
@@ -909,9 +946,8 @@ def _terminal_test_worker(test, fd, background):
         def modes():
             result = []
             for name in ("CONIN$", "CONOUT$"):
-                with open(name, "rb", buffering=0) as device:
+                with _windows_console_handle(name) as handle:
                     mode = ctypes.c_uint()
-                    handle = ctypes.c_void_p(msvcrt.get_osfhandle(device.fileno()))
                     assert kernel.GetConsoleMode(handle, ctypes.byref(mode))
                     result.append(mode.value)
             return result

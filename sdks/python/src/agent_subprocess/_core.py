@@ -544,16 +544,20 @@ class _CorePipe(asyncio.Protocol):
         self._owner._on_flushed()
 
 
+def _windows_has_console() -> bool:
+    """Check attachment to the caller's Windows console."""
+    import ctypes
+
+    return ctypes.windll.kernel32.GetConsoleCP() != 0
+
+
 def _spawn_core(core: Path, *, inherit_terminal: bool = False) -> tuple[subprocess.Popen, tuple]:
     """Start the core with three pipes; return it and the SDK's pipe ends."""
     group = _NEW_GROUP
     if os.name == "nt":
-        if inherit_terminal:
-            import ctypes
-
-            if not ctypes.windll.kernel32.GetConsoleCP():
-                # Prevent Windows from allocating a console for a headless caller.
-                group = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+        if inherit_terminal and not _windows_has_console():
+            # Keep headless auth inventory detached from a console.
+            group = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
         return _spawn_overlapped([str(core)], bufsize=0, **group)
     if inherit_terminal:
         # Keep the caller's session and terminal. A separate process group
@@ -853,10 +857,17 @@ class _CoreProcess:
         # allows a late attachment, unless the loop gives up the claim.
         if not self._may_start():
             return None
+        terminal_sign_in = (
+            isinstance(operation, AuthOperation) and operation.provider == "claude" and operation.method == "terminal"
+        )
+        if os.name == "nt" and terminal_sign_in and not _windows_has_console():
+            return self._failure(
+                RunError("unsupported_setting", "Claude terminal sign-in needs an existing Windows console."),
+                rejected=True,
+            )
         try:
             inherit_terminal = (
-                isinstance(operation, AuthOperation) and operation.method == "terminal"
-                or isinstance(operation, InventoryOperation) and operation.operation == "auth"
+                terminal_sign_in or isinstance(operation, InventoryOperation) and operation.operation == "auth"
             )
             options = {"inherit_terminal": True} if inherit_terminal else {}
             popen, self._pipes = _spawn_core(core, **options)
