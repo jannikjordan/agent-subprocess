@@ -53,7 +53,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p agent-subprocess-core --lib trust::tests::scope_denies_subfolders_registrations_managed_and_last_boundary_drift
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p agent-subprocess-core --lib trust::tests::windows_stage_moved_into_live_store_survives_fence_refusal
+          cargo test --locked -p agent-subprocess-core --lib trust::tests::windows_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p agent-subprocess-core --lib trust::tests::sidecar_serializes_processes_even_after_config_replacement
       # The SDK and example tests start the debug core, as a deployment's
       # override would, and the fakes; the manifest is the core's identity.
       - name: Build the fixtures

@@ -55,7 +55,10 @@
       },
       "if": {"properties": {"disposition": {"const": "previewed"}}},
       "then": {"required": ["preview_token"]},
-      "else": {"not": {"anyOf": [{"required": ["preview_token"]}, {"required": ["preview_note"]}]}}
+      "else": {"not": {"anyOf": [{"required": ["preview_token"]}, {"required": ["preview_note"]}]}},
+      "dependentSchemas": {
+        "splits_hard_links": {"properties": {"disposition": {"enum": ["previewed", "changed"]}}}
+      }
     },
     "error": {
       "type": "object",

@@ -25,7 +25,7 @@ const STAGE_CLEANUP: Problem = Problem::new(
 );
 
 impl<'a> Staged<'a> {
-    fn new(parent: &'a File) -> Result<Self> {
+    fn new(parent: &'a File, mode: u32) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = CString::new(format!(
             ".agent-subprocess-trust-{}-{}.tmp",
@@ -39,7 +39,7 @@ impl<'a> Staged<'a> {
                 parent.as_raw_fd(),
                 name.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                0o600,
+                mode as libc::c_uint,
             )
         };
         if fd < 0 {
@@ -138,14 +138,15 @@ fn replace(
     let target =
         CString::new(paths.store.file_name().ok_or(CONFIG)?.as_bytes()).map_err(|_| CONFIG)?;
     let original = paths.read_store()?;
-    let mut staged = Staged::new(&parent)?;
+    let mode = original.metadata.map(|(_, _, mode, _, _)| mode);
+    let mut staged = Staged::new(&parent, mode.map_or(0o600, |mode| mode & 0o777))?;
     let outcome = (|| {
         stage(&mut staged.file).map_err(|_| VERIFY)?;
-        if let Some((_, _, mode, _, _)) = original.metadata
+        if let Some(mode) = mode
             && let Err(error) = staged
                 .file
-                .set_permissions(std::fs::Permissions::from_mode(mode & 0o1777))
-            && error.kind() != io::ErrorKind::Unsupported
+                .set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))
+            && !creation_mode_is_acceptable(&error)
         {
             return Err(VERIFY);
         }
@@ -161,6 +162,20 @@ fn replace(
     })();
     staged.remove().map_err(|_| STAGE_CLEANUP)?;
     outcome
+}
+
+fn creation_mode_is_acceptable(error: &io::Error) -> bool {
+    // Claude Code 2.1.352 keeps the creation mode for these fchmod errors.
+    error.raw_os_error().is_some_and(|code| {
+        [
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::EINVAL,
+            libc::EPERM,
+        ]
+        .contains(&code)
+    })
 }
 
 fn rename(parent: &File, from: &CStr, to: &CStr, replace: bool) -> io::Result<()> {
@@ -335,12 +350,26 @@ fn replacement_uses_the_writer_uid_and_preserves_a_foreign_owned_store_mode() {
         0
     );
     original
-        .set_permissions(fs::Permissions::from_mode(0o1640))
+        .set_permissions(fs::Permissions::from_mode(0o7640))
         .unwrap();
     commit(&paths, b"{\"updated\":true}", || Ok(())).unwrap();
     let replacement = fs::metadata(&paths.store).unwrap();
     assert_eq!(original.metadata().unwrap().uid(), 65534);
     assert_eq!(replacement.uid(), writer);
-    assert_eq!(replacement.mode() & 0o7777, 0o1640);
+    assert_eq!(replacement.mode() & 0o7777, 0o7640);
     assert_eq!(fs::read(&paths.store).unwrap(), b"{\"updated\":true}");
+}
+
+#[test]
+fn unix_mode_restore_only_accepts_claudes_creation_mode_fallback_errors() {
+    for code in [libc::ENOTSUP, libc::ENOSYS, libc::EINVAL, libc::EPERM] {
+        assert!(creation_mode_is_acceptable(&io::Error::from_raw_os_error(
+            code
+        )));
+    }
+    for code in [libc::EACCES, libc::EIO] {
+        assert!(!creation_mode_is_acceptable(&io::Error::from_raw_os_error(
+            code
+        )));
+    }
 }

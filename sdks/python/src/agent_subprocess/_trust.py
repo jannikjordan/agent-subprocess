@@ -189,7 +189,8 @@ class TrustOperation:
             mutation = "verified_changed" if disposition == "changed" else "verified_unchanged"
             if (disposition not in expected or data["mutation_state"] != mutation
                     or ("preview_token" in report) != self.dry_run
-                    or ("preview_note" in report and not self.dry_run)):
+                    or ("preview_note" in report and not self.dry_run)
+                    or ("splits_hard_links" in report and disposition not in {"previewed", "changed"})):
                 raise _bad_frame("Workspace trust report disagrees with the request.")
             for key in ("prior", "current"):
                 report[key] = WorkspaceTrustState(**report[key])

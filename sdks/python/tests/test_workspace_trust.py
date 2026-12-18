@@ -74,6 +74,37 @@ class TrustFixtureTest(unittest.TestCase):
 
         self.assertEqual(swap_ascii_case(r"C:\Work.ü"), r"c:\wORK.ü")
 
+    def test_splits_hard_links_requires_preview_or_change(self):
+        state = {"stored": "absent", "effective": "undecided"}
+        for disposition, action, dry_run in (
+            ("inspected", "inspect", False), ("no_change", "grant", False),
+            ("previewed", "grant", True), ("changed", "grant", False),
+        ):
+            with self.subTest(disposition=disposition):
+                folder = Path.cwd()
+                operation = TrustOperation(
+                    "claude", folder, action, 10, True, dry_run, False, None, None,
+                    operation_id="fixed",
+                )
+                operation.accept(json.dumps(HELLO).encode())
+                report = {
+                    "workspace": str(folder), "profile": str(folder), "prior": state, "current": state,
+                    "disposition": disposition, "splits_hard_links": True,
+                }
+                if dry_run:
+                    report["preview_token"] = TOKEN
+                envelope = {"type": "finished", "workspace_trust": {
+                    "operation_id": "fixed", "provider": "claude", "outcome": "success",
+                    "helper_state": "stopped", "report": report,
+                    "mutation_state": "verified_changed" if disposition == "changed" else "verified_unchanged",
+                }}
+                data = json.dumps(envelope).encode()
+                if disposition in {"inspected", "no_change"}:
+                    with self.assertRaises(WireError):
+                        operation.accept(data)
+                else:
+                    self.assertTrue(operation.accept(data).result.report.splits_hard_links)
+
 
 class HostAdmission:
     """The host retains its lease across an uncertain SDK result."""
@@ -562,16 +593,21 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
 
     @needs_debug_core
     @unittest.skipUnless(sys.platform == "win32", "Windows read-only store")
-    async def test_claude_readonly_store_previews_and_refuses_apply_without_mutation(self):
+    async def test_claude_readonly_store_refuses_preview_and_apply_without_mutation(self):
         client, workspace, store, _ = self.native("claude")
         original = b"{}"
         store.write_bytes(original)
         options = {"maintenance_window": True}
+        preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
         store.chmod(0o444)
         try:
-            preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
-            self.assertEqual(preview.report.disposition, "previewed")
-            self.assertIn("temporary file beside the store", preview.report.preview_note)
+            with self.assertRaises(WorkspaceTrustError) as refused:
+                await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+            refusal = refused.exception.result
+            self.assertEqual(refusal.reason, "workspace_trust_unqualified", refusal.message)
+            self.assertIn("read-only", refusal.message)
+            self.assertEqual(refusal.mutation_state, "not_started")
+            self.assertIsNone(refusal.report)
             self.assertEqual(list(store.parent.glob("*.tmp")), [])
             with self.assertRaises(WorkspaceTrustError) as failed:
                 await client.grant_workspace_trust("claude", workspace, consent=True,

@@ -356,10 +356,10 @@ Workspace trust is available for Codex on Linux, macOS and Windows, and
 for Claude Code on Linux and macOS. Claude Code on Windows returns
 `workspace_trust_unqualified`. The core refuses trust mutations there.
 The minimum versions are Codex 0.178.0 and Claude Code 2.1.351. Each eligible
-build must also pass runtime store, policy and readback checks. The core
-expects an existing Codex `config.toml` in the default or absolute
-`CODEX_HOME` and an existing Claude `.claude.json` in the home directory
-or the absolute `CLAUDE_CONFIG_DIR`. Managed policy takes precedence. Claude
+build must also pass runtime store, policy and readback checks. Codex
+uses `config.toml` in its default profile or the absolute `CODEX_HOME`.
+Claude uses `.claude.json` in the home directory or the absolute
+`CLAUDE_CONFIG_DIR`. Managed policy takes precedence. Claude
 trust maintenance checks system policy files, macOS managed preferences
 or Windows registry policy where applicable, and the profile's local
 server-managed settings cache. Run Claude once in this profile so the cache is current, then
@@ -391,12 +391,17 @@ resolve to the same target before writing. A missing store represents empty
 trust state. A confirmed change initializes it through the provider's
 writer. Preview and inspection leave the store file absent.
 
-Claude stages a file beside the resolved store, flushes it, and renames it
-into place. On Unix, the replacement keeps the existing mode or starts
-at `0600` for a new file. The OS assigns ownership, ACLs and labels.
-Windows assigns the replacement's owner and permissions. The Windows
-adapter refuses alternate data streams because replacement would discard
-them. Windows activation requires live qualification.
+Claude stages a file beside the resolved store, flushes it, and renames
+it into place. On Unix, staging starts with the existing read, write and
+execute bits, subject to the umask, or `0600` for a new store. After
+writing, the adapter reapplies the full existing mode, including special
+bits. If `fchmod` returns `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`, `EINVAL`
+or `EPERM`, the replacement retains its creation permissions. Other mode
+errors stop the atomic write. The OS assigns ownership, ACLs and labels.
+Windows assigns the replacement's owner and permissions. Preview refuses
+read-only or delete-locked stores. Windows checks staging and rename access
+during apply. The adapter refuses alternate data streams because replacement
+would discard them. Windows activation requires live qualification.
 [Claude Code 2.1.352 package](https://registry.npmjs.org/@anthropic-ai%2fclaude-code/2.1.352)
 [Codex config writer](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/utils/path-utils/src/lib.rs#L86)
 

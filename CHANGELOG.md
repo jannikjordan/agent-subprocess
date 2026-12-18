@@ -29,7 +29,9 @@
 
 - Write Claude's Windows trust store the way Claude Code does. The core
   creates a temporary file beside the store with Windows-assigned
-  permissions and renames it over the original. Windows activation awaits
+  permissions and renames it over the original. Preview refuses read-only
+  or delete-locked stores. Failed writes clean up the sibling temporary
+  file even if the original store disappears. Windows activation awaits
   live qualification.
 - Claude workspace trust on Windows accepts the default temporary directory
   under the user's home.
@@ -40,9 +42,11 @@
 - Follow profile and store symlinks for workspace trust. Initialize
   missing stores on confirmed writes and report when replacement splits
   hard links.
-- Preserve Claude's Unix trust store mode on replacement and let the OS
-  assign ownership, ACLs and labels. Trust locks use filesystem permissions
-  without requiring specific owners, groups or modes.
+- Preserve Claude's Unix trust store mode, including special bits, with
+  Claude Code's fallback to creation permissions for `fchmod` errors it
+  treats as unsupported. The OS assigns ownership, ACLs and labels.
+  Trust locks use filesystem permissions without requiring specific
+  owners, groups or modes.
 - Use Claude's forward-slash project keys on Windows and clean up exact
   legacy backslash keys on revoke. Keep unrelated bytes in Claude's trust store
   (part of #228).

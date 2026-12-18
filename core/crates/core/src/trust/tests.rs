@@ -890,6 +890,44 @@ fn trust_error_preserves_the_protocol_one_message_limit() {
     assert!(validator.is_valid(&json!({"type": "finished", "workspace_trust": result})));
 }
 
+#[test]
+fn trust_schema_allows_hard_link_splits_only_when_previewed_or_changed() {
+    let registry = fake_cli::schemas::registry().unwrap();
+    let validator = fake_cli::schemas::validator(&registry, "message.schema.json").unwrap();
+    let state = json!({"stored": "absent", "effective": "undecided"});
+    for (disposition, valid) in [
+        ("inspected", false),
+        ("no_change", false),
+        ("previewed", true),
+        ("changed", true),
+    ] {
+        let mut report = json!({
+            "workspace": "fixture",
+            "profile": "fixture",
+            "disposition": disposition,
+            "prior": state,
+            "current": state,
+            "splits_hard_links": true,
+        });
+        if disposition == "previewed" {
+            report["preview_token"] = json!(format!("v1:{}", "a".repeat(64)));
+        }
+        let frame = json!({
+            "type": "finished",
+            "workspace_trust": {
+                "operation_id": "hard-link", "provider": "claude", "outcome": "success",
+                "helper_state": "stopped", "report": report,
+                "mutation_state": if disposition == "changed" {
+                    "verified_changed"
+                } else {
+                    "verified_unchanged"
+                },
+            },
+        });
+        assert_eq!(validator.is_valid(&frame), valid, "{disposition}");
+    }
+}
+
 #[tokio::test]
 async fn registry_rejects_populated_and_non_directory_paths_at_both_checks() {
     for directory in [true, false] {

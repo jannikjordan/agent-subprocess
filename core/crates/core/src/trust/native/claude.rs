@@ -371,7 +371,7 @@ impl Adapter for Claude<'_> {
         {
             replace::qualify(_paths)?;
             return Ok(Some(
-                "Apply writes and flushes a temporary file beside the store, then renames it into place.",
+                "Apply writes and flushes a temporary file beside the store, then renames it into place. Windows checks permission to create and rename that file during apply.",
             ));
         }
         #[cfg(unix)]

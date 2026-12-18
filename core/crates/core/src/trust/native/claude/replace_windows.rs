@@ -16,8 +16,9 @@ use windows_sys::Win32::{
         CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo, FindClose,
-        FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, MOVEFILE_REPLACE_EXISTING,
-        MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle, WIN32_FIND_STREAM_DATA,
+        FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, GetFinalPathNameByHandleW,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
+        WIN32_FIND_STREAM_DATA,
     },
 };
 
@@ -62,10 +63,11 @@ impl Replacement {
 }
 
 pub(super) fn qualify(paths: &Paths) -> Result<()> {
-    let source = open_source(paths)?;
-    source
-        .as_ref()
-        .map_or(Ok(()), |file| qualify_file(&paths.store, file))
+    if let Some(source) = open_source(paths)? {
+        qualify_file(&paths.store, &source)?;
+        probe_delete_access(&paths.store, &source)?;
+    }
+    Ok(())
 }
 
 fn open_source(paths: &Paths) -> Result<Option<File>> {
@@ -80,6 +82,9 @@ fn qualify_file(path: &Path, file: &File) -> Result<()> {
     let meta = file.metadata().map_err(|_| CONFIG)?;
     if !meta.is_file() || alias(&meta) {
         return Err(DRIFT);
+    }
+    if meta.permissions().readonly() {
+        return Err(READ_ONLY);
     }
     let path = platform::wide_path(path);
     let mut stream = WIN32_FIND_STREAM_DATA::default();
@@ -113,6 +118,20 @@ fn qualify_file(path: &Path, file: &File) -> Result<()> {
     } else {
         Err(UNQUALIFIED)
     }
+}
+
+fn probe_delete_access(path: &Path, source: &File) -> Result<()> {
+    // Probe delete sharing without marking the destination for deletion.
+    let probe = OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| replacement_error(&error, VERIFY))?;
+    if identity(source).map_err(|_| DRIFT)? != identity(&probe).map_err(|_| DRIFT)? {
+        return Err(DRIFT);
+    }
+    Ok(())
 }
 
 struct Staged {
@@ -167,7 +186,7 @@ impl Staged {
         })
     }
 
-    fn protect_live_store(&self) -> Result<File> {
+    fn protect_live_store(&self) -> Result<Option<File>> {
         let staged_id = identity(&self.file).map_err(|_| STAGE_CLEANUP_SKIPPED)?;
         // Pin the live entry against replacement while marking our handle for
         // removal. The stage's DACL or a swapped name may prevent reopening it.
@@ -175,14 +194,33 @@ impl Staged {
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&self.store)
-            .map_err(|_| STAGE_CLEANUP_SKIPPED)?;
-        if identity(&store).map_err(|_| STAGE_CLEANUP_SKIPPED)? == staged_id
-            || alias(&store.metadata().map_err(|_| STAGE_CLEANUP_SKIPPED)?)
-        {
+            .open(&self.store);
+        if let Ok(store) = store {
+            if identity(&store).map_err(|_| STAGE_CLEANUP_SKIPPED)? == staged_id {
+                return Err(STAGE_CLEANUP_SKIPPED);
+            }
+            if !alias(&store.metadata().map_err(|_| STAGE_CLEANUP_SKIPPED)?) {
+                return Ok(Some(store));
+            }
+        }
+        // A missing or unreadable destination cannot prevent removal of a
+        // stage that still has its original sibling name.
+        let expected = platform::wide_path(&self.path);
+        let mut current = vec![0; expected.len()];
+        // SAFETY: the live handle and output buffer are valid. Zero requests
+        // the normalized DOS path, the format used by wide_path.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                self.file.as_raw_handle(),
+                current.as_mut_ptr(),
+                current.len() as u32,
+                0,
+            )
+        } as usize;
+        if len != expected.len() - 1 || current != expected {
             return Err(STAGE_CLEANUP_SKIPPED);
         }
-        Ok(store)
+        Ok(None)
     }
 
     fn publish_new(&self, destination: &[u16]) -> io::Result<()> {
@@ -221,10 +259,8 @@ impl Staged {
         if self.owned {
             // A first-write stage excludes other rename handles until publication.
             let _store = if self.existing_store {
-                Some(
-                    self.protect_live_store()
-                        .inspect_err(|_| self.owned = false)?,
-                )
+                self.protect_live_store()
+                    .inspect_err(|_| self.owned = false)?
             } else {
                 None
             };
@@ -300,16 +336,8 @@ fn replace(
     let original = paths.read_store()?;
     if let Some(source) = &source {
         qualify_file(&paths.store, source)?;
-        // Probe delete sharing without marking the destination for deletion.
-        let probe = OpenOptions::new()
-            .access_mode(DELETE)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&paths.store)
-            .map_err(|error| replacement_error(&error, VERIFY))?;
-        if Some(identity(&source).map_err(|_| DRIFT)?) != original.id
-            || Some(identity(&probe).map_err(|_| DRIFT)?) != original.id
-        {
+        probe_delete_access(&paths.store, source)?;
+        if Some(identity(source).map_err(|_| DRIFT)?) != original.id {
             return Err(DRIFT);
         }
     } else if original.id.is_some() {
@@ -567,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_readonly_or_locked_store_refuses_apply_and_keeps_original() {
+    fn windows_readonly_or_locked_store_refuses_preview_and_apply() {
         let (_dir, paths) = fixture();
         let permissions = fs::metadata(&paths.store).unwrap().permissions();
         let mut readonly = permissions.clone();
@@ -578,11 +606,10 @@ mod tests {
                 panic!("refusal reached the mutation fence")
             })
         };
-        let error = commit(&paths, UPDATED, |check| check()).unwrap_err();
-        qualify(&paths).unwrap();
+        assert_eq!(qualify(&paths).unwrap_err().2, READ_ONLY.2);
+        assert_eq!(refused().unwrap_err().2, READ_ONLY.2);
         assert_store(&paths, ORIGINAL);
         fs::set_permissions(&paths.store, permissions).unwrap();
-        assert_eq!(error.2, READ_ONLY.2);
 
         let reader = OpenOptions::new()
             .read(true)
@@ -590,8 +617,30 @@ mod tests {
             .open(&paths.store)
             .unwrap();
         assert_eq!(refused().unwrap_err().1, LOCKED.1);
-        qualify(&paths).unwrap();
+        assert_eq!(qualify(&paths).unwrap_err().1, LOCKED.1);
         drop(reader);
+        assert_store(&paths, ORIGINAL);
+    }
+
+    #[test]
+    fn windows_cleanup_removes_sibling_when_the_store_disappears_or_is_locked() {
+        let (_dir, paths) = fixture();
+        let mut staged = Staged::new(&paths.store, true).unwrap();
+        fs::remove_file(&paths.store).unwrap();
+        staged.remove().unwrap();
+        drop(staged);
+        assert_eq!(fs::read_dir(&paths.profile).unwrap().count(), 0);
+
+        fs::write(&paths.store, ORIGINAL).unwrap();
+        let mut staged = Staged::new(&paths.store, true).unwrap();
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&paths.store)
+            .unwrap();
+        staged.remove().unwrap();
+        drop(staged);
+        drop(locked);
         assert_store(&paths, ORIGINAL);
     }
 }
