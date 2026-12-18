@@ -13,6 +13,7 @@ const SECRET: &str = "synthetic-secret-value";
 const KEY: &str = "AS_I2A_SYNTHETIC";
 const TOOL: &str = "native-approval";
 const RESERVED: &str = "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS";
+const SESSION_EXIT_TIMEOUT: &str = "session-exit:5000";
 
 struct Workspace {
     root: TempDir,
@@ -54,6 +55,13 @@ impl Workspace {
         self.host_env.push((key.into(), value.into()));
     }
 
+    fn control_timeout(&mut self, stage: &str, millis: u64) {
+        self.test_env(
+            hooks::SESSION_CONTROL_TIMEOUT,
+            format!("{stage}:{millis},{SESSION_EXIT_TIMEOUT}"),
+        );
+    }
+
     fn wait(&self, file: &str) {
         assert!(
             super::common::eventually(GIVE_UP, || self.root.path.join(file).exists()),
@@ -78,7 +86,7 @@ impl Workspace {
             (KEY.into(), SECRET.into()),
             (
                 hooks::SESSION_CONTROL_TIMEOUT.into(),
-                "session-exit:5000".into(),
+                SESSION_EXIT_TIMEOUT.into(),
             ),
         ];
         if let Some(config) = &self.config {
@@ -824,7 +832,7 @@ fn claude_early_init_is_attested_before_a_queued_prompt() {
     for (before_response, wrong_mode) in
         [(true, true), (true, false), (false, true), (false, false)]
     {
-        let work = Workspace::new();
+        let mut work = Workspace::new();
         let mut steps = initialize(None);
         let response = steps.pop().unwrap()["send"].clone();
         let bad = json!({
@@ -832,15 +840,35 @@ fn claude_early_init_is_attested_before_a_queued_prompt() {
             "cwd":if wrong_mode { &work.cwd } else { &work.root.path },
             "permissionMode":if wrong_mode { "acceptEdits" } else { "default" },
         });
-        let (first, second) = if before_response {
-            (bad, response)
+        let gated = !before_response && !hooks_ignored();
+        if gated {
+            // Model a queued prompt while attestation arrives on another pipe.
+            work.gate("claude-first-prompt-store");
+            steps.extend([
+                send(response),
+                json!({"wait_for_file":"finish-early-init"}),
+                send(bad),
+            ]);
         } else {
-            (response, bad)
-        };
-        steps.push(json!({"stdout":format!("{first}\n{second}\n")}));
+            let (first, second) = if before_response {
+                (bad, response)
+            } else {
+                (response, bad)
+            };
+            steps.push(json!({"stdout":format!("{first}\n{second}\n")}));
+        }
         let mut core = work.open(&work.script(steps, "manual", false), json!({}));
         prompt(&mut core, "must never reach Claude", "queued");
-        finish(core, Some("unsupported_setting"), "approval_request");
+        if gated {
+            work.wait("exited");
+            work.touch("finish-early-init");
+        }
+        finish_with(core, Some("unsupported_setting"), |frame| {
+            assert_ne!(frame["kind"], "approval_request", "{frame}");
+            if gated && frame["type"] == "finished" {
+                work.touch("resume");
+            }
+        });
         assert!(
             !work
                 .records()
@@ -1250,7 +1278,7 @@ fn claude_control_timeout_distinguishes_startup_and_attestation() {
     ] {
         let mut work = Workspace::new();
         let millis = if reason.is_none() { 5000 } else { 500 };
-        work.test_env(hooks::SESSION_CONTROL_TIMEOUT, format!("{stage}:{millis}"));
+        work.control_timeout(stage, millis);
         let mut steps = initialize(None);
         let attestation = stage == "claude-attestation";
         if attestation {
@@ -1341,7 +1369,8 @@ fn claude_startup_idle_and_full_table_deny_unknown_requests() {
         assert_ne!(frame["kind"], "approval_request", "{frame}");
         frame["kind"] == "turn_finished"
     });
-    work.close_after_output(&mut core, false);
+    // The final result is the barrier. No further provider output is expected.
+    close(&mut core);
     finish(core, None, "approval_request");
 }
 
@@ -1565,10 +1594,7 @@ fn claude_store_work_leaves_close_and_deadlines_responsive() {
                 } else {
                     "session-writer-claim"
                 };
-                work.test_env(
-                    hooks::SESSION_CONTROL_TIMEOUT,
-                    format!("{control}:500,session-exit:5000"),
-                );
+                work.control_timeout(control, 500);
             }
             let mut script = work.script(steps, "manual", resume);
             script["session"]["before"] = json!([{"hold_lock":"provider-live"}]);

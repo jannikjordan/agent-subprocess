@@ -1350,6 +1350,17 @@ impl<'a> Connection<'a> {
                 && (turn.outcome != Some("completed") || self.verification.is_none())
         }) {
             let outcome = turn.outcome.unwrap();
+            if outcome == "completed"
+                && let Some(text) = self.configured_turn.answer_update.take()
+            {
+                super::session_events::emit(
+                    self.events,
+                    turn.id,
+                    "answer_snapshot",
+                    json!({"text":text, "final":true}),
+                )
+                .await?;
+            }
             let event = if turn.interrupt_ack {
                 ProviderEvent::FinishedAfterInterrupt(turn.id, outcome)
             } else {

@@ -315,7 +315,7 @@ const CODEX_ROUTING_CONFIG: [&str; 5] = [
     "cli_auth_credentials_store='auto'",
     "check_for_update_on_startup=false",
 ];
-const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 17] = [
+const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 18] = [
     "web_search='disabled'",
     "project_doc_max_bytes=0",
     "project_root_markers=[]",
@@ -327,6 +327,7 @@ const CODEX_RESTRICTED_CAPABILITY_CONFIG: [&str; 17] = [
     "features.fast_mode=false",
     "features.goals=false",
     "features.hooks=false",
+    "features.image_generation=false",
     "features.memories=false",
     "features.multi_agent=false",
     "features.remote_control=false",
@@ -1276,14 +1277,19 @@ impl CodexAuthority {
         Ok(false)
     }
 
-    fn final_completion(&self) -> Option<&AssistantCompletion> {
-        let mut candidates = self.items.values().filter_map(|item| match item {
-            CodexItem::Assistant {
-                phase,
-                completion: Some(completion),
-            } if !self.has_phase || phase.as_deref() == Some("final_answer") => Some(completion),
+    fn final_candidates(&self) -> impl Iterator<Item = Option<&AssistantCompletion>> {
+        self.items.values().filter_map(|item| match item {
+            CodexItem::Assistant { phase, completion }
+                if !self.has_phase || phase.as_deref() == Some("final_answer") =>
+            {
+                Some(completion.as_ref())
+            }
             _ => None,
-        });
+        })
+    }
+
+    fn final_completion(&self) -> Option<&AssistantCompletion> {
+        let mut candidates = self.final_candidates().flatten();
         let answer = candidates.next()?;
         candidates.next().is_none().then_some(answer)
     }
@@ -1337,7 +1343,12 @@ impl CodexTurnAnswer {
             Some(AssistantItem {
                 phase: match item.get("phase") {
                     None | Some(Value::Null) => None,
-                    Some(phase) => Some(nonempty_text(phase)?),
+                    Some(phase)
+                        if matches!(phase.as_str(), Some("commentary" | "final_answer")) =>
+                    {
+                        phase.as_str()
+                    }
+                    Some(_) => return Err(invalid_record()),
                 },
                 completed_text: if completed {
                     Some(
@@ -1363,17 +1374,51 @@ impl CodexTurnAnswer {
         self.0.observe(scope, observation, terminal)
     }
 
-    /// True while a started assistant item of this turn awaits its completion.
-    pub(crate) fn streaming(&self, id: &str) -> bool {
-        matches!(
-            self.0.items.get(id),
-            Some(CodexItem::Assistant { phase, completion: None })
-                if phase.as_deref() != Some("commentary")
-        )
+    /// Validate a delta and return it if the assistant item can stream to callers.
+    pub(crate) fn delta<'a>(
+        &self,
+        params: &'a Value,
+        terminal: bool,
+    ) -> Result<Option<(&'a str, &'a str)>, Failure> {
+        let id = nonempty_text(&params["itemId"])?;
+        let text = params["delta"].as_str().ok_or_else(invalid_record)?;
+        if terminal {
+            return Err(invalid_record());
+        }
+        match self.0.items.get(id) {
+            Some(CodexItem::Assistant {
+                phase,
+                completion: None,
+            }) => Ok((phase.as_deref() != Some("commentary")).then_some((id, text))),
+            Some(CodexItem::Assistant { .. }) => Ok(None),
+            _ => Err(Failure::protocol(
+                "Codex sent a delta without a matching assistant item.",
+            )),
+        }
     }
 
-    pub(crate) fn final_text(&self) -> Option<&str> {
-        self.0.final_text()
+    pub(crate) fn final_text(&self) -> Result<Option<&str>, Failure> {
+        if self.0.items.values().any(|item| {
+            matches!(
+                item,
+                CodexItem::Assistant {
+                    completion: None,
+                    ..
+                }
+            )
+        }) {
+            return Err(Failure::protocol(
+                "Codex completed the turn with an unfinished assistant item.",
+            ));
+        }
+        let mut candidates = self.0.final_candidates();
+        match (candidates.next(), candidates.next()) {
+            (None, _) => Ok(None),
+            (Some(Some(answer)), None) => Ok(Some(&answer.text)),
+            _ => Err(Failure::protocol(
+                "Codex completed the turn with an incomplete or ambiguous final answer.",
+            )),
+        }
     }
 }
 

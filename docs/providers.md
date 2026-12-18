@@ -162,6 +162,8 @@ Separate fixture runs check OS-specific startup, pipes and process cleanup.
 - `prompt_only` disables shell access and other host integrations. Codex
   runs without the user config. The wrapper refuses workspaces with project
   `.codex` configuration so it can avoid loading their hooks or tool servers.
+- Both restricted profiles pass `features.image_generation=false`.
+  [Codex feature declaration](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/features/src/lib.rs#L2240-L2245)
 - `workspace_read` enables Codex's bounded shell profile. Agent commands may
   read the approved workspace and Codex's `:minimal` runtime system paths.
   The temporary directories (`/tmp`, `/var/tmp` and `TMPDIR`) are denied,
