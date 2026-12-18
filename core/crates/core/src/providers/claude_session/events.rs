@@ -90,17 +90,14 @@ impl Events {
             (Some("assistant"), Some(blocks)) => {
                 if parent.is_none()
                     && frame["message"]["model"] != "<synthetic>"
-                    && let Some(text) = output_text(&frame["message"]["content"], false)
+                    && let Some(text) = assistant_text(frame)
                 {
                     emit(
                         events,
                         turn,
                         "answer_snapshot",
                         json!({
-                            "text":text.text, "truncated":text.truncated || frame["aborted"] == true
-                                || frame["truncated"] == true || frame["message"]["truncated"] == true
-                                || frame["error"] == "max_output_tokens"
-                                || matches!(frame["message"]["stop_reason"].as_str(), Some("max_tokens" | "model_context_window_exceeded")),
+                            "text":text.text, "truncated":text.truncated,
                         }),
                     )
                     .await?;
@@ -356,6 +353,23 @@ fn task_status(value: &Value) -> Option<&'static str> {
         "completed" => Some("completed"),
         _ => None,
     }
+}
+
+pub(super) fn provider_truncated(frame: &Value) -> bool {
+    frame["aborted"] == true
+        || frame["truncated"] == true
+        || frame["message"]["truncated"] == true
+        || frame["error"] == "max_output_tokens"
+        || matches!(
+            frame["message"]["stop_reason"].as_str(),
+            Some("max_tokens" | "model_context_window_exceeded")
+        )
+}
+
+pub(super) fn assistant_text(frame: &Value) -> Option<TextPrefix> {
+    let mut text = output_text(&frame["message"]["content"], false)?;
+    text.truncated |= provider_truncated(frame);
+    Some(text)
 }
 
 fn output_text(value: &Value, mark_omitted: bool) -> Option<TextPrefix> {

@@ -733,10 +733,26 @@ This gives the provider eight times the scheduling allowance while staying below
 the session's five-second close grace. Measuring from a provider close signal
 would not bound a provider that never sends that signal.
 
-Codex still shares one deadline for stdout EOF, zero exit and descendant
+Codex shares one deadline for stdout EOF, zero exit and descendant
 settlement, capped by the session close deadline. Claude uses the same two-second
 exit and settlement allowance after stdout drain, capped by the run deadline.
-The two Codex tests delay successful close and nonzero exit by 600 ms, so restoring
-250 ms fails them. Unreleased-file waits exercise output that never closes,
-including an unfinished frame. Cleanup still confirms the entire tree is gone
-before reporting a result. Loaded Windows verification remains a separate check.
+The Codex fixtures use stdin EOF to order late output and exit. One advances
+the test clock past the former 250 ms bound before releasing late output.
+Unreleased-file waits exercise stdout that stays open, including an unfinished
+frame. The fixtures start the descendant that holds stdout before completing
+the turn.
+Cleanup still confirms the entire tree is gone before reporting a result.
+
+The configured Codex experimental API check waits within the startup deadline
+for the required response. A fake waits for a release marker while virtual time
+passes the former one-second probe window. Stalled interruption tests advance
+to the input cutoff and let the fake observe EOF on the real clock.
+
+The loaded Windows lab run in #199 overlapped process-heavy suites. Tests that
+exercise real deadlines still depend on the OS scheduling all participating
+processes within those bounds. This includes provider startup in the lifecycle
+and inventory deadline cases, native exit and cleanup after a turn, and the
+panic cleanup watchdog. A run can legitimately expire before its fixture
+reaches a marker under starvation. The standard Windows job runs the suites
+without that competing load. Loaded Windows verification remains a separate
+check.
