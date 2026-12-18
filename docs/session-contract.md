@@ -620,6 +620,8 @@ directions with a workspace already trusted in the terminal UI.
   reader that stalls the core can also get `stream_truncated` while the
   SDK queue still had room; it is one marker either way. The final result remains authoritative. The runner
   caps native records at 1 MiB and total emitted answer text at 4 MiB.
+  Configured Claude runs apply a 4 MiB cumulative limit to answer previews
+  and a separate 4 MiB limit to the reconciled final snapshot.
   Cancellation and deadline handling stop the managed process group on POSIX
   or the Win32 Job Object on Windows, then resolve the same terminal outcome
   for both readers. On POSIX the group leader stays unreaped until cleanup
