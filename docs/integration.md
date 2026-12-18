@@ -363,33 +363,29 @@ checks system policy files, macOS managed preferences or Windows registry
 policy where applicable, and the profile's local server-managed settings
 cache. Run Claude once in this profile so the cache is current, then
 close it before opening the maintenance window. The library only sees
-server policy already delivered to that cache. Codex App Server startup
-may create ancillary files in the selected profile, even during preview
-or inspection. Trust-store verification covers `config.toml`, while the
-host maintenance window covers the entire profile. On Unix, the profile
-directory must be owned by the current user with mode 0700. This protects
-the lock and replacement files in the profile. Set `chmod 700` on the
-directory and remove any extended ACL on macOS. Codex checks the parent
-and sibling directories for trust changes. Use a workspace parent with
-at most 128 entries and 31 sibling directories. Codex deletes project
-tables that contain only trust on revoke. Move comments attached to the
-trust entry or to a table that revoke would delete before requesting a
-preview. On Windows, Claude trust maintenance refuses apply before
-staging until its replacement failure behavior is qualified.
-[Claude managed settings](https://code.claude.com/docs/en/managed-settings)
+server policy already delivered to that cache. The cache file can be
+absent when the profile receives no server-managed policy. Codex App
+Server startup may create ancillary files in the selected profile, even
+during preview or inspection. Trust-store verification covers `config.toml`, while the
+host maintenance window covers the entire profile. Codex checks the parent
+and sibling directories for trust changes. Use a workspace parent with at
+most 128 entries and 31 sibling directories. Codex deletes project tables
+that contain only trust on revoke. Move comments attached to the trust entry
+or to a table that revoke would delete before requesting a preview. Claude
+revoke removes the folder's project entry when its only field was trust.
+Claude Code can create project entries during ordinary runs. On Windows,
+Claude trust maintenance refuses apply before staging until its replacement
+failure behavior is qualified. [Claude managed settings](https://code.claude.com/docs/en/managed-settings)
 
-On Windows, trust changes require a separate profile directory owned by
-your account with ACL inheritance disabled and access granted only to
-your account. Set `CODEX_HOME` or `CLAUDE_CONFIG_DIR` to its absolute path.
-Codex inspection and previews also accept the machine-local
-`CodexSandboxUsers` group when the directory grants exactly inheritable
-read and execute, the existing `config.toml` already grants the same
-rights, and both ACLs grant access only to the owner and that group.
-The sidecar lock stays owner-only. An owner-only store under an
-inheritable group grant fails this check. Codex does not expose a way to
-attest a staging file's DACL before writing config content to it, so
-the exception does not authorize applying a change. Leave the existing
-sandbox ACLs in place. [Windows file security and access rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights)
+Workspace trust maintenance inherits the CLI's filesystem permission
+model. Profile ownership, modes and ACLs are the user's responsibility.
+The process account needs OS access to read the store and acquire the
+sidecar lock, and the CLI or adapter needs OS access to apply changes.
+Include every principal or process that can write or replace the profile
+or its files in the maintenance window. Use a profile you can keep stable
+for the whole operation. On Unix, Claude's atomic replacement copies the
+store's mode and ACL. If the OS prevents retaining ownership, the
+replacement keeps the owner and group assigned at creation.
 
 Pass an existing, canonical, absolute path to the exact folder the
 provider will trust. The operation refuses the home and filesystem roots,
@@ -399,13 +395,18 @@ A main checkout with any registered linked checkout cannot receive a
 grant. Trust can cover descendants. A linked checkout created after a
 main-checkout grant can inherit trust. Codex and Claude report
 `future_linked_checkouts="may_inherit"` in the grant preview for a main
-checkout. Show this effect when confirming a grant.
+checkout. Show this effect when confirming a grant. Revoking a main checkout
+can remove inherited trust from registered linked checkouts. Codex verifies
+the expected loss of inherited trust in its parent and sibling readbacks.
 
 The host must exclude all writers to the profile and its aliases before
 each call, including native, IDE, background, SDK and manual writers. Hold
 that exclusion, including protection against workspace and profile path
 replacement, through readback and helper shutdown. The sidecar lock
-serializes library calls and the host must enforce the wider window.
+serializes library calls and the host must enforce the wider window. The
+empty sidecar persists between calls. Codex uses
+`.agent-subprocess-config.toml.lock`. Keep it in place so overlapping calls
+lock the same file.
 
 For each mutation, preview the selected action with `dry_run=True`.
 Render the workspace and profile paths literally with direction isolation,

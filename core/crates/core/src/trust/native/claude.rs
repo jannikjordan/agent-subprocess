@@ -164,12 +164,7 @@ impl Adapter for Claude<'_> {
     fn inputs(&self, paths: &Paths) -> Result<Inputs> {
         Ok(Inputs {
             managed: policy::attest(paths, self.fixture.as_deref())?,
-            installation: {
-                let cli = self.launch.installation()?;
-                #[cfg(unix)]
-                let cli = json!([cli, replace::store_access(paths)?]);
-                cli
-            },
+            installation: self.launch.installation()?,
         })
     }
 
@@ -182,6 +177,7 @@ impl Adapter for Claude<'_> {
             inputs: self.inputs(paths)?,
             semantic: json!(doc.encode()?),
             outside_scope: Value::Null,
+            outside_scope_after_revoke: None,
             state,
         })
     }
@@ -198,6 +194,10 @@ impl Adapter for Claude<'_> {
             }
             (Action::Revoke, "trusted") => {
                 doc.exact.remove(FIELD);
+                // A trust-only entry carries no project settings after revoke.
+                if doc.exact.is_empty() {
+                    doc.projects.remove(&doc.key);
+                }
             }
             _ => {}
         }

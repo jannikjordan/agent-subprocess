@@ -35,7 +35,12 @@ pub(super) fn attest(paths: &Paths, fixture: Option<&Path>) -> Result<Value> {
     }
     if let Some(bytes) = screen
         .read(&paths.settings.join("remote-settings.json"))
-        .map_err(|_| MANAGED)?
+        .map_err(|_| Problem(
+            MANAGED.0,
+            MANAGED.1,
+            Cow::Borrowed("The Claude server-managed policy cache could not be read safely. Open Claude Code in this profile to refresh remote-settings.json, then close it before retrying."),
+            None,
+        ))?
     {
         classify(&bytes)?;
     }

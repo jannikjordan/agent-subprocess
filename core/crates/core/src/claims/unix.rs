@@ -50,6 +50,18 @@ impl Namespace {
     }
 
     pub(crate) fn open_file(&self, path: &Path) -> io::Result<File> {
+        let file = self.open_workspace_lock(path)?;
+        let info = file.metadata()?;
+        if info.uid() != self.0 || info.mode() & 0o777 != 0o600 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(target_os = "macos")]
+        darwin_acl::check_file(&file)?;
+        Ok(file)
+    }
+
+    /// Open a trust lock without imposing the session-claim ownership policy.
+    pub(crate) fn open_workspace_lock(&self, path: &Path) -> io::Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -59,15 +71,9 @@ impl Namespace {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         let info = file.metadata()?;
-        if !info.is_file()
-            || info.uid() != self.0
-            || info.mode() & 0o777 != 0o600
-            || info.len() != 0
-        {
+        if !info.is_file() || info.len() != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        #[cfg(target_os = "macos")]
-        darwin_acl::check_file(&file)?;
         Ok(file)
     }
 }
@@ -101,29 +107,15 @@ pub(crate) mod darwin_acl {
     pub(super) fn check_path(path: &Path) -> io::Result<()> {
         let path = CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: path is a NUL-terminated native path. The call does not follow its final link.
-        check(
-            unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) },
-            true,
-        )
+        check(unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) })
     }
 
     pub(crate) fn check_file(file: &File) -> io::Result<()> {
-        check_file_entries(file, true)
-    }
-
-    pub(crate) fn check_empty_file(file: &File) -> io::Result<()> {
-        check_file_entries(file, false)
-    }
-
-    fn check_file_entries(file: &File, allow_deny: bool) -> io::Result<()> {
         // SAFETY: file owns the descriptor for this call.
-        check(
-            unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) },
-            allow_deny,
-        )
+        check(unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) })
     }
 
-    fn check(acl: Acl, allow_deny: bool) -> io::Result<()> {
+    fn check(acl: Acl) -> io::Result<()> {
         if acl.is_null() {
             let error = io::Error::last_os_error();
             return if error.raw_os_error() == Some(libc::ENOENT) {
@@ -134,13 +126,13 @@ pub(crate) mod darwin_acl {
         }
         // SAFETY: the ACL was allocated by Darwin and stays live until acl_free.
         unsafe {
-            let result = check_entries(acl, allow_deny);
+            let result = check_entries(acl);
             acl_free(acl);
             result
         }
     }
 
-    unsafe fn check_entries(acl: Acl, allow_deny: bool) -> io::Result<()> {
+    unsafe fn check_entries(acl: Acl) -> io::Result<()> {
         // SAFETY: caller provides a live ACL. Check its validity before treating
         // Darwin's EINVAL from the iterator as the end of the entry list.
         unsafe {
@@ -151,8 +143,7 @@ pub(crate) mod darwin_acl {
             let mut entry = null_mut();
             while acl_get_entry(acl, cursor, &mut entry) == 0 {
                 let mut tag = 0;
-                if !allow_deny || acl_get_tag_type(entry, &mut tag) != 0 || tag != ACL_EXTENDED_DENY
-                {
+                if acl_get_tag_type(entry, &mut tag) != 0 || tag != ACL_EXTENDED_DENY {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
                 cursor = ACL_NEXT_ENTRY;

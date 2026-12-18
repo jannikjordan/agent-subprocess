@@ -10,73 +10,123 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(test)]
 type Access = (u32, u32, u32);
 
+#[cfg(test)]
 fn access(file: &File) -> Result<Access> {
     let metadata = file.metadata().map_err(|_| UNQUALIFIED)?;
-    let owner = crate::claims::Namespace::new().map_err(|_| UNQUALIFIED)?.0;
-    let mode = metadata.mode() & 0o7777;
-    if metadata.uid() != owner || mode != 0o600 {
-        return Err(UNQUALIFIED);
-    }
-    qualify_metadata(file)?;
-    Ok((metadata.uid(), metadata.gid(), mode))
+    Ok((metadata.uid(), metadata.gid(), metadata.mode() & 0o7777))
 }
 
-fn qualify_metadata(file: &File) -> Result<()> {
-    let fd = file.as_raw_fd();
-    // Reject metadata whose access semantics cannot be preserved by replacing the file.
-    #[cfg(target_os = "linux")]
-    {
-        let mut info = std::mem::MaybeUninit::<libc::statx>::zeroed();
-        // SAFETY: the live descriptor and empty path address this file. statx fills info on success.
-        if unsafe {
-            libc::statx(
-                fd,
-                c"".as_ptr(),
-                libc::AT_EMPTY_PATH,
-                libc::STATX_BASIC_STATS,
-                info.as_mut_ptr(),
-            )
-        } != 0
-        {
-            return Err(UNQUALIFIED);
-        }
-        // SAFETY: statx succeeded and initialized the output.
-        let info = unsafe { info.assume_init() };
-        let protected = (libc::STATX_ATTR_APPEND | libc::STATX_ATTR_IMMUTABLE) as u64;
-        if info.stx_attributes & protected != 0 || info.stx_attributes_mask & protected != protected
-        {
-            return Err(UNQUALIFIED);
-        }
-        // SAFETY: the live descriptor is used only to ask for the list length.
-        if unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0) } != 0 {
-            return Err(UNQUALIFIED);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::macos::fs::MetadataExt as _;
-        if file.metadata().map_err(|_| UNQUALIFIED)?.st_flags() != 0 {
-            return Err(UNQUALIFIED);
-        }
-        // Provenance records the creating process. It cannot grant access to this data file.
-        let mut names = [0u8; c"com.apple.provenance".to_bytes_with_nul().len()];
-        // SAFETY: the live descriptor and output buffer match the stated length.
-        let count = unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len(), 0) };
-        if count != 0
-            && (count != names.len() as isize
-                || names != *c"com.apple.provenance".to_bytes_with_nul())
-        {
-            return Err(UNQUALIFIED);
-        }
-        crate::claims::check_empty_acl(file).map_err(|_| UNQUALIFIED)?;
-    }
-    Ok(())
-}
-
-pub(super) fn store_access(paths: &Paths) -> Result<Access> {
+#[cfg(test)]
+fn store_access(paths: &Paths) -> Result<Access> {
     access(&open(&paths.store).map_err(|_| CONFIG)?)
+}
+
+fn copy_access(source: &File, staged: &File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(target_os = "linux")]
+    check_store_attributes(source)?;
+    let original = source.metadata()?;
+    let created = staged.metadata()?;
+    if (created.uid(), created.gid()) != (original.uid(), original.gid()) {
+        // An ordinary CLI writer may be unable to retain another account's ownership.
+        // SAFETY: staged is our open temporary file.
+        let status = unsafe { libc::fchown(staged.as_raw_fd(), original.uid(), original.gid()) };
+        if status != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::PermissionDenied {
+                return Err(error);
+            }
+        }
+    }
+    // A JSON store needs no set-id or sticky bits on its replacement.
+    staged.set_permissions(std::fs::Permissions::from_mode(original.mode() & 0o777))?;
+    copy_acl(source, staged)
+}
+
+#[cfg(target_os = "macos")]
+fn copy_acl(source: &File, staged: &File) -> io::Result<()> {
+    // SAFETY: both descriptors stay open and only extended metadata is copied.
+    if unsafe {
+        libc::fcopyfile(
+            source.as_raw_fd(),
+            staged.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_store_attributes(source: &File) -> io::Result<()> {
+    // Preserve the existing refusal for metadata beyond the POSIX access ACL.
+    let mut names = [0; c"system.posix_acl_access".to_bytes_with_nul().len()];
+    // SAFETY: the live descriptor and writable buffer have the stated capacity.
+    let count =
+        unsafe { libc::flistxattr(source.as_raw_fd(), names.as_mut_ptr().cast(), names.len()) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if count == 0 || names == *c"system.posix_acl_access".to_bytes_with_nul() {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn copy_acl(source: &File, staged: &File) -> io::Result<()> {
+    let name = c"system.posix_acl_access".as_ptr();
+    // Linux xattr values are bounded to 64 KiB.
+    let mut value = vec![0u8; 65_536];
+    // SAFETY: the descriptors and xattr name are live, and the buffer is writable.
+    let size = unsafe {
+        libc::fgetxattr(
+            source.as_raw_fd(),
+            name,
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    let status = if size >= 0 {
+        // SAFETY: fgetxattr initialized size bytes of value.
+        unsafe {
+            libc::fsetxattr(
+                staged.as_raw_fd(),
+                name,
+                value.as_ptr().cast(),
+                size as usize,
+                0,
+            )
+        }
+    } else {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOTSUP) {
+            return Ok(());
+        }
+        if error.raw_os_error() != Some(libc::ENODATA) {
+            return Err(error);
+        }
+        // SAFETY: remove any default ACL inherited from the profile.
+        let status = unsafe { libc::fremovexattr(staged.as_raw_fd(), name) };
+        if status != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA) {
+            return Ok(());
+        }
+        status
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 struct Staged<'a> {
@@ -178,10 +228,9 @@ fn replace(
     ))
     .map_err(|_| VERIFY)?;
     let parent = paths.open_parent()?;
-    qualify_metadata(&parent)?;
     let target =
         CString::new(paths.store.file_name().ok_or(CONFIG)?.as_bytes()).map_err(|_| CONFIG)?;
-    let original_access = store_access(paths)?;
+    let source = open(&paths.store).map_err(|_| CONFIG)?;
     // SAFETY: the parent handle and name are live, and a successful descriptor is ours.
     let fd = unsafe {
         libc::openat(
@@ -202,9 +251,12 @@ fn replace(
         owned: true,
     };
     let outcome = (|| {
-        if access(&staged.file)? != original_access {
-            return Err(UNQUALIFIED);
-        }
+        copy_access(&source, &staged.file).map_err(|_| Problem(
+            VERIFY.0,
+            VERIFY.1,
+            Cow::Borrowed("Could not copy the Claude trust store's access settings to its replacement file."),
+            None,
+        ))?;
         stage(&mut staged.file).map_err(|_| VERIFY)?;
         begin()?;
         if !staged.names_staged_file().map_err(|_| VERIFY)? {
@@ -218,7 +270,7 @@ fn replace(
         Problem(
             VERIFY.0,
             VERIFY.1,
-            "The private workspace trust staging file could not be removed.",
+            Cow::Borrowed("The private workspace trust staging file could not be removed."),
             None,
         )
     })?;

@@ -11,7 +11,9 @@ const FIELD: &str = "trust_level";
 const CROWDED_PARENT: Problem = Problem(
     UNQUALIFIED.0,
     UNQUALIFIED.1,
-    "The workspace parent exceeds the Codex trust verification limit. Use a parent with at most 128 entries and 31 sibling directories.",
+    Cow::Borrowed(
+        "The workspace parent exceeds the Codex trust verification limit. Use a parent with at most 128 entries and 31 sibling directories.",
+    ),
     None,
 );
 
@@ -314,7 +316,9 @@ fn check_removal(bytes: &[u8], key: &str, remove_table: bool) -> Result<bool> {
         return Err(Problem(
             CONFIG.0,
             CONFIG.1,
-            "Codex can delete comments attached to the trust entry or project table. Move those comments before previewing revoke.",
+            Cow::Borrowed(
+                "Codex can delete comments attached to the trust entry or project table. Move those comments before previewing revoke.",
+            ),
             None,
         ));
     }
@@ -445,8 +449,10 @@ impl Adapter for Codex<'_> {
             }
             adjacent.sort();
             let mut observations = Vec::new();
+            let mut after_revoke = Vec::new();
+            let key = paths.workspace.to_str().ok_or(UNSAFE)?;
             for cwd in adjacent {
-                let read = connection.read(&cwd).await?;
+                let mut read = connection.read(&cwd).await?;
                 let (user, same_revision, policy) = user_and_policy(&read, paths)?;
                 if project_trust(&user)? != disk_trust
                     || same_revision != revision
@@ -455,6 +461,18 @@ impl Adapter for Codex<'_> {
                     return Err(MANAGED);
                 }
                 observations.push(json!([cwd, decision(&read, &cwd, &self.launch.env)?]));
+                if state.stored == "trusted" {
+                    // Resolve the same effective config without the exact grant.
+                    // A registered linked checkout can fall back to this key.
+                    if let Some(projects) = read
+                        .get_mut("config")
+                        .and_then(|config| config.get_mut("projects"))
+                        .and_then(Value::as_object_mut)
+                    {
+                        projects.remove(key);
+                    }
+                    after_revoke.push(json!([cwd, decision(&read, &cwd, &self.launch.env)?]));
+                }
             }
             Ok(Snapshot {
                 inputs: Inputs {
@@ -464,6 +482,8 @@ impl Adapter for Codex<'_> {
                 semantic: disk,
                 revision,
                 outside_scope: json!(observations),
+                outside_scope_after_revoke: (state.stored == "trusted")
+                    .then(|| json!(after_revoke)),
                 state,
             })
         })
@@ -690,14 +710,23 @@ mod tests {
             ("DO_NOT_TRACK".into(), "1".into()),
             ("PATH".into(), std::env::var_os("PATH").unwrap()),
         ];
-        for config in [
-            "",
-            "notify = [\"true\"]\n",
-            "approval_policy = \"on-request\"\n",
-            "service_tier = \"fast\"\n",
-            "# keep the parent table\n[projects]\n",
+        use std::os::unix::fs::PermissionsExt as _;
+        for (config, link_after_grant, mode) in [
+            ("", false, 0o755),
+            ("notify = [\"true\"]\n", false, 0o775),
+            ("approval_policy = \"on-request\"\n", false, 0o777),
+            ("service_tier = \"fast\"\n", false, 0o700),
+            ("# keep the parent table\n[projects]\n", false, 0o700),
+            ("", true, 0o700),
         ] {
+            std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(mode)).unwrap();
             std::fs::write(&store, config).unwrap();
+            let git = workspace.join(".git");
+            if link_after_grant {
+                std::fs::create_dir_all(git.join("objects")).unwrap();
+                std::fs::create_dir(git.join("refs")).unwrap();
+                std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            }
             let mut request: Request = serde_json::from_value(json!({
                 "type": "workspace_trust", "operation_id": "real-probe", "provider": "codex",
                 "folder": workspace, "action": "inspect", "deadline_seconds": 20,
@@ -750,6 +779,21 @@ mod tests {
                 let (applied, mutation) = execute(&request).await;
                 assert_eq!(applied["current"]["stored"], expected);
                 assert_eq!(mutation, "verified_changed");
+                if link_after_grant && action == Action::Grant {
+                    let linked = temp.path().join("linked");
+                    std::fs::create_dir(&linked).unwrap();
+                    let registration = git.join("worktrees/linked");
+                    std::fs::create_dir_all(&registration).unwrap();
+                    let marker = linked.join(".git");
+                    std::fs::write(&marker, format!("gitdir: {}\n", registration.display()))
+                        .unwrap();
+                    std::fs::write(
+                        registration.join("gitdir"),
+                        format!("{}\n", marker.display()),
+                    )
+                    .unwrap();
+                    std::fs::write(registration.join("commondir"), "../..\n").unwrap();
+                }
             }
             assert_eq!(std::fs::read_to_string(&store).unwrap(), config);
         }

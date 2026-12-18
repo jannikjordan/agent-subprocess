@@ -793,7 +793,10 @@ async fn configured_codex_requires_existing_unchanged_native_trust() {
             result["result"]["error"]["message"], message,
             "{name}: {result}"
         );
-        assert_eq!(result["result"]["error"].get("reason"), None, "{name}");
+        assert_eq!(
+            result["result"]["error"]["reason"], "workspace_untrusted",
+            "{name}"
+        );
         assert!(
             !codex.methods().contains(&"turn/start".to_owned()),
             "{name}"

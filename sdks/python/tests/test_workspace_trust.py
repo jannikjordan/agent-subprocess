@@ -258,13 +258,12 @@ class WorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
 
 
 
-def make_trust_profile(path, *, extra_windows_ace=""):
+def make_trust_profile(path, *, extra_windows_ace="", admin_owner=False):
     """Create the profile with its final ACL before creating any files."""
     if sys.platform != "win32":
         path.mkdir(mode=0o700)
         return
-    # Windows mkdir mode is ignored by Python 3.11. The trust sidecar requires
-    # an explicit owner SID and rejects grants to other SIDs, including administrators.
+    # Set explicit fixture ACLs independently of the test runner's inherited ACL.
     result = subprocess.run(
         [
             str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
@@ -272,14 +271,20 @@ def make_trust_profile(path, *, extra_windows_ace=""):
             "$ErrorActionPreference = 'Stop'; "
             "$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
             "$security = [System.Security.AccessControl.DirectorySecurity]::new(); "
-            '$sddl = "O:${sid}D:P(A;OICI;FA;;;${sid})" + $env:AGENT_SUBPROCESS_TEST_PROFILE_ACE; '
+            '$owner = if ($env:AGENT_SUBPROCESS_TEST_ADMIN_OWNER -eq "1") { "BA" } else { $sid }; '
+            '$sddl = "O:${owner}D:P(A;OICI;FA;;;${sid})" + $env:AGENT_SUBPROCESS_TEST_PROFILE_ACE; '
             "$security.SetSecurityDescriptorSddlForm($sddl); "
-            "[void][System.IO.Directory]::CreateDirectory($env:AGENT_SUBPROCESS_TEST_PROFILE, $security)",
+            "[void][System.IO.Directory]::CreateDirectory($env:AGENT_SUBPROCESS_TEST_PROFILE, $security); "
+            "if ($env:AGENT_SUBPROCESS_TEST_ADMIN_OWNER -eq '1') { "
+            "$acl = Get-Acl -LiteralPath $env:AGENT_SUBPROCESS_TEST_PROFILE; "
+            "if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544') "
+            "{ throw 'Fixture owner is not Administrators' } }",
         ],
         env={
             **os.environ,
             "AGENT_SUBPROCESS_TEST_PROFILE": str(path),
             "AGENT_SUBPROCESS_TEST_PROFILE_ACE": extra_windows_ace,
+            "AGENT_SUBPROCESS_TEST_ADMIN_OWNER": str(int(admin_owner)),
         },
         capture_output=True, text=True, errors="replace", timeout=120,
     )
@@ -297,13 +302,13 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
 
-    def native(self, provider, default_profile=False, *, extra_windows_ace=""):
+    def native(self, provider, default_profile=False, *, extra_windows_ace="", admin_owner=False):
         core = real_core()
         workspace = self.root / ('work.with."quote\\and.ü' if sys.platform != "win32" else "work.with.ü")
         workspace.mkdir()
         (self.root / "undecided-sibling").mkdir()
         profile = self.root / "profile"
-        make_trust_profile(profile, extra_windows_ace=extra_windows_ace)
+        make_trust_profile(profile, extra_windows_ace=extra_windows_ace, admin_owner=admin_owner)
         (self.root / "policy").mkdir()
         make_trust_profile(self.root / "elsewhere")
         mode = profile / "fixture-mode"
@@ -483,6 +488,7 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         with self.assertRaises(WorkspaceTrustError) as failed:
             await client.inspect_workspace_trust("claude", workspace, **options)
         self.assertEqual(failed.exception.result.reason, "workspace_trust_managed")
+        self.assertIn("refresh remote-settings.json", failed.exception.result.message)
         cache.rmdir()
         self.assertEqual(store.read_bytes(), before)
 
@@ -512,6 +518,88 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             with self.assertRaises(WorkspaceTrustError):
                 await client.inspect_workspace_trust("claude", workspace, **options)
             self.assertEqual(store.read_bytes(), malformed)
+
+    @needs_debug_core
+    async def test_codex_revoke_verifies_linked_checkout_loses_inherited_trust(self):
+        client, workspace, store, mode = self.native("codex")
+        options = {"maintenance_window": True}
+        git = workspace / ".git"
+        (git / "objects").mkdir(parents=True)
+        (git / "refs").mkdir()
+        (git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        original = b'model = "fixture"\n'
+        store.write_bytes(original)
+        mode.write_text("linked-revoke", encoding="utf-8")
+        preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+        await client.grant_workspace_trust("codex", workspace, consent=True,
+                                           preview_token=preview.report.preview_token, **options)
+        granted = store.read_bytes()
+
+        linked = self.root / "linked"
+        linked.mkdir()
+        registration = git / "worktrees" / "linked"
+        registration.mkdir(parents=True)
+        (registration / "commondir").write_text("../..\n", encoding="utf-8")
+        marker = linked / ".git"
+        marker.write_text(f"gitdir: {registration.as_posix()}\n", encoding="utf-8")
+        (registration / "gitdir").write_text(f"{marker.as_posix()}\n", encoding="utf-8")
+        events = store.parent / "helper-events.jsonl"
+        events.unlink()
+
+        for stale in (False, True):
+            mode.write_text("linked-revoke-stale" if stale else "linked-revoke", encoding="utf-8")
+            preview = await client.revoke_workspace_trust("codex", workspace, dry_run=True, **options)
+            if stale:
+                with self.assertRaises(WorkspaceTrustError) as failed:
+                    await client.revoke_workspace_trust("codex", workspace, consent=True,
+                                                        preview_token=preview.report.preview_token, **options)
+                self.assertEqual(failed.exception.result.reason, "workspace_trust_verification_failed")
+                self.assertEqual(failed.exception.result.mutation_state, "unknown")
+            else:
+                result = await client.revoke_workspace_trust("codex", workspace, consent=True,
+                                                             preview_token=preview.report.preview_token, **options)
+                self.assertEqual(result.mutation_state, "verified_changed")
+                self.assertEqual(result.report.current.stored, "absent")
+                linked_trust = [
+                    event["decision"] for event in map(json.loads, events.read_text("utf-8").splitlines())
+                    if event["event"] == "linked-trust"
+                ]
+                self.assertEqual(linked_trust[0], "trusted")
+                self.assertIsNone(linked_trust[-1])
+            self.assertEqual(store.read_bytes(), original)
+            store.write_bytes(granted)
+            events.unlink()
+
+    @needs_debug_core
+    @unittest.skipUnless(os.name == "posix", "Claude apply requires Unix")
+    async def test_claude_revoke_removes_trust_only_project_entry(self):
+        client, workspace, store, _ = self.native("claude")
+        original = {"projects": {str(self.root / "undecided-sibling"): {}}}
+        store.write_text(json.dumps(original), encoding="utf-8")
+        options = {"maintenance_window": True}
+        for action in (client.grant_workspace_trust, client.revoke_workspace_trust):
+            preview = await action("claude", workspace, dry_run=True, **options)
+            result = await action("claude", workspace, consent=True,
+                                  preview_token=preview.report.preview_token, **options)
+            self.assertEqual(result.mutation_state, "verified_changed")
+        self.assertEqual(json.loads(store.read_bytes()), original)
+
+    @needs_debug_core
+    async def test_codex_missing_store_names_config(self):
+        await self.assert_missing_store_remedy("codex", "config.toml", "CODEX_HOME")
+
+    @needs_debug_core
+    async def test_claude_uninitialized_profile_names_store_and_cache_remedy(self):
+        await self.assert_missing_store_remedy("claude", ".claude.json", "policy cache")
+
+    async def assert_missing_store_remedy(self, provider, filename, remedy):
+        client, workspace, store, _ = self.native(provider)
+        store.unlink()
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.inspect_workspace_trust(provider, workspace, maintenance_window=True)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
+        self.assertIn(filename, failed.exception.result.message)
+        self.assertIn(remedy, failed.exception.result.message)
 
     @needs_debug_core
     async def test_codex_commit_attestation_and_fresh_failed_readback(self):
@@ -698,32 +786,71 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
 
     @needs_debug_core
     @unittest.skipUnless(sys.platform == "win32", "Windows profile ACL")
-    async def test_codex_refuses_inheritable_read_execute_grant_with_remedy(self):
-        # Use the built-in Users SID so the refusal does not depend on a
-        # Codex sandbox group being provisioned on the test machine.
+    async def test_codex_accepts_inherited_read_execute_grant(self):
         client, workspace, store, _ = self.native(
-            "codex", extra_windows_ace="(A;OICI;FRFX;;;BU)",
+            "codex", extra_windows_ace="(A;OICI;FRFX;;;BU)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)",
         )
-        with self.assertRaises(WorkspaceTrustError) as failed:
-            await client.inspect_workspace_trust("codex", workspace, maintenance_window=True)
-        result = failed.exception.result
-        self.assertEqual(result.reason, "workspace_trust_unqualified")
-        self.assertEqual(result.mutation_state, "not_started")
-        self.assertIn("ACL inheritance disabled", result.message)
-        self.assertIn("CODEX_HOME or CLAUDE_CONFIG_DIR", result.message)
-        self.assertFalse((store.parent / ".agent-subprocess-config.toml.lock").exists())
-        self.assertFalse((store.parent / "helper-events.jsonl").exists())
-        self.assertEqual(store.read_bytes(), b"")
+        await self.assert_codex_profile_usable(client, workspace)
+        self.assertIn(b"trust_level", store.read_bytes())
 
     @needs_debug_core
-    @unittest.skipIf(os.name != "posix", "POSIX profile directory modes")
-    async def test_codex_profile_mode_refusal_names_remedy(self):
+    @unittest.skipUnless(sys.platform == "win32", "Windows profile ACL")
+    async def test_codex_accepts_administrators_owner_and_sandbox_ace(self):
+        result = subprocess.run(
+            [
+                str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+                "-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference = 'Stop'; "
+                "$id = [Security.Principal.WindowsIdentity]::GetCurrent(); "
+                "$principal = [Security.Principal.WindowsPrincipal]::new($id); "
+                "if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 3 }; "
+                "$group = [Security.Principal.NTAccount]::new($env:COMPUTERNAME, 'CodexSandboxUsers'); "
+                "try { $group.Translate([Security.Principal.SecurityIdentifier]).Value } "
+                "catch [Security.Principal.IdentityNotMappedException] { exit 3 }",
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode == 3:
+            self.skipTest("An administrator token and the local CodexSandboxUsers group are required")
+        result.check_returncode()
+        sandbox = result.stdout.strip()
+        self.assertRegex(sandbox, r"^S-1-(?:[0-9]+-)*[0-9]+$")
+        client, workspace, _, _ = self.native(
+            "codex", admin_owner=True,
+            extra_windows_ace=f"(A;OICI;FRFX;;;{sandbox})(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)",
+        )
+        await self.assert_codex_profile_usable(client, workspace)
+
+    async def assert_codex_profile_usable(self, client, workspace):
+        options = {"maintenance_window": True}
+        await client.inspect_workspace_trust("codex", workspace, **options)
+        preview = await client.grant_workspace_trust("codex", workspace, dry_run=True, **options)
+        result = await client.grant_workspace_trust("codex", workspace, consent=True,
+                                                    preview_token=preview.report.preview_token, **options)
+        self.assertEqual(result.mutation_state, "verified_changed")
+
+    @needs_debug_core
+    @unittest.skipUnless(os.name == "posix", "POSIX profile modes")
+    async def test_codex_accepts_nonprivate_profiles(self):
         client, workspace, store, _ = self.native("codex")
-        store.parent.chmod(0o755)
+        for mode in (0o755, 0o775, 0o777):
+            with self.subTest(mode=oct(mode)):
+                store.parent.chmod(mode)
+                store.write_bytes(b"")
+                store.chmod(0o664)
+                await self.assert_codex_profile_usable(client, workspace)
+
+    @needs_debug_core
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink fixture")
+    async def test_symlinked_profile_is_still_refused(self):
+        client, workspace, store, _ = self.native("codex")
+        actual = store.parent.with_name("actual-profile")
+        store.parent.rename(actual)
+        store.parent.symlink_to(actual, target_is_directory=True)
         with self.assertRaises(WorkspaceTrustError) as failed:
             await client.inspect_workspace_trust("codex", workspace, maintenance_window=True)
-        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
-        self.assertIn("chmod 700", failed.exception.result.message)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_path")
+        self.assertFalse((actual / ".agent-subprocess-config.toml.lock").exists())
 
     @needs_debug_core
     async def test_claude_default_cache_blocks_confirmed_apply(self):
@@ -773,27 +900,35 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         self.assertEqual(list(store.parent.glob("*.tmp")), [])
 
     @needs_debug_core
-    async def test_claude_refuses_unqualified_replacement_before_staging(self):
+    @unittest.skipUnless(os.name == "posix", "Claude apply requires Unix")
+    async def test_claude_accepts_group_writable_profile_and_store(self):
         client, workspace, store, _ = self.native("claude")
         store.write_bytes(b"{}")
+        store.chmod(0o664)
         options = {"maintenance_window": True}
-        if sys.platform == "win32":
-            token = TOKEN
-        else:
-            preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
-            token = preview.report.preview_token
-            store.chmod(0o640)
-        entries = {path.name for path in store.parent.iterdir()}
-        if sys.platform == "win32":
-            self.assertEqual(entries, {store.name, "fixture-mode"})
-        access = store.stat()
-        with self.assertRaises(WorkspaceTrustError) as failed:
-            await client.grant_workspace_trust("claude", workspace, consent=True,
-                                               preview_token=token, **options)
-        self.assertEqual(failed.exception.result.code, "unsupported_setting")
-        self.assertEqual(failed.exception.result.reason, "workspace_trust_unqualified")
-        self.assertEqual(failed.exception.result.mutation_state, "not_started")
-        self.assertEqual({path.name for path in store.parent.iterdir()}, entries)
-        self.assertEqual(store.read_bytes(), b"{}")
-        self.assertEqual(store.stat().st_mode, access.st_mode)
-        self.assertEqual(list(store.parent.glob("*.tmp")), [])
+        for mode, action in ((0o755, client.grant_workspace_trust),
+                             (0o775, client.revoke_workspace_trust)):
+            store.parent.chmod(mode)
+            preview = await action("claude", workspace, dry_run=True, **options)
+            result = await action("claude", workspace, consent=True,
+                                  preview_token=preview.report.preview_token, **options)
+            self.assertEqual(result.mutation_state, "verified_changed")
+            self.assertEqual(store.stat().st_mode & 0o777, 0o664)
+
+    @needs_debug_core
+    @unittest.skipUnless(sys.platform == "darwin", "macOS extended ACLs")
+    async def test_claude_accepts_profile_acl_and_preserves_store_acl(self):
+        client, workspace, store, _ = self.native("claude")
+        store.write_bytes(b"{}")
+        subprocess.run(["/bin/chmod", "+a", "group:everyone deny delete", str(store.parent)], check=True)
+        self.addCleanup(
+            subprocess.run, ["/bin/chmod", "-a", "group:everyone deny delete", str(store.parent)], check=True,
+        )
+        subprocess.run(["/bin/chmod", "+a", "group:everyone allow read", str(store)], check=True)
+        options = {"maintenance_window": True}
+        preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+        result = await client.grant_workspace_trust("claude", workspace, consent=True,
+                                                    preview_token=preview.report.preview_token, **options)
+        self.assertEqual(result.mutation_state, "verified_changed")
+        acl = subprocess.run(["/bin/ls", "-le", str(store)], capture_output=True, text=True, check=True)
+        self.assertIn("group:everyone allow read", acl.stdout)
