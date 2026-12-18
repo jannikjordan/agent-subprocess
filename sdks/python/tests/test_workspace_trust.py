@@ -276,7 +276,7 @@ def make_trust_profile(path):
             "[void][System.IO.Directory]::CreateDirectory($env:AGENT_SUBPROCESS_TEST_PROFILE, $security)",
         ],
         env={**os.environ, "AGENT_SUBPROCESS_TEST_PROFILE": str(path)},
-        check=True, timeout=15,
+        check=True, timeout=120,
     )
 
 class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
