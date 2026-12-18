@@ -117,26 +117,29 @@ pub(super) async fn execute(
         cancellation,
     )
     .await;
-    let mut cleanup_deadline = deadline;
-    if id.action != Action::Status && (cancellation.is_some() || result.is_err()) {
+    if id.action != Action::Status
+        && result.is_err()
+        && !events.stop.is_set()
+        && Instant::now() < deadline
+    {
         process::settle_orphans(deadline).await?;
-        let (_handle, clean_stop) = process::stop_channel();
-        cleanup_deadline = Instant::now() + SNAPSHOT_GRACE;
-        let _ = exchange(
-            &bound,
-            Exchange {
-                action: Action::Status,
-                method: None,
-                deadline: cleanup_deadline,
-                stop: &clean_stop,
-                emit: &|_| Ok(()),
-            },
-            snapshot,
-            &mut None,
-        )
-        .await;
+        if !events.stop.is_set() && Instant::now() < deadline {
+            let _ = exchange(
+                &bound,
+                Exchange {
+                    action: Action::Status,
+                    method: None,
+                    deadline: (Instant::now() + SNAPSHOT_GRACE).min(deadline),
+                    stop: events.stop,
+                    emit: &|_| Ok(()),
+                },
+                snapshot,
+                &mut None,
+            )
+            .await;
+        }
     }
-    let cleanup = process::settle_orphans(cleanup_deadline).await;
+    let cleanup = process::settle_orphans(deadline).await;
     result.and(cleanup.map_err(Into::into))
 }
 

@@ -28,7 +28,7 @@
 ### Fixed
 
 - Codex sign-out succeeds for an already signed-out profile and retries
-  status verification briefly after a successful logout reply. Closes #217.
+  status verification briefly after a successful logout reply (#217).
 - Codex workspace trust tolerates advisory App Server notifications and
   verifies unrelated settings against the on-disk config. Revoke removes
   trust-only project tables. Codex revoke verifies the loss of inherited

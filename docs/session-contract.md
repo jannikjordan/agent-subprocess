@@ -712,9 +712,9 @@ unfinished attempt.
 `plan` and an optional structured `error`. Status is `signed_out`,
 `signed_in_eligible`, `signed_in_ineligible` or `unknown`. A successful
 sign-in requires an eligible account. On cancellation, `cancellation` can
-report `accepted`, `missing_attempt` or `missing_acknowledgment`. The
-snapshot can show an account that finished signing in during cleanup.
-The terminal outcome still reflects the cancellation or timeout.
+report `accepted`, `missing_attempt` or `missing_acknowledgment`. Codex
+stops reading account status on cancellation or deadline expiry. The result
+reports `unknown` when the core has no verified snapshot.
 
 Use `list_providers(operation="auth")` and
 `entry.feature_status(operation="auth")` for the worker's candidate checks.
