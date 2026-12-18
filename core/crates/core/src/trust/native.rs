@@ -7,7 +7,7 @@ use crate::{
 };
 use std::ffi::OsString;
 
-mod claude;
+pub(super) mod claude;
 mod codex;
 
 struct Launch {
@@ -49,12 +49,22 @@ pub(super) async fn run(
 ) -> Result<Value> {
     let deadline = deadline_after(request.deadline_seconds, start);
     stopped(stop, deadline)?;
-    if platform == Platform::Win32
+    let active = ACTIVATED.contains(&(provider, platform));
+    #[cfg(all(debug_assertions, feature = "schema-fixtures"))]
+    let fixture = request
+        .executable
+        .as_ref()
+        .and_then(|argv| argv.first())
+        .and_then(|executable| fixture_root(request, Path::new(executable)));
+    #[cfg(not(all(debug_assertions, feature = "schema-fixtures")))]
+    let fixture: Option<PathBuf> = None;
+    if !active
+        && fixture.is_none()
+        && platform == Platform::Win32
         && provider == Provider::Claude
         && request.action != Action::Inspect
         && !request.dry_run
     {
-        // Refuse unqualified replacement before taking the profile sidecar lock.
         return Err(UNQUALIFIED);
     }
     let executable = request
@@ -69,11 +79,6 @@ pub(super) async fn run(
             |argv| Some(PathBuf::from(&argv[0])).filter(|p| p.is_file()),
         )
         .ok_or(MISSING)?;
-    let active = ACTIVATED.contains(&(provider, platform));
-    #[cfg(all(debug_assertions, feature = "schema-fixtures"))]
-    let fixture = fixture_root(request, &executable);
-    #[cfg(not(all(debug_assertions, feature = "schema-fixtures")))]
-    let fixture: Option<PathBuf> = None;
     if !active && fixture.is_none() {
         return Err(UNQUALIFIED);
     }
@@ -224,7 +229,7 @@ fn exact_project(projects: &serde_json::Map<String, Value>, workspace: &Path) ->
 
 #[cfg(test)]
 #[tokio::test]
-async fn windows_claude_apply_refuses_before_filesystem_setup() {
+async fn unactivated_windows_claude_apply_refuses_before_filesystem_setup() {
     let dir = TemporaryDirectory::for_test();
     let workspace = dir.path().join("workspace");
     let profile = dir.path().join("profile");

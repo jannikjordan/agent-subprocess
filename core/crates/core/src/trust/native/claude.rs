@@ -4,6 +4,9 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 #[cfg(unix)]
 mod replace;
+#[cfg(windows)]
+#[path = "claude/replace_windows.rs"]
+pub(in crate::trust) mod replace;
 
 mod policy;
 
@@ -139,6 +142,8 @@ pub(super) struct Claude<'a> {
     launch: Launch,
     fixture: Option<PathBuf>,
     stop: &'a Stop,
+    #[cfg(windows)]
+    replacement: Option<replace::Replacement>,
 }
 
 impl<'a> Claude<'a> {
@@ -147,6 +152,8 @@ impl<'a> Claude<'a> {
             launch,
             fixture,
             stop,
+            #[cfg(windows)]
+            replacement: None,
         }
     }
 }
@@ -200,7 +207,6 @@ impl Adapter for Claude<'_> {
         }
         let state = state(stored(&doc.exact)?);
         let encoded = doc.encode()?;
-        #[cfg(unix)]
         if state != before.state {
             replace::qualify(paths)?;
         }
@@ -221,20 +227,25 @@ impl Adapter for Claude<'_> {
         _: &Snapshot,
         edit: &Edit,
         _: Instant,
-        begin: &mut dyn FnMut(&Self) -> Result<()>,
+        begin: &mut Begin<'_, Self>,
     ) -> Result<()> {
+        let bytes = edit.semantic.as_str().ok_or(CONFIG)?.as_bytes();
         #[cfg(unix)]
-        return replace::commit(
-            paths,
-            edit.semantic.as_str().ok_or(CONFIG)?.as_bytes(),
-            || begin(self),
-        );
+        return replace::commit(paths, bytes, || begin(self, &mut || Ok(())));
         #[cfg(windows)]
         {
-            let _ = (paths, edit, begin);
-            // ReplaceFileW can fail after modifying the original and ACLs.
-            Err(UNQUALIFIED)
+            self.replacement = None;
+            self.replacement = Some(replace::commit(paths, bytes, |check| begin(self, check))?);
+            Ok(())
         }
+    }
+
+    #[cfg(windows)]
+    fn verify_replacement(&self, paths: &Paths, current: &FileSnapshot) -> Result<()> {
+        self.replacement
+            .as_ref()
+            .ok_or(VERIFY)?
+            .verify(paths, current)
     }
 
     async fn cleanup(&mut self, deadline: Instant) -> bool {

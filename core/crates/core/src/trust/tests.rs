@@ -32,6 +32,11 @@ struct Fake {
     unconfirmed: bool,
     wrote: bool,
     fail_durability: bool,
+    reject_replacement_evidence: bool,
+    #[cfg(windows)]
+    windows_replace: bool,
+    #[cfg(windows)]
+    windows_before_fence: Option<Box<dyn FnOnce()>>,
     before_commit: Option<Box<dyn FnOnce()>>,
     during_commit: Option<Box<dyn FnOnce()>>,
     cleanup_check: Option<Box<dyn FnOnce()>>,
@@ -220,7 +225,7 @@ impl Adapter for Fake {
         _: &Snapshot,
         edit: &Edit,
         _: Instant,
-        begin: &mut dyn FnMut(&Self) -> Result<()>,
+        begin: &mut Begin<'_, Self>,
     ) -> Result<()> {
         if let Some(hook) = self.before_commit.take() {
             hook();
@@ -231,7 +236,29 @@ impl Adapter for Fake {
             Some("writer") => self.busy = true,
             _ => {}
         }
-        begin(self)?;
+        #[cfg(windows)]
+        if self.windows_replace {
+            let hook = self.during_commit.take();
+            let mut before_fence = self.windows_before_fence.take();
+            return native::claude::replace::commit(
+                paths,
+                edit.semantic.as_str().unwrap().as_bytes(),
+                |check| {
+                    begin(self, &mut || {
+                        if let Some(hook) = before_fence.take() {
+                            hook();
+                        }
+                        check()
+                    })?;
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                    Ok(())
+                },
+            )
+            .map(|_| ());
+        }
+        begin(self, &mut || Ok(()))?;
         if let Some(hook) = self.during_commit.take() {
             hook();
         }
@@ -242,6 +269,13 @@ impl Adapter for Fake {
         } else {
             Ok(())
         }
+    }
+
+    fn verify_replacement(&self, _: &Paths, _: &FileSnapshot) -> Result<()> {
+        if self.reject_replacement_evidence {
+            return Err(VERIFY);
+        }
+        Ok(())
     }
 
     async fn cleanup(&mut self, _: Instant) -> bool {
@@ -927,6 +961,137 @@ fn the_sidecar_accepts_administrative_profile_acls() {
     assert!(paths.lock().is_ok());
     assert!(profile.join(".agent-subprocess-config.lock").exists());
     assert_eq!(fs::read(paths.store).unwrap(), b"absent\nkeep");
+}
+
+#[tokio::test]
+async fn changed_json_cannot_override_failed_replacement_verification() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let base = dir.path();
+    let f = Fixture::new(base);
+    let request = f.request("claude", "grant");
+    let preview = f.framed(&request).await;
+    let mut f = reopen(base);
+    f.adapter.reject_replacement_evidence = true;
+    let result = f.framed(confirm(request, &preview)).await;
+    assert_eq!(result["mutation_state"], "unknown", "{result}");
+    reason(result, VERIFY.1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_exclusive_store_lock_remains_not_started_during_cleanup() {
+    use std::{cell::RefCell, os::windows::fs::OpenOptionsExt as _, rc::Rc};
+
+    let dir = TemporaryDirectory::new().unwrap();
+    let base = dir.path();
+    let f = Fixture::new(base);
+    let request = f.request("claude", "grant");
+    let preview = f.framed(&request).await;
+    let mut f = reopen(base);
+    let held = Rc::new(RefCell::new(None));
+    let reader = held.clone();
+    let store = f.profile.join("config");
+    f.adapter.windows_replace = true;
+    f.adapter.before_commit = Some(Box::new(move || {
+        *reader.borrow_mut() = Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(store)
+                .unwrap(),
+        );
+    }));
+    let result = f.framed(confirm(request, &preview)).await;
+    assert!(held.borrow().is_some(), "{result}");
+    assert_eq!(result["mutation_state"], "not_started", "{result}");
+    reason(result, LOCKED.1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_reader_after_probe_refuses_rename_and_cleans_stage() {
+    use std::{cell::RefCell, os::windows::fs::OpenOptionsExt as _, rc::Rc};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let dir = TemporaryDirectory::new().unwrap();
+    let base = dir.path();
+    let f = Fixture::new(base);
+    let request = f.request("claude", "grant");
+    let preview = f.framed(&request).await;
+    let mut f = reopen(base);
+    let paths = Paths::new(&f.workspace, &f.home, f.profile.clone(), "config").unwrap();
+    let before = paths.read_store().unwrap();
+    let access = native::claude::replace::store_access(&paths).unwrap();
+    let reader = Rc::new(RefCell::new(None));
+    let held = reader.clone();
+    let store = paths.store.clone();
+    f.adapter.windows_replace = true;
+    f.adapter.during_commit = Some(Box::new(move || {
+        *held.borrow_mut() = Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(store)
+                .unwrap(),
+        );
+    }));
+    let result = f.framed(confirm(request, &preview)).await;
+    assert!(reader.borrow().is_some(), "{result}");
+    assert_eq!(result["outcome"], "error", "{result}");
+    assert_eq!(result["mutation_state"], "verified_unchanged", "{result}");
+    assert!(paths.read_store().unwrap() == before);
+    assert_eq!(
+        native::claude::replace::store_access(&paths).unwrap(),
+        access
+    );
+    assert!(fs::read_dir(&paths.profile).unwrap().all(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_none_or(|extension| extension != "tmp")
+    }));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_stage_moved_into_live_store_survives_fence_refusal() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let base = dir.path();
+    let f = Fixture::new(base);
+    let request = f.request("claude", "grant");
+    let preview = f.framed(&request).await;
+    let mut f = reopen(base);
+    let profile = f.profile.clone();
+    let store = profile.join("config");
+    f.adapter.windows_replace = true;
+    f.adapter.windows_before_fence = Some(Box::new(move || {
+        let staged = fs::read_dir(&profile)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+            .unwrap();
+        fs::rename(&store, profile.join("original")).unwrap();
+        fs::rename(staged, store).unwrap();
+    }));
+    let result = f.framed(confirm(request, &preview)).await;
+    assert_eq!(result["outcome"], "error", "{result}");
+    assert_eq!(result["mutation_state"], "unknown", "{result}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(STAGE_CLEANUP_SKIPPED.2.as_ref()),
+        "{result}"
+    );
+    assert_eq!(
+        fs::read(base.join("profile/config")).unwrap(),
+        b"trusted\nkeep"
+    );
+    assert_eq!(
+        fs::read(base.join("profile/original")).unwrap(),
+        b"absent\nkeep"
+    );
 }
 
 #[tokio::test]

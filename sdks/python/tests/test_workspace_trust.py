@@ -424,7 +424,6 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             self.assertEqual(store.read_bytes(), malformed)
 
     @needs_debug_core
-    @unittest.skipIf(sys.platform == "win32", "Windows replacement remains unqualified")
     async def test_native_claude_lossless_edit_refusals_and_no_change(self):
         client, workspace, store, _ = self.native("claude")
         sentinel = "123456789012345678901234567890.14500"
@@ -523,6 +522,49 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             self.assertEqual(store.read_bytes(), malformed)
 
     @needs_debug_core
+    @unittest.skipUnless(sys.platform == "win32", "Windows alternate streams")
+    async def test_claude_preview_refuses_alternate_data_stream(self):
+        client, workspace, store, _ = self.native("claude")
+        original = b"{}"
+        store.write_bytes(original)
+        stream = Path(f"{store}:Zone.Identifier")
+        stream.write_bytes(b"fixture")
+        self.assertEqual(store.read_bytes(), original)
+        with self.assertRaises(WorkspaceTrustError) as failed:
+            await client.grant_workspace_trust("claude", workspace, dry_run=True, maintenance_window=True)
+        result = failed.exception.result
+        self.assertEqual(result.reason, "workspace_trust_unqualified", result.message)
+        self.assertIn("alternate data streams", result.message)
+        self.assertEqual(result.mutation_state, "not_started", result.message)
+        self.assertEqual(store.read_bytes(), original)
+        self.assertEqual(stream.read_bytes(), b"fixture")
+
+    @needs_debug_core
+    @unittest.skipUnless(sys.platform == "win32", "Windows read-only store")
+    async def test_claude_readonly_store_refuses_apply_before_mutation(self):
+        client, workspace, store, _ = self.native("claude")
+        original = b"{}"
+        store.write_bytes(original)
+        options = {"maintenance_window": True}
+        try:
+            preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
+        except WorkspaceTrustError as error:
+            self.fail(f"Preview failed ({error.result.reason}): {error.result.message}")
+        store.chmod(0o444)
+        try:
+            with self.assertRaises(WorkspaceTrustError) as failed:
+                await client.grant_workspace_trust("claude", workspace, consent=True,
+                                                   preview_token=preview.report.preview_token, **options)
+            result = failed.exception.result
+            self.assertEqual(result.reason, "workspace_trust_unqualified", result.message)
+            self.assertIn("read-only", result.message)
+            self.assertEqual(result.mutation_state, "not_started", result.message)
+            self.assertEqual(store.read_bytes(), original)
+            self.assertEqual(list(store.parent.glob("*.tmp")), [])
+        finally:
+            store.chmod(0o666)
+
+    @needs_debug_core
     async def test_codex_revoke_verifies_linked_checkout_loses_inherited_trust(self):
         client, workspace, store, mode = self.native("codex")
         options = {"maintenance_window": True}
@@ -577,7 +619,6 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
             events.unlink()
 
     @needs_debug_core
-    @unittest.skipUnless(os.name == "posix", "Claude apply requires Unix")
     async def test_claude_revoke_preserves_the_exact_entry_without_provenance(self):
         client, workspace, store, _ = self.native("claude")
         options = {"maintenance_window": True}
@@ -878,20 +919,12 @@ class NativeWorkspaceTrustTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTest
         options = {"maintenance_window": True}
         preview = await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
         (settings / "remote-settings.json").write_text('{"permissions":{}}', encoding="utf-8")
-        if sys.platform == "win32":
-            # Apply has a separate platform gate. Exercise the policy lookup
-            # through preview, where policy attestation is available.
-            with self.assertRaises(WorkspaceTrustError) as failed:
-                await client.grant_workspace_trust("claude", workspace, dry_run=True, **options)
-            self.assertEqual(failed.exception.result.code, "unsupported_setting")
-            self.assertEqual(failed.exception.result.reason, "workspace_trust_managed")
         entries = set(store.parent.iterdir())
         with self.assertRaises(WorkspaceTrustError) as failed:
             await client.grant_workspace_trust("claude", workspace, consent=True,
                                                preview_token=preview.report.preview_token, **options)
-        expected = "workspace_trust_unqualified" if sys.platform == "win32" else "workspace_trust_managed"
         self.assertEqual(failed.exception.result.code, "unsupported_setting")
-        self.assertEqual(failed.exception.result.reason, expected)
+        self.assertEqual(failed.exception.result.reason, "workspace_trust_managed")
         self.assertEqual(failed.exception.result.mutation_state, "not_started")
         self.assertEqual(set(store.parent.iterdir()), entries)
         self.assertEqual(store.read_bytes(), b"{}")
