@@ -13,13 +13,14 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, BufReader};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 
 const BROWSER_REFUSAL: &str =
     "Codex's loopback callback on ports 1455 and 1457 can cancel another login on the same host.";
 const FLOOR: [u32; 3] = [0, 178, 0];
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 const SNAPSHOT_GRACE: Duration = Duration::from_secs(3);
+const LOGOUT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const EARLY_LIMIT: usize = 16;
 const AUTH_FRAME_BYTES: usize = 64 * 1024;
 
@@ -32,6 +33,48 @@ fn failed() -> Failure {
 
 fn unsupported(message: &'static str) -> Failure {
     Failure::new("unsupported_setting", message)
+}
+
+fn logout_failed(error: &rpc::RemoteError) -> Failure {
+    let message = match error.code {
+        -32600
+            if error.message
+                == "Configured external authentication is owned by the app-server host and cannot be changed through account RPCs." =>
+        {
+            "Codex logout failed because the App Server host owns the configured authentication."
+        }
+        -32600 => "The Codex App Server rejected the logout request (JSON-RPC error -32600).",
+        -32603 => {
+            let detail = error.message.strip_prefix("logout failed: ").unwrap_or("");
+            // Only emit fixed descriptions. Native error chains can contain credentials.
+            let reason = detail.split_once(": ").map_or(detail, |(reason, _)| reason);
+            match reason {
+                "failed to delete auth from keyring" => {
+                    "Codex logout failed to delete auth from the keyring."
+                }
+                "failed to delete auth from encrypted auth storage" => {
+                    "Codex logout failed to delete auth from encrypted storage."
+                }
+                "failed to load CLI auth from keyring" => {
+                    "Codex logout failed to load auth from the keyring."
+                }
+                "failed to load CLI auth from encrypted auth storage" => {
+                    "Codex logout failed to load auth from encrypted storage."
+                }
+                "failed to deserialize CLI auth from file"
+                | "failed to deserialize CLI auth from keyring"
+                | "failed to deserialize CLI auth from encrypted auth storage" => {
+                    "Codex logout failed to parse stored authentication."
+                }
+                "Permission denied (os error 13)" | "Operation not permitted (os error 1)" => {
+                    "Codex logout was denied access to the authentication store."
+                }
+                _ => "The Codex App Server could not complete logout (JSON-RPC error -32603).",
+            }
+        }
+        _ => return failed(),
+    };
+    Failure::new("auth_flow_failed", message)
 }
 
 pub(super) async fn execute(
@@ -74,24 +117,42 @@ pub(super) async fn execute(
         cancellation,
     )
     .await;
+    let recover = match id.action {
+        Action::SignIn => cancellation.is_some() || result.is_err(),
+        Action::SignOut => result.is_err() && !events.stop.is_set() && Instant::now() < deadline,
+        Action::Status => false,
+    };
     let mut cleanup_deadline = deadline;
-    if id.action != Action::Status && (cancellation.is_some() || result.is_err()) {
+    if recover {
         process::settle_orphans(deadline).await?;
-        let (_handle, clean_stop) = process::stop_channel();
-        cleanup_deadline = Instant::now() + SNAPSHOT_GRACE;
-        let _ = exchange(
-            &bound,
-            Exchange {
-                action: Action::Status,
-                method: None,
-                deadline: cleanup_deadline,
-                stop: &clean_stop,
-                emit: &|_| Ok(()),
-            },
-            snapshot,
-            &mut None,
-        )
-        .await;
+        let clean_stop;
+        let recovery = match id.action {
+            Action::SignIn => {
+                // A device login can complete while its cancellation is in flight.
+                clean_stop = process::stop_channel();
+                cleanup_deadline = Instant::now() + SNAPSHOT_GRACE;
+                Some((&clean_stop.1, cleanup_deadline))
+            }
+            Action::SignOut if !events.stop.is_set() && Instant::now() < deadline => {
+                Some((events.stop, (Instant::now() + SNAPSHOT_GRACE).min(deadline)))
+            }
+            _ => None,
+        };
+        if let Some((stop, deadline)) = recovery {
+            let _ = exchange(
+                &bound,
+                Exchange {
+                    action: Action::Status,
+                    method: None,
+                    deadline,
+                    stop,
+                    emit: &|_| Ok(()),
+                },
+                snapshot,
+                &mut None,
+            )
+            .await;
+        }
     }
     let cleanup = process::settle_orphans(cleanup_deadline).await;
     result.and(cleanup.map_err(Into::into))
@@ -312,20 +373,11 @@ async fn exchange(
             if operation.action == Action::SignIn {
                 return connection.sign_in(&operation, snapshot, cancellation).await;
             }
-            if operation.action == Action::SignOut {
-                let id = connection
-                    .writer
-                    .request_without_params("account/logout")
-                    .map_err(|_| failed())?;
-                let result = operation.until(connection.reply(&id, None)).await??;
-                if !result.as_object().is_some_and(Map::is_empty) {
-                    return Err(failed().into());
-                }
+            let current = operation.until(connection.snapshot()).await??;
+            if operation.action == Action::SignOut && current.status != Status::Out {
+                return connection.sign_out(&operation, snapshot).await;
             }
-            *snapshot = operation.until(connection.snapshot()).await??;
-            if operation.action == Action::SignOut && snapshot.status != Status::Out {
-                return Err(failed().into());
-            }
+            *snapshot = current;
             Ok(())
         },
     )
@@ -370,6 +422,12 @@ struct Connection<R> {
     early: VecDeque<(String, Completion)>,
 }
 
+enum ReplyFor {
+    Login(Method),
+    Logout,
+    Other,
+}
+
 impl<R: AsyncBufRead + Unpin> Connection<R> {
     async fn receive(&mut self) -> Result<Message> {
         loop {
@@ -384,7 +442,11 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         }
     }
 
-    async fn reply(&mut self, expected: &RequestId, login: Option<Method>) -> Result<Value> {
+    async fn reply(&mut self, expected: &RequestId, request: ReplyFor) -> Result<Value> {
+        let login = match request {
+            ReplyFor::Login(method) => Some(method),
+            _ => None,
+        };
         loop {
             match self.receive().await? {
                 Message::Response { id, result } if &id == expected => return Ok(result),
@@ -393,6 +455,8 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                         unsupported(
                             "The Codex App Server does not support the requested account method.",
                         )
+                    } else if matches!(request, ReplyFor::Logout) {
+                        logout_failed(&error)
                     } else if login == Some(Method::Device)
                         && error.code == -32600
                         && error
@@ -437,8 +501,35 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             .writer
             .request("account/read", json!({"refreshToken":false}))
             .map_err(|_| failed())?;
-        let data = self.reply(&id, None).await?;
+        let data = self.reply(&id, ReplyFor::Other).await?;
         parse_snapshot(&data).ok_or_else(|| failed().into())
+    }
+
+    async fn sign_out(&mut self, op: &Exchange<'_>, snapshot: &mut Snapshot) -> Result<()> {
+        op.check()?;
+        let id = self
+            .writer
+            .request_without_params("account/logout")
+            .map_err(|_| failed())?;
+        let reply = op.until(self.reply(&id, ReplyFor::Logout)).await??;
+        if !reply.as_object().is_some_and(Map::is_empty) {
+            return Err(failed().into());
+        }
+
+        // Confirm the account even if its status lags the logout reply.
+        let verify = async {
+            loop {
+                let current = self.snapshot().await?;
+                if current.status == Status::Out {
+                    *snapshot = current;
+                    return Ok(());
+                }
+                sleep(LOGOUT_POLL_INTERVAL).await;
+            }
+        };
+        op.until(timeout_at(Instant::now() + SNAPSHOT_GRACE, verify))
+            .await?
+            .map_err(|_| failed())?
     }
 
     async fn sign_in(
@@ -461,7 +552,9 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         let mut login = None;
         let mut settled = false;
         let result = async {
-            let response = op.until(self.reply(&request, Some(method))).await??;
+            let response = op
+                .until(self.reply(&request, ReplyFor::Login(method)))
+                .await??;
             login = login_id(response.get("loginId")).map(str::to_owned);
             let id = login.as_deref().ok_or_else(failed)?;
             if response["type"] != variant {
@@ -506,7 +599,8 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             let budget = Instant::now() + CANCEL_GRACE;
             if login.is_none() {
                 let late = (Instant::now() + Duration::from_secs(1)).min(budget);
-                if let Ok(Ok(response)) = timeout_at(late, self.reply(&request, Some(method))).await
+                if let Ok(Ok(response)) =
+                    timeout_at(late, self.reply(&request, ReplyFor::Login(method))).await
                 {
                     login = login_id(response.get("loginId")).map(str::to_owned);
                 }
@@ -542,7 +636,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             .writer
             .request("account/login/cancel", json!({"loginId":login}))
             .ok()?;
-        let reply = self.reply(&id, None).await.ok()?;
+        let reply = self.reply(&id, ReplyFor::Other).await.ok()?;
         if reply.as_object()?.len() != 1 {
             return None;
         }

@@ -40,6 +40,17 @@ _MESSAGES = {
     "timeout": "The authentication operation exceeded its deadline.",
     "unsupported_setting": "This authentication route, CLI or credential store is unsupported.",
 }
+_CODEX_LOGOUT_MESSAGES = frozenset({
+    "Codex logout failed because the App Server host owns the configured authentication.",
+    "The Codex App Server rejected the logout request (JSON-RPC error -32600).",
+    "Codex logout failed to delete auth from the keyring.",
+    "Codex logout failed to delete auth from encrypted storage.",
+    "Codex logout failed to load auth from the keyring.",
+    "Codex logout failed to load auth from encrypted storage.",
+    "Codex logout failed to parse stored authentication.",
+    "Codex logout was denied access to the authentication store.",
+    "The Codex App Server could not complete logout (JSON-RPC error -32603).",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,6 +298,9 @@ class AuthFrames(InboundFrames):
                 "A Claude Code descendant may still be running. Verification is unsafe and the account state is unknown.",
             )
             if code == "auth_flow_failed" and self.operation.method == "terminal" and error["message"] in terminal_failures:
+                message = error["message"]
+            elif (code == "auth_flow_failed" and self.operation.provider == "codex"
+                  and self.operation.action == "sign_out" and error["message"] in _CODEX_LOGOUT_MESSAGES):
                 message = error["message"]
             elif code == "unsupported_setting" and self.operation.method == "browser":
                 message = _BROWSER
