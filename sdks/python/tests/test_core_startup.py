@@ -49,6 +49,50 @@ class ClockTest(unittest.TestCase):
         self.assertEqual(clock.time(), deadline)
 
 
+class WindowsCoreConsoleTest(unittest.TestCase):
+    def test_creation_flags_inherit_an_existing_console_or_detach(self):
+        new_group = 0x00000200
+        detached = 0x00000008
+        self.assertEqual(_core._windows_creation_flags(True, new_group, detached), new_group)
+        self.assertEqual(_core._windows_creation_flags(False, new_group, detached), new_group | detached)
+
+    @unittest.skipUnless(os.name == "nt", "Windows console creation flags require Windows")
+    def test_core_spawn_from_consoleless_caller_has_no_console(self):
+        # A console-subsystem Python checks its own attachment through the
+        # same launcher and pipe setup the SDK uses for the core.
+        script = """
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import patch
+
+from agent_subprocess import _core
+
+assert not _core._windows_has_console(), "caller unexpectedly has a console"
+spawn = _core._spawn_overlapped
+probe = (
+    "import sys; from agent_subprocess._core import _windows_has_console; "
+    "sys.exit(1 if _windows_has_console() else 0)"
+)
+with patch.object(_core, "_spawn_overlapped",
+                  side_effect=lambda argv, **options: spawn([*argv, "-c", probe], **options)):
+    core, pipes = _core._spawn_core(Path(sys.executable))
+try:
+    assert core.wait(10) == 0, "core started attached to a console"
+finally:
+    if core.poll() is None:
+        core.kill()
+        core.wait(10)
+    for pipe in pipes:
+        pipe.close()
+"""
+        worker = subprocess.run(
+            [sys.executable, "-c", script],
+            creationflags=subprocess.DETACHED_PROCESS, capture_output=True, timeout=2 * BOUND,
+        )
+        self.assertEqual(worker.returncode, 0, worker.stderr.decode(errors="replace"))
+
+
 def request(cwd=CORE.parent, prompt="Synthetic.", **fields):
     return RunRequest("codex", cwd, Prompt.text(prompt), **{"deadline_seconds": BUDGET, **fields})
 
