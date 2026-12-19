@@ -13,6 +13,9 @@
     "AuthStarted",
     "AuthState",
     "AuthTerminalStarted",
+    "InstalledCli",
+    "InstallerAvailability",
+    "InstallResult",
     "WorkspaceTrustError",
     "WorkspaceTrustReport",
     "WorkspaceTrustResult",
@@ -298,6 +301,139 @@
         ]
       }
     },
+    "InstalledCli": {
+      "kind": "class",
+      "doc": "A CLI that passed version and auth probes.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(executable: pathlib.Path, version: str) -> None",
+        "fields": [
+          {
+            "name": "executable",
+            "type": "pathlib.Path",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "version",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "InstallerAvailability": {
+      "kind": "class",
+      "doc": "The recipe source, or the reason the host should offer an external update.",
+      "methods": {
+        "available": {
+          "kind": "property",
+          "doc": "Whether the host can offer the recipe, subject to execution checks.",
+          "signature": "(self) -> bool"
+        }
+      },
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(source: str | None, setup_url: str, reason: str | None, remedy: str | None) -> None",
+        "fields": [
+          {
+            "name": "source",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "setup_url",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "reason",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remedy",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "InstallResult": {
+      "kind": "class",
+      "doc": "The verified destination and ordinary selection, or a typed install failure.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], outcome: str, destination: agent_subprocess.InstalledCli | None = None, selected: agent_subprocess.InstalledCli | None = None, error: agent_subprocess.RunError | None = None, remedy: str | None = None, setup_url: str | None = None) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "destination",
+            "type": "agent_subprocess.InstalledCli | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "selected",
+            "type": "agent_subprocess.InstalledCli | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.RunError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remedy",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "setup_url",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
     "WorkspaceTrustError": {
       "kind": "class",
       "doc": "A trust operation failed or was cancelled. See result for its state.",
@@ -493,6 +629,11 @@
           "kind": "coroutine",
           "signature": "(self, provider: Literal['codex', 'claude'], folder: str | pathlib.Path, *, maintenance_window: bool, deadline_seconds: float = 15) -> agent_subprocess.WorkspaceTrustResult",
           "doc": "Read native workspace trust under a host-enforced maintenance window."
+        },
+        "install_cli": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 120) -> agent_subprocess.InstallResult",
+          "doc": "Run the official installer after the user has opted in."
         },
         "list_providers": {
           "kind": "coroutine",
@@ -704,6 +845,13 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "installer",
+            "type": "'InstallerAvailability | None'",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
