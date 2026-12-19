@@ -80,13 +80,11 @@ class LinuxInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         class Bootstrap(Handler):
             def do_GET(self):
                 case.requests.append((self.headers["Host"], self.path))
-                for provider, (first, last) in _HOSTS.items():
-                    if self.headers["Host"] == first and case.reply[0] != 302:
-                        self.send_response(302)
-                        self.send_header("Location", f"https://{last}/{provider}.sh")
-                        self.end_headers()
-                        return
                 status, body, headers = case.reply
+                for provider, (first, last) in _HOSTS.items():
+                    if self.headers["Host"] == first and status != 302:
+                        status, body, headers = 302, b"", {"Location": f"https://{last}/{provider}.sh"}
+                        break
                 self.send_response(status)
                 for name, value in {"Content-Length": str(len(body)), **headers}.items():
                     self.send_header(name, value)

@@ -9,31 +9,33 @@ from unittest.mock import patch
 from uuid import UUID
 
 from _binaries import fake_core, real_core
-from _scenarios import install_sidecar, read_observations, workspace_directory
+from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, workspace_directory
 from agent_subprocess import Client
 
 _ID = UUID(int=1)
 _HELLO = {"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": ["install_cli"]}
 
 
-class InstallCliTest(IsolatedAsyncioTestCase):
+class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
     async def fake_install(self, features, result=None, *, provider="codex"):
-        directory = Path(self.enterContext(workspace_directory())).resolve()
-        executable = directory / ("fake-core" + fake_core().suffix)
-        steps = [{"emit": {**_HELLO, "features": features}}]
-        if result is not None:
-            steps += [
-                {"read_stdin": {"lines": 1}},
-                {"emit": {"type": "finished", "install_cli": {
-                    "operation_id": _ID.hex, "provider": provider, **result,
-                }}},
-            ]
-        steps.append({"read_stdin": {}})
-        install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": steps}, "wire.jsonl")
-        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(executable)}):
-            with patch("agent_subprocess._install.uuid4", return_value=_ID):
-                reply = await Client().install_cli(provider)
-        return reply, read_observations(directory / "wire.jsonl")
+        with workspace_directory() as path:
+            directory = Path(path).resolve()
+            executable = directory / ("fake-core" + fake_core().suffix)
+            steps = [{"emit": {**_HELLO, "features": features}}]
+            if result is not None:
+                steps += [
+                    {"read_stdin": {"lines": 1}},
+                    {"emit": {"type": "finished", "install_cli": {
+                        "operation_id": _ID.hex, "provider": provider, **result,
+                    }}},
+                ]
+            steps.append({"read_stdin": {}})
+            install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": steps}, "wire.jsonl")
+            async with self.core_scope():
+                with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(executable)}):
+                    with patch("agent_subprocess._install.uuid4", return_value=_ID):
+                        reply = await Client().install_cli(provider)
+            return reply, read_observations(directory / "wire.jsonl")
 
     async def test_old_core_refuses_before_sending_request(self):
         reply, wire = await self.fake_install(["operation_facts_v1"])

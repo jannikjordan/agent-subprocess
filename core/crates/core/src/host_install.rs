@@ -215,7 +215,8 @@ mod transport {
         {
             return Err(failed());
         }
-        response.strip_suffix(" END").ok_or_else(failed)
+        // The contained runner preserves the newline in curl's write-out record.
+        response.strip_suffix(" END\n").ok_or_else(failed)
     }
 
     fn allowed(url: &str, recipe: &Recipe) -> bool {

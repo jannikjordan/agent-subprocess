@@ -137,17 +137,18 @@ fn installer_frames_use_distinct_schema_envelopes() {
 #[test]
 fn installer_requires_a_framed_successful_body() {
     for line in [
-        "1.1|245||200  END",
-        "1.1||chunked|200  END",
-        "2|||200  END",
-        "3|||200  END",
+        "1.1|245||200  END\n",
+        "1.1||chunked|200  END\n",
+        "2|||200  END\n",
+        "3|||200  END\n",
     ] {
         assert_eq!(transport::response(line).unwrap(), "200 ");
     }
-    assert!(transport::response("1.1|||200  END").is_err());
+    assert!(transport::response("1.1|||200  END\n").is_err());
+    assert!(transport::response("1.1|245||200  END").is_err());
     let redirect = "302 https://downloads.claude.ai/install";
     assert_eq!(
-        transport::response(&format!("1.1|||{redirect} END")).unwrap(),
+        transport::response(&format!("1.1|||{redirect} END\n")).unwrap(),
         redirect
     );
 }
