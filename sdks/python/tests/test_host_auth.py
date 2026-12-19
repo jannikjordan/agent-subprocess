@@ -858,7 +858,12 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                                      "cli_missing" if version is None else "unsupported_setting")
 
     async def test_auth_version_suffixes(self):
-        for suffix, compatible in (("-rc.1", False), ("+build.1", True)):
+        for suffix, parsed, compatible in (
+            ("-rc.1", True, False), ("+build.1", True, True), ("+-build.001", True, True),
+            ("+", False, False), ("+build+extra", False, False), ("+build..extra", False, False),
+            ("+.build", False, False), ("+build.", False, False), ("+build_extra", False, False),
+            ("+bუild", False, False), ("-rc.1+build+extra", False, False),
+        ):
             for provider in ("codex", "claude"):
                 with self.subTest(provider=provider, suffix=suffix):
                     if provider == "codex":
@@ -869,7 +874,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                         client = Client(executables={provider: self.install_claude(version=version)})
                     entries = await client.list_providers(operation="auth")
                     entry = next(entry for entry in entries if entry.provider == provider)
-                    self.assertEqual((entry.version, entry.compatible), (version, compatible))
+                    self.assertEqual((entry.version, entry.compatible), (version if parsed else None, compatible))
                     self.assertEqual((await client.auth_status(provider)).outcome,
                                      "succeeded" if compatible else "failed")
 
@@ -882,6 +887,24 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         self.assertEqual(result.error.code, "permission_denied")
         _, entry = await client.list_providers(operation="auth")
         self.assertEqual((entry.executable, entry.version, entry.error.code), (path, None, "permission_denied"))
+
+    @skipIf(os.name == "nt", "POSIX interpreter lookup required")
+    async def test_auth_distinguishes_missing_cli_from_missing_interpreter(self):
+        path = self.root / "claude"
+        self.enterContext(patch.dict(os.environ, {"PATH": str(self.root)}))
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                if installed:
+                    path.write_text(f"#!{self.root / 'absent-interpreter'}\n", encoding="utf-8")
+                    path.chmod(0o700)
+                for client in (Client(), Client(executables={"claude": path})):
+                    expected = "provider_error" if installed else "cli_missing"
+                    self.assertEqual((await client.auth_status("claude")).error.code, expected)
+                    _, entry = await client.list_providers(operation="auth")
+                    self.assertEqual((entry.executable, entry.error.code), (path if installed else None, expected))
+                    status = next(check for check in entry.feature_status(operation="auth")
+                                  if check.name == "auth_status")
+                    self.assertEqual(status.code, "auth_check_failed" if installed else "cli_missing")
 
     async def test_auth_discovery_qualifies_path_then_native_candidate(self):
         bin_dir = self.root / "path"

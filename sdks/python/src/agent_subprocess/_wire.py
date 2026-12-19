@@ -69,6 +69,7 @@ CANCEL_FRAME = b'{"type":"cancel"}\n'
 
 _PROVIDERS = _protocol_tables.INVENTORY_PROVIDERS
 _RUN_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_CLI_BUILD_METADATA = r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*"
 _CORE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")
 _RFC_3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
@@ -1424,10 +1425,11 @@ def _auth_detection(raw: dict[str, Any]) -> tuple[str | None, str]:
     if reason == "cli_missing" and (raw["version"] is not None or raw["executable"] is not None):
         raise _bad_frame("The core reported an executable for a missing CLI.")
     if reason == "cli_too_old":
-        stable = rf"({triplet})(?:\+[A-Za-z0-9][A-Za-z0-9.+-]{{0,40}})?"
+        stable = rf"({triplet})(?:\+(.{{1,41}}))?"
         banner = rf"codex-cli {stable}" if raw["provider"] == "codex" else rf"{stable} \(Claude Code\)"
         match = re.fullmatch(banner, raw["version"] or "")
         if (not raw["executable"] or match is None
+                or match[2] is not None and re.fullmatch(_CLI_BUILD_METADATA, match[2]) is None
                 or tuple(map(int, match[1].split("."))) >= tuple(map(int, minimum.split(".")))):
             raise _bad_frame("The core reported invalid evidence for an outdated CLI.")
     return reason, minimum
