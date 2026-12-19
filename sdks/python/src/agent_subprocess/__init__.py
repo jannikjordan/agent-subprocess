@@ -7,6 +7,7 @@ from ._auth import (
 )
 from . import _core
 from ._client import Client, Session
+from ._install import InstalledCli, InstallerAvailability, InstallResult
 from ._models import (
     AuthStatus,
     EventKind,
@@ -61,6 +62,9 @@ __all__ = [
     "AuthAction", "AuthBrowserChallenge", "AuthCancellation", "AuthDeviceChallenge", "AuthEvent",
     "AuthFinished", "AuthMethod", "AuthOutcome", "AuthResult", "AuthSession", "AuthStarted",
     "AuthState", "AuthTerminalStarted",
+    "InstalledCli",
+    "InstallerAvailability",
+    "InstallResult",
     "WorkspaceTrustError",
     "WorkspaceTrustReport",
     "WorkspaceTrustResult",

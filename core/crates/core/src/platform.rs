@@ -555,6 +555,12 @@ impl TemporaryDirectory {
         Self::new_in(temp_bases(), true)
     }
 
+    /// Create a private directory under a parent the caller has verified.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn under_trusted_parent(parent: &Path) -> io::Result<Self> {
+        Self::create_in(parent, true, resolve)
+    }
+
     /// Like Python's `tempfile`, skip bases that cannot hold files.
     fn new_in(bases: impl IntoIterator<Item = PathBuf>, unicode: bool) -> io::Result<Self> {
         bases

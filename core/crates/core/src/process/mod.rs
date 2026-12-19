@@ -901,9 +901,15 @@ pub(crate) async fn run_auth_command(
     } else {
         StdioMode::Null
     };
-    let mut child = spawn_contained(spec, stop, deadline, mode)
-        .await
-        .map_err(fixed)?;
+    let mut child = match spawn_contained(spec, stop, deadline, mode).await {
+        Ok(child) => child,
+        Err(error) => {
+            settle_orphans(deadline)
+                .await
+                .map_err(|_| Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE))?;
+            return Err(fixed(error).into());
+        }
+    };
     let result = async {
         let check = || {
             if stop.is_set() {

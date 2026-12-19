@@ -431,6 +431,7 @@
           "type": "object",
           "required": ["auth"],
           "properties": {
+            "install_cli": {"$ref": "install-cli.schema.json#/$defs/availability"},
             "auth": {
               "type": "object",
               "additionalProperties": false,

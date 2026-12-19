@@ -40,6 +40,25 @@ through your account.
    when the CLI itself should open a file relative to its working directory.
    Python-side file loading uses the application's own permissions.
 
+## Install the provider CLI
+
+Call `list_providers(operation="auth")` and check `ProviderInfo.installer`
+separately from the CLI detection status. A missing CLI can have an
+available installer. An older core may omit installer availability.
+
+Show the provider and `installer.source` before asking the user to confirm.
+After confirmation, call `await client.install_cli(provider)`. The helper
+runs the official installer as the worker's OS user. On macOS and Windows,
+show `installer.setup_url` for manual setup. Update custom executable
+overrides externally or change the path in the client.
+
+On `installer_no_change`, the destination was absent or its binary content
+stayed the same. On `installer_selection_mismatch`, the installer changed
+and verified the destination but ordinary discovery would select a different
+CLI or no CLI. Use `result.destination.executable` as an explicit override
+if the user wants that installation. Recheck inventory after failures,
+timeouts or cancellation before retrying. [Installer details](providers.md#official-cli-installers)
+
 ## Sign in to the provider CLI
 
 Use the host authentication API for account status and sign-out. Codex

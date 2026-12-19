@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 MAX_PROMPT_BYTES = 1_048_576
 
@@ -282,6 +282,10 @@ class FeatureStatus:
     __setstate__ = _restore_slots
 
 
+if TYPE_CHECKING:
+    from ._install import InstallerAvailability
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderInfo:
     """The installed CLI and a privacy-safe snapshot of its account status."""
@@ -301,6 +305,7 @@ class ProviderInfo:
     _feature_checks: tuple = field(default=(), repr=False, compare=False, init=False)
     _requested_operation: str | None = field(default=None, repr=False, compare=False, init=False)
     _auth_detection: tuple[str | None, str] | None = field(default=None, repr=False, compare=False, init=False)
+    installer: "InstallerAvailability | None" = field(default=None, compare=False, init=False)
 
     __setstate__ = _restore_slots
 

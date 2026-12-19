@@ -8,6 +8,10 @@
   Auth operations can select a compatible user-local installation past an
   incompatible PATH entry. [Provider setup](docs/integration.md#sign-in-to-the-provider-cli)
 
+- Add opt-in CLI installation on qualified Linux hosts, with separate
+  installer availability, verified destination, and typed no-change and
+  selection-mismatch results. [CLI installation](docs/integration.md#install-the-provider-cli)
+
 ### Documentation
 
 - Document [Codex device sign-in from a Python GUI](docs/integration.md#codex-device-sign-in-from-a-gui),

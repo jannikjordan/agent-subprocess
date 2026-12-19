@@ -127,6 +127,7 @@ _SDK_ACTIVITY = "stream_truncated"
 
 
 if TYPE_CHECKING:
+    from ._install import InstallResult
     from ._trust import WorkspaceTrustResult
 
 
@@ -1217,14 +1218,14 @@ _FINISHED = {
         "providers": _FORBIDDEN,
         "session": _FORBIDDEN,
         "auth": _FORBIDDEN,
-        "workspace_trust": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN,
     },
     "inventory": {
         "providers": Field(_is_list, inner=(_PROVIDER_INFO,)),
         "result": _FORBIDDEN,
         "session": _FORBIDDEN,
         "auth": _FORBIDDEN,
-        "workspace_trust": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN,
     },
 }
 # The tables of each operation, by frame type.
@@ -1315,7 +1316,7 @@ class Finished:
     `truncated` is the core's own writer overflow and only a run reports it.
     """
 
-    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult | WorkspaceTrustResult
+    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult | WorkspaceTrustResult | InstallResult
     truncated: bool = False
     opt_ins: frozenset[str] = frozenset()
 
@@ -1459,6 +1460,14 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
 
     object.__setattr__(result, "_feature_checks", _feature_checks(raw))
     object.__setattr__(result, "_auth_detection", detection)
+    if detection is not None:
+        from ._install import availability
+
+        facts = raw["operation_facts_v1"]
+        if isinstance(facts, _ExactPayload):
+            facts = facts.value()
+        if "install_cli" in facts:
+            object.__setattr__(result, "installer", availability(provider, facts["install_cli"]))
     return result
 
 

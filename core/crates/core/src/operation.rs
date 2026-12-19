@@ -1328,7 +1328,7 @@ async fn account_info(
     Ok(())
 }
 
-async fn provider_info_for(
+pub(crate) async fn provider_info_for(
     provider: Provider,
     executable: Option<&[String]>,
     include_usage: bool,
@@ -1354,8 +1354,15 @@ async fn provider_info_for(
         },
         error: None,
     };
-    if operation == Some("auth") {
-        crate::host_auth::inventory(&mut info, executable, stop, deadline).await;
+    if matches!(operation, Some("auth" | "auth_sign_in_probe")) {
+        crate::host_auth::inventory(
+            operation == Some("auth_sign_in_probe"),
+            &mut info,
+            executable,
+            stop,
+            deadline,
+        )
+        .await;
         return info;
     }
     match probe_provider(
@@ -1431,12 +1438,13 @@ pub fn finish_inventory(
     entries: Vec<ProviderInfo>,
     stop: &Stop,
     cleanup: Option<Failure>,
-    operation_facts_v1: bool,
+    installer_facts: Option<[Value; 2]>,
 ) -> Vec<Value> {
     let invalid = stop.reason() == Some(StopReason::Invalid);
     entries
         .into_iter()
-        .map(|mut info| {
+        .enumerate()
+        .map(|(index, mut info)| {
             if let Some(failure) = if invalid {
                 Some(Failure::invalid_frame())
             } else {
@@ -1447,7 +1455,11 @@ pub fn finish_inventory(
                 info.auth_status = "unknown";
                 info.plan = None;
             }
-            let facts = operation_facts_v1.then(|| crate::host_auth::inventory_facts(&info));
+            let facts = installer_facts.as_ref().map(|installers| {
+                let mut facts = crate::host_auth::inventory_facts(&info);
+                facts["install_cli"] = installers[index].clone();
+                facts
+            });
             if let Some(error) = &mut info.error {
                 if error.code == "cli_too_old" {
                     *error = crate::host_auth::legacy_failure(error.clone());

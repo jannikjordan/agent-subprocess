@@ -211,7 +211,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.9.0","features":["auth","operation_facts_v1","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
+{"type":"hello","protocol":1,"core_version":"0.9.0","features":["auth","operation_facts_v1","install_cli","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -436,6 +436,27 @@ directly to the OS, never through a shell, and appends the provider
 arguments. On Windows the executable must be a native `.exe`. Without an
 override the core runs discovery on its own trusted environment.
 
+### Install CLI
+
+A core that advertises `install_cli` in hello accepts one `install_cli`
+request with `operation_id`, `provider`, `deadline_seconds` and optional
+`custom_executable`. SDKs set `custom_executable` when the caller configured
+an override. A request grants consent to execute the fixed installer recipe.
+The SDK may send `cancel` while the operation runs.
+
+The core returns one `finished.install_cli` result with the same identity.
+An `installed` result includes the verified `destination` and the matching
+`selected` path and version. An `error` result includes a typed error.
+`installer_selection_mismatch` carries a verified destination and, when
+one could be selected, ordinary discovery's path and version.
+`installer_unavailable` includes the official setup URL and a remedy.
+The installer result carries no subprocess output.
+
+Negotiated auth inventory may include `operation_facts_v1.install_cli`
+with the bootstrap source, setup URL, unavailability reason and remedy.
+Installer availability is independent of the installed CLI's status.
+[Installer schema](../protocol/schema/install-cli.schema.json)
+
 ## Ordering
 
 - `hello` is the first frame from the core and `finished` is the last.
@@ -619,7 +640,7 @@ A peer advertising `interactive_event_credit` also supports the optional
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.9.0","features":["auth","operation_facts_v1","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
+{"type":"hello","protocol":1,"core_version":"0.9.0","features":["auth","operation_facts_v1","install_cli","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}

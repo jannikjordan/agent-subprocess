@@ -1,0 +1,116 @@
+"""Exercise installer opt-in and typed outcomes through the public SDK."""
+
+import json
+import os
+import sys
+from pathlib import Path
+from unittest import IsolatedAsyncioTestCase, skipIf
+from unittest.mock import patch
+from uuid import UUID
+
+from _binaries import fake_core, real_core
+from _scenarios import install_sidecar, read_observations, workspace_directory
+from agent_subprocess import Client
+
+_ID = UUID(int=1)
+_HELLO = {"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": ["install_cli"]}
+
+
+class InstallCliTest(IsolatedAsyncioTestCase):
+    async def fake_install(self, features, result=None, *, provider="codex"):
+        directory = Path(self.enterContext(workspace_directory())).resolve()
+        executable = directory / ("fake-core" + fake_core().suffix)
+        steps = [{"emit": {**_HELLO, "features": features}}]
+        if result is not None:
+            steps += [
+                {"read_stdin": {"lines": 1}},
+                {"emit": {"type": "finished", "install_cli": {
+                    "operation_id": _ID.hex, "provider": provider, **result,
+                }}},
+            ]
+        steps.append({"read_stdin": {}})
+        install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": steps}, "wire.jsonl")
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(executable)}):
+            with patch("agent_subprocess._install.uuid4", return_value=_ID):
+                reply = await Client().install_cli(provider)
+        return reply, read_observations(directory / "wire.jsonl")
+
+    async def test_old_core_refuses_before_sending_request(self):
+        reply, wire = await self.fake_install(["operation_facts_v1"])
+        self.assertEqual(reply.error.code, "unsupported_setting")
+        self.assertFalse(any(event["event"] == "read" for event in wire))
+
+    async def test_success_reports_matching_destination_and_selection(self):
+        with workspace_directory() as directory:
+            for provider, version in (("codex", "codex-cli 0.179.0"), ("claude", "2.1.353 (Claude Code)")):
+                path = Path(directory).resolve() / provider
+                artifact = {"executable": str(path), "version": version}
+                reply, _ = await self.fake_install(["install_cli"], {
+                    "outcome": "installed", "destination": artifact, "selected": artifact,
+                }, provider=provider)
+                self.assertEqual((reply.provider, reply.outcome), (provider, "installed"))
+                self.assertEqual(reply.destination, reply.selected)
+                self.assertEqual(reply.destination.executable, path)
+
+    async def test_mismatch_and_no_change_are_distinct(self):
+        with workspace_directory() as directory:
+            root = Path(directory).resolve()
+            destination = {"executable": str(root / "installed"), "version": "codex-cli 0.179.0"}
+            selected = {"executable": str(root / "selected"), "version": "codex-cli 0.178.0"}
+            for code, extras in [
+                ("installer_no_change", {}),
+                ("installer_selection_mismatch", dict(
+                    destination=destination, selected=selected, remedy="use_verified_executable",
+                )),
+            ]:
+                reply, wire = await self.fake_install(["install_cli"], {
+                    "outcome": "error", "error": {"code": code, "message": "Installer outcome."}, **extras,
+                })
+                self.assertEqual(reply.error.code, code)
+                request = next(event for event in wire if event["event"] == "read")
+                self.assertEqual(json.loads(bytes.fromhex(request["hex"]))["type"], "install_cli")
+                if extras:
+                    self.assertEqual(reply.destination.executable, root / "installed")
+                    self.assertEqual(reply.selected.executable, root / "selected")
+                    self.assertEqual(reply.remedy, "use_verified_executable")
+
+    async def test_explicit_override_is_refused_by_real_core(self):
+        real_core()
+        with workspace_directory() as directory:
+            path = Path(directory).resolve() / "external"
+            client = Client(executables={"codex": path, "claude": path})
+            reply = await client.install_cli("claude")
+            inventory = await client.list_providers(operation="auth")
+        for entry in inventory:
+            self.assertEqual(entry.error.code, "cli_missing")
+            self.assertEqual(entry.installer.reason, "custom_executable")
+            self.assertEqual(entry.installer.remedy, "update_override")
+            self.assertFalse(entry.installer.available)
+        self.assertEqual(reply.error.code, "installer_unavailable")
+        self.assertEqual(reply.error.reason, "custom_executable")
+        self.assertEqual(reply.remedy, "update_override")
+        self.assertEqual(reply.setup_url, "https://code.claude.com/docs/en/setup")
+
+    @skipIf(sys.platform.startswith("linux"), "the Linux installer can execute")
+    async def test_unqualified_platform_exposes_manual_setup(self):
+        real_core()
+        reply = await Client().install_cli("codex")
+        self.assertEqual(reply.error.reason, "unqualified_platform")
+        self.assertEqual(reply.remedy, "manual_install")
+        self.assertEqual(reply.setup_url, "https://developers.openai.com/codex/cli/")
+
+    def test_shared_invalid_installer_results(self):
+        from _repository import REPOSITORY
+        from agent_subprocess._install import InstallOperation
+        from agent_subprocess._wire import WireError
+
+        fixtures = REPOSITORY / "protocol/conformance/install-invalid-frames.json"
+        for result in json.loads(fixtures.read_text(encoding="utf-8")):
+            with self.subTest(result=result):
+                decoder = InstallOperation("codex", 10, False, operation_id=_ID.hex)
+                decoder.accept(json.dumps(_HELLO).encode())
+                frame = {"type": "finished", "install_cli": {
+                    "operation_id": _ID.hex, "provider": "codex", **result,
+                }}
+                with self.assertRaises(WireError):
+                    decoder.accept(json.dumps(frame).encode())
