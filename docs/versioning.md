@@ -327,11 +327,14 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   it. It rechecks the live PR before publishing `ci-ok (dev)` for that head
   and destination branch. GitHub evaluates dev's required source and current
   mergeability when merging.
-- **Release** waits for publication before requesting auto-merge. It waits
-  up to 75 minutes per attempt and automatically dispatches once more if
-  the suite fails or the status is missing. If the retry also fails,
-  **Release** fails with the PR number and SHA. Inspect the dispatch logs
-  and rerun **Release** to recover.
+- After publication and sync branch preparation release the lock, a job
+  keyed to the sync PR waits for the status before requesting auto-merge.
+  It uses the pinned main snapshot and retries once if the dispatch reaches
+  a terminal failure or finishes without publishing the status. The observer
+  waits up to 95 minutes per attempt. If an active run exceeds that limit,
+  the observer reports it overdue and leaves the dispatch running. Inspect
+  failed dispatch logs or wait for an overdue run to finish, then rerun
+  **Release** to recover.
 - If sync conflicts, **Release** comments and leaves the PR open. The
   Orchestrator checks open sync PRs daily for conflicts that appear later.
 - The `OSV scan` workflow scans `core/Cargo.lock` and

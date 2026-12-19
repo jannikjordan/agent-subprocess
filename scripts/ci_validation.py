@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 from urllib.parse import urlencode
 
 import package
@@ -17,8 +18,8 @@ BOT = "github-actions[bot]"
 OWNER = "jannikjordan"
 SYNC_BRANCH = "sync/main"
 SYNC_REF = f"refs/heads/{SYNC_BRANCH}"
-SYNC_RUN_WAIT = 75 * 60
-SYNC_DISPATCH_WAIT = 120
+SYNC_RUN_WAIT = 95 * 60
+SYNC_RECEIPT_WAIT = 120
 SYNC_POLL = 30
 FIXTURE_RUNNERS = ("ubuntu-24.04", "windows-2025", "macos-26")
 RELEASE_TARGETS = (
@@ -450,9 +451,8 @@ def wait_for_sync_status(repo: str, number: int, main: str, head: str) -> str:
     run_id, verdict = sync_dispatch_state(repo, number, head)
     for attempt in range(2):
         after = 0
-        start_deadline = None
         deadline = time.monotonic() + SYNC_RUN_WAIT
-        if verdict != "published" and (attempt or verdict != "pending"):
+        if attempt or verdict == "missing":
             state = sync_pr_state(api(repo, path), repo, main, head)
             if state != "open":
                 return state
@@ -462,7 +462,6 @@ def wait_for_sync_status(repo: str, number: int, main: str, head: str) -> str:
                 "workflow", "run", "release-checks.yml", "--repo", repo, "--ref", SYNC_BRANCH,
                 "-f", f"pr={number}", "-f", "base=dev", "-f", f"sync_head={head}",
             )
-            start_deadline = time.monotonic() + SYNC_DISPATCH_WAIT
         receipt_deadline = None
         while True:
             observed, verdict = sync_dispatch_state(repo, number, head, after)
@@ -481,20 +480,20 @@ def wait_for_sync_status(repo: str, number: int, main: str, head: str) -> str:
                 return "done"
             now = time.monotonic()
             if verdict == "missing-status":
-                receipt_deadline = receipt_deadline or (now + SYNC_DISPATCH_WAIT)
+                receipt_deadline = receipt_deadline or (now + SYNC_RECEIPT_WAIT)
             else:
                 receipt_deadline = None
-            if (verdict == "failed" or now >= deadline
-                    or (verdict == "missing" and run_id == after and start_deadline is not None
-                        and now >= start_deadline)
-                    or (receipt_deadline is not None and now >= receipt_deadline)):
+            if verdict == "failed" or (receipt_deadline is not None and now >= receipt_deadline):
                 break
+            if now >= deadline:
+                raise ValueError(f"Sync checks for PR #{number} at {head} are overdue ({verdict}). "
+                                 "Any active run can finish. Rerun Release to resume observation.")
             time.sleep(SYNC_POLL)
     raise ValueError(f"Sync PR #{number} at {head} did not publish ci-ok (dev) after two attempts ({verdict}).")
 
 
-def sync_dev(repo: str) -> None:
-    """Reconcile the pinned main snapshot back into dev."""
+def sync_dev(repo: str) -> tuple[str, int, str] | None:
+    """Prepare the sync PR under the release lock and hand off its exact commits."""
     main = git("rev-parse", "HEAD")
     if dev_contains(main):
         return
@@ -509,8 +508,7 @@ def sync_dev(repo: str) -> None:
         if pr["mergeable"] is False:
             report_sync_conflict(repo, number)
             return
-        if wait_for_sync_status(repo, number, main, head) != "retry":
-            return
+        return main, number, head
     raise ValueError("Older sync heads merged during reconciliation. Dev still needs the selected main snapshot.")
 
 
@@ -533,7 +531,11 @@ def main() -> int:
             command.add_argument("--base", required=True)
         else:
             command.add_argument("--review", required=True, type=int)
-    commands.add_parser("sync-dev")
+    prepare = commands.add_parser("sync-dev")
+    prepare.add_argument("--output", type=Path, required=True)
+    observe = commands.add_parser("finish-sync")
+    observe.add_argument("--pr", type=int, required=True)
+    observe.add_argument("--sha", required=True)
     args = parser.parse_args()
     try:
         if args.command == "classifier":
@@ -543,11 +545,19 @@ def main() -> int:
         if not REPOSITORY.fullmatch(repo):
             raise ValueError("Invalid repository name.")
         if args.command == "sync-dev":
-            sync_dev(repo)
+            candidate = sync_dev(repo)
+            if candidate is not None:
+                main_sha, number, head = candidate
+                with args.output.open("a", encoding="utf-8") as output:
+                    output.write(f"main_sha={main_sha}\npr={number}\nhead_sha={head}\n")
             return 0
         if args.pr < 1 or not COMMIT.fullmatch(args.sha):
             raise ValueError("Invalid PR number or head SHA.")
-        if args.command == "verify-pr":
+        if args.command == "finish-sync":
+            main_sha = git("rev-parse", "HEAD")
+            if wait_for_sync_status(repo, args.pr, main_sha, args.sha) == "retry":
+                raise ValueError(f"An older head merged for sync PR #{args.pr}. Rerun Release to prepare a new PR.")
+        elif args.command == "verify-pr":
             verify_pr_head(repo, args.pr, args.base, args.sha)
         elif args.command == "verify-ci":
             verify_ci(repo, args.pr, args.base, args.sha, int(os.environ["GITHUB_RUN_ID"]))
