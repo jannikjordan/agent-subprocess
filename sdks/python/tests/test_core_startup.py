@@ -15,6 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from _windows_console import run_consoleless_worker
+
 from agent_subprocess import Client, Prompt, RunRequest, Session, _core, _wire
 
 BOUND = 10
@@ -86,10 +88,7 @@ finally:
     for pipe in pipes:
         pipe.close()
 """
-        worker = subprocess.run(
-            [sys.executable, "-c", script],
-            creationflags=subprocess.DETACHED_PROCESS, capture_output=True, timeout=2 * BOUND,
-        )
+        worker = run_consoleless_worker(script, timeout=2 * BOUND)
         self.assertEqual(worker.returncode, 0, worker.stderr.decode(errors="replace"))
 
 
