@@ -16,7 +16,7 @@ from _repository import REPOSITORY
 from _binaries import fake_cli, fake_core, needs_debug_core, real_core
 from _scenarios import install_sidecar, launches, observations, read_observations, wait_for_path, workspace_directory, write_scenario
 
-from agent_subprocess import AuthDeviceChallenge, AuthFinished, AuthStarted, AuthTerminalStarted, Client
+from agent_subprocess import AuthDeviceChallenge, AuthFinished, AuthGuiStarted, AuthStarted, AuthTerminalStarted, Client
 from agent_subprocess._auth import AuthOperation
 from agent_subprocess._wire import WireError
 
@@ -25,6 +25,7 @@ DEVICE_TIMEOUT_HINT = (
     "If the verification page reported an error, check that device code authorization is enabled "
     "in ChatGPT Settings > Security."
 )
+GUI_TERMINAL_HINT = "Run `claude auth login` once in a terminal on this host, then try again."
 STALE_ID = "00000000-0000-4000-8000-00000000bbbb"
 OUT = {"account": None, "requiresOpenaiAuth": True}
 ELIGIBLE = {"account": {"type": "chatgpt", "planType": "plus", "email": None}, "requiresOpenaiAuth": True}
@@ -290,6 +291,329 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             **scenario,
         }, "claude.observations.jsonl")
         return binary
+
+    def gui_desktop(self):
+        if sys.platform == "linux":
+            self.enterContext(patch.dict(os.environ, {"DISPLAY": ":42"}))
+        elif sys.platform == "win32":
+            import ctypes
+
+            session = ctypes.c_uint32()
+            kernel = ctypes.windll.kernel32
+            self.assertTrue(kernel.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)))
+            if session.value == 0:
+                self.skipTest("GUI launch cases need a Windows desktop session")
+        else:
+            self.skipTest("Claude GUI launch is qualified only on Linux and Windows")
+
+    async def test_claude_gui_success_without_terminal_or_login_output(self):
+        if sys.platform not in ("win32", "linux", "darwin"):
+            self.skipTest("This test needs a platform with a supported terminal helper")
+        if await self.run_in_test_terminal():
+            return
+        if sys.platform == "darwin":
+            await self.test_claude_gui_unqualified()
+            return
+        self.gui_desktop()
+        self.enterContext(patch.dict(os.environ, {
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/fake-session",
+            "BROWSER": "not-an-approved-browser-command",
+            "WAYLAND_DISPLAY": "wayland-fake",
+            "ANTHROPIC_API_KEY": self.sentinel,
+        }))
+        cli = self.install_claude(
+            record_env=["DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "BROWSER",
+                        "WAYLAND_DISPLAY", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY"],
+            login={
+                "expect_argv": ["auth", "login"],
+                "require_null_stdio": True,
+                "require_no_terminal": True,
+                "before": [{"read_stdin": {"expect": ""}}, {"stdout": self.sentinel},
+                           {"stderr": self.sentinel}],
+                "next_account": self.gui_account("pro"),
+            },
+        )
+        with self.assertNoLogs("agent_subprocess", level="DEBUG"):
+            async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
+                events = await _all_events(sign_in)
+                result = await sign_in.wait()
+        self.assertEqual(list(map(type, events)), [AuthStarted, AuthGuiStarted, AuthFinished])
+        self.assertEqual((result.outcome, result.status, result.plan),
+                         ("succeeded", "signed_in_eligible", "pro"))
+        self.assertNotIn(self.sentinel, repr((events, result)))
+        rows = launches(self.root, "claude")
+        login = next(row for row in rows if row["argv"] == ["auth", "login"])
+        self.assertIsNone(login["env"]["BROWSER"])
+        self.assertIsNone(login["env"]["WAYLAND_DISPLAY"])
+        self.assertIsNone(login["env"]["ANTHROPIC_API_KEY"])
+        if sys.platform == "linux":
+            self.assertEqual(login["env"]["DISPLAY"], ":42")
+            self.assertEqual(login["env"]["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/fake-session")
+        status = [row for row in rows if "--json" in row["argv"]]
+        self.assertEqual(len(status), 2)
+        self.assertEqual(status[0]["env"]["CLAUDE_CONFIG_DIR"], login["env"]["CLAUDE_CONFIG_DIR"])
+        self.assertEqual(status[1]["env"]["CLAUDE_CONFIG_DIR"], login["env"]["CLAUDE_CONFIG_DIR"])
+
+    @staticmethod
+    def gui_account(plan, **fields):
+        return {"report_config_dir": True, "result": {
+            "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+            "subscriptionType": plan, **fields,
+        }}
+
+    async def test_claude_gui_result_precedence(self):
+        self.gui_desktop()
+        for code, next_account, expected in (
+            (0, None, ("auth_terminal_required", "signed_out")),
+            (17, None, ("auth_terminal_required", "signed_out")),
+            (17, self.gui_account("pro"), ("auth_flow_failed", "signed_in_eligible")),
+            (17, self.gui_account("free"), ("subscription_required", "signed_in_ineligible")),
+            (0, {"raw": "invalid"}, ("auth_check_failed", "unknown")),
+            (0, {**self.gui_account("pro"), "before": [{"sleep_ms": 4000}]},
+             ("auth_check_failed", "unknown")),
+            (0, self.gui_account("pro", configDirectory=str(self.root)), ("auth_check_failed", "unknown")),
+        ):
+            with self.subTest(expected=expected, exit_code=code):
+                login = {"exit_code": code}
+                if next_account is not None:
+                    login["next_account"] = next_account
+                cli = self.install_claude(login=login)
+                async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
+                    result = await sign_in.wait()
+                self.assertEqual((result.error.code, result.status), expected)
+                if expected[0] == "auth_terminal_required":
+                    self.assertEqual(result.error.message, GUI_TERMINAL_HINT)
+
+    async def test_claude_gui_inventory_matches_preflight(self):
+        self.gui_desktop()
+        for cli, reason in (
+            (self.root / "missing", "cli_missing"),
+            (self.install_claude(version="2.1.350 (Claude Code)"), "cli_too_old"),
+            (self.install_claude(help={"omit": ["login"]}),
+             "unsupported_setting"),
+            (self.install_claude(), None),
+        ):
+            with self.subTest(reason=reason):
+                client = Client(executables={"claude": cli})
+                _, info = await client.list_providers(operation="auth")
+                feature = next(check for check in info.feature_status(operation="auth") if check.name == "gui_sign_in")
+                self.assertEqual((feature.reason, feature.available, feature.minimum_version),
+                                 (reason, reason is None, "2.1.351"))
+                if reason is None:
+                    self.assertEqual(feature.deferred_checks, ("browser", "callback"))
+                    continue
+                async with client.start_sign_in("claude", method="gui") as sign_in:
+                    self.assertEqual((await sign_in.wait()).error.code, reason)
+        self.assertFalse(any(row["argv"] == ["auth", "login"] for row in launches(self.root, "claude")))
+
+    async def test_claude_gui_unqualified(self):
+        if sys.platform in ("linux", "win32"):
+            self.skipTest("This test exercises a platform without a qualified GUI route")
+        cli = self.install_claude()
+        client = Client(executables={"claude": cli})
+        _, info = await client.list_providers(operation="auth")
+        check = next(check for check in info.feature_status(operation="auth") if check.name == "gui_sign_in")
+        self.assertEqual((check.reason, check.remedy), ("unqualified_platform", GUI_TERMINAL_HINT))
+        before = launches(self.root, "claude")
+        async with client.start_sign_in("claude", method="gui") as sign_in:
+            result = await sign_in.wait()
+        self.assertEqual((result.error.code, result.error.message), ("unqualified_platform", GUI_TERMINAL_HINT))
+        self.assertEqual(before, launches(self.root, "claude"))
+
+    async def test_claude_gui_headless(self):
+        if sys.platform != "linux":
+            self.skipTest("This test exercises Linux desktop environment detection")
+        with patch.dict(os.environ):
+            for name in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
+                os.environ.pop(name, None)
+            cli = self.install_claude()
+            client = Client(executables={"claude": cli})
+            _, info = await client.list_providers(operation="auth")
+            check = next(check for check in info.feature_status(operation="auth") if check.name == "gui_sign_in")
+            self.assertEqual((check.reason, check.remedy), ("desktop_unavailable", GUI_TERMINAL_HINT))
+            async with client.start_sign_in("claude", method="gui") as sign_in:
+                result = await sign_in.wait()
+            self.assertEqual((result.error.code, result.status, result.error.message),
+                             ("auth_terminal_required", "signed_out", GUI_TERMINAL_HINT))
+            self.assertFalse(any(row["argv"] == ["auth", "login"] for row in launches(self.root, "claude")))
+
+    async def test_claude_gui_cancel_during_verification_cleans_descendant(self):
+        self.gui_desktop()
+        if await self.run_in_test_terminal():
+            return
+        account = self.gui_account("pro")
+        account["before"] = [{"touch": "verifying"}, {"wait_for_file": "release-verify"}]
+        cli = self.install_claude(login={
+            "require_null_stdio": True, "require_no_terminal": True,
+            "before": [
+                {"spawn": {"steps": [{"touch": "child-started"}, {"sleep_ms": 1800}, {"touch": "child-survived"}]}},
+                {"wait_for_file": "child-started"},
+            ],
+            "next_account": account,
+        })
+        client = Client(executables={"claude": cli})
+        async with client.start_sign_in("claude", method="gui") as sign_in:
+            self.assertTrue(await wait_for_path(self.root / "verifying", 6))
+            pending = asyncio.create_task(sign_in.cancel())
+            try:
+                self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "auth_busy")
+            finally:
+                (self.root / "release-verify").touch()
+            result = await pending
+        self.assertEqual((result.outcome, result.status), ("cancelled", "signed_in_eligible"))
+        self.assertFalse(await wait_for_path(self.root / "child-survived", 2))
+
+    async def test_claude_gui_input_interruptions_and_deadline(self):
+        self.gui_desktop()
+        for interruption, expected in (
+            (b"", "cancelled"),
+            (b'{"type":"cancel","unexpected":true}\n', "invalid_request"),
+            (None, "timeout"),
+        ):
+            with self.subTest(interruption=interruption):
+                cli = self.install_claude(login={
+                    "require_null_stdio": True, "require_no_terminal": True,
+                    "before": [{"stdout": self.sentinel}, {"stderr": self.sentinel}, {"sleep_ms": 15000}],
+                })
+                core = await asyncio.create_subprocess_exec(
+                    str(real_core()), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                self.assertIn("claude_gui_auth", json.loads(await core.stdout.readline())["features"])
+                request = AuthOperation("gui", "claude", "sign_in", "gui", 10, (str(cli),))
+                core.stdin.write(request.frame(3 if interruption is None else 10))
+                await core.stdin.drain()
+                self.assertEqual((await _next_auth_frame(core.stdout))["kind"], "started")
+                frame = await _next_auth_frame(core.stdout)
+                self.assertEqual((frame["kind"], frame["data"]), ("gui_started", {}))
+                if interruption is not None:
+                    output, diagnostics = await asyncio.wait_for(core.communicate(interruption), 10)
+                else:
+                    # Keep stdin open so the deadline, rather than EOF, decides the result.
+                    output, diagnostics = await asyncio.wait_for(
+                        asyncio.gather(core.stdout.read(), core.stderr.read()), 10,
+                    )
+                    core.stdin.close()
+                    await core.wait()
+                self.assertEqual(core.returncode, 0)
+                self.assertNotIn(self.sentinel.encode(), output + diagnostics)
+                auth = next(frame["auth"] for line in output.splitlines()
+                            if "auth" in (frame := json.loads(line)))
+                self.assertEqual((auth["error"]["code"], auth["status"]), (expected, "signed_out"))
+
+    async def test_claude_gui_malformed_input_and_unverified_cleanup(self):
+        self.gui_desktop()
+        for phase, expected in (
+            ("preflight", "invalid_request"),
+            ("launched", "invalid_request"),
+            ("unverified_cleanup", "auth_cleanup_unsafe"),
+        ):
+            with self.subTest(phase=phase), patch.dict(os.environ):
+                marker = self.root / "operation-blocked"
+                marker.unlink(missing_ok=True)
+                hold = [{"touch": marker.name}, {"sleep_ms": 15000}]
+                if phase == "unverified_cleanup":
+                    os.environ["AGENT_SUBPROCESS_CORE_TEST_LIST_FAULT"] = "claude-auth-gui-confirmation:10000"
+                cli = self.install_claude(
+                    account={"before": hold} if phase == "preflight" else None,
+                    login={"before": [{"spawn": {"steps": [{"sleep_ms": 15000}]}}, *hold]},
+                )
+                before = len(launches(self.root, "claude"))
+                async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
+                    self.assertTrue(await wait_for_path(marker, 6))
+                    if phase != "preflight":
+                        events = sign_in.events()
+                        self.assertIsInstance(await anext(events), AuthStarted)
+                        self.assertIsInstance(await anext(events), AuthGuiStarted)
+                    sign_in._transport._stdin.write(b'{"type":"cancel","unexpected":true}\n')
+                    result = await sign_in.wait()
+                rows = launches(self.root, "claude")[before:]
+                self.assertEqual(result.error.code, expected)
+                if phase == "preflight":
+                    self.assertFalse(any(row["argv"] == ["auth", "login"] for row in rows))
+                if phase == "unverified_cleanup":
+                    self.assertEqual(result.status, "unknown")
+                    self.assertIn("Verification is unsafe", result.error.message)
+                    self.assertEqual(sum("--json" in row["argv"] for row in rows), 1)
+                if phase == "launched":
+                    self.assertEqual(result.status, "signed_out")
+
+    async def test_claude_gui_cancel_before_exec(self):
+        if sys.platform != "linux":
+            self.skipTest("The Unix pre-exec gate is exercised on qualified Linux")
+        self.gui_desktop()
+        self.enterContext(patch.dict(os.environ, {
+            "AGENT_SUBPROCESS_CORE_TEST_GATE_DELAY": "claude-auth-gui:5000",
+        }))
+        cli = self.install_claude(login={"expect_argv": ["auth", "login"]})
+        async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
+            events = sign_in.events()
+            self.assertIsInstance(await anext(events), AuthStarted)
+            result = await sign_in.cancel()
+            self.assertIsInstance(await anext(events), AuthFinished)
+        self.assertEqual((result.outcome, result.status), ("cancelled", "signed_out"))
+        self.assertFalse(any(row["argv"] == ["auth", "login"] for row in launches(self.root, "claude")))
+
+    async def test_claude_gui_timeout_can_verify_a_completed_callback(self):
+        self.gui_desktop()
+        for state, account, guidance in (
+            ("signed_out", None, GUI_TERMINAL_HINT),
+            ("signed_in_eligible", self.gui_account("pro"), None),
+            ("signed_in_ineligible", self.gui_account("free"), "Sign in with an eligible Claude subscription."),
+        ):
+            with self.subTest(state=state):
+                marker = self.root / "login-waiting"
+                marker.unlink(missing_ok=True)
+                cli = self.install_claude(login={
+                    "before": [{"touch": marker.name}, {"sleep_ms": 15000}],
+                })
+                client = Client(executables={"claude": cli})
+                async with client.start_sign_in("claude", method="gui", deadline_seconds=3) as sign_in:
+                    events = sign_in.events()
+                    self.assertIsInstance(await anext(events), AuthStarted)
+                    self.assertIsInstance(await anext(events), AuthGuiStarted)
+                    if account is not None:
+                        self.assertTrue(await wait_for_path(marker, 2))
+                        sidecar = cli.with_name(cli.name + ".scenario.json")
+                        scenario = json.loads(sidecar.read_text())
+                        scenario["account"] = account
+                        write_scenario(sidecar, scenario, "claude.observations.jsonl")
+                    result = await sign_in.wait()
+                self.assertEqual((result.outcome, result.status), ("timed_out", state))
+                message = "The authentication operation exceeded its deadline."
+                self.assertEqual(result.error.message, message if guidance is None else f"{message} {guidance}")
+
+    async def test_claude_gui_disconnect_and_windows_job_close(self):
+        self.gui_desktop()
+        for stop in ("disconnect", "kill_core") if os.name == "nt" else ("disconnect",):
+            with self.subTest(stop=stop):
+                marker = self.root / "descendant-running"
+                marker.unlink(missing_ok=True)
+                cli = self.install_claude(login={"before": [
+                    {"spawn": {"steps": [{"touch": marker.name}, {"sleep_ms": 1800},
+                                          {"touch": "descendant-survived"}]}},
+                    {"sleep_ms": 15000},
+                ]})
+                core = await asyncio.create_subprocess_exec(
+                    str(real_core()), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    await core.stdout.readline()
+                    core.stdin.write(AuthOperation("close", "claude", "sign_in", "gui", 30, (str(cli),)).frame(30))
+                    await core.stdin.drain()
+                    self.assertTrue(await wait_for_path(marker, 6))
+                    if stop == "kill_core":
+                        core.kill()
+                    else:
+                        core.stdout._transport.close()
+                    await asyncio.wait_for(core.wait(), 8)
+                    if stop == "disconnect":
+                        self.assertEqual(core.returncode, 0)
+                    self.assertFalse(await wait_for_path(self.root / "descendant-survived", 2))
+                finally:
+                    core.stdin.close()
+                    await asyncio.wait_for(core.wait(), 10)
 
     async def test_claude_status_contradictions_and_idempotent_logout(self):
         for result, override, status in (
@@ -1105,13 +1429,14 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         frame = json.loads(await asyncio.wait_for(core.stdout.readline(), 10))
         core.stdin.close()
         self.assertEqual(await asyncio.wait_for(core.wait(), 10), 0)
-        codex = frame["providers"][0]
-        self.assertNotIn("operation_facts_v1", codex)
+        codex, claude = frame["providers"]
         self.assertEqual(codex["error"]["code"], "unsupported_setting")
-        checks = codex["feature_checks"]["auth"]
-        self.assertEqual(set(checks), {"auth_status", "device_sign_in", "browser_sign_in",
-                                       "terminal_sign_in", "sign_out"})
-        self.assertTrue(all(value is None or isinstance(value, str) for value in checks.values()))
+        for entry in (codex, claude):
+            self.assertNotIn("operation_facts_v1", entry)
+            checks = entry["feature_checks"]["auth"]
+            self.assertEqual(set(checks), {"auth_status", "device_sign_in", "browser_sign_in",
+                                           "terminal_sign_in", "sign_out"})
+            self.assertTrue(all(value is None or isinstance(value, str) for value in checks.values()))
 
     async def test_missing_incompatible_and_prefixed_candidates(self):
         not_installed = Client(executables={"codex": self.root / "no-provider"})
@@ -1432,6 +1757,95 @@ async def _second_sdk_sign_out(executable, provider="codex"):
 
 
 class AuthTransportTest(IsolatedAsyncioTestCase):
+    def test_gui_result_requires_consistent_launch_and_status(self):
+        for launched, code, status, valid in (
+            (True, "auth_cleanup_unsafe", "unknown", True),
+            (True, "auth_cleanup_unsafe", "signed_out", False),
+            (False, "subscription_required", "signed_in_ineligible", False),
+            (True, "subscription_required", "signed_in_ineligible", True),
+            (True, "auth_terminal_required", "signed_in_eligible", False),
+            (True, "auth_check_failed", "signed_out", False),
+            (True, "auth_flow_failed", "signed_in_eligible", True),
+            (True, "auth_flow_failed", "signed_out", False),
+        ):
+            with self.subTest(launched=launched, code=code, status=status):
+                operation = AuthOperation("id", "claude", "sign_in", "gui", 10, None)
+                decoder = operation.inbound()
+                decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.9.0",'
+                               b'"features":["auth","claude_gui_auth"]}')
+                if launched:
+                    for sequence, kind in enumerate(("started", "gui_started"), 1):
+                        decoder.accept(json.dumps({"type": "auth_event", **operation.identity(),
+                                                   "sequence": sequence, "kind": kind, "data": {}}).encode())
+                frame = json.dumps({"type": "finished", "auth": {
+                    **operation.identity(), "outcome": "failed", "status": status, "plan": None,
+                    "error": {"code": code, "message": "untrusted diagnostic"}, "cancellation": None,
+                }}).encode()
+                if valid:
+                    result = decoder.accept(frame).result
+                    self.assertEqual((result.error.code, result.status), (code, status))
+                    self.assertNotIn("untrusted diagnostic", result.error.message)
+                else:
+                    with self.assertRaises(WireError):
+                        decoder.accept(frame)
+
+    async def test_gui_negotiation_and_watchdog(self):
+        from agent_subprocess import _core
+
+        transport = _core.CoreTransport
+        for mode, expected, fallback in (
+            ("old", "unsupported_setting", True),
+            ("prelaunch_timeout", "timeout", False),
+            ("launched_timeout", "timeout", True),
+            ("launched_cancel", "cancelled", False),
+            ("forged_challenge", "protocol_error", False),
+        ):
+            with self.subTest(mode=mode), workspace_directory() as directory:
+                root = Path(directory).resolve()
+                executable = root / fake_core().name
+                auth_id = uuid.uuid4()
+                operation = AuthOperation(auth_id.hex, "claude", "sign_in", "gui", 10, None)
+                secret = uuid.uuid4().hex
+                features = ["auth"] if mode == "old" else ["auth", "claude_gui_auth"]
+                steps = [{"emit": {"type": "hello", "protocol": 1, "core_version": "0.9.0",
+                                   "features": features}}]
+                event = {"type": "auth_event", **operation.identity()}
+                if mode == "old":
+                    steps.append({"read_stdin": {}})
+                else:
+                    steps += [{"read_stdin": {"lines": 1}},
+                              {"emit": {**event, "sequence": 1, "kind": "started", "data": {}}}]
+                    if mode.startswith("launched"):
+                        steps.append({"emit": {**event, "sequence": 2, "kind": "gui_started", "data": {}}})
+                    if mode == "forged_challenge":
+                        steps.append({"emit": {**event, "sequence": 2, "kind": "device_challenge",
+                                               "data": {"url": "https://auth.openai.com/codex/device", "code": secret}}})
+                    steps.append({"sleep_ms": 2400})
+                install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": steps},
+                                "core.observations.jsonl")
+                with (
+                    patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(executable)}),
+                    patch("agent_subprocess._auth.uuid4", return_value=auth_id),
+                    patch.object(_core, "CoreTransport",
+                                 side_effect=lambda *a, **kw: transport(*a, watchdog_seconds=0.15, **kw)),
+                ):
+                    async with Client().start_sign_in(
+                        "claude", method="gui", deadline_seconds=1.5 if mode.endswith("timeout") else 10,
+                    ) as sign_in:
+                        if mode == "launched_cancel":
+                            events = sign_in.events()
+                            self.assertIsInstance(await anext(events), AuthStarted)
+                            self.assertIsInstance(await anext(events), AuthGuiStarted)
+                            await sign_in.cancel()
+                        result = await sign_in.wait()
+                        await asyncio.wait_for(sign_in._transport.closed(), 5)
+                self.assertEqual((result.error.code, result.status), (expected, "unknown"))
+                self.assertEqual(GUI_TERMINAL_HINT in result.error.message, fallback)
+                self.assertNotIn(secret, repr(result))
+                if mode == "old":
+                    records = read_observations(root / "core.observations.jsonl")
+                    self.assertFalse(any(row["event"] == "read" for row in records))
+
     def test_logout_diagnostic_with_extra_text_is_discarded(self):
         secret = uuid.uuid4().hex
         operation = AuthOperation("id", "codex", "sign_out", None, 10, None)

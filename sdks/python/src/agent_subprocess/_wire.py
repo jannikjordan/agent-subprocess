@@ -1436,6 +1436,35 @@ def _auth_detection(raw: dict[str, Any]) -> tuple[str | None, str]:
     return reason, minimum
 
 
+def _gui_auth_status(provider, facts, detection, compatible):
+    from ._auth import _TERMINAL_REMEDY
+    from ._models import FeatureStatus
+    from ._run_rules import AUTH_DETECTION_REASONS
+
+    remedies = {
+        **AUTH_DETECTION_REASONS,
+        "unqualified_platform": _TERMINAL_REMEDY,
+        "desktop_unavailable": _TERMINAL_REMEDY,
+        "unsupported_provider": None,
+    }
+    if type(facts) is not dict or set(facts) != {"reason"}:
+        raise _bad_frame("The core reported invalid GUI auth facts.")
+    reason = facts["reason"]
+    if (reason is not None and (type(reason) is not str or reason not in remedies)
+            or (reason == "unsupported_provider") != (provider == "codex")
+            or reason is None and not compatible):
+        raise _bad_frame("The core reported inconsistent GUI auth facts.")
+    codes = {"desktop_unavailable": "auth_terminal_required",
+             "unsupported_provider": "unsupported_setting"}
+    return FeatureStatus(
+        "gui_sign_in", reason is None, codes.get(reason, reason),
+        None if reason is None else "GUI sign-in is unavailable.",
+        minimum_version=detection[1] if provider == "claude" else None,
+        deferred_checks=("browser", "callback") if reason is None else (),
+        reason=reason, remedy=remedies.get(reason),
+    )
+
+
 def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
     if raw["provider"] != provider:
         raise _bad_frame("The core must report codex and claude, in that order.")
@@ -1466,6 +1495,10 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         facts = raw["operation_facts_v1"]
         if isinstance(facts, _ExactPayload):
             facts = facts.value()
+        if "gui_sign_in" in facts:
+            object.__setattr__(result, "_gui_auth", _gui_auth_status(
+                provider, facts["gui_sign_in"], detection, result.compatible,
+            ))
         if "install_cli" in facts:
             object.__setattr__(result, "installer", availability(provider, facts["install_cli"]))
     return result

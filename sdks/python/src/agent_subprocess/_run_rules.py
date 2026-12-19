@@ -387,7 +387,15 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 problem, minimum_version=minimum, reason=route_reason,
                 remedy=AUTH_DETECTION_REASONS.get(route_reason),
             ))
-        return tuple(statuses)
+        gui = getattr(info, "_gui_auth", None)
+        if gui is None:
+            from ._auth import _TERMINAL_REMEDY
+
+            reason = "core_unavailable" if info.provider == "claude" else "unsupported_provider"
+            gui = FeatureStatus("gui_sign_in", False, "unsupported_setting",
+                                "GUI sign-in is unavailable.", reason=reason,
+                                remedy=_TERMINAL_REMEDY if info.provider == "claude" else None)
+        return (*statuses, gui)
     registry = _tables.DISCOVERY_FEATURES
     if operation not in ("run", "interactive"):
         raise ValueError("operation must be run or interactive.")

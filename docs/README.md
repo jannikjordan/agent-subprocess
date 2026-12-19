@@ -43,7 +43,9 @@ your Python SDK and core setup before signing in to a provider.
    The host chooses the workspace and owns job scheduling and rendering.
 4. For interactive chat, use `Client.open_session()`. Check the provider's
    interactive features and get the user's workspace approval before opening.
-5. Test with fixture processes and synthetic data first. Check the terminal
+5. For account setup, use the [host authentication API](integration.md#sign-in-to-the-provider-cli)
+   and check route availability with an auth inventory.
+6. Test with fixture processes and synthetic data first. Check the terminal
    result before using the answer and keep account data out of logs and issues.
 
 [Project vision](../VISION.md) · [Maintenance instructions](../AGENTS.md)

@@ -227,11 +227,12 @@ pub struct Child {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum StdioMode {
+pub(crate) enum StdioMode {
     Pipes,
     #[cfg(target_os = "macos")]
     ObservedPipes,
     Null,
+    GuiAuth,
     Terminal,
 }
 
@@ -834,14 +835,22 @@ async fn spawn_contained_with_status(
     deadline: Instant,
     mode: StdioMode,
 ) -> std::result::Result<Child, StartFailure> {
+    let missing_confirmation = || {
+        if mode == StdioMode::GuiAuth {
+            StartFailure::after_spawn(Failure::new(
+                "auth_cleanup_unsafe",
+                AUTH_VERIFICATION_UNSAFE,
+            ))
+        } else {
+            StartFailure::after_spawn(io::Error::other("the spawner stopped"))
+        }
+    };
     let mut spawn =
         request_spawn(spec, mode, stop.clone(), deadline).map_err(StartFailure::before_spawn)?;
     match before_stop(&mut spawn, stop, deadline).await {
         Ok(Ok(Ok(child))) => Ok(child),
         Ok(Ok(Err(error))) => Err(StartFailure::before_spawn(error)),
-        Ok(Err(_)) => Err(StartFailure::after_spawn(io::Error::other(
-            "the spawner stopped",
-        ))),
+        Ok(Err(_)) => Err(missing_confirmation()),
         Err(failure) => {
             #[cfg(debug_assertions)]
             if mode == StdioMode::Terminal {
@@ -862,6 +871,7 @@ async fn spawn_contained_with_status(
                     Err(StartFailure::after_spawn(failure))
                 }
                 Ok(Err(_)) => Err(StartFailure::before_spawn(failure)),
+                Err(_) if mode == StdioMode::GuiAuth => Err(missing_confirmation()),
                 Err(_) => Err(StartFailure::after_spawn(failure)),
             }
         }
@@ -873,6 +883,14 @@ pub(crate) fn native_auth_terminal() -> bool {
     sys::auth_terminal_available()
 }
 
+#[cfg(windows)]
+pub(crate) use sys::auth_in_session_zero;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn auth_gui_containment_available() -> bool {
+    sys::orphan_adoption_available()
+}
+
 pub(crate) const AUTH_VERIFICATION_UNSAFE: &str = "A Claude Code descendant may still be running. Verification is unsafe and the account state is unknown.";
 
 /// Run a contained authentication command without installing stream readers.
@@ -880,13 +898,14 @@ pub(crate) async fn run_auth_command(
     spec: Spec,
     stop: &Stop,
     deadline: Instant,
+    mode: StdioMode,
     started: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<()> {
     let fixed = |error: Error| match error {
         Error::Fail(failure)
             if matches!(
                 failure.code,
-                "cancelled" | "timeout" | "unsupported_setting"
+                "cancelled" | "timeout" | "unsupported_setting" | "auth_cleanup_unsafe"
             ) =>
         {
             failure
@@ -896,17 +915,27 @@ pub(crate) async fn run_auth_command(
             "Claude Code could not run the authentication command.",
         ),
     };
-    let mode = if started.is_some() {
-        StdioMode::Terminal
-    } else {
-        StdioMode::Null
+    let unsafe_cleanup = || {
+        let code = if mode == StdioMode::GuiAuth {
+            "auth_cleanup_unsafe"
+        } else {
+            "auth_flow_failed"
+        };
+        Failure::new(code, AUTH_VERIFICATION_UNSAFE)
+    };
+    let cleanup_deadline = || {
+        if mode == StdioMode::GuiAuth {
+            deadline.min(Instant::now())
+        } else {
+            deadline
+        }
     };
     let mut child = match spawn_contained(spec, stop, deadline, mode).await {
         Ok(child) => child,
         Err(error) => {
-            settle_orphans(deadline)
+            settle_orphans(cleanup_deadline())
                 .await
-                .map_err(|_| Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE))?;
+                .map_err(|_| unsafe_cleanup())?;
             return Err(fixed(error).into());
         }
     };
@@ -919,7 +948,9 @@ pub(crate) async fn run_auth_command(
         };
         check()?;
         before_stop(child.tree.start(), stop, deadline).await??;
-        check()?;
+        if mode != StdioMode::GuiAuth {
+            check()?;
+        }
         if let Some(started) = started {
             started()?;
         }
@@ -938,10 +969,14 @@ pub(crate) async fn run_auth_command(
     cleanup(&mut child).await;
     #[cfg(target_os = "macos")]
     let restoration = child.tree.restore_terminal();
-    let orphans = settle_orphans(deadline).await;
+    let orphans = settle_orphans(cleanup_deadline()).await;
     #[cfg(not(target_os = "macos"))]
     let restoration = child.tree.restore_terminal();
-    orphans.map_err(|_| Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE))?;
+    orphans.map_err(|_| unsafe_cleanup())?;
+    #[cfg(debug_assertions)]
+    if mode == StdioMode::GuiAuth && hooks::list_fault("claude-auth-gui-confirmation") {
+        return Err(unsafe_cleanup().into());
+    }
     #[cfg(target_os = "macos")]
     let verification_safe = child
         .tree
@@ -949,7 +984,7 @@ pub(crate) async fn run_auth_command(
         .await;
     #[cfg(target_os = "macos")]
     if !verification_safe {
-        return Err(Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE).into());
+        return Err(unsafe_cleanup().into());
     }
     if restoration.is_err() {
         return Err(Failure::new(

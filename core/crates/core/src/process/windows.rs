@@ -748,6 +748,13 @@ impl Console {
     }
 }
 
+pub(crate) fn auth_in_session_zero() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0;
+    // SAFETY: session points to writable storage for the API's output.
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) != 0 && session == 0 }
+}
+
 pub fn auth_terminal_available() -> bool {
     Console::open(false).is_ok()
 }
@@ -785,7 +792,7 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
     } else {
         None
     };
-    let null = (mode == StdioMode::Null)
+    let null = matches!(mode, StdioMode::Null | StdioMode::GuiAuth)
         .then(|| standard_device("NUL", true))
         .transpose()?;
     let (handles, count) = if let Some(console) = &console {
@@ -812,7 +819,7 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
     // The console provider stays suspended until the core accepts ownership.
     let creation = match mode {
         StdioMode::Terminal => CREATE_SUSPENDED,
-        StdioMode::Null => CREATE_NO_WINDOW | CREATE_SUSPENDED,
+        StdioMode::Null | StdioMode::GuiAuth => CREATE_NO_WINDOW | CREATE_SUSPENDED,
         StdioMode::Pipes => CREATE_NO_WINDOW,
     };
     startup.lpAttributeList = attributes.list();

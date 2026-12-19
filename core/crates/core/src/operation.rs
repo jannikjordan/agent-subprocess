@@ -1013,6 +1013,7 @@ pub struct ProviderInfo {
     features: Vec<&'static str>,
     interactive: bool,
     pub(crate) feature_checks: Option<Value>,
+    pub(crate) gui_sign_in_reason: Option<&'static str>,
     pub(crate) auth_status: &'static str,
     pub(crate) plan: Option<String>,
     limits: Vec<Window>,
@@ -1344,6 +1345,7 @@ pub(crate) async fn provider_info_for(
         features: Vec::new(),
         interactive: false,
         feature_checks: None,
+        gui_sign_in_reason: Some("unsupported_provider"),
         auth_status: "unknown",
         plan: None,
         limits: Vec::new(),
@@ -1354,9 +1356,13 @@ pub(crate) async fn provider_info_for(
         },
         error: None,
     };
-    if matches!(operation, Some("auth" | "auth_sign_in_probe")) {
+    if matches!(
+        operation,
+        Some("auth" | "auth_sign_in_probe" | "auth_with_gui")
+    ) {
         crate::host_auth::inventory(
             operation == Some("auth_sign_in_probe"),
+            operation == Some("auth_with_gui"),
             &mut info,
             executable,
             stop,
@@ -1424,7 +1430,11 @@ pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> 
             Provider::Claude,
             request.claude.as_deref(),
             request.include_usage,
-            request.operation.as_deref(),
+            if request.operation_facts_v1 {
+                Some("auth_with_gui")
+            } else {
+                request.operation.as_deref()
+            },
             stop,
             deadline
         ),
@@ -1454,6 +1464,9 @@ pub fn finish_inventory(
                 info.compatible = false;
                 info.auth_status = "unknown";
                 info.plan = None;
+                if info.provider == Provider::Claude {
+                    info.gui_sign_in_reason = Some("auth_check_failed");
+                }
             }
             let facts = installer_facts.as_ref().map(|installers| {
                 let mut facts = crate::host_auth::inventory_facts(&info);

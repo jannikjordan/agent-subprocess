@@ -23,6 +23,7 @@ pub const PROTOCOL: u32 = 1;
 /// `hello`. An SDK sends an opt-in field only when its feature is listed.
 pub const FEATURES: &[&str] = &[
     "auth",
+    "claude_gui_auth",
     "operation_facts_v1",
     "install_cli",
     "run_user_cli",
@@ -1756,7 +1757,10 @@ impl Writer {
     ) -> bool {
         let mut delivered = false;
         self.with_queue(|queue| {
-            if !queue.full() && !queue.output_closed && !stop.is_set() && Instant::now() < deadline
+            if !queue.full()
+                && !queue.output_closed
+                && (matches!(progress, crate::host_auth::Progress::Gui)
+                    || !stop.is_set() && Instant::now() < deadline)
             {
                 queue
                     .frames

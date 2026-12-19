@@ -411,6 +411,9 @@ fn claude_mutation(context: &Context, scenario: &Value, args: &[String], action:
     if spec.get("require_null_stdio") == Some(&Value::Bool(true)) && !null_stdio() {
         return Err("mutation did not receive null standard handles".to_owned());
     }
+    if spec.get("require_no_terminal") == Some(&Value::Bool(true)) && has_controlling_terminal() {
+        return Err("mutation inherited a terminal".to_owned());
+    }
     if let Some(code) = run_before(context, spec)? {
         return Ok(code);
     }
@@ -421,6 +424,22 @@ fn claude_mutation(context: &Context, scenario: &Value, args: &[String], action:
         fs::write(path, next.to_string()).map_err(|error| error.to_string())?;
     }
     exit_code(spec, 0)
+}
+
+#[cfg(unix)]
+fn has_controlling_terminal() -> bool {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_ok()
+}
+
+#[cfg(windows)]
+fn has_controlling_terminal() -> bool {
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    // SAFETY: the process list output has room for one process ID.
+    unsafe { GetConsoleProcessList(&mut 0, 1) != 0 || !GetConsoleWindow().is_null() }
 }
 
 #[cfg(unix)]

@@ -160,7 +160,7 @@ fn is_own_thread_listed() -> bool {
     std::path::Path::new(&format!("/proc/self/task/{thread}/children")).exists()
 }
 
-#[cfg(all(target_os = "linux", not(test)))]
+#[cfg(target_os = "linux")]
 pub(super) fn orphan_adoption_available() -> bool {
     ADOPTS_ORPHANS.load(Ordering::SeqCst)
 }
@@ -555,6 +555,7 @@ fn close_range_marks() -> bool {
 /// Everything the forked child needs, prepared before the fork so the
 /// child only makes async-signal-safe calls and never allocates.
 struct Exec {
+    detach_terminal: bool,
     program: CString,
     argv: Vec<*const libc::c_char>,
     env: Vec<*const libc::c_char>,
@@ -649,7 +650,12 @@ unsafe fn exec_child(exec: &Exec) -> ! {
     // SAFETY: async-signal-safe calls on prepared, NUL-terminated data.
     unsafe {
         libc::close(exec.gate_writer);
-        if libc::setpgid(0, 0) != 0 {
+        let group = if exec.detach_terminal {
+            libc::setsid()
+        } else {
+            libc::setpgid(0, 0)
+        };
+        if group < 0 {
             fail_child(exec.status);
         }
         #[cfg(target_os = "linux")]
@@ -965,7 +971,7 @@ mod controlling_terminal {
 
 fn auth_console() -> io::Result<controlling_terminal::Console> {
     #[cfg(target_os = "linux")]
-    if !ADOPTS_ORPHANS.load(Ordering::SeqCst) {
+    if !orphan_adoption_available() {
         return Err(io::ErrorKind::Unsupported.into());
     }
     controlling_terminal::Console::open(CALLER_GROUP.get().copied().unwrap_or(-1))
@@ -986,7 +992,7 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
     } else {
         None
     };
-    let null = if mode == StdioMode::Null {
+    let null = if matches!(mode, StdioMode::Null | StdioMode::GuiAuth) {
         Some(
             std::fs::OpenOptions::new()
                 .read(true)
@@ -1057,6 +1063,7 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
         }
     };
     let exec = Exec {
+        detach_terminal: mode == StdioMode::GuiAuth,
         program: nul_free(program)?,
         argv: arguments
             .argv
@@ -1103,8 +1110,11 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
         stderr,
         tree: Tree {
             #[cfg(target_os = "macos")]
-            descendants: matches!(mode, StdioMode::Terminal | StdioMode::ObservedPipes)
-                .then(darwin_descendants::Descendants::default),
+            descendants: matches!(
+                mode,
+                StdioMode::Terminal | StdioMode::GuiAuth | StdioMode::ObservedPipes
+            )
+            .then(darwin_descendants::Descendants::default),
             #[cfg(target_os = "macos")]
             pipe_observation_failed: (mode == StdioMode::ObservedPipes).then_some(false),
             terminal,

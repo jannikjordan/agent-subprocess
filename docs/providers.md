@@ -372,9 +372,20 @@ exit code and signed-in state. The installed CLI must declare the mutation
 in its `auth --help` output. Logout requires a zero exit and a fresh
 signed-out snapshot, including when the account was already signed out.
 
-Use terminal sign-in for Claude Code today. Claude Code opens its browser
-on the CLI host and handles its own callback. Claude GUI sign-in is
-unavailable in this release.
+GUI sign-in runs exactly `claude auth login` with null standard handles on
+qualified Linux and Windows hosts. The CLI opens the browser on the same host
+and handles the callback. Linux forwards `DISPLAY` and
+`DBUS_SESSION_BUS_ADDRESS` from the worker environment. The Unix process
+starts a new session without a controlling terminal. Windows uses a
+contained process without a console window. The core discards login output
+at the OS handles. It does not collect URLs or codes.
+
+The core refuses a known headless context and reports
+`unqualified_platform` on macOS. A positive inventory check leaves browser
+and callback checks deferred. GUI sign-in requires safe cleanup, exit zero
+and a fresh eligible account from the same credential store. If the CLI
+needs a pasted code, finish sign-in with `claude auth login` in a terminal
+on the CLI host.
 
 Terminal sign-in launches exactly `claude auth login` in the caller's
 foreground controlling terminal on macOS and Linux or existing console on

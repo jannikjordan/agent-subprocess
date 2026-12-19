@@ -36,7 +36,8 @@
         "started",
         "browser_challenge",
         "device_challenge",
-        "terminal_started"
+        "terminal_started",
+        "gui_started"
       ]
     },
     "data": {
@@ -119,6 +120,15 @@
           "required": [],
           "properties": {}
         }
+      }
+    },
+    {
+      "properties": {
+        "sequence": {"const": 2},
+        "provider": {"const": "claude"},
+        "action": {"const": "sign_in"},
+        "kind": {"const": "gui_started"},
+        "data": {"type": "object", "maxProperties": 0}
       }
     }
   ]

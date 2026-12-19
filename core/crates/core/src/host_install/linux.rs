@@ -198,6 +198,7 @@ impl Context<'_> {
             },
             self.stop,
             self.deadline,
+            process::StdioMode::Null,
             None,
         )
         .await

@@ -949,3 +949,18 @@ opening `/dev/tty`, so the positive PTY cases require a separate host.
 Terminal sign-in, account status and sign-out passed live on Linux on
 2026-12-18. Live terminal sign-in and logout on macOS and Windows remain
 unverified.
+
+
+### Claude GUI sign-in
+
+On 2026-12-19, the native CLI 2.1.353 completed `claude auth login` with
+null standard handles on Linux and Windows. The CLI opened the browser
+and exited zero after about 107 seconds on Linux and 136 seconds on
+Windows. Fresh status reported an eligible Pro account on both platforms.
+Cancellation settled the login child and its observed descendants.
+In headless tests the CLI stayed active until the harness stopped it.
+
+These runs qualified the native launch. The final SDK live sign-in,
+cancellation and Haiku smoke checks are pending. macOS GUI sign-in is
+unqualified. The fake CLI cases use synthetic status and do not open a
+browser. [Host auth tests](../sdks/python/tests/test_host_auth.py)

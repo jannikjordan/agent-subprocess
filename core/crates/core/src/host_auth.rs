@@ -30,6 +30,7 @@ impl Action {
 enum Method {
     Browser,
     Device,
+    Gui,
     Terminal,
 }
 
@@ -87,6 +88,7 @@ impl Request {
             (Action::SignIn, Some(value)) => Some(match value.as_str()? {
                 "browser" => Method::Browser,
                 "device" => Method::Device,
+                "gui" => Method::Gui,
                 "terminal" => Method::Terminal,
                 _ => return None,
             }),
@@ -107,6 +109,7 @@ pub(crate) enum Progress {
     Browser(String),
     Device(String, String),
     Terminal,
+    Gui,
 }
 
 pub(crate) struct Event<'a> {
@@ -141,6 +144,7 @@ impl Progress {
     pub(crate) fn encode(self, mut envelope: Value, sequence: u64) -> Value {
         let (kind, data) = match self {
             Self::Terminal => ("terminal_started", json!({})),
+            Self::Gui => ("gui_started", json!({})),
             Self::Started => ("started", json!({})),
             Self::Browser(url) => ("browser_challenge", json!({"url":url})),
             Self::Device(url, code) => ("device_challenge", json!({"url":url, "code":code})),
@@ -157,7 +161,7 @@ impl Progress {
     }
 
     pub(crate) fn is_challenge(&self) -> bool {
-        !matches!(self, Self::Started)
+        !matches!(self, Self::Started | Self::Gui)
     }
 }
 
@@ -222,9 +226,16 @@ pub(crate) async fn run(
         && request
             .as_ref()
             .is_some_and(|request| request.method == Some(Method::Device));
+    let gui = id.provider == Provider::Claude
+        && request
+            .as_ref()
+            .is_some_and(|request| request.method == Some(Method::Gui));
+    let deadline = request
+        .as_ref()
+        .map(|request| operation::deadline_after(request.seconds, start));
     let result = match request {
         Some(request) => {
-            let deadline = operation::deadline_after(request.seconds, start);
+            let deadline = deadline.expect("parsed requests have a deadline");
             match id.provider {
                 Provider::Codex => {
                     codex::execute(
@@ -244,18 +255,18 @@ pub(crate) async fn run(
         }
         None => Err(Failure::invalid_frame().into()),
     };
-    let error = match (result, stop.reason()) {
-        (_, Some(StopReason::Invalid)) => Some(interruption(stop)),
-        (Err(error), _) => Some(error.into_failure()),
-        (Ok(()), Some(_)) => Some(interruption(stop)),
-        (Ok(()), None) => None,
-    };
+    let error = finish_error(
+        result,
+        gui,
+        stop.reason(),
+        deadline.is_some_and(|end| Instant::now() >= end),
+    );
     let mut result = id.envelope();
     result["status"] = json!(snapshot.status.name());
     result["plan"] = json!(snapshot.plan);
     result["cancellation"] = json!(cancellation);
     let error = error.map(|error| {
-        let error = legacy_failure(error);
+        let error = if gui { error } else { legacy_failure(error) };
         if device && error.code == "timeout" {
             auth_timeout(true)
         } else {
@@ -264,6 +275,28 @@ pub(crate) async fn run(
     });
     set_outcome(&mut result, error);
     writer.finish_auth(result);
+}
+
+fn finish_error(
+    result: Result<()>,
+    gui: bool,
+    reason: Option<StopReason>,
+    expired: bool,
+) -> Option<Failure> {
+    match (result, reason) {
+        (Err(error), _) if gui && error.code() == Some("auth_cleanup_unsafe") => {
+            Some(error.into_failure())
+        }
+        (_, Some(reason)) if gui => Some(match reason {
+            StopReason::Invalid => Failure::invalid_frame(),
+            _ => Failure::cancelled(),
+        }),
+        (_, None) if gui && expired => Some(Failure::timeout()),
+        (_, Some(StopReason::Invalid)) => Some(Failure::invalid_frame()),
+        (Err(error), _) => Some(error.into_failure()),
+        (Ok(()), Some(_)) => Some(Failure::cancelled()),
+        (Ok(()), None) => None,
+    }
 }
 
 pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
@@ -419,7 +452,7 @@ pub(crate) fn inventory_facts(info: &operation::ProviderInfo) -> Value {
     json!({"auth": {
         "reason": reason,
         "minimum_version": format!("{a}.{b}.{c}"),
-    }})
+    }, "gui_sign_in": {"reason": info.gui_sign_in_reason}})
 }
 
 pub(crate) fn legacy_failure(error: Failure) -> Failure {
@@ -432,6 +465,7 @@ pub(crate) fn legacy_failure(error: Failure) -> Failure {
 
 pub(crate) async fn inventory(
     sign_in: bool,
+    gui_facts: bool,
     info: &mut operation::ProviderInfo,
     executable: Option<&[String]>,
     stop: &Stop,
@@ -439,13 +473,62 @@ pub(crate) async fn inventory(
 ) {
     match info.provider {
         Provider::Codex => codex::inventory(info, executable, stop, deadline).await,
-        Provider::Claude => claude::inventory(sign_in, info, executable, stop, deadline).await,
+        Provider::Claude => {
+            claude::inventory(sign_in, gui_facts, info, executable, stop, deadline).await
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_auth_cleanup_protocol_and_cancel_win_in_order() {
+        for (error, stop, expired, expected) in [
+            (
+                "auth_cleanup_unsafe",
+                Some(StopReason::Invalid),
+                true,
+                "auth_cleanup_unsafe",
+            ),
+            (
+                "auth_cleanup_unsafe",
+                Some(StopReason::Cancel),
+                true,
+                "auth_cleanup_unsafe",
+            ),
+            (
+                "auth_flow_failed",
+                Some(StopReason::Invalid),
+                true,
+                "invalid_request",
+            ),
+            (
+                "auth_flow_failed",
+                Some(StopReason::Cancel),
+                true,
+                "cancelled",
+            ),
+            (
+                "auth_check_failed",
+                Some(StopReason::Eof),
+                false,
+                "cancelled",
+            ),
+            ("subscription_required", None, true, "timeout"),
+            ("cli_too_old", None, false, "cli_too_old"),
+        ] {
+            let failure = finish_error(
+                Err(Failure::new(error, "synthetic").into()),
+                true,
+                stop,
+                expired,
+            );
+            assert_eq!(failure.unwrap().code, expected);
+        }
+        assert!(finish_error(Ok(()), true, None, false).is_none());
+    }
 
     #[test]
     fn auth_inventory_facts_require_an_explicit_auth_opt_in() {
