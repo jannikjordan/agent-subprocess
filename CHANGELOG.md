@@ -17,6 +17,8 @@
 
 - Release sync publishes `ci-ok (dev)` for the bot PR's exact sync commit
   after CI passes, so GitHub can evaluate the status for auto-merge.
+- Auth operations no longer export the default `CLAUDE_CONFIG_DIR`, so a signed-in
+  Claude CLI reports `signed_in` for `operation="auth"` as for other operations.
 
 ## 0.9.0
 

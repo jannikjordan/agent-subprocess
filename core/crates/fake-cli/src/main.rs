@@ -356,11 +356,21 @@ fn codex_account(context: &Context, scenario: &Value, args: &[String]) -> Outcom
 }
 
 /// Answer `claude auth status --json`.
+///
+/// `result_if_env_set` models the macOS keychain, which Claude Code keys by
+/// `CLAUDE_CONFIG_DIR`: when the variable is set, the stored login is not found.
 fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
     let Some(account) = section(scenario, "account") else {
         eprintln!("fake-cli: no account configured");
         return Ok(UNCONFIGURED_EXIT);
     };
+    let mut account = account.clone();
+    if let Some(result) = account.get("result_if_env_set").cloned()
+        && std::env::var_os("CLAUDE_CONFIG_DIR").is_some()
+    {
+        account.insert("result".to_owned(), result);
+    }
+    let account = &account;
     check_argv(account.get("expect_argv"), args)?;
     if let Some(code) = run_before(context, account)? {
         return Ok(code);
