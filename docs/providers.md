@@ -553,6 +553,40 @@ only in fresh ephemeral runs. Both instructions can appear in the process
 list. Inventory never lists `reports` for Codex, because no probe can show
 that Codex applies the key without inference.
 
+## Official CLI installers
+
+The qualified recipes run on x86-64 Linux. Claude Code uses Bash and starts
+from `https://claude.ai/install.sh` with redirects limited to `claude.ai` and
+`downloads.claude.ai`. Codex uses sh and starts from
+`https://chatgpt.com/codex/install.sh` with redirects limited to
+`chatgpt.com` and `releases.openai.com`. Each hop uses HTTPS certificate
+and hostname validation. The core downloads the complete bootstrap to a
+private directory before execution. The recipes use provider checksums for
+their downstream artifacts. Downstream requests run under provider code and
+the account's authority.
+
+The core needs a non-elevated user, an account home matching `HOME`, and
+system copies of the interpreter, `curl` (8.4 or newer for unknown-length
+download limits) and `sha256sum`. The core passes `http_proxy`,
+`https_proxy`, `all_proxy`, `no_proxy` and their uppercase spellings in the
+child environment. Curl ignores uppercase `HTTP_PROXY` and prefers lowercase
+when both forms are present. Qualification observed `HTTPS_PROXY` on both
+Linux recipes. The installer receives a system PATH and runs with null stdin.
+The Codex installer may add a PATH entry to the user's shell startup file.
+
+The core verifies the native binary reached by the launcher in
+`~/.local/bin`. Claude Code resolves under `~/.local/share/claude/versions`
+and Codex under `~/.codex/packages/standalone/releases`. Verification compares
+binary content and reuses the auth inventory probes. Ordinary discovery
+runs again with the worker's own PATH.
+
+Windows and macOS offer manual setup. Windows qualification found that
+preserving Internet origin metadata and honoring the tested execution
+policies blocked unattended execution. The PowerShell bootstrap steps also
+failed to use the configured proxy. macOS still needs qualification.
+[Claude Code setup](https://code.claude.com/docs/en/setup) ·
+[Codex CLI setup](https://developers.openai.com/codex/cli/)
+
 ## List providers and usage
 
 `await Client().list_providers()` returns one `ProviderInfo` per provider.

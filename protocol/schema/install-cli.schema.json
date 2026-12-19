@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-subprocess.invalid/protocol/v1/install-cli.schema.json",
+  "title": "Explicit official CLI installation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["type", "operation_id", "provider", "deadline_seconds"],
+  "properties": {
+    "type": {"const": "install_cli"},
+    "operation_id": {"$ref": "common.schema.json#/$defs/run_id"},
+    "provider": {"$ref": "common.schema.json#/$defs/provider"},
+    "deadline_seconds": {"type": "number", "exclusiveMinimum": 0},
+    "custom_executable": {"type": "boolean"}
+  },
+  "$defs": {
+    "reason": {
+      "enum": ["custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite"]
+    },
+    "setup_url": {
+      "enum": ["https://code.claude.com/docs/en/setup", "https://developers.openai.com/codex/cli/"]
+    },
+    "availability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "source", "setup_url", "remedy"],
+      "properties": {
+        "reason": {"anyOf": [{"$ref": "#/$defs/reason"}, {"type": "null"}]},
+        "source": {"enum": [null, "https://claude.ai/install.sh", "https://chatgpt.com/codex/install.sh"]},
+        "setup_url": {"$ref": "#/$defs/setup_url"},
+        "remedy": {"enum": [null, "manual_install", "update_override"]}
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["executable", "version"],
+      "properties": {
+        "executable": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "version": {"type": "string", "minLength": 1, "maxLength": 256}
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation_id", "provider", "outcome"],
+      "properties": {
+        "operation_id": {"$ref": "common.schema.json#/$defs/run_id"},
+        "provider": {"$ref": "common.schema.json#/$defs/provider"},
+        "outcome": {"enum": ["installed", "error"]},
+        "destination": {"$ref": "#/$defs/artifact"},
+        "selected": {"$ref": "#/$defs/artifact"},
+        "setup_url": {"$ref": "#/$defs/setup_url"},
+        "remedy": {"enum": ["manual_install", "update_override", "use_verified_executable"]},
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message"],
+          "properties": {
+            "code": {
+              "enum": [
+                "invalid_request", "cancelled", "timeout", "core_error", "installer_unavailable",
+                "installer_busy", "installer_download_failed", "installer_execution_failed",
+                "installer_verification_failed", "installer_no_change", "installer_selection_mismatch"
+              ]
+            },
+            "message": {"type": "string", "minLength": 1, "maxLength": 256},
+            "reason": {"$ref": "#/$defs/reason"}
+          }
+        }
+      },
+      "if": {"properties": {"outcome": {"const": "installed"}}},
+      "then": {
+        "required": ["destination", "selected"],
+        "not": {"anyOf": [{"required": ["error"]}, {"required": ["setup_url"]}, {"required": ["remedy"]}]}
+      },
+      "else": {"required": ["error"]}
+    }
+  }
+}

@@ -24,6 +24,7 @@ pub const PROTOCOL: u32 = 1;
 pub const FEATURES: &[&str] = &[
     "auth",
     "operation_facts_v1",
+    "install_cli",
     "run_user_cli",
     "session",
     "interactive",
@@ -97,6 +98,7 @@ pub enum Inbound {
         Option<crate::host_auth::Request>,
     ),
     WorkspaceTrust(RunIdentity, Option<crate::trust::Request>),
+    InstallCli(RunIdentity, Option<crate::host_install::Request>),
     OpenSession(RunIdentity, Option<Map<String, Value>>),
     /// An empty map carries a rejected frame with a usable command ID.
     Command(String, Map<String, Value>),
@@ -863,6 +865,11 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
         (Some("run"), true) => parse_run_frame(text, header),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
+        (Some("install_cli"), true) => members(text, TRUST_IDENTITY)
+            .and_then(|header| identity(&header, "operation_id"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::InstallCli(id, serde_json::from_str(text).ok())
+            }),
         (Some("workspace_trust"), true) => members(text, TRUST_IDENTITY)
             .and_then(|header| identity(&header, "operation_id"))
             .map_or(Inbound::Invalid, |id| {
@@ -1049,7 +1056,7 @@ pub(crate) fn read_frames(
             }
             continue;
         }
-        trust = matches!(frame, Inbound::WorkspaceTrust(..));
+        trust = matches!(frame, Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..));
         first = false;
         auth |= matches!(&frame, Inbound::Auth(..));
         configured = matches!(&frame, Inbound::Run(request) if request.permissions == "user_cli");
@@ -1774,6 +1781,14 @@ impl Writer {
         self.with_queue(|queue| {
             queue.finished = Some(Finished::Other(
                 json!({ "type": "finished", "workspace_trust": result }),
+            ));
+        });
+    }
+
+    pub(crate) fn finish_install(&self, result: Value) {
+        self.with_queue(|queue| {
+            queue.finished = Some(Finished::Other(
+                json!({"type": "finished", "install_cli": result}),
             ));
         });
     }

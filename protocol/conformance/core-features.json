@@ -3,6 +3,7 @@
   "release": [
     "auth",
     "operation_facts_v1",
+    "install_cli",
     "run_user_cli",
     "session",
     "interactive",
@@ -19,6 +20,7 @@
   "debug": [
     "auth",
     "operation_facts_v1",
+    "install_cli",
     "run_user_cli",
     "session",
     "interactive",

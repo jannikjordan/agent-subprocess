@@ -395,6 +395,7 @@ _FINISHED = {
     "providers": _FORBIDDEN,
     "auth": _FORBIDDEN,
     "workspace_trust": _FORBIDDEN,
+    "install_cli": _FORBIDDEN,
 }
 def _uint(minimum: int, maximum: int):
     return lambda value: type(value) is int and minimum <= value <= maximum

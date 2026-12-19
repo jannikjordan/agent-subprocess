@@ -1,0 +1,224 @@
+//! Explicit installation from the qualified official bootstrap recipes.
+use crate::failure::Failure;
+use crate::providers::Provider;
+use crate::{operation, process, protocol};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    #[serde(rename = "type")]
+    _kind: String,
+    #[serde(rename = "operation_id")]
+    _id: String,
+    #[serde(rename = "provider")]
+    _provider: String,
+    deadline_seconds: f64,
+    #[serde(default)]
+    custom_executable: bool,
+}
+
+struct Recipe {
+    source: &'static str,
+    setup: &'static str,
+    #[cfg(any(target_os = "linux", test))]
+    hosts: [&'static str; 2],
+    #[cfg(target_os = "linux")]
+    interpreter: &'static str,
+}
+
+fn recipe(provider: Provider) -> Recipe {
+    match provider {
+        Provider::Claude => Recipe {
+            source: "https://claude.ai/install.sh",
+            setup: "https://code.claude.com/docs/en/setup",
+            #[cfg(any(target_os = "linux", test))]
+            hosts: ["claude.ai", "downloads.claude.ai"],
+            #[cfg(target_os = "linux")]
+            interpreter: "/usr/bin/bash",
+        },
+        Provider::Codex => Recipe {
+            source: "https://chatgpt.com/codex/install.sh",
+            setup: "https://developers.openai.com/codex/cli/",
+            #[cfg(any(target_os = "linux", test))]
+            hosts: ["chatgpt.com", "releases.openai.com"],
+            #[cfg(target_os = "linux")]
+            interpreter: "/usr/bin/sh",
+        },
+    }
+}
+
+fn unavailable(provider: Provider, custom: bool) -> Option<&'static str> {
+    if custom {
+        return Some("custom_executable");
+    }
+    #[cfg(target_os = "linux")]
+    if cfg!(target_arch = "x86_64") {
+        return linux::unavailable(&recipe(provider));
+    }
+    let _ = provider;
+    Some("unqualified_platform")
+}
+
+fn remedy(reason: &str) -> &'static str {
+    if reason == "custom_executable" {
+        "update_override"
+    } else {
+        "manual_install"
+    }
+}
+
+pub(crate) fn facts(provider: Provider, custom: bool) -> Value {
+    let reason = unavailable(provider, custom);
+    let recipe = recipe(provider);
+    json!({
+        "reason": reason,
+        "source": if reason.is_none() { Some(recipe.source) } else { None },
+        "setup_url": recipe.setup,
+        "remedy": reason.map(remedy),
+    })
+}
+
+pub(crate) async fn run(
+    id: protocol::RunIdentity,
+    request: Option<Request>,
+    stop: &process::Stop,
+    start: Instant,
+) -> Value {
+    let mut result = json!({"operation_id": id.run_id, "provider": id.provider.name()});
+    let outcome = async {
+        let request = request
+            .filter(|request| {
+                request.deadline_seconds.is_finite() && request.deadline_seconds > 0.0
+            })
+            .ok_or_else(Failure::invalid_frame)?;
+        let deadline = operation::deadline_after(request.deadline_seconds, start);
+        process::check_deadline(deadline)?;
+        if let Some(reason) = unavailable(id.provider, request.custom_executable) {
+            result["setup_url"] = json!(recipe(id.provider).setup);
+            result["remedy"] = json!(remedy(reason));
+            return Err(Failure::new(
+                "installer_unavailable",
+                "Use the official setup instructions.",
+            )
+            .with_reason(reason));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::install(id.provider, &mut result, stop, deadline).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(Failure::new(
+            "core_error",
+            "No installer recipe was available.",
+        ))
+    }
+    .await;
+    let outcome = if stop.is_set() {
+        Err(crate::host_auth::interruption(stop))
+    } else {
+        outcome
+    };
+    match outcome {
+        Ok(()) => result["outcome"] = json!("installed"),
+        Err(error) => {
+            result["outcome"] = json!("error");
+            result["error"] = error.to_json();
+            if !matches!(
+                error.code,
+                "installer_unavailable" | "installer_selection_mismatch"
+            ) {
+                result.as_object_mut().unwrap().remove("destination");
+                result.as_object_mut().unwrap().remove("selected");
+                result.as_object_mut().unwrap().remove("setup_url");
+                result.as_object_mut().unwrap().remove("remedy");
+            }
+        }
+    }
+    result
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod transport {
+    use super::*;
+    use std::{fs, path::Path};
+
+    const MAX_HOPS: usize = 5;
+    pub(super) const MAX_BYTES: u64 = 256 * 1024;
+
+    pub(super) fn failed() -> Failure {
+        Failure::new(
+            "installer_download_failed",
+            "The official installer download could not be verified.",
+        )
+    }
+
+    pub(super) fn response(line: &str) -> Result<&str, Failure> {
+        let mut fields = line.splitn(4, '|');
+        let (Some(http), Some(length), Some(encoding), Some(response)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(failed());
+        };
+        // A close-delimited HTTP/1 response cannot distinguish early disconnect
+        // from a completed script. Require protocol framing for successful bodies.
+        if response.starts_with("200 ")
+            && !matches!(http, "2" | "3")
+            && length.parse::<u64>().is_err()
+            && !encoding.eq_ignore_ascii_case("chunked")
+        {
+            return Err(failed());
+        }
+        response.strip_suffix(" END").ok_or_else(failed)
+    }
+
+    fn allowed(url: &str, recipe: &Recipe) -> bool {
+        url.len() <= 2048
+            && url
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'#'))
+            && url
+                .strip_prefix("https://")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(host, _)| recipe.hosts.contains(&host))
+    }
+
+    pub(super) async fn download(
+        recipe: &Recipe,
+        script: &Path,
+        mut fetch: impl AsyncFnMut(&str) -> Result<String, Failure>,
+    ) -> Result<(), Failure> {
+        let mut url = recipe.source.to_owned();
+        for _ in 0..=MAX_HOPS {
+            if !allowed(&url, recipe) {
+                return Err(failed());
+            }
+            // Each request creates its own file. A redirect body cannot be reused.
+            match fs::remove_file(script) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(failed()),
+            }
+            let response = fetch(&url).await?;
+            match response.split_once(' ') {
+                Some(("200", "")) => {
+                    let metadata = fs::symlink_metadata(script).map_err(|_| failed())?;
+                    if metadata.is_file() && (1..=MAX_BYTES).contains(&metadata.len()) {
+                        return Ok(());
+                    }
+                    return Err(failed());
+                }
+                Some(("301" | "302" | "303" | "307" | "308", redirect)) => url = redirect.into(),
+                _ => return Err(failed()),
+            }
+        }
+        Err(failed())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(test)]
+mod tests;

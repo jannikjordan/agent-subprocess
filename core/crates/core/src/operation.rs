@@ -1328,7 +1328,7 @@ async fn account_info(
     Ok(())
 }
 
-async fn provider_info_for(
+pub(crate) async fn provider_info_for(
     provider: Provider,
     executable: Option<&[String]>,
     include_usage: bool,
@@ -1432,11 +1432,13 @@ pub fn finish_inventory(
     stop: &Stop,
     cleanup: Option<Failure>,
     operation_facts_v1: bool,
+    overrides: [bool; 2],
 ) -> Vec<Value> {
     let invalid = stop.reason() == Some(StopReason::Invalid);
     entries
         .into_iter()
-        .map(|mut info| {
+        .zip(overrides)
+        .map(|(mut info, custom)| {
             if let Some(failure) = if invalid {
                 Some(Failure::invalid_frame())
             } else {
@@ -1447,7 +1449,11 @@ pub fn finish_inventory(
                 info.auth_status = "unknown";
                 info.plan = None;
             }
-            let facts = operation_facts_v1.then(|| crate::host_auth::inventory_facts(&info));
+            let facts = operation_facts_v1.then(|| {
+                let mut facts = crate::host_auth::inventory_facts(&info);
+                facts["install_cli"] = crate::host_install::facts(info.provider, custom);
+                facts
+            });
             if let Some(error) = &mut info.error {
                 if error.code == "cli_too_old" {
                     *error = crate::host_auth::legacy_failure(error.clone());
