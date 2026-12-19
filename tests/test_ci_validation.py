@@ -234,7 +234,8 @@ class RetargetInputTest(unittest.TestCase):
                 self.assertEqual(response.stdout.strip(), expected)
 
 
-@unittest.skipUnless(all(shutil.which(tool) for tool in ("bash", "jq", "ruby")), "publisher uses Bash and jq")
+@unittest.skipIf(os.name != "posix", "The publisher shell test requires POSIX Bash")
+@unittest.skipUnless(all(shutil.which(tool) for tool in ("bash", "jq", "ruby")), "publisher test uses Bash, jq, and Ruby")
 class SyncPublisherTest(unittest.TestCase):
     def test_publisher_posts_only_for_the_open_bot_pr_at_the_tested_head(self):
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/release-checks.yml"
