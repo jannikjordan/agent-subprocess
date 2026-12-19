@@ -11,6 +11,7 @@
     "AuthResult",
     "AuthSession",
     "AuthStarted",
+    "AuthGuiStarted",
     "AuthState",
     "AuthTerminalStarted",
     "InstalledCli",
@@ -126,12 +127,13 @@
         "agent_subprocess.AuthBrowserChallenge",
         "agent_subprocess.AuthDeviceChallenge",
         "agent_subprocess.AuthTerminalStarted",
+        "agent_subprocess.AuthGuiStarted",
         "agent_subprocess.AuthFinished"
       ]
     },
     "AuthFinished": {
       "kind": "class",
-      "doc": "The one terminal event after provider cleanup.",
+      "doc": "The terminal result. The core retains ownership if cleanup is unverified.",
       "methods": {},
       "dataclass": {
         "frozen": true,
@@ -153,6 +155,7 @@
       "values": [
         "browser",
         "device",
+        "gui",
         "terminal"
       ]
     },
@@ -240,11 +243,11 @@
         "cancel": {
           "kind": "coroutine",
           "signature": "(self) -> agent_subprocess.AuthResult",
-          "doc": "Cancel an unfinished operation and wait for cleanup."
+          "doc": "Cancel an unfinished operation and wait for its result.\n\nAn `auth_cleanup_unsafe` result can arrive while the core still owns cleanup."
         },
         "events": {
           "kind": "async generator",
-          "signature": "(self) -> collections.abc.AsyncIterator[agent_subprocess.AuthStarted | agent_subprocess.AuthBrowserChallenge | agent_subprocess.AuthDeviceChallenge | agent_subprocess.AuthTerminalStarted | agent_subprocess.AuthFinished]",
+          "signature": "(self) -> collections.abc.AsyncIterator[agent_subprocess.AuthStarted | agent_subprocess.AuthBrowserChallenge | agent_subprocess.AuthDeviceChallenge | agent_subprocess.AuthTerminalStarted | agent_subprocess.AuthGuiStarted | agent_subprocess.AuthFinished]",
           "doc": "Yield progress and one terminal event."
         },
         "wait": {
@@ -257,6 +260,25 @@
     "AuthStarted": {
       "kind": "class",
       "doc": "The core prepared the selected authentication operation.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(sequence: int) -> None",
+        "fields": [
+          {
+            "name": "sequence",
+            "type": "int",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "AuthGuiStarted": {
+      "kind": "class",
+      "doc": "The Claude CLI started its native GUI sign-in.",
       "methods": {},
       "dataclass": {
         "frozen": true,
@@ -667,7 +689,7 @@
         },
         "start_sign_in": {
           "kind": "function",
-          "signature": "(self, provider: Literal['codex', 'claude'], *, method: Literal['browser', 'device', 'terminal'], deadline_seconds: float = 900) -> collections.abc.AsyncIterator[agent_subprocess.AuthSession]",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, method: Literal['browser', 'device', 'gui', 'terminal'], deadline_seconds: float = 900) -> collections.abc.AsyncIterator[agent_subprocess.AuthSession]",
           "doc": "Start sign-in and cancel any pending attempt on context exit.\n\nCodex device-code sign-in must be enabled in ChatGPT Settings > Security\n(device code authorization). The library cannot enable it."
         },
         "__init__": {
@@ -852,6 +874,13 @@
             "default": "None",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "_gui_auth",
+            "type": "agent_subprocess.FeatureStatus | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
