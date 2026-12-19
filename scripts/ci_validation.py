@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -106,15 +107,6 @@ def matches_head(pr: dict, base: str, sha: str) -> bool:
 def same_repo(pr: dict, repo: str) -> bool:
     """Handle detached heads without treating them as same-repo PRs."""
     return (pr["head"]["repo"] or {}).get("full_name") == repo
-
-
-def latest_verdict(repo: str, sha: str, base: str) -> dict | None:
-    """Find the most recent Actions verdict at the exact head."""
-    checks = paged(
-        repo, f"commits/{sha}/check-runs", "check_runs",
-        check_name=f"ci-ok ({base})", app_id=str(ACTIONS_APP), filter="all",
-    )
-    return max(checks, key=lambda check: check["id"], default=None)
 
 
 def relevant_runs(repo: str, pr: dict) -> list[dict]:
@@ -303,28 +295,82 @@ def is_sync_pr(pr: dict, repo: str) -> bool:
     )
 
 
-def sync_ref_is_owned(old: str, bot_head: str | None, main: str) -> bool:
-    """Allow a new ref, a ref on main history or the current bot PR head."""
-    return not old or old == bot_head or is_ancestor(old, main)
+def sync_commit(main: str, number: int) -> str:
+    """Create the reproducible same-tree child for this main snapshot and PR."""
+    stamp = git("show", "-s", "--format=%cI", main)
+    identity = os.environ.copy()
+    for role in ("AUTHOR", "COMMITTER"):
+        identity.update({
+            f"GIT_{role}_NAME": BOT,
+            f"GIT_{role}_EMAIL": f"{BOT}@users.noreply.github.com",
+            f"GIT_{role}_DATE": stamp,
+        })
+    return subprocess.check_output(
+        ["git", "-c", "commit.gpgsign=false", "commit-tree", f"{main}^{{tree}}", "-p", main,
+         "-m", f"Sync main into dev (#{number})"],
+        env=identity, encoding="utf-8",
+    ).strip()
 
 
-def sync_pr_state(pr: dict, repo: str, main: str) -> str:
+def sync_ref_is_owned(repo: str, old: str, main: str, pr: dict | None) -> bool:
+    """Accept main ancestry or a generated child tied to its bot PR."""
+    if not old:
+        return True
+    git("fetch", "--no-write-fetch-head", "origin", old)
+    if is_ancestor(old, main):
+        return True
+    parent_line, _, subject = git("show", "-s", "--format=%P%n%s", old).partition("\n")
+    parents = parent_line.split()
+    generated = re.fullmatch(r"Sync main into dev \(#([1-9][0-9]*)\)", subject)
+    if len(parents) != 1 or generated is None or not is_ancestor(parents[0], main):
+        return False
+    number = int(generated[1])
+    if sync_commit(parents[0], number) != old:
+        return False
+    if pr is not None:
+        return pr["number"] == number and pr["head"]["sha"] == old
+    historical = api(repo, f"pulls/{number}")
+    # The ref can have advanced to a new child while the older head merged.
+    return (is_sync_pr(historical, repo) and historical["state"] == "closed"
+            and (historical["head"]["sha"] == old or historical["merged"]))
+
+
+def sync_pr_state(pr: dict, repo: str, main: str, head: str) -> str:
     """Distinguish a usable sync PR from an older PR merged during the run."""
     if not is_sync_pr(pr, repo):
         raise ValueError("The sync PR's owner, base or source changed.")
     if pr["merged"]:
         return "done" if dev_contains(main) else "retry"
-    if pr["state"] != "open" or pr["head"]["sha"] != main:
-        raise ValueError("The live sync PR no longer targets the selected main snapshot.")
+    if pr["state"] != "open" or pr["head"]["sha"] != head:
+        raise ValueError("The live sync PR no longer targets the selected sync commit.")
     return "open"
 
 
-def sync_needs_dispatch(check: dict | None, sha: str) -> bool:
-    """Treat an armed merge as independent of actual CI evidence."""
-    return check is None or check.get("head_sha") != sha or check.get("conclusion") == "skipped"
+def sync_needs_dispatch(repo: str, number: int, head: str) -> bool:
+    """Retry when the newest exact dispatch did not publish its own status."""
+    runs = paged(repo, "actions/workflows/release-checks.yml/runs", "workflow_runs",
+                 event="workflow_dispatch", branch=SYNC_BRANCH, head_sha=head)
+    matching = [run for run in runs if (
+        run["head_sha"] == head and run["head_branch"] == SYNC_BRANCH
+        and (run.get("head_repository") or {}).get("full_name") == repo
+        and run["display_title"] == f"Release checks / PR {number} / dev / sync"
+    )]
+    if not matching:
+        return True
+    latest = max(matching, key=lambda run: run["id"])
+    if latest["status"] != "completed":
+        return False
+    if latest["conclusion"] != "success":
+        return True
+    statuses = paged(repo, f"commits/{head}/statuses")
+    status = next((item for item in statuses if item["context"] == "ci-ok (dev)"), None)
+    receipt = f"{latest['html_url']}/attempts/{latest['run_attempt']}"
+    return not (status and status["state"] == "success" and status["target_url"] == receipt
+                and status["description"] == f"Sync PR #{number}"
+                and (status.get("creator") or {}).get("login") == BOT)
 
 
-def update_sync_pr(repo: str, main: str) -> int:
+def update_sync_pr(repo: str, main: str) -> tuple[int, str]:
     """Lease-update the reserved branch and find or open its bot PR."""
     owner = repo.split("/")[0]
     prs = paged(repo, "pulls", state="open", head=f"{owner}:{SYNC_BRANCH}")
@@ -333,16 +379,35 @@ def update_sync_pr(repo: str, main: str) -> int:
     pr = prs[0] if prs else None
     refs = git("ls-remote", "--refs", "origin", SYNC_REF).splitlines()
     old = next((sha for sha, ref in (line.split("\t") for line in refs) if ref == SYNC_REF), "")
-    if not sync_ref_is_owned(old, pr["head"]["sha"] if pr else None, main):
+    if pr is not None and pr["head"]["sha"] != old:
+        live = api(repo, f"pulls/{pr['number']}")
+        if is_sync_pr(live, repo) and live["merged"]:
+            return pr["number"], sync_commit(main, pr["number"])
+        raise ValueError("The sync branch changed while finding its PR.")
+    if not sync_ref_is_owned(repo, old, main, pr):
         raise ValueError(f"Refusing to overwrite {SYNC_BRANCH} without main history or a matching bot PR.")
-    if old != main:
-        git("push", f"--force-with-lease={SYNC_REF}:{old}", "origin", f"{main}:{SYNC_REF}")
-    if pr is not None:
-        return pr["number"]
-    return api(
-        repo, "pulls", "--method", "POST", "-f", "base=dev", "-f", f"head={SYNC_BRANCH}",
-        "-f", "title=Sync main into dev", "-f", "body=Bring main history back into dev.",
-    )["number"]
+    if pr is None:
+        # Start at a known commit until GitHub assigns the PR number. A retry
+        # between creation and the child push can still recognize this ref.
+        if old != main:
+            git("push", f"--force-with-lease={SYNC_REF}:{old}", "origin", f"{main}:{SYNC_REF}")
+        old = main
+        pr = api(
+            repo, "pulls", "--method", "POST", "-f", "base=dev", "-f", f"head={SYNC_BRANCH}",
+            "-f", "title=Sync main into dev", "-f", "body=Bring main history back into dev.",
+        )
+        if not is_sync_pr(pr, repo) or not matches_head(pr, "dev", main):
+            raise ValueError("The new sync PR does not match the selected main snapshot.")
+    number = pr["number"]
+    head = sync_commit(main, number)
+    if old != head:
+        try:
+            git("push", f"--force-with-lease={SYNC_REF}:{old}", "origin", f"{head}:{SYNC_REF}")
+        except subprocess.CalledProcessError:
+            live = api(repo, f"pulls/{number}")
+            if not (is_sync_pr(live, repo) and live["merged"]):
+                raise
+    return number, head
 
 
 def report_sync_conflict(repo: str, number: int) -> None:
@@ -363,14 +428,14 @@ def sync_dev(repo: str) -> None:
         return
     git("merge-base", main, "FETCH_HEAD")
     for _ in range(2):
-        number = update_sync_pr(repo, main)
+        number, head = update_sync_pr(repo, main)
         path = f"pulls/{number}"
         for attempt in range(10):
             pr = api(repo, path)
             if pr["merged"] or pr["mergeable"] is not None or attempt == 9:
                 break
             time.sleep(3)
-        state = sync_pr_state(pr, repo, main)
+        state = sync_pr_state(pr, repo, main, head)
         if state == "retry":
             continue
         if state == "done":
@@ -381,17 +446,17 @@ def sync_dev(repo: str) -> None:
         if pr["mergeable"] is None:
             raise ValueError("GitHub has not calculated mergeability.")
 
-        if sync_needs_dispatch(latest_verdict(repo, main, "dev"), main):
+        if sync_needs_dispatch(repo, number, head):
             github(
                 "workflow", "run", "release-checks.yml", "--repo", repo, "--ref", SYNC_BRANCH,
-                "-f", f"pr={number}", "-f", "base=dev",
+                "-f", f"pr={number}", "-f", "base=dev", "-f", f"sync_head={head}",
             )
         pr = api(repo, path)
-        state = sync_pr_state(pr, repo, main)
+        state = sync_pr_state(pr, repo, main, head)
         if state == "retry":
             continue
         if state == "open" and pr["auto_merge"] is None:
-            print(github("pr", "merge", str(number), "--repo", repo, "--auto", "--merge", "--match-head-commit", main))
+            print(github("pr", "merge", str(number), "--repo", repo, "--auto", "--merge", "--match-head-commit", head))
         return
     raise ValueError("Older sync heads merged during reconciliation. Dev still needs the selected main snapshot.")
 

@@ -117,7 +117,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       actions: write
-      checks: read
+      statuses: read
       contents: write
       pull-requests: write
     uses: ./.github/workflows/reconcile-release.yml

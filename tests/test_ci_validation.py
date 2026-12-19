@@ -1,10 +1,12 @@
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import ci_validation as ci  # noqa: E402
@@ -12,6 +14,7 @@ import ci_validation as ci  # noqa: E402
 REPO = "example/agent-subprocess"
 MAIN = "a" * 40
 OLDER = "b" * 40
+CHILD = "c" * 40
 
 
 def sync_pr(sha=MAIN, *, merged=False):
@@ -219,53 +222,174 @@ class RetargetInputTest(unittest.TestCase):
                 self.assertEqual(response.stdout.strip(), expected)
 
 
+@unittest.skipUnless(all(shutil.which(tool) for tool in ("bash", "jq", "ruby")), "publisher uses Bash and jq")
+class SyncPublisherTest(unittest.TestCase):
+    def test_publisher_posts_only_for_the_open_bot_pr_at_the_tested_head(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/release-checks.yml"
+        publisher = json.loads(subprocess.check_output([
+            "ruby", "-rpsych", "-rjson", "-e",
+            'puts JSON.generate(Psych.safe_load(File.read(ARGV[0]), aliases: true)["jobs"]["publish-sync-status"])',
+            str(workflow),
+        ], text=True))
+        self.assertEqual(publisher["permissions"], {"pull-requests": "read", "statuses": "write"})
+        self.assertEqual(len(publisher["steps"]), 1)
+        self.assertIn("needs.verdict.result == 'success'", publisher["if"])
+        shell = '''
+          gh() {
+            case "$*" in
+              "api repos/$GITHUB_REPOSITORY/pulls/$PR") printf '%s\\n' "$LIVE" ;;
+              "api --method POST repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA "*) printf '%s\\n' "$*" ;;
+              *) return 1 ;;
+            esac
+          }
+        ''' + publisher["steps"][0]["run"]
+        live = sync_pr(CHILD)
+        env = {**os.environ, "PR": "7", "GITHUB_REPOSITORY": REPO, "HEAD_SHA": CHILD,
+               "GITHUB_SHA": CHILD, "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "50",
+               "GITHUB_RUN_ATTEMPT": "2"}
+        for pr, success in (
+            (live, True), (sync_pr(OLDER), False), (sync_pr(CHILD, merged=True), False),
+            ({**live, "base": {"ref": "main"}}, False),
+            ({**live, "user": {"login": "human"}}, False),
+            ({**live, "head": {**live["head"], "repo": {"full_name": "other/repo"}}}, False),
+        ):
+            with self.subTest(pr=pr):
+                result = subprocess.run(["bash", "-c", shell], env={**env, "LIVE": json.dumps(pr)},
+                                        text=True, capture_output=True)
+                if success:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"statuses/{CHILD} -f context=ci-ok (dev) -f state=success", result.stdout)
+                    self.assertIn(f"https://github.com/{REPO}/actions/runs/50/attempts/2", result.stdout)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+
+
 class SyncTest(unittest.TestCase):
-    def test_a_reserved_name_alone_does_not_prove_ref_ownership(self):
-        with patch.object(ci, "is_ancestor", return_value=False) as ancestor:
-            self.assertFalse(ci.sync_ref_is_owned(OLDER, None, MAIN))
-            ancestor.assert_called_once_with(OLDER, MAIN)
-            self.assertTrue(ci.sync_ref_is_owned("", None, MAIN))
-            self.assertTrue(ci.sync_ref_is_owned(OLDER, OLDER, MAIN))
-        with patch.object(ci, "is_ancestor", return_value=True):
-            self.assertTrue(ci.sync_ref_is_owned(OLDER, None, MAIN))
+    def test_generated_child_is_reproducible_and_preserves_main_tree(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+            git("init", "-q")
+            with patch.dict(os.environ, GIT_DIR=str(Path(repo) / ".git")):
+                tree = subprocess.check_output(["git", "mktree"], input="", text=True).strip()
+                main = git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+                           "-c", "commit.gpgsign=false", "commit-tree", tree, "-m", "Release")
+                with patch.object(ci, "git", git):
+                    child = ci.sync_commit(main, 7)
+                    self.assertEqual(ci.sync_commit(main, 7), child)
+                    self.assertNotEqual(ci.sync_commit(main, 8), child)
+                self.assertEqual(git("show", "-s", "--format=%P %T %s", child),
+                                 f"{main} {tree} Sync main into dev (#7)")
+
+    def test_second_release_leases_retained_child_of_historical_bot_pr(self):
+        old_pr = sync_pr(CHILD, merged=True)
+        fresh_pr = {**sync_pr(), "number": 8}
+        next_child = "d" * 40
+        with (
+            patch.object(ci, "git", side_effect=[f"{CHILD}\t{ci.SYNC_REF}", "", f"{OLDER}\nSync main into dev (#7)", "", ""]) as git,
+            patch.object(ci, "paged", return_value=[]),
+            patch.object(ci, "is_ancestor", side_effect=[False, True]),
+            patch.object(ci, "sync_commit", side_effect=[CHILD, next_child]) as commit,
+            patch.object(ci, "api", side_effect=[old_pr, fresh_pr]) as api,
+        ):
+            self.assertEqual(ci.update_sync_pr(REPO, MAIN), (8, next_child))
+        self.assertEqual(commit.call_args_list, [call(OLDER, 7), call(MAIN, 8)])
+        self.assertEqual(api.call_args_list[0], call(REPO, "pulls/7"))
+        self.assertEqual(git.call_args_list[-2:], [
+            call("push", f"--force-with-lease={ci.SYNC_REF}:{CHILD}", "origin", f"{MAIN}:{ci.SYNC_REF}"),
+            call("push", f"--force-with-lease={ci.SYNC_REF}:{MAIN}", "origin", f"{next_child}:{ci.SYNC_REF}"),
+        ])
+
+    def test_ref_advanced_while_historical_pr_merged_an_older_head(self):
+        with (
+            patch.object(ci, "git", side_effect=["", f"{OLDER}\nSync main into dev (#7)"]),
+            patch.object(ci, "is_ancestor", side_effect=[False, True]),
+            patch.object(ci, "sync_commit", return_value=CHILD),
+            patch.object(ci, "api", return_value=sync_pr(OLDER, merged=True)),
+        ):
+            self.assertTrue(ci.sync_ref_is_owned(REPO, CHILD, MAIN, None))
+
+    def test_resume_after_pr_creation_before_child_push(self):
+        with (
+            patch.object(ci, "git", side_effect=[f"{MAIN}\t{ci.SYNC_REF}", "", ""]) as git,
+            patch.object(ci, "paged", return_value=[sync_pr()]),
+            patch.object(ci, "is_ancestor", return_value=True),
+            patch.object(ci, "sync_commit", return_value=CHILD),
+            patch.object(ci, "api") as api,
+        ):
+            self.assertEqual(ci.update_sync_pr(REPO, MAIN), (7, CHILD))
+        api.assert_not_called()
+        git.assert_called_with("push", f"--force-with-lease={ci.SYNC_REF}:{MAIN}", "origin", f"{CHILD}:{ci.SYNC_REF}")
 
     def test_merged_pr_is_done_only_when_dev_contains_the_target(self):
         with patch.object(ci, "dev_contains", side_effect=[False, True]) as contains:
-            self.assertEqual(ci.sync_pr_state(sync_pr(OLDER, merged=True), REPO, MAIN), "retry")
-            self.assertEqual(ci.sync_pr_state(sync_pr(OLDER, merged=True), REPO, MAIN), "done")
+            self.assertEqual(ci.sync_pr_state(sync_pr(OLDER, merged=True), REPO, MAIN, CHILD), "retry")
+            self.assertEqual(ci.sync_pr_state(sync_pr(OLDER, merged=True), REPO, MAIN, CHILD), "done")
             self.assertEqual([call.args for call in contains.call_args_list], [(MAIN,), (MAIN,)])
 
-    def test_sync_needs_evidence_for_the_exact_head(self):
-        self.assertTrue(ci.sync_needs_dispatch(None, MAIN))
-        self.assertTrue(ci.sync_needs_dispatch({"head_sha": OLDER, "conclusion": "success"}, MAIN))
-        self.assertTrue(ci.sync_needs_dispatch({"head_sha": MAIN, "conclusion": "skipped"}, MAIN))
-        self.assertFalse(ci.sync_needs_dispatch({"head_sha": MAIN, "conclusion": "success"}, MAIN))
+    def test_sync_needs_receipt_for_the_exact_dispatch_attempt(self):
+        url = f"https://github.com/{REPO}/actions/runs/50"
+        run = {**suite(50, 1), "head_sha": CHILD, "head_branch": "sync/main", "html_url": url,
+               "run_attempt": 2, "display_title": "Release checks / PR 7 / dev / sync"}
+        receipt = {"context": "ci-ok (dev)", "state": "success", "description": "Sync PR #7",
+                   "target_url": f"{url}/attempts/2", "creator": {"login": ci.BOT}}
+        for runs, statuses, dispatch in (
+            ([], [], True),
+            ([{**run, "head_sha": MAIN}], [receipt], True),
+            ([{**run, "display_title": "Release checks / PR 6 / dev / sync"}], [receipt], True),
+            ([{**run, "status": "in_progress"}], [], False),
+            ([{**run, "conclusion": "failure"}], [receipt], True),
+            ([run], [], True),
+            ([run], [{**receipt, "target_url": f"{url}/attempts/1"}], True),
+            ([run], [receipt], False),
+        ):
+            with self.subTest(runs=runs, statuses=statuses), patch.object(ci, "paged", side_effect=[runs, statuses]):
+                self.assertEqual(ci.sync_needs_dispatch(REPO, 7, CHILD), dispatch)
 
     def test_older_merge_is_retried_and_armed_pr_without_ci_gets_dispatched(self):
         with (
             patch.object(ci, "git", return_value=MAIN),
             patch.object(ci, "dev_contains", side_effect=[False, False]),
-            patch.object(ci, "update_sync_pr", side_effect=[6, 7]) as update,
-            patch.object(ci, "api", side_effect=[sync_pr(OLDER, merged=True), sync_pr(), sync_pr()]),
-            patch.object(ci, "latest_verdict", return_value=None),
+            patch.object(ci, "update_sync_pr", side_effect=[(6, "d" * 40), (7, CHILD)]) as update,
+            patch.object(ci, "api", side_effect=[sync_pr(OLDER, merged=True), sync_pr(CHILD), sync_pr(CHILD)]),
+            patch.object(ci, "sync_needs_dispatch", return_value=True),
             patch.object(ci, "github") as gh,
         ):
             ci.sync_dev(REPO)
         self.assertEqual(update.call_count, 2)
         gh.assert_called_once_with(
             "workflow", "run", "release-checks.yml", "--repo", REPO,
-            "--ref", "sync/main", "-f", "pr=7", "-f", "base=dev",
+            "--ref", "sync/main", "-f", "pr=7", "-f", "base=dev", "-f", f"sync_head={CHILD}",
         )
 
-    def test_divergent_ref_is_never_pushed(self):
+    def test_superseded_head_cannot_dispatch_or_arm_auto_merge(self):
+        live = sync_pr(CHILD)
+        for reads, dispatches in (([sync_pr(OLDER)], 0), ([live, sync_pr(OLDER)], 1)):
+            with (
+                self.subTest(reads=reads),
+                patch.object(ci, "git", return_value=MAIN),
+                patch.object(ci, "dev_contains", return_value=False),
+                patch.object(ci, "update_sync_pr", return_value=(7, CHILD)),
+                patch.object(ci, "api", side_effect=reads),
+                patch.object(ci, "sync_needs_dispatch", return_value=True),
+                patch.object(ci, "github") as gh,
+            ):
+                with self.assertRaisesRegex(ValueError, "selected sync commit"):
+                    ci.sync_dev(REPO)
+                self.assertEqual(gh.call_count, dispatches)
+
+    def test_divergent_ref_is_never_pushed_even_with_a_historical_pr(self):
         with (
             patch.object(ci, "paged", return_value=[]),
-            patch.object(ci, "is_ancestor", return_value=False),
-            patch.object(ci, "git", return_value=f"{OLDER}\t{ci.SYNC_REF}") as git,
+            patch.object(ci, "is_ancestor", side_effect=[False, True]),
+            patch.object(ci, "git", side_effect=[f"{CHILD}\t{ci.SYNC_REF}", "", f"{OLDER}\nSync main into dev (#7)"]) as git,
+            patch.object(ci, "sync_commit", return_value="d" * 40),
         ):
             with self.assertRaisesRegex(ValueError, "Refusing to overwrite"):
                 ci.update_sync_pr(REPO, MAIN)
-        git.assert_called_once_with("ls-remote", "--refs", "origin", ci.SYNC_REF)
+        self.assertEqual([args[0] for args, _ in git.call_args_list], ["ls-remote", "fetch", "show"])
 
     def test_git_ancestry_errors_are_not_negative_results(self):
         result = subprocess.CompletedProcess(["git", "merge-base"], 128)
