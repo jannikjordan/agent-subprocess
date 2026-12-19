@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 import http.server
+import json
 import os
 import shlex
 import ssl
@@ -15,8 +16,9 @@ from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import patch
 
 from _binaries import fake_cli, needs_debug_core, real_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar, workspace_directory, write_scenario
+from _scenarios import ScopedCoreTestMixin, install_sidecar, wait_for_path, workspace_directory, write_scenario
 from agent_subprocess import Client
+from agent_subprocess._core import CoreTransport
 from test_host_auth import ELIGIBLE, HANDSHAKE, LOGIN_ID, OUT, challenge, completed, read_account, start
 
 _HOSTS = {
@@ -196,6 +198,40 @@ class LinuxInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.offer("codex", "codex-cli 0.179.0")
         self.assertEqual((await self.install()).outcome, "installed")
 
+    async def test_cancel_after_download_prevents_execution(self):
+        gate = self.root / "download-gate"
+        gate.mkdir()
+        marker = self.home / "installer-ran"
+        original_script = f"touch {shlex.quote(str(marker))}\n".encode()
+        self.reply = (200, original_script, {})
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"installer-downloaded:{gate}"}):
+            task = asyncio.create_task(self.install())
+            try:
+                self.assertTrue(await wait_for_path(gate / "exited", 8))
+                self.assertEqual(list(self.requests), [
+                    ("chatgpt.com", "/codex/install.sh"),
+                    ("releases.openai.com", "/codex.sh"),
+                ])
+                scripts = list(self.home.glob("provider-cli-check-*/install.sh"))
+                self.assertEqual([script.read_bytes() for script in scripts], [original_script])
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 6)
+            finally:
+                (gate / "resume").touch()
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
+        self.assertFalse(marker.exists())
+        self.assertFalse(list(self.home.glob("provider-cli-check-*")))
+        codex, _ = await self.client.list_providers(operation="auth")
+        self.assertEqual(codex.error.code, "cli_missing")
+        self.assertTrue(codex.installer.available)
+        self.offer("codex", "codex-cli 0.179.0")
+        self.assertEqual((await self.install()).outcome, "installed")
+
     async def test_tls_truncation_size_and_blocked_redirect_never_execute(self):
         self.ca.rename(self.root / "untrusted.pem")
         self.assertEqual((await self.install()).error.code, "installer_download_failed")
@@ -220,6 +256,12 @@ class LinuxInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         requests = []
         secret = "installer-fixture-password"
         arguments = []
+        frames = []
+        accept_frame = CoreTransport._frame
+
+        async def record_frame(transport, line):
+            frames.append(bytes(line))
+            await accept_frame(transport, line)
 
         class Proxy(Handler):
             def do_CONNECT(self):
@@ -233,7 +275,7 @@ class LinuxInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                         arguments.extend(argv)
                 self.send_error(403)
 
-        with serve(Proxy) as port:
+        with serve(Proxy) as port, patch.object(CoreTransport, "_frame", record_frame):
             proxy = f"http://fixture:{secret}@127.0.0.1:{port}"
             for name in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
                 with self.subTest(name=name), patch.dict(os.environ, {name: proxy}):
@@ -255,9 +297,34 @@ class LinuxInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.assertEqual(requests, [auth] * 4)
         self.assertTrue(arguments)
         self.assertNotIn(secret.encode(), b" ".join(arguments))
+        wire = b"\n".join(frames)
+        self.assertNotIn(secret.encode(), wire)
+        self.assertNotIn(auth.split()[1].encode(), wire)
+        finished = [
+            frame["install_cli"] for raw in frames
+            if (frame := json.loads(raw))["type"] == "finished"
+        ]
+        download_errors = [result for result in finished if result["error"]["code"] == "installer_download_failed"]
+        self.assertEqual(len(download_errors), 4)
 
     async def test_gui_inventory_rejects_mismatched_home(self):
         with patch.dict(os.environ, {"HOME": str(self.root)}):
             entries = await self.client.list_providers(operation="auth")
             self.assertTrue(all(entry.installer.reason == "unsafe_home" for entry in entries))
             self.assertEqual((await self.install()).error.reason, "unsafe_home")
+
+    async def test_slow_installer_prerequisites_leave_auth_inventory_intact(self):
+        gate = self.root / "prerequisite-gate"
+        gate.mkdir()
+        executable = self.path / "codex"
+        install_sidecar(self.cli, executable, self.scenario("codex", "codex-cli 0.179.0"), "auth.jsonl")
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"installer-home:{gate}"}):
+            try:
+                codex, _ = await self.client.list_providers(operation="auth", deadline_seconds=3)
+                self.assertTrue((gate / "exited").exists())
+            finally:
+                (gate / "resume").touch()
+        self.assertTrue(codex.compatible)
+        self.assertEqual(codex.executable, executable)
+        self.assertEqual(codex.auth_status, "signed_out")
+        self.assertEqual(codex.installer.reason, "prerequisite_check_failed")

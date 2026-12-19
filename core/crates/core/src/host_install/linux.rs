@@ -460,6 +460,13 @@ pub(super) async fn install(
     let before = destination.fingerprint(&ctx).await?;
 
     transport::download(&recipe, async |url| ctx.fetch(&script, url).await).await?;
+    #[cfg(debug_assertions)]
+    process::before_stop(
+        crate::hooks::pause_at("installer-downloaded"),
+        stop,
+        deadline,
+    )
+    .await?;
     script.check()?;
     ctx.execute(&recipe, &script.path).await?;
     destination.check_roots(home)?;
