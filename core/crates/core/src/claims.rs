@@ -133,7 +133,12 @@ impl Store {
                 Ok(binding) => {
                     self.binding.get_or_init(|| binding);
                 }
-                Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {
+                    if self.provider == Provider::Claude {
+                        verify_missing_store(path)
+                            .map_err(|error| resolve_error(error, self.provider, resume))?;
+                    }
+                }
                 Err(error) => return Err(resolve_error(error, self.provider, resume)),
             }
         }
@@ -295,14 +300,17 @@ pub(crate) async fn auth_mutation(
         "The auth lock lookup did not finish.",
         move || {
             store.verify()?;
-            let binding = store.binding.get().ok_or_else(store_error)?;
-            let keys = [
-                claim_key(store.provider, &binding.identity, "host-auth"),
-                format!(
-                    "{}.lock",
-                    sha256::hex(format!("host-auth:{}:native", store.provider.name()).into_bytes())
-                ),
-            ];
+            let mut keys = vec![format!(
+                "{}.lock",
+                sha256::hex(format!("host-auth:{}:native", store.provider.name()).into_bytes())
+            )];
+            if let Some(binding) = store.binding.get() {
+                keys.push(claim_key(store.provider, &binding.identity, "host-auth"));
+            } else if store.provider != Provider::Claude {
+                return Err(store_error());
+            }
+            // Claude can create an explicit store on first login. The provider
+            // claim also excludes other auth mutations while it has no identity.
             lock_auth_keys(&keys, open_claim)
         },
     );
@@ -398,6 +406,20 @@ fn lock_claim(
         }
         Err(TryLockError::Error(_)) => Err(claim_error()),
     }
+}
+
+// A missing directory can be created by the CLI. Its existing prefix
+// still has to resolve to a directory, including on platforms that report
+// a missing child when its parent is a file.
+fn verify_missing_store(path: &Path) -> io::Result<()> {
+    for component in path.ancestors() {
+        match std::fs::symlink_metadata(component) {
+            Ok(_) => return resolve_path(component).map(|_| ()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::NotFound))
 }
 
 fn resolve_path(path: &Path) -> io::Result<Binding> {
@@ -505,6 +527,21 @@ fn claim_key(provider: Provider, store: &Identity, id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_auth_can_bind_a_missing_store_under_a_directory() {
+        let directory = crate::platform::TemporaryDirectory::new().unwrap();
+        let missing = directory.path().join("first-use").join("store");
+        let store = super::Store::new(super::Provider::Claude, Some(missing.clone()));
+        store.bind(false, true).unwrap();
+        assert!(store.bound_path().is_none());
+        assert!(!missing.exists());
+
+        let file = directory.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let blocked = super::Store::new(super::Provider::Claude, Some(file.join("store")));
+        assert!(blocked.bind(false, true).is_err());
+    }
+
     use super::*;
     use std::{fs, process::Command};
 

@@ -417,6 +417,11 @@ fn claude_mutation(context: &Context, scenario: &Value, args: &[String], action:
     if let Some(code) = run_before(context, spec)? {
         return Ok(code);
     }
+    if spec.get("create_config_dir") == Some(&Value::Bool(true)) {
+        let config =
+            std::env::var_os("CLAUDE_CONFIG_DIR").ok_or("missing configuration override")?;
+        fs::create_dir(config).map_err(|error| error.to_string())?;
+    }
     if let Some(account) = spec.get("next_account") {
         let path = scenario::sidecar().ok_or("next_account needs a scenario sidecar")?;
         let mut next = scenario.clone();

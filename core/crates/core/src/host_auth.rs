@@ -116,9 +116,25 @@ pub(crate) struct Event<'a> {
     identity: &'a Identity,
     writer: &'a Writer,
     stop: &'a Stop,
+    finished: std::sync::atomic::AtomicBool,
 }
 
 impl Event<'_> {
+    fn finish(&self, snapshot: Snapshot, cancellation: Option<&str>, error: Option<Failure>) {
+        if self
+            .finished
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let mut result = self.identity.envelope();
+        result["status"] = json!(snapshot.status.name());
+        result["plan"] = json!(snapshot.plan);
+        result["cancellation"] = json!(cancellation);
+        set_outcome(&mut result, error);
+        self.writer.finish_auth(result);
+    }
+
     fn emit(&self, progress: Progress, deadline: Instant) -> Result<()> {
         if self.writer.auth_event(
             self.identity.envelope(),
@@ -219,6 +235,7 @@ pub(crate) async fn run(
         identity: &id,
         writer,
         stop,
+        finished: std::sync::atomic::AtomicBool::new(false),
     };
     let mut snapshot = Snapshot::default();
     let mut cancellation = None;
@@ -261,10 +278,6 @@ pub(crate) async fn run(
         stop.reason(),
         deadline.is_some_and(|end| Instant::now() >= end),
     );
-    let mut result = id.envelope();
-    result["status"] = json!(snapshot.status.name());
-    result["plan"] = json!(snapshot.plan);
-    result["cancellation"] = json!(cancellation);
     let error = error.map(|error| {
         let error = if gui { error } else { legacy_failure(error) };
         if device && error.code == "timeout" {
@@ -273,8 +286,7 @@ pub(crate) async fn run(
             error
         }
     });
-    set_outcome(&mut result, error);
-    writer.finish_auth(result);
+    events.finish(snapshot, cancellation, error);
 }
 
 fn finish_error(

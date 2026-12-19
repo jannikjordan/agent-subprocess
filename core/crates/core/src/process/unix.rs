@@ -1663,7 +1663,6 @@ impl Tree {
             if let Some(terminal) = self.terminal.as_mut() {
                 terminal.foreground(self.pid)?;
             }
-            self.gated = true;
             let Some(gate) = self.gate.take() else {
                 return Err(io::Error::other("the exec gate is closed").into());
             };
@@ -1671,6 +1670,11 @@ impl Tree {
             let opened = unsafe { libc::write(gate.as_raw_fd(), [1u8].as_ptr().cast(), 1) } == 1;
             if !opened {
                 return Err(last_error().into());
+            }
+            self.gated = true;
+            #[cfg(debug_assertions)]
+            if self.label == "claude-auth-gui" {
+                hooks::pause_at("claude-gui-exec-confirmation").await;
             }
         }
         let Some(status) = self.status.as_mut() else {
@@ -1689,6 +1693,10 @@ impl Tree {
             .into()),
             Status::Ready => Err(io::Error::other("unexpected provider start-up report").into()),
         }
+    }
+
+    pub(super) fn execution_possible(&self) -> bool {
+        self.gated
     }
 
     /// Wait for the group to look empty, at most `limit`. Only shortens the

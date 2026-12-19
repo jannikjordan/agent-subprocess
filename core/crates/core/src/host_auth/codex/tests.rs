@@ -137,6 +137,7 @@ async fn saturated_writer_cancels_the_provider_without_publishing_a_challenge() 
         action: Action::SignIn,
     };
     let events = Event {
+        finished: std::sync::atomic::AtomicBool::new(false),
         identity: &id,
         writer: &writer,
         stop: &stop,

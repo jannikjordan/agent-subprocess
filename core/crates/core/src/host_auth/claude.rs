@@ -5,7 +5,7 @@ use crate::auth::{self, ClaudeAccount};
 use crate::claims::{self, Store};
 use crate::failure::{Failure, Result};
 use crate::operation::{self, ProviderInfo};
-use crate::process::{self, Spec, StdioMode, Stop};
+use crate::process::{self, AuthProgress, Spec, Stop};
 use crate::providers::Provider;
 use serde_json::json;
 use std::ffi::OsString;
@@ -113,7 +113,7 @@ impl Context {
                                 unsupported("Claude Code's credential store could not be created.")
                             })?;
                     }
-                    store.bind(false, action == Action::Status)
+                    store.bind(false, action != Action::SignOut)
                 }
             },
         );
@@ -217,23 +217,28 @@ impl Bound<'_> {
             "claude-auth-verify-launch",
             deadline,
             "Claude Code's credential store could not be verified.",
-            move || store.verify_launch_path(),
+            move || {
+                store.bind(false, true)?;
+                store.verify_launch_path()
+            },
         );
         process::before_stop(verify, stop, deadline).await??;
         Ok(())
     }
 
-    fn command(&self, action: Action, mode: StdioMode) -> Spec {
-        let (command, label) = match mode {
-            StdioMode::GuiAuth => ("login", "claude-auth-gui"),
-            _ if action == Action::SignIn => ("login", "claude-auth-terminal"),
-            _ => ("logout", "claude-auth-logout"),
+    fn command(&self, action: Action, gui: bool) -> Spec {
+        let (command, label) = if gui {
+            ("login", "claude-auth-gui")
+        } else if action == Action::SignIn {
+            ("login", "claude-auth-terminal")
+        } else {
+            ("logout", "claude-auth-logout")
         };
         let env = self.context.env.clone();
         #[cfg(target_os = "linux")]
         let env = {
             let mut env = env;
-            if mode == StdioMode::GuiAuth {
+            if gui {
                 // These are the session variables exercised by the qualified desktop.
                 env.extend(
                     ["DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]
@@ -292,8 +297,15 @@ pub(super) async fn execute(
         .scope(context.env.clone(), async {
             if gui {
                 bound.verify_launch(stop, deadline).await?;
-                *snapshot = initial;
-                gui_desktop()?;
+                let desktop = gui_desktop();
+                if desktop
+                    .as_ref()
+                    .err()
+                    .is_none_or(|error| error.code() == Some("auth_terminal_required"))
+                {
+                    *snapshot = initial;
+                }
+                desktop?;
                 events.emit(Progress::Started, deadline)?;
                 return bound.gui_login(events, deadline, snapshot).await;
             }
@@ -304,19 +316,16 @@ pub(super) async fn execute(
             }
             bound.verify_launch(stop, deadline).await?;
             let terminal_started = || events.emit(Progress::Terminal, deadline);
-            let started: Option<&dyn Fn() -> Result<()>> =
-                (id.action == Action::SignIn).then_some(&terminal_started);
-            let mode = if started.is_some() {
-                StdioMode::Terminal
+            let progress = if id.action == Action::SignIn {
+                AuthProgress::Terminal(&terminal_started)
             } else {
-                StdioMode::Null
+                AuthProgress::Quiet
             };
             let result = process::run_auth_command(
-                bound.command(id.action, mode),
+                bound.command(id.action, false),
                 stop,
                 deadline,
-                mode,
-                started,
+                progress,
             )
             .await;
             if matches!(&result, Err(crate::failure::Error::Fail(failure))
@@ -350,26 +359,30 @@ impl Bound<'_> {
         snapshot: &mut Snapshot,
     ) -> Result<()> {
         let launched = std::cell::Cell::new(false);
-        let started = || {
+        let execution_possible = std::cell::Cell::new(false);
+        let confirmed = || {
             launched.set(true);
             events.emit(Progress::Gui, deadline)
         };
-        let mode = StdioMode::GuiAuth;
+        let report_unsafe = |error| events.finish(Snapshot::default(), None, Some(error));
         let result = process::run_auth_command(
-            self.command(Action::SignIn, mode),
+            self.command(Action::SignIn, true),
             events.stop,
             deadline,
-            mode,
-            Some(&started),
+            AuthProgress::Gui {
+                confirmed: &confirmed,
+                execution_possible: &execution_possible,
+                cleanup_unsafe: &report_unsafe,
+            },
         )
         .await;
-        if matches!(&result, Err(crate::failure::Error::Fail(failure))
-            if failure.code == "auth_cleanup_unsafe")
+        if result.as_ref().err().and_then(crate::failure::Error::code)
+            == Some("auth_cleanup_unsafe")
         {
             *snapshot = Snapshot::default();
             return result;
         }
-        if !launched.get() {
+        if !execution_possible.get() {
             return result;
         }
         // Verify even when the caller cancelled or the outer deadline expired:
@@ -395,8 +408,8 @@ impl Bound<'_> {
                 "Verify Claude Code's authentication status and try again.",
             )
             .into()),
-            Status::Out => Err(terminal_required().into()),
-            Status::Eligible => result,
+            Status::Out if launched.get() => Err(terminal_required().into()),
+            Status::Out | Status::Eligible => result,
         }
     }
 }

@@ -880,13 +880,18 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
 impl Tree {
     /// Release the console launch only after the core accepts the child.
     pub async fn start(&mut self) -> Result<()> {
-        if let Some(thread) = self.suspended_thread.take() {
+        if let Some(thread) = self.suspended_thread.as_ref() {
             // SAFETY: the thread is owned by this invocation and is still suspended.
             if unsafe { ResumeThread(thread.0) } != 1 {
                 return Err(io::Error::other("could not resume the console process").into());
             }
         }
+        self.suspended_thread = None;
         Ok(())
+    }
+
+    pub(super) fn execution_possible(&self) -> bool {
+        self.suspended_thread.is_none()
     }
 
     /// The leader's exit code once it has terminated.

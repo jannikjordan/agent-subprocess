@@ -406,14 +406,17 @@ before taking any follow-up snapshot.
 
 For Claude GUI sign-in, unsafe cleanup takes precedence over invalid input,
 cancellation and deadlines. The core returns `auth_cleanup_unsafe` with an
-unknown account and skips verification. With safe cleanup, invalid input
+unknown account and skips verification. The core retains ownership and
+the store claim while it continues cleanup after reporting that result.
+With safe cleanup, invalid input
 wins over cancellation, which wins over the deadline. After confirmed
 launch the core reads fresh status on a separate verification budget even
 if the operation was interrupted. It reports an ineligible account as
 `subscription_required`, unreadable status as `auth_check_failed`, and a
 verified signed-out account as `auth_terminal_required` when no interruption
-wins. Timeout results retain `timed_out` even if status verifies an eligible
-account. A watchdog result always has unknown status. Timeout guidance
+wins. A fresh probe also runs if the Unix exec gate opened before the
+launch could be confirmed. Timeout results retain `timed_out` even if
+status verifies an eligible account. A watchdog result always has unknown status. Timeout guidance
 depends on whether the SDK validated `gui_started`.
 
 ### Workspace trust

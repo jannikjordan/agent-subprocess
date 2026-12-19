@@ -502,7 +502,13 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 self.assertEqual((auth["error"]["code"], auth["status"]), (expected, "signed_out"))
 
     async def test_claude_gui_malformed_input_and_unverified_cleanup(self):
+        from agent_subprocess import _core
+
         self.gui_desktop()
+        transport = _core.CoreTransport
+        self.enterContext(patch.object(
+            _core, "CoreTransport", side_effect=lambda *a, **kw: transport(*a, watchdog_seconds=1.5, **kw),
+        ))
         for phase, expected in (
             ("preflight", "invalid_request"),
             ("launched", "invalid_request"),
@@ -513,7 +519,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 marker.unlink(missing_ok=True)
                 hold = [{"touch": marker.name}, {"sleep_ms": 15000}]
                 if phase == "unverified_cleanup":
-                    os.environ["AGENT_SUBPROCESS_CORE_TEST_LIST_FAULT"] = "claude-auth-gui-confirmation:10000"
+                    os.environ["AGENT_SUBPROCESS_CORE_TEST_CLEANUP_FAULT"] = "claude-auth-gui:3000"
                 cli = self.install_claude(
                     account={"before": hold} if phase == "preflight" else None,
                     login={"before": [{"spawn": {"steps": [{"sleep_ms": 15000}]}}, *hold]},
@@ -526,7 +532,14 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                         self.assertIsInstance(await anext(events), AuthStarted)
                         self.assertIsInstance(await anext(events), AuthGuiStarted)
                     sign_in._transport._stdin.write(b'{"type":"cancel","unexpected":true}\n')
-                    result = await sign_in.wait()
+                    if phase == "unverified_cleanup":
+                        # Arm the SDK watchdog while the core is processing the malformed frame.
+                        sign_in._transport.cancel()
+                        result = await asyncio.wait_for(sign_in.wait(), 2)
+                        self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "auth_busy")
+                        await asyncio.wait_for(sign_in._transport.closed(), 8)
+                    else:
+                        result = await sign_in.wait()
                 rows = launches(self.root, "claude")[before:]
                 self.assertEqual(result.error.code, expected)
                 if phase == "preflight":
@@ -553,6 +566,79 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             self.assertIsInstance(await anext(events), AuthFinished)
         self.assertEqual((result.outcome, result.status), ("cancelled", "signed_out"))
         self.assertFalse(any(row["argv"] == ["auth", "login"] for row in launches(self.root, "claude")))
+
+    async def test_claude_gui_verifies_after_exec_gate_before_confirmation(self):
+        if sys.platform != "linux":
+            self.skipTest("The Unix exec-confirmation race is exercised on qualified Linux")
+        self.gui_desktop()
+        for interrupt in ("cancelled", "timed_out"):
+            with self.subTest(interrupt=interrupt), patch.dict(os.environ):
+                gate = self.root / interrupt
+                gate.mkdir()
+                os.environ["AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE"] = f"claude-gui-exec-confirmation:{gate}"
+                cli = self.install_claude(login={"next_account": self.gui_account("pro")})
+                sidecar = cli.with_name(cli.name + ".scenario.json")
+                try:
+                    async with Client(executables={"claude": cli}).start_sign_in(
+                        "claude", method="gui", deadline_seconds=4 if interrupt == "timed_out" else 15,
+                    ) as sign_in:
+                        self.assertTrue(await wait_for_path(gate / "exited", 3))
+                        async with asyncio.timeout(3):
+                            while True:
+                                try:
+                                    account = json.loads(sidecar.read_text())["account"]["result"]
+                                except json.JSONDecodeError:
+                                    account = {}
+                                if account.get("loggedIn"):
+                                    break
+                                await asyncio.sleep(0.01)
+                        if interrupt == "cancelled":
+                            await sign_in.cancel()
+                        events = await _all_events(sign_in)
+                        result = await sign_in.wait()
+                        self.assertEqual(list(map(type, events)), [AuthStarted, AuthFinished])
+                        self.assertEqual((result.outcome, result.status, result.plan),
+                                         (interrupt, "signed_in_eligible", "pro"))
+                        self.assertNotIn(GUI_TERMINAL_HINT, result.error.message)
+                finally:
+                    (gate / "resume").touch()
+
+    async def test_claude_gui_inventory_and_launch_agree_for_explicit_store(self):
+        self.gui_desktop()
+        parent_file = self.root / "not-a-directory"
+        parent_file.touch()
+        for store, available in ((self.root / "first-use", True), (parent_file / "profile", False)):
+            with self.subTest(available=available), patch.dict(os.environ):
+                cli = self.install_claude(login={"create_config_dir": True, "next_account": self.gui_account("pro")})
+                os.environ["CLAUDE_CONFIG_DIR"] = str(store)
+                client = Client(executables={"claude": cli})
+                _, info = await client.list_providers(operation="auth")
+                check = next(check for check in info.feature_status(operation="auth") if check.name == "gui_sign_in")
+                self.assertEqual(check.available, available)
+                self.assertFalse(store.exists(), "inventory must leave first-use creation to the CLI")
+                before = len(launches(self.root, "claude"))
+                async with client.start_sign_in("claude", method="gui") as sign_in:
+                    result = await sign_in.wait()
+                self.assertEqual(result.outcome, "succeeded" if available else "failed")
+                login = any(row["argv"] == ["auth", "login"] for row in launches(self.root, "claude")[before:])
+                self.assertEqual(login, available)
+                self.assertEqual(store.is_dir(), available)
+
+    async def test_claude_gui_default_store_is_never_exported(self):
+        self.gui_desktop()
+        store = self.root / ".claude"
+        cli = self.install_default_store_claude(None, login={
+            "next_account": self.gui_account("pro", configDirectory=str(store)),
+        })
+        store.rmdir()
+        async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
+            result = await sign_in.wait()
+        self.assertEqual((result.outcome, result.status), ("succeeded", "signed_in_eligible"))
+        self.assertTrue(store.is_dir())
+        auth_calls = [row for row in launches(self.root, "claude")
+                      if "--json" in row["argv"] or row["argv"] == ["auth", "login"]]
+        self.assertEqual(len(auth_calls), 3)
+        self.assertEqual([row["env"]["CLAUDE_CONFIG_DIR"] for row in auth_calls], [None] * 3)
 
     async def test_claude_gui_timeout_can_verify_a_completed_callback(self):
         self.gui_desktop()
@@ -1759,6 +1845,11 @@ async def _second_sdk_sign_out(executable, provider="codex"):
 class AuthTransportTest(IsolatedAsyncioTestCase):
     def test_gui_result_requires_consistent_launch_and_status(self):
         for launched, code, status, valid in (
+            (False, "auth_busy", "unknown", True),
+            (False, "auth_busy", "signed_in_eligible", False),
+            (False, "permission_denied", "signed_out", False),
+            (False, "provider_error", "signed_in_ineligible", False),
+            (True, "auth_busy", "unknown", False),
             (True, "auth_cleanup_unsafe", "unknown", True),
             (True, "auth_cleanup_unsafe", "signed_out", False),
             (False, "subscription_required", "signed_in_ineligible", False),
@@ -1778,7 +1869,8 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                         decoder.accept(json.dumps({"type": "auth_event", **operation.identity(),
                                                    "sequence": sequence, "kind": kind, "data": {}}).encode())
                 frame = json.dumps({"type": "finished", "auth": {
-                    **operation.identity(), "outcome": "failed", "status": status, "plan": None,
+                    **operation.identity(), "outcome": "failed", "status": status,
+                    "plan": "pro" if status == "signed_in_eligible" else None,
                     "error": {"code": code, "message": "untrusted diagnostic"}, "cancellation": None,
                 }}).encode()
                 if valid:

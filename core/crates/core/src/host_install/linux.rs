@@ -198,8 +198,7 @@ impl Context<'_> {
             },
             self.stop,
             self.deadline,
-            process::StdioMode::Null,
-            None,
+            process::AuthProgress::Quiet,
         )
         .await
         .map_err(|error| safe_error(error, failure("installer_execution_failed")))
