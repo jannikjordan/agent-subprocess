@@ -113,7 +113,7 @@ impl Context {
                                 unsupported("Claude Code's credential store could not be created.")
                             })?;
                     }
-                    store.bind(false, action != Action::SignOut)
+                    store.bind_claude_auth(action != Action::SignOut, explicit)
                 }
             },
         );
@@ -217,10 +217,7 @@ impl Bound<'_> {
             "claude-auth-verify-launch",
             deadline,
             "Claude Code's credential store could not be verified.",
-            move || {
-                store.bind(false, true)?;
-                store.verify_launch_path()
-            },
+            move || store.verify_launch_path(),
         );
         process::before_stop(verify, stop, deadline).await??;
         Ok(())

@@ -624,6 +624,35 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                 self.assertEqual(login, available)
                 self.assertEqual(store.is_dir(), available)
 
+    async def test_claude_gui_first_use_rejects_a_replaced_ancestor(self):
+        self.gui_desktop()
+        parent = self.root / "store-parent"
+        parent.mkdir()
+        target = parent / "profile"
+        configured = target
+        if os.name == "posix":
+            alias = self.root / "store-alias"
+            alias.symlink_to(parent, target_is_directory=True)
+            configured = alias / "profile"
+        eligible = self.gui_account("pro")
+        eligible["before"] = [{"touch": "fresh-probe"}, {"wait_for_file": "release-probe"}]
+        cli = self.install_claude(login={"create_config_dir": True, "next_account": eligible})
+        self.enterContext(patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(configured)}))
+
+        async with Client(executables={"claude": cli}).start_sign_in("claude", method="gui") as sign_in:
+            try:
+                self.assertTrue(await wait_for_path(self.root / "fresh-probe", 8))
+                parent.rename(self.root / "original-store-parent")
+                target.mkdir(parents=True)
+            finally:
+                (self.root / "release-probe").touch()
+            result = await sign_in.wait()
+        self.assertEqual((result.error.code, result.status, result.plan),
+                         ("auth_check_failed", "unknown", None))
+        auth_calls = [row for row in launches(self.root, "claude")
+                      if "--json" in row["argv"] or row["argv"] == ["auth", "login"]]
+        self.assertEqual([row["env"]["CLAUDE_CONFIG_DIR"] for row in auth_calls], [str(target)] * 3)
+
     async def test_claude_gui_default_store_is_never_exported(self):
         self.gui_desktop()
         store = self.root / ".claude"
