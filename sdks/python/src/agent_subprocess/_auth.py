@@ -443,7 +443,10 @@ class AuthSession:
                 self._events.put_nowait(event)
 
     async def cancel(self) -> AuthResult:
-        """Cancel an unfinished operation and wait for cleanup."""
+        """Cancel an unfinished operation and wait for its result.
+
+        An `auth_cleanup_unsafe` result can arrive while the core still owns cleanup.
+        """
         self._discard_challenges()
         self._transport.cancel()
         return await self.wait()
