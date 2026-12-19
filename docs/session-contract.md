@@ -728,6 +728,10 @@ report `accepted`, `missing_attempt` or `missing_acknowledgment`. The
 snapshot can show an account that finished signing in during cleanup.
 The terminal outcome still reflects the cancellation or timeout.
 
+For Claude GUI sign-in, `auth_cleanup_unsafe` takes precedence over
+cancellation or timeout. The account status is `unknown`. The core
+continues cleanup and retains the store claim after returning the result.
+
 Use `list_providers(operation="auth")` and
 `entry.feature_status(operation="auth")` for the worker's candidate checks.
 Both providers return entries for status, browser, device, GUI, terminal and

@@ -961,7 +961,7 @@ Cancellation settled the login child and its observed descendants.
 In headless tests the CLI stayed active until the harness stopped it.
 
 The Python SDK passed live GUI sign-in and cancellation checks on Linux and
-Windows. The Windows check confirmed that a GUI host opened no console window.
+Windows. No visible console window appeared during the live Windows GUI check.
 On macOS, the GUI route reports `unqualified_platform`. The fake CLI cases
 use synthetic status and do not open a browser.
 [Host auth tests](../sdks/python/tests/test_host_auth.py)

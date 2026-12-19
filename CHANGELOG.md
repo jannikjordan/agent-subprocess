@@ -9,12 +9,12 @@ Released 2026-12-20.
 ### Added
 
 - Auth inventory negotiates `operation_facts_v1` to distinguish missing, outdated and unverifiable CLI installations. Auth operations can select a compatible user-local installation past an incompatible PATH entry. [Provider setup](docs/integration.md#sign-in-to-the-provider-cli)
-- `Client.install_cli()` runs official installers on qualified Linux systems and reports the verified destination, no change or a discovery mismatch. Fresh install, no-change, upgrade, proxy and cancellation were verified live on Linux. Windows and macOS report the `manual_install` remedy. [CLI installation](docs/integration.md#install-the-provider-cli)
-- Claude GUI sign-in uses the CLI's browser flow on Linux and Windows. Live checks covered success and cancellation on both platforms and confirmed that Windows GUI hosts open no console window. macOS reports `unqualified_platform`. [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
+- `Client.install_cli()` runs official installers on qualified x86-64 Linux systems and reports the verified destination, no change or a discovery mismatch. Check `ProviderInfo.installer` before prompting the user. An explicit executable override takes precedence and reports `update_override`. Windows and macOS otherwise report `manual_install`. Fresh install, no-change, upgrade, proxy and cancellation were verified live on Linux. [CLI installation](docs/integration.md#install-the-provider-cli)
+- Claude GUI sign-in uses the CLI's browser flow on Linux and Windows. Handle the new `AuthGuiStarted` event if your auth event handler is exhaustive. Live checks covered success and cancellation on both platforms. macOS reports `unqualified_platform`. [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
 
 ### Changes for consuming projects
 
-- Windows apps without a console now start the core without opening one.
+- On Windows, the SDK now starts the core without a console when the app has none. No visible console window appeared during the live Windows GUI check.
 - Restricted Claude runs on Windows accept shared temporary bases with grants to other accounts as long as those grants cannot replace entries or change permissions. Live checks passed from Windows administrator accounts.
 - Claude auth status leaves `CLAUDE_CONFIG_DIR` unset for the default store. Leave the variable unset when using that store.
 
@@ -24,7 +24,7 @@ Released 2026-12-20.
 
 ### Fixed
 
-- Release sync publishes `ci-ok (dev)` on the bot PR's exact sync commit after CI passes so GitHub can evaluate it for auto-merge.
+- Release sync runs the full CI inventory, including packaging, and publishes `ci-ok (dev)` on the bot PR's exact sync commit so GitHub can evaluate it for auto-merge. It waits for the status outside the release lock and retries once if checks fail or the status is missing.
 
 ## 0.9.0
 
