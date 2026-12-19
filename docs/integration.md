@@ -81,30 +81,33 @@ Before signing in, enable device code authorization in ChatGPT Settings >
 Security. The user can open the Codex verification page on any device and
 enter the displayed code there. Codex manages credentials on the CLI host.
 
-Start one task per attempt on the host's asyncio event loop. The
+Create one `DeviceSignIn` per dialog on the host's asyncio event loop. The
 [sidebar example](../examples/python/assistant_sidebar/device_sign_in.py)
 calls `client.start_sign_in("codex", method="device")` and drains the event
 stream while awaiting `session.wait()`. Its callbacks update the dialog
 synchronously so the loop can keep processing events.
 
 ```python
-task = asyncio.create_task(sign_in_codex(
+from device_sign_in import DeviceSignIn
+
+attempt = DeviceSignIn(
     client, dialog.show_challenge, dialog.clear_challenge, deadline_seconds=300,
-))
+)
 ```
 
-Give each attempt its own dialog state and show the URL and code only to
-the user who started it. Wire the Open button to the current
-`AuthDeviceChallenge.url` as received from the SDK, which validates the
-provider URL. Open it only when the user clicks, and tell the user to enter
-the code on the provider's page.
+Show each `AuthDeviceChallenge` URL and code only in the dialog of the
+user who started the attempt. On an Open click, call
+`attempt.open_verification_page(open_url)` with the host's browser opener.
+The attempt uses the current SDK-validated URL and ignores clicks after
+dismissal or completion. Tell the user to enter the code on the provider's
+page.
 
-Wire Cancel and dialog close to `dismiss_sign_in` with the same sign-in
-task. Disable Open as soon as the user dismisses the attempt.
-Overlapping calls request cancellation once and wait for the
-sign-in context to exit. Keep retry disabled until the task settles.
-The host can await the sign-in task for its result and treat
-`asyncio.CancelledError` as a dismissed dialog. Have `clear_challenge`
+Wire Cancel and dialog close directly to `attempt.dismiss()`. It marks the
+attempt dismissed and clears the challenge in the same event-loop callback.
+Queued challenges cannot repopulate the dialog. Keep retry disabled until
+`attempt.task` settles and the sign-in context has exited. Await the task
+for its result and treat `asyncio.CancelledError` as a dismissed dialog.
+Have `clear_challenge`
 remove both values from the dialog's in-memory state and disable Open,
 even if the window has already closed. Keep challenge events, URLs and
 codes out of logs, telemetry and durable state.

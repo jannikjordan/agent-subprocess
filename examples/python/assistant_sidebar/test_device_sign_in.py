@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 
 from agent_subprocess import AuthDeviceChallenge, AuthFinished, AuthResult, RunError
 
-from device_sign_in import dismiss_sign_in, sign_in_codex
+from device_sign_in import DeviceSignIn
 
 
 URL = "https://auth.openai.com/codex/device"
@@ -16,9 +16,14 @@ CODE = "FAKE-CODE"
 class FakeSignIn:
     """Keep the fake attempt pending until the test supplies an outcome."""
 
-    def __init__(self, *, has_challenge=True):
+    def __init__(self, *, has_challenge=True, hold_challenge=False):
         self.pending = asyncio.get_running_loop().create_future()
         self.has_challenge = has_challenge
+        self.reader_waiting = asyncio.Event()
+        self.deliver_challenge = asyncio.Event()
+        if not hold_challenge:
+            self.deliver_challenge.set()
+        self.delivered = False
         self.cleaning_up = asyncio.Event()
         self.cleaned_up = asyncio.Event()
         self.dismissals = 0
@@ -38,6 +43,9 @@ class FakeSignIn:
     async def events(self):
         """Deliver the challenge while the waiter is still pending."""
         if self.has_challenge:
+            self.reader_waiting.set()
+            await self.deliver_challenge.wait()
+            self.delivered = True
             yield AuthDeviceChallenge(2, URL, CODE)
         yield AuthFinished(await self.wait())
 
@@ -55,8 +63,8 @@ class DeviceSignInTest(unittest.IsolatedAsyncioTestCase):
             dialog.update(url=url, code=code)
             displayed.set()
 
-        task = asyncio.create_task(sign_in_codex(client, show, dialog.clear, deadline_seconds=300))
-        return task, dialog, displayed
+        attempt = DeviceSignIn(client, show, dialog.clear, deadline_seconds=300)
+        return attempt, dialog, displayed
 
     async def test_terminal_results_clear_challenge(self):
         cases = (
@@ -67,34 +75,72 @@ class DeviceSignInTest(unittest.IsolatedAsyncioTestCase):
         for outcome, status, code in cases:
             with self.subTest(outcome=outcome, code=code):
                 client = FakeSignIn(has_challenge=code != "auth_device_disabled")
-                task, dialog, displayed = self.start_dialog(client)
+                attempt, dialog, displayed = self.start_dialog(client)
                 if client.has_challenge:
                     await asyncio.wait_for(displayed.wait(), 2)
                     self.assertEqual(dialog, {"url": URL, "code": CODE})
-                    self.assertFalse(task.done())
+                    self.assertFalse(attempt.task.done())
                 error = RunError(code, "Synthetic sign-in result.") if code else None
                 result = AuthResult("demo-auth", "codex", "sign_in", outcome, status, error=error)
                 client.pending.set_result(result)
-                self.assertIs(await asyncio.wait_for(task, 2), result)
+                self.assertIs(await asyncio.wait_for(attempt.task, 2), result)
                 self.assertEqual(dialog, {})
                 self.assertEqual(displayed.is_set(), client.has_challenge)
+                attempt.open_verification_page(self.fail)
 
     async def test_dismissal_clears_challenge_and_waits_for_cleanup(self):
         client = FakeSignIn()
-        task, dialog, displayed = self.start_dialog(client)
+        attempt, dialog, displayed = self.start_dialog(client)
         await asyncio.wait_for(displayed.wait(), 2)
-        cancel = asyncio.create_task(dismiss_sign_in(task))
+        opened = []
+        attempt.open_verification_page(opened.append)
+        self.assertEqual(opened, [URL])
+        attempt.dismiss()
         try:
-            await asyncio.wait_for(client.cleaning_up.wait(), 2)
-            close = asyncio.create_task(dismiss_sign_in(task))
-            await asyncio.sleep(0)
-            self.assertFalse(cancel.done())
-            self.assertFalse(close.done())
-            self.assertEqual(task.cancelling(), 1)
             self.assertEqual(dialog, {})
+            attempt.open_verification_page(self.fail)
+            await asyncio.wait_for(client.cleaning_up.wait(), 2)
+            attempt.dismiss()
+            self.assertFalse(attempt.task.done())
+            self.assertEqual(attempt.task.cancelling(), 1)
         finally:
             client.cleaned_up.set()
-            await asyncio.wait_for(cancel, 2)
-        await asyncio.wait_for(close, 2)
-        self.assertTrue(task.cancelled())
+            await asyncio.wait_for(asyncio.wait({attempt.task}), 2)
+        self.assertTrue(attempt.task.cancelled())
         self.assertEqual(client.dismissals, 1)
+
+    async def test_queued_challenge_cannot_reopen_dismissed_dialog(self):
+        client = FakeSignIn(hold_challenge=True)
+        attempt, dialog, displayed = self.start_dialog(client)
+        await asyncio.wait_for(client.reader_waiting.wait(), 2)
+        # Schedule the reader before cancelling its parent task.
+        client.deliver_challenge.set()
+        attempt.dismiss()
+        try:
+            await asyncio.wait_for(client.cleaning_up.wait(), 2)
+            self.assertTrue(client.delivered)
+            self.assertFalse(displayed.is_set())
+            self.assertEqual(dialog, {})
+            attempt.open_verification_page(self.fail)
+        finally:
+            client.cleaned_up.set()
+            await asyncio.wait_for(asyncio.wait({attempt.task}), 2)
+
+    async def test_page_expiry_clears_challenge_and_delays_retry(self):
+        client = FakeSignIn()
+        attempt, dialog, displayed = self.start_dialog(client)
+        await asyncio.wait_for(displayed.wait(), 2)
+        self.assertFalse(client.pending.done())
+
+        # The user reports expiry from the provider page before the SDK deadline.
+        attempt.dismiss()
+        try:
+            self.assertEqual(dialog, {})
+            attempt.open_verification_page(self.fail)
+            await asyncio.wait_for(client.cleaning_up.wait(), 2)
+            self.assertFalse(attempt.task.done(), "Retry must wait for cleanup")
+        finally:
+            client.cleaned_up.set()
+            await asyncio.wait_for(asyncio.wait({attempt.task}), 2)
+        self.assertTrue(attempt.task.cancelled())
+        self.assertEqual(dialog, {})
