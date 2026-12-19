@@ -331,17 +331,19 @@ Codex host authentication uses a dedicated restricted App Server over
 stdio. The core checks App Server help and requires Codex 0.178.0 or newer.
 It validates account RPC responses at runtime. `account/read` sets
 `refreshToken` to `false`. Device sign-in starts `chatgptDeviceCode` and
-the user completes it in ChatGPT. If Codex reports device code
+the user completes it in ChatGPT on any device. If Codex reports device code
 authorization is disabled, the library returns `auth_device_disabled`.
+See the [Python GUI flow](integration.md#codex-device-sign-in-from-a-gui).
 Device sign-in passed live on Linux and macOS. Sign-out passed on macOS.
 Codex logout failed on the tested Linux profile without a Secret Service
 keyring. The library returned a fixed explanation for the provider's
 recognized failure reason.
 [Codex App Server authentication](https://learn.chatgpt.com/docs/app-server#authentication)
 
-Browser sign-in is unavailable. Codex may cancel another login when it
-tries to claim the loopback callback on ports 1455 and 1457. Browser
-qualification needs a callback isolation mechanism.
+The SDK refuses `method="browser"` with `unsupported_setting` before CLI
+launch. The App Server's `chatgpt` browser flow stays guarded because Codex
+may cancel another login when it tries to claim the loopback callback on
+ports 1455 and 1457. Browser qualification needs a callback isolation mechanism.
 [Codex callback implementation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/server.rs)
 
 The core binds the Codex executable, launch environment and home for the
@@ -361,6 +363,10 @@ Claude Code host auth requires 2.1.351 or newer. Status uses the restricted
 exit code and signed-in state. The installed CLI must declare the mutation
 in its `auth --help` output. Logout requires a zero exit and a fresh
 signed-out snapshot, including when the account was already signed out.
+
+Use terminal sign-in for Claude Code today. Claude Code opens its browser
+on the CLI host and handles its own callback. Claude GUI sign-in is
+unavailable in this release.
 
 Terminal sign-in launches exactly `claude auth login` in the caller's
 foreground controlling terminal on macOS and Linux or existing console on
