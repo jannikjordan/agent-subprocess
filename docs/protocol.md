@@ -100,10 +100,10 @@ run members.
   establish a verified provider route. [Delta contract](session-contract.md#answer-deltas)
 - The interactive session is opt-in as a whole (feature `interactive`):
   the `open_session` frame, the commands, `session_event`, the session
-  result of `finished`, the codes `turn_active`,
-  `session_closing` and `unsupported_operation`, and the error `reason`
-  member appear only in a session the SDK opened. The schemas keep them
-  apart. A run uses `run_error_code`, an inventory uses the shared codes
+  result of `finished` and the codes `turn_active`, `session_closing` and
+  `unsupported_operation` appear only in a session the SDK opened.
+  Configured runs and native tool requests can also carry an error `reason`.
+  A run uses `run_error_code`, an inventory uses the shared codes
   except resume errors, and a session uses `session_error`. See
   [interactive sessions](#interactive-sessions).
 - An SDK requires `interactive_permission_modes` in `hello.features` before
@@ -211,7 +211,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.8.0","features":["run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","approval_policy"]}
+{"type":"hello","protocol":1,"core_version":"0.9.0","features":["auth","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -374,7 +374,8 @@ transport. The core can send `{"type":"auth_keepalive"}`
 while waiting. This frame carries no progress or sequence number and lets
 the core detect a disconnected stdout reader. The last line has type
 `finished` with an
-`auth` member, exclusive of the run, inventory and session result members.
+`auth` member, exclusive of the run, inventory, session and trust result
+members.
 It repeats the auth identity and carries `outcome`, `status`, `plan`,
 `error` and `cancellation`. See the [request and result
 schema](../protocol/schema/auth.schema.json) and the [event
@@ -608,7 +609,7 @@ A peer advertising `interactive_event_credit` also supports the optional
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.8.0","features":["run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","approval_policy"]}
+{"type":"hello","protocol":1,"core_version":"0.9.0","features":["auth","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -1676,11 +1677,11 @@ using the usual control frame.
 
 The core emits one `finished` envelope with a `workspace_trust`
 result keyed by operation ID and provider. A success carries a typed
-report and a failure carries a redacted error. The optional report field
-`splits_hard_links` is true when the preview proposes replacing a
-hard-linked store or a verified change has split its links.
-The error's `message` has
-a 256-character limit.
+report and a failure carries a redacted error. A preview can carry
+`preview_note`. The optional field `splits_hard_links` is true when the
+preview proposes replacing a hard-linked store or a verified change has
+split its links. The result omits internal staging diagnostics. The
+error's `message` has a 256-character limit.
 Every terminal result carries independent states for mutation and helper
 teardown. Partial dispatch or loss of the terminal envelope may leave
 both states uncertain. See [the SDK workflow](integration.md#maintain-native-workspace-trust)

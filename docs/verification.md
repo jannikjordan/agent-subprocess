@@ -526,11 +526,16 @@ status read.
 [Tagged account types](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
 [Tagged logout handler](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/account_processor.rs)
 
-Fake App Server checks run without touching a provider account. Live device
-sign-in, cancellation, status and sign-out need a disposable account and a
-proven isolated credential backend or OS identity. Sign-out qualification
-also needs a second lab session to check whether the operation revokes
-other sessions. Live rows and Linux and Windows results are pending.
+On 2026-12-18, Codex device sign-in passed live on Linux and macOS, and
+sign-out passed on macOS. Codex logout failed on the tested Linux profile
+without a Secret Service keyring. The library returned a fixed explanation
+for the provider's recognized failure reason.
+
+Windows device sign-in and sign-out, successful Linux sign-out with a
+working Secret Service keyring, cancellation during a live device sign-in,
+and the effect of logout on other signed-in sessions remain unverified.
+Use a disposable account and an isolated credential backend or OS identity
+for those checks. Use a second session to check the scope of logout.
 
 ## Consuming project checks
 
@@ -809,10 +814,10 @@ omitted as a negative control.
 
 ### Live signed-in checks (2026-12-18)
 
-The public Python SDK ran against revision `3ac90b9` with the tested
-provider and OS pairs enabled in scratch builds. Tests used real signed-in
-profiles, disposable workspaces and a maintenance window for each trust
-operation. The tests left profile permissions unchanged and selected
+The initial checks used the public Python SDK against revision `3ac90b9`
+with the tested provider and OS pairs enabled in scratch builds. Tests used
+real signed-in profiles, disposable workspaces and a maintenance window
+for each trust operation. The tests left profile permissions unchanged and selected
 Haiku for Claude Code. The CLI versions below record the builds tested.
 
 | OS | Provider and tested CLI | Inspect, grant and revoke | Run and linked checkout evidence |
@@ -842,12 +847,13 @@ through inspection, preview and refused apply.
 | Linked checkout inheritance and loss after revoke | Live | Live | Live | Live | Accepted via native CLI message | Apply refused |
 | Fresh App Server read and configured-run preflight after grant and revoke | Live | Live | Live | Codex only | Codex only | Codex only |
 | Explicit Haiku and project rule deny, allow, deny | Claude only | Claude only | Claude only | Live | Haiku live. Native CLI message accepted for trust state | Haiku and untrusted run live, apply refused |
-| Omit grant and omit revoke as separate controls | Both open. Live pre-grant baseline | Both open. Live pre-grant baseline | Grant omission live, revoke omission open | Both open. Live pre-grant baseline | Both open. Live pre-grant baseline | Untrusted control live, apply refused |
+| Baselines and separate omission controls | Live pre-grant baseline | Live pre-grant baseline | Grant omitted live | Live pre-grant baseline | Live pre-grant baseline | Live untrusted baseline, apply refused |
+
+The separate revoke-omission control remains open for all six pairs.
 
 The initial activation covered five pairs, using the live results above
-and fixtures for the open boundary checks. Live contention and cancellation
-at commit remain open. The fake adapter
-exercises these cases in `dispatch_reattests_policy_installation_and_writer_before_writing`,
+and fake-adapter fixtures for contention and cancellation at commit. Those
+fixtures exercise the boundary in `dispatch_reattests_policy_installation_and_writer_before_writing`,
 `scope_denies_subfolders_registrations_managed_and_last_boundary_drift`,
 `cancellation_separates_readback_from_cleanup` and
 `cleanup_cancellation_keeps_verified_write_and_teardown`.
@@ -859,20 +865,22 @@ state in
 `test_native_claude_lossless_edit_refusals_and_no_change`.
 [Python trust fixtures](../sdks/python/tests/test_workspace_trust.py)
 
-On macOS, the Claude sentinel ran in every state. The native CLI trust
-message tracked the effect of grant and revoke, including in the linked
-checkout. The SDK refused the configured run because of profile federation.
-The macOS library-level Claude deny, allow, deny check is pending the
-federation fix in this release.
+### Follow-up trust checks (2026-12-18)
 
-### Windows Claude Code activation
+The Claude configured-run check used the library and observed an approval
+card before grant, no card after grant, and a card again after revoke.
 
-Windows live qualification on dev revision `0d4f2c2` passed with Claude
-Code 2.1.352. Testing covered elevated and filtered tokens and an
-Administrators-owned store. Claude Code's native trust check reported
-trusted after grant and untrusted after revoke. Preview and apply
-consistently refused a read-only store. Every call, including refusals,
-left no staging or temporary files.
+| OS | Revision | Live results |
+| --- | --- | --- |
+| macOS | `2ff76b4` and `0d4f2c2` | Claude passed three configured-run trust cycles on each revision. A linked checkout inherited trust and lost it after revoke. Configured Claude runs with Anthropic profile selectors also passed. |
+| Linux | `0d4f2c2` | Claude passed three configured-run trust cycles. A linked checkout inherited trust and lost it after revoke. Codex passed three trust cycles. |
+| Windows | Local test build of `0d4f2c2` with `(Claude, Win32)` enabled | The library granted and revoked trust with elevated and filtered tokens. Claude Code 2.1.352's native trust check reported trusted after grant and untrusted after revoke in three cycles per token. The native check confirmed that a linked checkout inherited trust and lost it after revoke. |
+
+Windows testing covered an Administrators-owned store. Preview and apply
+refused a read-only store, and all calls left no staging or temporary
+files. Windows Claude workspace trust activation shipped in `b3f3a83`
+(#232). The library's Claude configured-run deny, allow, deny
+sequence on Windows remains unverified.
 
 ## Claude host authentication
 
@@ -885,4 +893,6 @@ calls `setsid()`. macOS also has an independent process-enumeration test
 that runs without a controlling terminal. The Windows tests use an
 isolated console for Ctrl+C delivery. The local macOS sandbox denies
 opening `/dev/tty`, so the positive PTY cases require a separate host.
-Isolated live sign-in and logout remain pending.
+Terminal sign-in, account status and sign-out passed live on Linux on
+2026-12-18. Live terminal sign-in and logout on macOS and Windows remain
+unverified.

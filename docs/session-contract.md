@@ -719,10 +719,15 @@ The terminal outcome still reflects the cancellation or timeout.
 
 Use `list_providers(operation="auth")` and
 `entry.feature_status(operation="auth")` for the worker's candidate checks.
-Codex has status, browser, device, terminal and sign-out entries. Device
-sign-in and sign-out are marked `not live-verified` pending isolated live
-checks. Browser and terminal sign-in are unavailable. Claude returns no
-auth entries in this bundle.
+Both providers return entries for status, browser, device, terminal and
+sign-out. Codex offers device sign-in and Claude offers terminal sign-in.
+Discovery can still report `not live-verified` for eligible sign-in and
+sign-out routes. The recorded live checks cover Codex device sign-in on
+Linux and macOS, Codex sign-out on macOS, and Claude terminal sign-in,
+status and sign-out on Linux. Codex logout failed on the tested Linux
+profile without a Secret Service keyring. The library returned a fixed
+explanation for the provider's recognized failure reason.
+[Authentication verification](verification.md#host-authentication-qualification)
 
 ## Workspace trust operations
 
@@ -736,7 +741,11 @@ preview with `dry_run=True`. Applying the change requires explicit
 A `WorkspaceTrustResult` reports the mutation state and helper state
 separately. On failure, `WorkspaceTrustError.result` carries those states.
 The core enables native trust operations for Codex and Claude Code on
-Linux, macOS and Windows.
+Linux, macOS and Windows. Preview reports can include `preview_note` with
+a limitation to show the user. `splits_hard_links` is true when a preview
+proposes or a verified change completes a replacement that leaves other
+hard links pointing at the old file. The report omits internal staging
+details. [Integration guide](integration.md#maintain-native-workspace-trust)
 
 ## Provider inventory
 

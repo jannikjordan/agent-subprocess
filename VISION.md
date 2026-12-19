@@ -140,6 +140,9 @@ belong to the consuming orchestrator.
    Persistent Claude terminal handoff passed in both directions with a
    pre-trusted workspace.
    [evidence](docs/verification.md#claude-code-terminal-handoff).
+   Version 0.9.0 adds host authentication operations for both CLIs and
+   native workspace trust maintenance on Linux, macOS and Windows.
+   [Verification](docs/verification.md#workspace-trust-qualification)
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
 4. **More languages.** Add the C# SDK, then the Node.js SDK. The first

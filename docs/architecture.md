@@ -1,8 +1,9 @@
 # Multi-language architecture plan
 
-Version 0.8.0 adds bounded Claude file-tool approval to configured ephemeral
-runs on macOS, Linux and Windows. The [provider guide](providers.md) records
-the limits for configured runs, clean runs and interactive sessions. The
+Version 0.9.0 adds host authentication operations and native workspace
+trust maintenance to the Rust core and Python SDK. The
+[provider guide](providers.md) records limits for configured runs, clean runs
+and interactive sessions. The
 [delivery order](#delivery-order) puts C# before Node.js.
 The [vision](../VISION.md) states the goals.
 
@@ -445,6 +446,10 @@ Each phase is one or more PRs into `dev` with independent review.
    Native Claude Code terminal handoff passed in both directions with a
    pre-trusted workspace.
    [evidence](verification.md#claude-code-terminal-handoff).
+   Version 0.9.0 adds separate authentication and trust operations over
+   stdio. The core leaves credentials with the CLI and requires the host
+   to enforce a maintenance window for trust operations.
+   [Protocol](protocol.md#host-authentication)
 10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a
     session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
     `ListProvidersAsync`, an interactive session type and the same inherited

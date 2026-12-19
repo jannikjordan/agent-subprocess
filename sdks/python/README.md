@@ -20,6 +20,11 @@ has a quick start, and the
 [session contract](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md)
 describes the API behavior.
 
+Use the client to check account status, sign in through Codex device codes
+or a Claude Code terminal, and sign out. Native workspace trust inspection,
+grant and revoke are available for both providers on Linux, macOS and Windows.
+[Host authentication](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#host-authentication)
+[Workspace trust](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md#workspace-trust-operations)
 
 Requests for structured output, task reports or explicit answer deltas can
 raise `RunSettingError` at operation entry, before a handle, event or core
