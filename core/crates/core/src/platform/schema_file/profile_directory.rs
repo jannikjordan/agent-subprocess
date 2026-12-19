@@ -250,6 +250,15 @@ mod tests {
         assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"unrelated");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_held_profile_base_cannot_be_renamed() {
+        let temp = TemporaryDirectory::for_test();
+        let run = ProfileDirectory::create(temp.path(), OsStr::new("owned")).unwrap();
+        assert!(fs::rename(temp.path(), temp.path().with_file_name("moved-base")).is_err());
+        run.cleanup().unwrap();
+    }
+
     #[test]
     fn cleanup_preserves_a_replacement_installed_after_validation() {
         let temp = TemporaryDirectory::for_test();

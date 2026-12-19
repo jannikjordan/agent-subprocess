@@ -336,6 +336,32 @@ fn refuses_a_final_hard_link_and_leaves_both_names() {
     assert_eq!(fs::read(link).unwrap(), SCHEMA);
 }
 
+// NTFS pins the verified base: a rename between verification and creation fails.
+#[cfg(windows)]
+#[test]
+fn a_verified_base_cannot_be_renamed_before_creation() {
+    let fixture = Fixture::new();
+    let base = fixture.base("sub");
+    let moved = base.with_file_name("original");
+    let renamed = RefCell::new(None);
+    let schema = SchemaFile::prepare(
+        [base.clone()],
+        &fixture.workspace,
+        |file| file.write_all(SCHEMA),
+        Hooks {
+            before_directory: &|_| {
+                renamed.replace(Some(fs::rename(&base, &moved).is_err()));
+            },
+            ..Hooks::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(renamed.into_inner(), Some(true));
+    assert!(base.is_dir() && !moved.exists());
+    drop(schema);
+}
+
+#[cfg(unix)]
 #[test]
 fn mkdir_after_base_replacement_targets_the_held_parent_and_refuses_handoff() {
     let fixture = Fixture::new();
