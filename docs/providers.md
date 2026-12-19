@@ -561,7 +561,9 @@ from `https://claude.ai/install.sh` with redirects limited to `claude.ai` and
 `https://chatgpt.com/codex/install.sh` with redirects limited to
 `chatgpt.com` and `releases.openai.com`. Each hop uses HTTPS certificate
 and hostname validation. The core downloads the complete bootstrap to a
-private directory before execution. The recipes use provider checksums for
+private directory under the verified account home. The core checks that the
+script still has the identity it had at download before launching it. The
+recipes use provider checksums for
 their downstream artifacts. Downstream requests run under provider code and
 the account's authority.
 
@@ -577,7 +579,8 @@ The Codex installer may add a PATH entry to the user's shell startup file.
 The core verifies the native binary reached by the launcher in
 `~/.local/bin`. Claude Code resolves under `~/.local/share/claude/versions`
 and Codex under `~/.codex/packages/standalone/releases`. Verification compares
-binary content and reuses the auth inventory probes. Ordinary discovery
+binary content and reuses sign-in candidate qualification without starting
+a login. Ordinary discovery
 runs again with the worker's own PATH.
 
 Windows and macOS offer manual setup. Windows qualification found that

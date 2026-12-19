@@ -1,0 +1,9 @@
+[
+  {"outcome":"error","error":{"code":"installer_selection_mismatch","message":"Changed."}},
+  {"outcome":"error","error":{"code":"installer_unavailable","message":"Setup."},"remedy":"manual_install"},
+  {"outcome":"error","error":{"code":"installer_unavailable","message":"Setup.","reason":"custom_executable"},
+   "remedy":"manual_install","setup_url":"https://developers.openai.com/codex/cli/"},
+  {"outcome":"error","error":{"code":"installer_no_change","message":"Unchanged."},
+   "destination":{"executable":"/home/fixture/codex","version":"codex-cli 0.179.0"}},
+  {"outcome":"installed","destination":{"executable":"/home/fixture/codex","version":"codex-cli 0.179.0"}}
+]

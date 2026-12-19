@@ -70,8 +70,41 @@ fn remedy(reason: &str) -> &'static str {
     }
 }
 
-pub(crate) fn facts(provider: Provider, custom: bool) -> Value {
-    let reason = unavailable(provider, custom);
+pub(crate) async fn inventory(
+    overrides: [bool; 2],
+    stop: &process::Stop,
+    deadline: Instant,
+) -> [Value; 2] {
+    let reasons = [
+        unavailable(Provider::Codex, overrides[0]),
+        unavailable(Provider::Claude, overrides[1]),
+    ];
+    #[cfg(target_os = "linux")]
+    let common = if reasons.iter().any(Option::is_none) {
+        linux::prerequisites(stop, deadline)
+            .await
+            .err()
+            .map(|error| prerequisite_reason(&error))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let common = {
+        let _ = (stop, deadline);
+        None
+    };
+    [
+        facts(Provider::Codex, reasons[0].or(common)),
+        facts(Provider::Claude, reasons[1].or(common)),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn prerequisite_reason(error: &Failure) -> &'static str {
+    error.reason().unwrap_or("prerequisite_check_failed")
+}
+
+fn facts(provider: Provider, reason: Option<&str>) -> Value {
     let recipe = recipe(provider);
     json!({
         "reason": reason,
@@ -107,7 +140,17 @@ pub(crate) async fn run(
         }
         #[cfg(target_os = "linux")]
         {
-            linux::install(id.provider, &mut result, stop, deadline).await
+            let home = match linux::prerequisites(stop, deadline).await {
+                Ok(home) => home,
+                Err(error) if matches!(error.code, "cancelled" | "timeout") => return Err(error),
+                Err(error) => {
+                    let reason = prerequisite_reason(&error);
+                    result["setup_url"] = json!(recipe(id.provider).setup);
+                    result["remedy"] = json!(remedy(reason));
+                    return Err(error);
+                }
+            };
+            linux::install(id.provider, &home, &mut result, stop, deadline).await
         }
         #[cfg(not(target_os = "linux"))]
         Err(Failure::new(
@@ -143,7 +186,6 @@ pub(crate) async fn run(
 #[cfg(any(target_os = "linux", test))]
 mod transport {
     use super::*;
-    use std::{fs, path::Path};
 
     const MAX_HOPS: usize = 5;
     pub(super) const MAX_BYTES: u64 = 256 * 1024;
@@ -187,29 +229,16 @@ mod transport {
 
     pub(super) async fn download(
         recipe: &Recipe,
-        script: &Path,
-        mut fetch: impl AsyncFnMut(&str) -> Result<String, Failure>,
+        mut fetch: impl AsyncFnMut(&str) -> Result<(String, u64), Failure>,
     ) -> Result<(), Failure> {
         let mut url = recipe.source.to_owned();
         for _ in 0..=MAX_HOPS {
             if !allowed(&url, recipe) {
                 return Err(failed());
             }
-            // Each request creates its own file. A redirect body cannot be reused.
-            match fs::remove_file(script) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(failed()),
-            }
-            let response = fetch(&url).await?;
+            let (response, length) = fetch(&url).await?;
             match response.split_once(' ') {
-                Some(("200", "")) => {
-                    let metadata = fs::symlink_metadata(script).map_err(|_| failed())?;
-                    if metadata.is_file() && (1..=MAX_BYTES).contains(&metadata.len()) {
-                        return Ok(());
-                    }
-                    return Err(failed());
-                }
+                Some(("200", "")) if (1..=MAX_BYTES).contains(&length) => return Ok(()),
                 Some(("301" | "302" | "303" | "307" | "308", redirect)) => url = redirect.into(),
                 _ => return Err(failed()),
             }

@@ -1,24 +1,21 @@
 use super::*;
-use crate::platform::TemporaryDirectory;
-use std::fs;
 
 #[tokio::test]
 async fn installer_requests_validate_each_redirect_before_fetching() {
     for provider in Provider::ALL {
         let recipe = recipe(provider);
-        let scratch = TemporaryDirectory::new().unwrap();
-        let script = scratch.path().join("install.sh");
         let target = format!("https://{}/bootstrap.sh", recipe.hosts[1]);
         let mut requested = Vec::new();
-        transport::download(&recipe, &script, async |url| {
-            assert!(!script.exists());
+        transport::download(&recipe, async |url| {
             requested.push(url.to_owned());
-            fs::write(&script, b"body").unwrap();
-            Ok(if requested.len() == 1 {
-                format!("302 {target}")
-            } else {
-                "200 ".into()
-            })
+            Ok((
+                if requested.len() == 1 {
+                    format!("302 {target}")
+                } else {
+                    "200 ".into()
+                },
+                4,
+            ))
         })
         .await
         .unwrap();
@@ -33,9 +30,9 @@ async fn installer_requests_validate_each_redirect_before_fetching() {
             "https://evil.invalid/install",
         ] {
             let mut requests = Vec::new();
-            let error = transport::download(&recipe, &script, async |url| {
+            let error = transport::download(&recipe, async |url| {
                 requests.push(url.to_owned());
-                Ok(format!("302 {redirect}"))
+                Ok((format!("302 {redirect}"), 0))
             })
             .await
             .unwrap_err();
@@ -46,32 +43,24 @@ async fn installer_requests_validate_each_redirect_before_fetching() {
 }
 
 #[tokio::test]
-async fn installer_rejects_failed_and_oversized_downloads_and_cleans_scratch() {
-    let path;
-    {
-        let scratch = TemporaryDirectory::new().unwrap();
-        path = scratch.path().to_owned();
-        let script = path.join("install.sh");
-        for (size, transfer_ok) in [
-            (0, true),
-            (20, false),
-            (0, false),
-            (transport::MAX_BYTES + 1, true),
-        ] {
-            let error = transport::download(&recipe(Provider::Codex), &script, async |_| {
-                fs::write(&script, vec![0; size as usize]).unwrap();
-                if transfer_ok {
-                    Ok("200 ".into())
-                } else {
-                    Err(transport::failed())
-                }
-            })
-            .await
-            .unwrap_err();
-            assert_eq!(error.code, "installer_download_failed");
-        }
+async fn installer_rejects_failed_and_oversized_downloads() {
+    for (size, transfer_ok) in [
+        (0, true),
+        (20, false),
+        (0, false),
+        (transport::MAX_BYTES + 1, true),
+    ] {
+        let error = transport::download(&recipe(Provider::Codex), async |_| {
+            if transfer_ok {
+                Ok(("200 ".into(), size))
+            } else {
+                Err(transport::failed())
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "installer_download_failed");
     }
-    assert!(!path.exists());
 }
 
 #[tokio::test]
@@ -134,6 +123,15 @@ fn installer_frames_use_distinct_schema_envelopes() {
     let mut invalid = outcome;
     invalid["providers"] = json!([]);
     assert!(!validator.is_valid(&invalid));
+    let fixtures: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../../protocol/conformance/install-invalid-frames.json"
+    ))
+    .unwrap();
+    for mut result in fixtures {
+        result["operation_id"] = json!("r1");
+        result["provider"] = json!("codex");
+        assert!(!validator.is_valid(&json!({"type":"finished", "install_cli":result})));
+    }
 }
 
 #[test]
