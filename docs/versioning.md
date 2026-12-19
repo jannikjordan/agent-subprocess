@@ -320,10 +320,17 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   approve. A changed head needs fresh CI and a new approval. If the
   approval workflow lacks write access, the owner merges manually after
   approval and checks pass.
-- **Release** updates the reserved `sync/main` branch and opens or reuses
-  its PR into dev, dispatches checks and enables auto-merge. It comments
-  if the branches conflict and leaves the PR open. The Orchestrator
-  checks open sync PRs daily for conflicts that appear later.
+- **Release** opens or reuses the bot PR from `sync/main` into dev. The
+  PR head is a child of the selected main commit with the same tree. Release
+  dispatches checks at that exact head and enables auto-merge. The dispatch
+  verifies its CI inventory and publishes `ci-ok (dev)` as a commit status
+  after rechecking the live PR. GitHub evaluates the status against dev's
+  existing required source. The status certifies the head and destination
+  branch. Packaging classification uses the sampled dev SHA, and dev can
+  advance while CI runs. GitHub evaluates current mergeability when merging.
+- If sync conflicts, **Release** comments and leaves the PR open. The
+  Orchestrator checks open sync PRs daily for conflicts that appear later.
+  Rerun **Release** to retry missing or failed sync status publication.
 - The `OSV scan` workflow scans `core/Cargo.lock` and
   `scripts/build-requirements.txt` against osv.dev every day. A finding fails
   the run and appears under code scanning.

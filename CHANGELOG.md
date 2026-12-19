@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Release sync publishes `ci-ok (dev)` for the bot PR's exact sync commit
+  after CI passes, so GitHub can evaluate the status for auto-merge.
+
 ## 0.9.0
 
 Released 2026-12-18.
