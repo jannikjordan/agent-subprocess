@@ -88,7 +88,7 @@ pub(super) async fn execute(
     snapshot: &mut Snapshot,
     cancellation: &mut Option<&'static str>,
 ) -> Result<()> {
-    if request.method == Some(Method::Terminal) {
+    if matches!(request.method, Some(Method::Terminal | Method::Gui)) {
         return Err(unsupported("This provider authentication route is unavailable.").into());
     }
     if request.method == Some(Method::Browser) {
@@ -634,7 +634,7 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
         let variant = match method {
             Method::Browser => "chatgpt",
             Method::Device => "chatgptDeviceCode",
-            Method::Terminal => return Err(failed().into()),
+            Method::Terminal | Method::Gui => return Err(failed().into()),
         };
         op.check()?;
         let request = self
@@ -785,7 +785,7 @@ fn challenge(method: Method, answer: &Value) -> Option<Progress> {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
             .then(|| Progress::Device(url.into(), code.into()))
         }
-        Method::Terminal => None,
+        Method::Terminal | Method::Gui => None,
     }
 }
 

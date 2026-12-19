@@ -306,6 +306,7 @@ class ProviderInfo:
     _requested_operation: str | None = field(default=None, repr=False, compare=False, init=False)
     _auth_detection: tuple[str | None, str] | None = field(default=None, repr=False, compare=False, init=False)
     installer: "InstallerAvailability | None" = field(default=None, compare=False, init=False)
+    _gui_auth: FeatureStatus | None = field(default=None, repr=False, compare=False, init=False)
 
     __setstate__ = _restore_slots
 

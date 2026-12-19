@@ -193,7 +193,8 @@ class OperationDiscoveryTest(unittest.TestCase):
                                     }}, operation_facts_v1={"auth": {
                                         "reason": "cli_missing", "minimum_version": "2.1.351",
                                     }}), "claude")
-        status, terminal = entry.feature_status(operation="auth")
+        status, terminal, gui = entry.feature_status(operation="auth")
+        self.assertEqual((gui.name, gui.reason), ("gui_sign_in", "core_unavailable"))
         self.assertEqual(status.code, "cli_missing")
         self.assertTrue(status.remedy)
         self.assertEqual((terminal.code, terminal.message, terminal.remedy),
@@ -225,7 +226,8 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
 
         auth = dict.fromkeys(("auth_status", "device_sign_in", "sign_out"))
         auth.update(browser_sign_in="Browser unavailable.", terminal_sign_in="Terminal unavailable.")
-        for mode in ("legacy", "valid", "missing", "malformed", "unsolicited"):
+        for mode in ("legacy", "valid", "missing", "malformed", "unsolicited",
+                     "gui", "gui_missing", "gui_malformed", "gui_unsolicited"):
             with self.subTest(mode=mode):
                 async with self.case_directory() as directory:
                     binary = directory / fake_core().name
@@ -233,12 +235,19 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     features = ["auth"] if mode in ("legacy", "unsolicited") else ["auth", "operation_facts_v1"]
                     providers = [info(provider, compatible=True, feature_checks={"auth": auth})
                                  for provider in ("codex", "claude")]
-                    if mode in ("valid", "malformed", "unsolicited"):
+                    if mode in ("gui", "gui_missing", "gui_malformed"):
+                        features.append("claude_gui_auth")
+                    if mode in ("valid", "malformed", "unsolicited") or mode.startswith("gui"):
                         for entry, minimum in zip(providers, ("0.178.0", "2.1.351")):
                             entry["operation_facts_v1"] = {
                                 "auth": {"reason": [] if mode == "malformed" else None,
                                          "minimum_version": minimum},
                             }
+                            if mode in ("gui", "gui_malformed", "gui_unsolicited"):
+                                entry["operation_facts_v1"]["gui_sign_in"] = {
+                                    "reason": "unsupported_provider" if entry["provider"] == "codex"
+                                    else ([] if mode == "gui_malformed" else None),
+                                }
                     install_sidecar(fake_core(), binary, {"stdin": "on_demand", "steps": [
                         {"emit": {"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": features}},
                         {"read_stdin": {"lines": 1}},
@@ -252,9 +261,13 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     request = json.loads(received)
                     self.assertEqual(request.get("operation_facts_v1"),
                                      True if "operation_facts_v1" in features else None)
-                    if mode in ("legacy", "valid"):
+                    if mode in ("legacy", "valid", "gui"):
                         self.assertTrue(codex.feature_status(operation="auth")[0].available)
-                        self.assertEqual(codex._auth_detection, (None, "0.178.0") if mode == "valid" else None)
+                        self.assertEqual(codex._auth_detection, None if mode == "legacy" else (None, "0.178.0"))
+                        gui = next(check for check in claude.feature_status(operation="auth")
+                                   if check.name == "gui_sign_in")
+                        self.assertEqual((gui.available, gui.reason),
+                                         (True, None) if mode == "gui" else (False, "core_unavailable"))
                     else:
                         self.assertEqual((codex.error.code, claude.error.code), ("core_error", "core_error"))
 

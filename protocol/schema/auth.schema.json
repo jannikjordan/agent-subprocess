@@ -65,6 +65,7 @@
       "enum": [
         "browser",
         "device",
+        "gui",
         "terminal"
       ]
     },
@@ -123,18 +124,24 @@
     "error_code": {
       "enum": [
         "auth_busy",
+        "auth_check_failed",
+        "auth_cleanup_unsafe",
         "auth_device_disabled",
         "auth_flow_failed",
         "auth_port_conflict",
         "auth_superseded",
+        "auth_terminal_required",
         "cancelled",
         "cli_missing",
+        "cli_too_old",
         "core_error",
         "invalid_request",
         "permission_denied",
         "protocol_error",
         "provider_error",
+        "subscription_required",
         "timeout",
+        "unqualified_platform",
         "unsupported_setting"
       ]
     },

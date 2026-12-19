@@ -41,7 +41,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
-from ._auth import AuthEvent, AuthOperation
+from ._auth import AuthEvent, AuthFrames, AuthOperation
 from ._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_events import SessionFailure, SessionResult
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
@@ -1926,6 +1926,10 @@ class CoreTransport:
             if any((entry.installer is not None) != expected for entry in frame.result):
                 self._frame_error(WireError("protocol_error", "Invalid installer availability presence."))
                 return
+            expects_gui = self._operation.operation == "auth" and "claude_gui_auth" in self._inventory_hello
+            if any((entry._gui_auth is not None) != expects_gui for entry in frame.result):
+                self._frame_error(WireError("protocol_error", "Invalid GUI auth facts presence."))
+                return
             for entry in frame.result:
                 object.__setattr__(entry, "_hello_features", self._inventory_hello)
                 object.__setattr__(entry, "_requested_operation", self._operation.operation)
@@ -1948,6 +1952,8 @@ class CoreTransport:
             return
         if error.code == "consumer_stalled":
             self._facts.session_failure = error.run_error()
+        if isinstance(self._operation, AuthOperation) and self._operation.is_gui:
+            self._facts.session_failure = RunError("protocol_error", error.message)
         if self._facts.problem is None:
             self._facts.problem = error.message
         self._give_up_stdin()
@@ -1990,7 +1996,22 @@ class CoreTransport:
         if decision.outcome is not None and not self._settled.done():
             outcome = decision.outcome
             if isinstance(outcome, RunError):
-                outcome = self._operation.failure(outcome)
+                if isinstance(self._operation, AuthOperation) and isinstance(self._inbound, AuthFrames):
+                    if self._operation.is_gui and decision.at == "expiry":
+                        # Preserve the GUI operation's interruption at the transport
+                        # boundary. No synthetic result can verify provider cleanup.
+                        if self._facts.session_failure is not None:
+                            outcome = self._facts.session_failure
+                        else:
+                            assert decision.armed is not None
+                            interruption = {"cancel": "cancelled", "deadline": "timeout"}.get(
+                                decision.armed[1], decision.cause,
+                            )
+                            if interruption in _INTERRUPTED:
+                                outcome = _interrupted(interruption)
+                    outcome = self._operation.failure(outcome, gui_started=self._inbound.gui_started)
+                else:
+                    outcome = self._operation.failure(outcome)
             self._settle(outcome, decision.at)
         if self._timer is not None:
             self._timer.cancel()

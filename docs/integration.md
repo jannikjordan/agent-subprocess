@@ -147,10 +147,23 @@ without identifying expiry. Offer a retry with a new code.
 
 ### Claude Code sign-in
 
-Use `claude auth login` in a terminal on the CLI host today. Claude Code
-opens the browser on that host and handles its own callback. Claude GUI
-sign-in is unavailable in this release. For an SDK caller with a controlling
-terminal, use the [terminal sign-in API](session-contract.md#host-authentication).
+On Linux and Windows, check `gui_sign_in` in
+`ProviderInfo.feature_status(operation="auth")` before offering Claude sign-in.
+Claude Code opens a browser on the CLI host. The user must be able to access
+that desktop. Browser availability and callback completion are checked
+during the sign-in attempt.
+
+```python
+async with client.start_sign_in("claude", method="gui", deadline_seconds=300) as sign_in:
+    result = await sign_in.wait()
+```
+
+Show the result's error message if the attempt fails. For
+`auth_terminal_required` or `unqualified_platform`, the action is
+“Run `claude auth login` once in a terminal on this host, then try again.”
+The SDK also supplies that guidance if a launched GUI attempt times out
+with a signed-out or unknown account. macOS uses the terminal route.
+[Terminal sign-in API](session-contract.md#host-authentication)
 
 ## Wait for a one-shot result
 

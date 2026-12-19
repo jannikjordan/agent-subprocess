@@ -1230,6 +1230,7 @@
     "feature": {
       "enum": [
         "auth",
+        "claude_gui_auth",
         "operation_facts_v1",
         "install_cli",
         "run_user_cli",

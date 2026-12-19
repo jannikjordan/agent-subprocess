@@ -12,6 +12,10 @@
   installer availability, verified destination, and typed no-change and
   selection-mismatch results. [CLI installation](docs/integration.md#install-the-provider-cli)
 
+- Add Claude GUI sign-in on qualified Linux and Windows desktops. Claude
+  Code opens the browser, and the SDK verifies the resulting account status.
+  [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
+
 ### Documentation
 
 - Document [Codex device sign-in from a Python GUI](docs/integration.md#codex-device-sign-in-from-a-gui),
