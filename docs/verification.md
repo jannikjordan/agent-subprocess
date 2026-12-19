@@ -551,9 +551,13 @@ for those checks. Use a second session to check the scope of logout.
   - Simulate the verification page reporting an expired code while the SDK
     attempt is pending. Check that the host dismisses the attempt and
     clears the old challenge before offering a fresh code.
-  - Trigger Cancel and dialog close while settlement is delayed. Verify
-    that the host requests cancellation once and keeps retry disabled
-    until the attempt settles.
+  - Click Cancel without closing the dialog. Verify that it cancels the
+    pending attempt and clears the challenge.
+  - Close the dialog without clicking Cancel. Verify that closing cancels
+    the pending attempt and clears the challenge.
+  - Delay cleanup and trigger both actions on the same attempt. Verify
+    one cancellation request and check that retry stays disabled until
+    the attempt settles.
   - Use the existing [Python host auth tests](../sdks/python/tests/test_host_auth.py)
     as fixture references. `test_discovery_and_static_refusals` verifies that
     the guarded Codex `chatgpt` browser route returns `unsupported_setting`
