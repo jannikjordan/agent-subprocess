@@ -327,6 +327,32 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             ("auth_flow_failed", "The authentication operation could not be verified. Check the CLI and try again."),
         )
 
+    async def test_claude_default_store_reports_the_same_status_for_every_operation(self):
+        # Claude Code keys its macOS keychain entry by CLAUDE_CONFIG_DIR, so the
+        # auth path must not export the default directory when the user set none.
+        store = self.root / ".claude"
+        store.mkdir()
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root)}))
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        signed_in = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                     "subscriptionType": "max", "configDirectory": str(store)}
+        binary = self.root / f"claude-{uuid.uuid4().hex}{fake_cli().suffix}"
+        install_sidecar(fake_cli(), binary, {
+            "version": "2.1.352 (Claude Code)",
+            "account": {
+                "expect_argv": ["--safe-mode", "--restricted", "auth", "status", "--json"],
+                "result": signed_in,
+                "result_if_env_set": {"loggedIn": False, "authMethod": "none", "configDirectory": str(store)},
+            },
+        }, "claude.observations.jsonl")
+        client = Client(executables={"claude": binary})
+        statuses = {}
+        for operation in (None, "auth"):
+            entries = await client.list_providers(operation=operation)
+            statuses[operation] = next(entry for entry in entries if entry.provider == "claude").auth_status
+        self.assertEqual(statuses, {None: "signed_in", "auth": "signed_in"})
+        self.assertEqual((await client.auth_status("claude")).status, "signed_in_eligible")
+
     async def test_claude_logout_watchdog_keeps_cross_process_lock(self):
         from agent_subprocess import _core
 
