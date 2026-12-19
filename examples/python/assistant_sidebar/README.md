@@ -68,6 +68,13 @@ The example checks use the fake App Server. They verify native approval
 replies, resume, withdrawal and reporting provider exit while stdin stays
 open. The POSIX Ctrl-C test checks for a native decline and provider exit.
 
+## Drive a sign-in dialog
+
+The [Codex GUI sign-in guide](../../../docs/integration.md#codex-device-sign-in-from-a-gui)
+uses [device_sign_in.py](device_sign_in.py) for the dialog's async lifecycle.
+The example suite exercises it with fake events for success, disabled device
+authorization, timeout and dismissal. It needs no browser or provider account.
+
 ## Show cards from a configured run
 
 Use `run` for one configured turn instead of a persistent chat:

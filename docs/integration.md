@@ -81,38 +81,16 @@ Before signing in, enable device code authorization in ChatGPT Settings >
 Security. The user can open the Codex verification page on any device and
 enter the displayed code there. Codex manages credentials on the CLI host.
 
-Start this coroutine as a task on the host's asyncio event loop. The
-`show_challenge` and `clear_challenge` callbacks update the current dialog
-and return promptly so the loop can keep processing events.
+Start one task per attempt on the host's asyncio event loop. The
+[sidebar example](../examples/python/assistant_sidebar/device_sign_in.py)
+calls `client.start_sign_in("codex", method="device")` and drains the event
+stream while awaiting `session.wait()`. Its callbacks update the dialog
+synchronously so the loop can keep processing events.
 
 ```python
-import asyncio
-
-from agent_subprocess import AuthDeviceChallenge
-
-
-async def sign_in_codex(client, show_challenge, clear_challenge, *, deadline_seconds):
-    async with client.start_sign_in(
-        "codex", method="device", deadline_seconds=deadline_seconds,
-    ) as session:
-        async def drain_events():
-            try:
-                async for event in session.events():
-                    if isinstance(event, AuthDeviceChallenge):
-                        show_challenge(event.url, event.code)
-            finally:
-                clear_challenge()
-
-        async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(drain_events())
-            result = await session.wait()
-    return result
-
-
-async def dismiss_sign_in(task):
-    if not task.done() and not task.cancelling():
-        task.cancel()
-    await asyncio.wait({task})
+task = asyncio.create_task(sign_in_codex(
+    client, dialog.show_challenge, dialog.clear_challenge, deadline_seconds=300,
+))
 ```
 
 Give each attempt its own dialog state and show the URL and code only to
@@ -122,7 +100,8 @@ provider URL. Open it only when the user clicks, and tell the user to enter
 the code on the provider's page.
 
 Wire Cancel and dialog close to `dismiss_sign_in` with the same sign-in
-task. Overlapping calls request cancellation once and wait for the
+task. Disable Open as soon as the user dismisses the attempt.
+Overlapping calls request cancellation once and wait for the
 sign-in context to exit. Keep retry disabled until the task settles.
 The host can await the sign-in task for its result and treat
 `asyncio.CancelledError` as a dismissed dialog. Have `clear_challenge`
@@ -144,6 +123,11 @@ If the verification page reports an expired code while the attempt is
 pending, dismiss the attempt through the same handler and wait for settlement
 before offering a fresh code. A provider failure can return `auth_flow_failed`
 without identifying expiry. Offer a retry with a new code.
+
+Codex `method="browser"` returns `unsupported_setting` before CLI launch.
+The [verification record](verification.md#host-authentication-qualification)
+covers Codex device sign-in on Linux and macOS. Windows device sign-in is
+unverified.
 
 ### Claude Code sign-in
 
