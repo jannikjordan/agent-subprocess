@@ -52,11 +52,12 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 /// The core is never a POSIX group leader on Windows; its job ties
@@ -819,7 +820,10 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
     // The console provider stays suspended until the core accepts ownership.
     let creation = match mode {
         StdioMode::Terminal => CREATE_SUSPENDED,
-        StdioMode::Null | StdioMode::GuiAuth => CREATE_NO_WINDOW | CREATE_SUSPENDED,
+        // A windowless console can still be attached. GUI sign-in uses
+        // NUL handles and must start without a console at all.
+        StdioMode::GuiAuth => DETACHED_PROCESS | CREATE_SUSPENDED,
+        StdioMode::Null => CREATE_NO_WINDOW | CREATE_SUSPENDED,
         StdioMode::Pipes => CREATE_NO_WINDOW,
     };
     startup.lpAttributeList = attributes.list();
