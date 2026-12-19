@@ -37,6 +37,7 @@
         "anyOf": [
           {"required": ["auth"]},
           {"required": ["workspace_trust"]},
+          {"required": ["install_cli"]},
           {
             "required": [
               "providers"
@@ -89,6 +90,7 @@
         "anyOf": [
           {"required": ["auth"]},
           {"required": ["workspace_trust"]},
+          {"required": ["install_cli"]},
           {
             "required": [
               "result"
@@ -121,6 +123,7 @@
         "anyOf": [
           {"required": ["auth"]},
           {"required": ["workspace_trust"]},
+          {"required": ["install_cli"]},
           {
             "required": [
               "result"
@@ -142,7 +145,22 @@
         "type": {"const": "finished"},
         "workspace_trust": {"$ref": "workspace-trust.schema.json#/$defs/result"}
       },
-      "not": {"anyOf": [{"required": ["result"]}, {"required": ["providers"]}, {"required": ["session"]}, {"required": ["auth"]}]}
+      "not": {"anyOf": [{"required": ["result"]}, {"required": ["providers"]}, {"required": ["session"]}, {"required": ["auth"]}, {"required": ["install_cli"]}]}
+    },
+    {
+      "title": "Install CLI finished",
+      "type": "object",
+      "required": ["type", "install_cli"],
+      "properties": {
+        "type": {"const": "finished"},
+        "install_cli": {"$ref": "install-cli.schema.json#/$defs/result"}
+      },
+      "not": {
+        "anyOf": [
+          {"required": ["result"]}, {"required": ["providers"]}, {"required": ["session"]},
+          {"required": ["auth"]}, {"required": ["workspace_trust"]}
+        ]
+      }
     }
   ]
 }

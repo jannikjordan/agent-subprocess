@@ -501,6 +501,20 @@ loader.exec_module(live_run)
 - Compare paths in resolved form (on macOS the temp root resolves under
   `/private`).
 
+## Official installer qualification
+
+On December 19, 2026, disposable non-admin x86-64 Linux accounts verified
+fresh installs through both bootstrap recipes and an upgrade through the
+Codex recipe. The Claude Code upgrade exited zero but left the launcher
+pointing to the previous binary. The SDK reports `installer_no_change` for
+that outcome. Both Linux recipes used an HTTPS proxy during qualification.
+
+On Windows, the default Restricted policy blocked script files and the
+downloader omitted the Internet origin marker. With the marker present,
+RemoteSigned also blocked the tested scripts. The PowerShell download steps
+ignored `HTTPS_PROXY`. Automated Windows installation remains unavailable.
+The macOS recipe and live tests through the final SDK are pending.
+
 ## Host authentication qualification
 
 The offline SDK auth matrix covers missing executables, old and malformed
