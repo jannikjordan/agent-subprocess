@@ -232,6 +232,16 @@ write their own session stores. Evidence records versions, outcomes and
 counts, never transcripts, session or thread IDs, titles, file contents or
 anything from the user's configuration.
 
+### Claude auth status and `CLAUDE_CONFIG_DIR`
+
+On December 19, 2026, on macOS with Claude Code 2.1.353, `claude auth status
+--json` reported `loggedIn: true` when `CLAUDE_CONFIG_DIR` was unset and
+`loggedIn: false` when it was set to `~/.claude`. The native response includes
+`configDirectory`, which resolved to `~/.claude`. Claude auth operations
+therefore export `CLAUDE_CONFIG_DIR` only for a user-configured store and still
+verify the reported `configDirectory`. The Orchestrator checked this live; the
+fake-CLI tests model it with `result_if_env_set`.
+
 ### Direct elevated checks
 
 `scripts/live-elevated-direct` runs the four elevated rows through the

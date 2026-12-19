@@ -353,6 +353,43 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         self.assertEqual(statuses, {None: "signed_in", "auth": "signed_in"})
         self.assertEqual((await client.auth_status("claude")).status, "signed_in_eligible")
 
+    def install_default_store_claude(self, reported, **scenario):
+        """A fake Claude with no CLAUDE_CONFIG_DIR configured, so the default store applies."""
+        store = self.root / ".claude"
+        store.mkdir(exist_ok=True)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root)}))
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        binary = self.root / f"claude-{uuid.uuid4().hex}{fake_cli().suffix}"
+        install_sidecar(fake_cli(), binary, {
+            "version": "2.1.352 (Claude Code)",
+            "record_env": ["CLAUDE_CONFIG_DIR"],
+            "account": {
+                "expect_argv": ["--safe-mode", "--restricted", "auth", "status", "--json"],
+                "result": {"loggedIn": False, "authMethod": "none", "configDirectory": str(reported or store)},
+            },
+            "logout": {"expect_argv": ["auth", "logout"]},
+            **scenario,
+        }, "claude.observations.jsonl")
+        return binary
+
+    async def test_claude_default_store_is_not_exported_to_any_child(self):
+        client = Client(executables={"claude": self.install_default_store_claude(None)})
+        result = await client.sign_out("claude")
+        self.assertEqual((result.outcome, result.status), ("succeeded", "signed_out"))
+        rows = launches(self.root, "claude")
+        self.assertIn(["auth", "logout"], [row["argv"] for row in rows])
+        recorded = [row["env"] for row in rows if "env" in row]
+        self.assertGreaterEqual(len(recorded), 3)
+        self.assertEqual([env.get("CLAUDE_CONFIG_DIR") for env in recorded], [None] * len(recorded))
+
+    async def test_claude_default_store_still_refuses_a_different_reported_store(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        client = Client(executables={"claude": self.install_default_store_claude(elsewhere)})
+        self.assertEqual((await client.auth_status("claude")).outcome, "failed")
+        entries = await client.list_providers(operation="auth")
+        self.assertEqual(next(entry for entry in entries if entry.provider == "claude").auth_status, "unknown")
+
     async def test_claude_logout_watchdog_keeps_cross_process_lock(self):
         from agent_subprocess import _core
 

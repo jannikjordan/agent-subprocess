@@ -87,9 +87,10 @@ impl Context {
             return Err(unsupported("CLAUDE_CONFIG_DIR must be valid Unicode.").into());
         }
         env.retain(|(key, _)| !key.eq_ignore_ascii_case(STORE));
-        // Pin the bound path only for an explicit store. Claude Code derives its
-        // macOS keychain entry from CLAUDE_CONFIG_DIR, so exporting the default
-        // directory would hide the user's login and report signed out.
+        // The default store is not exported: on macOS Claude Code keys its keychain
+        // entry by CLAUDE_CONFIG_DIR, so forcing it would hide the user's login and
+        // make sign-in write an entry the plain CLI never reads. The CLI resolves
+        // ~/.claude itself; the reported configDirectory is still checked.
         if explicit {
             env.push((STORE.into(), home.as_os_str().into()));
         }
