@@ -14,7 +14,7 @@ _SOURCES = {
     "claude": ("https://claude.ai/install.sh", "https://code.claude.com/docs/en/setup"),
     "codex": ("https://chatgpt.com/codex/install.sh", "https://developers.openai.com/codex/cli/"),
 }
-_REASONS = ("custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite")
+_REASONS = ("custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed")
 _CODES = (
     "invalid_request", "cancelled", "timeout", "core_error", "installer_unavailable",
     "installer_busy", "installer_download_failed", "installer_execution_failed",

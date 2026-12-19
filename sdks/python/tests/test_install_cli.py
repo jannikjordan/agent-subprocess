@@ -98,3 +98,19 @@ class InstallCliTest(IsolatedAsyncioTestCase):
         self.assertEqual(reply.error.reason, "unqualified_platform")
         self.assertEqual(reply.remedy, "manual_install")
         self.assertEqual(reply.setup_url, "https://developers.openai.com/codex/cli/")
+
+    def test_shared_invalid_installer_results(self):
+        from _repository import REPOSITORY
+        from agent_subprocess._install import InstallOperation
+        from agent_subprocess._wire import WireError
+
+        fixtures = REPOSITORY / "protocol/conformance/install-invalid-frames.json"
+        for result in json.loads(fixtures.read_text(encoding="utf-8")):
+            with self.subTest(result=result):
+                decoder = InstallOperation("codex", 10, False, operation_id=_ID.hex)
+                decoder.accept(json.dumps(_HELLO).encode())
+                frame = {"type": "finished", "install_cli": {
+                    "operation_id": _ID.hex, "provider": "codex", **result,
+                }}
+                with self.assertRaises(WireError):
+                    decoder.accept(json.dumps(frame).encode())

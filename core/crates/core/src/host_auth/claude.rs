@@ -265,6 +265,7 @@ pub(super) async fn execute(
 }
 
 pub(super) async fn inventory(
+    sign_in: bool,
     info: &mut ProviderInfo,
     executable: Option<&[String]>,
     stop: &Stop,
@@ -276,7 +277,17 @@ pub(super) async fn inventory(
     let outcome = async {
         let context = Context::new(Action::Status, stop, deadline).await?;
         let (bound, snapshot) = context
-            .select(executable, Action::Status, stop, deadline, &mut detected)
+            .select(
+                executable,
+                if sign_in {
+                    Action::SignIn
+                } else {
+                    Action::Status
+                },
+                stop,
+                deadline,
+                &mut detected,
+            )
             .await?;
         login = bound.login;
         logout = bound.logout;

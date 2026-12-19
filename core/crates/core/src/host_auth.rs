@@ -431,6 +431,7 @@ pub(crate) fn legacy_failure(error: Failure) -> Failure {
 }
 
 pub(crate) async fn inventory(
+    sign_in: bool,
     info: &mut operation::ProviderInfo,
     executable: Option<&[String]>,
     stop: &Stop,
@@ -438,7 +439,7 @@ pub(crate) async fn inventory(
 ) {
     match info.provider {
         Provider::Codex => codex::inventory(info, executable, stop, deadline).await,
-        Provider::Claude => claude::inventory(info, executable, stop, deadline).await,
+        Provider::Claude => claude::inventory(sign_in, info, executable, stop, deadline).await,
     }
 }
 

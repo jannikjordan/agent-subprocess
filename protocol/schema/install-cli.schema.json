@@ -14,7 +14,7 @@
   },
   "$defs": {
     "reason": {
-      "enum": ["custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite"]
+      "enum": ["custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed"]
     },
     "setup_url": {
       "enum": ["https://code.claude.com/docs/en/setup", "https://developers.openai.com/codex/cli/"]
@@ -73,7 +73,34 @@
         "required": ["destination", "selected"],
         "not": {"anyOf": [{"required": ["error"]}, {"required": ["setup_url"]}, {"required": ["remedy"]}]}
       },
-      "else": {"required": ["error"]}
+      "else": {
+        "required": ["error"],
+        "allOf": [
+          {
+            "if": {"properties": {"error": {"properties": {"code": {"const": "installer_unavailable"}}}}},
+            "then": {
+              "required": ["setup_url", "remedy"],
+              "not": {"anyOf": [{"required": ["destination"]}, {"required": ["selected"]}]},
+              "properties": {"error": {"required": ["reason"]}},
+              "if": {"properties": {"error": {"properties": {"reason": {"const": "custom_executable"}}}}},
+              "then": {"properties": {"remedy": {"const": "update_override"}}},
+              "else": {"properties": {"remedy": {"const": "manual_install"}}}
+            },
+            "else": {
+              "not": {"required": ["setup_url"]},
+              "properties": {"error": {"not": {"required": ["reason"]}}},
+              "if": {"properties": {"error": {"properties": {"code": {"const": "installer_selection_mismatch"}}}}},
+              "then": {
+                "required": ["destination", "remedy"],
+                "properties": {"remedy": {"const": "use_verified_executable"}}
+              },
+              "else": {"not": {"anyOf": [
+                {"required": ["destination"]}, {"required": ["selected"]}, {"required": ["remedy"]}
+              ]}}
+            }
+          }
+        ]
+      }
     }
   }
 }

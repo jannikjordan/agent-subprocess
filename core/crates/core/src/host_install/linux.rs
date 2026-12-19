@@ -5,12 +5,12 @@ use crate::platform::{self, TemporaryDirectory};
 use crate::process::{self, Invocation, RecordMode, Reply, Spec, Stop};
 use crate::providers::Provider;
 use serde_json::{Value, json};
-use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, TryLockError};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use tokio::time::Instant;
+use tokio::time::{Duration, Instant};
 
 const CURL: &str = "/usr/bin/curl";
 const SHA256SUM: &str = "/usr/bin/sha256sum";
@@ -148,7 +148,10 @@ impl Context<'_> {
         line.filter(|_| exit.code == 0).ok_or(fallback)
     }
 
-    async fn fetch(&self, script: &Path, url: &str) -> Result<String, Failure> {
+    async fn fetch(&self, script: &Script, url: &str) -> Result<(String, u64), Failure> {
+        script.check()?;
+        script.file.set_len(0).map_err(|_| transport::failed())?;
+        let limit = transport::MAX_BYTES.to_string();
         let argv = process::command(
             &[
                 CURL,
@@ -165,19 +168,24 @@ impl Context<'_> {
                 "--max-time",
                 "30",
                 "--max-filesize",
-                "262144",
+                &limit,
                 "--write-out",
                 concat!(
                     "%{http_version}|%header{content-length}|%header{transfer-encoding}|",
                     "%{response_code} %{redirect_url} END\n"
                 ),
-                "--output",
             ]
             .map(OsString::from),
-            [script.as_os_str(), OsStr::new("--"), OsStr::new(url)],
+            fixture_curl_args().into_iter().chain([
+                "--output".into(),
+                script.path.as_os_str().into(),
+                "--".into(),
+                url.into(),
+            ]),
         );
         let line = self.capture(&argv, transport::failed()).await?;
-        transport::response(&line).map(str::to_owned)
+        let length = script.check()?;
+        Ok((transport::response(&line)?.to_owned(), length))
     }
 
     async fn execute(&self, recipe: &Recipe, script: &Path) -> Result<(), Failure> {
@@ -289,66 +297,172 @@ fn curl_can_bound_streams(version: &str) -> bool {
     matches!((numbers.next(), numbers.next()), (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (8, 4))
 }
 
-fn home() -> Result<PathBuf, Failure> {
-    let lookup = |path: Option<PathBuf>| {
-        platform::resolve(&path.ok_or_else(destination_failure)?).map_err(|_| destination_failure())
-    };
-    let account = lookup(platform::account_home().map(PathBuf::from))?;
-    if lookup(platform::home_directory())? != account {
-        return Err(destination_failure());
+struct Script {
+    path: PathBuf,
+    file: File,
+}
+
+impl Script {
+    fn new(path: PathBuf) -> Result<Self, Failure> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| transport::failed())?;
+        Ok(Self { path, file })
     }
-    Ok(account)
+
+    fn check(&self) -> Result<u64, Failure> {
+        let open = self.file.metadata().map_err(|_| transport::failed())?;
+        let entry = fs::symlink_metadata(&self.path).map_err(|_| transport::failed())?;
+        if !entry.is_file()
+            || entry.nlink() != 1
+            || (entry.dev(), entry.ino()) != (open.dev(), open.ino())
+        {
+            return Err(transport::failed());
+        }
+        Ok(open.len())
+    }
+}
+
+fn prerequisite(reason: &'static str, message: &'static str) -> Failure {
+    Failure::new("installer_unavailable", message).with_reason(reason)
+}
+
+// Debug fixtures use an isolated account and the real downloader, with every
+// host routed to loopback. Shipped cores have no fixture transport.
+fn fixture() -> Option<(PathBuf, u16)> {
+    #[cfg(debug_assertions)]
+    {
+        let root = crate::hooks::get(crate::hooks::CONFINE)
+            .and_then(|path| platform::resolve(Path::new(&path)).ok())?;
+        let port = crate::hooks::get("AGENT_SUBPROCESS_CORE_TEST_INSTALL_PORT")?
+            .to_str()?
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)?;
+        Some((root, port))
+    }
+    #[cfg(not(debug_assertions))]
+    None
+}
+
+fn fixture_curl_args() -> Vec<OsString> {
+    let Some((root, port)) = fixture() else {
+        return Vec::new();
+    };
+    let mut args = vec!["--connect-to".into(), format!("::127.0.0.1:{port}").into()];
+    let ca = root.join("installer-ca.pem");
+    if ca.is_file() {
+        args.extend([OsString::from("--cacert"), ca.into_os_string()]);
+    }
+    args
+}
+
+fn home() -> Result<PathBuf, Failure> {
+    let refusal = || {
+        prerequisite(
+            "unsafe_home",
+            "The installer needs a trusted current account home.",
+        )
+    };
+    let fixture = fixture();
+    let account = if let Some((root, _)) = &fixture {
+        root.join("home")
+    } else {
+        platform::account_home()
+            .map(PathBuf::from)
+            .ok_or_else(refusal)?
+    };
+    let resolved = platform::resolve(&account).map_err(|_| refusal())?;
+    if platform::home_directory()
+        .and_then(|path| platform::resolve(&path).ok())
+        .as_ref()
+        != Some(&resolved)
+        || fixture.as_ref().is_some_and(|_| account != resolved)
+    {
+        return Err(refusal());
+    }
+    // SAFETY: getuid takes no arguments and has no side effects.
+    let uid = unsafe { libc::getuid() };
+    for (index, path) in resolved.ancestors().enumerate() {
+        let metadata = fs::symlink_metadata(path).map_err(|_| refusal())?;
+        if !metadata.is_dir()
+            || metadata.mode() & 0o022 != 0
+            || !(metadata.uid() == uid || (index != 0 && metadata.uid() == 0))
+        {
+            return Err(refusal());
+        }
+        if fixture.as_ref().is_some_and(|(root, _)| root == path) {
+            break;
+        }
+    }
+    Ok(resolved)
+}
+
+pub(super) async fn prerequisites(stop: &Stop, deadline: Instant) -> Result<PathBuf, Failure> {
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+    let home = process::before_stop(
+        process::bounded_fs(
+            "installer-home",
+            deadline,
+            "The account home lookup did not finish.",
+            home,
+        ),
+        stop,
+        deadline,
+    )
+    .await?
+    .map_err(|error| error.into_failure())?;
+    let ctx = Context {
+        cwd: Path::new("/"),
+        env: environment(&home),
+        stop,
+        deadline,
+    };
+    let refusal = || prerequisite("missing_prerequisite", "The host needs curl 8.4 or newer.");
+    let version = ctx
+        .capture(&[CURL.into(), "-q".into(), "--version".into()], refusal())
+        .await?;
+    if !curl_can_bound_streams(&version) {
+        return Err(refusal());
+    }
+    Ok(home)
 }
 
 pub(super) async fn install(
     provider: Provider,
+    home: &Path,
     result: &mut Value,
     stop: &Stop,
     deadline: Instant,
 ) -> Result<(), Failure> {
     let recipe = super::recipe(provider);
-    let home = home()?;
     // Lock the account directory itself so aliases and separate core processes
     // share one claim, without creating a mutable lock file.
-    let file = File::open(&home).map_err(|_| destination_failure())?;
+    let file = File::open(home).map_err(|_| destination_failure())?;
     let _claim = LockedFile::try_lock(file).map_err(|error| match error {
         TryLockError::WouldBlock => failure("installer_busy"),
         TryLockError::Error(_) => destination_failure(),
     })?;
-    let scratch = TemporaryDirectory::new_unicode().map_err(|_| transport::failed())?;
-    let script = scratch.path().join("install.sh");
+    let scratch =
+        TemporaryDirectory::under_trusted_parent(home).map_err(|_| transport::failed())?;
+    let script = Script::new(scratch.path().join("install.sh"))?;
     let ctx = Context {
         cwd: scratch.path(),
-        env: environment(&home),
+        env: environment(home),
         stop,
         deadline,
     };
-    let destination = Destination::new(&home, provider);
-    destination.check_roots(&home)?;
+    let destination = Destination::new(home, provider);
+    destination.check_roots(home)?;
     let before = destination.fingerprint(&ctx).await?;
 
-    let version = ctx
-        .capture(
-            &[CURL.into(), "-q".into(), "--version".into()],
-            transport::failed(),
-        )
-        .await?;
-    if !curl_can_bound_streams(&version) {
-        result["setup_url"] = json!(recipe.setup);
-        result["remedy"] = json!("manual_install");
-        return Err(
-            Failure::new("installer_unavailable", "The host needs curl 8.4 or newer.")
-                .with_reason("missing_prerequisite"),
-        );
-    }
-    transport::download(&recipe, &script, async |url| ctx.fetch(&script, url).await).await?;
-    if stop.is_set() {
-        return Err(Failure::cancelled());
-    }
-    let execution = ctx.execute(&recipe, &script).await;
-    process::settle_orphans(deadline).await?;
-    execution?;
-    destination.check_roots(&home)?;
+    transport::download(&recipe, async |url| ctx.fetch(&script, url).await).await?;
+    script.check()?;
+    ctx.execute(&recipe, &script.path).await?;
+    destination.check_roots(home)?;
 
     let after = changed(before.as_ref(), destination.fingerprint(&ctx).await?)?;
     let argv = [after
@@ -392,7 +506,7 @@ async fn operation_probe(
         provider,
         executable,
         false,
-        Some("auth"),
+        Some("auth_sign_in_probe"),
         stop,
         deadline,
     )
@@ -410,7 +524,6 @@ async fn operation_probe(
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use tokio::time::Duration;
 
     #[test]
     fn bounded_curl_support_includes_newer_versions() {
@@ -462,6 +575,17 @@ mod tests {
         symlink("/usr/bin/sh", &destination.launcher).unwrap();
         assert!(destination.fingerprint(&ctx).await.is_err());
         drop(handle);
+    }
+
+    #[test]
+    fn downloaded_file_replacement_invalidates_the_open_identity() {
+        let home = TemporaryDirectory::new().unwrap();
+        let path = home.path().join("bootstrap");
+        let script = Script::new(path.clone()).unwrap();
+        assert_eq!(script.check().unwrap(), 0);
+        fs::rename(&path, home.path().join("old")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert!(script.check().is_err());
     }
 
     #[tokio::test]
