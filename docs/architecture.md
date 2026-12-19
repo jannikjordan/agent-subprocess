@@ -1,7 +1,9 @@
 # Multi-language architecture plan
 
-Version 0.9.0 adds host authentication operations and native workspace
-trust maintenance to the Rust core and Python SDK. The
+The Rust core and Python SDK support host authentication and native workspace
+trust maintenance. Version 0.10.0 adds opt-in Linux CLI installation,
+Claude GUI sign-in on Linux and Windows, and detailed authentication
+inventory. The
 [provider guide](providers.md) records limits for configured runs, clean runs
 and interactive sessions. The
 [delivery order](#delivery-order) puts C# before Node.js.
@@ -449,6 +451,8 @@ Each phase is one or more PRs into `dev` with independent review.
    Version 0.9.0 adds separate authentication and trust operations over
    stdio. The core leaves credentials with the CLI and requires the host
    to enforce a maintenance window for trust operations.
+   Version 0.10.0 adds a standalone installer operation, Claude GUI
+   sign-in and negotiation of detailed authentication inventory.
    [Protocol](protocol.md#host-authentication)
 10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a
     session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,

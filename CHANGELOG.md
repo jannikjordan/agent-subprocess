@@ -2,38 +2,29 @@
 
 ## Unreleased
 
+## 0.10.0
+
+Released 2026-12-20.
+
 ### Added
 
-- Auth inventory reports missing, outdated, and unverifiable CLI installations.
-  Auth operations can select a compatible user-local installation past an
-  incompatible PATH entry. [Provider setup](docs/integration.md#sign-in-to-the-provider-cli)
+- Auth inventory negotiates `operation_facts_v1` to distinguish missing, outdated and unverifiable CLI installations. Auth operations can select a compatible user-local installation past an incompatible PATH entry. [Provider setup](docs/integration.md#sign-in-to-the-provider-cli)
+- `Client.install_cli()` runs official installers on qualified Linux systems and reports the verified destination, no change or a discovery mismatch. Fresh install, no-change, upgrade, proxy and cancellation were verified live on Linux. Windows and macOS report the `manual_install` remedy. [CLI installation](docs/integration.md#install-the-provider-cli)
+- Claude GUI sign-in uses the CLI's browser flow on Linux and Windows. Live checks covered success and cancellation on both platforms and confirmed that Windows GUI hosts open no console window. macOS reports `unqualified_platform`. [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
 
-- Add opt-in CLI installation on qualified Linux hosts, with separate
-  installer availability, verified destination, and typed no-change and
-  selection-mismatch results. [CLI installation](docs/integration.md#install-the-provider-cli)
+### Changes for consuming projects
 
-- Add Claude GUI sign-in on qualified Linux and Windows desktops. Claude
-  Code opens the browser, and the SDK verifies the resulting account status.
-  [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
+- Windows apps without a console now start the core without opening one.
+- Restricted Claude runs on Windows accept shared temporary bases with grants to other accounts as long as those grants cannot replace entries or change permissions. Live checks passed from Windows administrator accounts.
+- Claude auth status leaves `CLAUDE_CONFIG_DIR` unset for the default store. Leave the variable unset when using that store.
 
 ### Documentation
 
-- Document [Codex device sign-in from a Python GUI](docs/integration.md#codex-device-sign-in-from-a-gui),
-  including challenge handling, cancellation and recovery.
+- The [Codex GUI sign-in guide](docs/integration.md#codex-device-sign-in-from-a-gui) covers device challenges, cancellation and recovery with an offline example. The live GUI smoke test is pending.
 
 ### Fixed
 
-- Restricted Claude runs on Windows no longer fail to reserve a profile
-  directory when the temporary base grants write access to other accounts
-  (for example on administrator machines with a sandbox group). Such grants
-  are accepted unless they allow replacing entries or changing permissions.
-
-- Release sync publishes `ci-ok (dev)` for the bot PR's exact sync commit
-  after CI passes, so GitHub can evaluate the status for auto-merge.
-- Auth operations no longer export the default `CLAUDE_CONFIG_DIR`, so a signed-in
-  Claude CLI reports `signed_in` for `operation="auth"` as for other operations.
-- On Windows, SDK calls from apps without a console start the core without
-  opening a console window.
+- Release sync publishes `ci-ok (dev)` on the bot PR's exact sync commit after CI passes so GitHub can evaluate it for auto-merge.
 
 ## 0.9.0
 

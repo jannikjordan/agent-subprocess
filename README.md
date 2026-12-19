@@ -21,7 +21,10 @@ requested permissions.
 - Get JSON output validated against your schema, and structured task reports
   from Codex, on the [verified routes](docs/providers.md#feature-support).
 - Continue a saved session in the native CLI and back.
-- Check installation and CLI compatibility before sending a prompt.
+- Check CLI compatibility before sending a prompt and run
+  [official installers on qualified Linux systems](docs/integration.md#install-the-provider-cli).
+- Offer [Claude GUI sign-in](docs/integration.md#claude-code-sign-in)
+  on Linux and Windows.
 - Manage [CLI sign-in and sign-out](docs/session-contract.md#host-authentication)
   and [native workspace trust](docs/integration.md#maintain-native-workspace-trust)
   from the Python SDK.
