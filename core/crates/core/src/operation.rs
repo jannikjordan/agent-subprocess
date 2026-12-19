@@ -1431,6 +1431,7 @@ pub fn finish_inventory(
     entries: Vec<ProviderInfo>,
     stop: &Stop,
     cleanup: Option<Failure>,
+    operation_facts_v1: bool,
 ) -> Vec<Value> {
     let invalid = stop.reason() == Some(StopReason::Invalid);
     entries
@@ -1444,7 +1445,19 @@ pub fn finish_inventory(
                 info.auth_status = "unknown";
                 info.plan = None;
             }
-            info.to_json()
+            let facts = operation_facts_v1.then(|| crate::host_auth::inventory_facts(&info));
+            if let Some(error) = &mut info.error {
+                if error.code == "cli_too_old" {
+                    *error = crate::host_auth::legacy_failure(error.clone());
+                } else if error.code == "auth_flow_failed" {
+                    *error = Failure::new("auth_check_failed", error.message.clone());
+                }
+            }
+            let mut entry = info.to_json();
+            if let Some(facts) = facts {
+                entry["operation_facts_v1"] = facts;
+            }
+            entry
         })
         .collect()
 }

@@ -164,6 +164,46 @@ class OperationDiscoveryTest(unittest.TestCase):
 
 
 class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
+    async def test_auth_operation_facts_negotiation(self):
+        from agent_subprocess import _client
+        from _binaries import fake_core
+        from _scenarios import install_sidecar, read_observations
+
+        auth = dict.fromkeys(("auth_status", "device_sign_in", "sign_out"))
+        auth.update(browser_sign_in="Browser unavailable.", terminal_sign_in="Terminal unavailable.")
+        for mode in ("legacy", "valid", "missing", "malformed", "unsolicited"):
+            with self.subTest(mode=mode):
+                async with self.case_directory() as directory:
+                    binary = directory / fake_core().name
+                    observed = "auth-inventory.observed"
+                    features = ["auth"] if mode in ("legacy", "unsolicited") else ["auth", "operation_facts_v1"]
+                    providers = [info(provider, compatible=True, feature_checks={"auth": auth})
+                                 for provider in ("codex", "claude")]
+                    if mode in ("valid", "malformed", "unsolicited"):
+                        for entry, minimum in zip(providers, ("0.178.0", "2.1.351")):
+                            entry["operation_facts_v1"] = {
+                                "auth": {"reason": [] if mode == "malformed" else None,
+                                         "minimum_version": minimum},
+                            }
+                    install_sidecar(fake_core(), binary, {"stdin": "on_demand", "steps": [
+                        {"emit": {"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": features}},
+                        {"read_stdin": {"lines": 1}},
+                        {"emit": {"type": "finished", "providers": providers}},
+                    ]}, observed)
+                    with patch.object(_client, "CoreTransport",
+                                      side_effect=lambda _, operation, sink: self.scoped_transport(binary, operation, sink)):
+                        codex, claude = await Client().list_providers(operation="auth")
+                    received = b"".join(bytes.fromhex(row["hex"])
+                                        for row in read_observations(directory / observed) if row["event"] == "read")
+                    request = json.loads(received)
+                    self.assertEqual(request.get("operation_facts_v1"),
+                                     True if "operation_facts_v1" in features else None)
+                    if mode in ("legacy", "valid"):
+                        self.assertTrue(codex.feature_status(operation="auth")[0].available)
+                        self.assertEqual(codex._auth_detection, (None, "0.178.0") if mode == "valid" else None)
+                    else:
+                        self.assertEqual((codex.error.code, claude.error.code), ("core_error", "core_error"))
+
     async def test_overlapping_inventories_keep_their_own_hello_after_settlement(self):
         await self.overlapping_inventories()
 

@@ -9,11 +9,14 @@
     "include_usage",
     "deadline_seconds"
   ],
+  "if": {"required": ["operation_facts_v1"], "properties": {"operation_facts_v1": {"const": true}}},
+  "then": {"required": ["operation"], "properties": {"operation": {"const": "auth"}}},
   "properties": {
     "type": {
       "const": "list_providers"
     },
     "operation": {"type": "string", "pattern": "^(run|interactive|auth)$"},
+    "operation_facts_v1": {"type": "boolean"},
     "include_usage": {
       "type": "boolean"
     },

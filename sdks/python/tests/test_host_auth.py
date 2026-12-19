@@ -827,6 +827,137 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                     await asyncio.wait_for(session._transport.closed(), timeout=10)
         self.assertEqual((await competing.sign_out("codex")).outcome, "succeeded")
 
+    async def test_auth_detection_keeps_path_version_and_required_floor(self):
+        for provider, old, minimum in (
+            ("codex", "codex-cli 0.177.9", "0.178.0"),
+            ("claude", "2.1.350 (Claude Code)", "2.1.351"),
+        ):
+            for version, reason in ((None, "cli_missing"), (old, "cli_too_old"),
+                                    (self.sentinel, "auth_check_failed")):
+                with self.subTest(provider=provider, reason=reason):
+                    if version is None:
+                        path = self.root / "missing"
+                    elif provider == "codex":
+                        self.install([], name="candidate", version=version)
+                        path = self.root / ("candidate" + fake_cli().suffix)
+                    else:
+                        path = self.install_claude(version=version)
+                    client = Client(executables={provider: path})
+                    entries = await client.list_providers(operation="auth")
+                    entry = next(entry for entry in entries if entry.provider == provider)
+                    check = next(check for check in entry.feature_status(operation="auth")
+                                 if check.name == "auth_status")
+                    self.assertEqual((check.available, check.code, check.reason, check.minimum_version),
+                                     (False, reason, reason, minimum))
+                    self.assertTrue(check.remedy)
+                    self.assertEqual(entry.executable, path if version is not None else None)
+                    self.assertEqual(entry.version, old if version == old else None)
+                    self.assertNotIn(self.sentinel, repr((entry, check)))
+                    launched = await client.auth_status(provider)
+                    self.assertEqual(launched.error.code,
+                                     "cli_missing" if version is None else "unsupported_setting")
+
+    async def test_auth_discovery_qualifies_path_then_native_candidate(self):
+        bin_dir = self.root / "path"
+        native_dir = self.root / ".local" / "bin"
+        bin_dir.mkdir()
+        native_dir.mkdir(parents=True)
+        suffix = fake_cli().suffix
+        self.enterContext(patch.dict(os.environ, {
+            "PATH": str(bin_dir), "HOME": str(self.root), "USERPROFILE": str(self.root),
+        }))
+        for entry in await Client().list_providers(operation="auth"):
+            self.assertEqual(entry.error.code, "cli_missing")
+        for provider in ("codex", "claude"):
+            old, current = (("codex-cli 0.177.9", "codex-cli 0.178.0") if provider == "codex"
+                            else ("2.1.350 (Claude Code)", "2.1.351 (Claude Code)"))
+            if provider == "claude":
+                config = self.root / "claude-config"
+                config.mkdir()
+                self.enterContext(patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(config)}))
+            path = bin_dir / (provider + suffix)
+            native = native_dir / (provider + suffix)
+            launch = ({"session": {"script": [*HANDSHAKE, *read_account(2, OUT)]}} if provider == "codex"
+                      else {"account": {"report_config_dir": True,
+                                        "result": {"loggedIn": False, "authMethod": "none"}}})
+            install_sidecar(fake_cli(), native, {"version": current, **launch}, f"{provider}-native.observed")
+            broken = ({"help": {"omit": ["--listen"]}},
+                      {"session": {"script": [*HANDSHAKE, {"close_stdout": True}]}},
+                      {"session": {"script": [HANDSHAKE[0], {"close_stdout": True}]}}) if provider == "codex" else (
+                          {"account": {"result": {"loggedIn": True, "authMethod": "none"}}},)
+            install_sidecar(fake_cli(), path, {"version": old}, f"{provider}-path.observed")
+            for scenario in (None, *broken):
+                with self.subTest(provider=provider, scenario=scenario):
+                    if scenario is not None:
+                        write_scenario(path.with_name(path.name + ".scenario.json"),
+                                       {"version": current, **scenario}, f"{provider}-path.observed")
+                    client = Client()
+                    entries = await client.list_providers(operation="auth")
+                    entry = next(entry for entry in entries if entry.provider == provider)
+                    self.assertEqual((entry.executable, entry.version, entry.auth_status),
+                                     (native, current, "signed_out"))
+                    self.assertEqual((await client.auth_status(provider)).outcome, "succeeded")
+                    explicit = Client(executables={provider: path})
+                    entries = await explicit.list_providers(operation="auth")
+                    entry = next(entry for entry in entries if entry.provider == provider)
+                    self.assertEqual(entry.executable, path)
+                    self.assertFalse(entry.compatible)
+                    self.assertEqual((await explicit.auth_status(provider)).outcome, "failed")
+
+    async def test_device_sign_in_falls_back_before_mutation(self):
+        path_dir = self.root / "path"
+        native_dir = self.root / ".local" / "bin"
+        path_dir.mkdir()
+        native_dir.mkdir(parents=True)
+        self.enterContext(patch.dict(os.environ, {
+            "PATH": str(path_dir), "HOME": str(self.root), "USERPROFILE": str(self.root),
+        }))
+        suffix = fake_cli().suffix
+        install_sidecar(fake_cli(), path_dir / ("codex" + suffix), {
+            "version": "codex-cli 0.178.0",
+            "session": {"script": [HANDSHAKE[0], {"close_stdout": True}]},
+        }, "path.observed")
+        install_sidecar(fake_cli(), native_dir / ("codex" + suffix), {
+            "version": "codex-cli 0.178.0",
+            "session": {"script": [
+                *HANDSHAKE, start(), challenge(self.sentinel), completed(LOGIN_ID, True),
+                *read_account(3, ELIGIBLE),
+            ]},
+        }, "native.observed")
+        async with Client().start_sign_in("codex", method="device") as session:
+            events = [event async for event in session.events()]
+            result = await session.wait()
+        self.assertEqual(list(map(type, events)), [AuthStarted, AuthDeviceChallenge, AuthFinished])
+        self.assertEqual(result.status, "signed_in_eligible")
+        sent = read_observations(path_dir / "path.observed")
+        self.assertEqual([row["received"]["method"] for row in sent if "received" in row],
+                         ["initialize"])
+
+    async def test_legacy_inventory_request_keeps_auth_shape(self):
+        self.install([], version="codex-cli 0.177.9")
+        request = {"type": "list_providers", "include_usage": False, "operation": "auth",
+                   "deadline_seconds": 5, "executables": {
+                       "codex": [str(self.root / ("codex" + fake_cli().suffix))],
+                       "claude": [str(self.root / "missing")],
+                   }}
+        core = await asyncio.create_subprocess_exec(
+            str(real_core()), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        )
+        self.assertIn("operation_facts_v1", json.loads(await core.stdout.readline())["features"])
+        # Keep stdin open until the inventory settles so it does not cancel the probes.
+        core.stdin.write(json.dumps(request).encode() + b"\n")
+        await core.stdin.drain()
+        frame = json.loads(await asyncio.wait_for(core.stdout.readline(), 10))
+        core.stdin.close()
+        self.assertEqual(await asyncio.wait_for(core.wait(), 10), 0)
+        codex = frame["providers"][0]
+        self.assertNotIn("operation_facts_v1", codex)
+        self.assertEqual(codex["error"]["code"], "unsupported_setting")
+        checks = codex["feature_checks"]["auth"]
+        self.assertEqual(set(checks), {"auth_status", "device_sign_in", "browser_sign_in",
+                                       "terminal_sign_in", "sign_out"})
+        self.assertTrue(all(value is None or isinstance(value, str) for value in checks.values()))
+
     async def test_missing_incompatible_and_prefixed_candidates(self):
         not_installed = Client(executables={"codex": self.root / "no-provider"})
         self.assertEqual((await not_installed.auth_status("codex")).error.code, "cli_missing")
