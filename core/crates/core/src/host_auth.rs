@@ -294,17 +294,7 @@ struct Detection {
 
 impl Detection {
     fn apply(self, info: &mut operation::ProviderInfo, error: Option<Error>) {
-        info.error = error.map(|error| {
-            let failure = error.into_failure();
-            if self.executable.is_some() && failure.code == "cli_missing" {
-                Failure::new(
-                    "auth_check_failed",
-                    "The detected CLI could not be started.",
-                )
-            } else {
-                failure
-            }
-        });
+        info.error = error.map(Error::into_failure);
         info.executable = self.executable;
         info.version = self.version;
     }
@@ -377,6 +367,16 @@ async fn select<'a, T>(
             qualify(installation, candidate_deadline).await
         }
         .await;
+        // A resolved launcher can still yield NotFound when its interpreter is missing.
+        let result = result.map_err(|error| {
+            if facts.executable.is_some()
+                && matches!(&error, Error::Os(os) if os.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Failure::new("provider_error", "The detected CLI could not be started.")
+                    .into();
+            }
+            error
+        });
         match result {
             Ok(value) => {
                 *detected = facts;
@@ -386,8 +386,7 @@ async fn select<'a, T>(
                 *detected = facts;
                 return Err(error);
             }
-            Err(Error::Os(error))
-                if facts.executable.is_none() && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(Error::Os(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 if first.is_none() {
                     *detected = facts;

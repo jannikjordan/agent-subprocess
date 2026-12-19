@@ -130,13 +130,30 @@ fn parse_cli_version(provider: Provider, line: &str) -> Option<CliVersion> {
     if parts.next().is_some() {
         return None;
     }
-    if let Some(metadata) = suffix.get(1..) {
-        let bytes = metadata.as_bytes();
+    if let Some(metadata) = suffix.get(1..)
+        && metadata.len() > 41
+    {
+        return None;
+    }
+    let (release_suffix, build) = suffix
+        .split_once('+')
+        .map_or((suffix, None), |(release, build)| (release, Some(build)));
+    if let Some(build) = build
+        && !build.split('.').all(|identifier| {
+            !identifier.is_empty()
+                && identifier
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return None;
+    }
+    if let Some(prerelease) = release_suffix.strip_prefix('-') {
+        let bytes = prerelease.as_bytes();
         if !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-            || bytes.len() > 41
             || !bytes[1..]
                 .iter()
-                .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(byte))
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(byte))
         {
             return None;
         }

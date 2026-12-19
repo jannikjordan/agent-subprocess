@@ -37,6 +37,7 @@ _MESSAGES = {
     "cli_missing": "Install the requested official provider CLI.",
     "core_error": "The core could not complete authentication.",
     "invalid_request": "The authentication request is invalid.",
+    "provider_error": "The host could not run the provider CLI.",
     "timeout": "The authentication operation exceeded its deadline.",
     "unsupported_setting": "This authentication route, CLI or credential store is unsupported.",
 }

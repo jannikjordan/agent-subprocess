@@ -168,6 +168,24 @@ class OperationDiscoveryTest(unittest.TestCase):
                                         "reason": "cli_too_old", "minimum_version": "0.178.0",
                                     }}), "codex")
 
+    def test_auth_detection_validates_outdated_build_metadata(self):
+        for suffix, valid in (
+            ("+build.1", True), ("+-build.001", True), ("+", False), ("+.build", False),
+            ("+build.", False), ("+build+extra", False), ("+build..extra", False),
+            ("+build_extra", False), ("+bუild", False),
+        ):
+            with self.subTest(suffix=suffix):
+                raw = info("codex", executable="/test/codex", version=f"codex-cli 0.177.9{suffix}",
+                           error={"code": "unsupported_setting", "message": "Unavailable"},
+                           operation_facts_v1={"auth": {
+                               "reason": "cli_too_old", "minimum_version": "0.178.0",
+                           }})
+                if valid:
+                    self.assertEqual(_provider_info(raw, "codex").error.code, "cli_too_old")
+                else:
+                    with self.assertRaises(WireError):
+                        _provider_info(raw, "codex")
+
     def test_terminal_refusal_does_not_inherit_missing_cli_remedy(self):
         entry = _provider_info(info("claude", error={"code": "cli_missing", "message": "Install CLI."},
                                     feature_checks={"auth": {
