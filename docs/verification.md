@@ -172,14 +172,56 @@ one writer at a time:
 3. A fresh Python client resumed the same ID, recalled the terminal turn's
    value, completed its turn and closed.
 
-This proves Python-to-terminal and terminal-to-Python continuation for that
-configuration. It does not establish untrusted-workspace behavior or
-handoff on Linux or Windows.
+This check establishes both directions on macOS with a pre-trusted workspace.
+
+### Interactive rows on Linux and Windows (2026-12-18)
+
+A driver exercised the public Python SDK with synthetic prompts and fresh
+scratch workspaces. It used the release build of core v0.8.0 and the SDK
+from revision `1db7acc`. Codex used a process-local workspace trust entry.
+
+| Platform | Tested with Claude Code, Haiku | Tested with Codex, `gpt-6-luna` (low) |
+| --- | --- | --- |
+| Linux x64 (Debian 13) | `2.1.352` | `0.179.0` |
+| Windows 11 | `2.1.351` | `0.178.0` |
+
+| Check | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
+| --- | --- | --- | --- | --- |
+| Persistent chat, two turns with recall | Pass | Pass | Pass | Pass |
+| Interactive resume with the same native ID and recall | Pass | Pass | Pass | Pass |
+| Ephemeral chat | Pass | Pass | Pass | Pass |
+| `ask`, approved write succeeds and deny or cancel leaves no file | Pass | Pass on retry | Pass | Pass |
+| `accept_edits`, write with zero host approvals | Pass | Pass | Pass | Pass |
+| `plan`, mode attested and no target file written | Pass | Pass | Pass | Pass |
+| `auto_review`, write with zero host approvals | Pass | Pass | Pass | Pass |
+| `full_access`, write with zero host approvals | Pass | Pass | Pass | Pass |
+| Switch from `ask` to `accept_edits` in a persistent chat | Pass | Pass | Pass | Pass |
+| SDK to native CLI and back with the same native ID | Pass (TUI) | Pass (`exec resume`) | Pass (print-mode resume) | Pass with note (`exec resume`) |
+
+- Both Codex `ask` checks used cancel and both Claude checks used deny.
+  Linux Codex `ask` produced no approval card on the first attempt. The
+  sandbox denied the write. Explicitly requesting escalation produced
+  command approval cards on retry. Accept wrote the file and cancel
+  interrupted the turn without writing it.
+- Claude `plan` requested a plan exit, which the app denied. Claude wrote
+  its plan file and left the workspace target absent. Codex offered a patch
+  approval, which the app declined. Mode switching succeeded in persistent
+  chats after the first attempts returned `unsupported_operation` in
+  ephemeral chats.
+- Linux Claude completed TUI handoff after the driver accepted the trust
+  prompt. Windows Claude used `claude -p --resume`, not the TUI. Codex
+  used `codex exec resume` on both platforms, not the TUI. On Windows,
+  Codex resumed the same native ID and recalled the terminal value. Two
+  attempts failed the driver's strict word-order check because the prompt
+  was ambiguous.
+- This campaign did not test untrusted-workspace behavior, Codex TUI
+  handoff, Windows Claude TUI handoff, or Claude hook and MCP isolation.
+  The interactive sessions loaded the lab accounts' native configurations.
 
 ## Live checks
 
-Live checks confirm behavior that fake CLI cases already cover. They run on
-macOS, outside CI, with the maintainer's signed-in Claude Code and Codex
+Live checks confirm behavior that fake CLI cases already cover. The runners
+below use macOS, outside CI, with the maintainer's signed-in Claude Code and Codex
 installs. Interactive checks can load the user's hooks, MCP servers and
 plugins. The runners below pass additional controls. Live Claude Code
 checks select `--model haiku` explicitly. Live Codex checks use `gpt-6-luna`
@@ -459,6 +501,42 @@ loader.exec_module(live_run)
 - Compare paths in resolved form (on macOS the temp root resolves under
   `/private`).
 
+## Host authentication qualification
+
+S1 verified the installed Codex 0.178.0 App Server schema against the tagged
+source. The schema covers the stable handshake, `account/login/start`
+for both ChatGPT variants, the matching completion notification,
+`account/read` without refresh, `account/login/cancel` with `canceled` and
+`notFound`, and `account/logout` without parameters and with an empty
+result. Tagged source establishes the approved HTTPS issuer and paths and the
+browser callback ports. The browser route stays unavailable because the
+provider can cancel another login on the same host when the port is occupied.
+[App Server reference](https://learn.chatgpt.com/docs/app-server)
+[Tagged account types](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
+[Tagged callback implementation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/server.rs)
+
+Codex 0.179.0 retains the parameterless `account/logout` request and empty
+object result. The handler then emits `account/updated` with a null plan
+and, when signed out, a null auth mode. The normal logout path can return
+success when there is no stored account to remove. The core confirms sign-out
+with `account/read`. Fake App Server tests cover immediate and delayed
+status updates, an already signed-out profile, invalid replies and a stalled
+status read.
+[Tagged request](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/common.rs)
+[Tagged account types](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs)
+[Tagged logout handler](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/account_processor.rs)
+
+On 2026-12-18, Codex device sign-in passed live on Linux and macOS, and
+sign-out passed on macOS. Codex logout failed on the tested Linux profile
+without a Secret Service keyring. The library returned a fixed explanation
+for the provider's recognized failure reason.
+
+Windows device sign-in and sign-out, successful Linux sign-out with a
+working Secret Service keyring, cancellation during a live device sign-in,
+and the effect of logout on other signed-in sessions remain unverified.
+Use a disposable account and an isolated credential backend or OS identity
+for those checks. Use a second session to check the scope of logout.
+
 ## Consuming project checks
 
 - Start with a fixture request through the application's normal entry
@@ -671,10 +749,150 @@ This gives the provider eight times the scheduling allowance while staying below
 the session's five-second close grace. Measuring from a provider close signal
 would not bound a provider that never sends that signal.
 
-Codex still shares one deadline for stdout EOF, zero exit and descendant
+Codex shares one deadline for stdout EOF, zero exit and descendant
 settlement, capped by the session close deadline. Claude uses the same two-second
 exit and settlement allowance after stdout drain, capped by the run deadline.
-The two Codex tests delay successful close and nonzero exit by 600 ms, so restoring
-250 ms fails them. Unreleased-file waits exercise output that never closes,
-including an unfinished frame. Cleanup still confirms the entire tree is gone
-before reporting a result. Loaded Windows verification remains a separate check.
+The Codex fixtures use stdin EOF to order late output and exit. One advances
+the test clock past the former 250 ms bound before releasing late output.
+Unreleased-file waits exercise stdout that stays open, including an unfinished
+frame. The fixtures start the descendant that holds stdout before completing
+the turn.
+Cleanup still confirms the entire tree is gone before reporting a result.
+
+The configured Codex experimental API check waits within the startup deadline
+for the required response. A fake waits for a release marker while virtual time
+passes the former one-second probe window. Stalled interruption tests advance
+to the input cutoff and let the fake observe EOF on the real clock.
+
+The loaded Windows lab run in #199 overlapped process-heavy suites. Tests that
+exercise real deadlines still depend on the OS scheduling all participating
+processes within those bounds. This includes provider startup in the lifecycle
+and inventory deadline cases, native exit and cleanup after a turn, and the
+panic cleanup watchdog. A run can legitimately expire before its fixture
+reaches a marker under starvation. The standard Windows job runs the suites
+without that competing load. Loaded Windows verification remains a separate
+check.
+
+## Workspace trust qualification
+
+The offline qualification for issue #175 used Codex 0.178.0 and Claude
+Code 2.1.351 on macOS, Linux and Windows. The Codex App Server wrote the
+exact quoted key, rejected a stale semantic revision, and preserved the
+whole unrelated user layer through both null-removal cases. A fresh
+helper saw the grant from the target and its child. A later linked
+checkout inherited the main checkout's trust. A comment-only edit did
+not change the native revision, so the transaction also checks raw bytes.
+Claude's offline probe confirmed the relocated `.claude.json` path and
+preserved the isolated default file. Those versions describe the
+evidence. The core checks minimum versions and runtime behavior.
+
+On Linux, Claude Code 2.1.352 honored a project permission rule in a
+linked checkout created after the main checkout was trusted. Grant
+previews now report `may_inherit` for both providers. The disposable
+Codex App Server test passed on macOS with 0.178.0 and 0.179.0 in
+profiles without credentials. It exercises inspect, preview, grant, and
+revoke with an empty config and with user settings for notifications,
+approval policy, and service tier. It checks that revoke removes the
+trust-only table and restores the original config.
+
+Earlier Windows live checks used a separate profile with an owner-only
+DACL after the directory ACL check refused the signed-in profiles. The SDK
+fixture sends `remoteControl/status/changed` on both sides of the
+initialize reply and from a fresh readback helper. The notification is
+accepted in those cases. Its role in the earlier Windows flakes remains
+unconfirmed.
+
+For new activation rows, verify writer admission and namespace exclusion
+at the commit boundary, including during cancellation. Check that the
+user layer has only the intended change, the parent and sibling retain
+their decisions, and future linked checkouts behave as reported. Codex
+also requires a fresh App Server read and a configured-run preflight
+that succeeds after grant and refuses after revoke. Claude requires
+explicit Haiku and a trust-sensitive project permission rule with
+observable deny, allow and deny outcomes. Repeat with each mutation
+omitted as a negative control.
+
+### Live signed-in checks (2026-12-18)
+
+The initial checks used the public Python SDK against revision `3ac90b9`
+with the tested provider and OS pairs enabled in scratch builds. Tests used
+real signed-in profiles, disposable workspaces and a maintenance window
+for each trust operation. The tests left profile permissions unchanged and selected
+Haiku for Claude Code. The CLI versions below record the builds tested.
+
+| OS | Provider and tested CLI | Inspect, grant and revoke | Run and linked checkout evidence |
+| --- | --- | --- | --- |
+| Linux | Codex 0.179.0 | 10 successful inspections and 3 verified grant/revoke cycles | Configured runs refused before grant and after revoke and succeeded after grant. A linked checkout inherited trust and lost it after revocation. |
+| Linux | Claude Code 2.1.352 | 10 successful inspections and 3 verified grant/revoke cycles | Configured runs requested approval without producing the sentinel before grant and after revoke. After grant, the project permission rule allowed the sentinel without an approval card. A linked checkout inherited trust and lost it after revocation. |
+| macOS | Codex 0.179.0 | 10 successful inspections and 3 verified grant/revoke cycles | Configured runs refused before grant and after revoke and succeeded after grant. A linked checkout inherited trust and lost it after revocation. |
+| macOS | Claude Code 2.1.352 | 10 successful inspections and 3 verified grant/revoke cycles | The native CLI reported that it ignored the project permission rule before grant and after revoke. The message cleared after grant, including in the linked checkout, and returned there after revoke. The SDK configured run refused this profile because it used an unverified federation configuration source. |
+| Windows | Codex 0.178.0 | 10 successful inspections and 3 verified grant/revoke cycles with each of the elevated and filtered tokens | On both tokens, configured runs refused before grant and after revoke and succeeded after grant. A linked checkout inherited trust and lost it after revocation. |
+| Windows | Claude Code 2.1.352 | 10 successful inspections with each token in a scratch build that also enabled preview. Apply refused grant and revoke before staging. | Grant/revoke cycles and linked checkout inheritance could not be exercised. |
+
+Parent and sibling trust decisions stayed unchanged. Codex `config.toml`
+was byte-identical to its pre-grant contents after revoke on all three
+operating systems. Claude's trust-managed entries returned to their prior
+state on Linux and macOS. Claude Code itself wrote other `.claude.json`
+data during the runs, so the whole file matched byte for byte only after
+restoring the backup. On Windows, Claude's config files stayed byte-identical
+through inspection, preview and refused apply.
+
+### Evidence from the initial activation checks
+
+| Qualification check | Codex Linux | Codex macOS | Codex Windows | Claude Linux | Claude macOS | Claude Windows |
+| --- | --- | --- | --- | --- | --- | --- |
+| Writer admission and namespace exclusion at commit | Live pre-call writer check, boundary contention fixture-only | Same | Same, both tokens | Same | Same | Live pre-call check, apply refused |
+| Writer and namespace checks during cancellation | Fixture-only | Fixture-only | Fixture-only | Fixture-only | Fixture-only | Apply refused |
+| Intended user-layer change and unchanged parent and sibling decisions | Live | Live | Live | Live | Live | Live unchanged with apply refused |
+| Linked checkout inheritance and loss after revoke | Live | Live | Live | Live | Accepted via native CLI message | Apply refused |
+| Fresh App Server read and configured-run preflight after grant and revoke | Live | Live | Live | Codex only | Codex only | Codex only |
+| Explicit Haiku and project rule deny, allow, deny | Claude only | Claude only | Claude only | Live | Haiku live. Native CLI message accepted for trust state | Haiku and untrusted run live, apply refused |
+| Baselines and separate omission controls | Live pre-grant baseline | Live pre-grant baseline | Grant omitted live | Live pre-grant baseline | Live pre-grant baseline | Live untrusted baseline, apply refused |
+
+The separate revoke-omission control remains open for all six pairs.
+
+The initial activation covered five pairs, using the live results above
+and fake-adapter fixtures for contention and cancellation at commit. Those
+fixtures exercise the boundary in `dispatch_reattests_policy_installation_and_writer_before_writing`,
+`scope_denies_subfolders_registrations_managed_and_last_boundary_drift`,
+`cancellation_separates_readback_from_cleanup` and
+`cleanup_cancellation_keeps_verified_write_and_teardown`.
+[Rust trust fixtures](../core/crates/core/src/trust/tests.rs)
+
+The refusal and preview fixtures check that trust stays at its prior
+state in
+`test_native_codex_whole_layer_preview_grant_revoke_and_inverse` and
+`test_native_claude_lossless_edit_refusals_and_no_change`.
+[Python trust fixtures](../sdks/python/tests/test_workspace_trust.py)
+
+### Follow-up trust checks (2026-12-18)
+
+The Claude configured-run check used the library and observed an approval
+card before grant, no card after grant, and a card again after revoke.
+
+| OS | Revision | Live results |
+| --- | --- | --- |
+| macOS | `2ff76b4` and `0d4f2c2` | Claude passed three configured-run trust cycles on each revision. A linked checkout inherited trust and lost it after revoke. Configured Claude runs with Anthropic profile selectors also passed. |
+| Linux | `0d4f2c2` | Claude passed three configured-run trust cycles. A linked checkout inherited trust and lost it after revoke. Codex passed three trust cycles. |
+| Windows | Local test build of `0d4f2c2` with `(Claude, Win32)` enabled | The library granted and revoked trust with elevated and filtered tokens. Claude Code 2.1.352's native trust check reported trusted after grant and untrusted after revoke in three cycles per token. The native check confirmed that a linked checkout inherited trust and lost it after revoke. |
+
+Windows testing covered an Administrators-owned store. Preview and apply
+refused a read-only store, and all calls left no staging or temporary
+files. Windows Claude workspace trust activation shipped in `b3f3a83`
+(#232). The library's Claude configured-run deny, allow, deny
+sequence on Windows remains unverified.
+
+## Claude host authentication
+
+Local fake-CLI checks cover restricted status, malformed post-logout
+status, logout with null handles, and idempotent logout. The Windows and
+Linux launchers cross-compile from macOS. Their native tests check direct
+handles, terminal restoration, cancellation during launch, and descendant
+cleanup. The macOS and Linux tests use a PTY and a fake descendant that
+calls `setsid()`. macOS also has an independent process-enumeration test
+that runs without a controlling terminal. The Windows tests use an
+isolated console for Ctrl+C delivery. The local macOS sandbox denies
+opening `/dev/tty`, so the positive PTY cases require a separate host.
+Terminal sign-in, account status and sign-out passed live on Linux on
+2026-12-18. Live terminal sign-in and logout on macOS and Windows remain
+unverified.

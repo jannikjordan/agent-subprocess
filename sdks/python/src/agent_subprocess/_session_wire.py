@@ -86,6 +86,17 @@ def encode_open_session(
     session_ref: str, request: SessionRequest, executable: object = None,
 ) -> bytes:
     """Encode the session request, leaving provider settings to the core."""
+    from ._models import RunSettingError
+    from ._run_rules import native_tool_failure, native_tool_selection
+
+    try:
+        tools = native_tool_selection(request.native_tools)
+    except RunSettingError as error:
+        raise WireError(error.code, error.message, error.reason, error.tool, error.remedy) from None
+    if tools:
+        failed = native_tool_failure(request.provider, tools[0], configured=True, resume=False)
+        assert failed is not None
+        raise WireError(*failed)
     if not _ID(session_ref):
         raise _bad_request("The session reference must be 1 to 128 safe characters.")
     if request.permissions != "user_cli":
@@ -220,6 +231,8 @@ _ERROR = Field(_is_optional_object, inner={
     "code": Field(_one_of(*tables.ERROR_CODES, *tables.SESSION_ERROR_CODES)),
     "message": Field(_is_nonempty_str),
     "reason": Field(_one_of(*tables.ERROR_REASONS), required=False),
+    "tool": Field(_is_nonempty_str, required=False),
+    "remedy": Field(_is_nonempty_str, required=False),
 })
 _NATIVE = Field(_is_optional_str)
 _TITLE = {"title": Field(_is_optional_str), "title_source": Field(_one_of(*tables.TITLE_SOURCES))}
@@ -380,6 +393,8 @@ _FINISHED = {
     }),
     "result": _FORBIDDEN,
     "providers": _FORBIDDEN,
+    "auth": _FORBIDDEN,
+    "workspace_trust": _FORBIDDEN,
 }
 def _uint(minimum: int, maximum: int):
     return lambda value: type(value) is int and minimum <= value <= maximum

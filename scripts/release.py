@@ -1,4 +1,4 @@
-"""Prepare and publish the release for an approved main push."""
+"""Prepare and publish a release from the pinned main snapshot."""
 
 import argparse
 import json
@@ -26,35 +26,6 @@ RECOVERY = "See 'Recover a failed release' in docs/versioning.md."
 def git(*args: str) -> str:
     """Run Git against the workflow checkout."""
     return subprocess.check_output(["git", *args], encoding="utf-8").strip()
-
-
-def main_push() -> tuple[str, str]:
-    """Validate the event and checkout before reading release metadata."""
-    if os.environ.get("GITHUB_EVENT_NAME") != "push":
-        raise ValueError("Release automation requires a GitHub push event.")
-    event = json.loads(
-        Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8")
-    )
-    if (
-        not isinstance(event, dict)
-        or event.get("ref") != "refs/heads/main"
-        or os.environ.get("GITHUB_REF") != "refs/heads/main"
-        or any(
-            event.get(flag) is not False for flag in ("created", "deleted", "forced")
-        )
-    ):
-        raise ValueError("Release automation requires an ordinary update to main.")
-
-    before, after = event.get("before"), event.get("after")
-    if any(
-        not isinstance(sha, str) or not COMMIT.fullmatch(sha) or sha == "0" * 40
-        for sha in (before, after)
-    ):
-        raise ValueError("The push must specify two commit SHAs.")
-    if after != os.environ.get("GITHUB_SHA") or after != git("rev-parse", "HEAD"):
-        raise ValueError("The checkout must match the pushed commit.")
-    git("merge-base", "--is-ancestor", before, after)
-    return before, after
 
 
 def revision_version(revision: str) -> str:
@@ -92,17 +63,31 @@ def release_notes(changelog: str, version: str) -> str:
     return entries[0] + "\n"
 
 
-def release_metadata() -> dict[str, str] | None:
-    """Return release metadata only when the pushed version advances."""
-    before, after = main_push()
-    previous = revision_version(before)
-    current = revision_version(after)
-    if current == previous:
-        return None
-    if tuple(map(int, current.split("."))) < tuple(map(int, previous.split("."))):
-        raise ValueError("The package version must advance on main.")
-    notes = release_notes(git("show", f"{after}:CHANGELOG.md"), current)
-    return {"tag": f"v{current}", "commit": after, "notes": notes}
+def version_key(version: str) -> tuple[int, ...]:
+    """Compare stable versions by their numeric components."""
+    return tuple(map(int, version.split(".")))
+
+
+def release_metadata(main_sha: str, repository: str) -> dict[str, str] | None:
+    """Select an unpublished version from the pinned main checkout."""
+    current = package_version(git("show", f"{main_sha}:sdks/python/pyproject.toml"))
+    tags = github(
+        "api",
+        f"repos/{repository}/releases?per_page=100",
+        "--paginate",
+        "--jq",
+        ".[] | select(.draft == false) | .tag_name",
+    ).split("\n")
+    published = [tag[1:] for tag in tags if tag.startswith("v") and VERSION.fullmatch(tag[1:])]
+    if published:
+        highest = max(published, key=version_key)
+        if current == highest:
+            print(f"v{current} is already published.")
+            return None
+        if version_key(current) < version_key(highest):
+            raise ValueError(f"Main version {current} is below published version {highest}.")
+    notes = release_notes(git("show", f"{main_sha}:CHANGELOG.md"), current)
+    return {"tag": f"v{current}", "commit": main_sha, "notes": notes}
 
 
 def rehearsal_metadata() -> dict[str, str]:
@@ -119,13 +104,24 @@ def rehearsal_metadata() -> dict[str, str]:
     return {"tag": f"v{version}", "commit": git("rev-parse", "HEAD"), "notes": notes}
 
 
-def current_metadata(dry_run: bool) -> dict[str, str] | None:
-    """Select release metadata for this run: a main push or a manual dry run."""
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        if not dry_run:
-            raise ValueError("Manual runs are dry runs; a version bump on main publishes.")
+def current_metadata(dry_run: bool, main_sha: str | None) -> dict[str, str] | None:
+    """Validate the release workflow's pinned checkout or rehearse locally."""
+    if dry_run:
         return rehearsal_metadata()
-    return release_metadata()
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    if event == "workflow_dispatch" and (
+        os.environ.get("GITHUB_WORKFLOW") != "Release"
+        or os.environ.get("GITHUB_REF") != "refs/heads/main"
+    ):
+        raise ValueError("Direct Publish release dispatches are dry runs.")
+    if event not in {"push", "pull_request_review", "workflow_dispatch"}:
+        raise ValueError("Publication requires a Release workflow event.")
+    if not main_sha or not COMMIT.fullmatch(main_sha) or main_sha != git("rev-parse", "HEAD"):
+        raise ValueError("The checkout must match the pinned main commit.")
+    repository = os.environ["GITHUB_REPOSITORY"]
+    if not REPOSITORY.fullmatch(repository):
+        raise ValueError("The event repository name is invalid.")
+    return release_metadata(main_sha, repository)
 
 
 def verified_assets(directory: Path, version: str) -> dict[Path, str]:
@@ -155,13 +151,17 @@ def verified_assets(directory: Path, version: str) -> dict[Path, str]:
     return {**verified, sums: sha256(sums)}
 
 
-def prepare(plan: Path, output: Path, *, dry_run: bool = False) -> None:
-    """Write the tag and notes for a version bump, without GitHub credentials."""
-    metadata = current_metadata(dry_run)
+def prepare(
+    plan: Path, output: Path, *, main_sha: str | None = None, dry_run: bool = False
+) -> None:
+    """Write the tag and notes for a version that needs publication."""
+    metadata = current_metadata(dry_run, main_sha)
     if metadata is not None:
         plan.write_text(json.dumps(metadata), encoding="utf-8")
     with output.open("a", encoding="utf-8") as stream:
         stream.write(f"publish={'true' if metadata is not None else 'false'}\n")
+        if metadata is not None:
+            stream.write(f"sha={metadata['commit']}\n")
 
 
 def github(*args: str, stdin: str | None = None) -> str:
@@ -310,15 +310,19 @@ def complete_assets(
         raise ValueError(f"The release is still incomplete: {names}. {RECOVERY}")
 
 
-def publish(plan: Path, assets: Path, *, dry_run: bool = False) -> None:
+def publish(
+    plan: Path, assets: Path, *, main_sha: str | None = None, dry_run: bool = False
+) -> None:
     """Publish the tag, notes and assets through a draft that can be resumed.
 
     The release becomes public only after every remote asset matches the
     verified bundle, and a published asset is never replaced.
     """
-    metadata = current_metadata(dry_run)
-    if metadata is None or metadata != json.loads(plan.read_text(encoding="utf-8")):
-        raise ValueError("The prepared release must match the pushed metadata.")
+    metadata = current_metadata(dry_run, main_sha)
+    if metadata is None:
+        return
+    if metadata != json.loads(plan.read_text(encoding="utf-8")):
+        raise ValueError("The prepared release must match the pinned metadata.")
     tag, commit, notes = metadata["tag"], metadata["commit"], metadata["notes"]
     files = verified_assets(assets, tag.removeprefix("v"))
     if dry_run:
@@ -327,9 +331,6 @@ def publish(plan: Path, assets: Path, *, dry_run: bool = False) -> None:
         return
 
     repository = os.environ["GITHUB_REPOSITORY"]
-    if not REPOSITORY.fullmatch(repository):
-        raise ValueError("The event repository name is invalid.")
-
     target = tag_target(repository, tag)
     if target is not None and target != commit:
         raise ValueError(f"Tag {tag} already points to a different commit.")
@@ -359,7 +360,7 @@ def publish(plan: Path, assets: Path, *, dry_run: bool = False) -> None:
             f"sha={commit}",
         )
     if tag_target(repository, tag) != commit:
-        raise ValueError(f"Tag {tag} does not point to the pushed commit.")
+        raise ValueError(f"Tag {tag} does not point to the pinned commit.")
 
     if release is None:
         fields = {
@@ -395,19 +396,21 @@ def main() -> int:
     prepare_parser = commands.add_parser("prepare", help="select the version and notes")
     prepare_parser.add_argument("--plan", type=Path, required=True)
     prepare_parser.add_argument("--output", type=Path, required=True)
+    prepare_parser.add_argument("--main-sha")
     prepare_parser.add_argument("--dry-run", action="store_true")
     publish_parser = commands.add_parser(
         "publish", help="publish a previously prepared release"
     )
     publish_parser.add_argument("--plan", type=Path, required=True)
     publish_parser.add_argument("--assets", type=Path, required=True)
+    publish_parser.add_argument("--main-sha")
     publish_parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "prepare":
-            prepare(args.plan, args.output, dry_run=args.dry_run)
+            prepare(args.plan, args.output, main_sha=args.main_sha, dry_run=args.dry_run)
         else:
-            publish(args.plan, args.assets, dry_run=args.dry_run)
+            publish(args.plan, args.assets, main_sha=args.main_sha, dry_run=args.dry_run)
     except (OSError, KeyError, TypeError, ValueError) as error:
         print(f"Release failed. {error}", file=sys.stderr)
         return 1

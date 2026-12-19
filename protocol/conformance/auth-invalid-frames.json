@@ -1,0 +1,8 @@
+[
+  {"type":"finished","auth":{"auth_id":"id","provider":"codex","action":"sign_in","outcome":"succeeded","status":"signed_out","plan":null,"error":null,"cancellation":null}},
+  {"type":"finished","auth":{"auth_id":"id","provider":"codex","action":"sign_in","outcome":"succeeded","status":"signed_in_eligible","plan":"plus","error":{"code":"auth_flow_failed","message":"Unexpected"},"cancellation":null}},
+  {"type":"finished","auth":{"auth_id":"id","provider":"codex","action":"status","outcome":"failed","status":"unknown","plan":null,"error":{"code":"timeout","message":"Unexpected"},"cancellation":null}},
+  {"type":"finished","auth":{"auth_id":"id","provider":"codex","action":"status","outcome":"failed","status":"unknown","plan":null,"error":{"code":"auth_flow_failed","message":"Unexpected"},"cancellation":"accepted"}},
+  {"type":"auth_event","auth_id":"id","provider":"codex","action":"sign_in","sequence":2,"kind":"started","data":{}},
+  {"type":"auth_event","auth_id":"id","provider":"codex","action":"status","sequence":2,"kind":"device_challenge","data":{"url":"https://auth.openai.com/codex/device","code":"ABCD-1234"}}
+]

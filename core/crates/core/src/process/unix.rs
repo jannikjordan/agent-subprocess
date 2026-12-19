@@ -40,7 +40,7 @@
 //! leader, confirms nothing. The core checks once that it can see its own
 //! group before it starts any provider.
 
-use super::{Child, ChildInput, ChildOutput, Spec, poll_until};
+use super::{Child, ChildInput, ChildOutput, Spec, StdioMode, poll_until};
 use crate::failure::Failure;
 use crate::hooks;
 use std::ffi::{CString, OsStr};
@@ -68,6 +68,7 @@ static HELD: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 /// (Linux), so descendants that left their group are still observed.
 #[cfg(target_os = "linux")]
 static ADOPTS_ORPHANS: AtomicBool = AtomicBool::new(false);
+static CALLER_GROUP: OnceLock<libc::pid_t> = OnceLock::new();
 
 fn held() -> std::sync::MutexGuard<'static, Vec<i32>> {
     HELD.lock()
@@ -103,6 +104,7 @@ fn reserve() -> Option<usize> {
 pub fn lead_own_group() {
     // SAFETY: setpgid on the calling process has no memory effects.
     unsafe {
+        let _ = CALLER_GROUP.set(libc::getpgid(libc::getppid()));
         libc::setpgid(0, 0);
     }
     #[cfg(target_os = "linux")]
@@ -158,6 +160,11 @@ fn is_own_thread_listed() -> bool {
     std::path::Path::new(&format!("/proc/self/task/{thread}/children")).exists()
 }
 
+#[cfg(all(target_os = "linux", not(test)))]
+pub(super) fn orphan_adoption_available() -> bool {
+    ADOPTS_ORPHANS.load(Ordering::SeqCst)
+}
+
 /// One pass over the descendants the core adopted as child subreaper.
 /// True once the core has no child left at all.
 ///
@@ -179,7 +186,8 @@ pub fn orphans_gone() -> bool {
         // A reaper thread still owns a leader.
         return false;
     }
-    loop {
+    // Bound a pass even if new zombies arrive while it reaps.
+    for _ in 0..64 {
         // SAFETY: a zeroed siginfo_t is a valid output buffer.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: reaps any exited child of the core; no tree holds one.
@@ -195,18 +203,88 @@ pub fn orphans_gone() -> bool {
     }
     if let Ok(children) = own_children() {
         for pid in children {
-            // SAFETY: the orphan is our unreaped child, so neither its PID
-            // nor the group it leads can be reused while it is signalled.
+            // Confirm these are still direct children without reaping. The
+            // held registry excludes other reapers until signalling is done.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: pid is from our child list and info is writable.
+            if unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            } != 0
+            {
+                continue;
+            }
+            // SAFETY: the confirmed child's PID and its group, if it leads
+            // one, are pinned by our reaping guard.
             unsafe {
-                let group = libc::getpgid(pid);
-                if group == pid && group != libc::getpgrp() {
-                    libc::killpg(group, libc::SIGKILL);
+                if libc::getpgid(pid) == pid {
+                    libc::killpg(pid, libc::SIGKILL);
                 }
-                libc::kill(pid, libc::SIGKILL);
+                if signal_adopted_pidfd(pid).is_err() {
+                    libc::kill(pid, libc::SIGKILL);
+                }
             }
         }
     }
     false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static PIDFD_DENIAL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "linux")]
+fn signal_adopted_pidfd(pid: i32) -> io::Result<()> {
+    #[cfg(test)]
+    if PIDFD_DENIAL.with(|denial| denial.get() == 1) {
+        PIDFD_DENIAL.with(|denial| denial.set(0));
+        return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+    }
+    #[cfg(test)]
+    let descriptor = if PIDFD_DENIAL.with(|denial| denial.get() == 2) {
+        // Exercise the send failure even on kernels without pidfd_open.
+        OwnedFd::from(std::fs::File::open("/dev/null")?)
+    } else {
+        open_pidfd(pid)?
+    };
+    #[cfg(not(test))]
+    let descriptor = open_pidfd(pid)?;
+    #[cfg(test)]
+    if PIDFD_DENIAL.with(|denial| denial.get() == 2) {
+        PIDFD_DENIAL.with(|denial| denial.set(0));
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    // SAFETY: the descriptor is live and a null siginfo means a plain signal.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            descriptor.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(last_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: i32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a numeric PID and flags.
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if descriptor < 0 {
+        return Err(last_error());
+    }
+    // SAFETY: a successful pidfd_open returns a newly owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor as i32) })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -239,6 +317,11 @@ pub fn install_panic_cleanup() {
 }
 
 pub struct Tree {
+    #[cfg(target_os = "macos")]
+    descendants: Option<darwin_descendants::Descendants>,
+    #[cfg(target_os = "macos")]
+    pipe_observation_failed: Option<bool>,
+    terminal: Option<controlling_terminal::Console>,
     /// The leader's PID, which is also the group ID.
     pid: i32,
     /// The registry slot: reserved until the group is registered.
@@ -767,7 +850,152 @@ fn own_proc_namespace(_own: i32) -> bool {
     true
 }
 
-pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
+/// Attach to the caller's controlling terminal independently of the SDK pipes.
+mod controlling_terminal {
+    use std::fs::File;
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    pub(super) struct Console {
+        file: File,
+        foreground: libc::pid_t,
+        settings: libc::termios,
+        child: Option<libc::pid_t>,
+    }
+
+    impl Console {
+        pub(super) fn open(foreground: libc::pid_t) -> io::Result<Self> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC)
+                .open("/dev/tty")?;
+            let fd = file.as_raw_fd();
+            // SAFETY: this reads the foreground group without changing the terminal.
+            if foreground <= 0 || unsafe { libc::tcgetpgrp(fd) } != foreground {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let mut settings = std::mem::MaybeUninit::uninit();
+            // SAFETY: tcgetattr initializes the output on success.
+            let settings = unsafe {
+                if libc::tcgetattr(fd, settings.as_mut_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                settings.assume_init()
+            };
+            Ok(Self {
+                file,
+                foreground,
+                settings,
+                child: None,
+            })
+        }
+
+        pub(super) fn fd(&self) -> libc::c_int {
+            self.file.as_raw_fd()
+        }
+
+        pub(super) fn foreground(&mut self, child: libc::pid_t) -> io::Result<()> {
+            let fd = self.fd();
+            if with_sigttou_blocked(|| {
+                // SAFETY: the owner keeps the terminal open for both syscalls.
+                unsafe { libc::tcgetpgrp(fd) == self.foreground && libc::tcsetpgrp(fd, child) == 0 }
+            }) {
+                self.child = Some(child);
+                Ok(())
+            } else {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        }
+    }
+
+    impl Console {
+        pub(super) fn restore(&mut self) -> io::Result<()> {
+            let Some(child) = self.child.take() else {
+                return Ok(());
+            };
+            let fd = self.fd();
+            let mut outcome = Err(io::ErrorKind::Unsupported.into());
+            with_sigttou_blocked(|| {
+                // SAFETY: the owned descriptor refers to the original terminal.
+                let current = unsafe { libc::tcgetpgrp(fd) };
+                if current != child && current != self.foreground {
+                    return false;
+                }
+                // Restore both parts even when one fails.
+                let modes = retry(|| unsafe { libc::tcsetattr(fd, libc::TCSANOW, &self.settings) });
+                let group = retry(|| unsafe { libc::tcsetpgrp(fd, self.foreground) });
+                outcome = modes.and(group);
+                true
+            });
+            outcome
+        }
+    }
+
+    fn retry(mut call: impl FnMut() -> libc::c_int) -> io::Result<()> {
+        loop {
+            if call() == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    fn with_sigttou_blocked(operation: impl FnOnce() -> bool) -> bool {
+        // SAFETY: sigemptyset and pthread_sigmask initialize their outputs.
+        unsafe {
+            let mut mask = std::mem::zeroed();
+            let mut old = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGTTOU);
+            if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old) != 0 {
+                return false;
+            }
+            let result = operation();
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            result
+        }
+    }
+}
+
+fn auth_console() -> io::Result<controlling_terminal::Console> {
+    #[cfg(target_os = "linux")]
+    if !ADOPTS_ORPHANS.load(Ordering::SeqCst) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    controlling_terminal::Console::open(CALLER_GROUP.get().copied().unwrap_or(-1))
+}
+
+pub fn auth_terminal_available() -> bool {
+    auth_console().is_ok()
+}
+
+pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
+    let terminal = if mode == StdioMode::Terminal {
+        Some(auth_console().map_err(|_| {
+            Failure::new(
+                "unsupported_setting",
+                "A foreground terminal with supported containment is unavailable.",
+            )
+        })?)
+    } else {
+        None
+    };
+    let null = if mode == StdioMode::Null {
+        Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")?,
+        )
+    } else {
+        None
+    };
     if !processes_visible() {
         return Err(Failure::new(
             "provider_error",
@@ -787,14 +1015,34 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
     // Everything that can fail is set up before the fork, so a started CLI
     // is only ever handed to the confirmed cleanup.
     let exits = signal(SignalKind::child()).ok();
-    let (stdin_read, stdin_write) = pipe()?;
-    let (stdout_read, stdout_write) = pipe()?;
-    let (stderr_read, stderr_write) = pipe()?;
+    let terminal_fd = terminal
+        .as_ref()
+        .map(controlling_terminal::Console::fd)
+        .or_else(|| null.as_ref().map(AsRawFd::as_raw_fd));
+    let (stdin, stdout, stderr, child_pipes, stdio) = if let Some(fd) = terminal_fd {
+        (None, None, None, None, [fd; 3])
+    } else {
+        let (stdin_read, stdin_write) = pipe()?;
+        let (stdout_read, stdout_write) = pipe()?;
+        let (stderr_read, stderr_write) = pipe()?;
+        let stdin = tokio::net::unix::pipe::Sender::from_owned_fd(stdin_write)?;
+        let stdout = Receiver::from_owned_fd(stdout_read)?;
+        let stderr = Receiver::from_owned_fd(stderr_read)?;
+        let stdio = [
+            stdin_read.as_raw_fd(),
+            stdout_write.as_raw_fd(),
+            stderr_write.as_raw_fd(),
+        ];
+        (
+            Some(Box::new(stdin) as ChildInput),
+            Some(Box::new(stdout) as ChildOutput),
+            Some(Box::new(stderr) as ChildOutput),
+            Some((stdin_read, stdout_write, stderr_write)),
+            stdio,
+        )
+    };
     let (status_read, status_write) = pipe()?;
     let (gate_read, gate_write) = pipe()?;
-    let stdin = tokio::net::unix::pipe::Sender::from_owned_fd(stdin_write)?;
-    let stdout = Receiver::from_owned_fd(stdout_read)?;
-    let stderr = Receiver::from_owned_fd(stderr_read)?;
     let status = Receiver::from_owned_fd(status_read)?;
     let close_range = close_range_marks();
     let descriptors = match open_descriptors() {
@@ -823,11 +1071,7 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
             .chain(Some(std::ptr::null()))
             .collect(),
         cwd: nul_free(spec.cwd.as_os_str())?,
-        stdio: [
-            stdin_read.as_raw_fd(),
-            stdout_write.as_raw_fd(),
-            stderr_write.as_raw_fd(),
-        ],
+        stdio,
         status: status_write.as_raw_fd(),
         gate: gate_read.as_raw_fd(),
         gate_writer: gate_write.as_raw_fd(),
@@ -850,20 +1094,20 @@ pub fn spawn(spec: &Spec) -> crate::failure::Result<Child> {
     }
     held.push(pid);
     drop(held);
-    drop((
-        stdin_read,
-        stdout_write,
-        stderr_write,
-        status_write,
-        gate_read,
-    ));
+    drop((child_pipes, status_write, gate_read));
     // The tree owns the reserved slot from here on.
     std::mem::forget(reservation);
     Ok(Child {
-        stdin: Some(Box::new(stdin) as ChildInput),
-        stdout: Some(Box::new(stdout) as ChildOutput),
-        stderr: Some(Box::new(stderr) as ChildOutput),
+        stdin,
+        stdout,
+        stderr,
         tree: Tree {
+            #[cfg(target_os = "macos")]
+            descendants: matches!(mode, StdioMode::Terminal | StdioMode::ObservedPipes)
+                .then(darwin_descendants::Descendants::default),
+            #[cfg(target_os = "macos")]
+            pipe_observation_failed: (mode == StdioMode::ObservedPipes).then_some(false),
+            terminal,
             pid,
             slot: Some(slot),
             status: Some(status),
@@ -1044,6 +1288,216 @@ fn members(pgid: i32) -> io::Result<Vec<(i32, bool)>> {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod darwin_descendants {
+    use super::{io, last_error};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    struct Birth(u64, u64);
+
+    fn info(pid: i32) -> io::Result<Option<(Birth, i32, i32)>> {
+        let mut data = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: proc_pidinfo writes at most size bytes to the supplied buffer.
+        let filled = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                data.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if filled == size {
+            // SAFETY: libproc returned one complete proc_bsdinfo record.
+            let data = unsafe { data.assume_init() };
+            return Ok(Some((
+                Birth(data.pbi_start_tvsec, data.pbi_start_tvusec),
+                data.pbi_ppid as i32,
+                data.pbi_pgid as i32,
+            )));
+        }
+        let error = last_error();
+        if filled == 0 && error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(None)
+        } else {
+            Err(error)
+        }
+    }
+
+    fn children(pid: i32) -> io::Result<Vec<i32>> {
+        let mut pids = vec![0i32; 32];
+        loop {
+            let capacity = i32::try_from(pids.len() * size_of::<i32>())
+                .map_err(|_| io::Error::other("too many descendants"))?;
+            // SAFETY: the PID buffer covers capacity bytes. Reset this thread's
+            // errno because libproc also returns zero for an empty list.
+            let filled = unsafe {
+                *libc::__error() = 0;
+                libc::proc_listchildpids(pid, pids.as_mut_ptr().cast(), capacity)
+            };
+            if filled <= 0 {
+                let error = last_error();
+                return match error.raw_os_error() {
+                    Some(0 | libc::ESRCH) if filled == 0 => Ok(Vec::new()),
+                    _ => Err(error),
+                };
+            }
+            // Unlike proc_listpids, proc_listchildpids returns a PID count.
+            if filled as usize >= pids.len() {
+                pids.resize(pids.len() * 2, 0);
+                continue;
+            }
+            pids.truncate(filled as usize);
+            return Ok(pids);
+        }
+    }
+
+    fn require_group(required: Option<i32>, actual: i32) -> io::Result<()> {
+        if required.is_some_and(|group| group != actual) {
+            return Err(io::Error::other(
+                "a provider descendant left its process group",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Retain the birth identity after a known child changes group or is reparented.
+    #[derive(Default)]
+    pub(super) struct Descendants(BTreeMap<i32, Birth>);
+
+    impl Descendants {
+        #[cfg(test)]
+        pub(super) fn observe(&mut self, leader: Option<i32>) -> io::Result<()> {
+            self.observe_until(leader, None, None)
+        }
+
+        pub(super) fn observe_until(
+            &mut self,
+            leader: Option<i32>,
+            deadline: Option<tokio::time::Instant>,
+            required_group: Option<i32>,
+        ) -> io::Result<()> {
+            let mut work: Vec<_> = leader.into_iter().map(|pid| (pid, None)).collect();
+            work.extend(self.0.iter().map(|(&pid, &birth)| (pid, Some(birth))));
+            let mut walked = BTreeSet::new();
+            while let Some((parent, expected)) = work.pop() {
+                if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if let Some(birth) = expected {
+                    match info(parent)? {
+                        Some((current, _, group)) if current == birth => {
+                            require_group(required_group, group)?;
+                        }
+                        _ => {
+                            if self.0.get(&parent) == Some(&birth) {
+                                self.0.remove(&parent);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if !walked.insert(parent) {
+                    continue;
+                }
+                for pid in children(parent)? {
+                    if pid <= 1 || Some(pid) == leader {
+                        continue;
+                    }
+                    if let Some((birth, ppid, group)) = info(pid)?
+                        && ppid == parent
+                        && (expected.is_none()
+                            || info(parent)?.map(|(birth, _, _)| birth) == expected)
+                    {
+                        require_group(required_group, group)?;
+                        self.0.insert(pid, birth);
+                        work.push((pid, Some(birth)));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn observes_and_settles_a_live_darwin_descendant() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command};
+        use std::time::{Duration, Instant};
+
+        struct Leader(Child);
+        impl Drop for Leader {
+            fn drop(&mut self) {
+                if self.0.try_wait().is_ok_and(|status| status.is_none()) {
+                    let _ = super::signal_group(self.0.id() as i32, libc::SIGKILL);
+                    let _ = self.0.wait();
+                }
+            }
+        }
+
+        let mut leader = Leader(
+            Command::new("/bin/sh")
+                .args(["-c", "/bin/sleep 0.4 & wait"])
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let pid = leader.0.id() as i32;
+        let mut descendants = Descendants::default();
+        let limit = Instant::now() + Duration::from_secs(3);
+        loop {
+            descendants.observe(Some(pid)).unwrap();
+            if !descendants.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < limit,
+                "the running helper was not observed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let limit = Instant::now() + Duration::from_secs(3);
+        loop {
+            descendants.observe(Some(pid)).unwrap();
+            if descendants.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < limit,
+                "the observed helper survived cleanup"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = leader.0.wait().unwrap();
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_reused_descendant_pid_is_removed_without_signalling_the_stand_in() {
+        use std::process::Command;
+
+        let mut stand_in = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = stand_in.id() as i32;
+        let (birth, _, _) = info(pid).unwrap().unwrap();
+        let previous_birth = Birth(birth.0, birth.1 ^ 1);
+        let mut descendants = Descendants(BTreeMap::from([(pid, previous_birth)]));
+        let observed = descendants.observe(None);
+        let alive = stand_in.try_wait().is_ok_and(|status| status.is_none());
+        let _ = stand_in.kill();
+        let _ = stand_in.wait();
+        observed.unwrap();
+        assert!(descendants.is_empty());
+        assert!(alive);
+    }
+}
+
 impl Tree {
     /// Observe the leader's exit without reaping it.
     fn exited(&mut self) -> Option<i32> {
@@ -1076,9 +1530,30 @@ impl Tree {
         self.code
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn observe_descendants(&mut self) -> io::Result<()> {
+        let group = self.pipe_observation_failed.map(|_| self.pid);
+        let result = self.descendants.as_mut().map_or(Ok(()), |descendants| {
+            descendants.observe_until(Some(self.pid), None, group)
+        });
+        if let Some(failed) = &mut self.pipe_observation_failed {
+            *failed |= result.is_err();
+        }
+        result
+    }
+
     /// Wait for the leader's exit code without reaping it. Cancel safe.
     pub async fn wait(&mut self) -> i32 {
         loop {
+            #[cfg(target_os = "macos")]
+            let interval = if self.descendants.is_some() {
+                let _ = self.observe_descendants();
+                super::POLL
+            } else {
+                Duration::from_millis(100)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let interval = Duration::from_millis(100);
             if let Some(code) = self.exited() {
                 return code;
             }
@@ -1086,8 +1561,7 @@ impl Tree {
                 // SIGCHLD only wakes the check early; the timeout covers a
                 // missed or coalesced signal.
                 Some(exits) => {
-                    let woken =
-                        tokio::time::timeout(Duration::from_millis(100), exits.recv()).await;
+                    let woken = tokio::time::timeout(interval, exits.recv()).await;
                     if matches!(woken, Ok(None)) {
                         self.exits = None;
                     }
@@ -1100,12 +1574,20 @@ impl Tree {
     /// True when the leader exited and a scan shows no other member that
     /// counts. Conclusive only right after a SIGKILL to the group.
     fn empty(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.pipe_observation_failed.is_some() {
+            let _ = self.observe_descendants();
+        }
         if hooks::cleanup_fault(self.label) || self.exited().is_none() {
             return false;
         }
         if !self.gated {
             // The child never ran the CLI, so it has no other member.
             return true;
+        }
+        #[cfg(target_os = "macos")]
+        if self.pipe_observation_failed.is_none() {
+            let _ = self.observe_descendants();
         }
         members(self.pid).is_ok_and(|found| only_leader_left(&found, self.pid))
     }
@@ -1119,6 +1601,8 @@ impl Tree {
             return self.kill_ungated();
         }
         let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+        #[cfg(target_os = "macos")]
+        let _ = self.observe_descendants();
         signal_group(self.pid, signal).is_ok()
     }
 
@@ -1165,6 +1649,9 @@ impl Tree {
             }
             if PANICKING.load(Ordering::SeqCst) {
                 return Err(io::Error::other("the core is stopping").into());
+            }
+            if let Some(terminal) = self.terminal.as_mut() {
+                terminal.foreground(self.pid)?;
             }
             self.gated = true;
             let Some(gate) = self.gate.take() else {
@@ -1218,6 +1705,40 @@ impl Tree {
         }
     }
 
+    /// Confirm escaped descendants exited without signalling a reusable PID.
+    #[cfg(target_os = "macos")]
+    pub async fn wait_for_observed_descendants(&mut self, deadline: tokio::time::Instant) -> bool {
+        if self.pipe_observation_failed == Some(true) {
+            return false;
+        }
+        let Some(descendants) = self.descendants.as_mut() else {
+            return true;
+        };
+        loop {
+            // The group leader has been reaped. Only follow identities already observed.
+            let group = self.pipe_observation_failed.map(|_| self.pid);
+            let observed = descendants.observe_until(None, Some(deadline), group);
+            if observed.is_ok() && descendants.is_empty() {
+                return true;
+            }
+            if group.is_some() && observed.is_err() {
+                return false;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            tokio::time::sleep_until((now + super::POLL).min(deadline)).await;
+        }
+    }
+
+    /// Restore the caller's terminal after the tree and adopted descendants exit.
+    pub fn restore_terminal(&mut self) -> io::Result<()> {
+        self.terminal
+            .take()
+            .map_or(Ok(()), |mut console| console.restore())
+    }
+
     /// Release a confirmed group: leave the registry, then reap the leader.
     ///
     /// Without a confirmed cleanup, for a tree dropped early, the group is
@@ -1252,6 +1773,7 @@ impl Tree {
 
 impl Drop for Tree {
     fn drop(&mut self) {
+        let _ = self.restore_terminal();
         self.release();
     }
 }
@@ -1261,6 +1783,87 @@ mod tests {
     use super::{Spec, Stat, argument_limit};
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[test]
+    fn denied_pidfd_calls_still_reap_adopted_children_and_release_the_lock() {
+        use crate::claims::{Store, auth_mutation};
+        use crate::providers::Provider;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        const WORKER: &str = "AGENT_SUBPROCESS_TEST_PIDFD_DENIAL_WORKER";
+        let marker = std::env::var_os(WORKER);
+        if marker.is_none() {
+            // The orphan drain is process-wide. Isolate it from other tests.
+            let directory = crate::platform::TemporaryDirectory::new().unwrap();
+            let done = directory.path().join("pidfd-denial-verified");
+            let mut worker = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "process::unix::tests::denied_pidfd_calls_still_reap_adopted_children_and_release_the_lock"])
+                .env(WORKER, &done)
+                .env(crate::hooks::CONFINE, directory.path())
+                .env_remove(crate::hooks::CLAIM_ACCOUNT_HOME)
+                .spawn().unwrap();
+            let cutoff = Instant::now() + Duration::from_secs(8);
+            loop {
+                if let Some(status) = worker.try_wait().unwrap() {
+                    assert!(status.success());
+                    assert!(done.is_file(), "the isolated test did not execute");
+                    return;
+                }
+                if Instant::now() >= cutoff {
+                    let _ = worker.kill();
+                    panic!("pidfd denial worker exceeded its deadline");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        super::lead_own_group();
+        assert!(super::ADOPTS_ORPHANS.load(std::sync::atomic::Ordering::SeqCst));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = crate::platform::TemporaryDirectory::new().unwrap();
+            let store = Store::new(Provider::Claude, Some(directory.path().to_owned()));
+            store.bind(false, false).unwrap();
+            let (_handle, stop) = crate::process::stop_channel();
+            let lock = || {
+                auth_mutation(
+                    &store,
+                    &stop,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                )
+            };
+            for stage in [1, 2] {
+                let locks = lock().await.unwrap();
+                let shell = Command::new("/bin/sh")
+                    .args(["-c", "/bin/sleep 5 </dev/null >/dev/null 2>&1 & echo $!"])
+                    .output()
+                    .unwrap();
+                assert!(shell.status.success());
+                let pid: i32 = std::str::from_utf8(&shell.stdout)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                assert!(super::own_children().unwrap().contains(&pid));
+                // No group signal can make the individual fallback test pass.
+                assert_ne!(unsafe { libc::getpgid(pid) }, pid);
+                assert_eq!(lock().await.unwrap_err().into_failure().code, "auth_busy");
+                super::PIDFD_DENIAL.with(|denial| denial.set(stage));
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+                crate::process::settle_orphans(deadline).await.unwrap();
+                assert!(tokio::time::Instant::now() < deadline);
+                assert_eq!(super::PIDFD_DENIAL.with(|denial| denial.get()), 0);
+                assert!(!super::own_children().unwrap().contains(&pid));
+                drop(locks);
+                assert!(lock().await.is_ok());
+            }
+        });
+        std::fs::write(marker.unwrap(), b"").unwrap();
+    }
 
     #[test]
     fn posix_guard_counts_native_argv_environment_and_pointers_at_arg_max() {
@@ -1397,7 +2000,7 @@ mod tests {
             env: Vec::new(),
             label: "run",
         };
-        let Err(error) = super::spawn(&spec) else {
+        let Err(error) = super::spawn(&spec, super::StdioMode::Pipes) else {
             panic!("spawn started a process from an empty argv");
         };
         error

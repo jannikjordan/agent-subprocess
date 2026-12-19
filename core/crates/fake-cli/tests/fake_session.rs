@@ -1098,7 +1098,18 @@ fn a_killed_fake_shows_where_it_stopped_and_never_completes() {
         vec![json!({ "wait_for_file": "never", "timeout_ms": 30000 })],
         json!({}),
     );
-    thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    while !conversation
+        .observations()
+        .iter()
+        .any(|entry| entry["step"] == 2)
+    {
+        assert!(
+            started.elapsed() < LIMIT,
+            "fake never entered the held step"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     conversation.child.kill().unwrap();
     let (_, observations) = conversation.settle(false);
     let steps: Vec<&Value> = observations

@@ -1,6 +1,6 @@
 [package]
 name = "agent-subprocess-core"
-version = "0.8.0"
+version = "0.9.0"
 description = "Runs the official Codex and Claude Code CLIs for the Agent Subprocess SDKs over a JSON-lines protocol"
 edition.workspace = true
 rust-version.workspace = true
@@ -19,10 +19,10 @@ path = "src/main.rs"
 schema-fixtures = []
 
 [dependencies]
-serde.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "io-util"] }
-toml = { workspace = true, features = ["std", "parse"] }
+toml = { workspace = true, features = ["std", "parse", "serde", "display"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -32,6 +32,7 @@ tokio = { workspace = true, features = ["net", "signal"] }
 tokio = { workspace = true, features = ["net"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
@@ -40,7 +41,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_SystemServices",
+    "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",

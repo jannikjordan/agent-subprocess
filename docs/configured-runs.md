@@ -7,6 +7,13 @@ macOS, Linux and Windows. Route eligibility is checked separately from wire
 feature negotiation. Check the returned provider's
 `feature_status(operation="run", permissions="user_cli")` before offering it.
 
+A completed Codex or Claude turn can return `status="succeeded"` with
+`text=""`, for example when it performs a tool action without a final reply.
+Claude uses the native terminal text when supplied. For streams that omit
+it, only a final assistant message supplies fallback text. Unfinished or
+malformed answers and contradictory completion records fail the run.
+Read the `finished` result for the final text when streaming.
+
 The enabled cells cover ordinary ephemeral configured runs, native answer deltas
 and `auto_deny`; Claude also enables bounded `auto_approve`:
 
@@ -23,6 +30,27 @@ cause external effects. Native account spending settings, including paid overage
 remain the account owner's choice. API-key authentication and other inference
 providers are refused. Provider rate limits remain classified failures; native
 retries are bounded by cancellation and the run deadline.
+
+Claude Code resolves the user's Anthropic profile for configured runs.
+The core leaves selector files unopened and passes the allowlisted profile
+name and config directory overrides through to Claude. The selected account
+must still pass the subscription and first-party checks. Restricted Claude
+runs use a private, empty directory for automatic profile discovery. The
+`workspace_read` tools can still read selectors inside the allowed workspace.
+[Claude Code authentication](https://code.claude.com/docs/en/authentication#anthropic-profiles-and-federation-credentials)
+
+The following observations were made on 2026-12-18 with Codex 0.178.0 and
+Claude Code 2.1.351.
+
+- Codex user configuration can act outside the shell sandbox through
+  execpolicy rules, MCP servers such as a JavaScript REPL, and app
+  connectors. `-c mcp_servers={}` merges with the user's MCP configuration,
+  leaving their servers enabled.
+- In a standalone Claude CLI invocation, user allow rules widened the tool
+  list passed via `--allowedTools` under `dontAsk`. SDK configured runs and
+  interactive `ask` launch Claude in host `manual` mode. Both routes use
+  `user_cli` and inherit user allow rules. Review those rules before relying
+  on a host approval policy.
 
 Ordinary snapshots and explicit native answer deltas have independent
 qualification. Set `answer_deltas=True` only when the configured delta cell for
@@ -180,9 +208,8 @@ Automatic policies retain their separate scope checks.
 The mapping was checked against the installed 0.178.0 generated App Server schema
 and [native approval definitions](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/protocol/src/approvals.rs).
 
-An untrusted Codex workspace returns `unsupported_setting` with the workspace
-trust remedy in its message. Run errors carry code and message; session-only
-`reason` details are omitted at the configured-run boundary.
+An untrusted Codex workspace returns `unsupported_setting` with reason
+`workspace_untrusted` and a message explaining how to review workspace trust.
 
 `RunResult.actual_model` reports the observed model. This API has no separate
 account, route or service-tier result fields. Account and route checks are
@@ -303,3 +330,10 @@ Native permission rules, hooks, plugins and tool servers can act without a host
 approval card. Ephemeral main-session history does not suppress memory, cache or
 extension side effects. Service-tier preferences can use account credits; this
 profile adds no spending cap. These changes do not qualify any new OS cell.
+
+## Native tool selectors
+
+Omit `native_tools` on configured runs and interactive `user_cli` sessions.
+A nonempty selection fails before launch with `unsupported_setting` and the
+`configured` reason. The native CLI manages its tools through the user's
+configuration on these routes.

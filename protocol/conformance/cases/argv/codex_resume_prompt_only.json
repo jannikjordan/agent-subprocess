@@ -88,6 +88,8 @@
             "--config",
             "features.hooks=false",
             "--config",
+            "features.image_generation=false",
+            "--config",
             "features.memories=false",
             "--config",
             "features.multi_agent=false",

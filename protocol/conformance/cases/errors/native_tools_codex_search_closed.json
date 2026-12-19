@@ -1,0 +1,46 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "operation": "run",
+  "requires": [
+    "native_tools"
+  ],
+  "description": "Restricted Codex web search is refused before probing or launching the CLI.",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Synthetic task input."
+    },
+    "native_tools": [
+      "web_search"
+    ]
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.179.0",
+      "run": {
+        "steps": [
+          {
+            "touch": "inference-started"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "failed",
+      "text": null,
+      "error": {
+        "code": "unsupported_setting",
+        "tool": "web_search",
+        "reason": "unverified",
+        "message_contains": "verify that the local exec tool is absent"
+      }
+    },
+    "observed": {
+      "codex": {
+        "invocations": []
+      }
+    }
+  }
+}

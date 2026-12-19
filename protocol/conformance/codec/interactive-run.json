@@ -34,7 +34,7 @@
       "expect": {"accept": false, "code": "core_error"}
     },
     {
-      "name": "run error with a reason",
+      "name": "workspace_untrusted without configured-run opt-in",
       "direction": "inbound",
       "input": "{\"type\":\"finished\",\"result\":{\"run_id\":\"r1\",\"provider\":\"codex\",\"status\":\"failed\",\"text\":null,\"error\":{\"code\":\"unsupported_setting\",\"reason\":\"workspace_untrusted\",\"message\":\"x\"}}}",
       "expect": {"accept": false, "code": "core_error"}

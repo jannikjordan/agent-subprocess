@@ -1,0 +1,76 @@
+name: Retarget release checks
+
+on:
+  pull_request:
+    branches: [main, dev]
+    types: [edited]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: Route PR base change
+    if: github.event.changes.base
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Dispatch release checks for the live target
+        run: |
+          set -euo pipefail
+          live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          jq -e '.state == "open" and (.base.ref == "dev" or .base.ref == "main")' \
+            <<< "$live" > /dev/null || exit 0
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" '.head.repo.full_name == $repo' \
+            <<< "$live" > /dev/null; then
+            echo "For a fork, dispatch Release checks from a same-repo ref at the PR head." >&2
+            exit 1
+          fi
+          ref=$(jq -er '.head.ref' <<< "$live")
+          base=$(jq -er '.base.ref' <<< "$live")
+          sha=$(jq -er '.head.sha' <<< "$live")
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" --jq .tree.sha)
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          blob=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$tree?recursive=1" | jq -er '
+            if .truncated != false or (.tree | type) != "array" then
+              error("Cannot inspect the head workflow without a complete tree")
+            else
+              [.tree[] | select(.path == ".github/workflows/release-checks.yml" and .type == "blob") | .sha]
+              | first // ""
+            end
+          ')
+          inputs=none
+          if [[ -n "$blob" ]]; then
+            inputs=$(gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GITHUB_REPOSITORY/git/blobs/$blob" | ruby -rpsych -e '
+                workflow = Psych.safe_load(STDIN.read, aliases: true)
+                # Psych also reads the unquoted YAML 1.1 key on as true.
+                events = workflow.is_a?(Hash) && (workflow["on"] || workflow[true])
+                dispatch = events.is_a?(Hash) && events["workflow_dispatch"]
+                inputs = dispatch.is_a?(Hash) && dispatch["inputs"]
+                if inputs.is_a?(Hash) && inputs.key?("pr")
+                  puts(inputs.key?("base") ? "pr-base" : "pr")
+                else
+                  puts "none"
+                end
+              ')
+          fi
+          live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          jq -e --arg sha "$sha" --arg base "$base" --arg ref "$ref" --arg repo "$GITHUB_REPOSITORY" '
+            .state == "open" and .head.sha == $sha and .base.ref == $base and
+            .head.ref == $ref and .head.repo.full_name == $repo
+          ' <<< "$live" > /dev/null || exit 0
+          if [[ "$inputs" == none ]]; then
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
+              --body "This branch's Release checks workflow cannot be dispatched for this PR. Please push a commit to the branch so GitHub runs checks for the new base."
+            exit 0
+          fi
+          args=(-f "pr=$PR")
+          if [[ "$inputs" == pr-base ]]; then args+=(-f "base=$base"); fi
+          gh workflow run release-checks.yml --repo "$GITHUB_REPOSITORY" --ref "$ref" "${args[@]}"

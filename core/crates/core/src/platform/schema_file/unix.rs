@@ -143,6 +143,10 @@ pub(super) fn open_child(parent: &File, name: &OsStr, kind: Kind) -> io::Result<
     open_at(parent, &name, flags)
 }
 
+pub(super) fn open_read_file(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_child(parent, name, Kind::File)
+}
+
 pub(super) fn create(
     _namespace: &Namespace,
     parent: &File,
@@ -196,4 +200,112 @@ pub(super) fn remove(parent: &File, name: &OsStr, expected: &Node, kind: Kind) -
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+pub(super) fn open_cleanup_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    let name = CString::new(name.as_bytes())?;
+    open_at(parent, &name, libc::O_RDONLY | libc::O_DIRECTORY)
+}
+
+pub(super) fn remove_tree(parent: &File, name: &OsStr, root: &Node) -> io::Result<()> {
+    remove_contents(&root.handle, root.id.0, 0)?;
+    remove(parent, name, root, Kind::Directory)
+}
+
+struct DirectoryStream(*mut libc::DIR);
+
+impl DirectoryStream {
+    fn open(directory: &File) -> io::Result<Self> {
+        use std::os::fd::IntoRawFd;
+
+        let stream_file = open_at(directory, c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
+        // SAFETY: fdopendir takes ownership of the live fd only on success.
+        let stream = unsafe { libc::fdopendir(stream_file.as_raw_fd()) };
+        if stream.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let _ = stream_file.into_raw_fd();
+        Ok(Self(stream))
+    }
+
+    fn next(&mut self) -> io::Result<Option<&CStr>> {
+        #[cfg(target_os = "linux")]
+        use libc::__errno_location as errno;
+        #[cfg(target_os = "macos")]
+        use libc::__error as errno;
+
+        // SAFETY: errno is thread-local and the stream is exclusively borrowed.
+        unsafe {
+            *errno() = 0;
+            let entry = libc::readdir(self.0);
+            if entry.is_null() {
+                return if *errno() == 0 {
+                    Ok(None)
+                } else {
+                    Err(io::Error::last_os_error())
+                };
+            }
+            // The borrowed entry is valid until the next read or stream close.
+            Ok(Some(CStr::from_ptr((*entry).d_name.as_ptr())))
+        }
+    }
+}
+
+impl Drop for DirectoryStream {
+    fn drop(&mut self) {
+        // SAFETY: this stream is owned by self.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+fn remove_contents(directory: &File, device: u64, depth: usize) -> io::Result<()> {
+    if depth >= 128 {
+        return Err(refused());
+    }
+    let mut stream = DirectoryStream::open(directory)?;
+    while let Some(name) = stream.next()? {
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the live directory fd, terminated name and output buffer are valid.
+        if unsafe {
+            libc::fstatat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                metadata.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful fstatat initialized the buffer.
+        let metadata = unsafe { metadata.assume_init() };
+        if metadata.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            let child = Node::bind(
+                open_at(directory, name, libc::O_RDONLY | libc::O_DIRECTORY)?,
+                Kind::Directory,
+            )?;
+            #[cfg(target_os = "macos")]
+            let entry_device = metadata.st_dev as u64;
+            #[cfg(target_os = "linux")]
+            let entry_device = metadata.st_dev;
+            if child.id != (entry_device, metadata.st_ino) || child.id.0 != device {
+                return Err(refused());
+            }
+            remove_contents(&child.handle, device, depth + 1)?;
+            remove(
+                directory,
+                OsStr::from_bytes(name.to_bytes()),
+                &child,
+                Kind::Directory,
+            )?;
+        // SAFETY: the live directory fd and terminated name are valid. A leaf
+        // symlink is unlinked as an entry, and unlinkat without flags refuses directories.
+        } else if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }

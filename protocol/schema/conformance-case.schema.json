@@ -709,6 +709,8 @@
           ]
         },
         "answer_deltas": {"$ref": "run.schema.json#/properties/answer_deltas"},
+        "native_tools": {"type": "array", "items": {"type": "string"}},
+        "artifact_dir": {"$ref": "run.schema.json#/properties/artifact_dir"},
         "reports": {
           "description": "Opt-in reports: the report types the run may send.",
           "type": "object",
@@ -817,6 +819,9 @@
             "code": {
               "$ref": "common.schema.json#/$defs/run_error_code"
             },
+            "tool": {"type": "string"},
+            "reason": {"type": "string"},
+            "remedy": {"type": "string"},
             "message": {"type": "string"},
             "message_contains": {
               "type": "string"
@@ -1224,6 +1229,7 @@
     },
     "feature": {
       "enum": [
+        "auth",
         "run_user_cli",
         "session",
         "interactive",
@@ -1233,7 +1239,9 @@
         "output_schema",
         "reports",
         "answer_deltas",
+        "workspace_trust",
         "approval_policy",
+        "native_tools",
         "x_test_interactive",
         "x_test_interactive_control"
       ],

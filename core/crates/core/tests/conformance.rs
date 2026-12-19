@@ -84,12 +84,14 @@ const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// Opt-in request fields, which the harness sends as given.
-const OPT_IN_FIELDS: [&str; 5] = [
+const OPT_IN_FIELDS: [&str; 7] = [
     "output_schema",
     "session",
     "resume_session_id",
     "reports",
     "answer_deltas",
+    "native_tools",
+    "artifact_dir",
 ];
 /// Values a core sends only for a request that carried the opt-in field
 /// named here (docs/protocol.md, Versioning): event kinds, result fields,
@@ -426,13 +428,21 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
             .flatten()
             .map(|entry| &entry["error"]),
     );
-    // Session codes and reasons live only in session errors, whatever the
-    // request opted into.
     for error in &errors {
-        ensure!(
-            error.get("reason").is_none(),
-            "a run or inventory error with a reason: {error}"
-        );
+        if ["reason", "tool", "remedy"]
+            .iter()
+            .any(|key| error.get(key).is_some())
+        {
+            ensure!(
+                ["native_tools", "artifact_dir"]
+                    .iter()
+                    .any(|key| opted.contains(key))
+                    && ["reason", "tool", "remedy"]
+                        .iter()
+                        .all(|key| error[*key].is_string()),
+                "unsolicited or incomplete native tool error: {error}"
+            );
+        }
         let code = error["code"].as_str().unwrap_or_default();
         ensure!(
             !session_only_codes().iter().any(|only| only == code),
@@ -2465,11 +2475,10 @@ fn check_error(actual: &Value, expected: &Value, context: &str) -> Outcome {
         &expected["code"],
         &format!("{context} error code ({actual})"),
     )?;
-    if let Some(message) = expected["message"].as_str() {
-        ensure!(
-            actual["message"] == message,
-            "wrong error message: {actual}"
-        );
+    for key in ["message", "reason", "tool", "remedy"] {
+        if let Some(value) = expected.get(key) {
+            ensure_eq(&actual[key], value, &format!("{context} error {key}"))?;
+        }
     }
     if let Some(fragment) = expected["message_contains"].as_str() {
         ensure!(
@@ -2712,6 +2721,44 @@ fn expected_features_of(key: &str) -> Vec<String> {
 /// The test seam features only debug builds list (`debug_only`).
 fn debug_only_features() -> Vec<String> {
     expected_features_of("debug_only")
+}
+
+#[test]
+fn hello_leaves_abandoned_profile_directories_alone() {
+    if release_core().is_some() {
+        return;
+    }
+    let root = TempDir::new("profile-hello");
+    #[cfg(unix)]
+    let pool = {
+        // SAFETY: getuid takes no arguments and returns the account ID.
+        let uid = unsafe { libc::getuid() };
+        root.path
+            .join(format!("agent-subprocess-claude-profiles-{uid}"))
+    };
+    #[cfg(windows)]
+    let pool = root.path.join("agent-subprocess-claude-profiles");
+    platform::create_private_directory(&pool).unwrap();
+    let abandoned = pool.join("0");
+    platform::create_private_directory(&abandoned).unwrap();
+    let sentinel = abandoned.join("sentinel");
+    fs::write(&sentinel, b"preserve").unwrap();
+    let mut lock = fs::OpenOptions::new();
+    lock.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock.mode(0o600);
+    }
+    lock.open(pool.join("0.lock")).unwrap();
+    let core = Core::start(Launch {
+        env: confined_env(&root.path, None, &[]),
+        native_env: vec![("TMPDIR".into(), root.path.as_os_str().into())],
+        gate: None,
+        inherit: None,
+    });
+    core.hello();
+    assert_eq!(fs::read(sentinel).unwrap(), b"preserve");
 }
 
 /// The features the core under test lists in `hello.features`, read once.

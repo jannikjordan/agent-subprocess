@@ -446,15 +446,19 @@ async fn configured_refuses_missing_consent_and_feature_combinations() {
 }
 
 #[tokio::test]
-async fn configured_requires_completion_and_usable_text() {
-    for turn in [
-        vec![json!({"exit":true})],
-        vec![json!({"finish":"completed"})],
-        vec![json!({"finish":"failed"})],
+async fn configured_requires_successful_completion_even_without_text() {
+    for (terminal, status) in [
+        (json!({"exit":true}), "failed"),
+        (json!({"finish":"completed"}), "succeeded"),
+        (json!({"finish":"failed"}), "failed"),
     ] {
-        let case = Case::new(turn);
+        let case = Case::new(vec![terminal]);
         let (result, _) = case.run(case.request(), case.fixture()).await;
-        assert_eq!(result["result"]["status"], "failed", "{result}");
+        assert_eq!(result["result"]["status"], status, "{result}");
+        assert_eq!(
+            result["result"]["text"].as_str(),
+            (status == "succeeded").then_some("")
+        );
     }
 }
 
@@ -695,28 +699,61 @@ async fn configured_blocked_input_early_eof_and_descendants_settle() {
 
 #[tokio::test]
 async fn configured_and_clean_serve_routes_keep_separate_environments_in_both_orders_and_overlap() {
-    for (reverse, overlap) in [(false, false), (true, false), (false, true)] {
+    for (reverse, overlap, override_root) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, true),
+    ] {
         let case = Case::new(success());
         let setup = case.home.join(".claude");
         fs::create_dir_all(&setup).unwrap();
         fs::write(setup.join("settings.json"), "{}").unwrap();
+        let profiles = if cfg!(windows) {
+            case.home.join("roaming/Anthropic")
+        } else if reverse {
+            case.home.join("xdg/anthropic")
+        } else {
+            case.home.join(".config/anthropic")
+        };
+        fs::create_dir_all(profiles.join("configs")).unwrap();
+        for file in ["active_config", "configs/default.json"] {
+            fs::write(profiles.join(file), b"\xffSYNTHETIC_SELECTOR").unwrap();
+        }
         fs::write(case.root.path().join("native.json"), json!({
-            "observe":"native-observed.jsonl", "record_env":["CLAUDE_CONFIG_DIR"],
+            "observe":"native-observed.jsonl",
+            "record_env":["HOME", "XDG_CONFIG_HOME", "APPDATA", "CLAUDE_CONFIG_DIR", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE", "ANTHROPIC_API_KEY"],
             "account":{"result":{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}},
-            "run":{"steps":[{"read_stdin":{"expect":"Synthetic\n\"escaped\""}},
+            "run":{"steps":[{"expect_anthropic_profiles":true},{"read_stdin":{"expect":"Synthetic\n\"escaped\""}},
                 {"emit":{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}},
                 {"emit":{"type":"result","subtype":"success","is_error":false,"result":"Answer"}}]}
         }).to_string()).unwrap();
         let case_ref = &case;
         let setup_ref = &setup;
+        let profiles_ref = &profiles;
         let run = |configured: bool| async move {
             let case = case_ref;
             let setup = setup_ref;
             let mut request = case.request();
             let mut fixture = case.fixture();
-            fixture
-                .environment
-                .insert("CLAUDE_CONFIG_DIR".into(), setup.clone().into_os_string());
+            let mut source = fixture.environment.clone();
+            source.insert("CLAUDE_CONFIG_DIR".into(), setup.clone().into_os_string());
+            if cfg!(windows) {
+                source.insert("APPDATA".into(), case.home.join("roaming").into_os_string());
+            } else if reverse {
+                source.insert(
+                    "XDG_CONFIG_HOME".into(),
+                    case.home.join("xdg").into_os_string(),
+                );
+            }
+            if override_root {
+                source.insert(
+                    "ANTHROPIC_CONFIG_DIR".into(),
+                    profiles_ref.as_os_str().into(),
+                );
+                source.insert("ANTHROPIC_PROFILE".into(), "default".into());
+            }
+            source.insert("ANTHROPIC_API_KEY".into(), "synthetic-api-key".into());
+            fixture.environment = configured_run_environment(&source, Provider::Claude).unwrap();
             if !configured {
                 request.permissions = "prompt_only".into();
             }
@@ -741,6 +778,47 @@ async fn configured_and_clean_serve_routes_keep_separate_environments_in_both_or
             })
             .collect();
         assert_eq!(runs.len(), 2);
+        assert!(!observations.contains("SYNTHETIC_SELECTOR"));
+        for frame in &runs {
+            assert!(frame["env"]["ANTHROPIC_API_KEY"].is_null());
+            if frame["env"]["CLAUDE_CONFIG_DIR"].is_null() {
+                let root = Path::new(frame["env"]["ANTHROPIC_CONFIG_DIR"].as_str().unwrap());
+                assert_ne!(root, profiles);
+                assert!(root.is_absolute());
+                assert!(
+                    !root.parent().unwrap().exists(),
+                    "restricted profile directory leaked"
+                );
+                assert!(frame["env"]["ANTHROPIC_PROFILE"].is_null());
+                assert!(
+                    frame["argv"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a == "--restricted")
+                );
+            } else if override_root {
+                assert_eq!(
+                    Path::new(frame["env"]["ANTHROPIC_CONFIG_DIR"].as_str().unwrap()),
+                    profiles
+                );
+                assert_eq!(frame["env"]["ANTHROPIC_PROFILE"], "default");
+            } else {
+                assert!(frame["env"]["ANTHROPIC_CONFIG_DIR"].is_null());
+                assert!(frame["env"]["ANTHROPIC_PROFILE"].is_null());
+                let (key, suffix) = if cfg!(windows) {
+                    ("APPDATA", "Anthropic")
+                } else if reverse {
+                    ("XDG_CONFIG_HOME", "anthropic")
+                } else {
+                    ("HOME", ".config/anthropic")
+                };
+                assert_eq!(
+                    Path::new(frame["env"][key].as_str().unwrap()).join(suffix),
+                    profiles
+                );
+            }
+        }
         if overlap {
             assert_eq!(
                 runs.iter()
@@ -753,6 +831,55 @@ async fn configured_and_clean_serve_routes_keep_separate_environments_in_both_or
         for (frame, configured) in runs.iter().zip([reverse, !reverse]) {
             assert_eq!(!frame["env"]["CLAUDE_CONFIG_DIR"].is_null(), configured);
         }
+    }
+}
+
+#[tokio::test]
+async fn restricted_claude_removes_profile_directory_after_failure_and_cancellation() {
+    for cancel in [false, true] {
+        let case = Case::new(success());
+        let next = if cancel {
+            json!({"wait_for_file":"never-released"})
+        } else {
+            json!({"exit":1})
+        };
+        fs::write(case.root.path().join("native.json"), json!({
+            "observe":"native-observed.jsonl",
+            "record_env":["ANTHROPIC_CONFIG_DIR"],
+            "account":{"result":{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}},
+            "run":{"steps":[{"expect_anthropic_profiles":true}, {"touch":"profile-checked"}, next]}
+        }).to_string()).unwrap();
+        let mut request = case.request();
+        request.permissions = "prompt_only".into();
+        let marker = case.root.path().join("profile-checked");
+        let (result, _) = case
+            .run_controlled(request, case.fixture(), vec![], |_, stop, _| async move {
+                if cancel {
+                    while !marker.is_file() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    stop.request(StopReason::Cancel);
+                }
+            })
+            .await;
+        assert_eq!(
+            result["result"]["status"],
+            if cancel { "cancelled" } else { "failed" }
+        );
+        assert!(case.root.path().join("profile-checked").is_file());
+        let observations =
+            fs::read_to_string(case.root.path().join("native-observed.jsonl")).unwrap();
+        let run = observations
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|frame| {
+                frame["argv"]
+                    .as_array()
+                    .is_some_and(|argv| argv.iter().any(|arg| arg == "--print"))
+            })
+            .unwrap();
+        let profile = Path::new(run["env"]["ANTHROPIC_CONFIG_DIR"].as_str().unwrap());
+        assert!(!profile.parent().unwrap().exists());
     }
 }
 
@@ -1017,6 +1144,100 @@ mod claude_configured {
         update(&mut value);
         fs::write(path, value.to_string()).unwrap();
     }
+
+    #[tokio::test]
+    async fn configured_claude_completes_a_tool_only_turn_with_empty_text() {
+        for result_text in [None, Some("")] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                let mut terminal = steps.pop().unwrap();
+                if let Some(text) = result_text {
+                    terminal["send"]["result"] = json!(text);
+                }
+                steps.extend([
+                    json!({"send":{"type":"assistant","session_id":ID,"message":{
+                        "model":"claude-managed-model","content":[
+                            {"type":"tool_use","id":"read","name":"Read","input":{"file_path":"sample.txt"}}
+                        ]}}}),
+                    json!({"send":{"type":"user","session_id":ID,"message":{"content":[
+                        {"type":"tool_result","tool_use_id":"read","content":"Synthetic"}
+                    ]}}}),
+                    terminal,
+                ]);
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+            assert_eq!(result["result"]["text"], "", "{result}");
+            assert!(
+                records(&case)
+                    .iter()
+                    .any(|record| record["completed"] == true)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_claude_validates_and_reconciles_terminal_answers() {
+        for (result, truncated, expected) in [
+            (json!(17), false, None),
+            (json!({"text":"malformed"}), false, None),
+            (json!(""), true, None),
+            (json!("partial"), true, None),
+            (json!("Terminal answer"), false, Some("Terminal answer")),
+        ] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                steps[5]["send"]["result"] = result;
+                if truncated {
+                    steps[4]["send"]["message"]["stop_reason"] = json!("max_tokens");
+                    steps.extend([
+                        json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}),
+                        json!({"expect_eof":true}),
+                    ]);
+                } else if expected.is_some() {
+                    steps.remove(4);
+                }
+            });
+            let (result, _) = case.run(request, fixture).await;
+            if let Some(text) = expected {
+                assert_eq!(result["result"]["status"], "succeeded", "{result}");
+                assert_eq!(result["result"]["text"], text);
+            } else {
+                assert_eq!(
+                    result["result"]["error"]["code"], "protocol_error",
+                    "{result}"
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn configured_claude_keeps_complete_answers_above_the_display_limit() {
+        for (size, terminal_text) in [
+            (256 * 1024 + 4, true),
+            (256 * 1024 + 4, false),
+            (crate::operation::MAX_ANSWER_BYTES - 64 * 1024, false),
+        ] {
+            let text = format!("{}tail", "x".repeat(size - 4));
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |v| {
+                let steps = v["session"]["script"].as_array_mut().unwrap();
+                steps[4]["send"]["message"]["content"][0]["text"] = json!(text);
+                if terminal_text {
+                    steps[5]["send"]["result"] = json!(text);
+                }
+            });
+            let (result, _) = case.run(request, fixture).await;
+            assert_eq!(
+                result["result"]["status"], "succeeded",
+                "{}",
+                result["result"]["error"]
+            );
+            assert!(result["result"]["text"] == text, "answer was clipped");
+        }
+    }
+
     #[tokio::test]
     async fn uc_alias_and_realistic_init_metadata_follow_the_configured_path() {
         for (requested, reported, managed, success) in [
@@ -1676,13 +1897,16 @@ mod claude_configured {
             let (result, _) = case.run(request, fixture).await;
             assert_eq!(
                 result["result"]["status"],
-                if matches!(kind, "credits" | "delayed_zero") {
+                if matches!(kind, "credits" | "delayed_zero" | "empty") {
                     "succeeded"
                 } else {
                     "failed"
                 },
                 "{kind}: {result}"
             );
+            if kind == "empty" {
+                assert_eq!(result["result"]["text"], "");
+            }
             if kind == "nonzero" {
                 assert_eq!(
                     result["result"]["error"]["message"],
@@ -2204,7 +2428,7 @@ fn delta_case(provider: Provider) -> (Case, RunFrame, Fixture) {
                             stream(json!({"type":"message_start","message":{"id":"a1","model":"claude-managed-model"}})),
                             stream(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})),
                             stream(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Answer"}})),
-                            json!({"wait_for_file":"delta-release","timeout_ms":15000}),
+                            json!({"wait_for_file":"delta-release","timeout_ms":FIXTURE_BUDGET.as_millis()}),
                             json!({"touch":"delta-completed"}),
                         ]);
                 steps.insert(10, stream(json!({"type":"message_stop"})));
@@ -2232,7 +2456,8 @@ async fn configured_deltas_public_python_native_barrier() {
             let (case, request, fixture) = delta_case(provider);
             let descriptor = json!({"root":case.root.path(), "cwd":case.cwd, "argv":request.executable,
                 "provider":provider.name(), "cancel":cancel,
-                "model":request.selection.model,"effort":request.selection.effort});
+                "model":request.selection.model,"effort":request.selection.effort,
+                "deadline_seconds":request.deadline_seconds});
             let mut child = Command::new(&python)
                 .args([
                     "-m",
@@ -2387,15 +2612,17 @@ async fn stalled_policy_cancel(case: &Case, request: RunFrame, fixture: Fixture)
             wait_file(&case.root.path().join("policy-interrupted"))
                 .await
                 .unwrap();
-            // Freeze after the actual native interrupt is observed, then advance only
-            // the production control bound. Subprocess startup stays on the real clock.
+            // Advance to the input cutoff and let the child observe EOF before
+            // the rest of the close grace can expire.
             tokio::time::pause();
-            tokio::time::advance(CONTROL_TIMEOUT).await;
+            tokio::time::advance(CLOSE_GRACE / 2).await;
             tokio::time::resume();
+            wait_file(&case.root.path().join("policy-eof"))
+                .await
+                .unwrap();
         })
         .await;
     assert_eq!(result["result"]["status"], "cancelled", "{result}");
-    assert!(case.root.path().join("policy-eof").exists());
 }
 
 mod auto_approve_claude;

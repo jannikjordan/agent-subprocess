@@ -41,9 +41,11 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
+from ._auth import AuthEvent, AuthOperation
 from ._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_events import SessionFailure, SessionResult
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
+from ._trust import TrustOperation
 from ._wire import (
     CANCEL_FRAME,
     Finished,
@@ -234,7 +236,7 @@ class InventoryOperation:
         return encode_list_providers(self.include_usage, seconds, self.executables, self.operation)
 
     def inbound(self) -> InboundFrames:
-        return InboundFrames()
+        return InboundFrames(opt_ins=frozenset({"auth"}) if self.operation == "auth" else frozenset())
 
     def failure(self, error: RunError) -> Finished:
         usage = "unavailable" if self.include_usage is True else "not_requested"
@@ -264,7 +266,7 @@ class SessionOperation:
         status = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")
         return Finished(SessionResult(
             self.session_ref, self.request.provider, status,
-            SessionFailure(error.code, error.message), None,
+            SessionFailure(error.code, error.message, error.reason, error.tool, error.remedy), None,
         ))
 
     @staticmethod
@@ -277,8 +279,8 @@ class SessionOperation:
         ))
 
 
-Operation = RunOperation | InventoryOperation | SessionOperation
-Sink = Callable[[RunEvent | Finished], None]
+Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation | TrustOperation
+Sink = Callable[[RunEvent | AuthEvent | Finished], None]
 SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
 
 
@@ -309,7 +311,7 @@ class RequestFrame:
         return self.data
 
 
-def prepare(operation: RunOperation | InventoryOperation) -> tuple[float, RequestFrame]:
+def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation) -> tuple[float, RequestFrame]:
     """Validate the budget and encode the request once, deadline left open.
 
     Raises `WireError` (`invalid_request`) for anything that cannot be sent.
@@ -319,7 +321,7 @@ def prepare(operation: RunOperation | InventoryOperation) -> tuple[float, Reques
 
 
 def _request_frame(
-    operation: RunOperation | InventoryOperation, host_cwd: str | OSError | None = None,
+    operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation, host_cwd: str | OSError | None = None,
 ) -> RequestFrame:
     if isinstance(operation, RunOperation):
         return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
@@ -542,17 +544,33 @@ class _CorePipe(asyncio.Protocol):
         self._owner._on_flushed()
 
 
-def _spawn_core(core: Path) -> tuple[subprocess.Popen, tuple]:
+def _windows_has_console() -> bool:
+    """Check attachment to the caller's Windows console."""
+    import ctypes
+
+    pid = ctypes.c_uint32()
+    return ctypes.windll.kernel32.GetConsoleProcessList(ctypes.byref(pid), 1) != 0
+
+
+def _spawn_core(core: Path, *, inherit_terminal: bool = False) -> tuple[subprocess.Popen, tuple]:
     """Start the core with three pipes; return it and the SDK's pipe ends."""
+    group = _NEW_GROUP
     if os.name == "nt":
-        return _spawn_overlapped([str(core)], bufsize=0, **_NEW_GROUP)
+        if inherit_terminal and not _windows_has_console():
+            # Keep headless auth inventory detached from a console.
+            group = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+        return _spawn_overlapped([str(core)], bufsize=0, **group)
+    if inherit_terminal:
+        # Keep the caller's session and terminal. A separate process group
+        # keeps core shutdown signals scoped to the core.
+        group = {"process_group": 0}
     popen = subprocess.Popen(
         [str(core)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,
-        **_NEW_GROUP,
+        **group,
     )
     return popen, (popen.stdin, popen.stdout, popen.stderr)
 
@@ -698,7 +716,7 @@ class _StartupEnded(Exception):
 class _Prepared:
     core: Path
     request: RequestFrame | bytes | SessionOpenEncodings
-    inbound: InboundFrames | SessionFrames
+    inbound: InboundFrames | SessionFrames | TrustOperation
 
 
 @dataclass(frozen=True, slots=True)
@@ -826,7 +844,7 @@ class _CoreProcess:
             inbound = (operation.inbound(request.opt_ins) if isinstance(operation, RunOperation)
                        else operation.inbound())
         except WireError as error:
-            return self._failure(RunError(error.code, error.message), rejected=True)
+            return self._failure(error.run_error(), rejected=True)
 
         if not self._may_start():
             return None
@@ -840,8 +858,18 @@ class _CoreProcess:
         # allows a late attachment, unless the loop gives up the claim.
         if not self._may_start():
             return None
+        needs_terminal = isinstance(operation, AuthOperation) and operation.needs_caller_terminal
+        if os.name == "nt" and needs_terminal and not _windows_has_console():
+            return self._failure(
+                RunError("unsupported_setting", "Terminal sign-in needs an existing Windows console."),
+                rejected=True,
+            )
         try:
-            popen, self._pipes = _spawn_core(core)
+            inherit_terminal = (
+                needs_terminal or isinstance(operation, InventoryOperation) and operation.operation == "auth"
+            )
+            options = {"inherit_terminal": True} if inherit_terminal else {}
+            popen, self._pipes = _spawn_core(core, **options)
         except (OSError, NotImplementedError):
             return self._failure(RunError("core_error", _cannot_run(core)))
         self._popen, self.pid = popen, popen.pid
@@ -1133,7 +1161,7 @@ class CoreTransport:
         self._unpiped: asyncio.Future[None] = self._loop.create_future()
         self._stdin: asyncio.WriteTransport | None = None
         # Built once the request is known to be valid: an invalid one fails before.
-        self._inbound: InboundFrames | SessionFrames | None = None
+        self._inbound: InboundFrames | SessionFrames | TrustOperation | None = None
         self._request: RequestFrame | bytes | SessionOpenEncodings | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
@@ -1453,7 +1481,7 @@ class CoreTransport:
                 else _deadline(self._operation.budget)
             )
         except WireError as error:
-            self._facts.rejected = RunError(error.code, error.message)
+            self._facts.rejected = error.run_error()
             self._facts.process = "never"
             self._evaluate()
             return False
@@ -1643,7 +1671,15 @@ class CoreTransport:
         """Stamp the budget the caller just authorized and write at once."""
         assert self._request is not None
         request, self._request = self._request, None
-        self.write_frame(request if isinstance(request, bytes) else request.stamp(remaining))
+        frame = request if isinstance(request, bytes) else request.stamp(remaining)
+        if isinstance(self._operation, TrustOperation):
+            if self._facts.cancelled_at is not None or self._stdin_closed():
+                self._give_up_stdin()
+                self._evaluate()
+                return
+            # A write can deliver a prefix before the transport reports failure.
+            self._operation.dispatched = True
+        self.write_frame(frame)
 
     def _on_flushed(self) -> None:
         if self._opening_hello is not None and self._stdin_closed():
@@ -1702,7 +1738,7 @@ class CoreTransport:
             return
         if self._trace is not None:
             self._trace.record("hello")
-        if not isinstance(self._operation, SessionOperation):
+        if not isinstance(self._operation, (SessionOperation, AuthOperation)):
             self._log_hello(hello)
         self._evaluate()  # timer and trace bookkeeping, before the last clock sample
         # Authorized only before the deadline; nothing runs before the write.
@@ -1839,13 +1875,15 @@ class CoreTransport:
 
     async def _frame(self, line: bytearray) -> None:
         await self._wait_session_reader()
-        if self._trace is not None:
+        if self._trace is not None and not isinstance(self._operation, AuthOperation):
             await self._trace.frame(line)
         if self._expired or self._terminating or self._settled.done() or self._facts.session_failure is not None:
             return
         # Frames arrive only from a launched core, which needs a valid request.
         assert self._inbound is not None
         frame = self._inbound.accept(line)
+        if frame is None:
+            return
         if isinstance(frame, Hello):
             self._on_hello(frame)
             return
@@ -1887,14 +1925,14 @@ class CoreTransport:
     def _frame_error(self, error: WireError) -> None:
         if not self._greeted:
             cause = (
-                RunError(error.code, error.message)
+                error.run_error()
                 if isinstance(error, MissingCoreFeature) or (isinstance(self._operation, SessionOperation) and error.code == "unsupported_setting")
                 else _HANDSHAKE_FAILED
             )
             self._fail_handshake(cause)
             return
         if error.code == "consumer_stalled":
-            self._facts.session_failure = RunError(error.code, error.message)
+            self._facts.session_failure = error.run_error()
         if self._facts.problem is None:
             self._facts.problem = error.message
         self._give_up_stdin()
@@ -1926,7 +1964,7 @@ class CoreTransport:
             # A killed core is still served until its exit confirms the kill;
             # a core left running, or one the OS refused to kill, is left to
             # its `_CoreProcess` now.
-            killed = _KILL_AT_EXPIRY and self._kill("expiry")
+            killed = _KILL_AT_EXPIRY and not isinstance(self._operation, AuthOperation) and self._kill("expiry")
             if not killed and not self._released.done():
                 self._released.set_result(None)
         if decision.terminate:

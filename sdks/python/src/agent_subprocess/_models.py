@@ -28,6 +28,11 @@ def _restore_slots(instance: object, state: list[object]) -> None:
         object.__setattr__(instance, definition.name, value)
 
 
+def _freeze_native_tools(request: "RunRequest | SessionRequest") -> None:
+    if type(request.native_tools) is list:
+        object.__setattr__(request, "native_tools", tuple(request.native_tools))
+
+
 @dataclass(frozen=True, slots=True)
 class Prompt:
     """A starting prompt to send as UTF-8 text on stdin."""
@@ -174,6 +179,11 @@ class RunRequest(_ModelSelection, _RunInput):
     approval_timeout_seconds: float | None = field(default=None, kw_only=True)
 
     workspace_trusted: bool = field(default=False, kw_only=True)
+    native_tools: tuple[str, ...] | list[str] = field(default=(), kw_only=True)
+    artifact_dir: str | Path | None = field(default=None, repr=False, kw_only=True)
+
+    def __post_init__(self) -> None:
+        _freeze_native_tools(self)
 
     __setstate__ = _restore_slots
 
@@ -196,6 +206,10 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     acknowledge_unrestricted: bool = False
     session: SessionMode = "persistent"
     approval_policy: Literal["auto_approve", "auto_deny"] | None = None
+    native_tools: tuple[str, ...] | list[str] = ()
+
+    def __post_init__(self) -> None:
+        _freeze_native_tools(self)
 
     __setstate__ = _restore_slots
 
@@ -206,18 +220,29 @@ class RunError:
 
     code: str
     message: str
+    reason: str | None = None
+    tool: str | None = None
+    remedy: str | None = None
+
+    __setstate__ = _restore_slots
 
 
 class RunSettingError(ValueError):
     """A requested run setting is unavailable."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(
+        self, code: str, message: str, reason: str | None = None,
+        tool: str | None = None, remedy: str | None = None,
+    ):
         """Store the stable code and safe explanation for the selection."""
         super().__init__(message)
         self._code = code
+        self.reason = reason
+        self.tool = tool
+        self.remedy = remedy
 
     def __reduce__(self):
-        return type(self), (self.code, self.message)
+        return type(self), (self.code, self.message, self.reason, self.tool, self.remedy)
 
     @property
     def code(self) -> str:
@@ -250,6 +275,11 @@ class FeatureStatus:
     message: str | None = None
     minimum_version: str | None = None
     deferred_checks: tuple[str, ...] = ()
+    reason: str | None = None
+    remedy: str | None = None
+    live_verified: bool | None = None
+
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,7 +306,8 @@ class ProviderInfo:
     def feature_status(
         self, *, permissions: Permission | Literal["user_cli"] = "prompt_only", session: SessionMode | None = None,
         resume: bool = False, selected: tuple[str, ...] = (),
-        operation: Literal["run", "interactive"] | None = None, approval_mode: str = "ask",
+        operation: Literal["run", "interactive", "auth"] | None = None, approval_mode: str = "ask",
+        native_tools: tuple[str, ...] | list[str] = (),
     ) -> tuple[FeatureStatus, ...]:
         """Check feature eligibility without launching a process.
 
@@ -290,7 +321,9 @@ class ProviderInfo:
         from ._run_rules import FEATURES, RunMode, host_os, refusal, selection, operation_status
 
         if operation is not None:
-            return operation_status(self, operation, permissions, session, resume, selected, approval_mode)
+            return operation_status(self, operation, permissions, session, resume, selected, approval_mode, native_tools)
+        if native_tools != () and native_tools != []:
+            raise ValueError('native_tools requires operation="run" or operation="interactive".')
 
         session = "ephemeral" if session is None else session
         if type(resume) is not bool:
@@ -315,6 +348,15 @@ class ProviderInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class RunArtifact:
+    """A published image file owned by the caller."""
+
+    path: Path = field(repr=False)
+    media_type: str
+    byte_count: int
+
+
+@dataclass(frozen=True, slots=True)
 class RunResult:
     """The terminal outcome, with a structured object after opted-in success."""
 
@@ -327,6 +369,7 @@ class RunResult:
     actual_model: str | None = None
     usage: dict[str, int] | None = None
     structured_output: dict[str, object] | None = field(default=None, repr=False)
+    artifacts: tuple[RunArtifact, ...] = ()
 
     __setstate__ = _restore_slots
 

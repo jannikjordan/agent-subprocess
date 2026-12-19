@@ -5,6 +5,7 @@ use crate::protocol::{RunEvent, RunFrame, RunResult};
 use crate::providers::EventKind;
 use crate::user_cli::screen::{self, Screen};
 use std::cell::RefCell;
+#[cfg(test)]
 use std::path::PathBuf;
 
 // A 120-second fixture deadline leaves headroom over the observed 71-second
@@ -168,14 +169,21 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
                 let Some(text) = frame["data"]["text"].as_str() else {
                     return false;
                 };
-                if let Err(failure) = crate::operation::check_answer_bytes(
-                    text.len(),
-                    crate::operation::MAX_ANSWER_BYTES - state.bytes,
-                ) {
+                let final_answer = kind == "answer_snapshot" && frame["data"]["final"] == true;
+                let limit = crate::operation::MAX_ANSWER_BYTES;
+                // A final reconciliation replaces streamed previews, which have their own budget.
+                let remaining = if final_answer {
+                    limit
+                } else {
+                    limit - state.bytes
+                };
+                if let Err(failure) = crate::operation::check_answer_bytes(text.len(), remaining) {
                     state.failure.get_or_insert(failure);
                     return false;
                 }
-                state.bytes += text.len();
+                if !final_answer {
+                    state.bytes += text.len();
+                }
                 // Snapshots are authoritative; forward only native deltas explicitly requested.
                 if kind == "answer_snapshot" {
                     state.text = text.to_owned();
@@ -406,33 +414,37 @@ pub(super) async fn native_child(child: Child, stop: &Stop, text: &str) -> Resul
         .map_err(crate::failure::Error::into_failure)
 }
 
+fn configured_run_environment(
+    source: &crate::platform::Environment,
+    provider: Provider,
+) -> Result<crate::platform::Environment> {
+    let mut environment = crate::auth::configured_environment(source)?;
+    if provider == Provider::Claude {
+        for name in ["ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE"] {
+            if let Some(value) = source.get(std::ffi::OsStr::new(name)) {
+                environment.insert(name.into(), value.clone());
+            }
+        }
+    }
+    Ok(environment)
+}
+
 /// The single screening seam for configured runs, before any provider help, version,
 /// account or inference child. Fixtures isolate the Codex system root under home.
 fn screen(request: &RunFrame, deadline: Instant) -> Result<(Screen, crate::platform::Environment)> {
-    let environment = crate::auth::configured_environment(&crate::platform::environment())?;
+    let environment =
+        configured_run_environment(&crate::platform::environment(), request.provider)?;
     let home = crate::platform::home_directory().ok_or_else(invalid)?;
-    let roaming = environment
-        .get(std::ffi::OsStr::new("APPDATA"))
-        .map(PathBuf::from);
     let system = screen::codex::system_root(crate::operation::check_platform()?)?;
     #[cfg(test)]
-    let (environment, home, roaming, system) = FIXTURE
-        .try_with(|f| {
-            (
-                f.environment.clone(),
-                f.home.clone(),
-                Some(f.home.join("roaming")),
-                f.home.join("system"),
-            )
-        })
-        .unwrap_or((environment, home, roaming, system));
+    let (environment, home, system) = FIXTURE
+        .try_with(|f| (f.environment.clone(), f.home.clone(), f.home.join("system")))
+        .unwrap_or((environment, home, system));
     {
         let selected = match request.provider {
             Provider::Claude => screen::claude::discover(
                 Path::new(&request.cwd),
                 &home,
-                roaming.as_deref(),
-                crate::operation::check_platform()?,
                 environment.clone(),
                 request.selection.model.as_deref(),
                 request.selection.effort.as_deref(),
@@ -532,7 +544,8 @@ pub(crate) async fn run(
             screen.check_async(environment).await?;
             Ok(())
         }.await;
-        crate::process::settle_orphans().await;
+        let cleanup = crate::process::settle_orphans(deadline).await;
+        let execution = execution.and(cleanup);
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             let failure = if stop.reason() == Some(StopReason::Invalid) {
@@ -542,7 +555,7 @@ pub(crate) async fn run(
             } else {
                 execution.err().or_else(|| state.failure.take()).or_else(|| {
                     if state.interrupted { Some(cancelled()) } else {
-                        (!state.completed || state.text.trim().is_empty()).then(|| Failure::protocol("The CLI ended without a usable completed answer."))
+                        (!state.completed).then(|| Failure::protocol("The CLI ended without a completed turn."))
                     }
                 })
             };
@@ -550,7 +563,16 @@ pub(crate) async fn run(
                 run_id: request.run_id, provider: request.provider.name(),
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
                 text: failure.is_none().then(|| std::mem::take(&mut state.text)),
-                error: failure.map(|f| json!({"code":f.code,"message":f.message})), native_session_id: None,
+                error: failure.map(|f| {
+                    let mut error = json!({"code": f.code, "message": f.message});
+                    if request.provider == Provider::Codex
+                        && f.code == "unsupported_setting"
+                        && f.reason() == Some("workspace_untrusted")
+                    {
+                        error["reason"] = json!("workspace_untrusted");
+                    }
+                    error
+                }), native_session_id: None,
                 actual_model: state.model.take(), usage: None, structured_output: None,
             }
         })

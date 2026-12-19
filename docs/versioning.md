@@ -25,7 +25,7 @@ SDK and build the core from that same checkout with a
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
-git checkout v0.8.0
+git checkout v0.9.0
 python -m pip install ./sdks/python
 cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 ```
@@ -121,36 +121,90 @@ prompts out of issues.
   `sdks/python/README.md` against the new version's changelog entry. Update
   anything stale. The release reviewer checks the same files against the
   entry before approval.
-- Open the release PR into `main`. It runs the three platform checks and
-  the full **Build artifacts** matrix on every PR into `main`. Branch rules
-  require only the platform checks, so confirm that every **Build artifacts** job
-  passed on the final head before asking for approval. After
-  the owner approves and merges it, the **Publish release** workflow builds
-  the release assets again from the merged commit, tags it `vX.Y.Z` and
-  publishes that version's changelog entry with the assets in GitHub
-  Releases.
+- Run **Open release PR** with the existing `release/*` branch. The bot
+  opens the PR into `main`, requests @jannikjordan and dispatches **Release
+  checks** for its head. Wait for `ci-ok (main)` on the final head before
+  asking the owner to approve it.
+- **Release** waits for successful checks on the approved head and merges
+  with a merge commit. If the workflow token cannot merge, the owner can
+  merge manually when the branch requirements pass. A manual merge starts
+  **Release** on push. Pushes and approval runs both reconcile the latest
+  version on main and sync main into dev, even after a refused approval merge.
 - The core version in `core/crates/core/Cargo.toml` must equal the package
   version; the wheel build stops otherwise. Update `core/Cargo.lock` in the
   same change (`cargo update --manifest-path core/Cargo.toml --workspace`),
   because CI builds with `--locked`.
-- Each version publishes once. `scripts/release.py` uploads the assets to a
-  draft release and publishes it only when every remote asset matches the
-  verified bundle by SHA-256. A published asset is never replaced.
-- Run **Publish release** manually on any branch to rehearse a release: it
-  builds and checks every asset and prints what it would publish, without
-  credentials to write. Only a push to `main` publishes.
+- **Publish release** pins the current first-parent tip of `main` when it
+  starts. It skips a version that equals the highest published release and
+  fails if the package version is lower. It builds, tags and publishes
+  an unpublished newer version with its changelog notes. A later run can
+  catch up if Actions replaces a pending run or if a version-neutral merge
+  follows a bump. A tag without a completed release still needs publication.
+- Run **Publish release** manually on any branch to rehearse a release. It
+  checks the assets and prints what it would publish with a read-only token.
+
+## Branch checks and rollout
+
+GitHub requires `ci-ok (dev)` on dev and `ci-ok (main)` on main. The main
+ruleset also requires a code owner approval, dismisses stale reviews and
+requires the branch to be up to date. GitHub Actions app 15368 supplies both
+checks. Any repository workflow can emit a check from that app, so the
+repository trusts its collaborators and reviews their automation changes.
+GitHub applies the live target branch rules when merging.
+
+Changing a PR's base dispatches CI for its new target. Title and body edits
+leave the suite alone. CI deduplicates runs for the same PR, head and base.
+If a fork or its token prevents routing, a maintainer can dispatch from a
+same-repo ref at the exact PR head. Send `pr` and include `base` if that
+ref's workflow declares it. If the workflow lacks a `pr` input, the router
+asks for a push so CI can start on the new base.
+
+Only maintainers start reruns. Release waits for active checks for the
+approved PR into main and reads the verdict from its latest suite. For
+older runs that lack the PR and base in their name, Release requires the
+GitHub API to associate the run with that PR, base and head SHA. If that
+association is unavailable, push a commit to the PR branch to start
+fresh CI, then approve the new head.
+
+A cancelled first attempt without a verdict blocks approval. A cancelled
+rerun without a replacement verdict can use an earlier verdict from the
+same run on the same SHA.
+
+For the first release while **Open release PR** is still being registered
+on main, run the existing **Release checks** workflow at the updated
+`release/*` branch with the `open_release` input. Update the release branch
+from dev first if it predates the new dispatcher.
+
+```sh
+gh workflow run release-checks.yml --ref release/X.Y.Z -f open_release=true
+```
+
+If the bot PR is already open and lacks a check, dispatch once from its
+updated release branch with `-f pr=NUMBER -f base=main`. Keep the legacy checks until the
+new requirements have passed on both branches. The Orchestrator clears
+armed auto-merge on open main PRs as soon as the bootstrap lands and applies
+the code owner rules before automatic main merges start.
 
 ## Recover a failed release
 
-Use **Re-run failed jobs** on the failed run. It publishes the same
-`release-assets` artifact, so the bytes match what is already uploaded. The
-job reuses the tag at that commit and resumes the draft that the workflow
-created: it replaces empty assets left by an interrupted upload and uploads
-the missing ones.
+Rerun the failed **Release** run to reconcile main and dev after an
+interrupted merge. If the approved head has already merged into main, the
+merge step is skipped and reconciliation still runs. When an eligible
+owner review fails to complete publication or sync, a recovery workflow
+dispatches **Release** on main. A maintainer can also dispatch **Release**
+on main to reconcile it. This dispatch can publish and sync. Use
+**Publish release** for a write-free rehearsal.
 
-**Re-run all jobs** also works while nothing is uploaded. It builds new
-binaries, which can differ from the uploaded ones. The job then stops with
-"differs from this build" and changes nothing.
+For an interrupted upload, use **Re-run failed jobs** while the original
+`release-plan` and `release-assets` artifacts are retained. The job uses
+the pinned main commit and the same bundle, resumes its own draft and
+uploads missing files. Each uploaded asset must match its SHA-256 digest
+before the draft goes public.
+
+**Re-run all jobs** selects the current main tip. If the tag or draft points
+to an older snapshot, use the original run. Even at the same commit, a
+rebuild can produce different bytes. Publication stops if an uploaded
+asset differs from the bundle.
 
 When the job stops on a draft (different bytes, an unexpected asset, a draft
 it did not create for this commit, or several releases for the tag), delete
@@ -179,10 +233,10 @@ also how long the build artifacts are kept; delete a leftover draft first.
 
 **Build artifacts** (`.github/workflows/build-artifacts.yml`) is a reusable
 workflow with no trigger of its own. **Release checks** calls it for every
-pull request into `main`, for manual runs, and for pull requests into `dev`
-whose changes set the `packaging` flag of `scripts/ci_changes.py` (the
-packaging scripts and workflows, `core/Cargo.*` and each SDK's manifest and
-`supported-features.json`); a failed classification builds nothing there.
+PR into `main` and for PRs into `dev` whose changes set `packaging` in
+`scripts/ci_changes.py`. The flag covers `.github/`, the classifier,
+packaging scripts, `core/Cargo.*`, and SDK packaging files. A failed
+classification fails the verdict.
 **Publish release** calls it before it publishes:
 
 1. Build the core, the fake CLI and the conformance harness for each Rust
@@ -257,12 +311,19 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   setuptools pin in `sdks/python/pyproject.toml` and
   `scripts/build-requirements.txt` always updates together, majors included.
 - Security updates target `main`, the default branch, by GitHub design.
-- The `Dependabot auto-merge` workflow turns on auto-merge for every
-  Dependabot pull request into `dev` or `main`, majors included. GitHub merges
-  it with a merge commit once the required checks pass. A failing check
-  leaves the pull request open for a maintainer.
-- After a security pull request merges into `main`, the maintainers merge
-  `main` back into `dev`.
+- Green `ci-ok (dev)` qualifies all Dependabot version updates for
+  auto-merge, including majors and action pins. Changes under `.github/`
+  run the full suite. Keep the legacy dev auto-merge workflow until the
+  completion consumer is live on main. The Orchestrator checks open green
+  Dependabot PRs once at the switch and arms merge where needed.
+- On main the bot comments once per green head and asks the owner to
+  approve. A changed head needs fresh CI and a new approval. If the
+  approval workflow lacks write access, the owner merges manually after
+  approval and checks pass.
+- **Release** updates the reserved `sync/main` branch and opens or reuses
+  its PR into dev, dispatches checks and enables auto-merge. It comments
+  if the branches conflict and leaves the PR open. The Orchestrator
+  checks open sync PRs daily for conflicts that appear later.
 - The `OSV scan` workflow scans `core/Cargo.lock` and
   `scripts/build-requirements.txt` against osv.dev every day. A finding fails
   the run and appears under code scanning.

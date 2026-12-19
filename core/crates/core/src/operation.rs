@@ -9,7 +9,7 @@ use crate::evidence::Retention;
 use crate::evidence::{self, RunOptIn, RunRoute};
 use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
-use crate::platform::schema_file::SchemaFile;
+use crate::platform::schema_file::{SchemaFile, profile_directory::ProfileDirectory};
 use crate::platform::{self, Platform};
 use crate::process::{
     Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment, run_child,
@@ -210,7 +210,7 @@ async fn configured_version(provider: Provider, installation: &Installation<'_>)
 
 /// The private directory the probes of `provider` run in. Codex settings
 /// name it in text, so only Codex needs a Unicode path.
-fn probe_directory(provider: Provider) -> std::io::Result<platform::TemporaryDirectory> {
+pub(crate) fn probe_directory(provider: Provider) -> std::io::Result<platform::TemporaryDirectory> {
     match provider {
         Provider::Codex => platform::TemporaryDirectory::new_unicode(),
         Provider::Claude => platform::TemporaryDirectory::new(),
@@ -691,6 +691,10 @@ async fn execute(
     };
     let (_, session) = selection;
     let mut run = run_launch(&settings, &cwd, selection)?;
+    if request.native_web_search {
+        run.enable_claude_web_search(selection.0);
+        state.decoder.require_web_search();
+    }
     let schema_operand = match opt_in {
         Some((_, OptIn::Schema(schema))) => {
             state.schema = Some(SchemaRun::new(schema));
@@ -722,7 +726,17 @@ async fn execute(
         )
         .await?;
         if let Some(problem) = installation.problem {
-            return Err(Failure::new("unsupported_setting", problem).into());
+            let failure = Failure::new("unsupported_setting", problem);
+            return Err(if request.native_web_search {
+                failure.with_native_tool(
+                    "web_search",
+                    "capability_missing",
+                    "Select a Claude CLI with --tools and --allowedTools.",
+                )
+            } else {
+                failure
+            }
+            .into());
         }
         check_subscription(
             request.provider,
@@ -770,7 +784,11 @@ async fn execute(
         cwd: &cwd,
         input: prompt.as_bytes().to_vec(),
         interactive: false,
-        blank_records: false,
+        records: if request.native_web_search {
+            crate::process::RecordMode::StrictJson
+        } else {
+            crate::process::RecordMode::Json
+        },
         label: hook_label!("run"),
     };
     let exit = run_child(
@@ -791,10 +809,10 @@ async fn execute(
         return Ok(());
     }
     // A terminal result decoded within the budget stands, however the
-    // drain after the exit ended; without one, the output missing at the
-    // end could have decided the run.
+    // drain ended on legacy routes. A monitored run needs complete output
+    // because a later record can still report a forbidden tool.
     if let Some(failure) = exit.incomplete()
-        && !decoder.terminal
+        && (request.native_web_search || !decoder.terminal)
     {
         return Err(failure.into());
     }
@@ -882,20 +900,23 @@ pub struct RunOutcome {
     decoder: Decoder,
     claim: Option<Claim>,
     schema_file: Option<SchemaFile>,
+    claude_profile_directory: Option<ProfileDirectory>,
     structured_output: Option<Box<RawValue>>,
 }
 
 impl RunOutcome {
-    /// The `finished` result. Call it only after the last process of the
-    /// operation is gone: an invalid frame that arrives until then still
-    /// turns the result into `invalid_request` (docs/protocol.md).
-    pub fn finish(self, stop: &Stop) -> RunResult {
+    /// Build the `finished` result after cleanup settles or reaches its bound.
+    /// An invalid frame received during cleanup still wins.
+    pub fn finish(self, stop: &Stop, cleanup: Option<Failure>) -> RunResult {
         drop(self.schema_file);
+        let profile_cleanup = self
+            .claude_profile_directory
+            .and_then(|directory| directory.cleanup().err());
         let release_error = Claim::release(self.claim).err();
         let error = if stop.reason() == Some(StopReason::Invalid) {
             Some(Failure::invalid_frame())
         } else {
-            self.error.or(release_error)
+            self.error.or(cleanup).or(profile_cleanup).or(release_error)
         };
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
@@ -937,7 +958,28 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     };
     let guarded =
         request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas;
-    let execution = execute(&request, &mut state, stop, deadline);
+    let mut claude_profile_directory = None;
+    let execution = async {
+        if request.provider != Provider::Claude {
+            return execute(&request, &mut state, stop, deadline).await;
+        }
+        check_deadline(deadline)?;
+        // Claude can load Anthropic profiles even with --safe-mode --restricted.
+        // Keep subscription credentials in their usual store and isolate profiles.
+        let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
+        let mut env = restricted_environment();
+        env.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR")
+                && !key.eq_ignore_ascii_case("ANTHROPIC_PROFILE")
+        });
+        env.push((
+            "ANTHROPIC_CONFIG_DIR".into(),
+            profiles.path().as_os_str().into(),
+        ));
+        crate::process::CHILD_ENVIRONMENT
+            .scope(env, execute(&request, &mut state, stop, deadline))
+            .await
+    };
     let outcome = if guarded {
         crate::process::CHECK_RUN_ARGUMENTS
             .scope((), execution)
@@ -956,25 +998,26 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         decoder: state.decoder,
         claim: state.claim,
         schema_file: state.schema_file,
+        claude_profile_directory,
         structured_output: state.structured_output,
     }
 }
 
 /// One inventory entry, built up as the probes succeed.
 pub struct ProviderInfo {
-    provider: Provider,
-    executable: Option<String>,
-    version: Option<String>,
-    compatible: bool,
+    pub(crate) provider: Provider,
+    pub(crate) executable: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) compatible: bool,
     /// The run opt-ins requestable on the local fresh prompt_only route.
     features: Vec<&'static str>,
     interactive: bool,
-    feature_checks: Option<Value>,
-    auth_status: &'static str,
-    plan: Option<String>,
+    pub(crate) feature_checks: Option<Value>,
+    pub(crate) auth_status: &'static str,
+    pub(crate) plan: Option<String>,
     limits: Vec<Window>,
     usage_status: &'static str,
-    error: Option<Failure>,
+    pub(crate) error: Option<Failure>,
 }
 
 impl ProviderInfo {
@@ -1124,6 +1167,20 @@ async fn probe_provider(
                             format!("{}/{retention}", permission.name()),
                             json!(installation.missing(&[&account, &launch]).await?),
                         );
+                        if crate::run_rules::native_tool_candidate(
+                            "web_search",
+                            provider.name(),
+                            platform.name(),
+                            permission.name(),
+                            retention,
+                        ) {
+                            let mut launch = launch;
+                            launch.enable_claude_web_search(permission);
+                            route_checks.insert(
+                                format!("{}/{retention}/web_search", permission.name()),
+                                json!(installation.missing(&[&account, &launch]).await?),
+                            );
+                        }
                         for opt_in in RunOptIn::ALL {
                             let mut launch = base_run(permission, session)?;
                             if !(provider == Provider::Codex && opt_in == RunOptIn::Reports) {
@@ -1297,6 +1354,10 @@ async fn provider_info_for(
         },
         error: None,
     };
+    if operation == Some("auth") {
+        crate::host_auth::inventory(&mut info, executable, stop, deadline).await;
+        return info;
+    }
     match probe_provider(
         &mut info,
         executable,
@@ -1364,15 +1425,24 @@ pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> 
     vec![codex, claude]
 }
 
-/// The `finished` inventory entries, built after the last probe process is
-/// gone, so that an invalid frame until then fails every entry.
-pub fn finish_inventory(entries: Vec<ProviderInfo>, stop: &Stop) -> Vec<Value> {
+/// Build inventory entries after cleanup so an invalid frame during cleanup
+/// still fails every entry.
+pub fn finish_inventory(
+    entries: Vec<ProviderInfo>,
+    stop: &Stop,
+    cleanup: Option<Failure>,
+) -> Vec<Value> {
     let invalid = stop.reason() == Some(StopReason::Invalid);
     entries
         .into_iter()
         .map(|mut info| {
             if invalid {
                 info.error = Some(Failure::invalid_frame());
+            } else if let Some(failure) = &cleanup {
+                info.error = Some(failure.clone());
+                info.compatible = false;
+                info.auth_status = "unknown";
+                info.plan = None;
             }
             info.to_json()
         })
@@ -2031,6 +2101,7 @@ mod schema_tests {
     tokio::task_local! {
         /// The report specification a wire test sends in its run frame.
         pub(super) static WIRE_REPORTS: Box<RawValue>;
+        static WIRE_NATIVE_SEARCH: ();
     }
 
     pub(super) async fn run_wire_with<W: Write, F: Future<Output = Vec<u8>>>(
@@ -2092,6 +2163,7 @@ mod schema_tests {
             persistent: false,
             resume_session_id: None,
             selector_failure: None,
+            native_web_search: WIRE_NATIVE_SEARCH.try_with(|_| ()).is_ok(),
             output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),
             reports: WIRE_REPORTS.try_with(Clone::clone).ok(),
             answer_deltas: false,
@@ -2938,6 +3010,70 @@ mod schema_tests {
             });
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn native_tools_reject_a_trailing_record_held_across_drain_cutoff() {
+        let Some(gate) = crate::hooks::exit_gate_directory("run") else {
+            let gate = platform::TemporaryDirectory::for_test();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "operation::schema_tests::native_tools_reject_a_trailing_record_held_across_drain_cutoff"])
+                .env(crate::hooks::EXIT_GATE, format!("run:{}", gate.path().display()))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        };
+        use std::io::BufRead;
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let budget = Duration::from_secs(3);
+            let steps = vec![
+                json!({"emit":{"type":"system","subtype":"init","session_id":"fixture","tools":["WebSearch"],"mcp_servers":[],"permissionMode":"dontAsk"}}),
+                json!({"emit":{"type":"result","subtype":"success","is_error":false,"result":"Ready."}}),
+                json!({"wait_for_file":"allow-exit","timeout_ms":4000}),
+                json!({"spawn":{"steps":[
+                    {"stdout":r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash""#},
+                    {"touch":"partial-written"},
+                    {"wait_for_file":"release-tail","timeout_ms":8000},
+                    {"stdout":"}]}}\n"}
+                ]}}),
+                json!({"wait_for_file":"partial-written","timeout_ms":4000}),
+            ];
+            let bytes = WIRE_NATIVE_SEARCH.scope((), run_wire_with(
+                Provider::Claude, None, steps, budget, |sink| sink,
+                |_, fixture, output| async move {
+                    tokio::task::spawn_blocking(move || {
+                        let mut reader = std::io::BufReader::new(output);
+                        let mut bytes = Vec::new();
+                        loop {
+                            let mut line = Vec::new();
+                            assert!(reader.read_until(b'\n', &mut line).unwrap() > 0);
+                            let frame: Value = serde_json::from_slice(&line).unwrap();
+                            bytes.extend(line);
+                            assert_ne!(frame["type"], "finished");
+                            if frame["kind"] == "answer_snapshot" { break; }
+                        }
+                        std::fs::write(fixture.join("allow-exit"), b"").unwrap();
+                        let until = std::time::Instant::now() + budget;
+                        while !gate.join("exited").exists() && std::time::Instant::now() < until {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        let exited = gate.join("exited").exists();
+                        std::thread::sleep(budget);
+                        std::fs::write(gate.join("resume"), b"").unwrap();
+                        assert!(exited, "provider never reached the drain gate");
+                        reader.read_to_end(&mut bytes).unwrap();
+                        bytes
+                    }).await.unwrap()
+                },
+            )).await;
+            assert_error(&terminal(&bytes), "timeout");
+        });
+    }
+
     #[tokio::test]
     async fn schema_writer_keeps_escaped_prose_and_raw_object_at_native_record_cap() {
         let schema = r#"{"type":"object","properties":{"n":{"type":"number"},"blob":{"type":"string"}},"required":["n","blob"],"additionalProperties":false}"#;
@@ -3555,7 +3691,7 @@ mod report_tests {
                 cwd: root.path(),
                 input: Vec::new(),
                 interactive: false,
-                blank_records: false,
+                records: crate::process::RecordMode::Json,
                 label: "run",
             },
             &mut |record: &[u8]| seen.read(&mut decoder, record),
@@ -3706,6 +3842,26 @@ mod report_tests {
         );
         seen.output(events);
         assert_eq!(seen.reports, vec![milestone("café")]);
+    }
+
+    #[tokio::test]
+    async fn claude_legacy_reports_ignore_blocks_in_a_streamed_message_start() {
+        let bytes = WIRE_REPORTS
+            .scope(
+                report_spec(SPEC),
+                wire(Provider::Claude, None, vec![
+                    emit(init()),
+                    emit(stream(json!({
+                        "type": "message_start",
+                        "message": {"id": "m", "content": [{"type": "tool_use", "name": "Bash"}]}
+                    }))),
+                    emit(result("Queued success.")),
+                ]),
+            )
+            .await;
+        let result = terminal(&bytes);
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_eq!(result["text"], "Queued success.");
     }
 
     #[test]
@@ -4262,7 +4418,7 @@ mod report_tests {
                     cwd,
                     input: b"Synthetic prompt".to_vec(),
                     interactive: false,
-                    blank_records: false,
+                    records: crate::process::RecordMode::Json,
                     label: "run",
                 },
                 &mut |_| Ok(Reply::Nothing),

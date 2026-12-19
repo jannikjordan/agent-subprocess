@@ -152,7 +152,7 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(output: impl Input) -> Self {
+    pub(crate) fn new(output: impl Input) -> Self {
         Self {
             wire: transport::Writer::new(
                 output,
@@ -187,6 +187,11 @@ impl Writer {
     /// Queue a request and return the ID its response must carry.
     pub(crate) fn request(&mut self, method: &str, params: Value) -> io::Result<RequestId> {
         self.request_with(|writer, id| writer.send(request_frame(id, method, params)))
+            .map(|(id, ())| id)
+    }
+
+    pub(crate) fn request_without_params(&mut self, method: &str) -> io::Result<RequestId> {
+        self.request_with(|writer, id| writer.send(json!({"id":id, "method":method})))
             .map(|(id, ())| id)
     }
 
@@ -230,7 +235,7 @@ impl Writer {
         )
     }
 
-    pub(super) async fn finish(self) -> io::Result<()> {
+    pub(crate) async fn finish(self) -> io::Result<()> {
         self.wire.finish().await
     }
 }
@@ -298,7 +303,7 @@ pub(crate) async fn receive<R: AsyncBufRead + Unpin>(
     }
 }
 
-pub(super) async fn receive_raw<R: AsyncBufRead + Unpin>(
+pub(crate) async fn receive_raw<R: AsyncBufRead + Unpin>(
     reader: &mut Reader<R>,
     writer: &mut Writer,
 ) -> Result<Option<Message>, ExchangeError> {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     auth::configured_environment,
-    platform::{Platform, TemporaryDirectory},
+    platform::TemporaryDirectory,
     process::{self, Invocation, Reply},
     providers::Provider,
 };
@@ -53,14 +53,9 @@ impl Fixture {
         fs::write(path, data).unwrap();
     }
     fn discover(&self) -> Result<Screen> {
-        self.discover_on(Platform::Linux)
-    }
-    fn discover_on(&self, platform: Platform) -> Result<Screen> {
         claude::discover(
             &self.cwd,
             &self.home,
-            Some(&self.home.join("roaming")),
-            platform,
             self.env.clone(),
             None,
             None,
@@ -103,7 +98,7 @@ impl Fixture {
                     cwd: &self.cwd,
                     input: b"Synthetic".to_vec(),
                     interactive: false,
-                    blank_records: false,
+                    records: crate::process::RecordMode::Json,
                     label: "run",
                 },
                 &mut |_| Ok(Reply::Nothing),
@@ -174,64 +169,62 @@ fn nested_cases(source: Source) -> Vec<(String, Failure)> {
 }
 
 #[tokio::test]
-async fn every_key_layer_os_and_managed_combination_refuses_before_child() {
-    for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
-        for managed in [false, true] {
-            for layer in 0..6 {
-                let mut fixture = Fixture::new();
-                let (root, main) = fixture.worktree();
-                let alternate = fixture.home.join("alternate");
-                if layer == 1 {
-                    fixture.env.insert(
-                        "CLAUDE_CONFIG_DIR".into(),
-                        alternate.clone().into_os_string(),
-                    );
-                }
-                let paths = [
-                    fixture.user(),
-                    alternate.join("settings.json"),
-                    fixture.cwd.join(".claude/settings.json"),
-                    fixture.cwd.join(".claude/settings.local.json"),
-                    root.join(".claude/settings.local.json"),
-                    main.join(".claude/settings.local.json"),
-                ];
-                let path = &paths[layer];
-                let source = match layer {
-                    0 | 1 => Source::User,
-                    2 => Source::Project,
-                    _ => Source::Local,
-                };
-                let policy = path.parent().unwrap().join("managed-settings.json");
-                let argv = fixture.fake();
-                let cases = claude::REFUSED.split_ascii_whitespace().chain(claude::REDIRECTIONS.split_ascii_whitespace()).map(|key| {
+async fn every_key_layer_and_managed_combination_refuses_before_child() {
+    for managed in [false, true] {
+        for layer in 0..6 {
+            let mut fixture = Fixture::new();
+            let (root, main) = fixture.worktree();
+            let alternate = fixture.home.join("alternate");
+            if layer == 1 {
+                fixture.env.insert(
+                    "CLAUDE_CONFIG_DIR".into(),
+                    alternate.clone().into_os_string(),
+                );
+            }
+            let paths = [
+                fixture.user(),
+                alternate.join("settings.json"),
+                fixture.cwd.join(".claude/settings.json"),
+                fixture.cwd.join(".claude/settings.local.json"),
+                root.join(".claude/settings.local.json"),
+                main.join(".claude/settings.local.json"),
+            ];
+            let path = &paths[layer];
+            let source = match layer {
+                0 | 1 => Source::User,
+                2 => Source::Project,
+                _ => Source::Local,
+            };
+            let policy = path.parent().unwrap().join("managed-settings.json");
+            let argv = fixture.fake();
+            let cases = claude::REFUSED.split_ascii_whitespace().chain(claude::REDIRECTIONS.split_ascii_whitespace()).map(|key| {
                     let data = json!({key: if key == "env" { json!({"FUTURE_PROVIDER_SELECTOR":"synthetic-private"}) } else { json!(true) }}).to_string();
                     let error = if claude::REDIRECTIONS.split_ascii_whitespace().any(|known| known == key) { failed(Refusal::Federation) } else { denied(source, if key == "env" { "env.FUTURE_PROVIDER_SELECTOR" } else {key}) };
                     (data, error)
                 }).chain(nested_cases(source));
-                for (data, expected) in cases {
-                    if managed {
-                        fixture.write(&policy, &data);
-                    }
-                    fixture.write(path, &data);
-                    let failure = match fixture.discover_on(platform) {
-                        Ok(screen) => {
-                            fixture.run(&argv, &screen).await.unwrap();
-                            panic!("risky layer {layer} admitted on {platform:?}")
-                        }
-                        Err(failure) => failure,
-                    };
-                    assert_eq!(failure, expected);
-                    assert!(!fixture.temp.path().join("observations.jsonl").exists());
-                    fs::remove_file(path).unwrap();
-                    if managed {
-                        assert_eq!(fs::read_to_string(&policy).unwrap(), data);
-                    }
+            for (data, expected) in cases {
+                if managed {
+                    fixture.write(&policy, &data);
                 }
-                fixture.write(path, COMPATIBLE_SETTINGS);
-                let screen = fixture.discover_on(platform).unwrap();
-                fixture.run(&argv, &screen).await.unwrap();
-                assert!(fixture.temp.path().join("observations.jsonl").exists());
+                fixture.write(path, &data);
+                let failure = match fixture.discover() {
+                    Ok(screen) => {
+                        fixture.run(&argv, &screen).await.unwrap();
+                        panic!("risky layer {layer} admitted")
+                    }
+                    Err(failure) => failure,
+                };
+                assert_eq!(failure, expected);
+                assert!(!fixture.temp.path().join("observations.jsonl").exists());
+                fs::remove_file(path).unwrap();
+                if managed {
+                    assert_eq!(fs::read_to_string(&policy).unwrap(), data);
+                }
             }
+            fixture.write(path, COMPATIBLE_SETTINGS);
+            let screen = fixture.discover().unwrap();
+            fixture.run(&argv, &screen).await.unwrap();
+            assert!(fixture.temp.path().join("observations.jsonl").exists());
         }
     }
 }
@@ -293,31 +286,23 @@ fn parser_depth_entry_and_byte_limits_are_bounded() {
 }
 
 #[test]
-fn federation_presence_is_refused_without_reading_selector_contents_on_every_os() {
-    for platform in [Platform::Darwin, Platform::Linux, Platform::Win32] {
-        for file in ["active_config", "configs/default.json"] {
-            let fixture = Fixture::new();
-            let roaming = fixture.home.join("roaming");
-            let root = claude::federation_root(platform, &fixture.home, Some(&roaming)).unwrap();
-            fixture.write(root.join(file), b"\xffPRIVATE_NOT_JSON");
-            expect(
-                claude::discover(
-                    &fixture.cwd,
-                    &fixture.home,
-                    Some(&roaming),
-                    platform,
-                    fixture.env.clone(),
-                    None,
-                    None,
-                    Instant::now() + Duration::from_secs(2),
-                )
-                .err()
-                .unwrap(),
-                Refusal::Federation,
-            );
-        }
+fn federation_selectors_are_never_opened_or_witnessed() {
+    let fixture = Fixture::new();
+    for root in [
+        fixture.home.join(".config/anthropic"),
+        fixture.home.join("roaming/Anthropic"),
+    ] {
+        let active = root.join("active_config");
+        let default = root.join("configs/default.json");
+        fixture.write(&active, b"\xffPRIVATE_NOT_JSON");
+        fixture.write(&default, b"\xffPRIVATE_NOT_JSON");
+
+        let screen = fixture.discover().unwrap();
+        assert!(screen.witnesses.iter().all(|w| !w.path.starts_with(&root)));
+        fixture.write(&active, b"changed");
+        fs::remove_file(default).unwrap();
+        screen.recheck(&fixture.env).unwrap();
     }
-    assert!(claude::federation_root(Platform::Win32, Path::new("/home"), None).is_err());
 }
 
 #[test]
@@ -471,7 +456,6 @@ fn shared_registry_supports_codex_without_claude_specific_discovery() {
         Source::Local,
         Source::Ancestor,
         Source::System,
-        Source::Federation,
     ] {
         let error = risky(Provider::Codex, source, "model_provider");
         assert!(
@@ -513,18 +497,14 @@ async fn drift_stops_the_fake_and_waits_for_cleanup_without_replaying() {
 
 #[tokio::test]
 async fn non_key_refusals_never_execute_the_fake() {
-    for case in 0..6 {
+    for case in 0..5 {
         let fixture = Fixture::new();
         let argv = fixture.fake();
         match case {
             0 => fixture.write(fixture.user(), br#"{"hooks":{"x":1,"x":2}}"#),
             1 => fixture.write(fixture.user(), b"[]"),
             2 => fixture.write(fixture.user(), br#"{"profile":"private"}"#),
-            3 => fixture.write(
-                fixture.home.join(".config/anthropic/active_config"),
-                b"private",
-            ),
-            4 => fixture.write(fixture.cwd.join(".git"), b"gitdir: missing"),
+            3 => fixture.write(fixture.cwd.join(".git"), b"gitdir: missing"),
             _ => fixture.write(fixture.user(), vec![b' '; MAX_FILE + 1]),
         }
         if let Ok(screen) = fixture.discover() {
@@ -695,8 +675,6 @@ fn macscreen_env_shapes_and_effort_caps() {
         let error = claude::discover(
             &f.cwd,
             &f.home,
-            None,
-            Platform::Darwin,
             f.env.clone(),
             None,
             Some("high"),
@@ -858,4 +836,21 @@ fn macscreen_model_specific_caps_and_exemptions() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn git_config_distinguishes_comment_backslashes_from_continuation() {
+    for comment in ["# comment", "; comment"] {
+        let config = format!("[core] {comment}\\\n bare = \"false\" {comment}\\\n");
+        assert!(super::ordinary_git_config(config.as_bytes()));
+    }
+    assert!(super::ordinary_git_config(
+        b"[remote \"a#b;c\"]\n url = \"https://example.test/a#b;c\" # comment\\\n"
+    ));
+    assert!(!super::ordinary_git_config(
+        b"[core]\n bare = false\\\n[include]\n path = other\n"
+    ));
+    assert!(!super::ordinary_git_config(
+        b"[core]\n bare = \"false#still quoted\\\n[include]\n path = other\n"
+    ));
 }

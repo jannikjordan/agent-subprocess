@@ -33,6 +33,7 @@ pub mod hooks;
 #[cfg(not(debug_assertions))]
 #[path = "hooks/disabled.rs"]
 mod hooks;
+mod host_auth;
 mod operation;
 pub mod platform;
 mod process;
@@ -49,6 +50,7 @@ mod run_test_hooks;
 mod schema_subset;
 mod session;
 mod time;
+mod trust;
 mod user_cli;
 
 use process::{Stop, StopHandle, StopReason, stop_channel};
@@ -161,6 +163,9 @@ async fn dispatch(
         }
         unreachable!();
     }
+    if matches!(&first, Inbound::Auth(..)) {
+        writer.monitor_auth_output(stop_handle.clone());
+    }
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             match frame {
@@ -174,13 +179,18 @@ async fn dispatch(
             let deadline = operation::deadline_after(request.deadline_seconds, start);
             let outcome = operation::run(request, writer, &stop, deadline).await;
             // The run still owns resources the provider may be reading.
-            process::settle_orphans().await;
-            writer.finish_run(outcome.finish(&stop));
+            let cleanup = process::settle_orphans(deadline).await;
+            writer.finish_run(outcome.finish(&stop, cleanup.err()));
+        }
+        Inbound::Auth(id, request) => host_auth::run(id, request, writer, &stop, start).await,
+        Inbound::WorkspaceTrust(id, request) => {
+            writer.finish_trust(trust::run(id, request, &stop, start).await)
         }
         Inbound::Inventory(request) => {
+            let deadline = operation::deadline_after(request.deadline_seconds, start);
             let entries = operation::inventory(request, &stop, start).await;
-            process::settle_orphans().await;
-            writer.finish_inventory(operation::finish_inventory(entries, &stop));
+            let cleanup = process::settle_orphans(deadline).await;
+            writer.finish_inventory(operation::finish_inventory(entries, &stop, cleanup.err()));
         }
         Inbound::InvalidRun {
             run_id,

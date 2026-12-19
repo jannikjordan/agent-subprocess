@@ -40,6 +40,18 @@ through your account.
    when the CLI itself should open a file relative to its working directory.
    Python-side file loading uses the application's own permissions.
 
+## Sign in to the provider CLI
+
+**Prerequisite.** Codex device-code sign-in must be enabled in ChatGPT
+Settings > Security (device code authorization). The library cannot enable it.
+
+Use the host authentication API for Codex device sign-in or Claude
+terminal sign-in, and for account status and sign-out. Codex sign-out also
+succeeds when the profile is already signed out. Codex logout failed on
+the tested Linux profile without a Secret Service keyring. The library
+returned a fixed explanation for the provider's recognized failure reason.
+[Host authentication](session-contract.md#host-authentication)
+
 ## Wait for a one-shot result
 
 This example loads instructions from a trusted file chosen by the application.
@@ -281,9 +293,10 @@ working `flock`, with no cross-host guarantee.
 [Claim validation and recovery](protocol.md#session-writer-claims)
 
 Use the native resume command with the ID to hand off a persistent session.
-Close the current writer before opening the other app. For Claude, the
-workspace must already be trusted in the terminal UI.
-[Verified handoff configurations](verification.md#interactive-release-evidence)
+Close the current writer before opening the other app. A Claude TUI handoff
+requires accepting workspace trust before continuing the conversation.
+[macOS checks](verification.md#interactive-release-evidence)
+and [Linux and Windows checks](verification.md#interactive-rows-on-linux-and-windows-2026-12-18)
 [Titles and handoff contract](session-contract.md#closing-titles-and-resume)
 
 ## Run from an existing job queue
@@ -304,3 +317,182 @@ workspace must already be trusted in the terminal UI.
 Use the app's transcript retention and access rules. Keep raw tool output and
 provider diagnostics out of browser responses. See the [integration checks](verification.md#consuming-project-checks)
 before enabling a live entry point.
+
+### Check native tools for a background run
+
+Use the operation-scoped inventory for the worker and provider that will
+run the job.
+
+```python
+_, claude = await client.list_providers(operation="run")
+checks = {
+    item.name: item
+    for item in claude.feature_status(operation="run", permissions="prompt_only")
+}
+search = checks["web_search"]
+if search.available:
+    result = await client.run(RunRequest(
+        "claude",
+        workspace,
+        Prompt.text("Use web search to find the official Python documentation on context managers."),
+        native_tools=["web_search"],
+    ))
+else:
+    print(search.message)
+```
+
+Pass a candidate list to `feature_status(native_tools=[...], operation="run")`
+to check it against the rest of the selection. Treat `live_verified=False`
+as a provisional route. Restricted Codex runs refuse `web_search` before launch.
+See the [provider tool table](providers.md#native-tools)
+for tool reach and runtime limits.
+
+## Maintain native workspace trust
+
+The Python SDK exposes async `Client.inspect_workspace_trust`,
+`Client.grant_workspace_trust` and `Client.revoke_workspace_trust`. Native
+trust persists in the selected worker profile. Later provider sessions can
+load workspace settings, instructions, hooks and tool servers based on
+that trust. The separate `workspace_trusted` run acknowledgement still
+applies to each configured run.
+
+Native trust grants and revocations passed live for Codex and Claude Code
+on Linux, macOS and Windows. Windows checks covered elevated and filtered
+tokens. Claude's configured-run deny, allow, deny sequence passed on Linux
+and macOS. On Windows, the native CLI confirmed that a linked checkout
+inherited and lost trust. Claude's configured-run sequence on Windows
+remains unverified. [Trust verification](verification.md#follow-up-trust-checks-2026-12-18)
+The minimum versions are Codex 0.178.0 and Claude Code 2.1.351. Each eligible
+build must also pass runtime store, policy and readback checks. Codex
+uses `config.toml` in its default profile or the absolute `CODEX_HOME`.
+Claude uses `.claude.json` in the home directory or the absolute
+`CLAUDE_CONFIG_DIR`. Managed policy takes precedence. Claude
+trust maintenance checks system policy files, macOS managed preferences
+or Windows registry policy where applicable, and the profile's local
+server-managed settings cache. Run Claude once in this profile so the cache is current, then
+close it before opening the maintenance window. The library only sees
+server policy already delivered to that cache. The cache file can be
+absent when the profile receives no server-managed policy. Codex App
+Server startup may create ancillary files in the selected profile, even
+during preview or inspection. Trust-store verification covers `config.toml`, while the
+host maintenance window covers the entire profile. Codex checks the parent
+and sibling directories for trust changes. Use a workspace parent with at
+most 128 entries and 31 sibling directories. Codex deletes project tables
+that contain only trust on revoke. Move comments attached to the trust entry
+or to a table that revoke would delete before requesting a preview. Claude
+revoke removes the trust field and keeps the project entry, even if it
+becomes empty. When grant adds a trust field to an existing project entry,
+revoke restores that entry's original bytes if no other edits intervene.
+Trust edits preserve the order, whitespace and final newline of unrelated
+content.
+On Windows, the library uses Claude's forward-slash project key and
+preserves its case. It refuses paths whose Unicode spelling would change
+under Claude's NFC normalization. Inspect ignores legacy backslash trust entries.
+Revoke removes the trust field from the exact legacy backslash entry.
+[Claude managed settings](https://code.claude.com/docs/en/managed-settings)
+
+The process account needs OS access to read the store and acquire the
+sidecar lock. The CLI or adapter needs OS access to apply changes.
+The adapter follows profile and store symlinks and checks that they still
+resolve to the same target before writing. A missing store represents empty
+trust state. A confirmed change initializes it through the provider's
+writer. Preview and inspection leave the store file absent.
+
+Claude stages a file beside the resolved store, flushes it, and renames
+it into place. On Unix, staging starts with the existing read, write and
+execute bits, subject to the umask, or `0600` for a new store. After
+writing, the adapter reapplies the full existing mode, including special
+bits. If `fchmod` returns `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`, `EINVAL`
+or `EPERM`, the replacement retains its creation permissions. Other mode
+errors stop the atomic write. The OS assigns ownership, ACLs and labels.
+Windows assigns the replacement's owner and permissions. Preview refuses
+read-only or delete-locked stores. Windows checks staging and rename access
+during apply. The adapter refuses alternate data streams because replacement
+would discard them.
+
+Windows live qualification on dev revision `0d4f2c2` passed with elevated
+and filtered tokens and covered an Administrators-owned store. Claude Code's
+native trust check reported trusted after grant and untrusted after revoke.
+
+[Claude Code 2.1.352 package](https://registry.npmjs.org/@anthropic-ai%2fclaude-code/2.1.352)
+[Codex config writer](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/utils/path-utils/src/lib.rs#L86)
+
+A replacement updates the selected store path. Other hard links retain the
+previous file. The SDK sets `report.splits_hard_links` when a preview
+proposes this split or a verified change completes it.
+
+The private directory for Claude's version check can be under the user's
+home, including the default Windows temporary directory. If the selected
+temporary directory is inside the workspace or Claude's settings
+directory, the operation refuses and identifies the overlap. The version
+check also refuses a temporary directory with checkout or Claude project
+configuration in its ancestry.
+
+Pass an existing, canonical, absolute path to the exact folder the
+provider will trust. The operation refuses the home and filesystem roots,
+workspace aliases, ambiguous keys, redirected subfolders and linked
+checkouts. A scope error can provide an effective root for display and a
+new request.
+A main checkout with any registered linked checkout cannot receive a
+grant. Trust can cover descendants. A linked checkout created after a
+main-checkout grant can inherit trust. Codex and Claude report
+`future_linked_checkouts="may_inherit"` in the grant preview for a main
+checkout. Show this effect when confirming a grant. Revoking a main checkout
+can remove inherited trust from registered linked checkouts. Codex verifies
+the expected loss of inherited trust in its parent and sibling readbacks.
+
+The host must exclude all writers to the profile and its aliases before
+each call, including native, IDE, background, SDK and manual writers. Hold
+that exclusion, including protection against workspace and profile path
+replacement, through readback and helper shutdown. The sidecar serializes
+library writes and the host must enforce the wider window. Inspection and
+preview check the store without creating or acquiring a sidecar. The empty
+sidecar persists beside the resolved store, for example
+`.agent-subprocess-config.toml.lock`. Keep it in place so overlapping
+calls lock the same file. New locks use OS-assigned permissions and
+existing locks keep their permissions.
+
+For each mutation, preview the selected action with `dry_run=True`.
+Render the workspace and profile paths literally with direction isolation,
+without parsing markup or control sequences. Show the action, the prior
+and proposed stored and effective decisions, any inherited source, and the
+effect on future checkouts. Show `report.preview_note` when present and
+explain the effect if `report.splits_hard_links` is true. Ask for explicit
+confirmation of that preview. Keep paths, tokens and reports out of logs. For example, inside exclusive
+maintenance windows held by the host:
+
+```python
+preview = await client.grant_workspace_trust(
+    "codex", folder, maintenance_window=True, dry_run=True
+)
+# Display preview.report and obtain explicit confirmation before applying.
+if confirmed:
+    result = await client.grant_workspace_trust(
+        "codex", folder, maintenance_window=True, consent=True,
+        preview_token=preview.report.preview_token,
+    )
+```
+
+The host may release its window while the user reviews the preview.
+Reacquire it before apply. A stale preview or action change requires a
+fresh preview and confirmation. To reverse a change, preview the inverse
+against the current state and ask again. Revoke removes stored positive
+trust and preserves an explicit denial. A moved or deleted folder's
+stale entry needs native or manual cleanup.
+
+Read both states on the result, including `WorkspaceTrustError.result`.
+Keep profile admission closed while `helper_state` is `unconfirmed`.
+On macOS, the core polls helper descendants during Codex trust operations.
+If the core observes a descendant leave the helper's process group or
+cannot confirm settlement, it skips readback and reports an unknown
+mutation state. A descendant can keep running after the operation ends,
+including one that reparented before the core observed it. Helpers
+launched by `launchd` are outside the process tree.
+After confirmed teardown, an `unknown` mutation permits a new
+inspection under a verified window. Use that result to decide whether
+to offer another preview. Avoid automatic mutation retries after
+cancellation, caller loss or an uncertain result.
+
+The [core protocol](protocol.md#workspace-trust) describes the wire format.
+The [2026-12-18 live checks](verification.md#live-signed-in-checks-2026-12-18)
+record the tested CLI versions and results for each operating system.

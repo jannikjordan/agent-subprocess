@@ -10,9 +10,12 @@ your Python SDK and core setup before signing in to a provider.
 | Task | Guide |
 | --- | --- |
 | Call the library from a script, personal assistant or job worker | [Integration guide](integration.md) |
+| Sign in to Codex or Claude Code, check account status or sign out | [Host authentication](session-contract.md#host-authentication) |
+| Inspect or manage native workspace trust | [Workspace trust operations](session-contract.md#workspace-trust-operations) |
 | Request a validated final object | [Structured output](session-contract.md#structured-output) |
 | Display model-reported milestones | [Task reports and route limits](session-contract.md#task-reports) |
-| Continue a chat in the native terminal UI | [Handoff contract](session-contract.md#closing-titles-and-resume) |
+| Continue a chat in the native CLI | [Handoff contract](session-contract.md#closing-titles-and-resume) |
+| Check one-shot native tool eligibility | [Native tools](providers.md#native-tools) |
 | Require native live text | [Answer deltas and current refusals](session-contract.md#answer-deltas) |
 | Look up request fields, events and error codes | [Python session contract](session-contract.md) |
 | Check CLI versions, installation paths or permission modes | [Provider compatibility](providers.md) |
@@ -21,6 +24,7 @@ your Python SDK and core setup before signing in to a provider.
 | Pin a revision, report a bug or prepare a release | [Versions and issues](versioning.md) |
 | Embed Claude Code or Codex as an interactive chat | [Embedding guide](integration.md#embed-an-interactive-chat) and [offline console example](../examples/python/assistant_sidebar/README.md) |
 | Choose permission modes, persistent chat or ephemeral chat | [Interactive session contract](session-contract.md#interactive-sessions) |
+| Inspect, grant or revoke native trust | [Workspace trust](integration.md#maintain-native-workspace-trust) |
 | Read the design of the Rust core and the roadmap for more SDKs | [Architecture plan](architecture.md) |
 | Read the core wire protocol or add a conformance case | [Core protocol](protocol.md) |
 | Write or extend an SDK conformance runner | [SDK runner contract](sdk-conformance.md) |

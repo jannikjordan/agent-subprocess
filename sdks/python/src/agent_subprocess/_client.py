@@ -16,10 +16,11 @@ from pathlib import Path
 from typing import Literal
 
 from . import _protocol_tables
+from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_rules import preflight
-from ._core import CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
+from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
-    EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult, RunSettingError,
+    EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult,
     SessionRequest, TaskReport,
 )
 from ._session_api import AssistantSession, _ReceiptDispatcher, offer_session_event
@@ -27,6 +28,7 @@ from ._session_events import CommandResult, SessionError, SessionFailure, Sessio
 from ._session_wire import encode_command
 from ._session_queue import CreditedSessionQueue
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
+from ._trust import TrustOperation, WorkspaceTrustError, WorkspaceTrustResult
 from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
@@ -279,11 +281,11 @@ class Client:
 
     async def list_providers(
         self, *, include_usage: bool = False, deadline_seconds: float = 15,
-        operation: Literal["run", "interactive"] | None = None
+        operation: Literal["run", "interactive", "auth"] | None = None
     ) -> tuple[ProviderInfo, ProviderInfo]:
         """Read provider snapshots without inference; operation opts into extra capability probes."""
-        if operation is not None and operation not in ("run", "interactive"):
-            raise ValueError("operation must be run or interactive.")
+        if operation is not None and operation not in ("run", "interactive", "auth"):
+            raise ValueError("operation must be run, interactive or auth.")
         if type(include_usage) is not bool:
             raise ValueError("include_usage must be a boolean.")
         try:
@@ -301,6 +303,106 @@ class Client:
             raise
         codex, claude = finished.result  # type: ignore[misc]
         return codex, claude
+
+    def _auth(self, provider: Provider, action: AuthAction, method: AuthMethod | None, seconds: float) -> AuthSession:
+        if not isinstance(provider, str) or provider not in _protocol_tables.PROVIDERS:
+            raise ValueError("provider must be codex or claude.")
+        try:
+            _deadline(seconds)
+        except WireError as error:
+            raise ValueError(error.message) from None
+        return AuthSession(self._core, provider, action, method, seconds, self._executables.get(provider))
+
+    @asynccontextmanager
+    async def start_sign_in(
+        self, provider: Provider, *, method: AuthMethod, deadline_seconds: float = 900,
+    ) -> AsyncIterator[AuthSession]:
+        """Start sign-in and cancel any pending attempt on context exit.
+
+        Codex device-code sign-in must be enabled in ChatGPT Settings > Security
+        (device code authorization). The library cannot enable it.
+        """
+        if not isinstance(method, str) or method not in _protocol_tables.AUTH_METHODS:
+            raise ValueError("method must be browser, device or terminal.")
+        session = self._auth(provider, "sign_in", method, deadline_seconds)
+        try:
+            yield session
+        finally:
+            await session.cancel()
+
+    async def _auth_once(self, provider: Provider, action: AuthAction, seconds: float) -> AuthResult:
+        session = self._auth(provider, action, None, seconds)
+        try:
+            return await session.wait()
+        finally:
+            await session.cancel()
+
+    async def auth_status(self, provider: Provider, *, deadline_seconds: float = 15) -> AuthResult:
+        """Read account and subscription eligibility without refreshing credentials."""
+        return await self._auth_once(provider, "status", deadline_seconds)
+
+    async def sign_out(self, provider: Provider, *, deadline_seconds: float = 30) -> AuthResult:
+        """Sign out through the installed CLI and verify the resulting snapshot."""
+        return await self._auth_once(provider, "sign_out", deadline_seconds)
+
+    async def inspect_workspace_trust(
+        self, provider: Provider, folder: str | Path, *, maintenance_window: bool,
+        deadline_seconds: float = 15,
+    ) -> WorkspaceTrustResult:
+        """Read native workspace trust under a host-enforced maintenance window."""
+        return await self._workspace_trust(provider, folder, "inspect", maintenance_window, deadline_seconds)
+
+    async def grant_workspace_trust(
+        self, provider: Provider, folder: str | Path, *, maintenance_window: bool,
+        dry_run: bool = False, consent: bool = False, preview_token: str | None = None,
+        deadline_seconds: float = 15,
+    ) -> WorkspaceTrustResult:
+        """Preview or apply a grant of native workspace trust."""
+        return await self._workspace_trust(provider, folder, "grant", maintenance_window,
+                                           deadline_seconds, dry_run, consent, preview_token)
+
+    async def revoke_workspace_trust(
+        self, provider: Provider, folder: str | Path, *, maintenance_window: bool,
+        dry_run: bool = False, consent: bool = False, preview_token: str | None = None,
+        deadline_seconds: float = 15,
+    ) -> WorkspaceTrustResult:
+        """Preview or apply removal of the exact native workspace trust grant."""
+        return await self._workspace_trust(provider, folder, "revoke", maintenance_window,
+                                           deadline_seconds, dry_run, consent, preview_token)
+
+    async def _workspace_trust(
+        self, provider, folder, action, maintenance_window, deadline, dry_run=False,
+        consent=False, preview_token=None,
+    ) -> WorkspaceTrustResult:
+        operation = TrustOperation(provider, folder, action, deadline, maintenance_window,
+                                   dry_run, consent, preview_token, self._executables.get(provider))
+        transport = CoreTransport(self._core, operation, lambda frame: None)
+        cancel_by = None
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                result = (await transport.result()).result
+                break
+            except asyncio.CancelledError:
+                if cancel_by is None:
+                    cancel_by = loop.time() + WATCHDOG_SECONDS
+                transport.cancel()
+        assert isinstance(result, WorkspaceTrustResult)
+        if cancel_by is not None:
+            async with asyncio.timeout_at(cancel_by) as timeout:
+                while not timeout.expired():
+                    try:
+                        await transport.closed()
+                        break
+                    except asyncio.CancelledError:
+                        continue
+            # The transport keeps draining after cancellation. A lost frame cannot
+            # prove that the core's provider children have stopped.
+            result = replace(result, outcome="error", code="cancelled",
+                             reason="workspace_trust_cancelled", message="Workspace trust operation cancelled.")
+        if result.outcome == "error":
+            raise WorkspaceTrustError(result)
+        return result
 
     @asynccontextmanager
     async def start(self, request: RunRequest) -> AsyncIterator[Session]:

@@ -35,14 +35,20 @@ pub(crate) trait DecodeFrame: Sized {
 pub(crate) struct Reader<R, T> {
     pub(crate) input: R,
     line: Vec<u8>,
+    limit: usize,
     frame: std::marker::PhantomData<fn() -> T>,
 }
 
 impl<R: AsyncBufRead + Unpin, T: DecodeFrame> Reader<R, T> {
     pub(crate) fn new(input: R) -> Self {
+        Self::with_limit(input, MAX_LINE_BYTES)
+    }
+
+    pub(crate) fn with_limit(input: R, limit: usize) -> Self {
         Self {
             input,
             line: Vec::new(),
+            limit,
             frame: std::marker::PhantomData,
         }
     }
@@ -53,7 +59,7 @@ impl<R: AsyncBufRead + Unpin, T: DecodeFrame> Reader<R, T> {
 
     /// Read and decode one frame. A framing error ends the connection.
     pub(crate) async fn next(&mut self) -> std::result::Result<Option<T>, ReadError> {
-        let remaining = MAX_LINE_BYTES - self.line.len();
+        let remaining = self.limit - self.line.len();
         (&mut self.input)
             .take(remaining as u64)
             .read_until(b'\n', &mut self.line)
@@ -66,7 +72,7 @@ impl<R: AsyncBufRead + Unpin, T: DecodeFrame> Reader<R, T> {
                 self.line.clear();
                 message.map(Some)
             }
-            Some(_) if self.line.len() == MAX_LINE_BYTES => Err(ReadError::LineTooLong),
+            Some(_) if self.line.len() == self.limit => Err(ReadError::LineTooLong),
             Some(_) => Err(ReadError::UnterminatedLine),
         }
     }

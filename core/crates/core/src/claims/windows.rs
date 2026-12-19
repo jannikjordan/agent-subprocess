@@ -23,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
     FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
-    GetVolumePathNameW, OPEN_ALWAYS, QueryDosDeviceW, READ_CONTROL,
+    GetVolumePathNameW, OPEN_ALWAYS, OPEN_EXISTING, QueryDosDeviceW, READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
@@ -88,7 +88,7 @@ pub(crate) fn verified_drive(path: &Path) -> Option<u8> {
     mapped_drive(path, &mut vec![0; 32_768])
 }
 
-fn verified_volume_root(path: &Path) -> Option<&Path> {
+pub(crate) fn verified_volume_root(path: &Path) -> Option<&Path> {
     let mut buffer = vec![0u16; 32_768];
     let drive = mapped_drive(path, &mut buffer)?;
     let wide_path = platform::wide_path(path);
@@ -188,7 +188,7 @@ impl Namespace {
         Ok(())
     }
 
-    pub(super) fn verify_directory(&self, path: &Path, private: bool) -> io::Result<()> {
+    pub(crate) fn verify_directory(&self, path: &Path, private: bool) -> io::Result<()> {
         let file = OpenOptions::new()
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -197,17 +197,44 @@ impl Namespace {
         self.verify(&file, true, private, default_profile_container(path))
     }
 
-    pub(super) fn open_file(&self, path: &Path) -> io::Result<File> {
+    pub(crate) fn open_file(&self, path: &Path) -> io::Result<File> {
         let descriptor = self.descriptor("")?;
+        let file = Self::open_lock(
+            path,
+            &descriptor.attributes(),
+            GENERIC_READ | GENERIC_WRITE,
+            OPEN_ALWAYS,
+        )?;
+        self.verify_acl(&file, true, false, |_| true)?;
+        Ok(file)
+    }
+
+    /// Open a trust lock without imposing the session-claim ownership policy.
+    pub(crate) fn open_workspace_lock(path: &Path) -> io::Result<File> {
+        let open_existing = |access| Self::open_lock(path, null_mut(), access, OPEN_EXISTING);
+        match Self::open_lock(path, null_mut(), GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                open_existing(GENERIC_READ).or_else(|_| open_existing(GENERIC_WRITE))
+            }
+            result => result,
+        }
+    }
+
+    fn open_lock(
+        path: &Path,
+        security: *const windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+        access: u32,
+        disposition: u32,
+    ) -> io::Result<File> {
         let path = platform::wide_path(path);
         // SAFETY: the path and descriptor stay alive and a successful handle is ours.
         let handle = unsafe {
             CreateFileW(
                 path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
-                &descriptor.attributes(),
-                OPEN_ALWAYS,
+                security,
+                disposition,
                 FILE_FLAG_OPEN_REPARSE_POINT,
                 null_mut(),
             )
@@ -216,7 +243,13 @@ impl Namespace {
             return Err(io::Error::last_os_error());
         }
         let file = unsafe { File::from_raw_handle(handle) };
-        self.verify(&file, false, true, false)?;
+        let info = file.metadata()?;
+        if !info.is_file()
+            || info.len() != 0
+            || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         Ok(file)
     }
 
@@ -247,6 +280,23 @@ impl Namespace {
         default_container: bool,
         descriptor_check: impl FnOnce(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) -> bool,
     ) -> io::Result<()> {
+        Self::inspect_acl(
+            file,
+            |owner, acl| {
+                // SAFETY: both pointers are valid for the duration of this callback.
+                unsafe {
+                    self.trusted(owner, private) && self.safe_acl(acl, private, default_container)
+                }
+            },
+            descriptor_check,
+        )
+    }
+
+    fn inspect_acl(
+        file: &File,
+        allowed: impl FnOnce(PSID, *const ACL) -> bool,
+        descriptor_check: impl FnOnce(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) -> bool,
+    ) -> io::Result<()> {
         let (mut owner, mut acl, mut descriptor) = (null_mut(), null_mut(), null_mut());
         // SAFETY: the handle and out pointers are valid. Both outputs point into descriptor.
         let status = unsafe {
@@ -264,10 +314,7 @@ impl Namespace {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
-        // SAFETY: the returned owner and ACL are valid until descriptor is freed.
-        let allowed = unsafe {
-            self.trusted(owner, private) && self.safe_acl(acl, private, default_container)
-        } && descriptor_check(descriptor);
+        let allowed = allowed(owner, acl) && descriptor_check(descriptor);
         unsafe { LocalFree(descriptor) };
         if !allowed {
             return Err(io::ErrorKind::PermissionDenied.into());

@@ -1,0 +1,1219 @@
+"""Exercise the public auth API through the real core and a synthetic App Server."""
+
+import asyncio
+import json
+import os
+import pickle
+import subprocess
+import sys
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from _repository import REPOSITORY
+from _binaries import fake_cli, fake_core, needs_debug_core, real_core
+from _scenarios import install_sidecar, launches, observations, read_observations, wait_for_path, workspace_directory, write_scenario
+
+from agent_subprocess import AuthDeviceChallenge, AuthFinished, AuthStarted, AuthTerminalStarted, Client
+from agent_subprocess._auth import AuthOperation
+from agent_subprocess._wire import WireError
+
+LOGIN_ID = "00000000-0000-4000-8000-00000000aabb"
+DEVICE_TIMEOUT_HINT = (
+    "If the verification page reported an error, check that device code authorization is enabled "
+    "in ChatGPT Settings > Security."
+)
+STALE_ID = "00000000-0000-4000-8000-00000000bbbb"
+OUT = {"account": None, "requiresOpenaiAuth": True}
+ELIGIBLE = {"account": {"type": "chatgpt", "planType": "plus", "email": None}, "requiresOpenaiAuth": True}
+HANDSHAKE = [
+    {"expect": {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "agent_subprocess"}}}},
+    {"send": {"id": 1, "result": {"userAgent": "fake/1", "codexHome": {"$var": "codex_home"},
+                                 "platformFamily": "synthetic", "platformOs": "synthetic"}}},
+    {"expect": {"method": "initialized"}, "exact": True},
+]
+
+
+def read_account(number, result):
+    return [
+        {"expect": {"id": number, "method": "account/read", "params": {"refreshToken": False}}, "exact": True},
+        {"send": {"id": number, "result": result}},
+    ]
+
+
+def completed(login_id, success, error=None):
+    return {"send": {"method": "account/login/completed",
+                     "params": {"loginId": login_id, "success": success, "error": error}}}
+
+
+def start():
+    return {"expect": {"id": 2, "method": "account/login/start",
+                       "params": {"type": "chatgptDeviceCode"}}, "exact": True}
+
+
+def challenge(code, **fields):
+    return {"send": {"id": 2, "result": {
+        "type": "chatgptDeviceCode", "loginId": LOGIN_ID,
+        "verificationUrl": "https://auth.openai.com/codex/device", "userCode": code, **fields,
+    }}}
+
+
+@needs_debug_core
+class HostAuthTest(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        real_core()
+        self.root = Path(self.enterContext(workspace_directory())).resolve()
+        self.home = self.root / "codex-home"
+        self.home.mkdir()
+        self.enterContext(patch.dict(os.environ, {
+            "CODEX_HOME": str(self.home),
+            "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
+        }))
+        self.sentinel = uuid.uuid4().hex[:15].upper()
+
+    def install(self, script, name="codex", **scenario):
+        binary = self.root / (name + fake_cli().suffix)
+        install_sidecar(fake_cli(), binary, {
+            "version": "codex-cli 0.178.0",
+            "record_env": ["CODEX_HOME"],
+            "session": {"script": [*HANDSHAKE, *script]},
+            **scenario,
+        }, f"{name}.observations.jsonl")
+        return Client(executables={"codex": binary})
+
+    async def test_device_early_completion_and_discarded_provider_error(self):
+        client = self.install([
+            start(),
+            completed(STALE_ID, False, self.sentinel),
+            completed(LOGIN_ID, True),
+            challenge(self.sentinel),
+            *read_account(3, ELIGIBLE),
+        ])
+        with self.assertNoLogs("agent_subprocess", level="DEBUG"):
+            async with client.start_sign_in("codex", method="device") as session:
+                events = [event async for event in session.events()]
+                result = await session.wait()
+        self.assertEqual(list(map(type, events)), [AuthStarted, AuthDeviceChallenge, AuthFinished])
+        self.assertEqual(events[1].code, self.sentinel)
+        with self.assertRaises(TypeError):
+            pickle.dumps(events[1])
+        with self.assertRaises(TypeError):
+            events[1].__getstate__()
+        self.assertEqual((result.outcome, result.status, result.plan), ("succeeded", "signed_in_eligible", "plus"))
+        entries = observations(self.root)
+        self.assertNotIn(self.sentinel, repr((events, result, entries)))
+        started = [entry for entry in launches(self.root) if "app-server" in entry["argv"] and "--listen" in entry["argv"]]
+        self.assertEqual([entry["env"]["CODEX_HOME"] for entry in started], [str(self.home)])
+
+    async def test_status_checks(self):
+        for number, (data, state) in enumerate((
+            (OUT, "signed_out"),
+            (ELIGIBLE, "signed_in_eligible"),
+            ({"requiresOpenaiAuth": True, "account": {"type": "apiKey"}}, "signed_in_ineligible"),
+            ({"requiresOpenaiAuth": False, "account": None}, "unknown"),
+            ({"requiresOpenaiAuth": False, "account": ELIGIBLE["account"]}, "unknown"),
+        )):
+            with self.subTest(state=state, number=number):
+                client = self.install(read_account(2, data), name=f"codex-status-{number}")
+                status = await client.auth_status("codex")
+                self.assertEqual(status.status, state)
+                if number == 4:
+                    self.assertEqual(status.outcome, "failed")
+
+    async def test_logout_verifies_signed_out(self):
+        updated = {"send": {"method": "account/updated", "emittedAtMs": 1,
+                            "params": {"authMode": None, "planType": None, "reason": None}}}
+        for name, final_id, prior in (
+            ("immediate", 4, [updated]),
+            ("delayed", 5, [*read_account(4, ELIGIBLE), updated]),
+        ):
+            with self.subTest(name=name):
+                client = self.install([
+                    *read_account(2, ELIGIBLE),
+                    {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+                    {"send": {"id": 3, "result": {}}},
+                    *prior, *read_account(final_id, OUT),
+                ], name=name)
+                result = await client.sign_out("codex")
+                self.assertEqual((result.outcome, result.status), ("succeeded", "signed_out"))
+                self.assertIn(read_account(final_id, OUT)[0]["expect"],
+                              [entry.get("received") for entry in observations(self.root, name)])
+
+    async def test_logout_is_idempotent(self):
+        client = self.install([*read_account(2, OUT), {"expect_eof": True}])
+        result = await client.sign_out("codex")
+        self.assertEqual((result.outcome, result.status), ("succeeded", "signed_out"))
+        methods = [entry["received"]["method"] for entry in observations(self.root) if "received" in entry]
+        self.assertEqual(methods, ["initialize", "initialized", "account/read"])
+
+    async def test_logout_rejects_unexpected_result(self):
+        for number, reply in enumerate((None, {"unexpected": True})):
+            with self.subTest(reply=reply):
+                client = self.install([
+                    *read_account(2, ELIGIBLE),
+                    {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+                    {"send": {"id": 3, "result": reply}},
+                    *read_account(4, OUT),
+                ], name=f"codex-logout-{number}")
+                result = await client.sign_out("codex")
+                self.assertEqual((result.outcome, result.error.code), ("failed", "auth_flow_failed"))
+
+    async def test_logout_verification_is_bounded(self):
+        client = self.install([
+            *read_account(2, ELIGIBLE),
+            {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+            {"send": {"id": 3, "result": {}}},
+            *read_account(4, ELIGIBLE),
+            {"expect": {"id": 5, "method": "account/read"}},
+            {"sleep_ms": 15000},
+        ])
+        result = await client.sign_out("codex", deadline_seconds=10)
+        self.assertEqual((result.outcome, result.error.code, result.status),
+                         ("failed", "auth_flow_failed", "signed_in_eligible"))
+        self.assertIn({"id": 5, "method": "account/read", "params": {"refreshToken": False}},
+                      [entry["received"] for entry in observations(self.root) if "received" in entry])
+
+    async def test_logout_rpc_error_exposes_only_safe_diagnostics(self):
+        dummy = f'{{"access_token":"{self.sentinel}","refresh_token":"dummy-value"}}'
+        known = f"logout failed: failed to delete auth from keyring: {dummy}"
+        generic = "The authentication operation could not be verified. Check the CLI and try again."
+        for number, (code, raw, expected_code, message) in enumerate((
+            (-32603, known, "auth_flow_failed", "Codex logout failed to delete auth from the keyring."),
+            (-32603, dummy, "auth_flow_failed", "The Codex App Server could not complete logout (JSON-RPC error -32603)."),
+            (123456789, known, "auth_flow_failed", generic),
+            (-32601, dummy, "unsupported_setting", "This authentication route, CLI or credential store is unsupported."),
+        )):
+            with self.subTest(code=code, case=number):
+                client = self.install([
+                    *read_account(2, ELIGIBLE),
+                    {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+                    {"send": {"id": 3, "error": {"code": code, "message": f"{raw}\n{self.sentinel}",
+                                                "data": {"auth": dummy}}}},
+                    *read_account(4, OUT),
+                ], name=f"codex-logout-error-{number}")
+                result = await client.sign_out("codex")
+                self.assertEqual((result.outcome, result.status), ("failed", "signed_in_eligible"))
+                self.assertEqual((result.error.code, result.error.message), (expected_code, message))
+
+    async def test_logout_polling_stops_at_cancellation_or_deadline(self):
+        for name, deadline, outcome in (("cancel", 10, "cancelled"), ("deadline", 2, "timed_out")):
+            with self.subTest(outcome=outcome):
+                client = self.install([
+                    *read_account(2, ELIGIBLE),
+                    {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+                    {"send": {"id": 3, "result": {}}},
+                    *read_account(4, ELIGIBLE),
+                    {"expect": read_account(5, OUT)[0]["expect"], "exact": True},
+                    {"touch": f"polling-{name}"},
+                    {"sleep_ms": 15000},
+                ], name=name)
+                session = client._auth("codex", "sign_out", None, deadline)
+                try:
+                    self.assertTrue(await wait_for_path(self.root / f"polling-{name}", deadline))
+                    wait = session.cancel() if name == "cancel" else session.wait()
+                    result = await asyncio.wait_for(wait, timeout=2.5)
+                finally:
+                    await session.cancel()
+                self.assertEqual((result.outcome, result.status), (outcome, "unknown"))
+                servers = [row for row in launches(self.root, name) if "--listen" in row["argv"]]
+                self.assertEqual(len(servers), 1)
+
+    async def test_logout_settlement_read_respects_remaining_deadline(self):
+        await self.assert_logout_settlement_read_stops(cancel=False)
+
+    async def test_logout_settlement_read_can_be_cancelled(self):
+        await self.assert_logout_settlement_read_stops(cancel=True)
+
+    async def assert_logout_settlement_read_stops(self, *, cancel):
+        client = self.install([
+            *read_account(2, ELIGIBLE),
+            {"expect": {"id": 3, "method": "account/logout"}, "exact": True},
+            {"touch": "logout-requested"},
+            {"wait_for_file": "reject-logout"},
+            {"send": {"id": 3, "error": {"code": -32603, "message": "logout failed"}}},
+        ])
+        session = client._auth("codex", "sign_out", None, 10 if cancel else 2.5)
+        try:
+            self.assertTrue(await wait_for_path(self.root / "logout-requested", 2))
+            cli = self.root / ("codex" + fake_cli().suffix)
+            write_scenario(cli.with_name(cli.name + ".scenario.json"), {"session": {"script": [
+                *HANDSHAKE,
+                {"expect": read_account(2, OUT)[0]["expect"], "exact": True},
+                {"touch": "settlement-read"},
+                {"sleep_ms": 15000},
+            ]}}, "codex.observations.jsonl")
+            (self.root / "reject-logout").touch()
+            self.assertTrue(await wait_for_path(self.root / "settlement-read", 2))
+            wait = session.cancel() if cancel else session.wait()
+            result = await asyncio.wait_for(wait, timeout=2.5)
+        finally:
+            await session.cancel()
+        self.assertEqual((result.outcome, result.error.code, result.status),
+                         ("failed", "auth_flow_failed", "unknown"))
+
+    async def test_discovery_and_static_refusals(self):
+        self.install(read_account(2, OUT))
+        claude_binary = self.install_claude()
+        client = Client(executables={"codex": self.root / ("codex" + fake_cli().suffix),
+                                     "claude": claude_binary})
+        codex, claude = await client.list_providers(operation="auth")
+        checks = {check.name: check for check in codex.feature_status(operation="auth")}
+        self.assertTrue(checks["auth_status"].available)
+        self.assertEqual(checks["device_sign_in"].message, "not live-verified")
+        claude_checks = {check.name: check for check in claude.feature_status(operation="auth")}
+        self.assertTrue(claude_checks["auth_status"].available)
+        self.assertFalse(claude_checks["device_sign_in"].available)
+        before = launches(self.root)
+        async with client.start_sign_in("codex", method="browser") as session:
+            result = await session.wait()
+        self.assertEqual(result.error.code, "unsupported_setting")
+        self.assertIn("1455", result.error.message)
+        self.assertEqual(before, launches(self.root))
+
+    def install_claude(self, account=None, **scenario):
+        config = self.root / "claude-config"
+        config.mkdir(exist_ok=True)
+        self.enterContext(patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(config)}))
+        binary = self.root / f"claude-{uuid.uuid4().hex}{fake_cli().suffix}"
+        install_sidecar(fake_cli(), binary, {
+            "version": "2.1.352 (Claude Code)",
+            "record_env": ["CLAUDE_CONFIG_DIR"],
+            "account": {
+                "expect_argv": ["--safe-mode", "--restricted", "auth", "status", "--json"],
+                "report_config_dir": True,
+                "result": {"loggedIn": False, "authMethod": "none"},
+                **(account or {}),
+            },
+            "logout": {"expect_argv": ["auth", "logout"]},
+            **scenario,
+        }, "claude.observations.jsonl")
+        return binary
+
+    async def test_claude_status_contradictions_and_idempotent_logout(self):
+        for result, override, status in (
+            ({"loggedIn": False, "authMethod": "none"}, {}, "signed_out"),
+            ({"loggedIn": False, "authMethod": "none"}, {"exit_code": 0}, "unknown"),
+            ({"loggedIn": True, "authMethod": "none"}, {}, "unknown"),
+            ({"loggedIn": True, "authMethod": "api_key"}, {}, "signed_in_ineligible"),
+            ({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+              "subscriptionType": "max"}, {}, "signed_in_eligible"),
+        ):
+            with self.subTest(status=status):
+                cli = self.install_claude({"result": result, **override})
+                client = Client(executables={"claude": cli})
+                observed = await client.auth_status("claude")
+                self.assertEqual(observed.status, status)
+                if status == "signed_in_eligible":
+                    self.assertEqual(observed.plan, "max")
+        cli = self.install_claude()
+        client = Client(executables={"claude": cli})
+        before = len(launches(self.root, "claude"))
+        result = await client.sign_out("claude")
+        self.assertEqual((result.outcome, result.status), ("succeeded", "signed_out"))
+        operations = [row["argv"] for row in launches(self.root, "claude")[before:] if "--help" not in row["argv"]]
+        self.assertEqual(operations[-3:], [
+            ["--safe-mode", "--restricted", "auth", "status", "--json"],
+            ["auth", "logout"],
+            ["--safe-mode", "--restricted", "auth", "status", "--json"],
+        ])
+        next_cli = self.install_claude(logout={"expect_argv": ["auth", "logout"], "exit_code": 1})
+        self.assertNotEqual(cli, next_cli)
+        result = await Client(executables={"claude": next_cli}).sign_out("claude")
+        self.assertEqual((result.outcome, result.status), ("failed", "signed_out"))
+        self.assertEqual(
+            (result.error.code, result.error.message),
+            ("auth_flow_failed", "The authentication operation could not be verified. Check the CLI and try again."),
+        )
+
+    async def test_claude_logout_watchdog_keeps_cross_process_lock(self):
+        from agent_subprocess import _core
+
+        cli = self.install_claude(logout={
+            "before": [{"touch": "claude-logout"}, {"sleep_ms": 15000}],
+        })
+        client = Client(executables={"claude": cli})
+        transport = _core.CoreTransport
+        transports = []
+
+        def short_watchdog(*args, **kwargs):
+            instance = transport(*args, watchdog_seconds=0.1, **kwargs)
+            transports.append(instance)
+            return instance
+
+        with patch.object(_core, "CoreTransport", short_watchdog), patch.object(_core, "_KILL_AT_EXPIRY", True):
+            operation = asyncio.create_task(client.sign_out("claude", deadline_seconds=2))
+            try:
+                self.assertTrue(await wait_for_path(self.root / "claude-logout", 2))
+                sidecar = cli.with_name(cli.name + ".scenario.json")
+                data = json.loads(sidecar.read_text())
+                data["account"]["before"] = [{"touch": "post-logout"}, {"wait_for_file": "release-logout"}]
+                write_scenario(sidecar, data, "claude.observations.jsonl")
+                result = await asyncio.wait_for(operation, 6)
+                self.assertEqual((result.error.code, result.status), ("core_error", "unknown"))
+                self.assertTrue(await wait_for_path(self.root / "post-logout", 3))
+                self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "auth_busy")
+            finally:
+                (self.root / "release-logout").touch()
+                try:
+                    await asyncio.wait_for(operation, 6)
+                finally:
+                    if transports:
+                        await asyncio.wait_for(transports[0].closed(), 10)
+
+    async def test_claude_logout_discards_output_and_rejects_malformed_post_status(self):
+        for malformed in (7, {"unexpected": True}):
+            cli = self.install_claude(logout={
+                "expect_argv": ["auth", "logout"],
+                "require_null_stdio": True,
+                "before": [{"stdout": self.sentinel, "repeat": 5000}, {"stderr": self.sentinel, "repeat": 5000}],
+                "next_account": {"report_config_dir": True, "result": {
+                    "loggedIn": False, "authMethod": "none", "subscriptionType": malformed,
+                }},
+            })
+            result = await Client(executables={"claude": cli}).sign_out("claude")
+            self.assertEqual((result.outcome, result.status), ("failed", "unknown"))
+            self.assertNotIn(self.sentinel, repr(result))
+
+    async def test_claude_missing_logout(self):
+        cli = self.install_claude(help={"raw": "Usage: claude auth [command]\nCommands:\n  status  Status"})
+        client = Client(executables={"claude": cli})
+        self.assertEqual((await client.sign_out("claude")).error.code, "unsupported_setting")
+        self.assertNotIn(["auth", "logout"], [row["argv"] for row in launches(self.root, "claude")])
+
+    async def test_claude_terminal_refuses_detached_caller(self):
+        cli = self.install_claude()
+        flags = ({"creationflags": subprocess.DETACHED_PROCESS} if os.name == "nt"
+                 else {"start_new_session": True})
+        code = (
+            "import asyncio, os, sys; from agent_subprocess import Client\n"
+            "if os.name == 'nt':\n"
+            "    import ctypes\n"
+            "    kernel = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+            "    if not kernel.FreeConsole(): raise ctypes.WinError(ctypes.get_last_error())\n"
+            "    pid = ctypes.c_uint32()\n"
+            "    assert not kernel.GetConsoleProcessList(ctypes.byref(pid), 1), 'worker is not detached'\n"
+            "    kernel.GetConsoleWindow.restype = ctypes.c_void_p\n"
+            "    assert not kernel.GetConsoleWindow(), 'worker still has a console window'\n"
+            "async def main():\n"
+            "    async with Client(executables={'claude': sys.argv[1]}).start_sign_in('claude', method='terminal') as op:\n"
+            "        print((await op.wait()).error.code)\n"
+            "asyncio.run(main())"
+        )
+        worker = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", code, str(cli), stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, **flags,
+        )
+        stdout, stderr = await asyncio.wait_for(worker.communicate(), 10)
+        self.assertEqual(worker.returncode, 0, stderr)
+        self.assertEqual(stdout.strip(), b"unsupported_setting")
+        self.assertEqual(launches(self.root, "claude"), [])
+
+    async def run_in_test_terminal(self, *, background=False):
+        if os.environ.get("AGENT_SUBPROCESS_TEST_TERMINAL") == "1":
+            return False
+        import errno
+        import tempfile
+
+        loop = asyncio.get_running_loop()
+        terminal_output = bytearray()
+
+        def drain_terminal():
+            try:
+                chunk = os.read(master, 8192)
+            except BlockingIOError:
+                return
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                chunk = b""
+            if chunk:
+                terminal_output.extend(chunk)
+                del terminal_output[:-65536]
+            else:
+                loop.remove_reader(master)
+
+        def close_terminal():
+            nonlocal master, slave
+            if master is not None:
+                loop.remove_reader(master)
+                # Darwin can wait for output to drain when closing the slave.
+                os.close(master)
+                os.close(slave)
+                master = slave = None
+
+        if os.name == "nt":
+            master = slave = None
+            options = {"creationflags": subprocess.CREATE_NEW_CONSOLE}
+        else:
+            import pty
+
+            master, slave = pty.openpty()
+            options = {"pass_fds": (slave,), "start_new_session": True}
+        try:
+            if master is not None:
+                # The worker may stay in tty teardown until the master reads.
+                os.set_blocking(master, False)
+                loop.add_reader(master, drain_terminal)
+            with tempfile.TemporaryFile(dir=self.root) as diagnostics:
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable, "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "from test_host_auth import _terminal_test_worker; "
+                    "_terminal_test_worker(sys.argv[2], int(sys.argv[3]), sys.argv[4] == 'True')",
+                    str(Path(__file__).parent),
+                    f"{Path(__file__).stem}.{type(self).__name__}.{self._testMethodName}",
+                    str(-1 if slave is None else slave), str(background),
+                    env={**os.environ, "AGENT_SUBPROCESS_TEST_TERMINAL": "1"},
+                    stdout=diagnostics, stderr=diagnostics, **options,
+                )
+                try:
+                    await asyncio.wait_for(process.wait(), 25)
+                except TimeoutError:
+                    diagnostics.seek(0)
+                    self.fail(f"terminal worker exceeded 25 seconds: {diagnostics.read(65536).decode(errors='replace')}")
+                finally:
+                    if process.returncode is None:
+                        close_terminal()
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            await asyncio.wait_for(process.wait(), 2)
+                        except TimeoutError:
+                            # Preserve the original timeout rather than waiting
+                            # indefinitely for a kernel-blocked worker.
+                            pass
+                diagnostics.seek(0)
+                output = diagnostics.read(65536)
+            if process.returncode == 77 and b"test PTY access denied" in output:
+                self.skipTest("the sandbox denied opening the test controlling terminal")
+            self.assertEqual(process.returncode, 0, output.decode(errors="replace"))
+            if master is not None:
+                drain_terminal()
+                if self._testMethodName.endswith("terminal_success"):
+                    self.assertIn(b"fake-terminal-challenge", terminal_output)
+        finally:
+            close_terminal()
+        return True
+
+    async def test_claude_terminal_background_refusal(self):
+        if os.name == "nt":
+            self.skipTest("foreground process groups are POSIX")
+        if await self.run_in_test_terminal(background=True):
+            return
+        cli = self.install_claude()
+        async with Client(executables={"claude": cli}).start_sign_in("claude", method="terminal") as sign_in:
+            result = await sign_in.wait()
+        self.assertEqual(result.error.code, "unsupported_setting")
+        self.assertEqual(launches(self.root, "claude"), [])
+
+    async def test_claude_terminal_cancel_cleans_descendant_and_locks_verification(self):
+        if await self.run_in_test_terminal():
+            return
+        descendant = [{"touch": "descendant-running"}, {"sleep_ms": 1800}, {"touch": "late-descendant"}]
+        spawn = {"spawn": {"steps": descendant}}
+        if os.name == "posix":
+            descendant[:0] = [{"setsid": True}, {"write_pid": "descendant-pid"}]
+            spawn = {"spawn": {"steps": [
+                {"write_pid": "intermediate-pid"}, spawn, {"sleep_ms": 250},
+                {"touch": "intermediate-exiting"}, {"exit": 0},
+            ]}}
+        cli = self.install_claude(login={
+            "expect_argv": ["auth", "login"],
+            "before": [
+                {"change_terminal_mode": True},
+                spawn,
+                {"sleep_ms": 15000},
+            ],
+        })
+        client = Client(executables={"claude": cli})
+        async with client.start_sign_in("claude", method="terminal") as sign_in:
+            events = sign_in.events()
+            first = await asyncio.wait_for(anext(events), 8)
+            self.assertIsInstance(first, AuthStarted)
+            terminal = await asyncio.wait_for(anext(events), 8)
+            self.assertIsInstance(terminal, AuthTerminalStarted)
+            self.assertTrue(await wait_for_path(self.root / "descendant-running", 5))
+            if os.name == "posix":
+                self.assertTrue(await wait_for_path(self.root / "intermediate-exiting", 5))
+                escaped_pid = int((self.root / "descendant-pid").read_text())
+                intermediate = int((self.root / "intermediate-pid").read_text())
+                for _ in range(20):
+                    process = await asyncio.create_subprocess_exec(
+                        "/bin/ps", "-o", "ppid=", "-p", str(escaped_pid),
+                        stdout=asyncio.subprocess.PIPE,
+                    )
+                    parent, _ = await process.communicate()
+                    self.assertEqual(process.returncode, 0)
+                    if int(parent) != intermediate:
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    self.fail("the escaped descendant was never reparented")
+            self.assertIn([True, True, True],
+                          [row.get("direct_stdio") for row in observations(self.root, "claude")])
+            sidecar = cli.with_name(cli.name + ".scenario.json")
+            data = json.loads(sidecar.read_text())
+            data["account"]["before"] = [{"touch": "claude-verifying"}, {"wait_for_file": "release-claude"}]
+            write_scenario(sidecar, data, "claude.observations.jsonl")
+            cancelling = asyncio.create_task(sign_in.cancel())
+            try:
+                self.assertTrue(await wait_for_path(self.root / "claude-verifying", 5))
+                if os.name == "posix":
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(escaped_pid, 0)
+                self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "auth_busy")
+            finally:
+                (self.root / "release-claude").touch()
+                result = await asyncio.wait_for(cancelling, 8)
+        self.assertEqual((result.outcome, result.status), ("cancelled", "signed_out"))
+        if sys.platform == "darwin":
+            self.assertTrue((self.root / "late-descendant").exists())
+        else:
+            self.assertFalse(await wait_for_path(self.root / "late-descendant", 2))
+
+    async def test_claude_terminal_unresolved_escape_skips_verification(self):
+        if sys.platform != "darwin":
+            self.skipTest("Darwin observes escaped descendants without signalling them")
+        if await self.run_in_test_terminal():
+            return
+        import termios
+
+        fd = int(os.environ["AGENT_SUBPROCESS_TEST_TERMINAL_FD"])
+        original = (os.tcgetpgrp(fd), termios.tcgetattr(fd))
+        cli = self.install_claude(login={"before": [
+            {"change_terminal_mode": True},
+            {"spawn": {"steps": [
+                {"setsid": True}, {"write_pid": "escaped-pid"}, {"touch": "escaped-running"},
+                {"sleep_ms": 6000}, {"touch": "escaped-survived"},
+            ]}},
+            {"wait_for_file": "escaped-running"},
+            {"wait_for_file": "allow-login-exit"},
+        ]})
+        client = Client(executables={"claude": cli})
+        async with client.start_sign_in("claude", method="terminal", deadline_seconds=4) as sign_in:
+            self.assertTrue(await wait_for_path(self.root / "escaped-running", 3))
+            self.assertNotEqual(os.tcgetpgrp(fd), original[0])
+            self.assertNotEqual(termios.tcgetattr(fd), original[1])
+            (self.root / "allow-login-exit").touch()
+            async with asyncio.timeout(2):
+                while (os.tcgetpgrp(fd), termios.tcgetattr(fd)) != original:
+                    await asyncio.sleep(0.01)
+            os.kill(int((self.root / "escaped-pid").read_text()), 0)
+            self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "auth_busy")
+            result = await asyncio.wait_for(sign_in.wait(), 8)
+        self.assertEqual((result.error.code, result.status), ("auth_flow_failed", "unknown"))
+        self.assertIn("Verification is unsafe", result.error.message)
+        statuses = [row for row in launches(self.root, "claude") if "--json" in row["argv"]]
+        self.assertEqual(len(statuses), 1)
+        self.assertEqual(await _second_sdk_sign_out(cli, "claude"), "succeeded")
+        self.assertTrue(await wait_for_path(self.root / "escaped-survived", 8))
+
+    async def test_claude_terminal_revokes_delayed_launch(self):
+        if await self.run_in_test_terminal():
+            return
+        for phase in ("before", "after"):
+            with self.subTest(phase=phase):
+                gate = self.root / phase
+                gate.mkdir()
+                cli = self.install_claude(login={"before": [{"touch": "unexpected-login"}]})
+                client = Client(executables={"claude": cli})
+                with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"claude-terminal-{phase}-spawn:{gate}"}):
+                    async with client.start_sign_in("claude", method="terminal", deadline_seconds=8) as sign_in:
+                        try:
+                            self.assertTrue(await wait_for_path(gate / "exited", 5))
+                            sign_in._transport.cancel()
+                            self.assertTrue(await wait_for_path(gate / "cancel-observed", 5))
+                        finally:
+                            (gate / "resume").touch()
+                        result = await sign_in.wait()
+                self.assertEqual(result.outcome, "cancelled")
+                self.assertFalse((self.root / "unexpected-login").exists())
+
+    async def test_claude_terminal_launcher_failure(self):
+        if await self.run_in_test_terminal():
+            return
+        gate = self.root / "launch"
+        gate.mkdir()
+        cli = self.install_claude()
+        client = Client(executables={"claude": cli})
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"claude-terminal-before-spawn:{gate}"}):
+            async with client.start_sign_in("claude", method="terminal") as sign_in:
+                try:
+                    self.assertTrue(await wait_for_path(gate / "exited", 5))
+                    cli.unlink()
+                finally:
+                    (gate / "resume").touch()
+                result = await sign_in.wait()
+        self.assertEqual(result.error.code, "auth_flow_failed")
+
+    async def test_claude_terminal_success(self):
+        if await self.run_in_test_terminal():
+            return
+        cli = self.install_claude(login={
+            "before": [{"change_terminal_mode": True}, {"stdout": "fake-terminal-challenge\n"}],
+            "next_account": {"report_config_dir": True, "result": {
+                "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max",
+            }},
+        })
+        async with Client(executables={"claude": cli}).start_sign_in(
+            "claude", method="terminal", deadline_seconds=8,
+        ) as sign_in:
+            async with asyncio.timeout(12):
+                events = [event async for event in sign_in.events()]
+                result = await sign_in.wait()
+        self.assertEqual([type(event) for event in events], [AuthStarted, AuthTerminalStarted, AuthFinished])
+        self.assertEqual((result.outcome, result.status), ("succeeded", "signed_in_eligible"))
+        self.assertNotIn("fake-terminal-challenge", repr((events, result)))
+        if os.name == "nt":
+            self.assertIn("fake-terminal-challenge", _windows_console_text())
+
+    async def test_claude_terminal_windows_ctrl_c(self):
+        if os.name != "nt":
+            self.skipTest("Windows console control events")
+        if await self.run_in_test_terminal():
+            return
+        import ctypes
+
+        cli = self.install_claude(login={"before": [
+            {"change_terminal_mode": True}, {"touch": "ctrl-c-ready"}, {"sleep_ms": 15000},
+        ]})
+        async with Client(executables={"claude": cli}).start_sign_in("claude", method="terminal") as sign_in:
+            self.assertTrue(await wait_for_path(self.root / "ctrl-c-ready", 5))
+            self.assertTrue(ctypes.windll.kernel32.GenerateConsoleCtrlEvent(0, 0))
+            result = await asyncio.wait_for(sign_in.wait(), 6)
+        self.assertEqual((result.error.code, result.status), ("auth_flow_failed", "signed_out"))
+
+    async def test_cancel_reaps_acknowledging_server_and_holds_backend_lock(self):
+        client = self.install([
+            start(),
+            challenge(self.sentinel),
+            {"expect": {"method": "account/login/cancel", "params": {"loginId": LOGIN_ID}}},
+            {"send": {"id": 3, "result": {"status": "canceled"}}},
+            {"sleep_ms": 15000},
+        ])
+        competing = self.install(read_account(2, OUT), name="competing")
+        async with client.start_sign_in("codex", method="device") as session:
+            events = session.events()
+            await anext(events)
+            await anext(events)
+            alias = self.home / ".." / self.home.name
+            with patch.dict(os.environ, {"CODEX_HOME": str(alias)}):
+                busy = await _second_sdk_sign_out(self.root / ("competing" + fake_cli().suffix))
+            self.assertEqual(busy, "auth_busy")
+            sidecar = self.root / ("codex" + fake_cli().suffix + ".scenario.json")
+            write_scenario(sidecar, {"version": "codex-cli 0.178.0", "session": {"script": [
+                *HANDSHAKE,
+                {"touch": "snapshot-started"},
+                {"wait_for_file": "release-snapshot"},
+                *read_account(2, ELIGIBLE),
+            ]}}, "codex.observations.jsonl")
+            cancelling = asyncio.create_task(session.cancel())
+            try:
+                self.assertTrue(await wait_for_path(self.root / "snapshot-started", 8))
+                shared = self.root / "other-home"
+                shared.mkdir()
+                with patch.dict(os.environ, {"CODEX_HOME": str(shared)}):
+                    busy = await _second_sdk_sign_out(self.root / ("competing" + fake_cli().suffix))
+                self.assertEqual(busy, "auth_busy")
+            finally:
+                (self.root / "release-snapshot").touch()
+                result = await asyncio.wait_for(cancelling, timeout=12)
+        self.assertEqual((result.outcome, result.cancellation, result.status),
+                         ("cancelled", "accepted", "signed_in_eligible"))
+        self.assertEqual((await competing.sign_out("codex")).outcome, "succeeded")
+        self.assertNotIn(self.sentinel, repr((result, observations(self.root))))
+
+    async def test_sign_in_recovers_login_that_completed_during_cancellation(self):
+        client = self.install([
+            start(),
+            challenge(self.sentinel),
+            {"expect": {"id": 3, "method": "account/login/cancel", "params": {"loginId": LOGIN_ID}}, "exact": True},
+            completed(LOGIN_ID, True),
+            {"send": {"id": 3, "result": {"status": "notFound"}}},
+        ])
+        async with client.start_sign_in("codex", method="device") as session:
+            events = session.events()
+            self.assertIsInstance(await anext(events), AuthStarted)
+            self.assertIsInstance(await anext(events), AuthDeviceChallenge)
+            cli = self.root / ("codex" + fake_cli().suffix)
+            write_scenario(cli.with_name(cli.name + ".scenario.json"),
+                           {"session": {"script": [*HANDSHAKE, *read_account(2, ELIGIBLE)]}},
+                           "codex.observations.jsonl")
+            result = await asyncio.wait_for(session.cancel(), timeout=12)
+        self.assertEqual((result.outcome, result.cancellation, result.status, result.plan),
+                         ("cancelled", "missing_attempt", "signed_in_eligible", "plus"))
+        self.assertIn(read_account(2, ELIGIBLE)[0]["expect"],
+                      [entry.get("received") for entry in observations(self.root)])
+
+    async def test_cancel_with_late_id_missing_id_or_acknowledgment(self):
+        for number, (tail, expected) in enumerate((
+            ([{"sleep_ms": 250}, challenge(self.sentinel),
+              {"expect": {"method": "account/login/cancel", "params": {"loginId": LOGIN_ID}}},
+              {"send": {"id": 3, "result": {"status": "notFound"}}}], "missing_attempt"),
+            ([{"sleep_ms": 10000}], "missing_attempt"),
+            ([challenge(self.sentinel), {"expect": {"method": "account/login/cancel"}},
+              {"sleep_ms": 10000}], "missing_acknowledgment"),
+        )):
+            name = f"cancel-{number}"
+            marker = self.root / name
+            client = self.install([start(), {"touch": name}, *tail], name=f"codex-{name}")
+            async with client.start_sign_in("codex", method="device") as session:
+                self.assertTrue(await wait_for_path(marker, 5))
+                if number == 2:
+                    events = session.events()
+                    await anext(events)
+                    await anext(events)
+                sidecar = self.root / (f"codex-{name}" + fake_cli().suffix + ".scenario.json")
+                write_scenario(sidecar, {"session": {"script": [*HANDSHAKE, *read_account(2, OUT)]}},
+                               f"codex-{name}.observations.jsonl")
+                result = await asyncio.wait_for(session.cancel(), timeout=12)
+            self.assertEqual((result.outcome, result.cancellation, result.status),
+                             ("cancelled", expected, "signed_out"))
+            self.assertNotIn(self.sentinel, repr(result))
+
+    async def test_timeout_keeps_winning_outcome_after_fresh_snapshot(self):
+        client = self.install([start(), {"touch": "started-login"}, {"sleep_ms": 15000}])
+        async with client.start_sign_in("codex", method="device", deadline_seconds=3) as session:
+            self.assertTrue(await wait_for_path(self.root / "started-login", 5))
+            cli = self.root / ("codex" + fake_cli().suffix)
+            write_scenario(cli.with_name(cli.name + ".scenario.json"),
+                           {"session": {"script": [*HANDSHAKE, *read_account(2, ELIGIBLE)]}},
+                           "codex.observations.jsonl")
+            events = await asyncio.wait_for(_all_events(session), timeout=12)
+        self.assertEqual(list(map(type, events)), [AuthStarted, AuthFinished])
+        result = events[-1].result
+        self.assertEqual((result.outcome, result.cancellation, result.status),
+                         ("timed_out", "missing_attempt", "signed_in_eligible"))
+        self.assertEqual(result.error.message, f"The authentication operation exceeded its deadline. {DEVICE_TIMEOUT_HINT}")
+
+    async def test_watchdog_leaves_active_auth_lock_with_core(self):
+        from agent_subprocess import _core
+
+        client = self.install([
+            start(),
+            challenge(self.sentinel),
+            {"expect": {"method": "account/login/cancel"}},
+            {"send": {"id": 3, "result": {"status": "canceled"}}},
+            {"sleep_ms": 15000},
+        ])
+        competing = self.install(read_account(2, OUT), name="watchdog-competing")
+        transport_type = _core.CoreTransport
+
+        def short_watchdog(*args, **kwargs):
+            return transport_type(*args, watchdog_seconds=0.1, **kwargs)
+
+        with patch.object(_core, "CoreTransport", short_watchdog), patch.object(_core, "_KILL_AT_EXPIRY", True):
+            async with client.start_sign_in("codex", method="device") as session:
+                events = session.events()
+                await anext(events)
+                await anext(events)
+                cli = self.root / ("codex" + fake_cli().suffix)
+                write_scenario(cli.with_name(cli.name + ".scenario.json"), {"session": {"script": [
+                    *HANDSHAKE, {"touch": "watchdog-snapshot"}, {"wait_for_file": "release-watchdog"},
+                    *read_account(2, ELIGIBLE),
+                ]}}, "codex.observations.jsonl")
+                try:
+                    result = await asyncio.wait_for(session.cancel(), timeout=6)
+                    self.assertEqual((result.error.code, result.status), ("core_error", "unknown"))
+                    self.assertTrue(await wait_for_path(self.root / "watchdog-snapshot", 8))
+                    other = self.root / ("watchdog-competing" + fake_cli().suffix)
+                    self.assertEqual(await _second_sdk_sign_out(other), "auth_busy")
+                finally:
+                    (self.root / "release-watchdog").touch()
+                    await asyncio.wait_for(session._transport.closed(), timeout=10)
+        self.assertEqual((await competing.sign_out("codex")).outcome, "succeeded")
+
+    async def test_missing_incompatible_and_prefixed_candidates(self):
+        not_installed = Client(executables={"codex": self.root / "no-provider"})
+        self.assertEqual((await not_installed.auth_status("codex")).error.code, "cli_missing")
+        for extra in (
+            {"version": "codex-cli 0.177.9"},
+            {"help": {"omit": ["--listen"]}},
+        ):
+            name = f"old-{len(list(self.root.iterdir()))}"
+            client = self.install([], name=name, **extra)
+            self.assertEqual((await client.auth_status("codex")).error.code, "unsupported_setting")
+            self.assertFalse(any("--listen" in entry["argv"] for entry in launches(self.root, name)))
+        before = launches(self.root)
+        client = Client(executables={"codex": (fake_cli(), self.sentinel)})
+        self.assertEqual((await client.sign_out("codex")).error.code, "unsupported_setting")
+        self.assertEqual(before, launches(self.root))
+
+    async def test_invalid_operation_input_settles_after_cancel_cleanup(self):
+        self.install([
+            start(),
+            {"stderr": self.sentinel},
+            challenge(self.sentinel),
+            {"expect": {"id": 3, "method": "account/login/cancel", "params": {"loginId": LOGIN_ID}}, "exact": True},
+            {"send": {"id": 3, "result": {"status": "canceled"}}},
+            {"sleep_ms": 15000},
+        ])
+        core = await asyncio.create_subprocess_exec(
+            str(real_core()), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        self.assertIn("auth", json.loads(await core.stdout.readline())["features"])
+        cli = self.root / ("codex" + fake_cli().suffix)
+        request = AuthOperation("mid", "codex", "sign_in", "device", 20, (str(cli),))
+        core.stdin.write(request.frame(20))
+        await core.stdin.drain()
+        self.assertEqual((await _next_auth_frame(core.stdout))["kind"], "started")
+        self.assertEqual((await _next_auth_frame(core.stdout))["kind"], "device_challenge")
+        write_scenario(cli.with_name(cli.name + ".scenario.json"),
+                       {"session": {"script": [*HANDSHAKE, *read_account(2, OUT)]}},
+                       "codex.observations.jsonl")
+        terminal, diagnostics = await asyncio.wait_for(
+            core.communicate(b'{"type":"cancel","unexpected":true}\n'), timeout=12,
+        )
+        self.assertEqual(core.returncode, 0)
+        self.assertNotIn(self.sentinel.encode(), terminal + diagnostics)
+        frames = [json.loads(line) for line in terminal.splitlines()]
+        frames = [frame for frame in frames if frame != {"type": "auth_keepalive"}]
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0]["type"], "finished")
+        result = frames[0]["auth"]
+        self.assertEqual(result["error"]["code"], "invalid_request")
+        self.assertEqual((result["cancellation"], result["status"]), ("accepted", "signed_out"))
+
+    async def test_stdout_disconnect_cancels_active_provider(self):
+        client = self.install([
+            start(), challenge(self.sentinel),
+            {"expect": {"method": "account/login/cancel", "params": {"loginId": LOGIN_ID}}},
+            {"touch": "provider-cancelled"},
+            {"send": {"id": 3, "result": {"status": "canceled"}}},
+            {"sleep_ms": 15000},
+        ])
+        cli = self.root / ("codex" + fake_cli().suffix)
+        core = await asyncio.create_subprocess_exec(
+            str(real_core()), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            await core.stdout.readline()
+            core.stdin.write(AuthOperation("disconnect", "codex", "sign_in", "device", 60, (str(cli),)).frame(60))
+            await core.stdin.drain()
+            while json.loads(await core.stdout.readline()).get("kind") != "device_challenge":
+                pass
+            write_scenario(cli.with_name(cli.name + ".scenario.json"), {"session": {"script": [
+                *HANDSHAKE, *read_account(2, OUT),
+            ]}}, "codex.observations.jsonl")
+            core.stdout._transport.close()
+            self.assertTrue(await wait_for_path(self.root / "provider-cancelled", 5))
+            self.assertEqual(await asyncio.wait_for(core.wait(), 8), 0)
+            self.assertNotIn(self.sentinel.encode(), await core.stderr.read())
+        finally:
+            core.stdin.close()
+            await asyncio.wait_for(core.wait(), 12)
+        write_scenario(cli.with_name(cli.name + ".scenario.json"), {
+            "version": "codex-cli 0.178.0", "session": {"script": [
+                *HANDSHAKE, *read_account(2, OUT),
+            ]},
+        }, "codex.observations.jsonl")
+        self.assertEqual((await client.sign_out("codex")).outcome, "succeeded")
+
+    async def test_gated_store_revalidation_can_be_abandoned(self):
+        client = self.install([])
+        gate = self.root / "verify-gate"
+        gate.mkdir()
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": f"auth-verify-reported:{gate}"}):
+            async with client.start_sign_in("codex", method="device", deadline_seconds=30) as session:
+                try:
+                    self.assertTrue(await wait_for_path(gate / "exited", 5))
+                    result = await asyncio.wait_for(session.cancel(), 8)
+                    self.assertEqual(result.outcome, "cancelled")
+                    other = self.install(read_account(2, OUT), name="reacquire")
+                    with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_EXIT_GATE": ""}):
+                        self.assertEqual((await other.sign_out("codex")).outcome, "succeeded")
+                finally:
+                    (gate / "resume").touch()
+
+    async def test_timeout_removes_challenge_for_a_slow_consumer(self):
+        client = self.install([
+            start(), challenge(self.sentinel),
+            {"expect": {"method": "account/login/cancel"}},
+            {"send": {"id": 3, "result": {"status": "canceled"}}},
+        ])
+        async with client.start_sign_in("codex", method="device", deadline_seconds=2) as session:
+            result = await asyncio.wait_for(session.wait(), 10)
+            events = await _all_events(session)
+        self.assertEqual(result.outcome, "timed_out")
+        self.assertEqual(list(map(type, events)), [AuthStarted, AuthFinished])
+
+    async def test_delayed_writer_omits_expired_challenge(self):
+        self.install([
+            start(), challenge(self.sentinel),
+            {"expect": {"method": "account/login/cancel"}},
+            {"touch": "deadline-cancelled"},
+            {"send": {"id": 3, "result": {"status": "canceled"}}},
+        ])
+        gate = self.root / "writer-gate"
+        gate.mkdir()
+        cli = self.root / ("codex" + fake_cli().suffix)
+        with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_TEST_WRITER_GATE": str(gate)}):
+            core = await asyncio.create_subprocess_exec(
+                str(real_core()), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        await core.stdout.readline()
+        core.stdin.write(AuthOperation("delayed", "codex", "sign_in", "device", 2, (str(cli),)).frame(2))
+        await core.stdin.drain()
+        try:
+            self.assertTrue(await wait_for_path(gate / "writer-paused", 4))
+            self.assertTrue(await wait_for_path(self.root / "deadline-cancelled", 6))
+        finally:
+            (gate / "resume").touch()
+        stdout = await asyncio.wait_for(core.stdout.read(), 10)
+        await asyncio.wait_for(core.wait(), 5)
+        core.stdin.close()
+        self.assertNotIn(self.sentinel.encode(), stdout)
+        result = json.loads(stdout.splitlines()[-1])["auth"]
+        self.assertEqual(result["outcome"], "timed_out")
+        self.assertTrue(result["error"]["message"].endswith(DEVICE_TIMEOUT_HINT))
+
+    async def test_raw_provider_failures_are_fixed(self):
+        for number, (step, code) in enumerate((
+            ({"send": {"id": 2, "error": {"code": -32000, "message": self.sentinel}}}, "auth_flow_failed"),
+            ({"send": {"id": 2, "error": {"code": -32600, "message":
+                "device code login is not enabled for this Codex server. Use the browser login or verify the server URL."}}}, "auth_device_disabled"),
+            ({"send": {"id": 2, "error": {"code": -32600, "message":
+                f"Request rejected. Device Code Login Is Not Enabled on this host. {self.sentinel}"}}}, "auth_device_disabled"),
+            ({"send": {"id": 2, "error": {"code": -32600, "message":
+                f"Invalid account parameters. {self.sentinel}"}}}, "auth_flow_failed"),
+            ({"send": {"id": 2, "error": {"code": -32000, "message":
+                "device code login is not enabled"}}}, "auth_flow_failed"),
+            ({"emit_raw": "{" + self.sentinel}, "auth_flow_failed"),
+            ({"stdout": self.sentinel * 5000 + "\n"}, "auth_flow_failed"),
+            (completed(STALE_ID, False, self.sentinel) | {"repeat": 17}, "auth_flow_failed"),
+            (challenge(self.sentinel, type="apiKey", loginId=None), "auth_flow_failed"),
+        )):
+            with self.subTest(case=number):
+                client = self.install([start(), step], name=f"codex-error-{number}")
+                async with client.start_sign_in("codex", method="device", deadline_seconds=8) as session:
+                    result = await session.wait()
+                self.assertEqual(result.error.code, code)
+                self.assertNotIn(self.sentinel, repr(result))
+
+
+def test_sdk_invalid_auth_frame_is_redacted():
+    secret = uuid.uuid4().hex
+    operation = AuthOperation("id", "codex", "sign_in", "device", 10, None)
+    decoder = operation.inbound()
+    decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.8.0","features":["auth"]}')
+    invalid = json.dumps({"type": "auth_event", **operation.identity(), "sequence": 1,
+                          "kind": "device_challenge", "data": {"code": secret}}).encode()
+    try:
+        decoder.accept(invalid)
+    except WireError as error:
+        assert secret not in repr(error)
+        assert error.__cause__ is None and error.__context__ is None
+    else:
+        raise AssertionError("Invalid challenge was accepted")
+
+
+async def _next_auth_frame(stream):
+    while True:
+        frame = json.loads(await stream.readline())
+        if frame["type"] != "auth_keepalive":
+            return frame
+
+
+@contextmanager
+def _windows_console_handle(name):
+    """Borrow a console device directly, without CPython's stream access rules."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    generic_read_write = 0xC0000000
+    share_read_write = 3
+    open_existing = 3
+    handle = create(name, generic_read_write, share_read_write, None, open_existing, 0, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield ctypes.c_void_p(handle)
+    finally:
+        if not close(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _windows_console_text():
+    import ctypes
+
+    class Coord(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short)]
+
+    class BufferInfo(ctypes.Structure):
+        _fields_ = [
+            ("size", Coord), ("cursor", Coord), ("attributes", ctypes.c_ushort),
+            ("window", ctypes.c_short * 4), ("max_size", Coord),
+        ]
+
+    kernel = ctypes.windll.kernel32
+    with _windows_console_handle("CONOUT$") as handle:
+        info = BufferInfo()
+        assert kernel.GetConsoleScreenBufferInfo(handle, ctypes.byref(info))
+        start = max(0, info.cursor.y - 2)
+        count = info.size.x * (info.cursor.y - start + 1)
+        output = ctypes.create_unicode_buffer(count + 1)
+        read = ctypes.c_uint()
+        assert kernel.ReadConsoleOutputCharacterW(handle, output, count, Coord(0, start), ctypes.byref(read))
+        return output[:read.value]
+
+
+def _terminal_test_worker(test, fd, background):
+    import unittest
+
+    foreground_job = None
+    if os.name == "nt":
+        import ctypes
+
+        kernel = ctypes.windll.kernel32
+        assert kernel.SetConsoleCtrlHandler(None, 1)
+
+        def modes():
+            result = []
+            for name in ("CONIN$", "CONOUT$"):
+                with _windows_console_handle(name) as handle:
+                    mode = ctypes.c_uint()
+                    assert kernel.GetConsoleMode(handle, ctypes.byref(mode))
+                    result.append(mode.value)
+            return result
+    else:
+        import fcntl
+        import termios
+
+        fcntl.ioctl(fd, termios.TIOCSCTTY, 0)
+        os.environ["AGENT_SUBPROCESS_TEST_TERMINAL_FD"] = str(fd)
+        try:
+            terminal = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+        except PermissionError:
+            print("test PTY access denied", file=sys.stderr)
+            raise SystemExit(77)
+        os.close(terminal)
+        expected = os.getpgrp()
+        if background:
+            foreground_job = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], process_group=0)
+            expected = foreground_job.pid
+        os.tcsetpgrp(fd, expected)
+
+        def modes():
+            return os.tcgetpgrp(fd), termios.tcgetattr(fd)
+
+    try:
+        before = modes()
+        suite = unittest.defaultTestLoader.loadTestsFromName(test)
+        result = unittest.TextTestRunner().run(suite)
+        assert modes() == before, "terminal modes or foreground group changed"
+        if foreground_job is not None:
+            assert foreground_job.poll() is None, "foreground job was interrupted"
+        raise SystemExit(not result.wasSuccessful())
+    finally:
+        if foreground_job is not None:
+            foreground_job.terminate()
+            foreground_job.wait()
+
+
+async def _all_events(session):
+    return [event async for event in session.events()]
+
+
+async def _second_sdk_sign_out(executable, provider="codex"):
+    """Run a separate Python host and its own core against the configured store."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c",
+        "import asyncio, json, sys; from agent_subprocess import Client; "
+        "result = asyncio.run(Client(executables={sys.argv[2]: sys.argv[1]}).sign_out(sys.argv[2])); "
+        "print(json.dumps(result.error.code if result.error else result.outcome))",
+        str(executable), provider, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=12)
+    assert process.returncode == 0, stderr
+    return json.loads(stdout)
+
+
+class AuthTransportTest(IsolatedAsyncioTestCase):
+    def test_logout_diagnostic_with_extra_text_is_discarded(self):
+        secret = uuid.uuid4().hex
+        operation = AuthOperation("id", "codex", "sign_out", None, 10, None)
+        decoder = operation.inbound()
+        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.8.0","features":["auth"]}')
+        frame = {"type": "finished", "auth": {
+            **operation.identity(), "outcome": "failed", "status": "signed_in_eligible",
+            "plan": "plus", "cancellation": None, "error": {
+                "code": "auth_flow_failed",
+                "message": f"Codex logout failed to delete auth from the keyring. {secret}",
+            },
+        }}
+        result = decoder.accept(json.dumps(frame).encode()).result
+        self.assertEqual(result.error.message,
+                         "The authentication operation could not be verified. Check the CLI and try again.")
+
+    async def test_invalid_core_challenge_is_discarded_and_stdin_closes(self):
+        secret = uuid.uuid4().hex
+        auth_id = uuid.uuid4()
+        operation = AuthOperation(auth_id.hex, "codex", "sign_in", "device", 10, None)
+        with workspace_directory() as directory:
+            root = Path(directory).resolve()
+            executable = root / ("fake-core" + fake_core().suffix)
+            fake_success = {
+                "type": "finished", "auth": {
+                    **operation.identity(), "outcome": "succeeded", "status": "signed_in_eligible",
+                    "plan": "plus", "error": None, "cancellation": None,
+                },
+            }
+            install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": [
+                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.8.0", "features": ["auth"]}},
+                {"read_stdin": {"lines": 1}},
+                {"emit": {"type": "auth_event", **operation.identity(), "sequence": 1,
+                          "kind": "started", "data": {}}},
+                {"emit": {"type": "auth_event", **operation.identity(), "sequence": 2,
+                          "kind": "device_challenge", "data": {"url": secret, "code": secret}}},
+                {"emit": fake_success},
+                {"read_stdin": {}},
+            ]}, "core.observations.jsonl")
+            with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(executable)}):
+                with patch("agent_subprocess._auth.uuid4", return_value=auth_id):
+                    async with Client().start_sign_in("codex", method="device") as session:
+                        events = [event async for event in session.events()]
+                        result = await session.wait()
+            self.assertEqual(list(map(type, events)), [AuthStarted, AuthFinished])
+            self.assertEqual((result.outcome, result.error.code), ("failed", "core_error"))
+            self.assertNotIn(secret, repr(result))
+            entries = read_observations(root / "core.observations.jsonl")
+            self.assertTrue(any(entry["event"] == "eof" for entry in entries))
+
+
+def test_shared_auth_contradictions_violate_the_sdk_contract():
+    frames = json.loads((REPOSITORY / "protocol/conformance/auth-invalid-frames.json").read_text())
+    for frame in frames:
+        identity = frame.get("auth", frame)
+        operation = AuthOperation("id", "codex", identity["action"],
+                                  "device" if identity["action"] == "sign_in" else None, 10, None)
+        decoder = operation.inbound()
+        decoder.accept(b'{"type":"hello","protocol":1,"core_version":"0.8.0","features":["auth"]}')
+        decoder.accept(json.dumps({"type": "auth_event", **operation.identity(), "sequence": 1,
+                                   "kind": "started", "data": {}}).encode())
+        if identity["action"] == "sign_in" and frame["type"] == "finished":
+            decoder.accept(json.dumps({
+                "type": "auth_event", **operation.identity(), "sequence": 2, "kind": "device_challenge",
+                "data": {"url": "https://auth.openai.com/codex/device", "code": "CODE-1234"},
+            }).encode())
+        try:
+            decoder.accept(json.dumps(frame).encode())
+        except WireError:
+            continue
+        raise AssertionError(f"Accepted contradictory auth frame: {frame['type']}")

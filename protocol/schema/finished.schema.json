@@ -2,8 +2,18 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agent-subprocess.invalid/protocol/v1/finished.schema.json",
   "title": "finished",
-  "description": "Core to SDK, always the last line. Sent once, after provider cleanup has completed: a run result, the inventory, or (opt-in feature interactive) a session result.",
+  "description": "Core to SDK, always the last line. Sent once, after provider cleanup has completed: a run result, inventory, interactive session result, auth result or workspace trust result.",
   "oneOf": [
+    {
+      "title": "Auth finished",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "auth"],
+      "properties": {
+        "type": {"const": "finished"},
+        "auth": {"$ref": "auth.schema.json#/$defs/result"}
+      }
+    },
     {
       "title": "Run finished",
       "type": "object",
@@ -25,6 +35,8 @@
       },
       "not": {
         "anyOf": [
+          {"required": ["auth"]},
+          {"required": ["workspace_trust"]},
           {
             "required": [
               "providers"
@@ -75,6 +87,8 @@
       },
       "not": {
         "anyOf": [
+          {"required": ["auth"]},
+          {"required": ["workspace_trust"]},
           {
             "required": [
               "result"
@@ -105,6 +119,8 @@
       },
       "not": {
         "anyOf": [
+          {"required": ["auth"]},
+          {"required": ["workspace_trust"]},
           {
             "required": [
               "result"
@@ -117,6 +133,16 @@
           }
         ]
       }
+    },
+    {
+      "title": "Workspace trust finished",
+      "type": "object",
+      "required": ["type", "workspace_trust"],
+      "properties": {
+        "type": {"const": "finished"},
+        "workspace_trust": {"$ref": "workspace-trust.schema.json#/$defs/result"}
+      },
+      "not": {"anyOf": [{"required": ["result"]}, {"required": ["providers"]}, {"required": ["session"]}, {"required": ["auth"]}]}
     }
   ]
 }

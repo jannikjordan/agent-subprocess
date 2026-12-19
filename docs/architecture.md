@@ -1,8 +1,9 @@
 # Multi-language architecture plan
 
-Version 0.8.0 adds bounded Claude file-tool approval to configured ephemeral
-runs on macOS, Linux and Windows. The [provider guide](providers.md) records
-the limits for configured runs, clean runs and interactive sessions. The
+Version 0.9.0 adds host authentication operations and native workspace
+trust maintenance to the Rust core and Python SDK. The
+[provider guide](providers.md) records limits for configured runs, clean runs
+and interactive sessions. The
 [delivery order](#delivery-order) puts C# before Node.js.
 The [vision](../VISION.md) states the goals.
 
@@ -320,9 +321,9 @@ each with conformance cases:
   every probe and run. Discovery fixtures cover the search order.
 - The CLI's help must declare every option about to be passed, and the
   subscription sign-in is checked, before the prompt is sent.
-- `workspace_read` stays limited to the verified combinations, including
-  the macOS-only rule. The Codex project-config refusal and the Claude
-  capability checks on init carry over unchanged.
+- `workspace_read` stays limited to macOS. Linux and Windows refuse it
+  ("Workspace reads require macOS."). The Codex project-config refusal and
+  the Claude capability checks on init carry over unchanged.
 - Prompts, provider output and tool output are data. Raw provider records
   and stderr stay out of protocol errors and default logs.
 - The project never signs its binaries with an Apple or Microsoft
@@ -445,6 +446,10 @@ Each phase is one or more PRs into `dev` with independent review.
    Native Claude Code terminal handoff passed in both directions with a
    pre-trusted workspace.
    [evidence](verification.md#claude-code-terminal-handoff).
+   Version 0.9.0 adds separate authentication and trust operations over
+   stdio. The core leaves credentials with the CLI and requires the host
+   to enforce a maintenance window for trust operations.
+   [Protocol](protocol.md#host-authentication)
 10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a
     session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
     `ListProvidersAsync`, an interactive session type and the same inherited

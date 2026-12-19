@@ -100,10 +100,10 @@ run members.
   establish a verified provider route. [Delta contract](session-contract.md#answer-deltas)
 - The interactive session is opt-in as a whole (feature `interactive`):
   the `open_session` frame, the commands, `session_event`, the session
-  result of `finished`, the codes `turn_active`,
-  `session_closing` and `unsupported_operation`, and the error `reason`
-  member appear only in a session the SDK opened. The schemas keep them
-  apart. A run uses `run_error_code`, an inventory uses the shared codes
+  result of `finished` and the codes `turn_active`, `session_closing` and
+  `unsupported_operation` appear only in a session the SDK opened.
+  Configured runs and native tool requests can also carry an error `reason`.
+  A run uses `run_error_code`, an inventory uses the shared codes
   except resume errors, and a session uses `session_error`. See
   [interactive sessions](#interactive-sessions).
 - An SDK requires `interactive_permission_modes` in `hello.features` before
@@ -211,7 +211,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.8.0","features":["run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","approval_policy"]}
+{"type":"hello","protocol":1,"core_version":"0.9.0","features":["auth","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -353,6 +353,58 @@ there is no cross-host coordination guarantee.
 
 Claims coordinate library processes running as the same OS user. Native
 CLI writers and writers under other OS accounts are outside this lock.
+
+### Host authentication
+
+The SDK requires `auth` in `hello.features` before sending an auth request
+or an auth inventory. The initial `auth` frame identifies its `auth_id`,
+`provider` and `action` (`status`, `sign_in` or `sign_out`). It carries
+`deadline_seconds` and may override the executable. Sign-in also requires
+`method` (`browser`, `device` or `terminal`). Authentication rejects
+executable argument prefixes. The route check can refuse a method before
+starting a CLI.
+
+Progress frames have type `auth_event`, repeat the auth identity and
+carry a contiguous `sequence` starting at 1. The core sends `started`
+before at most one `browser_challenge`, `device_challenge` or
+`terminal_started`. Sensitive challenge values exist only in the
+corresponding event payload. For Claude, `terminal_started` has an empty
+`data` object. The CLI's standard handles are separate from the protocol
+transport. The core can send `{"type":"auth_keepalive"}`
+while waiting. This frame carries no progress or sequence number and lets
+the core detect a disconnected stdout reader. The last line has type
+`finished` with an
+`auth` member, exclusive of the run, inventory, session and trust result
+members.
+It repeats the auth identity and carries `outcome`, `status`, `plan`,
+`error` and `cancellation`. See the [request and result
+schema](../protocol/schema/auth.schema.json) and the [event
+schema](../protocol/schema/auth-event.schema.json).
+
+`cancel` or stdin EOF stops the operation. Invalid attributable requests
+return `invalid_request`. Unattributable initial frames exit without a
+provider launch. Invalid mid-operation input stops the provider and reaps
+its process before settlement. On invalid core output, the SDK closes
+stdin, discards output and lets the existing watchdog settle the transfer.
+A watchdog expiry leaves the core responsible for its process tree and
+locks. Codex cancellation waits briefly for a late login ID when necessary,
+attempts the provider cancel RPC when it has an ID, and reaps the App Server
+before taking any follow-up snapshot.
+
+### Workspace trust
+
+The SDK requires `workspace_trust` in `hello.features` before sending a
+workspace trust request. The operation has its own `operation_id`,
+provider, action, workspace and deadline. It accepts cancel or stdin EOF
+and returns one `finished.workspace_trust` result. That result is exclusive
+of the run, inventory, session and auth result members. The [workspace
+trust schema](../protocol/schema/workspace-trust.schema.json) defines the
+request and the independent mutation and helper states.
+
+Workspace trust uses the provider CLI's profile permission model. The host
+is responsible for profile permissions and must exclude other writers
+through readback and helper shutdown. Path alias checks and replacement
+detection still apply.
 
 ### Provider inventory
 
@@ -557,7 +609,7 @@ A peer advertising `interactive_event_credit` also supports the optional
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.8.0","features":["run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","approval_policy"]}
+{"type":"hello","protocol":1,"core_version":"0.9.0","features":["auth","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -1028,6 +1080,8 @@ rejected `command_result`.
 | `core_error` | New in protocol 1. The core is missing, failed the handshake, broke this protocol, or missed the watchdog. The Python package reports it from 0.4; 0.3 never does. |
 
 An interactive session error may carry a `reason` that refines its code.
+Configured Codex runs also return `workspace_untrusted` with
+`unsupported_setting` when native workspace trust is required.
 The `unsupported_setting` code can carry `workspace_untrusted`,
 `session_retention_mismatch` or `effort_mismatch`. Other reasons include
 `unrestricted_ack_required` (`permission_denied`, an available `full_access`
@@ -1035,11 +1089,13 @@ request omitted the acknowledgement or supplied `false`), `event_backlog_full`
 (`cancelled`, a turn the core ended because the SDK did not read its
 events), and for a rejected
 `approval_reply` `request_not_pending`, `wrong_kind`, `field_not_allowed`
-and `decision_not_offered` (`invalid_request`). `consumer_stalled` is
+and `decision_not_offered` (`invalid_request`). The native tool refusal reasons
+are `configured` (`unsupported_setting`) and `invalid` (`invalid_request`).
+`consumer_stalled` is
 reserved for SDKs, which report it when their control reserve fills; the
 core never sends it.
 
-Error messages are short fixed summaries. They never contain raw provider
+Error messages are short summaries. They never contain raw provider
 records, stderr, prompt text or account identity.
 
 ## Conformance suite
@@ -1584,3 +1640,49 @@ remaining events. A successful run uses `closed` in this control barrier and
 `succeeded` in its final run result; the SDK validates their equivalent outcomes.
 Failed run barriers carry the final error code. Older cores without the advertised
 credit capability keep the legacy configured control path.
+
+## Native tool selections
+
+The `native_tools` hello feature describes wire support. Send the optional
+unique array only when it is nonempty and the worker advertises the feature.
+An older worker receives no request bytes for a native tool operation.
+Availability comes from operation-scoped discovery. Claude search routes
+verify launch options at startup, check the init registry and monitor tool
+events. A mismatch or unexpected tool fails the run and settles the provider
+process tree. Monitored runs require complete native output before success.
+A call can occur before the core observes it. Restricted Codex requests for
+`web_search` fail with `unsupported_setting` before CLI launch.
+
+`artifact_dir` names the caller's destination for `image_generation` and
+requires the same hello feature. The terminal success shape can carry
+`artifacts` with `path`, `media_type` and `byte_count` for each published
+file. Only successful image requests with a destination can receive the
+member. Native tool refusals carry `tool`, `reason` and `remedy` on
+`invalid_request`, `unsupported_setting` or `permission_denied`.
+
+## Workspace trust
+
+The core advertises `workspace_trust` in its protocol 1 hello when it
+understands the operation. Clients check that bit before sending the
+[workspace trust request](../protocol/schema/workspace-trust.schema.json).
+The bit describes wire support. Each provider and OS combination has a
+separate activation gate.
+
+The single `workspace_trust` request carries an operation ID, provider,
+absolute folder, action, deadline and maintenance-window assertion.
+Actions are `inspect`, `grant` and `revoke`. A mutation preview sets
+`dry_run` and returns an opaque action-bound token. An apply request
+requires the matching token and `consent: true`. Cancel the operation
+using the usual control frame.
+
+The core emits one `finished` envelope with a `workspace_trust`
+result keyed by operation ID and provider. A success carries a typed
+report and a failure carries a redacted error. A preview can carry
+`preview_note`. The optional field `splits_hard_links` is true when the
+preview proposes replacing a hard-linked store or a verified change has
+split its links. The result omits internal staging diagnostics. The
+error's `message` has a 256-character limit.
+Every terminal result carries independent states for mutation and helper
+teardown. Partial dispatch or loss of the terminal envelope may leave
+both states uncertain. See [the SDK workflow](integration.md#maintain-native-workspace-trust)
+for admission and recovery.

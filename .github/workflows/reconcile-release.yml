@@ -1,0 +1,38 @@
+name: Reconcile release
+
+on:
+  workflow_call:
+
+permissions: {}
+
+env:
+  DO_NOT_TRACK: '1'
+  GH_PROMPT_DISABLED: '1'
+
+jobs:
+  publish:
+    name: Reconcile publication
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-release.yml
+
+  sync:
+    name: Sync main into dev
+    needs: publish
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+      - name: Reconcile the reserved branch and its PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_validation.py sync-dev

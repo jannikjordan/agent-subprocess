@@ -57,10 +57,16 @@ and reviews.
 2. Build in scope and use the real entry point to verify behavior. Test
    provider-independent behavior with fake CLI processes. For changes to
    provider flags, authentication behavior, permissions or event parsing,
-   check official docs and installed CLI help, and record the tested versions.
+   check official docs and installed CLI help, and record the tested
+   versions as evidence, not as support limits.
    Verify relevant failure cases alongside the success path. Report any
    unrun live checks and keep credentials and transcripts out of Git.
    Use only Haiku for live Claude Code tests. Select it explicitly.
+   Never pin Codex or Claude Code CLI versions: no exact versions, build
+   lists or upper bounds. The CLIs release several times a day. Gate a
+   feature on a minimum version at most, and protect newer versions with
+   runtime checks of the actual behavior that fail closed. Plans or reviews
+   that ask for pinning are overruled by this rule.
 3. Get independent diff review before integration. Use at most three
    review rounds per plan or diff. The first round is a full sweep that
    reports every finding at once. Later rounds verify the fixes and report
@@ -90,9 +96,9 @@ before adding them.
 ## Git
 
 - Use `dev` for integration and `main` for owner-controlled promotion and
-  releases. Cut a short-lived release branch from tested `dev` and open its
-  PR into `main`. Check the macOS, Windows and Linux workflow results before
-  asking the owner to approve `main`.
+  releases. Cut a short-lived release branch from tested `dev` and run
+  **Open release PR**. Check `ci-ok (main)` on its final head before asking
+  the owner to approve the PR.
 - Branch from current `dev` as `type/slug`. Use one branch and one PR per
   task. Use `type(scope): subject` with a lowercase imperative subject.
   Preserve shared history and run the hooks. Update a shared task branch by
@@ -103,9 +109,9 @@ before adding them.
 - Open a draft PR into `dev` when a remote exists. Include the scope, checks,
   remaining gaps and issue link where applicable. The Orchestrator can mark
   it ready and integrate it after independent review and green required
-  checks. Required branch protections apply. The owner approves promotion to
-  `main`. The release workflow publishes the tag and notes when a version
-  bump reaches `main`.
+  checks. The owner's approval on the final release head starts **Release**.
+  GitHub enforces main's approval and check requirements at merge. **Release**
+  publishes any new version at the current main tip and syncs main into dev.
 - PR bodies, issues and release notes carry no tool attribution line (such
   as "Generated with Claude Code").
 - After integration, remove the merged work branch locally and on the remote.

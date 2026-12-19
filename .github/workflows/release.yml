@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  pull_request_review:
+    types: [submitted]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  DO_NOT_TRACK: '1'
+  GH_PROMPT_DISABLED: '1'
+
+jobs:
+  eligible:
+    name: Eligible release event
+    if: >-
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request_review' &&
+        github.event.review.state == 'approved' &&
+        github.event.review.user.login == 'jannikjordan' &&
+        github.event.review.author_association == 'OWNER' &&
+        github.event.pull_request.base.ref == 'main' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        ((github.event.pull_request.user.login == 'github-actions[bot]' &&
+          startsWith(github.event.pull_request.head.ref, 'release/')) ||
+          github.event.pull_request.user.login == 'dependabot[bot]'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - run: echo "Eligible release event."
+
+  approval:
+    name: Wait for approved main checks
+    needs: eligible
+    if: github.event_name == 'pull_request_review'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 47
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    outputs:
+      merge: ${{ steps.wait.outputs.merge }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.review.commit_id }}
+      REVIEW: ${{ github.event.review.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Wait for the latest verdict for the approved head
+        id: wait
+        run: python3 scripts/ci_validation.py wait --pr "$PR" --sha "$SHA" --review "$REVIEW"
+
+  merge:
+    name: Merge the approved release
+    needs: approval
+    if: needs.approval.outputs.merge == 'true'
+    concurrency:
+      group: release-merge-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.review.commit_id }}
+      REVIEW: ${{ github.event.review.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Recheck approval and merge the exact head
+        run: python3 scripts/ci_validation.py merge --pr "$PR" --sha "$SHA" --review "$REVIEW"
+
+  report:
+    name: Report an unsuccessful approval merge
+    needs: [approval, merge]
+    if: always() && (needs.approval.result == 'failure' || needs.merge.result == 'failure' || needs.merge.result == 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Link to the failed merge attempt
+        run: |
+          set -euo pipefail
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
+            --body "Release could not merge this approval. See $url for the failed check or merge. Review any new head, or merge manually once the branch requirements pass."
+
+  reconcile:
+    name: Reconcile main
+    needs: [eligible, approval, merge]
+    if: always() && needs.eligible.result == 'success'
+    # Hold the same lock across both publication and sync.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/reconcile-release.yml

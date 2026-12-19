@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+## 0.9.0
+
+Released 2026-12-18.
+
+### Added
+
+- Codex adds device-code sign-in, account status and sign-out. The sign-in stream exposes the short-lived challenge and the timeout message points to ChatGPT Security settings. Device sign-in passed live on Linux and macOS, and sign-out passed on macOS. Codex logout failed on the tested Linux profile without a Secret Service keyring. The library returned a fixed explanation for the provider's recognized failure reason. [Host authentication](https://github.com/jannikjordan/agent-subprocess/blob/v0.9.0/docs/session-contract.md#host-authentication)
+- Claude Code adds account status, verified sign-out and terminal sign-in from a foreground macOS or Linux terminal or an existing Windows console. Linux requires child subreaper support. All three operations passed live on Linux. [Claude host authentication](https://github.com/jannikjordan/agent-subprocess/blob/v0.9.0/docs/verification.md#claude-host-authentication)
+- Both providers add native workspace trust inspection, grant and revoke behind a host-enforced maintenance window, with a preview and explicit consent for changes. Native grant and revoke passed live for both providers on Linux, macOS and Windows, including elevated and filtered Windows tokens. Claude's configured-run trust check passed on Linux and macOS and remains unverified on Windows. [Workspace trust](https://github.com/jannikjordan/agent-subprocess/blob/v0.9.0/docs/session-contract.md#workspace-trust-operations)
+- Restricted ephemeral Claude runs offer provisional opt-in `web_search` for `prompt_only` on Linux, macOS and Windows and `workspace_read` on macOS. Startup checks and runtime tool monitoring enforce the selection. These routes still need live verification. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
+
+### Changes for consumers
+
+- Workspace trust follows the installed CLI's profile permission model. Let the OS assign ownership and ACLs. The core follows profile and store symlinks, initializes missing stores on confirmed writes, and preserves Claude's Unix modes using Claude Code's fallback rules.
+- Trust previews can return `preview_note`, and previews and verified changes can report `splits_hard_links`. Show these effects during confirmation and remove any UI or parser dependency on Windows staging diagnostics such as `staging_attempts`.
+- A Codex sign-out request succeeds when the profile is already signed out. After a successful logout reply, the core briefly retries status verification. Treat an already signed-out result as success. [Issue #217](https://github.com/jannikjordan/agent-subprocess/issues/217)
+- Configured Codex runs report the `workspace_untrusted` reason when the native CLI requires trust. Use that reason to direct users to workspace trust setup.
+- A completed configured Codex or Claude turn can succeed with empty text, such as a tool-only turn. Use the result status to detect success and handle `protocol_error` for incomplete or ambiguous Codex answers and native Claude answer truncation. [Issue #201](https://github.com/jannikjordan/agent-subprocess/issues/201) [Pull request #210](https://github.com/jannikjordan/agent-subprocess/pull/210)
+
+### Fixed
+
+- Codex trust tolerates advisory App Server notifications, verifies unrelated on-disk settings, and removes trust-only project tables on revoke. Revoke checks the expected loss of inherited trust in linked checkouts within the parent and sibling readback scope.
+- Claude grant previews describe inheritance by future linked checkouts. Revoke keeps the project entry, preserves unrelated store bytes and removes trust from the exact legacy backslash key on Windows. [Issue #228](https://github.com/jannikjordan/agent-subprocess/issues/228)
+- Claude on Windows uses its native sibling-file replacement pattern, accepts the default temporary directory under the user's home, and refuses read-only or delete-locked stores during preview. Cleanup removes leftover staging files.
+- Configured Claude runs let Claude Code resolve Anthropic profile selectors. This passed live on macOS. Restricted runs use a private, empty directory for automatic profile discovery.
+- Workspace trust scope checks accept trailing backslashes in Git configuration comments.
+- Restricted Codex runs refuse `web_search` before launch because the effective tool list can include local `exec`, and explicitly disable native image generation. [Issue #208](https://github.com/jannikjordan/agent-subprocess/issues/208)
+- Configured Codex uses the startup deadline to verify the App Server experimental API. A stalled probe reports a timeout. [Issue #199](https://github.com/jannikjordan/agent-subprocess/issues/199)
+
+### Documentation
+
+- Document persistent workspace trust lock files and Claude's local policy cache.
+- Record verified Linux and Windows interactive routes and native CLI handoff limits, and clarify `workspace_read` refusals, GitHub release installation and settings inherited by configured runs and chat.
+
 ## 0.8.0
 
 Released 2026-12-17.

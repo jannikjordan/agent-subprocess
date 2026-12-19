@@ -10,7 +10,7 @@ Import the public types from `agent_subprocess`. See the
 | `provider` | `codex` or `claude`; any other value is `unsupported_setting` |
 | `model`, `effort` | Provider-specific values. Omission delegates the choice to that provider. The wrapper forwards explicit values and surfaces provider errors. Compare the reported actual model when the provider resolves an alias. |
 | `cwd` | An existing host directory selected by the caller, a `str` or `os.PathLike` whose text is valid UTF-8 (otherwise `invalid_request`). It is sent as given: a relative path resolves against the host's working directory, which the core inherits, and an empty path means that directory. Relative paths inside the task resolve from this workspace. |
-| `permissions` | `prompt_only` is the default and disables host tools. `workspace_read` permits read-only task access within the approved workspace on the verified combinations. Consult the provider guide for runtime filesystem exceptions. An unsupported profile, or a value that is not text, fails before inference with `unsupported_setting`. |
+| `permissions` | `prompt_only` is the default and disables host tools. On macOS, `workspace_read` permits read-only task access within the approved workspace. Consult the provider guide for runtime filesystem exceptions. Linux and Windows refuse `workspace_read` ("Workspace reads require macOS."). Unsupported profiles and non-text values fail before inference with `unsupported_setting`. |
 | `prompt` | One starting prompt, up to 1 MiB encoded as UTF-8. `Prompt.text(...)` carries text. `Prompt.from_file(...)` loads a regular UTF-8 file using the application's access before starting a provider process. |
 | `session` | `ephemeral` (the default) keeps no provider session. `persistent` lets the CLI store the session so a later run can continue it; see [sessions](#sessions). Any other value is `invalid_request`. |
 | `resume_session_id` | The `native_session_id` of an earlier persistent run to continue. It needs `session="persistent"` and a lowercase canonical UUID, otherwise `invalid_request` before any provider starts. Hidden from `repr`. |
@@ -231,10 +231,25 @@ servers need in `env_passthrough`, up to 64 distinct names.
 | `approval_mode` | Claude behavior | Codex behavior |
 | --- | --- | --- |
 | `ask` (default) | Ask the app when Claude requests a tool decision. Claude reports `default` or `manual`. | `workspace-write` with `on-request` and the `user` reviewer. In-workspace edits may proceed without approval. |
-| `accept_edits` | Use Claude's `acceptEdits`. Edits Claude permits in this mode may proceed without a host approval. | Same mapping as `ask`. |
+| `accept_edits` | Use Claude's `acceptEdits`. File changes Claude permits in this mode may proceed without a host approval. | Same mapping as `ask`. |
 | `plan` | Use Claude's `plan`. A plan exit can ask the app to choose `ask` or `accept_edits` for the next turn. | `read-only` with `on-request` and the `user` reviewer. |
 | `auto_review` (0.5.1+) | Use Claude's `auto` mode. | `workspace-write` with `on-request` and the `auto_review` reviewer. |
 | `full_access` (0.5.1+) | Use Claude's `bypassPermissions`. | `danger-full-access` with `never` and the `user` reviewer. |
+
+Observed on 2026-12-18 with Codex 0.178.0 and Claude Code 2.1.351:
+
+- Codex's `workspace-write` may permit writes to `/tmp`. The SDK excludes
+  the inherited `$TMPDIR` as an implicit writable root.
+- Claude's `acceptEdits` can auto-allow file commands such as `rm`, `mv`,
+  `mkdir` and `touch` inside the working directory.
+- Claude permission rules match the literal command. For example,
+  `Bash(git diff:*)` does not match `git -C <path> diff`. A rule allowing
+  `git diff` can allow file writes via `--output` and program execution
+  via `diff.external` or `textconv`. Use the restricted `workspace_read`
+  profile on macOS for Claude file reads without Bash.
+
+See [inherited tool and permission settings](configured-runs.md#configured-one-turn-runs)
+for settings shared with configured runs.
 
 Version 0.5.0 supports the first three modes. For `auto_review` and
 `full_access`, check provider inventory for `interactive_auto_review` and
@@ -523,9 +538,10 @@ policy above](#sessions).
 The library allows one writer per provider session ID and store for an OS
 user. It checks for a native Claude writer at resume when `claude agents`
 is available. A native writer started later can still overlap, so close
-one app before opening the other. Claude terminal handoff passed in both
-directions with a workspace already trusted in the terminal UI.
-[Verified configuration and steps](verification.md#claude-code-terminal-handoff)
+one app before opening the other. The verified handoff command varies by
+platform and provider.
+[macOS Claude steps](verification.md#claude-code-terminal-handoff)
+and [Linux and Windows results](verification.md#interactive-rows-on-linux-and-windows-2026-12-18)
 
 ## Run and cancellation
 
@@ -620,6 +636,8 @@ directions with a workspace already trusted in the terminal UI.
   reader that stalls the core can also get `stream_truncated` while the
   SDK queue still had room; it is one marker either way. The final result remains authoritative. The runner
   caps native records at 1 MiB and total emitted answer text at 4 MiB.
+  Configured Claude runs apply a 4 MiB cumulative limit to answer previews
+  and a separate 4 MiB limit to the reconciled final snapshot.
   Cancellation and deadline handling stop the managed process group on POSIX
   or the Win32 Job Object on Windows, then resolve the same terminal outcome
   for both readers. On POSIX the group leader stays unreaped until cleanup
@@ -648,6 +666,86 @@ directions with a workspace already trusted in the terminal UI.
   SDK settles and releases the operation. The owner still kills and reaps
   any child whose process creation or pipe attachment outlasts the watchdog,
   even if the loop has stopped.
+
+## Host authentication
+
+`await client.auth_status("codex")` reads a snapshot. `await client.sign_out("codex")`
+explicitly signs out the selected CLI account and succeeds only when a fresh
+snapshot verifies `signed_out`. If the Codex profile is already signed out,
+the call succeeds without a logout request. After a successful logout reply,
+the core retries status verification for up to three seconds within the
+operation deadline. Sign-out stops reading account status on cancellation
+or deadline expiry. Logout RPC errors report a fixed description for
+recognized causes. The failure excludes provider error text and data.
+Both calls accept `deadline_seconds`. These
+calls act on the worker's installed CLI and its credential store.
+
+The same status and sign-out calls accept `"claude"`. For Claude Code, use
+`client.start_sign_in("claude", method="terminal")` from a foreground
+controlling terminal on macOS or on Linux with child subreaper support,
+or an existing console on Windows.
+`AuthTerminalStarted` signals that the core launched the CLI with direct
+terminal handles. Complete the sign-in there. Whoever provides the
+terminal, such as an IDE or SSH session, can see what Claude prints just as
+when you run `claude auth login` there.
+
+```python
+from agent_subprocess import AuthDeviceChallenge, Client
+
+async def sign_in(client: Client, show_device_challenge):
+    async with client.start_sign_in(
+        "codex", method="device", deadline_seconds=300,
+    ) as sign_in:
+        async for event in sign_in.events():
+            if isinstance(event, AuthDeviceChallenge):
+                show_device_challenge(event.url, event.code)
+        return await sign_in.wait()
+```
+
+Show the challenge to the user who requested the login. Treat both values as
+transient and keep them out of host logs, transcripts and serialized
+application state. The event stream ends with one `AuthFinished`. You can
+call `wait()` without consuming the stream, and `cancel()` explicitly
+ends a pending attempt. Leaving the context cancels and cleans up an
+unfinished attempt.
+
+`AuthResult` includes the operation's `outcome`, a `status`, an optional
+`plan` and an optional structured `error`. Status is `signed_out`,
+`signed_in_eligible`, `signed_in_ineligible` or `unknown`. A successful
+sign-in requires an eligible account. On cancellation, `cancellation` can
+report `accepted`, `missing_attempt` or `missing_acknowledgment`. The
+snapshot can show an account that finished signing in during cleanup.
+The terminal outcome still reflects the cancellation or timeout.
+
+Use `list_providers(operation="auth")` and
+`entry.feature_status(operation="auth")` for the worker's candidate checks.
+Both providers return entries for status, browser, device, terminal and
+sign-out. Codex offers device sign-in and Claude offers terminal sign-in.
+Discovery can still report `not live-verified` for eligible sign-in and
+sign-out routes. The recorded live checks cover Codex device sign-in on
+Linux and macOS, Codex sign-out on macOS, and Claude terminal sign-in,
+status and sign-out on Linux. Codex logout failed on the tested Linux
+profile without a Secret Service keyring. The library returned a fixed
+explanation for the provider's recognized failure reason.
+[Authentication verification](verification.md#host-authentication-qualification)
+
+## Workspace trust operations
+
+The Python client exposes `inspect_workspace_trust()`,
+`grant_workspace_trust()`, and `revoke_workspace_trust()`. Each takes a
+provider, an absolute folder, and `maintenance_window=True`. The caller
+must enforce the maintenance window. For a grant or revoke, request a
+preview with `dry_run=True`. Applying the change requires explicit
+`consent=True` and the current preview token for that action and folder.
+
+A `WorkspaceTrustResult` reports the mutation state and helper state
+separately. On failure, `WorkspaceTrustError.result` carries those states.
+The core enables native trust operations for Codex and Claude Code on
+Linux, macOS and Windows. Preview reports can include `preview_note` with
+a limitation to show the user. `splits_hard_links` is true when a preview
+proposes or a verified change completes a replacement that leaves other
+hard links pointing at the old file. The report omits internal staging
+details. [Integration guide](integration.md#maintain-native-workspace-trust)
 
 ## Provider inventory
 
@@ -690,6 +788,8 @@ one `finished` event carrying a `RunResult`, including when startup fails.
 
 `RunResult` includes the run ID, provider and a `status` of `succeeded`,
 `failed`, `timed_out` or `cancelled`. A successful result carries `text`.
+For a configured one-turn run, `text` is `""` if the provider completes the
+turn without a final answer, for example after carrying out a tool action.
 Provider metadata such as `native_session_id`,
 `actual_model` and `usage` is optional. Requested values remain distinguishable
 from values observed in provider output. Partial text can be displayed during
@@ -721,10 +821,10 @@ provider stores and native IDs remain usable. NFS homes require trusted
 administration and working `flock`; cross-host coordination is not guaranteed.
 [Writer claim guarantees and recovery](protocol.md#session-writer-claims)
 
-Provider
-completion and a usable result are both required for success. Missing or
-malformed terminal output produces a protocol failure when no recognized
-provider failure explains the exit, even if the process exit code is zero.
+Success requires valid terminal output and a clean provider exit. Restricted
+runs also require a usable result. Missing or malformed terminal output
+produces a protocol failure when no recognized provider failure explains the
+exit, even if the process exit code is zero.
 A provider may continue after a denied tool call, so one tool denial alone
 does not determine the run status.
 
@@ -741,3 +841,21 @@ approval API on macOS, Linux and Windows, including native deltas and auto-deny.
 Claude auto-approve enables the bounded file-tool scope; Codex auto-approve
 remains disabled. See
 [configured runs](configured-runs.md) for consent, discovery, receipts and refusal remedies.
+
+### One-shot native tool selections
+
+`RunRequest(native_tools=...)` accepts a list or tuple of distinct registered
+tool names and stores an immutable tuple. Check [native tool
+availability](providers.md#native-tools) before requesting a tool.
+`SessionRequest` recognizes the field and rejects nonempty selections on
+interactive `user_cli` routes.
+
+A refused selection raises `RunSettingError` on run entry or `SessionError`
+on interactive entry. The error carries a `tool`, `reason` and `remedy`.
+Malformed selections use `invalid_request`. Closed tool cells use
+`unsupported_setting`.
+
+An image selection requires `artifact_dir`. The result contract exposes
+`RunResult.artifacts`, a tuple of `RunArtifact` records with an absolute
+`path`, `media_type` and `byte_count` for each published file. All image
+routes are currently closed.

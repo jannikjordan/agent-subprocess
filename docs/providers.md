@@ -6,7 +6,7 @@ macOS 27.2 on 2026-12-08. Both CLIs used their existing signed-in accounts and
 synthetic inputs. See [interactive compatibility](#interactive-compatibility)
 for chat.
 
-| Provider | CLI version | Model and effort requested | Verified profiles | Answer events |
+| Provider | Tested CLI version | Model and effort requested | Verified profiles | Answer events |
 | --- | --- | --- | --- | --- |
 | Codex | `0.174.0` | `gpt-6-luna`, `low` | `prompt_only`, `workspace_read` | Completed snapshots |
 | Claude Code | `2.1.339` | `haiku`, `low` | `prompt_only`, `workspace_read` | Text deltas and completed snapshots |
@@ -14,18 +14,17 @@ for chat.
 ## Feature support
 
 `S` = supported on a live-verified route. `R` = refused with
-`RunSettingError` at run entry. `N` = not live-verified in the evidence
-recorded here, even if the implementation supports it. A cell applies only
-to the limits below and the versions recorded in the linked details.
+`RunSettingError` at run entry. See the footnotes for coverage and limits.
 
 | Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
 | --- | --- | --- | --- | --- | --- | --- |
 | [Discovery, compatibility and sign-in checks](#compatibility-checks) [1] | S | S | N | N | N | N |
 | [One-shot runs with live events](#provider-compatibility) [2] | S | S | S | S | S | S |
-| [Persistent interactive chat](#interactive-compatibility) | S | S | N | N | N | N |
+| [Restricted `workspace_read` runs](#compatibility-checks) [2] | S | S | R | R | R | R |
+| [Persistent interactive chat](#interactive-compatibility) | S | S | S | S | S | S |
 | [Run resume by session ID](#codex) [3] | S | S | S | N | S | N |
-| [Interactive resume by session ID](#interactive-compatibility) | S | S | N | N | N | N |
-| [Ephemeral interactive chat](#interactive-compatibility) [4] | S | S | N | N | N | N |
+| [Interactive resume by session ID](#interactive-compatibility) | S | S | S | S | S | S |
+| [Ephemeral interactive chat](#interactive-compatibility) [4] | S | S | S | S | S | S |
 | [Clean run answer deltas (`answer_deltas=True`)](#answer-deltas) [5] | S | R | S | R | S | R |
 | [Configured ephemeral run and manual approvals](configured-runs.md) [9] | S | S | S | S | S | S |
 | [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
@@ -33,16 +32,19 @@ to the limits below and the versions recorded in the linked details.
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Structured output](#structured-output) [6] | S | S | S | S | S | S |
 | [Task reports](#task-reports) [6] | R | S | R | S | R | S |
-| [SDK to CLI TUI and back](#interactive-compatibility) [7] | S | S | N | N | N | N |
-| [Interactive `ask`, `accept_edits`, `plan`](#interactive-compatibility) | S | S | N | N | N | N |
-| [Interactive `auto_review`](#interactive-compatibility) [8] | S | S | N | N | N | N |
-| [Interactive `full_access`](#interactive-compatibility) [8] | S | S | N | N | N | N |
+| [SDK to native CLI and back](#interactive-compatibility) [7] | S | S | S | S | S | S |
+| [Interactive `ask`, `accept_edits`, `plan`](#interactive-compatibility) | S | S | S | S | S | S |
+| [Interactive `auto_review`](#interactive-compatibility) [8] | S | S | S | S | S | S |
+| [Interactive `full_access`](#interactive-compatibility) [8] | S | S | S | S | S | S |
+
+`N` means "not live-verified, not unsupported".
 
 1. Discovery paths exist on all three platforms. These docs record live
    discovery and account checks on macOS; Linux and Windows inference
    receipts do not separately establish every discovery path or inventory check.
-2. Restricted `prompt_only` runs. `workspace_read` is available only on
-   macOS. Events may be complete answer snapshots, without text deltas.
+2. The one-shot row covers restricted `prompt_only` runs. Both providers
+   refuse `workspace_read` on Linux and Windows with `unsupported_setting`
+   ("Workspace reads require macOS."). Events may be complete answer snapshots.
    Linux live evidence is x64; Windows live evidence is Windows 11. See
    [schemas](#structured-output), [reports](#task-reports) and
    [deltas](#answer-deltas) for those workflow checks.
@@ -59,11 +61,17 @@ to the limits below and the versions recorded in the linked details.
    do not work and are refused everywhere
    ([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
    Check mode eligibility with [feature_status](#static-run-feature-checks).
-7. [Handoff evidence](verification.md#interactive-release-evidence): Claude
-   passed both directions on 2.1.348 with a workspace already trusted in
-   the TUI. Codex passed on 0.175.0; the 0.177.0 TUI rerun was inconclusive.
+7. On macOS, Claude TUI handoff passed with a pre-trusted workspace.
+   The Codex `0.177.0` TUI rerun was inconclusive. Handoff via
+   `codex exec resume` passed. Claude used the TUI on Linux, accepting
+   the trust prompt before continuing.
+   Windows Claude used print-mode resume (`claude -p --resume`), not the
+   TUI. Linux and Windows Codex used `codex exec resume`, not the TUI.
+   The Linux and Windows checks provide no untrusted-workspace evidence.
    Close one writer before opening the other, using the same account,
    workspace and native store.
+   [Linux and Windows evidence](verification.md#interactive-rows-on-linux-and-windows-2026-12-18)
+   and [macOS evidence](verification.md#interactive-release-evidence)
 8. The library adds no isolation. Claude maps these modes to `auto` and
    `bypassPermissions`. Codex `auto_review` uses its `workspace-write`
    sandbox; `full_access` disables its sandbox.
@@ -115,8 +123,8 @@ Claude Code ignores unknown `--settings` keys. Administrator-managed
 configuration, including its hooks, is trusted and is the administrator's
 responsibility.
 
-`workspace_read` is available
-on macOS. The `prompt_only` process runner also targets Windows and Linux.
+The library refuses `workspace_read` on Windows and Linux before inference
+("Workspace reads require macOS."). The `prompt_only` runner supports both.
 Use `Prompt.from_file(...)` on either OS to send the contents of a trusted
 task file. Live inference checks cover the
 [verified routes](#structured-output) on macOS, Linux x64 and Windows 11.
@@ -154,6 +162,8 @@ Separate fixture runs check OS-specific startup, pipes and process cleanup.
 - `prompt_only` disables shell access and other host integrations. Codex
   runs without the user config. The wrapper refuses workspaces with project
   `.codex` configuration so it can avoid loading their hooks or tool servers.
+- Both restricted profiles pass `features.image_generation=false`.
+  [Codex feature declaration](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/features/src/lib.rs#L2240-L2245)
 - `workspace_read` enables Codex's bounded shell profile. Agent commands may
   read the approved workspace and Codex's `:minimal` runtime system paths.
   The temporary directories (`/tmp`, `/var/tmp` and `TMPDIR`) are denied,
@@ -191,7 +201,9 @@ Separate fixture runs check OS-specific startup, pipes and process cleanup.
   carries the outcome. Inspect it alongside the process exit status.
 - In `prompt_only` and `workspace_read`, Claude starts in safe and
   restricted modes with MCP and approval prompts disabled. The adapter
-  checks the capability report at session startup.
+  checks the capability report at session startup. With Claude Code 2.1.351
+  (2026-12-18), `--restricted` also skipped `CLAUDE.md`. When a clean run
+  needs instructions from a trusted file, include them in the request prompt.
   `prompt_only` exposes no built-in tools. `workspace_read`
   selects `Read`, `Glob` and `Grep` within the working directory. The live
   fixture read returned only the approved workspace marker and a fixture
@@ -226,11 +238,11 @@ Separate fixture runs check OS-specific startup, pipes and process cleanup.
 
 Compatible Claude Code and Codex installations advertise `interactive`.
 Version 0.5.0 supports `ask`, `accept_edits` and `plan`. Version 0.5.1 adds
-`auto_review` and `full_access` for both providers. Live checks ran on macOS.
-Linux and Windows have fake CLI coverage. Live checks on those platforms
-are planned.
+`auto_review` and `full_access` for both providers. Live checks cover macOS,
+Linux x64 and Windows 11. The table below records macOS checks.
+[Linux and Windows results](verification.md#interactive-rows-on-linux-and-windows-2026-12-18)
 
-| Provider | CLI version | Live coverage |
+| Provider | Tested CLI version | Live coverage |
 | --- | --- | --- |
 | Claude Code | `2.1.340` | Multiple turns, mode reports, host tool and question replies, interrupt and persistent resume with Haiku. Terminal UI handoff in both directions passed separately on `2.1.348`: [evidence and trust precondition](verification.md#claude-code-terminal-handoff). |
 | Codex | `0.177.0` | App Server startup, command and file approvals, and cold `ask` resume with a same-connection locality check before the first turn. [Live and fake resume evidence](verification.md#interactive-release-evidence) |
@@ -309,6 +321,72 @@ changes still affect what the provider accepts when a job starts.
 
 [Codex account status](https://learn.chatgpt.com/docs/app-server#1-check-auth-state)
 [Claude CLI authentication](https://code.claude.com/docs/en/cli-reference)
+
+### Host authentication
+
+**Prerequisite.** Codex device-code sign-in must be enabled in ChatGPT
+Settings > Security (device code authorization). The library cannot enable it.
+
+Codex host authentication uses a dedicated restricted App Server over
+stdio. The core checks App Server help and requires Codex 0.178.0 or newer.
+It validates account RPC responses at runtime. `account/read` sets
+`refreshToken` to `false`. Device sign-in starts `chatgptDeviceCode` and
+the user completes it in ChatGPT. If Codex reports device code
+authorization is disabled, the library returns `auth_device_disabled`.
+Device sign-in passed live on Linux and macOS. Sign-out passed on macOS.
+Codex logout failed on the tested Linux profile without a Secret Service
+keyring. The library returned a fixed explanation for the provider's
+recognized failure reason.
+[Codex App Server authentication](https://learn.chatgpt.com/docs/app-server#authentication)
+
+Browser sign-in is unavailable. Codex may cancel another login when it
+tries to claim the loopback callback on ports 1455 and 1457. Browser
+qualification needs a callback isolation mechanism.
+[Codex callback implementation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/server.rs)
+
+The core binds the Codex executable, launch environment and home for the
+operation. Sign-in and sign-out hold OS-backed locks through process cleanup
+and verification. The locks cover the native file-store identity and the
+provider's OS account credential namespace, including when `auto` falls
+back to files. The shared native lock conservatively serializes mutations
+for different Codex homes in the same OS account. A CLI launched outside
+the library can still change the account. Codex manages its credentials.
+The library exposes the URL and code only in the transient challenge event
+and redacts them from every other output it produces, including results,
+errors, logs and transcripts. Codex's own log files and SQLite traces under
+the Codex home are CLI state outside the library's redaction guarantee.
+
+Claude Code host auth requires 2.1.351 or newer. Status uses the restricted
+`auth status --json` probe and checks the reported configuration directory,
+exit code and signed-in state. The installed CLI must declare the mutation
+in its `auth --help` output. Logout requires a zero exit and a fresh
+signed-out snapshot, including when the account was already signed out.
+
+Terminal sign-in launches exactly `claude auth login` in the caller's
+foreground controlling terminal on macOS and Linux or existing console on
+Windows. This includes terminals supplied by IDEs, terminal emulators, and
+SSH. A missing terminal or a background caller on POSIX returns
+`unsupported_setting`. Linux also refuses sign-in if child subreaper support
+is unavailable. The library passes direct handles and emits an empty
+terminal-started event. Whoever provides the terminal can see what Claude
+prints, just as when the user runs `claude auth login` there.
+
+On macOS, the core repeatedly lists descendants during sign-in and cleanup.
+It watches observed descendants that leave Claude's process group without
+signalling their reusable process IDs. If any remains after the sign-in
+deadline and a short grace period, sign-in fails with unknown account state
+and skips the status probe. A descendant can keep running after sign-in
+ends, including one that reparented before the core observed it. Helpers
+launched by `launchd` are outside the login process tree.
+[Claude CLI reference](https://code.claude.com/docs/en/cli-reference)
+
+Claude mutations use the same OS-backed locking as Codex. The locks cover
+the configuration directory identity and the provider's shared native
+credential namespace. The core owns cancellation, cleanup, terminal mode
+restoration and the fresh status read after the SDK watchdog expires. Logout
+uses null handles. A failed terminal restore makes sign-in fail. Terminal
+sign-in, status and sign-out passed live on Linux.
+[Claude authentication verification](verification.md#claude-host-authentication)
 
 ## Structured output
 
@@ -751,6 +829,21 @@ The init must report the expected model, workspace, manual mode, session ID,
 tool and MCP arrays, and `apiKeySource="none"`. Missing or contradictory startup
 data refuses the run. The same checks apply to later init and mode reports.
 
+The installed CLI resolves Anthropic profiles in configured runs. The core
+leaves the selector files unopened. Configured runs with Anthropic profile
+selectors passed live on macOS. For restricted runs the core directs
+Claude Code's automatic profile discovery to a private, empty directory.
+The usual subscription store remains available. The `workspace_read` tools
+can read profile files within the allowed workspace. The core removes the
+private run directory after provider cleanup. A hard abort or watchdog kill
+can leave an `agent-subprocess-claude-profiles-*` directory in `/private/tmp`
+or `/private/var/tmp` on macOS, `/tmp`, `/var/tmp` or `/dev/shm` on Linux,
+or `%LOCALAPPDATA%\Temp` on Windows. Debug cores can also use validated
+`TMPDIR`, `TEMP` or `TMP` paths. Apart from the core's ownership marker, it
+holds only files written by that restricted Claude run. You can delete the
+directory once the run's processes have exited.
+[Claude Code environment variables](https://code.claude.com/docs/en/env-vars)
+
 The file-managed model guard reads `model` from the system
 `managed-settings.json`, then visible `*.json` fragments in
 `managed-settings.d` in alphabetical order. A later model replaces an earlier
@@ -830,3 +923,55 @@ Automatic approval scope is evaluated only in Rust using retained native
 evidence. Missing proof leaves individual requests ineligible even when their
 provider's policy cell is qualified. See the
 [approval policy contract](session-contract.md#optional-approval-policies).
+
+## Native tools
+
+An empty `native_tools` list adds no tools to a restricted run.
+Claude accepts `web_search` for fresh ephemeral `prompt_only` runs on macOS,
+Linux and Windows and `workspace_read` runs on macOS. Discovery reports
+`live_verified=False` for these candidates. Persistent runs, resume,
+configured runs and combinations with structured output, task reports or
+explicit answer deltas are closed.
+
+Restricted Codex runs refuse `web_search` before launch. The
+`features.shell_tool=false` setting can remove the shell command tools.
+Model metadata can still select Code Mode and expose its separate `exec`
+tool. `codex features list` reports configuration flags, so it cannot verify
+the absence of `exec` from the tools offered to the model. See the
+[Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference),
+[tool mode selection](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/tools/mod.rs#L82-L104)
+and [Code Mode registration](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/tools/spec_plan.rs#L1273-L1357).
+
+For Claude, startup checks that the installed CLI declares the required
+options before sending the prompt. The core monitors incoming tool events
+and checks the registry, permission mode and MCP list as soon as init
+arrives. The core drains native output before reporting success.
+Ask the model to use search when selecting this tool.
+An unexpected tool call can happen before the core sees it and stops the run.
+Stopping the process tree cannot undo effects that have already occurred.
+
+The table describes candidate behavior for qualification. Provider retention,
+limits and any tool-specific charges under the library's profiles still need
+verification. Tool output and delegated context can add to model usage.
+
+| Name | Provider candidates | Data and effects to verify |
+| --- | --- | --- |
+| `web_search` | Claude `WebSearch` | Claude sends queries to Anthropic and returns titles and URLs. Requests to public sites originate at the provider. |
+| `web_fetch` | Claude `WebFetch` | The tool fetches the supplied URL and returns page content for processing. Fetch stays closed until private-network denial can be enforced across DNS and redirects. Codex has no qualified independent fetch selector. |
+| `image_generation` | Codex native generation | An image prompt goes to OpenAI. Codex keeps its own copy under `$CODEX_HOME/generated_images`. The restricted exec stream emits a tool marker without image bytes or a saved path, so artifact publication stays closed. |
+| `sub_agents` | Codex delegation and Claude `Agent` | Delegated prompts and context go to child inference, which can use additional quota. Delegation stays closed until child filesystem, network, tool and approval restrictions and cancellation are enforceable. |
+| `codex_browser_use` | Deferred | Can expose browser state. Browser reach, data transfers and usage need qualification. |
+| `codex_computer_use` | Deferred | Can expose desktop state. Desktop access, data transfers and usage need qualification. |
+| `codex_memories` | Deferred | Can persist context. Local and provider retention need qualification. |
+| `codex_view_image` | Deferred | Can read local image content. Verify readable paths and what goes to inference. |
+
+Upstream references include the [Codex configuration
+reference](https://learn.chatgpt.com/docs/config-file/config-reference),
+[Codex native registration](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/tools/spec_plan.rs),
+[Claude tools](https://code.claude.com/docs/en/tools-reference) and
+[Claude subagents](https://code.claude.com/docs/en/sub-agents).
+
+OpenAI documents [hosted Codex search](https://learn.chatgpt.com/docs/web-search)
+and its [Responses API actions](https://developers.openai.com/api/docs/guides/tools-web-search).
+See the [Codex image tool destination](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/skills/src/assets/samples/imagegen/SKILL.md#L34-L41)
+and [exec image-event mapping](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L347-L352).
