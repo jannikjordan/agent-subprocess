@@ -124,7 +124,7 @@ impl Base {
         let mut nodes = Vec::new();
         let mut relative = PathBuf::new();
         let mut components = location.relative.components().peekable();
-        let mut handle = os::open_root(&location.root)?;
+        let mut handle = os::open_pinned_root(&location.root)?;
         loop {
             let at_base = components.peek().is_none();
             let profile_container = location.profile_drive
@@ -142,11 +142,7 @@ impl Base {
                 return if at_base { Ok(nodes) } else { Err(refused()) };
             };
             relative.push(name);
-            handle = os::open_child(
-                &nodes.last().expect("root checked").handle,
-                name,
-                Kind::Directory,
-            )?;
+            handle = os::open_pinned_child(&nodes.last().expect("root checked").handle, name)?;
         }
     }
 

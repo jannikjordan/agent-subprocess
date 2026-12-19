@@ -31,6 +31,15 @@ pub(super) fn open_root(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// On Unix a held descriptor already pins the directory.
+pub(super) fn open_pinned_root(path: &Path) -> io::Result<File> {
+    open_root(path)
+}
+
+pub(super) fn open_pinned_child(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_child(parent, name, Kind::Directory)
+}
+
 pub(super) fn open_workspace(path: &Path) -> io::Result<File> {
     open_root(&super::super::resolve(path)?)
 }
