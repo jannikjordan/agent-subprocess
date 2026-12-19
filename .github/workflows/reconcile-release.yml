@@ -21,7 +21,7 @@ jobs:
     needs: publish
     if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 310
     permissions:
       actions: write
       statuses: read

@@ -322,15 +322,18 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   approval and checks pass.
 - **Release** opens or reuses the bot PR from `sync/main` into dev. The
   PR head is a child of the selected main commit with the same tree. Release
-  dispatches checks at that exact head and enables auto-merge. The dispatch
-  verifies its CI inventory and publishes `ci-ok (dev)` as a commit status
-  after rechecking the live PR. GitHub evaluates the status against dev's
-  existing required source. The status certifies the head and destination
-  branch. Packaging classification uses the sampled dev SHA, and dev can
-  advance while CI runs. GitHub evaluates current mergeability when merging.
+  dispatches checks at that exact head. The dispatch verifies the full CI
+  inventory, including packaging, even if the sampled dev diff would skip
+  it. It rechecks the live PR before publishing `ci-ok (dev)` for that head
+  and destination branch. GitHub evaluates dev's required source and current
+  mergeability when merging.
+- **Release** waits for publication before requesting auto-merge. It waits
+  up to 75 minutes per attempt and automatically dispatches once more if
+  the suite fails or the status is missing. If the retry also fails,
+  **Release** fails with the PR number and SHA. Inspect the dispatch logs
+  and rerun **Release** to recover.
 - If sync conflicts, **Release** comments and leaves the PR open. The
   Orchestrator checks open sync PRs daily for conflicts that appear later.
-  Rerun **Release** to retry missing or failed sync status publication.
 - The `OSV scan` workflow scans `core/Cargo.lock` and
   `scripts/build-requirements.txt` against osv.dev every day. A finding fails
   the run and appears under code scanning.
