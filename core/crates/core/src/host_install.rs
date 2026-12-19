@@ -80,13 +80,15 @@ pub(crate) async fn inventory(
         unavailable(Provider::Claude, overrides[1]),
     ];
     #[cfg(target_os = "linux")]
-    let common = if reasons.iter().any(Option::is_none) {
+    let common = if reasons.iter().all(Option::is_some) {
+        None
+    } else if stop.is_set() || Instant::now() >= deadline {
+        Some("prerequisite_check_failed")
+    } else {
         linux::prerequisites(stop, deadline)
             .await
             .err()
             .map(|error| prerequisite_reason(&error))
-    } else {
-        None
     };
     #[cfg(not(target_os = "linux"))]
     let common = {

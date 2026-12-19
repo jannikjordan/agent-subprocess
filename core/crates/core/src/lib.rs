@@ -192,19 +192,18 @@ async fn dispatch(
         }
         Inbound::Inventory(request) => {
             let deadline = operation::deadline_after(request.deadline_seconds, start);
-            let installer_facts = if request.operation_facts_v1 {
-                Some(
-                    host_install::inventory(
-                        [request.codex.is_some(), request.claude.is_some()],
-                        &stop,
-                        deadline,
-                    )
-                    .await,
-                )
+            let overrides = [request.codex.is_some(), request.claude.is_some()];
+            let operation_facts = request.operation_facts_v1;
+            let entries = operation::inventory(request, &stop, start).await;
+            let installer_facts = if operation_facts {
+                // Prerequisites are optional inventory facts. Leave time to
+                // settle probes and deliver completed auth discovery to the SDK.
+                let now = Instant::now();
+                let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
+                Some(host_install::inventory(overrides, &stop, installer_deadline).await)
             } else {
                 None
             };
-            let entries = operation::inventory(request, &stop, start).await;
             let cleanup = process::settle_orphans(deadline).await;
             writer.finish_inventory(operation::finish_inventory(
                 entries,
