@@ -1,5 +1,5 @@
 use super::{Access, Kind, Location, Namespace, Node, refused};
-use crate::claims::{drive_letter, verified_drive};
+use crate::claims::{Container, drive_letter, verified_drive};
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -198,7 +198,16 @@ pub(super) fn verify(
     profile_container: bool,
 ) -> io::Result<()> {
     let private = access == Access::Private;
-    namespace.verify_acl(file, private, profile_container, |descriptor| {
+    let container = if profile_container {
+        Container::DefaultProfile
+    } else if !private {
+        // Like a sticky directory on Unix: others may create entries here but
+        // cannot replace ours.
+        Container::SharedBase
+    } else {
+        Container::Regular
+    };
+    namespace.verify_acl(file, private, container, |descriptor| {
         let (mut control, mut revision) = (0, 0);
         // SAFETY: the descriptor provided by verify_acl and the out pointers are live.
         let read = unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };

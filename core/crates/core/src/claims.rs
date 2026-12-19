@@ -13,7 +13,7 @@ pub(crate) use unix::darwin_acl::check_file as check_schema_acl;
 #[cfg(windows)]
 pub(crate) use windows::Namespace;
 #[cfg(windows)]
-pub(crate) use windows::{drive_letter, verified_drive, verified_volume_root};
+pub(crate) use windows::{Container, drive_letter, verified_drive, verified_volume_root};
 
 use crate::failure::Failure;
 use crate::platform::{self, Identity};

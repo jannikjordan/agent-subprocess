@@ -19,6 +19,11 @@
 
 ### Fixed
 
+- Restricted Claude runs on Windows no longer fail to reserve a profile
+  directory when the temporary base grants write access to other accounts
+  (for example on administrator machines with a sandbox group). Such grants
+  are accepted unless they allow replacing entries or changing permissions.
+
 - Release sync publishes `ci-ok (dev)` for the bot PR's exact sync commit
   after CI passes, so GitHub can evaluate the status for auto-merge.
 - Auth operations no longer export the default `CLAUDE_CONFIG_DIR`, so a signed-in
