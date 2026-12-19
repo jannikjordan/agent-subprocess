@@ -16,6 +16,8 @@ from _repository import REPOSITORY
 from _binaries import fake_cli, fake_core, needs_debug_core, real_core
 from _scenarios import install_sidecar, launches, observations, read_observations, wait_for_path, workspace_directory, write_scenario
 
+from _windows_console import run_consoleless_worker
+
 from agent_subprocess import AuthDeviceChallenge, AuthFinished, AuthGuiStarted, AuthStarted, AuthTerminalStarted, Client
 from agent_subprocess._auth import AuthOperation
 from agent_subprocess._wire import WireError
@@ -886,28 +888,22 @@ class HostAuthTest(IsolatedAsyncioTestCase):
 
     async def test_claude_terminal_refuses_detached_caller(self):
         cli = self.install_claude()
-        flags = ({"creationflags": subprocess.DETACHED_PROCESS} if os.name == "nt"
-                 else {"start_new_session": True})
         code = (
-            "import asyncio, os, sys; from agent_subprocess import Client\n"
-            "if os.name == 'nt':\n"
-            "    import ctypes\n"
-            "    kernel = ctypes.WinDLL('kernel32', use_last_error=True)\n"
-            "    if not kernel.FreeConsole(): raise ctypes.WinError(ctypes.get_last_error())\n"
-            "    pid = ctypes.c_uint32()\n"
-            "    assert not kernel.GetConsoleProcessList(ctypes.byref(pid), 1), 'worker is not detached'\n"
-            "    kernel.GetConsoleWindow.restype = ctypes.c_void_p\n"
-            "    assert not kernel.GetConsoleWindow(), 'worker still has a console window'\n"
+            "import asyncio, sys; from agent_subprocess import Client\n"
             "async def main():\n"
             "    async with Client(executables={'claude': sys.argv[1]}).start_sign_in('claude', method='terminal') as op:\n"
             "        print((await op.wait()).error.code)\n"
             "asyncio.run(main())"
         )
-        worker = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", code, str(cli), stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, **flags,
-        )
-        stdout, stderr = await asyncio.wait_for(worker.communicate(), 10)
+        if os.name == "nt":
+            worker = await asyncio.to_thread(run_consoleless_worker, code, str(cli))
+            stdout, stderr = worker.stdout, worker.stderr
+        else:
+            worker = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", code, str(cli), stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, start_new_session=True,
+            )
+            stdout, stderr = await asyncio.wait_for(worker.communicate(), 10)
         self.assertEqual(worker.returncode, 0, stderr)
         self.assertEqual(stdout.strip(), b"unsupported_setting")
         self.assertEqual(launches(self.root, "claude"), [])
@@ -948,19 +944,11 @@ async def main():
 
 asyncio.run(main())
 """
-        worker = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", code, str(cli), str(self.root / "missing-codex"),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            creationflags=subprocess.DETACHED_PROCESS,
+        worker = await asyncio.to_thread(
+            run_consoleless_worker, code, str(cli), str(self.root / "missing-codex"),
         )
-        try:
-            stdout, stderr = await asyncio.wait_for(worker.communicate(), 20)
-        finally:
-            if worker.returncode is None:
-                worker.kill()
-                await worker.wait()
-        self.assertEqual(worker.returncode, 0, stderr)
-        self.assertEqual(json.loads(stdout), [
+        self.assertEqual(worker.returncode, 0, worker.stderr)
+        self.assertEqual(json.loads(worker.stdout), [
             False, "A foreground terminal with supported process containment is unavailable.",
             "succeeded", "succeeded", "signed_in_eligible",
         ])
