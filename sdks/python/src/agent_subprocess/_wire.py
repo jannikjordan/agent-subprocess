@@ -1190,6 +1190,7 @@ _PROVIDER_INFO = {
     "error": _INVENTORY_ERROR,
     "features": _FEATURE_LIST,
     "feature_checks": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
+    "operation_facts_v1": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
 }
 _HELLO = {
     "protocol": Field(_is_protocol_token),
@@ -1394,10 +1395,34 @@ def _feature_checks(raw: dict) -> tuple:
         raise _bad_frame("The core reported invalid feature checks.") from None
 
 
+def _auth_detection(raw: dict[str, Any]) -> tuple[str | None, str]:
+    from ._run_rules import AUTH_DETECTION_REASONS
+
+    facts = raw["operation_facts_v1"]
+    if isinstance(facts, _ExactPayload):
+        facts = facts.value()
+    auth = facts.get("auth")
+    if type(auth) is not dict or set(auth) != {"reason", "minimum_version"}:
+        raise _bad_frame("The core reported invalid auth detection facts.")
+    reason, minimum = auth["reason"], auth["minimum_version"]
+    if (type(minimum) is not str or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum) is None
+            or reason is not None and (type(reason) is not str or reason not in AUTH_DETECTION_REASONS)
+            or (reason is None) != (raw["error"] is None)
+            or reason == "cli_too_old" and (not raw["version"] or not raw["executable"])
+            or reason == "cli_missing" and (raw["version"] is not None or raw["executable"] is not None)):
+        raise _bad_frame("The core reported invalid auth detection facts.")
+    return reason, minimum
+
+
 def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
     if raw["provider"] != provider:
         raise _bad_frame("The core must report codex and claude, in that order.")
     executable = raw["executable"]
+    detection = _auth_detection(raw) if "operation_facts_v1" in raw else None
+    error = _run_error(raw["error"])
+    if detection is not None and detection[0] == "cli_too_old":
+        assert error is not None  # checked with the extension
+        error = RunError("cli_too_old", error.message)
     result = ProviderInfo(
         provider=provider,
         executable=None if executable is None else Path(executable),
@@ -1407,11 +1432,12 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         plan=raw["plan"],
         limits=tuple(map(_rate_limit, raw["limits"])),
         usage_status=raw["usage_status"],
-        error=_run_error(raw["error"]),
+        error=error,
         features=tuple(raw.get("features", ())),
     )
 
     object.__setattr__(result, "_feature_checks", _feature_checks(raw))
+    object.__setattr__(result, "_auth_detection", detection)
     return result
 
 
@@ -1445,6 +1471,7 @@ class InboundFrames:
     ):
         self._run = None if run_id is None or provider is None else (run_id, provider)
         self._opt_ins = opt_ins
+        self._operation_facts = False
         # The request's frozen types, so every report is checked against them.
         self._reports = {} if reports is None else {
             kind.name: dict(kind.fields) for kind in reports.reports
@@ -1460,6 +1487,10 @@ class InboundFrames:
             self._tables = {**self._tables, "session_event": session_tables["session_event"], "commands_done": session_tables["commands_done"]}
             self._controls = SessionFrames(*self._run, ephemeral=True)
             self._controls._greeted = True
+
+    def select_operation_facts(self) -> None:
+        """Require the extension on every entry after the request opts in."""
+        self._operation_facts = True
 
     def select_credit(self, enabled: bool) -> None:
         """Use the shared command ledger for configured run controls."""
@@ -1591,6 +1622,9 @@ class InboundFrames:
                 _run_result(result, *self._run), frame.get("truncated") is True, self._opt_ins
             )
         else:
-            finished = Finished(_inventory(frame["providers"]))
+            providers = frame["providers"]
+            if any(("operation_facts_v1" in entry) != self._operation_facts for entry in providers):
+                raise _bad_frame("The core sent an invalid operation facts presence.")
+            finished = Finished(_inventory(providers))
         self._finished = True
         return finished

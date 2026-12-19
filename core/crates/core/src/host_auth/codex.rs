@@ -17,7 +17,6 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 const BROWSER_REFUSAL: &str =
     "Codex's loopback callback on ports 1455 and 1457 can cancel another login on the same host.";
-const FLOOR: [u32; 3] = [0, 178, 0];
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
 const SNAPSHOT_GRACE: Duration = Duration::from_secs(3);
 const LOGOUT_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -91,180 +90,225 @@ pub(super) async fn execute(
     if request.method == Some(Method::Browser) {
         return Err(unsupported(BROWSER_REFUSAL).into());
     }
-    let bound = bind(
-        request.executable.as_deref(),
-        id.action,
-        events.stop,
-        deadline,
-    )
-    .await?;
+    let context = Context::new(id.action, events.stop, deadline).await?;
     let _locks = if id.action != Action::Status {
-        Some(claims::auth_mutation(&bound.store, events.stop, deadline).await?)
+        Some(claims::auth_mutation(&context.store, events.stop, deadline).await?)
     } else {
         None
     };
-    events.emit(Progress::Started, deadline)?;
-    let result = exchange(
-        &bound,
-        Exchange {
-            action: id.action,
-            method: request.method,
+    context
+        .select(
+            request.executable.as_deref(),
+            events.stop,
             deadline,
-            stop: events.stop,
-            emit: &|progress| events.emit(progress, deadline),
-        },
+            &mut super::Detection::default(),
+            async |bound, probe_deadline| {
+                operate(
+                    &bound,
+                    Exchange {
+                        action: id.action,
+                        method: request.method,
+                        deadline,
+                        stop: events.stop,
+                        emit: &|progress| events.emit(progress, deadline),
+                    },
+                    probe_deadline,
+                    &|| events.emit(Progress::Started, deadline),
+                    snapshot,
+                    cancellation,
+                )
+                .await
+            },
+        )
+        .await?
+}
+
+async fn operate(
+    bound: &Bound<'_>,
+    operation: Exchange<'_>,
+    probe_deadline: Instant,
+    started: &dyn Fn() -> Result<()>,
+    snapshot: &mut Snapshot,
+    cancellation: &mut Option<&'static str>,
+) -> Result<Result<()>> {
+    let committed = std::cell::Cell::new(false);
+    let ready = || {
+        committed.set(true);
+        started()
+    };
+    let Exchange {
+        action,
+        deadline,
+        stop,
+        ..
+    } = operation;
+    let result = exchange(
+        bound,
+        operation,
         snapshot,
         cancellation,
+        probe_deadline,
+        &ready,
     )
     .await;
-    let recover = match id.action {
-        Action::SignIn => cancellation.is_some() || result.is_err(),
-        Action::SignOut => result.is_err() && !events.stop.is_set() && Instant::now() < deadline,
-        Action::Status => false,
-    };
-    let mut cleanup_deadline = deadline;
-    if recover {
-        process::settle_orphans(deadline).await?;
-        let clean_stop;
-        let recovery = match id.action {
-            Action::SignIn => {
-                // A device login can complete while its cancellation is in flight.
-                clean_stop = process::stop_channel();
-                cleanup_deadline = Instant::now() + SNAPSHOT_GRACE;
-                Some((&clean_stop.1, cleanup_deadline))
-            }
-            Action::SignOut if !events.stop.is_set() && Instant::now() < deadline => {
-                Some((events.stop, (Instant::now() + SNAPSHOT_GRACE).min(deadline)))
-            }
-            _ => None,
-        };
-        if let Some((stop, deadline)) = recovery {
-            let _ = exchange(
-                &bound,
-                Exchange {
-                    action: Action::Status,
-                    method: None,
-                    deadline,
-                    stop,
-                    emit: &|_| Ok(()),
-                },
-                snapshot,
-                &mut None,
-            )
-            .await;
-        }
+    if !committed.get() {
+        return result.map(Ok);
     }
-    let cleanup = process::settle_orphans(cleanup_deadline).await;
-    result.and(cleanup.map_err(Into::into))
+    // A qualified exchange can already have mutated the store. Its result
+    // must stop discovery even when the provider or subsequent cleanup fails.
+    Ok(async {
+        let recover = match action {
+            Action::SignIn => cancellation.is_some() || result.is_err(),
+            Action::SignOut => result.is_err() && !stop.is_set() && Instant::now() < deadline,
+            Action::Status => false,
+        };
+        let mut cleanup_deadline = deadline;
+        if recover {
+            process::settle_orphans(deadline).await?;
+            let clean_stop;
+            let recovery = match action {
+                Action::SignIn => {
+                    // A device login can complete while its cancellation is in flight.
+                    clean_stop = process::stop_channel();
+                    cleanup_deadline = Instant::now() + SNAPSHOT_GRACE;
+                    Some((&clean_stop.1, cleanup_deadline))
+                }
+                Action::SignOut if !stop.is_set() && Instant::now() < deadline => {
+                    Some((stop, (Instant::now() + SNAPSHOT_GRACE).min(deadline)))
+                }
+                _ => None,
+            };
+            if let Some((stop, deadline)) = recovery {
+                let _ = exchange(
+                    bound,
+                    Exchange {
+                        action: Action::Status,
+                        method: None,
+                        deadline,
+                        stop,
+                        emit: &|_| Ok(()),
+                    },
+                    snapshot,
+                    &mut None,
+                    deadline,
+                    &|| Ok(()),
+                )
+                .await;
+            }
+        }
+        let cleanup = process::settle_orphans(cleanup_deadline).await;
+        result.and(cleanup.map_err(Into::into))
+    }
+    .await)
 }
 
-struct Bound {
+struct Context {
     directory: crate::platform::TemporaryDirectory,
     store: Store,
-    argv: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
-    version: Option<String>,
 }
 
-async fn bind(
-    executable: Option<&[String]>,
-    action: Action,
-    stop: &Stop,
-    deadline: Instant,
-) -> Result<Bound> {
-    let platform = operation::check_platform()?;
-    operation::check_executable(executable)?;
-    if executable.is_some_and(|argv| argv.len() != 1) {
-        return Err(unsupported(
-            "Authentication requires an executable without argument prefixes.",
-        )
-        .into());
-    }
-    let directory = operation::probe_directory(Provider::Codex)?;
-    let cwd = directory.path();
-    let launch = codex_auth_launch(config_path(cwd)?);
-    let mut env = process::restricted_environment();
-    let configured = std::env::var_os("CODEX_HOME").filter(|path| !path.is_empty());
-    let explicit_home = configured.is_some();
-    let host_cwd = std::env::current_dir()?;
-    if let Some(home) = configured {
-        if home.to_str().is_none() {
-            return Err(unsupported("CODEX_HOME must be valid Unicode.").into());
+struct Bound<'a> {
+    context: &'a Context,
+    argv: Vec<OsString>,
+}
+
+impl Context {
+    async fn new(action: Action, stop: &Stop, deadline: Instant) -> Result<Self> {
+        let directory = operation::probe_directory(Provider::Codex)?;
+        let mut env = process::restricted_environment();
+        let configured = std::env::var_os("CODEX_HOME").filter(|path| !path.is_empty());
+        let explicit_home = configured.is_some();
+        let host_cwd = std::env::current_dir()?;
+        if let Some(home) = configured {
+            if home.to_str().is_none() {
+                return Err(unsupported("CODEX_HOME must be valid Unicode.").into());
+            }
+            env.retain(|(name, _)| !name.eq_ignore_ascii_case("CODEX_HOME"));
+            env.push(("CODEX_HOME".into(), home));
         }
-        env.retain(|(name, _)| !name.eq_ignore_ascii_case("CODEX_HOME"));
-        env.push(("CODEX_HOME".into(), home));
-    }
-    let home = Provider::Codex.store(&env, &host_cwd).ok_or_else(failed)?;
-    let store = Store::new(Provider::Codex, Some(home.clone()));
-    let prepare = process::bounded_fs(
-        "auth-store",
-        deadline,
-        "The Codex credential store lookup did not finish.",
-        {
-            let store = store.clone();
-            move || {
-                if !explicit_home
-                    && action != Action::Status
-                    && std::fs::symlink_metadata(&home)
-                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                {
-                    crate::platform::create_private_directory(&home)
-                        .or_else(|error| {
-                            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                                Ok(())
-                            } else {
-                                Err(error)
-                            }
-                        })
-                        .map_err(|_| {
-                            unsupported("The Codex credential store could not be created.")
-                        })?;
+        let home = Provider::Codex.store(&env, &host_cwd).ok_or_else(failed)?;
+        let store = Store::new(Provider::Codex, Some(home.clone()));
+        let prepare = process::bounded_fs(
+            "auth-store",
+            deadline,
+            "The Codex credential store lookup did not finish.",
+            {
+                let store = store.clone();
+                move || {
+                    if !explicit_home
+                        && action != Action::Status
+                        && std::fs::symlink_metadata(&home)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        crate::platform::create_private_directory(&home)
+                            .or_else(|error| {
+                                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                    Ok(())
+                                } else {
+                                    Err(error)
+                                }
+                            })
+                            .map_err(|_| {
+                                unsupported("The Codex credential store could not be created.")
+                            })?;
+                    }
+                    store
+                        .bind(false, !explicit_home && action == Action::Status)
+                        .map_err(|_| unsupported("The Codex credential store could not be bound."))
                 }
-                store
-                    .bind(false, !explicit_home && action == Action::Status)
-                    .map_err(|_| unsupported("The Codex credential store could not be bound."))
-            }
-        },
-    );
-    process::before_stop(prepare, stop, deadline).await??;
-    env.retain(|(name, _)| !name.eq_ignore_ascii_case("CODEX_HOME"));
-    if let Some(home) = store.bound_path() {
-        env.push(("CODEX_HOME".into(), home.as_os_str().into()));
-    }
-    let (argv, version) = process::CHILD_ENVIRONMENT
-        .scope(env.clone(), async {
-            let mut installation = operation::find_installation(
-                Provider::Codex,
-                platform,
-                executable,
-                &[&launch],
-                cwd,
-                stop,
-                deadline,
-            )
-            .await?;
-            if !installation.compatible() {
-                return Err(unsupported("The Codex App Server command is incompatible.").into());
-            }
-            installation.argv[0] =
-                crate::platform::resolve(Path::new(&installation.argv[0]))?.into_os_string();
-            installation
-                .require_version(FLOOR, "host authentication")
-                .await?;
-            let version = installation.version_facts().await?.version();
-            Ok::<_, crate::failure::Error>((
-                process::command(&installation.argv, launch.argv().cloned()),
-                version,
-            ))
+            },
+        );
+        process::before_stop(prepare, stop, deadline).await??;
+        env.retain(|(name, _)| !name.eq_ignore_ascii_case("CODEX_HOME"));
+        if let Some(home) = store.bound_path() {
+            env.push(("CODEX_HOME".into(), home.as_os_str().into()));
+        }
+        Ok(Self {
+            directory,
+            store,
+            env,
         })
-        .await?;
-    Ok(Bound {
-        directory,
-        store,
-        argv,
-        env,
-        version,
-    })
+    }
+
+    async fn select<T>(
+        &self,
+        executable: Option<&[String]>,
+        stop: &Stop,
+        deadline: Instant,
+        detected: &mut super::Detection,
+        mut use_candidate: impl AsyncFnMut(Bound<'_>, Instant) -> Result<T>,
+    ) -> Result<T> {
+        let cwd = self.directory.path();
+        let launch = codex_auth_launch(config_path(cwd)?);
+        process::CHILD_ENVIRONMENT
+            .scope(
+                self.env.clone(),
+                super::select(
+                    Provider::Codex,
+                    executable,
+                    cwd,
+                    stop,
+                    deadline,
+                    detected,
+                    async |mut installation, probe_deadline| {
+                        installation.check(&[&launch]).await?;
+                        if !installation.compatible() {
+                            return Err(unsupported(
+                                "The Codex App Server command is incompatible.",
+                            )
+                            .into());
+                        }
+                        let bound = Bound {
+                            context: self,
+                            argv: process::command(&installation.argv, launch.argv().cloned()),
+                        };
+                        use_candidate(bound, probe_deadline).await
+                    },
+                ),
+            )
+            .await
+    }
 }
 
 /// Discover auth on the same candidate and read-only route the operation uses.
@@ -275,28 +319,37 @@ pub(crate) async fn inventory(
     deadline: Instant,
 ) {
     let mut snapshot = Snapshot::default();
+    let mut detected = super::Detection::default();
     let outcome = async {
-        let bound = bind(executable, Action::Status, stop, deadline).await?;
-        info.executable = bound
-            .argv
-            .first()
-            .map(|path| path.to_string_lossy().into_owned());
-        info.version = bound.version.clone();
-        exchange(
-            &bound,
-            Exchange {
-                action: Action::Status,
-                method: None,
-                deadline,
+        let context = Context::new(Action::Status, stop, deadline).await?;
+        context
+            .select(
+                executable,
                 stop,
-                emit: &|_| Ok(()),
-            },
-            &mut snapshot,
-            &mut None,
-        )
-        .await
+                deadline,
+                &mut detected,
+                async |bound, deadline| {
+                    exchange(
+                        &bound,
+                        Exchange {
+                            action: Action::Status,
+                            method: None,
+                            deadline,
+                            stop,
+                            emit: &|_| Ok(()),
+                        },
+                        &mut snapshot,
+                        &mut None,
+                        deadline,
+                        &|| Ok(()),
+                    )
+                    .await
+                },
+            )
+            .await
     }
     .await;
+    detected.apply(info);
     info.error = outcome.err().map(|error| error.into_failure());
     info.compatible = info.error.is_none();
     let unavailable = info.error.as_ref().map(|error| error.message.as_str());
@@ -325,41 +378,47 @@ struct Exchange<'a> {
 }
 
 async fn exchange(
-    bound: &Bound,
+    bound: &Bound<'_>,
     operation: Exchange<'_>,
     snapshot: &mut Snapshot,
     cancellation: &mut Option<&'static str>,
+    probe_deadline: Instant,
+    ready: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let spec = Spec {
         argv: bound.argv.clone(),
-        cwd: bound.directory.path().to_owned(),
-        env: bound.env.clone(),
+        cwd: bound.context.directory.path().to_owned(),
+        env: bound.context.env.clone(),
         label: "host-auth",
     };
-    let store = bound.store.clone();
-    operation
+    let probe = Exchange {
+        deadline: probe_deadline,
+        ..operation
+    };
+    let store = bound.context.store.clone();
+    probe
         .verify_store("auth-verify-launch", move || store.verify_launch_path())
         .await?;
     process::with_auth_child(
         spec,
         operation.stop,
-        operation.deadline,
+        probe_deadline,
         |input, output| async move {
             let (reader, writer, initialized) = process::before_stop(
                 rpc::initialize(
                     rpc::Reader::with_limit(BufReader::new(output), AUTH_FRAME_BYTES),
                     rpc::Writer::new(input),
-                    operation.deadline,
+                    probe_deadline,
                     false,
                     |_| {},
                 ),
                 operation.stop,
-                operation.deadline,
+                probe_deadline,
             )
             .await?
             .map_err(|_| unsupported("The Codex App Server handshake is incompatible."))?;
-            let store = bound.store.clone();
-            operation
+            let store = bound.context.store.clone();
+            probe
                 .verify_store("auth-verify-reported", move || {
                     store.verify_reported(Path::new(&initialized.codex_home))
                 })
@@ -371,9 +430,11 @@ async fn exchange(
             };
             operation.check()?;
             if operation.action == Action::SignIn {
+                ready()?;
                 return connection.sign_in(&operation, snapshot, cancellation).await;
             }
-            let current = operation.until(connection.snapshot()).await??;
+            let current = probe.until(connection.snapshot()).await??;
+            ready()?;
             if operation.action == Action::SignOut && current.status != Status::Out {
                 return connection.sign_out(&operation, snapshot).await;
             }

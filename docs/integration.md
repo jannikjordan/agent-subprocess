@@ -49,6 +49,13 @@ library returned a fixed explanation for the provider's recognized failure
 reason.
 [Host authentication](session-contract.md#host-authentication)
 
+Use `list_providers(operation="auth")` before offering sign-in. Read the
+`auth_status` entry from `ProviderInfo.feature_status(operation="auth")`.
+`cli_missing` calls for installing the official CLI. For `cli_too_old`,
+show `ProviderInfo.version` and the feature's `minimum_version` so users
+can choose which installation to upgrade. `auth_check_failed` means the
+worker could not verify the installation or its account status.
+
 ### Codex device sign-in from a GUI
 
 Before signing in, enable device code authorization in ChatGPT Settings >

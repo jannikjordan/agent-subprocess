@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Auth inventory reports missing, outdated, and unverifiable CLI installations.
+  Auth operations can select a compatible user-local installation past an
+  incompatible PATH entry. [Provider setup](docs/integration.md#sign-in-to-the-provider-cli)
+
 ### Documentation
 
 - Document [Codex device sign-in from a Python GUI](docs/integration.md#codex-device-sign-in-from-a-gui),

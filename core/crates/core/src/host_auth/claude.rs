@@ -9,7 +9,6 @@ use crate::process::{self, Spec, Stop};
 use crate::providers::Provider;
 use serde_json::json;
 use std::ffi::OsString;
-use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -28,33 +27,22 @@ fn failed() -> Failure {
     )
 }
 
-struct Bound {
+struct Context {
     directory: crate::platform::TemporaryDirectory,
     store: Store,
-    argv: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
-    version: Option<String>,
+}
+
+struct Bound<'a> {
+    context: &'a Context,
+    argv: Vec<OsString>,
     login: bool,
     logout: bool,
 }
 
-impl Bound {
-    async fn new(
-        executable: Option<&[String]>,
-        action: Action,
-        stop: &Stop,
-        deadline: Instant,
-    ) -> Result<Self> {
-        let platform = operation::check_platform()?;
-        operation::check_executable(executable)?;
-        if executable.is_some_and(|argv| argv.len() != 1) {
-            return Err(unsupported(
-                "Authentication requires an executable without argument prefixes.",
-            )
-            .into());
-        }
+impl Context {
+    async fn new(action: Action, stop: &Stop, deadline: Instant) -> Result<Self> {
         let directory = operation::probe_directory(Provider::Claude)?;
-        let cwd = directory.path();
         let host_cwd = std::env::current_dir()?;
         let mut env = process::restricted_environment();
         let configured = std::env::var_os(STORE).filter(|path| !path.is_empty());
@@ -100,53 +88,66 @@ impl Bound {
         }
         env.retain(|(key, _)| !key.eq_ignore_ascii_case(STORE));
         env.push((STORE.into(), home.as_os_str().into()));
-        let (argv, version, login, logout) = process::CHILD_ENVIRONMENT
-            .scope(env.clone(), async {
-                // The restricted status response establishes compatibility. Subcommand
-                // help can be intercepted by the CLI's host-session sign-in checks.
-                let mut installation = operation::find_installation(
-                    Provider::Claude,
-                    platform,
-                    executable,
-                    &[],
-                    cwd,
-                    stop,
-                    deadline,
-                )
-                .await?;
-                installation.argv[0] =
-                    crate::platform::resolve(Path::new(&installation.argv[0]))?.into_os_string();
-                installation
-                    .require_version([2, 1, 351], "host authentication")
-                    .await?;
-                let version = installation.version_facts().await?.version();
-                let commands = installation.declared_commands("auth").await?;
-                Ok::<_, crate::failure::Error>((
-                    installation.argv,
-                    version,
-                    commands.contains("login"),
-                    commands.contains("logout"),
-                ))
-            })
-            .await?;
         Ok(Self {
             directory,
             store,
-            argv,
             env,
-            version,
-            login,
-            logout,
         })
     }
 
+    async fn select(
+        &self,
+        executable: Option<&[String]>,
+        action: Action,
+        stop: &Stop,
+        deadline: Instant,
+        detected: &mut super::Detection,
+    ) -> Result<(Bound<'_>, Snapshot)> {
+        process::CHILD_ENVIRONMENT
+            .scope(
+                self.env.clone(),
+                super::select(
+                    Provider::Claude,
+                    executable,
+                    self.directory.path(),
+                    stop,
+                    deadline,
+                    detected,
+                    async |installation, candidate_deadline| {
+                        let commands = installation.declared_commands("auth").await?;
+                        let bound = Bound {
+                            context: self,
+                            argv: installation.argv,
+                            login: commands.contains("login"),
+                            logout: commands.contains("logout"),
+                        };
+                        if (action == Action::SignIn && !bound.login)
+                            || (action == Action::SignOut && !bound.logout)
+                        {
+                            return Err(unsupported(
+                                "Claude Code does not declare the requested auth command.",
+                            )
+                            .into());
+                        }
+                        // Restricted status also works when host-session checks intercept subcommand help.
+                        let snapshot = bound.snapshot(stop, candidate_deadline).await;
+                        process::settle_orphans(candidate_deadline).await?;
+                        Ok((bound, snapshot?))
+                    },
+                ),
+            )
+            .await
+    }
+}
+
+impl Bound<'_> {
     async fn snapshot(&self, stop: &Stop, deadline: Instant) -> Result<Snapshot> {
         let account = auth::claude_account(
             &self.argv,
-            self.directory.path(),
+            self.context.directory.path(),
             stop,
             deadline,
-            Some(&self.store),
+            Some(&self.context.store),
         )
         .await?;
         Ok(match account {
@@ -169,7 +170,7 @@ impl Bound {
     }
 
     async fn verify_launch(&self, stop: &Stop, deadline: Instant) -> Result<()> {
-        let store = self.store.clone();
+        let store = self.context.store.clone();
         let verify = process::bounded_fs(
             "claude-auth-verify-launch",
             deadline,
@@ -188,8 +189,8 @@ impl Bound {
         };
         Spec {
             argv: process::command(&self.argv, ["auth", command]),
-            cwd: self.directory.path().to_owned(),
-            env: self.env.clone(),
+            cwd: self.context.directory.path().to_owned(),
+            env: self.context.env.clone(),
             label,
         }
     }
@@ -212,25 +213,28 @@ pub(super) async fn execute(
         _ => {}
     }
     let stop = events.stop;
-    let bound = Bound::new(request.executable.as_deref(), id.action, stop, deadline).await?;
-    if (id.action == Action::SignIn && !bound.login)
-        || (id.action == Action::SignOut && !bound.logout)
-    {
-        return Err(unsupported("Claude Code does not declare the requested auth command.").into());
-    }
+    let context = Context::new(id.action, stop, deadline).await?;
+    let _locks = if id.action != Action::Status {
+        Some(claims::auth_mutation(&context.store, stop, deadline).await?)
+    } else {
+        None
+    };
+    let (bound, initial) = context
+        .select(
+            request.executable.as_deref(),
+            id.action,
+            stop,
+            deadline,
+            &mut super::Detection::default(),
+        )
+        .await?;
     process::CHILD_ENVIRONMENT
-        .scope(bound.env.clone(), async {
+        .scope(context.env.clone(), async {
             events.emit(Progress::Started, deadline)?;
             if id.action == Action::Status {
-                let result = bound.snapshot(stop, deadline).await;
-                process::settle_orphans(deadline).await?;
-                *snapshot = result?;
+                *snapshot = initial;
                 return Ok(());
             }
-            let _locks = claims::auth_mutation(&bound.store, stop, deadline).await?;
-            let initial = bound.snapshot(stop, deadline).await;
-            process::settle_orphans(deadline).await?;
-            initial?;
             bound.verify_launch(stop, deadline).await?;
             let terminal_started = || events.emit(Progress::Terminal, deadline);
             let started: Option<&dyn Fn() -> Result<()>> =
@@ -268,20 +272,18 @@ pub(super) async fn inventory(
 ) {
     let mut login = false;
     let mut logout = false;
+    let mut detected = super::Detection::default();
     let outcome = async {
-        let bound = Bound::new(executable, Action::Status, stop, deadline).await?;
-        info.executable = bound
-            .argv
-            .first()
-            .map(|path| path.to_string_lossy().into_owned());
-        info.version = bound.version.clone();
+        let context = Context::new(Action::Status, stop, deadline).await?;
+        let (bound, snapshot) = context
+            .select(executable, Action::Status, stop, deadline, &mut detected)
+            .await?;
         login = bound.login;
         logout = bound.logout;
-        process::CHILD_ENVIRONMENT
-            .scope(bound.env.clone(), bound.snapshot(stop, deadline))
-            .await
+        Ok::<_, crate::failure::Error>(snapshot)
     }
     .await;
+    detected.apply(info);
     match outcome {
         Ok(snapshot) => {
             info.compatible = true;

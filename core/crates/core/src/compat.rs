@@ -275,6 +275,27 @@ impl VersionFacts {
         inventory_version(self.provider, &self.output).map(str::to_owned)
     }
 
+    pub(crate) fn auth_failure(&self, minimum: [u32; 3]) -> Option<Failure> {
+        let failure = version_failure(self.provider, &self.output, minimum, "host authentication")?;
+        let old = std::str::from_utf8(self.output.trim_ascii())
+            .ok()
+            .and_then(|line| parse_cli_version(self.provider, line))
+            .is_some_and(|version| {
+                version.max_component_digits <= 9
+                    && !version.has_suffix
+                    && !version.has_leading_zero
+                    && version.numbers < minimum
+            });
+        Some(Failure::new(
+            if old {
+                "cli_too_old"
+            } else {
+                "auth_check_failed"
+            },
+            failure.message,
+        ))
+    }
+
     pub(crate) fn configured_failure(&self) -> Option<Failure> {
         version_failure(
             self.provider,

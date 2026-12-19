@@ -364,6 +364,16 @@ or an auth inventory. The initial `auth` frame identifies its `auth_id`,
 executable argument prefixes. The route check can refuse a method before
 starting a CLI.
 
+If hello also advertises `operation_facts_v1`, the SDK sends
+`"operation_facts_v1": true` on an auth inventory request. Each entry must
+then include `operation_facts_v1.auth` with `minimum_version` and a nullable
+`reason`: `cli_missing`, `cli_too_old`, `auth_check_failed` or
+`unsupported_setting`. A detected path and parsed version are reported in
+the existing `executable` and `version` fields, including when a candidate
+fails the version floor. A legacy request receives the existing inventory
+shape with string-or-null `feature_checks.auth`. Auth operation failures
+continue to use the existing result codes.
+
 Progress frames have type `auth_event`, repeat the auth identity and
 carry a contiguous `sequence` starting at 1. The core sends `started`
 before at most one `browser_challenge`, `device_challenge` or

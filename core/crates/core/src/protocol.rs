@@ -23,6 +23,7 @@ pub const PROTOCOL: u32 = 1;
 /// `hello`. An SDK sends an opt-in field only when its feature is listed.
 pub const FEATURES: &[&str] = &[
     "auth",
+    "operation_facts_v1",
     "run_user_cli",
     "session",
     "interactive",
@@ -78,6 +79,7 @@ pub struct RunFrame {
 /// A validated `list_providers` frame.
 #[derive(Debug)]
 pub struct InventoryFrame {
+    pub operation_facts_v1: bool,
     pub operation: Option<String>,
     pub include_usage: bool,
     pub deadline_seconds: f64,
@@ -446,7 +448,13 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             }
             _ => return Err(()),
         };
+        let operation_facts_v1 = match frame.get("operation_facts_v1") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) if operation.as_deref() == Some("auth") => true,
+            _ => return Err(()),
+        };
         Ok(InventoryFrame {
+            operation_facts_v1,
             operation,
             include_usage,
             deadline_seconds,
@@ -802,6 +810,7 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
 }
 
 const INVENTORY: &[Field] = &[
+    plain("operation_facts_v1"),
     plain("type"),
     plain("include_usage"),
     plain("operation"),

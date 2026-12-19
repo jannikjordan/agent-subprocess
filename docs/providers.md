@@ -324,6 +324,14 @@ changes still affect what the provider accepts when a job starts.
 
 ### Host authentication
 
+Host auth checks candidates in discovery order and skips those that fail
+its version floor or read-only compatibility checks. Codex checks App
+Server help and initialization, then checks the account RPC used by the
+operation. Claude checks restricted status and requires a declared command
+before a mutation. Explicit executable overrides are checked on their own.
+Discovery can advance before a mutation starts. Once a mutation starts,
+the operation stays bound to that executable and store.
+
 **Prerequisite.** Codex device-code sign-in must be enabled in ChatGPT
 Settings > Security (device code authorization). The library cannot enable it.
 

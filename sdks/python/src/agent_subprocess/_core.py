@@ -52,6 +52,7 @@ from ._wire import (
     Hello,
     InboundFrames,
     LineReader,
+    MAX_OUTBOUND_FRAME_BYTES,
     MissingCoreFeature,
     WireError,
     encode_list_providers,
@@ -1746,6 +1747,14 @@ class CoreTransport:
         self._greeted = True
         if isinstance(self._operation, InventoryOperation):
             self._inventory_hello = tuple(hello.features)
+            if self._operation.operation == "auth" and "operation_facts_v1" in hello.features:
+                assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
+                extension = b',"operation_facts_v1":true}\n'
+                if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
+                    self._frame_error(WireError("invalid_request", "The inventory request is too large."))
+                    return
+                self._request.data[-2:] = extension
+                self._inbound.select_operation_facts()
         if budget is None:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()

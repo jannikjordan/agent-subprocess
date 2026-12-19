@@ -188,9 +188,15 @@ async fn dispatch(
         }
         Inbound::Inventory(request) => {
             let deadline = operation::deadline_after(request.deadline_seconds, start);
+            let operation_facts_v1 = request.operation_facts_v1;
             let entries = operation::inventory(request, &stop, start).await;
             let cleanup = process::settle_orphans(deadline).await;
-            writer.finish_inventory(operation::finish_inventory(entries, &stop, cleanup.err()));
+            writer.finish_inventory(operation::finish_inventory(
+                entries,
+                &stop,
+                cleanup.err(),
+                operation_facts_v1,
+            ));
         }
         Inbound::InvalidRun {
             run_id,

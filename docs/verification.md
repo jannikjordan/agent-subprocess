@@ -503,6 +503,12 @@ loader.exec_module(live_run)
 
 ## Host authentication qualification
 
+The offline SDK auth matrix covers missing executables, old and malformed
+versions, absent Codex help or RPC responses, fallback from PATH to a
+user-local native binary, and explicit overrides. The wire cases exercise
+legacy inventory and negotiated facts, including missing, malformed and
+unsolicited facts.
+
 S1 verified the installed Codex 0.178.0 App Server schema against the tagged
 source. The schema covers the stable handshake, `account/login/start`
 for both ChatGPT variants, the matching completion notification,

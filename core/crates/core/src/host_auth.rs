@@ -1,11 +1,13 @@
 //! Dedicated host authentication operations for the installed provider.
-use crate::failure::{Failure, Result};
+use crate::compat::{HelpCache, Installation};
+use crate::failure::{Error, Failure, Result};
 use crate::operation;
 use crate::process::{Stop, StopReason};
 use crate::protocol::{self, Writer};
 use crate::providers::Provider;
 use serde_json::{Map, Value, json};
-use tokio::time::Instant;
+use std::path::Path;
+use tokio::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
@@ -253,6 +255,7 @@ pub(crate) async fn run(
     result["plan"] = json!(snapshot.plan);
     result["cancellation"] = json!(cancellation);
     let error = error.map(|error| {
+        let error = legacy_failure(error);
         if device && error.code == "timeout" {
             auth_timeout(true)
         } else {
@@ -276,6 +279,159 @@ pub(crate) fn set_outcome(result: &mut Value, error: Option<Failure>) {
 mod claude;
 mod codex;
 
+fn minimum(provider: Provider) -> [u32; 3] {
+    match provider {
+        Provider::Claude => [2, 1, 351],
+        Provider::Codex => [0, 178, 0],
+    }
+}
+
+#[derive(Default)]
+struct Detection {
+    executable: Option<String>,
+    version: Option<String>,
+}
+
+impl Detection {
+    fn apply(self, info: &mut operation::ProviderInfo) {
+        info.executable = self.executable;
+        info.version = self.version;
+    }
+}
+
+/// Keep trying discovery candidates until one passes the version and operation probes.
+/// Retain the first detected candidate's facts if every candidate fails.
+async fn select<'a, T>(
+    provider: Provider,
+    executable: Option<&[String]>,
+    cwd: &'a Path,
+    stop: &'a Stop,
+    deadline: Instant,
+    detected: &mut Detection,
+    mut qualify: impl AsyncFnMut(Installation<'a>, Instant) -> Result<T>,
+) -> Result<T> {
+    let platform = operation::check_platform()?;
+    operation::check_executable(executable)?;
+    let candidates = if let Some(argv) = executable {
+        if argv.len() != 1 {
+            return Err(Failure::new(
+                "unsupported_setting",
+                "Authentication requires an executable without argument prefixes.",
+            )
+            .into());
+        }
+        vec![Path::new(&argv[0]).to_path_buf()]
+    } else {
+        crate::discovery::host_candidates(provider, platform)
+    };
+    let mut first = None;
+    for binary in candidates {
+        crate::process::check_deadline(deadline)?;
+        if stop.is_set() {
+            return Err(interruption(stop).into());
+        }
+        let candidate_deadline = if executable.is_some() {
+            deadline
+        } else {
+            deadline.min(Instant::now() + Duration::from_secs(5))
+        };
+        let mut facts = Detection::default();
+        let result = async {
+            let binary = crate::platform::resolve(&binary)?;
+            facts.executable = Some(binary.to_string_lossy().into_owned());
+            if platform == crate::platform::Platform::Win32
+                && !binary
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
+                return Err(Failure::new(
+                    "unsupported_setting",
+                    "Windows requires a native .exe provider launcher.",
+                )
+                .into());
+            }
+            let installation = Installation::new(
+                provider,
+                vec![binary.into_os_string()],
+                cwd,
+                stop,
+                candidate_deadline,
+                HelpCache::default(),
+            );
+            let version = installation.version_facts().await?;
+            facts.version = version.version();
+            if let Some(failure) = version.auth_failure(minimum(provider)) {
+                return Err(failure.into());
+            }
+            qualify(installation, candidate_deadline).await
+        }
+        .await;
+        let result = result.map_err(|error| {
+            if facts.executable.is_some()
+                && matches!(&error, Error::Os(os) if os.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Failure::new(
+                    "auth_check_failed",
+                    "The detected CLI could not be started.",
+                )
+                .into();
+            }
+            error
+        });
+        match result {
+            Ok(value) => {
+                *detected = facts;
+                return Ok(value);
+            }
+            Err(error) if stop.is_set() || executable.is_some() => {
+                *detected = facts;
+                return Err(error);
+            }
+            Err(Error::Os(error))
+                if facts.executable.is_none() && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                if first.is_none() {
+                    *detected = facts;
+                    first = Some(error);
+                }
+            }
+        }
+        // Never start another candidate while the preceding probe may still be alive.
+        crate::process::settle_orphans(deadline).await?;
+    }
+    Err(first.unwrap_or_else(|| {
+        Failure::new(
+            "cli_missing",
+            "Install the requested official provider CLI.",
+        )
+        .into()
+    }))
+}
+
+pub(crate) fn inventory_facts(info: &operation::ProviderInfo) -> Value {
+    let [a, b, c] = minimum(info.provider);
+    let code = info.error.as_ref().map(|error| error.code);
+    let reason = match code {
+        None => None,
+        Some("cli_missing") => Some("cli_missing"),
+        Some("cli_too_old") => Some("cli_too_old"),
+        Some("unsupported_setting") => Some("unsupported_setting"),
+        Some(_) => Some("auth_check_failed"),
+    };
+    json!({"auth": {
+        "reason": reason,
+        "minimum_version": format!("{a}.{b}.{c}"),
+    }})
+}
+
+pub(crate) fn legacy_failure(error: Failure) -> Failure {
+    if matches!(error.code, "cli_too_old" | "auth_check_failed") {
+        Failure::new("unsupported_setting", error.message)
+    } else {
+        error
+    }
+}
+
 pub(crate) async fn inventory(
     info: &mut operation::ProviderInfo,
     executable: Option<&[String]>,
@@ -285,5 +441,33 @@ pub(crate) async fn inventory(
     match info.provider {
         Provider::Codex => codex::inventory(info, executable, stop, deadline).await,
         Provider::Claude => claude::inventory(info, executable, stop, deadline).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_inventory_facts_require_an_explicit_auth_opt_in() {
+        for (fields, expected) in [
+            (r#","operation":"auth""#, Some(false)),
+            (
+                r#","operation":"auth","operation_facts_v1":true"#,
+                Some(true),
+            ),
+            (r#","operation":"run","operation_facts_v1":true"#, None),
+            (r#","operation":"auth","operation_facts_v1":"true""#, None),
+        ] {
+            let frame = format!(
+                r#"{{"type":"list_providers","include_usage":false,"deadline_seconds":1{fields}}}"#
+            );
+            let actual = match protocol::parse_frame(frame.as_bytes(), true) {
+                protocol::Inbound::Inventory(request) => Some(request.operation_facts_v1),
+                protocol::Inbound::InvalidInventory => None,
+                frame => panic!("unexpected inventory frame: {frame:?}"),
+            };
+            assert_eq!(actual, expected);
+        }
     }
 }
