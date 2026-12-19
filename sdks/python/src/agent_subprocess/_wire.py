@@ -1405,12 +1405,31 @@ def _auth_detection(raw: dict[str, Any]) -> tuple[str | None, str]:
     if type(auth) is not dict or set(auth) != {"reason", "minimum_version"}:
         raise _bad_frame("The core reported invalid auth detection facts.")
     reason, minimum = auth["reason"], auth["minimum_version"]
-    if (type(minimum) is not str or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum) is None
+    triplet = r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}"
+    error = raw["error"]
+    if (type(minimum) is not str or re.fullmatch(triplet, minimum) is None
             or reason is not None and (type(reason) is not str or reason not in AUTH_DETECTION_REASONS)
-            or (reason is None) != (raw["error"] is None)
-            or reason == "cli_too_old" and (not raw["version"] or not raw["executable"])
-            or reason == "cli_missing" and (raw["version"] is not None or raw["executable"] is not None)):
+            or (reason is None) != (error is None)
+            or raw["compatible"] != (reason is None)):
         raise _bad_frame("The core reported invalid auth detection facts.")
+    if reason is None:
+        return reason, minimum
+
+    legacy = {"cli_missing": "cli_missing", "cli_too_old": "unsupported_setting",
+              "unsupported_setting": "unsupported_setting"}
+    code = error["code"]
+    if (reason in legacy and code != legacy[reason]
+            or reason == "auth_check_failed" and code in legacy.values()):
+        raise _bad_frame("The core reported inconsistent auth detection errors.")
+    if reason == "cli_missing" and (raw["version"] is not None or raw["executable"] is not None):
+        raise _bad_frame("The core reported an executable for a missing CLI.")
+    if reason == "cli_too_old":
+        stable = rf"({triplet})(?:\+[A-Za-z0-9][A-Za-z0-9.+-]{{0,40}})?"
+        banner = rf"codex-cli {stable}" if raw["provider"] == "codex" else rf"{stable} \(Claude Code\)"
+        match = re.fullmatch(banner, raw["version"] or "")
+        if (not raw["executable"] or match is None
+                or tuple(map(int, match[1].split("."))) >= tuple(map(int, minimum.split(".")))):
+            raise _bad_frame("The core reported invalid evidence for an outdated CLI.")
     return reason, minimum
 
 

@@ -34,6 +34,10 @@ fn unsupported(message: &'static str) -> Failure {
     Failure::new("unsupported_setting", message)
 }
 
+fn account_method_missing() -> Failure {
+    unsupported("The Codex App Server does not support the requested account method.")
+}
+
 fn logout_failed(error: &rpc::RemoteError) -> Failure {
     let message = match error.code {
         -32600
@@ -96,6 +100,13 @@ pub(super) async fn execute(
     } else {
         None
     };
+    let started = std::cell::Cell::new(false);
+    let emit_started = || {
+        if started.replace(true) {
+            return Ok(());
+        }
+        events.emit(Progress::Started, deadline)
+    };
     context
         .select(
             request.executable.as_deref(),
@@ -113,7 +124,8 @@ pub(super) async fn execute(
                         emit: &|progress| events.emit(progress, deadline),
                     },
                     probe_deadline,
-                    &|| events.emit(Progress::Started, deadline),
+                    &emit_started,
+                    request.executable.is_none(),
                     snapshot,
                     cancellation,
                 )
@@ -128,6 +140,7 @@ async fn operate(
     operation: Exchange<'_>,
     probe_deadline: Instant,
     started: &dyn Fn() -> Result<()>,
+    allow_fallback: bool,
     snapshot: &mut Snapshot,
     cancellation: &mut Option<&'static str>,
 ) -> Result<Result<()>> {
@@ -151,6 +164,16 @@ async fn operate(
         &ready,
     )
     .await;
+    // A matching rejection of the initial mutation request proves it did not run.
+    let result = if matches!(&result, Err(error) if error.code() == Some("auth_method_missing")) {
+        let failure = account_method_missing();
+        if allow_fallback && !stop.is_set() && Instant::now() < deadline {
+            return Err(failure.into());
+        }
+        Err(failure.into())
+    } else {
+        result
+    };
     if !committed.get() {
         return result.map(Ok);
     }
@@ -349,8 +372,7 @@ pub(crate) async fn inventory(
             .await
     }
     .await;
-    detected.apply(info);
-    info.error = outcome.err().map(|error| error.into_failure());
+    detected.apply(info, outcome.err());
     info.compatible = info.error.is_none();
     let unavailable = info.error.as_ref().map(|error| error.message.as_str());
     info.feature_checks = Some(json!({"auth":{
@@ -508,14 +530,20 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
             ReplyFor::Login(method) => Some(method),
             _ => None,
         };
+        let mut account_updated = false;
         loop {
             match self.receive().await? {
                 Message::Response { id, result } if &id == expected => return Ok(result),
                 Message::Error { id, error } if &id == expected => {
                     let failure = if error.code == -32601 {
-                        unsupported(
-                            "The Codex App Server does not support the requested account method.",
-                        )
+                        if !account_updated
+                            && (matches!(request, ReplyFor::Logout)
+                                || (login.is_some() && self.early.is_empty()))
+                        {
+                            Failure::new("auth_method_missing", account_method_missing().message)
+                        } else {
+                            account_method_missing()
+                        }
                     } else if matches!(request, ReplyFor::Logout) {
                         logout_failed(&error)
                     } else if login == Some(Method::Device)
@@ -542,6 +570,9 @@ impl<R: AsyncBufRead + Unpin> Connection<R> {
                         failed()
                     };
                     return Err(failure.into());
+                }
+                Message::Notification { method, .. } if method == "account/updated" => {
+                    account_updated = true;
                 }
                 Message::Notification { method, params } if login.is_some() => {
                     if let Some((id, success)) = completed(&method, params.as_ref()) {

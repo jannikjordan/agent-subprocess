@@ -145,6 +145,42 @@ class OperationDiscoveryTest(unittest.TestCase):
                          set(expected_names) - {'workspace_read', 'output_schema', 'reports',
                                                 'answer_deltas', 'auto_approve', 'auto_deny', 'set_mode', 'set_title'})
 
+    def test_previous_provider_pickle_layout_restores_auth_inventory(self):
+        previous_state = [
+            "claude", None, None, False, "unknown", None, (), "not_requested", None, (),
+            ("auth",), (("auth", (("auth_status", "Unavailable"),)),), "auth",
+        ]
+        restored = ProviderInfo.__new__(ProviderInfo)
+        restored.__setstate__(previous_state)
+        self.assertEqual(restored._requested_operation, "auth")
+        self.assertIsNone(restored._auth_detection)
+        self.assertEqual(restored.feature_status(operation="auth")[0].message, "Unavailable")
+
+    def test_auth_detection_rejects_contradictory_evidence(self):
+        for code, version in (("cli_missing", "codex-cli 0.177.9"),
+                              ("unsupported_setting", "codex-cli 0.179.0"),
+                              ("unsupported_setting", "0.177.9 (Claude Code)"),
+                              ("unsupported_setting", "codex-cli 0.177.9-rc.1")):
+            with self.subTest(code=code, version=version), self.assertRaises(WireError):
+                _provider_info(info("codex", executable="/test/codex", version=version,
+                                    error={"code": code, "message": "Unavailable"},
+                                    operation_facts_v1={"auth": {
+                                        "reason": "cli_too_old", "minimum_version": "0.178.0",
+                                    }}), "codex")
+
+    def test_terminal_refusal_does_not_inherit_missing_cli_remedy(self):
+        entry = _provider_info(info("claude", error={"code": "cli_missing", "message": "Install CLI."},
+                                    feature_checks={"auth": {
+                                        "auth_status": "Install CLI.", "terminal_sign_in": "Needs a terminal.",
+                                    }}, operation_facts_v1={"auth": {
+                                        "reason": "cli_missing", "minimum_version": "2.1.351",
+                                    }}), "claude")
+        status, terminal = entry.feature_status(operation="auth")
+        self.assertEqual(status.code, "cli_missing")
+        self.assertTrue(status.remedy)
+        self.assertEqual((terminal.code, terminal.message, terminal.remedy),
+                         ("unsupported_setting", "Needs a terminal.", None))
+
     def test_old_reader_skips_optional_facts_and_known_duplicates_refuse(self):
         from agent_subprocess import _wire
         raw = info('codex', feature_checks={'future': {}})
