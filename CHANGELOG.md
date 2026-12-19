@@ -27,6 +27,8 @@
   after CI passes, so GitHub can evaluate the status for auto-merge.
 - Auth operations no longer export the default `CLAUDE_CONFIG_DIR`, so a signed-in
   Claude CLI reports `signed_in` for `operation="auth"` as for other operations.
+- On Windows, SDK calls from apps without a console start the core without
+  opening a console window.
 
 ## 0.9.0
 

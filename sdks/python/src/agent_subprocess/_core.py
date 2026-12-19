@@ -554,14 +554,19 @@ def _windows_has_console() -> bool:
     return ctypes.windll.kernel32.GetConsoleProcessList(ctypes.byref(pid), 1) != 0
 
 
+def _windows_creation_flags(has_console: bool, new_group: int, detached: int) -> int:
+    """Inherit an existing console or start the core without a console."""
+    return new_group if has_console else new_group | detached
+
+
 def _spawn_core(core: Path, *, inherit_terminal: bool = False) -> tuple[subprocess.Popen, tuple]:
     """Start the core with three pipes; return it and the SDK's pipe ends."""
-    group = _NEW_GROUP
     if os.name == "nt":
-        if inherit_terminal and not _windows_has_console():
-            # Keep headless auth inventory detached from a console.
-            group = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
-        return _spawn_overlapped([str(core)], bufsize=0, **group)
+        flags = _windows_creation_flags(
+            _windows_has_console(), subprocess.CREATE_NEW_PROCESS_GROUP, subprocess.DETACHED_PROCESS,
+        )
+        return _spawn_overlapped([str(core)], bufsize=0, creationflags=flags)
+    group = _NEW_GROUP
     if inherit_terminal:
         # Keep the caller's session and terminal. A separate process group
         # keeps core shutdown signals scoped to the core.

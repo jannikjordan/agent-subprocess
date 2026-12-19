@@ -912,6 +912,59 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         self.assertEqual(stdout.strip(), b"unsupported_setting")
         self.assertEqual(launches(self.root, "claude"), [])
 
+    @skipIf(os.name != "nt", "Windows detached console and child launch modes required")
+    async def test_detached_windows_core_auth_inventory_and_child_launches(self):
+        self.gui_desktop()
+        cli = self.install_claude(
+            logout={"require_null_stdio": True},
+            login={
+                "require_null_stdio": True,
+                "require_no_terminal": True,
+                "next_account": self.gui_account("pro"),
+            },
+        )
+        code = """
+import asyncio
+import json
+import sys
+from agent_subprocess import Client, _core
+
+assert not _core._windows_has_console(), "caller is not detached"
+
+async def main():
+    client = Client(executables={"claude": sys.argv[1], "codex": sys.argv[2]})
+    async with client.start_sign_in("claude", method="terminal") as operation:
+        error = (await operation.wait()).error
+        assert (error.code, error.message) == (
+            "unsupported_setting", "Terminal sign-in needs an existing Windows console.",
+        ), error
+    _, claude = await client.list_providers(operation="auth")
+    terminal = next(feature for feature in claude.feature_status(operation="auth")
+                    if feature.name == "terminal_sign_in")
+    logout = await client.sign_out("claude")
+    async with client.start_sign_in("claude", method="gui") as operation:
+        login = await operation.wait()
+    print(json.dumps([terminal.available, terminal.message, logout.outcome, login.outcome, login.status]))
+
+asyncio.run(main())
+"""
+        worker = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", code, str(cli), str(self.root / "missing-codex"),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            creationflags=subprocess.DETACHED_PROCESS,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(worker.communicate(), 20)
+        finally:
+            if worker.returncode is None:
+                worker.kill()
+                await worker.wait()
+        self.assertEqual(worker.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout), [
+            False, "A foreground terminal with supported process containment is unavailable.",
+            "succeeded", "succeeded", "signed_in_eligible",
+        ])
+
     async def run_in_test_terminal(self, *, background=False):
         if os.environ.get("AGENT_SUBPROCESS_TEST_TERMINAL") == "1":
             return False
