@@ -248,7 +248,7 @@ jobs:
     needs: [candidate, classify]
     if: >-
       !cancelled() && needs.candidate.result == 'success' &&
-      (needs.candidate.outputs.base == 'main' ||
+      (needs.candidate.outputs.base == 'main' || inputs.sync_head ||
        (needs.classify.result == 'success' && needs.classify.outputs.packaging == 'true'))
     uses: ./.github/workflows/build-artifacts.yml
     with:
@@ -281,6 +281,7 @@ jobs:
           NODE: ${{ needs.classify.outputs.node }}
           DOTNET: ${{ needs.classify.outputs.dotnet }}
           PACKAGING: ${{ needs.classify.outputs.packaging }}
+          SYNC_HEAD: ${{ inputs.sync_head }}
           CANDIDATE: ${{ needs.candidate.result }}
           FIXTURES: ${{ needs.fixtures.result }}
           CLASSIFY: ${{ needs.classify.result }}
