@@ -42,15 +42,80 @@ through your account.
 
 ## Sign in to the provider CLI
 
-**Prerequisite.** Codex device-code sign-in must be enabled in ChatGPT
-Settings > Security (device code authorization). The library cannot enable it.
-
-Use the host authentication API for Codex device sign-in or Claude
-terminal sign-in, and for account status and sign-out. Codex sign-out also
-succeeds when the profile is already signed out. Codex logout failed on
-the tested Linux profile without a Secret Service keyring. The library
-returned a fixed explanation for the provider's recognized failure reason.
+Use the host authentication API for account status and sign-out. Codex
+sign-out also succeeds when the profile is already signed out. Codex logout
+failed on the tested Linux profile without a Secret Service keyring. The
+library returned a fixed explanation for the provider's recognized failure
+reason.
 [Host authentication](session-contract.md#host-authentication)
+
+### Codex device sign-in from a GUI
+
+Before signing in, enable device code authorization in ChatGPT Settings >
+Security. The user can open the Codex verification page on any device and
+enter the displayed code there. Codex manages credentials on the CLI host.
+
+Start this coroutine as a task on the host's asyncio event loop. The
+`show_challenge` and `clear_challenge` callbacks update the current dialog
+and return promptly so the loop can keep processing events.
+
+```python
+import asyncio
+
+from agent_subprocess import AuthDeviceChallenge
+
+
+async def sign_in_codex(client, show_challenge, clear_challenge, *, deadline_seconds):
+    async with client.start_sign_in(
+        "codex", method="device", deadline_seconds=deadline_seconds,
+    ) as session:
+        async def drain_events():
+            try:
+                async for event in session.events():
+                    if isinstance(event, AuthDeviceChallenge):
+                        show_challenge(event.url, event.code)
+            finally:
+                clear_challenge()
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(drain_events())
+            result = await session.wait()
+    return result
+```
+
+Give each attempt its own dialog state and show the URL and code only to
+the user who started it. Wire the Open button to the current
+`AuthDeviceChallenge.url` as received from the SDK, which validates the
+provider URL. Open it only when the user clicks, and tell the user to enter
+the code on the provider's page.
+
+Wire Cancel and dialog close to `task.cancel()` on the sign-in task and
+await the task, treating `asyncio.CancelledError` as a dismissed dialog.
+Exiting the sign-in context cancels any pending attempt and awaits the SDK's
+result. Have `clear_challenge` remove both values from the dialog's in-memory
+state and disable Open. Keep challenge events, URLs and codes out of logs,
+telemetry and durable state.
+
+Use the returned `AuthResult.outcome` to detect completion and
+`AuthResult.error.code` to select recovery guidance when an error is present.
+
+| Result | GUI behavior |
+| --- | --- |
+| `succeeded` | Show the verified account state from `result.status`. |
+| `auth_device_disabled` | Ask the user to enable device code authorization in ChatGPT Settings > Security, then retry. |
+| `timeout` (`timed_out`) | Offer a fresh attempt and discard the old code. If the verification page reported an error, ask the user to check the Security setting as well. |
+| `cancelled` | Leave the dialog dismissed. |
+
+If the verification page reports an expired code while the attempt is
+pending, cancel it and start a fresh attempt. A provider failure can return
+`auth_flow_failed` without identifying expiry. Offer a retry with a new code.
+
+### Claude Code sign-in
+
+Use `claude auth login` in a terminal on the CLI host today. Claude Code
+opens the browser on that host and handles its own callback. Claude GUI
+sign-in is unavailable in this release. For an SDK caller with a controlling
+terminal, use the [terminal sign-in API](session-contract.md#host-authentication).
 
 ## Wait for a one-shot result
 

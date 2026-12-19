@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Documentation
+
+- Document [Codex device sign-in from a Python GUI](docs/integration.md#codex-device-sign-in-from-a-gui),
+  including challenge handling, cancellation and recovery.
+
 ### Fixed
 
 - Release sync publishes `ci-ok (dev)` for the bot PR's exact sync commit
