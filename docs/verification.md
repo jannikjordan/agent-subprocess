@@ -540,16 +540,24 @@ for those checks. Use a second session to check the scope of logout.
 ## Consuming project checks
 
 - For [Codex GUI sign-in](integration.md#codex-device-sign-in-from-a-gui), use
-  fake provider events to exercise success, disabled device authorization
-  (`auth_device_disabled`), expiry at the operation deadline (`timeout`),
-  and cancellation via both Cancel and dialog close. Check that the challenge
+  fake provider events to exercise success and disabled device authorization
+  (`auth_device_disabled`). Check that the challenge
   reaches only the originating user's dialog, that Open launches the
   validated URL only after a click, and that closing or settling the attempt
   clears the challenge. Check logs, telemetry and saved state for absence
-  of the test URL and code. Use the existing [Python host auth tests](../sdks/python/tests/test_host_auth.py)
-  as fixture references. `test_discovery_and_static_refusals` verifies that
-  the guarded Codex `chatgpt` browser route returns `unsupported_setting`
-  without launching the CLI.
+  of the test URL and code.
+  - Let the SDK operation deadline elapse. Verify `timed_out` with
+    `error.code == "timeout"` and check that retry starts a fresh attempt.
+  - Simulate the verification page reporting an expired code while the SDK
+    attempt is pending. Check that the host dismisses the attempt and
+    clears the old challenge before offering a fresh code.
+  - Trigger Cancel and dialog close while settlement is delayed. Verify
+    that the host requests cancellation once and keeps retry disabled
+    until the attempt settles.
+  - Use the existing [Python host auth tests](../sdks/python/tests/test_host_auth.py)
+    as fixture references. `test_discovery_and_static_refusals` verifies that
+    the guarded Codex `chatgpt` browser route returns `unsupported_setting`
+    without launching the CLI.
 - Start with a fixture request through the application's normal entry
   point. On an authorized personal setup, opt in to a live check with
   synthetic data. Verify the model and workspace selection and confirm the

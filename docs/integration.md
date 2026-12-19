@@ -81,6 +81,12 @@ async def sign_in_codex(client, show_challenge, clear_challenge, *, deadline_sec
             tasks.create_task(drain_events())
             result = await session.wait()
     return result
+
+
+async def dismiss_sign_in(task):
+    if not task.done() and not task.cancelling():
+        task.cancel()
+    await asyncio.wait({task})
 ```
 
 Give each attempt its own dialog state and show the URL and code only to
@@ -89,12 +95,14 @@ the user who started it. Wire the Open button to the current
 provider URL. Open it only when the user clicks, and tell the user to enter
 the code on the provider's page.
 
-Wire Cancel and dialog close to `task.cancel()` on the sign-in task and
-await the task, treating `asyncio.CancelledError` as a dismissed dialog.
-Exiting the sign-in context cancels any pending attempt and awaits the SDK's
-result. Have `clear_challenge` remove both values from the dialog's in-memory
-state and disable Open. Keep challenge events, URLs and codes out of logs,
-telemetry and durable state.
+Wire Cancel and dialog close to `dismiss_sign_in` with the same sign-in
+task. Overlapping calls request cancellation once and wait for the
+sign-in context to exit. Keep retry disabled until the task settles.
+The host can await the sign-in task for its result and treat
+`asyncio.CancelledError` as a dismissed dialog. Have `clear_challenge`
+remove both values from the dialog's in-memory state and disable Open,
+even if the window has already closed. Keep challenge events, URLs and
+codes out of logs, telemetry and durable state.
 
 Use the returned `AuthResult.outcome` to detect completion and
 `AuthResult.error.code` to select recovery guidance when an error is present.
@@ -107,8 +115,9 @@ Use the returned `AuthResult.outcome` to detect completion and
 | `cancelled` | Leave the dialog dismissed. |
 
 If the verification page reports an expired code while the attempt is
-pending, cancel it and start a fresh attempt. A provider failure can return
-`auth_flow_failed` without identifying expiry. Offer a retry with a new code.
+pending, dismiss the attempt through the same handler and wait for settlement
+before offering a fresh code. A provider failure can return `auth_flow_failed`
+without identifying expiry. Offer a retry with a new code.
 
 ### Claude Code sign-in
 
