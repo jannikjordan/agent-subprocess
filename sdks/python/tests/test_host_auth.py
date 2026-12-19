@@ -1910,12 +1910,31 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                     with self.assertRaises(WireError):
                         decoder.accept(frame)
 
-    async def test_gui_negotiation_and_watchdog(self):
+    async def test_gui_old_core_refuses_before_sending_request(self):
+        with workspace_directory() as directory:
+            root = Path(directory).resolve()
+            executable = root / fake_core().name
+            install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": [
+                {"emit": {"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": ["auth"]}},
+                {"read_stdin": {}},
+            ]}, "core.observations.jsonl")
+            # Exercise negotiation with the production cleanup budget.
+            # The watchdog cases below deliberately keep a core alive past a short budget.
+            with patch.dict(os.environ, {"AGENT_SUBPROCESS_CORE_PATH": str(executable)}):
+                async with Client().start_sign_in("claude", method="gui") as sign_in:
+                    result = await sign_in.wait()
+                    await asyncio.wait_for(sign_in._transport.closed(), 10)
+            self.assertEqual((result.error.code, result.status), ("unsupported_setting", "unknown"))
+            self.assertEqual(result.error.message, GUI_TERMINAL_HINT)
+            records = read_observations(root / "core.observations.jsonl")
+            self.assertTrue(any(row["event"] == "write" for row in records))
+            self.assertFalse(any(row["event"] == "read" for row in records))
+
+    async def test_gui_watchdog(self):
         from agent_subprocess import _core
 
         transport = _core.CoreTransport
         for mode, expected, fallback in (
-            ("old", "unsupported_setting", True),
             ("prelaunch_timeout", "timeout", False),
             ("launched_timeout", "timeout", True),
             ("launched_cancel", "cancelled", False),
@@ -1927,21 +1946,18 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 auth_id = uuid.uuid4()
                 operation = AuthOperation(auth_id.hex, "claude", "sign_in", "gui", 10, None)
                 secret = uuid.uuid4().hex
-                features = ["auth"] if mode == "old" else ["auth", "claude_gui_auth"]
+                features = ["auth", "claude_gui_auth"]
                 steps = [{"emit": {"type": "hello", "protocol": 1, "core_version": "0.9.0",
                                    "features": features}}]
                 event = {"type": "auth_event", **operation.identity()}
-                if mode == "old":
-                    steps.append({"read_stdin": {}})
-                else:
-                    steps += [{"read_stdin": {"lines": 1}},
-                              {"emit": {**event, "sequence": 1, "kind": "started", "data": {}}}]
-                    if mode.startswith("launched"):
-                        steps.append({"emit": {**event, "sequence": 2, "kind": "gui_started", "data": {}}})
-                    if mode == "forged_challenge":
-                        steps.append({"emit": {**event, "sequence": 2, "kind": "device_challenge",
-                                               "data": {"url": "https://auth.openai.com/codex/device", "code": secret}}})
-                    steps.append({"sleep_ms": 2400})
+                steps += [{"read_stdin": {"lines": 1}},
+                          {"emit": {**event, "sequence": 1, "kind": "started", "data": {}}}]
+                if mode.startswith("launched"):
+                    steps.append({"emit": {**event, "sequence": 2, "kind": "gui_started", "data": {}}})
+                if mode == "forged_challenge":
+                    steps.append({"emit": {**event, "sequence": 2, "kind": "device_challenge",
+                                           "data": {"url": "https://auth.openai.com/codex/device", "code": secret}}})
+                steps.append({"sleep_ms": 2400})
                 install_sidecar(fake_core(), executable, {"stdin": "on_demand", "steps": steps},
                                 "core.observations.jsonl")
                 with (
@@ -1963,9 +1979,6 @@ class AuthTransportTest(IsolatedAsyncioTestCase):
                 self.assertEqual((result.error.code, result.status), (expected, "unknown"))
                 self.assertEqual(GUI_TERMINAL_HINT in result.error.message, fallback)
                 self.assertNotIn(secret, repr(result))
-                if mode == "old":
-                    records = read_observations(root / "core.observations.jsonl")
-                    self.assertFalse(any(row["event"] == "read" for row in records))
 
     def test_logout_diagnostic_with_extra_text_is_discarded(self):
         secret = uuid.uuid4().hex
