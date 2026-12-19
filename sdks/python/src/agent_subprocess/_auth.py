@@ -140,7 +140,7 @@ class AuthDeviceChallenge(_Challenge):
 
 @dataclass(frozen=True, slots=True)
 class AuthFinished:
-    """The one terminal event after provider cleanup."""
+    """The terminal result. The core retains ownership if cleanup is unverified."""
 
     result: AuthResult
 
@@ -364,23 +364,23 @@ class AuthFrames(InboundFrames):
         }
         if not gui:
             return code not in gui_only
-        if code in {"auth_device_disabled", "auth_port_conflict", "auth_superseded"}:
-            return False
+        if code in {"cancelled", "timeout", "invalid_request", "protocol_error"}:
+            # Exec may have become possible before a launch event was confirmed.
+            return True
         if code == "auth_cleanup_unsafe":
             return self.sequence >= 1 and status == "unknown"
         if code == "auth_check_failed":
             return status == "unknown"
-        if code in {"cli_missing", "cli_too_old", "unqualified_platform"}:
-            return self.sequence == 0 and status == "unknown"
         if code == "subscription_required":
-            return self.gui_started and status == "signed_in_ineligible"
+            return self.sequence >= 1 and status == "signed_in_ineligible"
         if code == "auth_terminal_required":
-            return status == "signed_out" if self.gui_started else self.sequence == 0
-        if self.gui_started:
-            return code in {"cancelled", "timeout", "protocol_error", "invalid_request"} or (
-                code == "auth_flow_failed" and status == "signed_in_eligible"
-            )
-        return True
+            return status == "signed_out" if self.gui_started else self.sequence == 0 and status != "unknown"
+        if code == "auth_flow_failed":
+            return status == "signed_in_eligible" if self.gui_started else self.sequence == 1 or status == "unknown"
+        return self.sequence == 0 and status == "unknown" and code in {
+            "auth_busy", "cli_missing", "cli_too_old", "core_error", "permission_denied",
+            "provider_error", "unqualified_platform", "unsupported_setting",
+        }
 
 
 _SIGN_IN_EVENT_KIND = {"browser": "browser_challenge", "device": "device_challenge", "terminal": "terminal_started", "gui": "gui_started"}

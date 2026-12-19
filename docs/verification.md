@@ -960,7 +960,8 @@ Windows. Fresh status reported an eligible Pro account on both platforms.
 Cancellation settled the login child and its observed descendants.
 In headless tests the CLI stayed active until the harness stopped it.
 
-These runs qualified the native launch. The final SDK live sign-in,
-cancellation and Haiku smoke checks are pending. macOS GUI sign-in is
-unqualified. The fake CLI cases use synthetic status and do not open a
-browser. [Host auth tests](../sdks/python/tests/test_host_auth.py)
+These runs qualified the native launch. Final SDK checks are pending on
+both Linux and Windows. Record live sign-in, cancellation, and a Haiku
+smoke test for each platform here after testing the final candidate.
+macOS GUI sign-in is unqualified. The fake CLI cases use synthetic status
+and do not open a browser. [Host auth tests](../sdks/python/tests/test_host_auth.py)
