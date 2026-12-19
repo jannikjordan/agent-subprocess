@@ -378,7 +378,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         dependent = {"auth_status", "sign_out", "device_sign_in" if info.provider == "codex" else "terminal_sign_in"}
         statuses = []
         for name, problem in sorted(facts.items()):
-            route_reason = reason if name in dependent else None
+            # A route can independently refuse the caller, even with a failed CLI probe.
+            route_reason = reason if name in dependent and problem in (None, facts.get("auth_status")) else None
             if route_reason and problem is None and info.error is not None:
                 problem = info.error.message
             statuses.append(FeatureStatus(

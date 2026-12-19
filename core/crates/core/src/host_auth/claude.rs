@@ -283,20 +283,17 @@ pub(super) async fn inventory(
         Ok::<_, crate::failure::Error>(snapshot)
     }
     .await;
-    detected.apply(info);
-    match outcome {
-        Ok(snapshot) => {
-            info.compatible = true;
-            info.plan = snapshot.plan.map(str::to_owned);
-            info.auth_status = match snapshot.status {
-                Status::Out => "signed_out",
-                Status::Eligible => "signed_in",
-                Status::Ineligible => "subscription_required",
-                Status::Unknown => "unknown",
-            };
-        }
-        Err(error) => info.error = Some(error.into_failure()),
+    if let Ok(snapshot) = &outcome {
+        info.compatible = true;
+        info.plan = snapshot.plan.map(str::to_owned);
+        info.auth_status = match snapshot.status {
+            Status::Out => "signed_out",
+            Status::Eligible => "signed_in",
+            Status::Ineligible => "subscription_required",
+            Status::Unknown => "unknown",
+        };
     }
+    detected.apply(info, outcome.err());
     let unavailable = info.error.as_ref().map(|error| error.message.as_str());
     info.feature_checks = Some(json!({"auth":{
         "auth_status":unavailable,

@@ -293,7 +293,18 @@ struct Detection {
 }
 
 impl Detection {
-    fn apply(self, info: &mut operation::ProviderInfo) {
+    fn apply(self, info: &mut operation::ProviderInfo, error: Option<Error>) {
+        info.error = error.map(|error| {
+            let failure = error.into_failure();
+            if self.executable.is_some() && failure.code == "cli_missing" {
+                Failure::new(
+                    "auth_check_failed",
+                    "The detected CLI could not be started.",
+                )
+            } else {
+                failure
+            }
+        });
         info.executable = self.executable;
         info.version = self.version;
     }
@@ -358,26 +369,14 @@ async fn select<'a, T>(
                 candidate_deadline,
                 HelpCache::default(),
             );
-            let version = installation.version_facts().await?;
-            facts.version = version.version();
-            if let Some(failure) = version.auth_failure(minimum(provider)) {
+            let (version, failure) = installation.auth_version(minimum(provider)).await?;
+            facts.version = version;
+            if let Some(failure) = failure {
                 return Err(failure.into());
             }
             qualify(installation, candidate_deadline).await
         }
         .await;
-        let result = result.map_err(|error| {
-            if facts.executable.is_some()
-                && matches!(&error, Error::Os(os) if os.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Failure::new(
-                    "auth_check_failed",
-                    "The detected CLI could not be started.",
-                )
-                .into();
-            }
-            error
-        });
         match result {
             Ok(value) => {
                 *detected = facts;

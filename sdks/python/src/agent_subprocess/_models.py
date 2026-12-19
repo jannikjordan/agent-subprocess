@@ -299,8 +299,8 @@ class ProviderInfo:
 
     _hello_features: tuple[str, ...] = field(default=(), repr=False, compare=False, init=False)
     _feature_checks: tuple = field(default=(), repr=False, compare=False, init=False)
-    _auth_detection: tuple[str | None, str] | None = field(default=None, repr=False, compare=False, init=False)
     _requested_operation: str | None = field(default=None, repr=False, compare=False, init=False)
+    _auth_detection: tuple[str | None, str] | None = field(default=None, repr=False, compare=False, init=False)
 
     __setstate__ = _restore_slots
 

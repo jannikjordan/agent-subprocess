@@ -1437,10 +1437,12 @@ pub fn finish_inventory(
     entries
         .into_iter()
         .map(|mut info| {
-            if invalid {
-                info.error = Some(Failure::invalid_frame());
-            } else if let Some(failure) = &cleanup {
-                info.error = Some(failure.clone());
+            if let Some(failure) = if invalid {
+                Some(Failure::invalid_frame())
+            } else {
+                cleanup.clone()
+            } {
+                info.error = Some(failure);
                 info.compatible = false;
                 info.auth_status = "unknown";
                 info.plan = None;

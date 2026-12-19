@@ -104,7 +104,7 @@ struct CliVersion {
     numbers: [u32; 3],
     max_component_digits: usize,
     has_leading_zero: bool,
-    has_suffix: bool,
+    suffix: Option<char>,
 }
 
 /// Parse the provider banner and retain the details checked by each caller.
@@ -145,7 +145,7 @@ fn parse_cli_version(provider: Provider, line: &str) -> Option<CliVersion> {
         numbers,
         max_component_digits,
         has_leading_zero,
-        has_suffix: !suffix.is_empty(),
+        suffix: suffix.chars().next(),
     })
 }
 
@@ -170,7 +170,7 @@ pub(crate) fn meets_ephemeral_minimum(
         .ok()
         .and_then(|line| parse_cli_version(provider, line))
         .is_some_and(|version| {
-            !version.has_suffix && !version.has_leading_zero && version.numbers >= minimum
+            version.suffix.is_none() && !version.has_leading_zero && version.numbers >= minimum
         })
 }
 
@@ -209,28 +209,42 @@ fn version_failure(
     feature: &str,
 ) -> Option<Failure> {
     if !meets_ephemeral_minimum(provider, output, minimum) {
-        let [major, minor, patch] = minimum;
-        let label = match provider {
-            Provider::Claude => "Claude",
-            Provider::Codex => "Codex",
-        };
-        let version_status = std::str::from_utf8(output.trim_ascii())
+        let detected = std::str::from_utf8(output.trim_ascii())
             .ok()
             .and_then(|line| parse_cli_version(provider, line))
-            .filter(|version| !version.has_suffix && !version.has_leading_zero)
-            .map(|version| {
-                let [a, b, c] = version.numbers;
-                format!("Detected {a}.{b}.{c}.")
-            })
-            .unwrap_or_else(|| "The installed version could not be verified.".to_owned());
-        return Some(Failure::new(
+            .filter(|version| version.suffix.is_none() && !version.has_leading_zero)
+            .map(|version| version.numbers);
+        return Some(minimum_failure(
             "unsupported_setting",
-            format!(
-                "{label} {feature} requires {label} CLI {major}.{minor}.{patch} or newer. {version_status} Upgrade the CLI or select a compatible installation with Client(executables=...)."
-            ),
+            provider,
+            minimum,
+            feature,
+            detected,
         ));
     }
     None
+}
+
+fn minimum_failure(
+    code: &'static str,
+    provider: Provider,
+    [major, minor, patch]: [u32; 3],
+    feature: &str,
+    detected: Option<[u32; 3]>,
+) -> Failure {
+    let label = match provider {
+        Provider::Claude => "Claude",
+        Provider::Codex => "Codex",
+    };
+    let version_status = detected
+        .map(|[a, b, c]| format!("Detected {a}.{b}.{c}."))
+        .unwrap_or_else(|| "The installed version could not be verified.".to_owned());
+    Failure::new(
+        code,
+        format!(
+            "{label} {feature} requires {label} CLI {major}.{minor}.{patch} or newer. {version_status} Upgrade the CLI or select a compatible installation with Client(executables=...)."
+        ),
+    )
 }
 
 /// Metadata never fails an operation; only a requested stop is passed on.
@@ -273,27 +287,6 @@ pub(crate) struct VersionFacts {
 impl VersionFacts {
     pub(crate) fn version(&self) -> Option<String> {
         inventory_version(self.provider, &self.output).map(str::to_owned)
-    }
-
-    pub(crate) fn auth_failure(&self, minimum: [u32; 3]) -> Option<Failure> {
-        let failure = version_failure(self.provider, &self.output, minimum, "host authentication")?;
-        let old = std::str::from_utf8(self.output.trim_ascii())
-            .ok()
-            .and_then(|line| parse_cli_version(self.provider, line))
-            .is_some_and(|version| {
-                version.max_component_digits <= 9
-                    && !version.has_suffix
-                    && !version.has_leading_zero
-                    && version.numbers < minimum
-            });
-        Some(Failure::new(
-            if old {
-                "cli_too_old"
-            } else {
-                "auth_check_failed"
-            },
-            failure.message,
-        ))
     }
 
     pub(crate) fn configured_failure(&self) -> Option<Failure> {
@@ -418,6 +411,39 @@ impl<'a> Installation<'a> {
             provider: self.provider,
             output: self.probe_version(VersionPolicy::Optional).await?,
         })
+    }
+
+    /// Keep auth metadata and qualification tied to one required version probe.
+    pub(crate) async fn auth_version(
+        &self,
+        minimum: [u32; 3],
+    ) -> Result<(Option<String>, Option<Failure>)> {
+        let output = self.probe_version(VersionPolicy::Required).await?;
+        let parsed = std::str::from_utf8(output.trim_ascii())
+            .ok()
+            .and_then(|line| Some((line, parse_cli_version(self.provider, line)?)));
+        let detected = parsed
+            .as_ref()
+            .filter(|(_, version)| version.suffix != Some('-') && !version.has_leading_zero)
+            .map(|(_, version)| version.numbers);
+        let failure = match detected {
+            Some(version) if version >= minimum => None,
+            _ => Some(minimum_failure(
+                if detected.is_some() {
+                    "cli_too_old"
+                } else {
+                    "auth_check_failed"
+                },
+                self.provider,
+                minimum,
+                "host authentication",
+                detected,
+            )),
+        };
+        let banner = parsed
+            .filter(|(_, version)| version.max_component_digits <= 9)
+            .map(|(line, _)| line.to_owned());
+        Ok((banner, failure))
     }
 
     /// Bind inventory metadata and the session floor to the same version reply.
