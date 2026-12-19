@@ -60,11 +60,10 @@ class WindowsCoreConsoleTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows console creation flags require Windows")
     def test_core_spawn_from_consoleless_caller_has_no_console(self):
-        # A console-subsystem Python checks its own attachment through the
-        # same launcher and pipe setup the SDK uses for the core.
+        # Launch the base interpreter directly. The Windows venv executable
+        # can launch a second process with a console of its own.
         script = """
 from pathlib import Path
-import subprocess
 import sys
 from unittest.mock import patch
 
@@ -73,12 +72,13 @@ from agent_subprocess import _core
 assert not _core._windows_has_console(), "caller unexpectedly has a console"
 spawn = _core._spawn_overlapped
 probe = (
-    "import sys; from agent_subprocess._core import _windows_has_console; "
-    "sys.exit(1 if _windows_has_console() else 0)"
+    "import ctypes, sys; "
+    "pid = ctypes.c_uint32(); "
+    "sys.exit(1 if ctypes.windll.kernel32.GetConsoleProcessList(ctypes.byref(pid), 1) else 0)"
 )
 with patch.object(_core, "_spawn_overlapped",
                   side_effect=lambda argv, **options: spawn([*argv, "-c", probe], **options)):
-    core, pipes = _core._spawn_core(Path(sys.executable))
+    core, pipes = _core._spawn_core(Path(sys._base_executable))
 try:
     assert core.wait(10) == 0, "core started attached to a console"
 finally:
