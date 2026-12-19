@@ -697,6 +697,13 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "_auth_detection",
+            "type": "tuple[str | None, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
