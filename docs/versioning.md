@@ -195,6 +195,14 @@ dispatches **Release** on main. A maintainer can also dispatch **Release**
 on main to reconcile it. This dispatch can publish and sync. Use
 **Publish release** for a write-free rehearsal.
 
+After main advances past the sync workflow update, recover a **Release**
+run started before that update by dispatching a fresh run on main. The old
+workflow calls `sync-dev` without `--output` and has no `finish-sync` job.
+
+```sh
+gh workflow run release.yml --ref main
+```
+
 For an interrupted upload, use **Re-run failed jobs** while the original
 `release-plan` and `release-assets` artifacts are retained. The job uses
 the pinned main commit and the same bundle, resumes its own draft and
