@@ -1241,6 +1241,47 @@ function run(args) {
         query.assert_called_once()
         self.assertEqual(query.call_args.args[2:], ("--predicate", predicate))
 
+    def test_logger_fixture_scopes_the_query_and_keeps_loss_detection(self):
+        records = [
+            {"eventMessage": "fixture:start"},
+            {"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"},
+            {"processID": 456, "eventMessage": "refresh token requested"},
+            {"eventMessage": "fixture:end"},
+        ]
+        process = MagicMock()
+        process.poll.return_value = 0
+        process.wait.return_value = 0
+
+        def read_events(events):
+            payload = "".join(json.dumps(event) + "\n" for event in events).encode()
+            return patch.object(probe.os, "read", side_effect=[payload, b""])
+
+        for logger_fixture in (False, True):
+            with self.subTest(logger_fixture=logger_fixture), patch.object(
+                probe.subprocess, "Popen", return_value=process,
+            ) as popen, patch.object(probe.select, "select", return_value=([15], [], [])):
+                with read_events(records):
+                    self.assertEqual(probe.ipc("start", "end", "fixture", 456, True, logger_fixture=logger_fixture),
+                                     (["com.apple.securityd"], True))
+                scope = ["--process", "logger", "--no-info", "--no-debug"] if logger_fixture else ["--info", "--debug"]
+                self.assertEqual(popen.call_args.args[0], [
+                    "/usr/bin/log", "show", "--start", "start", "--end", "end", *scope, "--loss",
+                    "--style", "ndjson", "--predicate", probe.ipc_predicate("fixture", 456, True),
+                ])
+                with read_events([*records, {"eventType": "lossEvent"}]), self.assertRaisesRegex(
+                    ValueError, "Incomplete native diagnostic window",
+                ):
+                    probe.ipc("start", "end", "fixture", 456, True, logger_fixture=logger_fixture)
+
+    def test_observe_ipc_logger_fixture_refuses_query_timeout(self):
+        window = Mock(start="start", marker="fixture", deadline=None)
+        result = subprocess.CompletedProcess([], probe.IPC_LOG_TIMEOUT)
+        with patch.object(native.subprocess, "run", return_value=result) as run, self.assertRaisesRegex(
+            native.Unestablished, "A unified log query exceeded its deadline",
+        ):
+            native.observe_ipc(window, 456, logger_fixture=True)
+        self.assertEqual(run.call_args.args[0][-4:-1], ["fixture", "456", "logger-auth"])
+
     @unittest.skipIf(os.name == "nt", "The log probe requires POSIX descriptors")
     def test_ipc_allows_a_slow_query_with_context_and_provider_records(self):
         source = """
