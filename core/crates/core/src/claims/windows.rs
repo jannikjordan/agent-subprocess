@@ -8,7 +8,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{addr_of, null_mut};
 use windows_sys::Win32::Foundation::{
-    GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+    GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
@@ -21,9 +21,10 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
-    FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
-    GetVolumePathNameW, OPEN_ALWAYS, OPEN_EXISTING, QueryDosDeviceW, READ_CONTROL,
+    FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, GetDriveTypeW, GetVolumePathNameW, OPEN_ALWAYS, OPEN_EXISTING,
+    QueryDosDeviceW, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
@@ -126,6 +127,29 @@ fn default_profile_container(path: &Path) -> bool {
         })
 }
 
+/// What kind of shared directory an ACL is checked as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Container {
+    Regular,
+    /// The drive root or `Users`, where default grants allow creating directories.
+    DefaultProfile,
+    /// A temporary base or its ancestor that other accounts may write to, the
+    /// Windows analogue of a sticky directory.
+    SharedBase,
+}
+
+/// Rights that let a principal remove or replace an entry it does not own, or
+/// change who may. A shared directory may grant anything else (creating entries, for
+/// example to the Codex sandbox users), because a child with a protected DACL
+/// stays safe from them.
+const REPLACE_ENTRIES: u32 =
+    FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_ALL | GENERIC_WRITE;
+
+/// Whether a shared base may grant `mask` to an account that is not trusted.
+fn sticky_grant(mask: u32) -> bool {
+    mask & REPLACE_ENTRIES == 0
+}
+
 pub(crate) struct Namespace(Vec<usize>);
 
 impl Namespace {
@@ -194,7 +218,12 @@ impl Namespace {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        self.verify(&file, true, private, default_profile_container(path))
+        let container = if default_profile_container(path) {
+            Container::DefaultProfile
+        } else {
+            Container::Regular
+        };
+        self.verify(&file, true, private, container)
     }
 
     pub(crate) fn open_file(&self, path: &Path) -> io::Result<File> {
@@ -205,7 +234,7 @@ impl Namespace {
             GENERIC_READ | GENERIC_WRITE,
             OPEN_ALWAYS,
         )?;
-        self.verify_acl(&file, true, false, |_| true)?;
+        self.verify_acl(&file, true, Container::Regular, |_| true)?;
         Ok(file)
     }
 
@@ -258,7 +287,7 @@ impl Namespace {
         file: &File,
         directory: bool,
         private: bool,
-        default_container: bool,
+        container: Container,
     ) -> io::Result<()> {
         let info = file.metadata()?;
         if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -270,23 +299,21 @@ impl Namespace {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        self.verify_acl(file, private, default_container, |_| true)
+        self.verify_acl(file, private, container, |_| true)
     }
 
     pub(crate) fn verify_acl(
         &self,
         file: &File,
         private: bool,
-        default_container: bool,
+        container: Container,
         descriptor_check: impl FnOnce(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) -> bool,
     ) -> io::Result<()> {
         Self::inspect_acl(
             file,
             |owner, acl| {
                 // SAFETY: both pointers are valid for the duration of this callback.
-                unsafe {
-                    self.trusted(owner, private) && self.safe_acl(acl, private, default_container)
-                }
+                unsafe { self.trusted(owner, private) && self.safe_acl(acl, private, container) }
             },
             descriptor_check,
         )
@@ -333,7 +360,7 @@ impl Namespace {
             }
     }
 
-    unsafe fn safe_acl(&self, acl: *const ACL, private: bool, default_container: bool) -> bool {
+    unsafe fn safe_acl(&self, acl: *const ACL, private: bool, container: Container) -> bool {
         if acl.is_null() {
             return false;
         }
@@ -370,7 +397,8 @@ impl Namespace {
                             || !private
                                 && (mask == 0
                                     || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0
-                                    || default_container
+                                    || container == Container::SharedBase && sticky_grant(mask)
+                                    || container == Container::DefaultProfile
                                         && mask == FILE_ADD_SUBDIRECTORY
                                         && (IsWellKnownSid(sid, WinAuthenticatedUserSid) != 0
                                             || IsWellKnownSid(sid, WinBuiltinUsersSid) != 0))
@@ -385,6 +413,23 @@ impl Namespace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_base_grants_creation_but_not_replacement() {
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_ADD_FILE, FILE_GENERIC_WRITE};
+        let modify = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+        assert!(sticky_grant(modify));
+        assert!(sticky_grant(FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY));
+        for mask in [
+            FILE_DELETE_CHILD,
+            WRITE_DAC,
+            WRITE_OWNER,
+            GENERIC_ALL,
+            modify | WRITE_DAC,
+        ] {
+            assert!(!sticky_grant(mask));
+        }
+    }
 
     #[test]
     fn detects_a_substituted_drive_from_the_active_target() {

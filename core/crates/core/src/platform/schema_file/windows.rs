@@ -1,5 +1,5 @@
 use super::{Access, Kind, Location, Namespace, Node, refused};
-use crate::claims::{drive_letter, verified_drive};
+use crate::claims::{Container, drive_letter, verified_drive};
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -123,6 +123,33 @@ pub(super) fn open_root(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Open a base or ancestor for the walk and hold it. Without `FILE_SHARE_DELETE`
+/// nobody can rename or delete the directory while the handle lives, so a
+/// verified shared base cannot be swapped before the profile is created. A
+/// process that already holds DELETE access makes this fail, and the caller
+/// falls back to the next base.
+pub(super) fn open_pinned_root(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Child counterpart of `open_pinned_root`.
+pub(super) fn open_pinned_child(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_at_with_options(
+        parent,
+        name,
+        Kind::Directory,
+        OPEN,
+        0,
+        null(),
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )
+}
+
 pub(super) fn open_workspace(path: &Path) -> io::Result<File> {
     open_root(&std::fs::canonicalize(path)?)
 }
@@ -198,7 +225,16 @@ pub(super) fn verify(
     profile_container: bool,
 ) -> io::Result<()> {
     let private = access == Access::Private;
-    namespace.verify_acl(file, private, profile_container, |descriptor| {
+    let container = if profile_container {
+        Container::DefaultProfile
+    } else if !private {
+        // Like a sticky directory on Unix: others may create entries here but
+        // cannot replace ours.
+        Container::SharedBase
+    } else {
+        Container::Regular
+    };
+    namespace.verify_acl(file, private, container, |descriptor| {
         let (mut control, mut revision) = (0, 0);
         // SAFETY: the descriptor provided by verify_acl and the out pointers are live.
         let read = unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
@@ -245,7 +281,16 @@ fn open_at(
     access: u32,
     descriptor: *const c_void,
 ) -> io::Result<File> {
-    open_at_with_options(parent, name, kind, disposition, access, descriptor, 0)
+    open_at_with_options(
+        parent,
+        name,
+        kind,
+        disposition,
+        access,
+        descriptor,
+        0,
+        SHARE,
+    )
 }
 
 fn open_at_with_options(
@@ -256,6 +301,7 @@ fn open_at_with_options(
     access: u32,
     descriptor: *const c_void,
     options: u32,
+    share: u32,
 ) -> io::Result<File> {
     const OBJ_CASE_INSENSITIVE: u32 = 0x40;
     const FILE_DIRECTORY_FILE: u32 = 1;
@@ -296,7 +342,7 @@ fn open_at_with_options(
             &mut status,
             null(),
             0,
-            SHARE,
+            share,
             disposition,
             kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT | options,
             null(),
@@ -350,6 +396,7 @@ fn open_for_cleanup(parent: &File, name: &OsStr, kind: Kind, access: u32) -> io:
         DELETE | access,
         null(),
         FILE_OPEN_FOR_BACKUP_INTENT,
+        SHARE,
     )
 }
 

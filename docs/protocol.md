@@ -211,7 +211,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.9.0","features":["auth","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
+{"type":"hello","protocol":1,"core_version":"0.10.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -360,16 +360,29 @@ The SDK requires `auth` in `hello.features` before sending an auth request
 or an auth inventory. The initial `auth` frame identifies its `auth_id`,
 `provider` and `action` (`status`, `sign_in` or `sign_out`). It carries
 `deadline_seconds` and may override the executable. Sign-in also requires
-`method` (`browser`, `device` or `terminal`). Authentication rejects
+`method` (`browser`, `device`, `gui` or `terminal`). Authentication rejects
 executable argument prefixes. The route check can refuse a method before
 starting a CLI.
+
+If hello also advertises `operation_facts_v1`, the SDK sends
+`"operation_facts_v1": true` on an auth inventory request. Each entry must
+then include `operation_facts_v1.auth` with `minimum_version` and a nullable
+`reason`: `cli_missing`, `cli_too_old`, `auth_check_failed` or
+`unsupported_setting`. A detected path and parsed version are reported in
+the existing `executable` and `version` fields, including when a candidate
+fails the version floor. A legacy request receives the existing inventory
+shape with string-or-null `feature_checks.auth`. A core advertising
+`claude_gui_auth` also includes `operation_facts_v1.gui_sign_in` on opt-in
+auth inventory. It contains a nullable `reason`. A null reason means the
+Claude candidate passed preflight, with browser and callback checks
+deferred. The SDK requires `claude_gui_auth` before sending `method="gui"`.
 
 Progress frames have type `auth_event`, repeat the auth identity and
 carry a contiguous `sequence` starting at 1. The core sends `started`
 before at most one `browser_challenge`, `device_challenge` or
-`terminal_started`. Sensitive challenge values exist only in the
-corresponding event payload. For Claude, `terminal_started` has an empty
-`data` object. The CLI's standard handles are separate from the protocol
+`terminal_started`, or `gui_started`. Sensitive challenge values exist
+only in their event payloads. Both Claude launch events carry an empty
+`data` object. `gui_started` follows confirmed child launch. The CLI's standard handles are separate from the protocol
 transport. The core can send `{"type":"auth_keepalive"}`
 while waiting. This frame carries no progress or sequence number and lets
 the core detect a disconnected stdout reader. The last line has type
@@ -390,6 +403,21 @@ A watchdog expiry leaves the core responsible for its process tree and
 locks. Codex cancellation waits briefly for a late login ID when necessary,
 attempts the provider cancel RPC when it has an ID, and reaps the App Server
 before taking any follow-up snapshot.
+
+For Claude GUI sign-in, unsafe cleanup takes precedence over invalid input,
+cancellation and deadlines. The core returns `auth_cleanup_unsafe` with an
+unknown account and skips verification. The core retains ownership and
+the store claim while it continues cleanup after reporting that result.
+With safe cleanup, invalid input
+wins over cancellation, which wins over the deadline. After confirmed
+launch the core reads fresh status on a separate verification budget even
+if the operation was interrupted. It reports an ineligible account as
+`subscription_required`, unreadable status as `auth_check_failed`, and a
+verified signed-out account as `auth_terminal_required` when no interruption
+wins. A fresh probe also runs if the Unix exec gate opened before the
+launch could be confirmed. Timeout results retain `timed_out` even if
+status verifies an eligible account. A watchdog result always has unknown status. Timeout guidance
+depends on whether the SDK validated `gui_started`.
 
 ### Workspace trust
 
@@ -425,6 +453,27 @@ followed by fixed launcher arguments, as a list. The core passes the list
 directly to the OS, never through a shell, and appends the provider
 arguments. On Windows the executable must be a native `.exe`. Without an
 override the core runs discovery on its own trusted environment.
+
+### Install CLI
+
+A core that advertises `install_cli` in hello accepts one `install_cli`
+request with `operation_id`, `provider`, `deadline_seconds` and optional
+`custom_executable`. SDKs set `custom_executable` when the caller configured
+an override. A request grants consent to execute the fixed installer recipe.
+The SDK may send `cancel` while the operation runs.
+
+The core returns one `finished.install_cli` result with the same identity.
+An `installed` result includes the verified `destination` and the matching
+`selected` path and version. An `error` result includes a typed error.
+`installer_selection_mismatch` carries a verified destination and, when
+one could be selected, ordinary discovery's path and version.
+`installer_unavailable` includes the official setup URL and a remedy.
+The installer result carries no subprocess output.
+
+Negotiated auth inventory may include `operation_facts_v1.install_cli`
+with the bootstrap source, setup URL, unavailability reason and remedy.
+Installer availability is independent of the installed CLI's status.
+[Installer schema](../protocol/schema/install-cli.schema.json)
 
 ## Ordering
 
@@ -609,7 +658,7 @@ A peer advertising `interactive_event_credit` also supports the optional
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.9.0","features":["auth","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
+{"type":"hello","protocol":1,"core_version":"0.10.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}

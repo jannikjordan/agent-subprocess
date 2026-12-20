@@ -15,19 +15,26 @@ from ._wire import Finished, InboundFrames, MissingCoreFeature, _bad_frame, _enc
 if TYPE_CHECKING:
     from ._core import CoreLocation
 
-AuthMethod = Literal["browser", "device", "terminal"]
+AuthMethod = Literal["browser", "device", "gui", "terminal"]
 AuthAction = Literal["status", "sign_in", "sign_out"]
 AuthState = Literal["signed_out", "signed_in_eligible", "signed_in_ineligible", "unknown"]
 AuthOutcome = Literal["succeeded", "failed", "cancelled", "timed_out"]
 AuthCancellation = Literal["accepted", "missing_attempt", "missing_acknowledgment"]
 
 _BROWSER = "Codex's loopback callback on ports 1455 and 1457 can cancel another login on the same host."
+_TERMINAL_REMEDY = "Run `claude auth login` once in a terminal on this host, then try again."
 _PROBLEM = "The core sent an invalid authentication frame."
 _DEVICE_TIMEOUT = (
     "If the verification page reported an error, check that device code authorization is enabled "
     "in ChatGPT Settings > Security."
 )
 _MESSAGES = {
+    "auth_check_failed": "Verify Claude Code's authentication status and try again.",
+    "auth_cleanup_unsafe": "A Claude Code descendant may still be running. Verification is unsafe and the account state is unknown.",
+    "auth_terminal_required": _TERMINAL_REMEDY,
+    "cli_too_old": "Upgrade Claude Code or select a compatible executable.",
+    "subscription_required": "Sign in with an eligible Claude subscription.",
+    "unqualified_platform": _TERMINAL_REMEDY,
     "auth_busy": "Another operation is changing this provider's credentials.",
     "auth_device_disabled": "Enable device code authorization for Codex in ChatGPT Settings > Security.",
     "auth_flow_failed": "The authentication operation could not be verified. Check the CLI and try again.",
@@ -37,6 +44,7 @@ _MESSAGES = {
     "cli_missing": "Install the requested official provider CLI.",
     "core_error": "The core could not complete authentication.",
     "invalid_request": "The authentication request is invalid.",
+    "provider_error": "The host could not run the provider CLI.",
     "timeout": "The authentication operation exceeded its deadline.",
     "unsupported_setting": "This authentication route, CLI or credential store is unsupported.",
 }
@@ -77,6 +85,13 @@ class AuthStarted:
 @dataclass(frozen=True, slots=True)
 class AuthTerminalStarted:
     """The provider's terminal login started."""
+
+    sequence: int
+
+
+@dataclass(frozen=True, slots=True)
+class AuthGuiStarted:
+    """The Claude CLI started its native GUI sign-in."""
 
     sequence: int
 
@@ -125,12 +140,12 @@ class AuthDeviceChallenge(_Challenge):
 
 @dataclass(frozen=True, slots=True)
 class AuthFinished:
-    """The one terminal event after provider cleanup."""
+    """The terminal result. The core retains ownership if cleanup is unverified."""
 
     result: AuthResult
 
 
-AuthEvent = AuthStarted | AuthBrowserChallenge | AuthDeviceChallenge | AuthTerminalStarted | AuthFinished
+AuthEvent = AuthStarted | AuthBrowserChallenge | AuthDeviceChallenge | AuthTerminalStarted | AuthGuiStarted | AuthFinished
 
 
 def _unique(pairs):
@@ -182,6 +197,10 @@ class AuthOperation:
         return self.deadline_seconds
 
     @property
+    def is_gui(self) -> bool:
+        return self.provider == "claude" and self.method == "gui"
+
+    @property
     def needs_caller_terminal(self) -> bool:
         """Whether the auth route uses the caller's terminal."""
         return self.provider == "claude" and self.method == "terminal"
@@ -200,13 +219,20 @@ class AuthOperation:
     def inbound(self) -> "AuthFrames":
         return AuthFrames(self)
 
-    def _timeout_hint(self, error: RunError) -> RunError:
+    def _timeout_hint(
+        self, error: RunError, *, gui_started: bool = False, status: AuthState = "unknown",
+    ) -> RunError:
         if error.code == "timeout" and self.provider == "codex" and self.method == "device":
             return RunError("timeout", f"{error.message} {_DEVICE_TIMEOUT}")
+        if error.code == "timeout" and gui_started:
+            if status in ("signed_out", "unknown"):
+                return RunError("timeout", f"{error.message} {_TERMINAL_REMEDY}")
+            if status == "signed_in_ineligible":
+                return RunError("timeout", f"{error.message} {_MESSAGES['subscription_required']}")
         return error
 
-    def failure(self, error: RunError) -> Finished:
-        error = self._timeout_hint(error)
+    def failure(self, error: RunError, *, gui_started: bool = False) -> Finished:
+        error = self._timeout_hint(error, gui_started=gui_started)
         outcome = {"cancelled": "cancelled", "timeout": "timed_out"}.get(error.code, "failed")
         return Finished(AuthResult(**self.identity(), outcome=outcome, status="unknown", error=error))
 
@@ -219,11 +245,17 @@ class AuthFrames(InboundFrames):
         self.operation = operation
         self.sequence = 0
 
+    @property
+    def gui_started(self) -> bool:
+        return self.operation.is_gui and self.sequence == 2
+
     def accept(self, line):
         if not self._greeted:
             hello = super().accept(line)
             if "auth" not in hello.features:
                 raise MissingCoreFeature("unsupported_setting", "The bundled core does not support authentication.")
+            if self.operation.method == "gui" and "claude_gui_auth" not in hello.features:
+                raise MissingCoreFeature("unsupported_setting", _TERMINAL_REMEDY)
             return hello
         frame = _decode(line) if len(line) <= 64 * 1024 else None
         if not self._finished and frame == {"type": "auth_keepalive"}:
@@ -248,7 +280,7 @@ class AuthFrames(InboundFrames):
         event = None
         if sequence == 1 and kind == "started" and not data:
             event = AuthStarted(sequence)
-        if sequence == 2 and self.operation.action == "sign_in" and kind == _CHALLENGE_KIND.get(self.operation.method):
+        if sequence == 2 and self.operation.action == "sign_in" and kind == _SIGN_IN_EVENT_KIND.get(self.operation.method):
             url = data.get("url")
             if kind == "browser_challenge" and set(data) == {"url"} and type(url) is str and _browser_url(url):
                 event = AuthBrowserChallenge(sequence, url)
@@ -258,6 +290,8 @@ class AuthFrames(InboundFrames):
                     event = AuthDeviceChallenge(sequence, url, code)
             if kind == "terminal_started" and not data:
                 event = AuthTerminalStarted(sequence)
+            if kind == "gui_started" and self.operation.provider == "claude" and not data:
+                event = AuthGuiStarted(sequence)
         if event is not None:
             self.sequence = sequence
         return event
@@ -279,6 +313,9 @@ class AuthFrames(InboundFrames):
                 or (cancellation is not None and self.operation.action != "sign_in")
                 or (plan is not None and status not in ("signed_in_eligible", "signed_in_ineligible"))):
             return None
+        gui = self.operation.is_gui
+        if gui and cancellation is not None:
+            return None
         if outcome == "succeeded":
             expected = {"sign_in": "signed_in_eligible", "sign_out": "signed_out"}
             if (error is not None or cancellation is not None or self.sequence == 0
@@ -293,6 +330,8 @@ class AuthFrames(InboundFrames):
                 return None
             if outcome != {"timeout": "timed_out", "cancelled": "cancelled"}.get(code, "failed"):
                 return None
+            if not self._valid_route_error(code, status, gui):
+                return None
             terminal_failures = (
                 "The caller's terminal settings could not be restored.",
                 "A Claude Code descendant may still be running. Verification is unsafe and the account state is unknown.",
@@ -304,15 +343,47 @@ class AuthFrames(InboundFrames):
                 message = error["message"]
             elif code == "unsupported_setting" and self.operation.method == "browser":
                 message = _BROWSER
+            elif gui and code == "protocol_error":
+                message = _PROBLEM
+            elif gui and code == "permission_denied":
+                message = "The host denied access to the CLI."
             else:
                 message = _MESSAGES.get(code, _MESSAGES["core_error"])
-            error = self.operation._timeout_hint(RunError(code, message))
+            error = self.operation._timeout_hint(
+                RunError(code, message), gui_started=self.gui_started, status=status,
+            )
         self._finished = True
         return Finished(AuthResult(**self.operation.identity(), outcome=outcome, status=status,
                                    plan=plan, error=error, cancellation=cancellation))
 
 
-_CHALLENGE_KIND = {"browser": "browser_challenge", "device": "device_challenge", "terminal": "terminal_started"}
+    def _valid_route_error(self, code, status, gui):
+        gui_only = {
+            "auth_cleanup_unsafe", "auth_terminal_required", "auth_check_failed",
+            "cli_too_old", "subscription_required", "unqualified_platform",
+        }
+        if not gui:
+            return code not in gui_only
+        if code in {"cancelled", "timeout", "invalid_request", "protocol_error"}:
+            # Exec may have become possible before a launch event was confirmed.
+            return True
+        if code == "auth_cleanup_unsafe":
+            return self.sequence >= 1 and status == "unknown"
+        if code == "auth_check_failed":
+            return status == "unknown"
+        if code == "subscription_required":
+            return self.sequence >= 1 and status == "signed_in_ineligible"
+        if code == "auth_terminal_required":
+            return status == "signed_out" if self.gui_started else self.sequence == 0 and status != "unknown"
+        if code == "auth_flow_failed":
+            return status == "signed_in_eligible" if self.gui_started else self.sequence == 1 or status == "unknown"
+        return self.sequence == 0 and status == "unknown" and code in {
+            "auth_busy", "cli_missing", "cli_too_old", "core_error", "permission_denied",
+            "provider_error", "unqualified_platform", "unsupported_setting",
+        }
+
+
+_SIGN_IN_EVENT_KIND = {"browser": "browser_challenge", "device": "device_challenge", "terminal": "terminal_started", "gui": "gui_started"}
 
 
 class AuthSession:
@@ -372,7 +443,10 @@ class AuthSession:
                 self._events.put_nowait(event)
 
     async def cancel(self) -> AuthResult:
-        """Cancel an unfinished operation and wait for cleanup."""
+        """Cancel an unfinished operation and wait for its result.
+
+        An `auth_cleanup_unsafe` result can arrive while the core still owns cleanup.
+        """
         self._discard_challenges()
         self._transport.cancel()
         return await self.wait()

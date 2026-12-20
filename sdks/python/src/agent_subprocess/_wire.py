@@ -69,6 +69,7 @@ CANCEL_FRAME = b'{"type":"cancel"}\n'
 
 _PROVIDERS = _protocol_tables.INVENTORY_PROVIDERS
 _RUN_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_CLI_BUILD_METADATA = r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*"
 _CORE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")
 _RFC_3339 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
@@ -126,6 +127,7 @@ _SDK_ACTIVITY = "stream_truncated"
 
 
 if TYPE_CHECKING:
+    from ._install import InstallResult
     from ._trust import WorkspaceTrustResult
 
 
@@ -1190,6 +1192,7 @@ _PROVIDER_INFO = {
     "error": _INVENTORY_ERROR,
     "features": _FEATURE_LIST,
     "feature_checks": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
+    "operation_facts_v1": Field(_is_object, required=False, inner=ExactPayload(MAX_INBOUND_FRAME_BYTES)),
 }
 _HELLO = {
     "protocol": Field(_is_protocol_token),
@@ -1215,14 +1218,14 @@ _FINISHED = {
         "providers": _FORBIDDEN,
         "session": _FORBIDDEN,
         "auth": _FORBIDDEN,
-        "workspace_trust": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN,
     },
     "inventory": {
         "providers": Field(_is_list, inner=(_PROVIDER_INFO,)),
         "result": _FORBIDDEN,
         "session": _FORBIDDEN,
         "auth": _FORBIDDEN,
-        "workspace_trust": _FORBIDDEN,
+        "workspace_trust": _FORBIDDEN, "install_cli": _FORBIDDEN,
     },
 }
 # The tables of each operation, by frame type.
@@ -1313,7 +1316,7 @@ class Finished:
     `truncated` is the core's own writer overflow and only a run reports it.
     """
 
-    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult | WorkspaceTrustResult
+    result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult | WorkspaceTrustResult | InstallResult
     truncated: bool = False
     opt_ins: frozenset[str] = frozenset()
 
@@ -1394,10 +1397,83 @@ def _feature_checks(raw: dict) -> tuple:
         raise _bad_frame("The core reported invalid feature checks.") from None
 
 
+def _auth_detection(raw: dict[str, Any]) -> tuple[str | None, str]:
+    from ._run_rules import AUTH_DETECTION_REASONS
+
+    facts = raw["operation_facts_v1"]
+    if isinstance(facts, _ExactPayload):
+        facts = facts.value()
+    auth = facts.get("auth")
+    if type(auth) is not dict or set(auth) != {"reason", "minimum_version"}:
+        raise _bad_frame("The core reported invalid auth detection facts.")
+    reason, minimum = auth["reason"], auth["minimum_version"]
+    triplet = r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}"
+    error = raw["error"]
+    if (type(minimum) is not str or re.fullmatch(triplet, minimum) is None
+            or reason is not None and (type(reason) is not str or reason not in AUTH_DETECTION_REASONS)
+            or (reason is None) != (error is None)
+            or raw["compatible"] != (reason is None)):
+        raise _bad_frame("The core reported invalid auth detection facts.")
+    if reason is None:
+        return reason, minimum
+
+    legacy = {"cli_missing": "cli_missing", "cli_too_old": "unsupported_setting",
+              "unsupported_setting": "unsupported_setting"}
+    code = error["code"]
+    if (reason in legacy and code != legacy[reason]
+            or reason == "auth_check_failed" and code in legacy.values()):
+        raise _bad_frame("The core reported inconsistent auth detection errors.")
+    if reason == "cli_missing" and (raw["version"] is not None or raw["executable"] is not None):
+        raise _bad_frame("The core reported an executable for a missing CLI.")
+    if reason == "cli_too_old":
+        stable = rf"({triplet})(?:\+(.{{1,41}}))?"
+        banner = rf"codex-cli {stable}" if raw["provider"] == "codex" else rf"{stable} \(Claude Code\)"
+        match = re.fullmatch(banner, raw["version"] or "")
+        if (not raw["executable"] or match is None
+                or match[2] is not None and re.fullmatch(_CLI_BUILD_METADATA, match[2]) is None
+                or tuple(map(int, match[1].split("."))) >= tuple(map(int, minimum.split(".")))):
+            raise _bad_frame("The core reported invalid evidence for an outdated CLI.")
+    return reason, minimum
+
+
+def _gui_auth_status(provider, facts, detection, compatible):
+    from ._auth import _TERMINAL_REMEDY
+    from ._models import FeatureStatus
+    from ._run_rules import AUTH_DETECTION_REASONS
+
+    remedies = {
+        **AUTH_DETECTION_REASONS,
+        "unqualified_platform": _TERMINAL_REMEDY,
+        "desktop_unavailable": _TERMINAL_REMEDY,
+        "unsupported_provider": None,
+    }
+    if type(facts) is not dict or set(facts) != {"reason"}:
+        raise _bad_frame("The core reported invalid GUI auth facts.")
+    reason = facts["reason"]
+    if (reason is not None and (type(reason) is not str or reason not in remedies)
+            or (reason == "unsupported_provider") != (provider == "codex")
+            or reason is None and not compatible):
+        raise _bad_frame("The core reported inconsistent GUI auth facts.")
+    codes = {"desktop_unavailable": "auth_terminal_required",
+             "unsupported_provider": "unsupported_setting"}
+    return FeatureStatus(
+        "gui_sign_in", reason is None, codes.get(reason, reason),
+        None if reason is None else "GUI sign-in is unavailable.",
+        minimum_version=detection[1] if provider == "claude" else None,
+        deferred_checks=("browser", "callback") if reason is None else (),
+        reason=reason, remedy=remedies.get(reason),
+    )
+
+
 def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
     if raw["provider"] != provider:
         raise _bad_frame("The core must report codex and claude, in that order.")
     executable = raw["executable"]
+    detection = _auth_detection(raw) if "operation_facts_v1" in raw else None
+    error = _run_error(raw["error"])
+    if detection is not None and detection[0] == "cli_too_old":
+        assert error is not None  # checked with the extension
+        error = RunError("cli_too_old", error.message)
     result = ProviderInfo(
         provider=provider,
         executable=None if executable is None else Path(executable),
@@ -1407,11 +1483,24 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         plan=raw["plan"],
         limits=tuple(map(_rate_limit, raw["limits"])),
         usage_status=raw["usage_status"],
-        error=_run_error(raw["error"]),
+        error=error,
         features=tuple(raw.get("features", ())),
     )
 
     object.__setattr__(result, "_feature_checks", _feature_checks(raw))
+    object.__setattr__(result, "_auth_detection", detection)
+    if detection is not None:
+        from ._install import availability
+
+        facts = raw["operation_facts_v1"]
+        if isinstance(facts, _ExactPayload):
+            facts = facts.value()
+        if "gui_sign_in" in facts:
+            object.__setattr__(result, "_gui_auth", _gui_auth_status(
+                provider, facts["gui_sign_in"], detection, result.compatible,
+            ))
+        if "install_cli" in facts:
+            object.__setattr__(result, "installer", availability(provider, facts["install_cli"]))
     return result
 
 
@@ -1445,6 +1534,7 @@ class InboundFrames:
     ):
         self._run = None if run_id is None or provider is None else (run_id, provider)
         self._opt_ins = opt_ins
+        self._operation_facts = False
         # The request's frozen types, so every report is checked against them.
         self._reports = {} if reports is None else {
             kind.name: dict(kind.fields) for kind in reports.reports
@@ -1460,6 +1550,10 @@ class InboundFrames:
             self._tables = {**self._tables, "session_event": session_tables["session_event"], "commands_done": session_tables["commands_done"]}
             self._controls = SessionFrames(*self._run, ephemeral=True)
             self._controls._greeted = True
+
+    def select_operation_facts(self) -> None:
+        """Require the extension on every entry after the request opts in."""
+        self._operation_facts = True
 
     def select_credit(self, enabled: bool) -> None:
         """Use the shared command ledger for configured run controls."""
@@ -1591,6 +1685,9 @@ class InboundFrames:
                 _run_result(result, *self._run), frame.get("truncated") is True, self._opt_ins
             )
         else:
-            finished = Finished(_inventory(frame["providers"]))
+            providers = frame["providers"]
+            if any(("operation_facts_v1" in entry) != self._operation_facts for entry in providers):
+                raise _bad_frame("The core sent an invalid operation facts presence.")
+            finished = Finished(_inventory(providers))
         self._finished = True
         return finished

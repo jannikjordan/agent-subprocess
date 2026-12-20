@@ -357,18 +357,45 @@ def freeze_facts(raw: dict) -> tuple:
     return tuple(result)
 
 
+AUTH_DETECTION_REASONS = {
+    "cli_missing": "Install the requested official provider CLI.",
+    "cli_too_old": "Upgrade the CLI or select a compatible executable.",
+    "auth_check_failed": "Verify the CLI installation and its authentication status.",
+    "unsupported_setting": "Select an installation that supports the requested auth operation.",
+}
+
+
 def operation_status(info, operation, permissions, session, resume, selected, approval_mode, native_tools=()):
     """Project one inventory's facts, without probing or authorizing a launch."""
     from ._models import FeatureStatus
 
     if operation == "auth":
         facts = dict(dict(getattr(info, "_feature_checks", ())).get("auth", ()))
-        minimum = "2.1.351" if info.provider == "claude" else "0.178.0"
+        detection = getattr(info, "_auth_detection", None)
+        reason, minimum = detection or (None, "2.1.351" if info.provider == "claude" else "0.178.0")
         if not facts:
             facts = dict.fromkeys(_tables.AUTH_FEATURES, "Request an auth inventory for this candidate.")
-        return tuple(FeatureStatus(name, problem is None, None if problem is None else "unsupported_setting",
-                                   problem, minimum_version=minimum)
-                     for name, problem in sorted(facts.items()))
+        dependent = {"auth_status", "sign_out", "device_sign_in" if info.provider == "codex" else "terminal_sign_in"}
+        statuses = []
+        for name, problem in sorted(facts.items()):
+            # A route can independently refuse the caller, even with a failed CLI probe.
+            route_reason = reason if name in dependent and problem in (None, facts.get("auth_status")) else None
+            if route_reason and problem is None and info.error is not None:
+                problem = info.error.message
+            statuses.append(FeatureStatus(
+                name, problem is None, (route_reason or "unsupported_setting") if problem else None,
+                problem, minimum_version=minimum, reason=route_reason,
+                remedy=AUTH_DETECTION_REASONS.get(route_reason),
+            ))
+        gui = getattr(info, "_gui_auth", None)
+        if gui is None:
+            from ._auth import _TERMINAL_REMEDY
+
+            reason = "core_unavailable" if info.provider == "claude" else "unsupported_provider"
+            gui = FeatureStatus("gui_sign_in", False, "unsupported_setting",
+                                "GUI sign-in is unavailable.", reason=reason,
+                                remedy=_TERMINAL_REMEDY if info.provider == "claude" else None)
+        return (*statuses, gui)
     registry = _tables.DISCOVERY_FEATURES
     if operation not in ("run", "interactive"):
         raise ValueError("operation must be run or interactive.")

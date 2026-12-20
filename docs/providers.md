@@ -324,6 +324,14 @@ changes still affect what the provider accepts when a job starts.
 
 ### Host authentication
 
+Host auth checks candidates in discovery order and skips those that fail
+its version floor or read-only compatibility checks. Codex checks App
+Server help and initialization, then checks the account RPC used by the
+operation. Claude checks restricted status and requires a declared command
+before a mutation. Explicit executable overrides are checked on their own.
+Discovery can advance before a mutation starts. Once a mutation starts,
+the operation stays bound to that executable and store.
+
 **Prerequisite.** Codex device-code sign-in must be enabled in ChatGPT
 Settings > Security (device code authorization). The library cannot enable it.
 
@@ -331,17 +339,19 @@ Codex host authentication uses a dedicated restricted App Server over
 stdio. The core checks App Server help and requires Codex 0.178.0 or newer.
 It validates account RPC responses at runtime. `account/read` sets
 `refreshToken` to `false`. Device sign-in starts `chatgptDeviceCode` and
-the user completes it in ChatGPT. If Codex reports device code
+the user completes it in ChatGPT on any device. If Codex reports device code
 authorization is disabled, the library returns `auth_device_disabled`.
+See the [Python GUI flow](integration.md#codex-device-sign-in-from-a-gui).
 Device sign-in passed live on Linux and macOS. Sign-out passed on macOS.
 Codex logout failed on the tested Linux profile without a Secret Service
 keyring. The library returned a fixed explanation for the provider's
 recognized failure reason.
 [Codex App Server authentication](https://learn.chatgpt.com/docs/app-server#authentication)
 
-Browser sign-in is unavailable. Codex may cancel another login when it
-tries to claim the loopback callback on ports 1455 and 1457. Browser
-qualification needs a callback isolation mechanism.
+The SDK refuses `method="browser"` with `unsupported_setting` before CLI
+launch. The App Server's `chatgpt` browser flow stays guarded because Codex
+may cancel another login when it tries to claim the loopback callback on
+ports 1455 and 1457. Browser qualification needs a callback isolation mechanism.
 [Codex callback implementation](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/login/src/server.rs)
 
 The core binds the Codex executable, launch environment and home for the
@@ -361,6 +371,21 @@ Claude Code host auth requires 2.1.351 or newer. Status uses the restricted
 exit code and signed-in state. The installed CLI must declare the mutation
 in its `auth --help` output. Logout requires a zero exit and a fresh
 signed-out snapshot, including when the account was already signed out.
+
+GUI sign-in runs exactly `claude auth login` with null standard handles on
+qualified Linux and Windows hosts. The CLI opens the browser on the same host
+and handles the callback. Linux forwards `DISPLAY` and
+`DBUS_SESSION_BUS_ADDRESS` from the worker environment. The Unix process
+starts a new session without a controlling terminal. Windows uses a
+contained process without a console window. The core discards login output
+at the OS handles. It does not collect URLs or codes.
+
+The core refuses a known headless context and reports
+`unqualified_platform` on macOS. A positive inventory check leaves browser
+and callback checks deferred. GUI sign-in requires safe cleanup, exit zero
+and a fresh eligible account from the same credential store. If the CLI
+needs a pasted code, finish sign-in with `claude auth login` in a terminal
+on the CLI host.
 
 Terminal sign-in launches exactly `claude auth login` in the caller's
 foreground controlling terminal on macOS and Linux or existing console on
@@ -539,6 +564,43 @@ only in fresh ephemeral runs. Both instructions can appear in the process
 list. Inventory never lists `reports` for Codex, because no probe can show
 that Codex applies the key without inference.
 
+## Official CLI installers
+
+The qualified recipes run on x86-64 Linux. Claude Code uses Bash and starts
+from `https://claude.ai/install.sh` with redirects limited to `claude.ai` and
+`downloads.claude.ai`. Codex uses sh and starts from
+`https://chatgpt.com/codex/install.sh` with redirects limited to
+`chatgpt.com` and `releases.openai.com`. Each hop uses HTTPS certificate
+and hostname validation. The core downloads the complete bootstrap to a
+private directory under the verified account home. The core checks that the
+script still has the identity it had at download before launching it. The
+recipes use provider checksums for
+their downstream artifacts. Downstream requests run under provider code and
+the account's authority.
+
+The core needs a non-elevated user, an account home matching `HOME`, and
+system copies of the interpreter, `curl` (8.4 or newer for unknown-length
+download limits) and `sha256sum`. The core passes `http_proxy`,
+`https_proxy`, `all_proxy`, `no_proxy` and their uppercase spellings in the
+child environment. Curl ignores uppercase `HTTP_PROXY` and prefers lowercase
+when both forms are present. Qualification observed `HTTPS_PROXY` on both
+Linux recipes. The installer receives a system PATH and runs with null stdin.
+The Codex installer may add a PATH entry to the user's shell startup file.
+
+The core verifies the native binary reached by the launcher in
+`~/.local/bin`. Claude Code resolves under `~/.local/share/claude/versions`
+and Codex under `~/.codex/packages/standalone/releases`. Verification compares
+binary content and reuses sign-in candidate qualification without starting
+a login. Ordinary discovery
+runs again with the worker's own PATH.
+
+Windows and macOS offer manual setup. Windows qualification found that
+preserving Internet origin metadata and honoring the tested execution
+policies blocked unattended execution. The PowerShell bootstrap steps also
+failed to use the configured proxy. macOS still needs qualification.
+[Claude Code setup](https://code.claude.com/docs/en/setup) ·
+[Codex CLI setup](https://developers.openai.com/codex/cli/)
+
 ## List providers and usage
 
 `await Client().list_providers()` returns one `ProviderInfo` per provider.
@@ -712,7 +774,11 @@ installed using a command shim, point the client at the native executable
 with the `executables` setting. The process runner uses Win32 Job Objects
 for cancellation and cleanup, and requires the default Python Proactor
 event loop. Hosted or embedded applications using a Selector event loop
-can run the library in a dedicated worker process.
+can run the library in a dedicated worker process. If the Python host
+has no console, the SDK starts the core without opening one.
+
+Restricted Claude runs can use a shared temporary base with grants to
+other accounts if those grants cannot replace entries or change permissions.
 
 [Codex release binaries](https://github.com/openai/codex/releases)
 [Claude Code setup on Windows](https://code.claude.com/docs/en/setup#setup-on-windows)

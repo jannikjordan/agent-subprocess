@@ -4,7 +4,7 @@ Regenerate with `python scripts/gen_protocol_tables.py write`.
 """
 
 AUTH_ACTIONS = frozenset({"sign_in", "sign_out", "status"})
-AUTH_METHODS = frozenset({"browser", "device", "terminal"})
+AUTH_METHODS = frozenset({"browser", "device", "gui", "terminal"})
 AUTH_STATES = frozenset({"signed_in_eligible", "signed_in_ineligible", "signed_out", "unknown"})
 AUTH_OUTCOMES = frozenset({"cancelled", "failed", "succeeded", "timed_out"})
 AUTH_CANCELLATIONS = frozenset({"accepted", "missing_acknowledgment", "missing_attempt"})
@@ -12,10 +12,11 @@ AUTH_PLANS = frozenset({"business", "edu", "edu_plus", "edu_pro", "ent26", "ente
     "enterprise_cbp_automation", "enterprise_cbp_usage_based", "finserv", "free", "go",
     "hc_consumption", "law", "max", "plus", "pro", "prolite", "promax", "sci", "sci_plus",
     "self_serve_business_prolite", "self_serve_business_usage_based", "team", "ultra", "unknown"})
-AUTH_ERROR_CODES = frozenset({"auth_busy", "auth_device_disabled", "auth_flow_failed",
-    "auth_port_conflict", "auth_superseded", "cancelled", "cli_missing", "core_error",
-    "invalid_request", "permission_denied", "protocol_error", "provider_error", "timeout",
-    "unsupported_setting"})
+AUTH_ERROR_CODES = frozenset({"auth_busy", "auth_check_failed", "auth_cleanup_unsafe",
+    "auth_device_disabled", "auth_flow_failed", "auth_port_conflict", "auth_superseded",
+    "auth_terminal_required", "cancelled", "cli_missing", "cli_too_old", "core_error",
+    "invalid_request", "permission_denied", "protocol_error", "provider_error",
+    "subscription_required", "timeout", "unqualified_platform", "unsupported_setting"})
 AUTH_FEATURES = frozenset({"auth_status", "browser_sign_in", "device_sign_in", "sign_out",
     "terminal_sign_in"})
 TRUST_STORED = frozenset({"absent", "denied", "trusted"})

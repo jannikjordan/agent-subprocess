@@ -13,7 +13,7 @@ pub(crate) use unix::darwin_acl::check_file as check_schema_acl;
 #[cfg(windows)]
 pub(crate) use windows::Namespace;
 #[cfg(windows)]
-pub(crate) use windows::{drive_letter, verified_drive, verified_volume_root};
+pub(crate) use windows::{Container, drive_letter, verified_drive, verified_volume_root};
 
 use crate::failure::Failure;
 use crate::platform::{self, Identity};
@@ -105,6 +105,14 @@ pub(crate) struct Store {
 struct Binding {
     path: PathBuf,
     identity: Identity,
+    // For first use, path and identity describe the existing ancestor.
+    missing_target: Option<PathBuf>,
+}
+
+impl Binding {
+    fn launch_path(&self) -> &Path {
+        self.missing_target.as_deref().unwrap_or(&self.path)
+    }
 }
 
 impl Store {
@@ -127,21 +135,48 @@ impl Store {
 
     /// Pin the launch path and the identity used to take every claim.
     pub(crate) fn bind(&self, resume: bool, allow_missing: bool) -> Result<(), Failure> {
+        self.bind_inner(resume, allow_missing, false)
+    }
+
+    /// Keep a first-use explicit path tied to its resolved directory ancestor.
+    pub(crate) fn bind_claude_auth(
+        &self,
+        allow_missing: bool,
+        explicit: bool,
+    ) -> Result<(), Failure> {
+        self.bind_inner(false, allow_missing, explicit)
+    }
+
+    fn bind_inner(
+        &self,
+        resume: bool,
+        allow_missing: bool,
+        pin_missing: bool,
+    ) -> Result<(), Failure> {
         if self.binding.get().is_none() {
             let path = self.path.as_deref().ok_or_else(store_error)?;
-            match resolve_path(path) {
-                Ok(binding) => {
-                    self.binding.get_or_init(|| binding);
+            let binding = match resolve_path(path) {
+                Ok(binding) => Some(binding),
+                Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {
+                    if self.provider == Provider::Claude {
+                        let ancestor = resolve_store_prefix(path)
+                            .map_err(|error| resolve_error(error, self.provider, resume))?;
+                        pin_missing.then_some(ancestor)
+                    } else {
+                        None
+                    }
                 }
-                Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(resolve_error(error, self.provider, resume)),
+            };
+            if let Some(binding) = binding {
+                self.binding.get_or_init(|| binding);
             }
         }
         Ok(())
     }
 
     pub(crate) fn bound_path(&self) -> Option<&Path> {
-        self.binding.get().map(|binding| binding.path.as_path())
+        self.binding.get().map(Binding::launch_path)
     }
 
     pub(crate) fn verify(&self) -> Result<(), Failure> {
@@ -158,19 +193,21 @@ impl Store {
 
     /// Recheck the path the child will resolve, including any directory alias.
     pub(crate) fn verify_launch_path(&self) -> Result<(), Failure> {
-        self.verify()?;
-        if let Some(binding) = self.binding.get()
-            && self
-                .resolve(false)
-                .ok()
-                .is_none_or(|current| current.identity != binding.identity)
-        {
-            return Err(Failure::new(
-                "core_error",
-                "The provider's session store changed.",
-            ));
+        if let Some(binding) = self.binding.get() {
+            let matches = if let Some(target) = &binding.missing_target {
+                matches_first_use_target(target, target)
+            } else {
+                self.resolve(false)
+                    .is_ok_and(|current| current.identity == binding.identity)
+            };
+            if !matches {
+                return Err(Failure::new(
+                    "core_error",
+                    "The provider's session store changed.",
+                ));
+            }
         }
-        Ok(())
+        self.verify()
     }
 
     /// Compare the child's resolved home to the same identity used by the claim.
@@ -193,6 +230,19 @@ impl Store {
 
     /// Match the reported directory for a Claude read, including a fresh install.
     pub(crate) fn verify_claude_status_store(&self, reported: &Path) -> Result<(), Failure> {
+        if let Some(target) = self
+            .binding
+            .get()
+            .and_then(|binding| binding.missing_target.as_deref())
+        {
+            if reported.is_absolute() && matches_first_use_target(reported, target) {
+                return self.verify();
+            }
+            return Err(Failure::new(
+                "core_error",
+                "The provider reported a different session store.",
+            ));
+        }
         if reported.is_absolute()
             && self.bound_path().is_none()
             && self.path.as_deref() == Some(reported)
@@ -295,14 +345,21 @@ pub(crate) async fn auth_mutation(
         "The auth lock lookup did not finish.",
         move || {
             store.verify()?;
-            let binding = store.binding.get().ok_or_else(store_error)?;
-            let keys = [
-                claim_key(store.provider, &binding.identity, "host-auth"),
-                format!(
-                    "{}.lock",
-                    sha256::hex(format!("host-auth:{}:native", store.provider.name()).into_bytes())
-                ),
-            ];
+            let mut keys = vec![format!(
+                "{}.lock",
+                sha256::hex(format!("host-auth:{}:native", store.provider.name()).into_bytes())
+            )];
+            if let Some(binding) = store
+                .binding
+                .get()
+                .filter(|binding| binding.missing_target.is_none())
+            {
+                keys.push(claim_key(store.provider, &binding.identity, "host-auth"));
+            } else if store.provider != Provider::Claude {
+                return Err(store_error());
+            }
+            // Claude can create an explicit store on first login. The provider
+            // claim also excludes other auth mutations while it has no identity.
             lock_auth_keys(&keys, open_claim)
         },
     );
@@ -400,10 +457,39 @@ fn lock_claim(
     }
 }
 
+// A missing directory can be created by the CLI. Its existing prefix
+// still has to resolve to a directory, including on platforms that report
+// a missing child when its parent is a file.
+fn resolve_store_prefix(path: &Path) -> io::Result<Binding> {
+    for component in path.ancestors() {
+        match std::fs::symlink_metadata(component) {
+            Ok(_) => {
+                let mut binding = resolve_path(component)?;
+                let suffix = path.strip_prefix(component).map_err(io::Error::other)?;
+                if !suffix.as_os_str().is_empty() {
+                    binding.missing_target = Some(binding.path.join(suffix));
+                }
+                return Ok(binding);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::NotFound))
+}
+
+fn matches_first_use_target(path: &Path, target: &Path) -> bool {
+    resolve_store_prefix(path).is_ok_and(|binding| binding.launch_path() == target)
+}
+
 fn resolve_path(path: &Path) -> io::Result<Binding> {
     let path = platform::resolve(path)?;
     let identity = Identity::of(&path)?;
-    Ok(Binding { path, identity })
+    Ok(Binding {
+        path,
+        identity,
+        missing_target: None,
+    })
 }
 
 fn resolve_error(error: io::Error, provider: Provider, resume: bool) -> Failure {
@@ -507,6 +593,53 @@ fn claim_key(provider: Provider, store: &Identity, id: &str) -> String {
 mod tests {
     use super::*;
     use std::{fs, process::Command};
+
+    #[test]
+    fn claude_auth_first_use_rejects_a_replaced_ancestor() {
+        let directory = platform::TemporaryDirectory::new().unwrap();
+        let parent = directory.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("nested").join("store");
+        #[cfg(unix)]
+        let configured = {
+            let alias = directory.path().join("alias");
+            std::os::unix::fs::symlink(&parent, &alias).unwrap();
+            alias.join("nested").join("store")
+        };
+        #[cfg(windows)]
+        let configured = path.clone();
+        let store = Store::new(Provider::Claude, Some(configured));
+        store.bind_claude_auth(true, true).unwrap();
+        let pinned = platform::resolve(&parent)
+            .unwrap()
+            .join("nested")
+            .join("store");
+        assert_eq!(store.bound_path(), Some(pinned.as_path()));
+        store.verify_launch_path().unwrap();
+        store.verify_claude_status_store(&pinned).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        store.verify_claude_status_store(&pinned).unwrap();
+
+        fs::rename(&parent, directory.path().join("original")).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        assert!(store.verify_launch_path().is_err());
+        assert!(store.verify_claude_status_store(&pinned).is_err());
+    }
+
+    #[test]
+    fn claude_auth_can_bind_a_missing_store_under_a_directory() {
+        let directory = crate::platform::TemporaryDirectory::new().unwrap();
+        let missing = directory.path().join("first-use").join("store");
+        let store = super::Store::new(super::Provider::Claude, Some(missing.clone()));
+        store.bind(false, true).unwrap();
+        assert!(store.bound_path().is_none());
+        assert!(!missing.exists());
+
+        let file = directory.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let blocked = super::Store::new(super::Provider::Claude, Some(file.join("store")));
+        assert!(blocked.bind(false, true).is_err());
+    }
 
     #[test]
     fn missing_store_error_preserves_resume_and_other_failures() {

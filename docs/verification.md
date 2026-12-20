@@ -232,6 +232,16 @@ write their own session stores. Evidence records versions, outcomes and
 counts, never transcripts, session or thread IDs, titles, file contents or
 anything from the user's configuration.
 
+### Claude auth status and `CLAUDE_CONFIG_DIR`
+
+On December 19, 2026, on macOS with Claude Code 2.1.353, `claude auth status
+--json` reported `loggedIn: true` when `CLAUDE_CONFIG_DIR` was unset and
+`loggedIn: false` when it was set to `~/.claude`. The native response includes
+`configDirectory`, which resolved to `~/.claude`. Claude auth operations
+therefore export `CLAUDE_CONFIG_DIR` only for a user-configured store and still
+verify the reported `configDirectory`. The fake CLI tests model this
+behavior with `result_if_env_set`.
+
 ### Direct elevated checks
 
 `scripts/live-elevated-direct` runs the four elevated rows through the
@@ -501,7 +511,27 @@ loader.exec_module(live_run)
 - Compare paths in resolved form (on macOS the temp root resolves under
   `/private`).
 
+## Official installer qualification
+
+On December 19, 2026, disposable non-admin x86-64 Linux accounts verified
+fresh installs through both bootstrap recipes and an upgrade through the
+Codex recipe. The Claude Code upgrade exited zero but left the launcher
+pointing to the previous binary. The SDK reports `installer_no_change` for
+that outcome. Both Linux recipes used an HTTPS proxy during qualification.
+
+On Windows, the default Restricted policy blocked script files and the
+downloader omitted the Internet origin marker. With the marker present,
+RemoteSigned also blocked the tested scripts. The PowerShell download steps
+ignored `HTTPS_PROXY`. Automated Windows installation remains unavailable.
+The macOS recipe and live tests through the final SDK are pending.
+
 ## Host authentication qualification
+
+The offline SDK auth matrix covers missing executables, old and malformed
+versions, absent Codex help or RPC responses, fallback from PATH to a
+user-local native binary, and explicit overrides. The wire cases exercise
+legacy inventory and negotiated facts, including missing, malformed and
+unsolicited facts.
 
 S1 verified the installed Codex 0.178.0 App Server schema against the tagged
 source. The schema covers the stable handshake, `account/login/start`
@@ -539,6 +569,29 @@ for those checks. Use a second session to check the scope of logout.
 
 ## Consuming project checks
 
+- For [Codex GUI sign-in](integration.md#codex-device-sign-in-from-a-gui), use
+  fake provider events to exercise success and disabled device authorization
+  (`auth_device_disabled`). Check that the challenge
+  reaches only the originating user's dialog, that Open launches the
+  validated URL only after a click, and that closing or settling the attempt
+  clears the challenge. Check logs, telemetry and saved state for absence
+  of the test URL and code.
+  - Let the SDK operation deadline elapse. Verify `timed_out` with
+    `error.code == "timeout"` and check that retry starts a fresh attempt.
+  - Simulate the verification page reporting an expired code while the SDK
+    attempt is pending. Check that the host dismisses the attempt and
+    clears the old challenge before offering a fresh code.
+  - Click Cancel without closing the dialog. Verify that it cancels the
+    pending attempt and clears the challenge.
+  - Close the dialog without clicking Cancel. Verify that closing cancels
+    the pending attempt and clears the challenge.
+  - Delay cleanup and trigger both actions on the same attempt. Verify
+    one cancellation request and check that retry stays disabled until
+    the attempt settles.
+  - Use the existing [Python host auth tests](../sdks/python/tests/test_host_auth.py)
+    as fixture references. `test_discovery_and_static_refusals` verifies that
+    the guarded Codex `chatgpt` browser route returns `unsupported_setting`
+    without launching the CLI.
 - Start with a fixture request through the application's normal entry
   point. On an authorized personal setup, opt in to a live check with
   synthetic data. Verify the model and workspace selection and confirm the
@@ -896,3 +949,32 @@ opening `/dev/tty`, so the positive PTY cases require a separate host.
 Terminal sign-in, account status and sign-out passed live on Linux on
 2026-12-18. Live terminal sign-in and logout on macOS and Windows remain
 unverified.
+
+
+### Claude GUI sign-in
+
+On 2026-12-19, the native CLI 2.1.353 completed `claude auth login` with
+null standard handles on Linux and Windows. The CLI opened the browser
+and exited zero after about 107 seconds on Linux and 136 seconds on
+Windows. Fresh status reported an eligible Pro account on both platforms.
+Cancellation settled the login child and its observed descendants.
+In headless tests the CLI stayed active until the harness stopped it.
+
+The Python SDK passed live GUI sign-in and cancellation checks on Linux and
+Windows. No visible console window appeared during the live Windows GUI check.
+On macOS, the GUI route reports `unqualified_platform`. The fake CLI cases
+use synthetic status and do not open a browser.
+[Host auth tests](../sdks/python/tests/test_host_auth.py)
+
+### CLI installation
+
+Live Linux checks covered fresh install, no-change, upgrade, proxy use and
+cancellation. On Windows and macOS, `install_cli()` reports the manual-install
+remedy. [Installer details](providers.md#official-cli-installers)
+
+### Restricted Claude runs on Windows
+
+Live runs from Windows administrator accounts passed with a shared temporary
+base that granted write access to other accounts. The checks still reject
+grants that allow replacing entries or changing permissions.
+[Windows setup](providers.md#windows-setup)

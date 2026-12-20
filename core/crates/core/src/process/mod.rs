@@ -232,6 +232,7 @@ pub(super) enum StdioMode {
     #[cfg(target_os = "macos")]
     ObservedPipes,
     Null,
+    GuiAuth,
     Terminal,
 }
 
@@ -528,7 +529,7 @@ async fn start_child_in_mode(
     }
     #[cfg(test)]
     crate::run_test_hooks::before_spawn(&spec).map_err(StartFailure::before_spawn)?;
-    let mut child = spawn_contained_with_status(spec, stop, deadline, mode).await?;
+    let mut child = spawn_contained_with_status(spec, stop, deadline, mode, None).await?;
     let started = before_stop(child.tree.start(), stop, deadline)
         .await
         .map_err(Error::from)
@@ -817,31 +818,29 @@ async fn wait_for_session_exit<Fut: Future<Output = bool>>(
     }
 }
 
-async fn spawn_contained(
-    spec: Spec,
-    stop: &Stop,
-    deadline: Instant,
-    mode: StdioMode,
-) -> Result<Child> {
-    spawn_contained_with_status(spec, stop, deadline, mode)
-        .await
-        .map_err(|failure| failure.error)
-}
-
 async fn spawn_contained_with_status(
     spec: Spec,
     stop: &Stop,
     deadline: Instant,
     mode: StdioMode,
+    unconfirmed: Option<&(dyn Fn() + Sync)>,
 ) -> std::result::Result<Child, StartFailure> {
+    let missing_confirmation = || {
+        if mode == StdioMode::GuiAuth {
+            StartFailure::after_spawn(Failure::new(
+                "auth_cleanup_unsafe",
+                AUTH_VERIFICATION_UNSAFE,
+            ))
+        } else {
+            StartFailure::after_spawn(io::Error::other("the spawner stopped"))
+        }
+    };
     let mut spawn =
         request_spawn(spec, mode, stop.clone(), deadline).map_err(StartFailure::before_spawn)?;
     match before_stop(&mut spawn, stop, deadline).await {
         Ok(Ok(Ok(child))) => Ok(child),
         Ok(Ok(Err(error))) => Err(StartFailure::before_spawn(error)),
-        Ok(Err(_)) => Err(StartFailure::after_spawn(io::Error::other(
-            "the spawner stopped",
-        ))),
+        Ok(Err(_)) => Err(missing_confirmation()),
         Err(failure) => {
             #[cfg(debug_assertions)]
             if mode == StdioMode::Terminal {
@@ -858,10 +857,11 @@ async fn spawn_contained_with_status(
             // the tree is reaped before the failure is reported.
             match spawn.await {
                 Ok(Ok(mut child)) => {
-                    cleanup(&mut child).await;
+                    cleanup_with_notice(&mut child, unconfirmed).await;
                     Err(StartFailure::after_spawn(failure))
                 }
                 Ok(Err(_)) => Err(StartFailure::before_spawn(failure)),
+                Err(_) if mode == StdioMode::GuiAuth => Err(missing_confirmation()),
                 Err(_) => Err(StartFailure::after_spawn(failure)),
             }
         }
@@ -873,20 +873,52 @@ pub(crate) fn native_auth_terminal() -> bool {
     sys::auth_terminal_available()
 }
 
+#[cfg(windows)]
+pub(crate) use sys::auth_in_session_zero;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn auth_gui_containment_available() -> bool {
+    sys::orphan_adoption_available()
+}
+
 pub(crate) const AUTH_VERIFICATION_UNSAFE: &str = "A Claude Code descendant may still be running. Verification is unsafe and the account state is unknown.";
+
+pub(crate) enum AuthProgress<'a> {
+    Quiet,
+    Terminal(&'a dyn Fn() -> Result<()>),
+    Gui {
+        confirmed: &'a dyn Fn() -> Result<()>,
+        execution_possible: &'a std::cell::Cell<bool>,
+        cleanup_unsafe: &'a (dyn Fn(Failure) + Sync),
+    },
+}
 
 /// Run a contained authentication command without installing stream readers.
 pub(crate) async fn run_auth_command(
     spec: Spec,
     stop: &Stop,
     deadline: Instant,
-    started: Option<&dyn Fn() -> Result<()>>,
+    progress: AuthProgress<'_>,
 ) -> Result<()> {
+    let (mode, started, execution_possible, cleanup_unsafe) = match progress {
+        AuthProgress::Quiet => (StdioMode::Null, None, None, None),
+        AuthProgress::Terminal(started) => (StdioMode::Terminal, Some(started), None, None),
+        AuthProgress::Gui {
+            confirmed,
+            execution_possible,
+            cleanup_unsafe,
+        } => (
+            StdioMode::GuiAuth,
+            Some(confirmed),
+            Some(execution_possible),
+            Some(cleanup_unsafe),
+        ),
+    };
     let fixed = |error: Error| match error {
         Error::Fail(failure)
             if matches!(
                 failure.code,
-                "cancelled" | "timeout" | "unsupported_setting"
+                "cancelled" | "timeout" | "unsupported_setting" | "auth_cleanup_unsafe"
             ) =>
         {
             failure
@@ -896,14 +928,43 @@ pub(crate) async fn run_auth_command(
             "Claude Code could not run the authentication command.",
         ),
     };
-    let mode = if started.is_some() {
-        StdioMode::Terminal
-    } else {
-        StdioMode::Null
+    let unsafe_cleanup = || {
+        let code = if mode == StdioMode::GuiAuth {
+            "auth_cleanup_unsafe"
+        } else {
+            "auth_flow_failed"
+        };
+        Failure::new(code, AUTH_VERIFICATION_UNSAFE)
     };
-    let mut child = spawn_contained(spec, stop, deadline, mode)
-        .await
-        .map_err(fixed)?;
+    let unsafe_reported = std::sync::atomic::AtomicBool::new(false);
+    let notify = || {
+        if let Some(report) = cleanup_unsafe
+            && !unsafe_reported.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            report(unsafe_cleanup());
+        }
+    };
+    let notice = cleanup_unsafe.map(|_| &notify as &(dyn Fn() + Sync));
+    let settle = || async {
+        if notice.is_some() {
+            while settle_orphans(Instant::now()).await.is_err() {
+                notify();
+            }
+            if unsafe_reported.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(unsafe_cleanup());
+            }
+            Ok(())
+        } else {
+            settle_orphans(deadline).await.map_err(|_| unsafe_cleanup())
+        }
+    };
+    let mut child = match spawn_contained_with_status(spec, stop, deadline, mode, notice).await {
+        Ok(child) => child,
+        Err(failure) => {
+            settle().await?;
+            return Err(fixed(failure.error).into());
+        }
+    };
     let result = async {
         let check = || {
             if stop.is_set() {
@@ -913,7 +974,9 @@ pub(crate) async fn run_auth_command(
         };
         check()?;
         before_stop(child.tree.start(), stop, deadline).await??;
-        check()?;
+        if mode != StdioMode::GuiAuth {
+            check()?;
+        }
         if let Some(started) = started {
             started()?;
         }
@@ -929,13 +992,16 @@ pub(crate) async fn run_auth_command(
         Ok(())
     }
     .await;
-    cleanup(&mut child).await;
+    if let Some(possible) = execution_possible {
+        possible.set(child.tree.execution_possible());
+    }
+    cleanup_with_notice(&mut child, notice).await;
     #[cfg(target_os = "macos")]
     let restoration = child.tree.restore_terminal();
-    let orphans = settle_orphans(deadline).await;
+    let orphans = settle().await;
     #[cfg(not(target_os = "macos"))]
     let restoration = child.tree.restore_terminal();
-    orphans.map_err(|_| Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE))?;
+    orphans.map_err(|_| unsafe_cleanup())?;
     #[cfg(target_os = "macos")]
     let verification_safe = child
         .tree
@@ -943,7 +1009,7 @@ pub(crate) async fn run_auth_command(
         .await;
     #[cfg(target_os = "macos")]
     if !verification_safe {
-        return Err(Failure::new("auth_flow_failed", AUTH_VERIFICATION_UNSAFE).into());
+        return Err(unsafe_cleanup().into());
     }
     if restoration.is_err() {
         return Err(Failure::new(
@@ -1475,17 +1541,24 @@ async fn read_stderr(
 /// The tree first gets a polite stop and the grace period. Every check
 /// after that follows a forced stop of the whole tree, and only a positive
 /// confirmation ends the loop: a failed stop or an unanswered query is
-/// retried, so no result is reported while a provider process may still
-/// run. The core's lifetime is therefore unbounded while a provider process
-/// cannot be ended. An SDK whose watchdog expires stops waiting, but the
-/// core stays the cleanup owner until the tree is gone.
+/// retried. The core retains ownership until confirmation, even after an
+/// unverified cleanup result or an SDK watchdog expiry.
 async fn cleanup(child: &mut Child) {
+    cleanup_with_notice(child, None).await;
+}
+
+async fn cleanup_with_notice(child: &mut Child, mut unconfirmed: Option<&(dyn Fn() + Sync)>) {
     if !child.tree.wait_settled(Duration::ZERO).await && child.tree.stop(false).await {
         child.tree.wait_settled(GRACE).await;
     }
     drop((child.stdin.take(), child.stdout.take(), child.stderr.take()));
     let started = Instant::now();
     while !child.tree.kill_and_confirm().await {
+        if started.elapsed() >= GRACE
+            && let Some(notify) = unconfirmed.take()
+        {
+            notify();
+        }
         let pause = if started.elapsed() < BACKOFF_AFTER {
             POLL
         } else {

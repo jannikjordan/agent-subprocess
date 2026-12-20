@@ -1013,6 +1013,7 @@ pub struct ProviderInfo {
     features: Vec<&'static str>,
     interactive: bool,
     pub(crate) feature_checks: Option<Value>,
+    pub(crate) gui_sign_in_reason: Option<&'static str>,
     pub(crate) auth_status: &'static str,
     pub(crate) plan: Option<String>,
     limits: Vec<Window>,
@@ -1328,7 +1329,7 @@ async fn account_info(
     Ok(())
 }
 
-async fn provider_info_for(
+pub(crate) async fn provider_info_for(
     provider: Provider,
     executable: Option<&[String]>,
     include_usage: bool,
@@ -1344,6 +1345,7 @@ async fn provider_info_for(
         features: Vec::new(),
         interactive: false,
         feature_checks: None,
+        gui_sign_in_reason: Some("unsupported_provider"),
         auth_status: "unknown",
         plan: None,
         limits: Vec::new(),
@@ -1354,8 +1356,19 @@ async fn provider_info_for(
         },
         error: None,
     };
-    if operation == Some("auth") {
-        crate::host_auth::inventory(&mut info, executable, stop, deadline).await;
+    if matches!(
+        operation,
+        Some("auth" | "auth_sign_in_probe" | "auth_with_gui")
+    ) {
+        crate::host_auth::inventory(
+            operation == Some("auth_sign_in_probe"),
+            operation == Some("auth_with_gui"),
+            &mut info,
+            executable,
+            stop,
+            deadline,
+        )
+        .await;
         return info;
     }
     match probe_provider(
@@ -1417,7 +1430,11 @@ pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> 
             Provider::Claude,
             request.claude.as_deref(),
             request.include_usage,
-            request.operation.as_deref(),
+            if request.operation_facts_v1 {
+                Some("auth_with_gui")
+            } else {
+                request.operation.as_deref()
+            },
             stop,
             deadline
         ),
@@ -1431,20 +1448,43 @@ pub fn finish_inventory(
     entries: Vec<ProviderInfo>,
     stop: &Stop,
     cleanup: Option<Failure>,
+    installer_facts: Option<[Value; 2]>,
 ) -> Vec<Value> {
     let invalid = stop.reason() == Some(StopReason::Invalid);
     entries
         .into_iter()
-        .map(|mut info| {
-            if invalid {
-                info.error = Some(Failure::invalid_frame());
-            } else if let Some(failure) = &cleanup {
-                info.error = Some(failure.clone());
+        .enumerate()
+        .map(|(index, mut info)| {
+            if let Some(failure) = if invalid {
+                Some(Failure::invalid_frame())
+            } else {
+                cleanup.clone()
+            } {
+                info.error = Some(failure);
                 info.compatible = false;
                 info.auth_status = "unknown";
                 info.plan = None;
+                if info.provider == Provider::Claude {
+                    info.gui_sign_in_reason = Some("auth_check_failed");
+                }
             }
-            info.to_json()
+            let facts = installer_facts.as_ref().map(|installers| {
+                let mut facts = crate::host_auth::inventory_facts(&info);
+                facts["install_cli"] = installers[index].clone();
+                facts
+            });
+            if let Some(error) = &mut info.error {
+                if error.code == "cli_too_old" {
+                    *error = crate::host_auth::legacy_failure(error.clone());
+                } else if error.code == "auth_flow_failed" {
+                    *error = Failure::new("auth_check_failed", error.message.clone());
+                }
+            }
+            let mut entry = info.to_json();
+            if let Some(facts) = facts {
+                entry["operation_facts_v1"] = facts;
+            }
+            entry
         })
         .collect()
 }

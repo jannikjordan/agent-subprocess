@@ -52,11 +52,12 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 /// The core is never a POSIX group leader on Windows; its job ties
@@ -748,6 +749,13 @@ impl Console {
     }
 }
 
+pub(crate) fn auth_in_session_zero() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0;
+    // SAFETY: session points to writable storage for the API's output.
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) != 0 && session == 0 }
+}
+
 pub fn auth_terminal_available() -> bool {
     Console::open(false).is_ok()
 }
@@ -785,7 +793,7 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
     } else {
         None
     };
-    let null = (mode == StdioMode::Null)
+    let null = matches!(mode, StdioMode::Null | StdioMode::GuiAuth)
         .then(|| standard_device("NUL", true))
         .transpose()?;
     let (handles, count) = if let Some(console) = &console {
@@ -812,6 +820,9 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
     // The console provider stays suspended until the core accepts ownership.
     let creation = match mode {
         StdioMode::Terminal => CREATE_SUSPENDED,
+        // A windowless console can still be attached. GUI sign-in uses
+        // NUL handles and must start without a console at all.
+        StdioMode::GuiAuth => DETACHED_PROCESS | CREATE_SUSPENDED,
         StdioMode::Null => CREATE_NO_WINDOW | CREATE_SUSPENDED,
         StdioMode::Pipes => CREATE_NO_WINDOW,
     };
@@ -873,13 +884,18 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> Result<Child> {
 impl Tree {
     /// Release the console launch only after the core accepts the child.
     pub async fn start(&mut self) -> Result<()> {
-        if let Some(thread) = self.suspended_thread.take() {
+        if let Some(thread) = self.suspended_thread.as_ref() {
             // SAFETY: the thread is owned by this invocation and is still suspended.
             if unsafe { ResumeThread(thread.0) } != 1 {
                 return Err(io::Error::other("could not resume the console process").into());
             }
         }
+        self.suspended_thread = None;
         Ok(())
+    }
+
+    pub(super) fn execution_possible(&self) -> bool {
+        self.suspended_thread.is_none()
     }
 
     /// The leader's exit code once it has terminated.

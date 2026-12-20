@@ -41,17 +41,19 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
-from ._auth import AuthEvent, AuthOperation
+from ._auth import AuthEvent, AuthFrames, AuthOperation
 from ._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_events import SessionFailure, SessionResult
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
+from ._install import InstallOperation
 from ._wire import (
     CANCEL_FRAME,
     Finished,
     Hello,
     InboundFrames,
     LineReader,
+    MAX_OUTBOUND_FRAME_BYTES,
     MissingCoreFeature,
     WireError,
     encode_list_providers,
@@ -279,7 +281,7 @@ class SessionOperation:
         ))
 
 
-Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation | TrustOperation
+Operation = RunOperation | InventoryOperation | SessionOperation | AuthOperation | TrustOperation | InstallOperation
 Sink = Callable[[RunEvent | AuthEvent | Finished], None]
 SessionSink = Callable[[dict[str, Any], int], Awaitable[None]]
 
@@ -311,7 +313,7 @@ class RequestFrame:
         return self.data
 
 
-def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation) -> tuple[float, RequestFrame]:
+def prepare(operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation) -> tuple[float, RequestFrame]:
     """Validate the budget and encode the request once, deadline left open.
 
     Raises `WireError` (`invalid_request`) for anything that cannot be sent.
@@ -321,7 +323,7 @@ def prepare(operation: RunOperation | InventoryOperation | AuthOperation | Trust
 
 
 def _request_frame(
-    operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation, host_cwd: str | OSError | None = None,
+    operation: RunOperation | InventoryOperation | AuthOperation | TrustOperation | InstallOperation, host_cwd: str | OSError | None = None,
 ) -> RequestFrame:
     if isinstance(operation, RunOperation):
         return RequestFrame(*operation.prepare(_DEADLINE_TOKEN, host_cwd))
@@ -552,14 +554,19 @@ def _windows_has_console() -> bool:
     return ctypes.windll.kernel32.GetConsoleProcessList(ctypes.byref(pid), 1) != 0
 
 
+def _windows_creation_flags(has_console: bool, new_group: int, detached: int) -> int:
+    """Inherit an existing console or start the core without a console."""
+    return new_group if has_console else new_group | detached
+
+
 def _spawn_core(core: Path, *, inherit_terminal: bool = False) -> tuple[subprocess.Popen, tuple]:
     """Start the core with three pipes; return it and the SDK's pipe ends."""
-    group = _NEW_GROUP
     if os.name == "nt":
-        if inherit_terminal and not _windows_has_console():
-            # Keep headless auth inventory detached from a console.
-            group = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
-        return _spawn_overlapped([str(core)], bufsize=0, **group)
+        flags = _windows_creation_flags(
+            _windows_has_console(), subprocess.CREATE_NEW_PROCESS_GROUP, subprocess.DETACHED_PROCESS,
+        )
+        return _spawn_overlapped([str(core)], bufsize=0, creationflags=flags)
+    group = _NEW_GROUP
     if inherit_terminal:
         # Keep the caller's session and terminal. A separate process group
         # keeps core shutdown signals scoped to the core.
@@ -716,7 +723,7 @@ class _StartupEnded(Exception):
 class _Prepared:
     core: Path
     request: RequestFrame | bytes | SessionOpenEncodings
-    inbound: InboundFrames | SessionFrames | TrustOperation
+    inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation
 
 
 @dataclass(frozen=True, slots=True)
@@ -1161,7 +1168,7 @@ class CoreTransport:
         self._unpiped: asyncio.Future[None] = self._loop.create_future()
         self._stdin: asyncio.WriteTransport | None = None
         # Built once the request is known to be valid: an invalid one fails before.
-        self._inbound: InboundFrames | SessionFrames | TrustOperation | None = None
+        self._inbound: InboundFrames | SessionFrames | TrustOperation | InstallOperation | None = None
         self._request: RequestFrame | bytes | SessionOpenEncodings | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._launching: asyncio.Task | None = None
@@ -1746,6 +1753,14 @@ class CoreTransport:
         self._greeted = True
         if isinstance(self._operation, InventoryOperation):
             self._inventory_hello = tuple(hello.features)
+            if self._operation.operation == "auth" and "operation_facts_v1" in hello.features:
+                assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
+                extension = b',"operation_facts_v1":true}\n'
+                if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
+                    self._frame_error(WireError("invalid_request", "The inventory request is too large."))
+                    return
+                self._request.data[-2:] = extension
+                self._inbound.select_operation_facts()
         if budget is None:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
@@ -1911,6 +1926,15 @@ class CoreTransport:
                 self._sink(frame)
             return
         if isinstance(self._operation, InventoryOperation):
+            expected = (self._operation.operation == "auth"
+                        and {"operation_facts_v1", "install_cli"}.issubset(self._inventory_hello))
+            if any((entry.installer is not None) != expected for entry in frame.result):
+                self._frame_error(WireError("protocol_error", "Invalid installer availability presence."))
+                return
+            expects_gui = self._operation.operation == "auth" and "claude_gui_auth" in self._inventory_hello
+            if any((entry._gui_auth is not None) != expects_gui for entry in frame.result):
+                self._frame_error(WireError("protocol_error", "Invalid GUI auth facts presence."))
+                return
             for entry in frame.result:
                 object.__setattr__(entry, "_hello_features", self._inventory_hello)
                 object.__setattr__(entry, "_requested_operation", self._operation.operation)
@@ -1933,6 +1957,8 @@ class CoreTransport:
             return
         if error.code == "consumer_stalled":
             self._facts.session_failure = error.run_error()
+        if isinstance(self._operation, AuthOperation) and self._operation.is_gui:
+            self._facts.session_failure = RunError("protocol_error", error.message)
         if self._facts.problem is None:
             self._facts.problem = error.message
         self._give_up_stdin()
@@ -1975,7 +2001,22 @@ class CoreTransport:
         if decision.outcome is not None and not self._settled.done():
             outcome = decision.outcome
             if isinstance(outcome, RunError):
-                outcome = self._operation.failure(outcome)
+                if isinstance(self._operation, AuthOperation) and isinstance(self._inbound, AuthFrames):
+                    if self._operation.is_gui and decision.at == "expiry":
+                        # Preserve the GUI operation's interruption at the transport
+                        # boundary. No synthetic result can verify provider cleanup.
+                        if self._facts.session_failure is not None:
+                            outcome = self._facts.session_failure
+                        else:
+                            assert decision.armed is not None
+                            interruption = {"cancel": "cancelled", "deadline": "timeout"}.get(
+                                decision.armed[1], decision.cause,
+                            )
+                            if interruption in _INTERRUPTED:
+                                outcome = _interrupted(interruption)
+                    outcome = self._operation.failure(outcome, gui_started=self._inbound.gui_started)
+                else:
+                    outcome = self._operation.failure(outcome)
             self._settle(outcome, decision.at)
         if self._timer is not None:
             self._timer.cancel()

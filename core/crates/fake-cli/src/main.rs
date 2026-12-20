@@ -356,11 +356,21 @@ fn codex_account(context: &Context, scenario: &Value, args: &[String]) -> Outcom
 }
 
 /// Answer `claude auth status --json`.
+///
+/// `result_if_env_set` models the macOS keychain, which Claude Code keys by
+/// `CLAUDE_CONFIG_DIR`: when the variable is set, the stored login is not found.
 fn claude_account(context: &Context, scenario: &Value, args: &[String]) -> Outcome {
     let Some(account) = section(scenario, "account") else {
         eprintln!("fake-cli: no account configured");
         return Ok(UNCONFIGURED_EXIT);
     };
+    let mut account = account.clone();
+    if let Some(result) = account.get("result_if_env_set").cloned()
+        && std::env::var_os("CLAUDE_CONFIG_DIR").is_some()
+    {
+        account.insert("result".to_owned(), result);
+    }
+    let account = &account;
     check_argv(account.get("expect_argv"), args)?;
     if let Some(code) = run_before(context, account)? {
         return Ok(code);
@@ -401,8 +411,16 @@ fn claude_mutation(context: &Context, scenario: &Value, args: &[String], action:
     if spec.get("require_null_stdio") == Some(&Value::Bool(true)) && !null_stdio() {
         return Err("mutation did not receive null standard handles".to_owned());
     }
+    if spec.get("require_no_terminal") == Some(&Value::Bool(true)) && has_controlling_terminal() {
+        return Err("mutation inherited a terminal".to_owned());
+    }
     if let Some(code) = run_before(context, spec)? {
         return Ok(code);
+    }
+    if spec.get("create_config_dir") == Some(&Value::Bool(true)) {
+        let config =
+            std::env::var_os("CLAUDE_CONFIG_DIR").ok_or("missing configuration override")?;
+        fs::create_dir(config).map_err(|error| error.to_string())?;
     }
     if let Some(account) = spec.get("next_account") {
         let path = scenario::sidecar().ok_or("next_account needs a scenario sidecar")?;
@@ -411,6 +429,22 @@ fn claude_mutation(context: &Context, scenario: &Value, args: &[String], action:
         fs::write(path, next.to_string()).map_err(|error| error.to_string())?;
     }
     exit_code(spec, 0)
+}
+
+#[cfg(unix)]
+fn has_controlling_terminal() -> bool {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_ok()
+}
+
+#[cfg(windows)]
+fn has_controlling_terminal() -> bool {
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    // SAFETY: the process list output has room for one process ID.
+    unsafe { GetConsoleProcessList(&mut 0, 1) != 0 || !GetConsoleWindow().is_null() }
 }
 
 #[cfg(unix)]

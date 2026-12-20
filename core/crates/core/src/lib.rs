@@ -34,6 +34,7 @@ pub mod hooks;
 #[path = "hooks/disabled.rs"]
 mod hooks;
 mod host_auth;
+mod host_install;
 mod operation;
 pub mod platform;
 mod process;
@@ -186,11 +187,30 @@ async fn dispatch(
         Inbound::WorkspaceTrust(id, request) => {
             writer.finish_trust(trust::run(id, request, &stop, start).await)
         }
+        Inbound::InstallCli(id, request) => {
+            writer.finish_install(host_install::run(id, request, &stop, start).await)
+        }
         Inbound::Inventory(request) => {
             let deadline = operation::deadline_after(request.deadline_seconds, start);
+            let overrides = [request.codex.is_some(), request.claude.is_some()];
+            let operation_facts = request.operation_facts_v1;
             let entries = operation::inventory(request, &stop, start).await;
+            let installer_facts = if operation_facts {
+                // Prerequisites are optional inventory facts. Leave time to
+                // settle probes and deliver completed auth discovery to the SDK.
+                let now = Instant::now();
+                let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
+                Some(host_install::inventory(overrides, &stop, installer_deadline).await)
+            } else {
+                None
+            };
             let cleanup = process::settle_orphans(deadline).await;
-            writer.finish_inventory(operation::finish_inventory(entries, &stop, cleanup.err()));
+            writer.finish_inventory(operation::finish_inventory(
+                entries,
+                &stop,
+                cleanup.err(),
+                installer_facts,
+            ));
         }
         Inbound::InvalidRun {
             run_id,

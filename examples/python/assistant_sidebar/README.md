@@ -7,7 +7,7 @@ workspace and needs no provider account.
 
 ## Run offline
 
-Install the v0.9.0 platform wheel or follow the
+Install the v0.10.0 platform wheel or follow the
 [checkout setup](../analysis_job/README.md#set-up-a-checkout).
 From the repository root, run:
 
@@ -67,6 +67,13 @@ python -m unittest discover -s examples/python/assistant_sidebar
 The example checks use the fake App Server. They verify native approval
 replies, resume, withdrawal and reporting provider exit while stdin stays
 open. The POSIX Ctrl-C test checks for a native decline and provider exit.
+
+## Drive a sign-in dialog
+
+The [Codex GUI sign-in guide](../../../docs/integration.md#codex-device-sign-in-from-a-gui)
+uses [device_sign_in.py](device_sign_in.py) for the dialog's async lifecycle.
+The example suite exercises it with fake events for success, disabled device
+authorization, timeout and dismissal. It needs no browser or provider account.
 
 ## Show cards from a configured run
 

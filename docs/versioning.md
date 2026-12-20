@@ -25,7 +25,7 @@ SDK and build the core from that same checkout with a
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
-git checkout v0.9.0
+git checkout v0.10.0
 python -m pip install ./sdks/python
 cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 ```
@@ -195,6 +195,14 @@ dispatches **Release** on main. A maintainer can also dispatch **Release**
 on main to reconcile it. This dispatch can publish and sync. Use
 **Publish release** for a write-free rehearsal.
 
+After main advances past the sync workflow update, recover a **Release**
+run started before that update by dispatching a fresh run on main. The old
+workflow calls `sync-dev` without `--output` and has no `finish-sync` job.
+
+```sh
+gh workflow run release.yml --ref main
+```
+
 For an interrupted upload, use **Re-run failed jobs** while the original
 `release-plan` and `release-assets` artifacts are retained. The job uses
 the pinned main commit and the same bundle, resumes its own draft and
@@ -320,10 +328,23 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   approve. A changed head needs fresh CI and a new approval. If the
   approval workflow lacks write access, the owner merges manually after
   approval and checks pass.
-- **Release** updates the reserved `sync/main` branch and opens or reuses
-  its PR into dev, dispatches checks and enables auto-merge. It comments
-  if the branches conflict and leaves the PR open. The Orchestrator
-  checks open sync PRs daily for conflicts that appear later.
+- **Release** opens or reuses the bot PR from `sync/main` into dev. The
+  PR head is a child of the selected main commit with the same tree. Release
+  dispatches checks at that exact head. The dispatch verifies the full CI
+  inventory, including packaging, even if the sampled dev diff would skip
+  it. It rechecks the live PR before publishing `ci-ok (dev)` for that head
+  and destination branch. GitHub evaluates dev's required source and current
+  mergeability when merging.
+- After publication and sync branch preparation release the lock, a job
+  keyed to the sync PR waits for the status before requesting auto-merge.
+  It uses the pinned main snapshot and retries once if the dispatch reaches
+  a terminal failure or finishes without publishing the status. The observer
+  waits up to 95 minutes per attempt. If an active run exceeds that limit,
+  the observer reports it overdue and leaves the dispatch running. Inspect
+  failed dispatch logs or wait for an overdue run to finish, then rerun
+  **Release** to recover.
+- If sync conflicts, **Release** comments and leaves the PR open. The
+  Orchestrator checks open sync PRs daily for conflicts that appear later.
 - The `OSV scan` workflow scans `core/Cargo.lock` and
   `scripts/build-requirements.txt` against osv.dev every day. A finding fails
   the run and appears under code scanning.

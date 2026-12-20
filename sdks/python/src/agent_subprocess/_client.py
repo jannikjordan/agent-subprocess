@@ -28,6 +28,7 @@ from ._session_events import CommandResult, SessionError, SessionFailure, Sessio
 from ._session_wire import encode_command
 from ._session_queue import CreditedSessionQueue
 from ._protocol_tables import CONTROL_RESERVE_BYTES, SESSION_QUEUE_FRAMES
+from ._install import InstallOperation, InstallResult
 from ._trust import TrustOperation, WorkspaceTrustError, WorkspaceTrustResult
 from ._wire import Finished, WireError, _deadline
 
@@ -323,7 +324,7 @@ class Client:
         (device code authorization). The library cannot enable it.
         """
         if not isinstance(method, str) or method not in _protocol_tables.AUTH_METHODS:
-            raise ValueError("method must be browser, device or terminal.")
+            raise ValueError("method must be browser, device, gui or terminal.")
         session = self._auth(provider, "sign_in", method, deadline_seconds)
         try:
             yield session
@@ -344,6 +345,17 @@ class Client:
     async def sign_out(self, provider: Provider, *, deadline_seconds: float = 30) -> AuthResult:
         """Sign out through the installed CLI and verify the resulting snapshot."""
         return await self._auth_once(provider, "sign_out", deadline_seconds)
+
+    async def install_cli(self, provider: Provider, *, deadline_seconds: float = 120) -> InstallResult:
+        """Run the official installer after the user has opted in."""
+        operation = InstallOperation(provider, deadline_seconds, provider in self._executables)
+        transport = CoreTransport(self._core, operation, lambda frame: None)
+        try:
+            return (await transport.result()).result
+        except asyncio.CancelledError:
+            transport.cancel()
+            await transport.closed()
+            raise
 
     async def inspect_workspace_trust(
         self, provider: Provider, folder: str | Path, *, maintenance_window: bool,

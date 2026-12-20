@@ -3,10 +3,11 @@
 from ._auth import (
     AuthAction, AuthBrowserChallenge, AuthCancellation, AuthDeviceChallenge, AuthEvent,
     AuthFinished, AuthMethod, AuthOutcome, AuthResult, AuthSession, AuthStarted,
-    AuthState, AuthTerminalStarted,
+    AuthGuiStarted, AuthState, AuthTerminalStarted,
 )
 from . import _core
 from ._client import Client, Session
+from ._install import InstalledCli, InstallerAvailability, InstallResult
 from ._models import (
     AuthStatus,
     EventKind,
@@ -60,7 +61,10 @@ from ._trust import WorkspaceTrustError, WorkspaceTrustReport, WorkspaceTrustRes
 __all__ = [
     "AuthAction", "AuthBrowserChallenge", "AuthCancellation", "AuthDeviceChallenge", "AuthEvent",
     "AuthFinished", "AuthMethod", "AuthOutcome", "AuthResult", "AuthSession", "AuthStarted",
-    "AuthState", "AuthTerminalStarted",
+    "AuthGuiStarted", "AuthState", "AuthTerminalStarted",
+    "InstalledCli",
+    "InstallerAvailability",
+    "InstallResult",
     "WorkspaceTrustError",
     "WorkspaceTrustReport",
     "WorkspaceTrustResult",

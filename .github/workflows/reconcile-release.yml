@@ -2,6 +2,13 @@ name: Reconcile release
 
 on:
   workflow_call:
+    outputs:
+      main_sha:
+        value: ${{ jobs.sync.outputs.main_sha }}
+      pr:
+        value: ${{ jobs.sync.outputs.pr }}
+      head_sha:
+        value: ${{ jobs.sync.outputs.head_sha }}
 
 permissions: {}
 
@@ -22,9 +29,11 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      main_sha: ${{ steps.prepare.outputs.main_sha }}
+      pr: ${{ steps.prepare.outputs.pr }}
+      head_sha: ${{ steps.prepare.outputs.head_sha }}
     permissions:
-      actions: write
-      checks: read
       contents: write
       pull-requests: write
     steps:
@@ -33,6 +42,7 @@ jobs:
           ref: refs/heads/main
           fetch-depth: 0
       - name: Reconcile the reserved branch and its PR
+        id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci_validation.py sync-dev
+        run: python3 scripts/ci_validation.py sync-dev --output "$GITHUB_OUTPUT"

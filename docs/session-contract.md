@@ -680,7 +680,18 @@ recognized causes. The failure excludes provider error text and data.
 Both calls accept `deadline_seconds`. These
 calls act on the worker's installed CLI and its credential store.
 
-The same status and sign-out calls accept `"claude"`. For Claude Code, use
+The same status and sign-out calls accept `"claude"`. For the default
+Claude credential store, auth leaves `CLAUDE_CONFIG_DIR` unset. A configured
+store is passed to the CLI explicitly.
+
+On qualified Linux and Windows desktops,
+`client.start_sign_in("claude", method="gui")` lets Claude Code start its own
+browser flow on the CLI host. `AuthGuiStarted` confirms the CLI launch and
+carries only a sequence number. The CLI manages input, output and credentials.
+A fresh eligible status and a successful child exit are required for success.
+The SDK provides a terminal remedy when the GUI route cannot complete sign-in.
+
+If the caller has a terminal, use
 `client.start_sign_in("claude", method="terminal")` from a foreground
 controlling terminal on macOS or on Linux with child subreaper support,
 or an existing console on Windows.
@@ -717,14 +728,21 @@ report `accepted`, `missing_attempt` or `missing_acknowledgment`. The
 snapshot can show an account that finished signing in during cleanup.
 The terminal outcome still reflects the cancellation or timeout.
 
+For Claude GUI sign-in, `auth_cleanup_unsafe` takes precedence over
+cancellation or timeout. The account status is `unknown`. The core
+continues cleanup and retains the store claim after returning the result.
+
 Use `list_providers(operation="auth")` and
 `entry.feature_status(operation="auth")` for the worker's candidate checks.
-Both providers return entries for status, browser, device, terminal and
-sign-out. Codex offers device sign-in and Claude offers terminal sign-in.
+Both providers return entries for status, browser, device, GUI, terminal and
+sign-out. Codex offers device sign-in. Claude offers GUI sign-in on qualified
+desktops and terminal sign-in when the caller provides supported handles.
 Discovery can still report `not live-verified` for eligible sign-in and
 sign-out routes. The recorded live checks cover Codex device sign-in on
 Linux and macOS, Codex sign-out on macOS, and Claude terminal sign-in,
-status and sign-out on Linux. Codex logout failed on the tested Linux
+status and sign-out on Linux. Claude GUI sign-in and cancellation passed
+live on Linux and Windows. On macOS, the GUI route reports
+`unqualified_platform`. Codex logout failed on the tested Linux
 profile without a Secret Service keyring. The library returned a fixed
 explanation for the provider's recognized failure reason.
 [Authentication verification](verification.md#host-authentication-qualification)

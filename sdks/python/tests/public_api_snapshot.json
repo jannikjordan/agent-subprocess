@@ -11,8 +11,12 @@
     "AuthResult",
     "AuthSession",
     "AuthStarted",
+    "AuthGuiStarted",
     "AuthState",
     "AuthTerminalStarted",
+    "InstalledCli",
+    "InstallerAvailability",
+    "InstallResult",
     "WorkspaceTrustError",
     "WorkspaceTrustReport",
     "WorkspaceTrustResult",
@@ -123,12 +127,13 @@
         "agent_subprocess.AuthBrowserChallenge",
         "agent_subprocess.AuthDeviceChallenge",
         "agent_subprocess.AuthTerminalStarted",
+        "agent_subprocess.AuthGuiStarted",
         "agent_subprocess.AuthFinished"
       ]
     },
     "AuthFinished": {
       "kind": "class",
-      "doc": "The one terminal event after provider cleanup.",
+      "doc": "The terminal result. The core retains ownership if cleanup is unverified.",
       "methods": {},
       "dataclass": {
         "frozen": true,
@@ -150,6 +155,7 @@
       "values": [
         "browser",
         "device",
+        "gui",
         "terminal"
       ]
     },
@@ -237,11 +243,11 @@
         "cancel": {
           "kind": "coroutine",
           "signature": "(self) -> agent_subprocess.AuthResult",
-          "doc": "Cancel an unfinished operation and wait for cleanup."
+          "doc": "Cancel an unfinished operation and wait for its result.\n\nAn `auth_cleanup_unsafe` result can arrive while the core still owns cleanup."
         },
         "events": {
           "kind": "async generator",
-          "signature": "(self) -> collections.abc.AsyncIterator[agent_subprocess.AuthStarted | agent_subprocess.AuthBrowserChallenge | agent_subprocess.AuthDeviceChallenge | agent_subprocess.AuthTerminalStarted | agent_subprocess.AuthFinished]",
+          "signature": "(self) -> collections.abc.AsyncIterator[agent_subprocess.AuthStarted | agent_subprocess.AuthBrowserChallenge | agent_subprocess.AuthDeviceChallenge | agent_subprocess.AuthTerminalStarted | agent_subprocess.AuthGuiStarted | agent_subprocess.AuthFinished]",
           "doc": "Yield progress and one terminal event."
         },
         "wait": {
@@ -254,6 +260,25 @@
     "AuthStarted": {
       "kind": "class",
       "doc": "The core prepared the selected authentication operation.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(sequence: int) -> None",
+        "fields": [
+          {
+            "name": "sequence",
+            "type": "int",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "AuthGuiStarted": {
+      "kind": "class",
+      "doc": "The Claude CLI started its native GUI sign-in.",
       "methods": {},
       "dataclass": {
         "frozen": true,
@@ -292,6 +317,139 @@
             "name": "sequence",
             "type": "int",
             "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "InstalledCli": {
+      "kind": "class",
+      "doc": "A CLI that passed version and auth probes.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(executable: pathlib.Path, version: str) -> None",
+        "fields": [
+          {
+            "name": "executable",
+            "type": "pathlib.Path",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "version",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "InstallerAvailability": {
+      "kind": "class",
+      "doc": "The recipe source, or the reason the host should offer an external update.",
+      "methods": {
+        "available": {
+          "kind": "property",
+          "doc": "Whether the host can offer the recipe, subject to execution checks.",
+          "signature": "(self) -> bool"
+        }
+      },
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(source: str | None, setup_url: str, reason: str | None, remedy: str | None) -> None",
+        "fields": [
+          {
+            "name": "source",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "setup_url",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "reason",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remedy",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "InstallResult": {
+      "kind": "class",
+      "doc": "The verified destination and ordinary selection, or a typed install failure.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(provider: Literal['codex', 'claude'], outcome: str, destination: agent_subprocess.InstalledCli | None = None, selected: agent_subprocess.InstalledCli | None = None, error: agent_subprocess.RunError | None = None, remedy: str | None = None, setup_url: str | None = None) -> None",
+        "fields": [
+          {
+            "name": "provider",
+            "type": "Literal['codex', 'claude']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "outcome",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "destination",
+            "type": "agent_subprocess.InstalledCli | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "selected",
+            "type": "agent_subprocess.InstalledCli | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "error",
+            "type": "agent_subprocess.RunError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "remedy",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "setup_url",
+            "type": "str | None",
+            "default": "None",
             "default_factory": false,
             "repr": true
           }
@@ -494,6 +652,11 @@
           "signature": "(self, provider: Literal['codex', 'claude'], folder: str | pathlib.Path, *, maintenance_window: bool, deadline_seconds: float = 15) -> agent_subprocess.WorkspaceTrustResult",
           "doc": "Read native workspace trust under a host-enforced maintenance window."
         },
+        "install_cli": {
+          "kind": "coroutine",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, deadline_seconds: float = 120) -> agent_subprocess.InstallResult",
+          "doc": "Run the official installer after the user has opted in."
+        },
         "list_providers": {
           "kind": "coroutine",
           "signature": "(self, *, include_usage: bool = False, deadline_seconds: float = 15, operation: Literal['run', 'interactive', 'auth'] | None = None) -> tuple[agent_subprocess.ProviderInfo, agent_subprocess.ProviderInfo]",
@@ -526,7 +689,7 @@
         },
         "start_sign_in": {
           "kind": "function",
-          "signature": "(self, provider: Literal['codex', 'claude'], *, method: Literal['browser', 'device', 'terminal'], deadline_seconds: float = 900) -> collections.abc.AsyncIterator[agent_subprocess.AuthSession]",
+          "signature": "(self, provider: Literal['codex', 'claude'], *, method: Literal['browser', 'device', 'gui', 'terminal'], deadline_seconds: float = 900) -> collections.abc.AsyncIterator[agent_subprocess.AuthSession]",
           "doc": "Start sign-in and cancel any pending attempt on context exit.\n\nCodex device-code sign-in must be enabled in ChatGPT Settings > Security\n(device code authorization). The library cannot enable it."
         },
         "__init__": {
@@ -694,6 +857,27 @@
           {
             "name": "_requested_operation",
             "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "_auth_detection",
+            "type": "tuple[str | None, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "installer",
+            "type": "'InstallerAvailability | None'",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "_gui_auth",
+            "type": "agent_subprocess.FeatureStatus | None",
             "default": "None",
             "default_factory": false,
             "repr": false

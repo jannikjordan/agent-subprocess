@@ -23,6 +23,9 @@ pub const PROTOCOL: u32 = 1;
 /// `hello`. An SDK sends an opt-in field only when its feature is listed.
 pub const FEATURES: &[&str] = &[
     "auth",
+    "claude_gui_auth",
+    "operation_facts_v1",
+    "install_cli",
     "run_user_cli",
     "session",
     "interactive",
@@ -78,6 +81,7 @@ pub struct RunFrame {
 /// A validated `list_providers` frame.
 #[derive(Debug)]
 pub struct InventoryFrame {
+    pub operation_facts_v1: bool,
     pub operation: Option<String>,
     pub include_usage: bool,
     pub deadline_seconds: f64,
@@ -95,6 +99,7 @@ pub enum Inbound {
         Option<crate::host_auth::Request>,
     ),
     WorkspaceTrust(RunIdentity, Option<crate::trust::Request>),
+    InstallCli(RunIdentity, Option<crate::host_install::Request>),
     OpenSession(RunIdentity, Option<Map<String, Value>>),
     /// An empty map carries a rejected frame with a usable command ID.
     Command(String, Map<String, Value>),
@@ -446,7 +451,13 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             }
             _ => return Err(()),
         };
+        let operation_facts_v1 = match frame.get("operation_facts_v1") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) if operation.as_deref() == Some("auth") => true,
+            _ => return Err(()),
+        };
         Ok(InventoryFrame {
+            operation_facts_v1,
             operation,
             include_usage,
             deadline_seconds,
@@ -802,6 +813,7 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
 }
 
 const INVENTORY: &[Field] = &[
+    plain("operation_facts_v1"),
     plain("type"),
     plain("include_usage"),
     plain("operation"),
@@ -854,6 +866,11 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
         (Some("run"), true) => parse_run_frame(text, header),
         (Some("list_providers"), true) => members(text, INVENTORY)
             .map_or(Inbound::InvalidInventory, |frame| parse_inventory(&frame)),
+        (Some("install_cli"), true) => members(text, TRUST_IDENTITY)
+            .and_then(|header| identity(&header, "operation_id"))
+            .map_or(Inbound::Invalid, |id| {
+                Inbound::InstallCli(id, serde_json::from_str(text).ok())
+            }),
         (Some("workspace_trust"), true) => members(text, TRUST_IDENTITY)
             .and_then(|header| identity(&header, "operation_id"))
             .map_or(Inbound::Invalid, |id| {
@@ -1040,7 +1057,7 @@ pub(crate) fn read_frames(
             }
             continue;
         }
-        trust = matches!(frame, Inbound::WorkspaceTrust(..));
+        trust = matches!(frame, Inbound::WorkspaceTrust(..) | Inbound::InstallCli(..));
         first = false;
         auth |= matches!(&frame, Inbound::Auth(..));
         configured = matches!(&frame, Inbound::Run(request) if request.permissions == "user_cli");
@@ -1740,7 +1757,10 @@ impl Writer {
     ) -> bool {
         let mut delivered = false;
         self.with_queue(|queue| {
-            if !queue.full() && !queue.output_closed && !stop.is_set() && Instant::now() < deadline
+            if !queue.full()
+                && !queue.output_closed
+                && (matches!(progress, crate::host_auth::Progress::Gui)
+                    || !stop.is_set() && Instant::now() < deadline)
             {
                 queue
                     .frames
@@ -1765,6 +1785,14 @@ impl Writer {
         self.with_queue(|queue| {
             queue.finished = Some(Finished::Other(
                 json!({ "type": "finished", "workspace_trust": result }),
+            ));
+        });
+    }
+
+    pub(crate) fn finish_install(&self, result: Value) {
+        self.with_queue(|queue| {
+            queue.finished = Some(Finished::Other(
+                json!({"type": "finished", "install_cli": result}),
             ));
         });
     }
