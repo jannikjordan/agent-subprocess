@@ -417,13 +417,19 @@ class OpenReleaseTest(unittest.TestCase):
                 self.assertEqual(result.stderr, "" if existing else "opened draft\nretargeted\nready\ndispatched\n")
                 self.assertEqual(result.stdout.splitlines(),
                                  [dispatch] + (["requested"] if requested else []) + ([warning] if warning else []))
-        missing_staging = subprocess.run(
-            ["bash", "-c", shell], text=True, capture_output=True,
-            env={**env, "STAGING_AVAILABLE": "false", "PRS": json.dumps([pr]), "LIVE": json.dumps(pr)},
-        )
-        self.assertEqual(missing_staging.returncode, 1)
-        self.assertEqual(missing_staging.stdout, "")
-        self.assertEqual(missing_staging.stderr, f"Could not verify the required staging branch {ci.STAGING_BASE}.\n")
+        for existing in (True, False):
+            with self.subTest(staging_missing=True, existing=existing):
+                result = subprocess.run(
+                    ["bash", "-c", shell], text=True, capture_output=True,
+                    env={**env, "STAGING_AVAILABLE": "false", "PRS": json.dumps([pr] if existing else []),
+                         "LIVE": json.dumps(pr), "REVIEWS": "[[]]", "REVIEWS_RESULT": "0", "REQUEST_RESULT": "0"},
+                )
+                self.assertEqual(result.returncode, 0 if existing else 1, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [dispatch, "requested"] if existing else [])
+                if existing:
+                    self.assertEqual(result.stderr, "")
+                else:
+                    self.assertIn(f"Could not verify the required staging branch {ci.STAGING_BASE}.", result.stderr)
 
 
 @unittest.skipIf(os.name != "posix", "The publisher shell test requires POSIX Bash")
@@ -473,21 +479,31 @@ class SyncPublisherTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ruby"), "workflow YAML inspection uses Ruby")
 class ScheduledRecoveryTest(unittest.TestCase):
-    def test_scheduled_jobs_only_discover_and_finish_the_existing_sync(self):
+    def test_scheduled_jobs_prepare_and_finish_sync_without_a_publication_path(self):
         workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
-        recovery, release, finish_sync = json.loads(subprocess.check_output([
+        recovery, release, reconcile, prepare_sync, finish_sync = json.loads(subprocess.check_output([
             "ruby", "-rpsych", "-rjson", "-e",
             'puts JSON.generate(ARGV.map { |f| Psych.safe_load(File.read(f)) })',
-            *map(str, (workflows / name for name in ("recover-release-review.yml", "release.yml", "finish-sync.yml"))),
+            *map(str, (workflows / name for name in (
+                "recover-release-review.yml", "release.yml", "reconcile-release.yml",
+                "prepare-sync.yml", "finish-sync.yml",
+            ))),
         ], text=True))
         self.assertIn("schedule", recovery["true"])
         jobs = recovery["jobs"]
-        self.assertEqual(set(jobs), {"recover", "discover-sync", "recover-sync"})
+        self.assertEqual(set(jobs), {"recover", "prepare-sync", "recover-sync"})
         self.assertTrue(jobs["recover"]["if"].startswith("github.event_name == 'workflow_run' &&"))
-        self.assertEqual(jobs["discover-sync"]["permissions"], {"contents": "read", "pull-requests": "read"})
-        self.assertEqual([step["run"] for step in jobs["discover-sync"]["steps"] if "run" in step],
-                         ['python3 scripts/ci_validation.py discover-sync --output "$GITHUB_OUTPUT"'])
-        self.assertEqual(jobs["recover-sync"]["needs"], "discover-sync")
+        for job in (jobs["prepare-sync"], reconcile["jobs"]["sync"]):
+            self.assertEqual(job["uses"], "./.github/workflows/prepare-sync.yml")
+            self.assertEqual(job["permissions"], {"contents": "write", "pull-requests": "write"})
+        self.assertEqual(jobs["prepare-sync"]["if"], "github.event_name == 'schedule' && github.ref == 'refs/heads/main'")
+        self.assertEqual(jobs["recover-sync"]["needs"], "prepare-sync")
+        self.assertEqual(set(prepare_sync["jobs"]), {"prepare"})
+        prepare = prepare_sync["jobs"]["prepare"]
+        self.assertEqual(prepare["concurrency"], {"group": "release-sync-prepare", "cancel-in-progress": False})
+        self.assertEqual(prepare["steps"][0]["with"]["ref"], "refs/heads/main")
+        self.assertEqual([step["run"] for step in prepare["steps"] if "run" in step],
+                         ['python3 scripts/ci_validation.py sync-dev --output "$GITHUB_OUTPUT"'])
         for job in (jobs["recover-sync"], release["jobs"]["finish-sync"]):
             self.assertEqual(job["uses"], "./.github/workflows/finish-sync.yml")
         self.assertEqual(set(finish_sync["jobs"]), {"finish"})
@@ -598,6 +614,7 @@ class SyncTest(unittest.TestCase):
             patch.object(ci, "paged", return_value=[live]),
             patch.object(ci, "git", side_effect=[f"{MAIN}\t{ci.SYNC_REF}", "", ""]) as git,
             patch.object(ci, "is_ancestor", return_value=True),
+            patch.object(ci, "sync_commit", return_value=CHILD),
             patch.object(ci, "api") as api,
             patch.object(ci, "github") as gh,
         ):
@@ -642,6 +659,15 @@ class SyncTest(unittest.TestCase):
             with self.subTest(newer=newer), patch.object(ci, "paged", side_effect=[[newer, run], [receipt]]):
                 self.assertEqual(ci.sync_dispatch_state(REPO, 7, CHILD, after=51), (50, "published"))
 
+    def test_cancelled_newer_dispatch_does_not_hide_an_active_retry(self):
+        matching = {"head_sha": CHILD, "head_branch": ci.SYNC_BRANCH,
+                    "display_title": "Release checks / PR 7 / dev / sync"}
+        active = suite(50, 1, **matching, status="in_progress", conclusion=None)
+        cancelled = suite(51, 2, **matching, conclusion="cancelled")
+        for after in (0, 49, 51):
+            with self.subTest(after=after), patch.object(ci, "paged", return_value=[cancelled, active]):
+                self.assertEqual(ci.sync_dispatch_state(REPO, 7, CHILD, after), (50, "pending"))
+
     def test_waits_for_generated_head_and_its_mergeability(self):
         good = sync_pr(CHILD)
         reads = [sync_pr(OLDER), sync_pr(CHILD, draft=True), {**good, "mergeable": None}, good]
@@ -651,7 +677,7 @@ class SyncTest(unittest.TestCase):
 
     def test_resume_after_retargeting_draft_to_dev(self):
         with (
-            patch.object(ci, "git", side_effect=[f"{CHILD}\t{ci.SYNC_REF}", "", OLDER]) as git,
+            patch.object(ci, "git", side_effect=[f"{CHILD}\t{ci.SYNC_REF}", ""]) as git,
             patch.object(ci, "paged", return_value=[sync_pr(CHILD, draft=True)]),
             patch.object(ci, "is_ancestor", return_value=True),
             patch.object(ci, "sync_commit", return_value=CHILD),
@@ -659,7 +685,7 @@ class SyncTest(unittest.TestCase):
             patch.object(ci, "github") as gh,
         ):
             self.assertEqual(ci.update_sync_pr(REPO, MAIN), (7, CHILD, CHILD))
-        self.assertEqual([args[0] for args, _ in git.call_args_list], ["ls-remote", "fetch", "ls-remote"])
+        self.assertEqual([args[0] for args, _ in git.call_args_list], ["ls-remote", "fetch"])
         api.assert_not_called()
         gh.assert_called_once_with("pr", "ready", "7", "--repo", REPO)
 
@@ -692,78 +718,118 @@ class SyncTest(unittest.TestCase):
                 self.assertEqual(ci.main(), 0)
             self.assertEqual(output.read_text(), f"main_sha={MAIN}\npr=7\nhead_sha={CHILD}\n")
 
-    def test_scheduled_discovery_accepts_only_existing_generated_dev_heads(self):
-        for pr, generated, expect in (
-            (sync_pr(CHILD), CHILD, (MAIN, 7, CHILD)),
-            (sync_pr(CHILD, draft=True), CHILD, None),
-            (sync_pr(CHILD), OLDER, None),
+    def test_sync_preparation_recovers_missing_parked_and_retargeted_prs(self):
+        staged = sync_pr(MAIN, base=ci.STAGING_BASE, draft=True)
+        draft = sync_pr(CHILD, draft=True)
+        ready = sync_pr(CHILD)
+        for prs, refs, replies, methods in (
+            ([], "", [staged, draft, ready], ["POST", "PATCH", "GET"]),
+            ([staged], f"{MAIN}\t{ci.SYNC_REF}", [draft, ready], ["PATCH", "GET"]),
+            ([draft], f"{CHILD}\t{ci.SYNC_REF}", [ready], ["GET"]),
+            ([ready], f"{CHILD}\t{ci.SYNC_REF}", [ready], ["GET"]),
         ):
+            def git(*args):
+                if args[:2] == ("rev-parse", "HEAD"):
+                    return MAIN
+                if args[:3] == ("ls-remote", "--refs", "origin"):
+                    return refs if args[3] == ci.SYNC_REF else f"{OLDER}\trefs/heads/{ci.STAGING_BASE}"
+                return ""
+
             with (
-                self.subTest(pr=pr, generated=generated),
-                patch.object(ci, "paged", return_value=[pr]) as paged,
-                patch.object(ci, "git", side_effect=["", MAIN]) as git,
-                patch.object(ci, "is_ancestor", return_value=True),
-                patch.object(ci, "sync_commit", return_value=generated),
-                patch.object(ci, "dev_contains", return_value=False),
+                self.subTest(prs=prs),
+                patch.object(ci, "paged", return_value=prs),
+                patch.object(ci, "git", side_effect=git),
+                patch.object(ci, "sync_ref_is_owned", return_value=True),
+                patch.object(ci, "sync_commit", return_value=CHILD),
+                patch.object(ci, "dev_contains", return_value=False) as contains,
+                patch.object(ci, "api", side_effect=replies) as api,
                 patch.object(ci, "github") as gh,
             ):
-                if generated != CHILD:
-                    with self.assertRaisesRegex(ValueError, "generated child of main"):
-                        ci.discover_sync(REPO)
-                else:
-                    self.assertEqual(ci.discover_sync(REPO), expect)
-                paged.assert_called_once_with(REPO, "pulls", state="open", head="example:sync/main", base="dev")
-                gh.assert_not_called()
-                self.assertEqual([args[0] for args, _ in git.call_args_list], [] if pr["draft"] else ["fetch", "show"])
+                self.assertEqual(ci.sync_dev(REPO), (MAIN, 7, CHILD))
+                contains.assert_called_once_with(MAIN)
+                self.assertEqual([request.args[3] if len(request.args) > 2 else "GET"
+                                  for request in api.call_args_list], methods)
+                self.assertEqual(gh.call_args_list, [] if prs == [ready] else [
+                    call("pr", "ready", "7", "--repo", REPO),
+                ])
 
-    def test_finish_uses_the_provided_main_snapshot_only_if_it_is_in_main_history(self):
+    def test_sync_preparation_does_nothing_when_dev_contains_main(self):
+        with (
+            patch.object(ci, "git", return_value=MAIN),
+            patch.object(ci, "dev_contains", return_value=True) as contains,
+            patch.object(ci, "update_sync_pr") as update,
+        ):
+            self.assertIsNone(ci.sync_dev(REPO))
+            contains.assert_called_once_with(MAIN)
+            update.assert_not_called()
+
+    def test_finish_requires_the_exact_generated_child_of_a_main_snapshot(self):
         argv = ["ci_validation.py", "finish-sync", "--pr", "7", "--sha", CHILD, "--main-sha", MAIN]
-        for in_main, exit_code in ((True, 0), (False, 1)):
+        for in_main, generated, exit_code in ((True, CHILD, 0), (False, CHILD, 1), (True, OLDER, 1)):
             with (
-                self.subTest(in_main=in_main),
+                self.subTest(in_main=in_main, generated=generated),
                 patch.dict(os.environ, GITHUB_REPOSITORY=REPO),
                 patch.object(sys, "argv", argv),
                 patch.object(ci, "is_ancestor", return_value=in_main) as ancestor,
+                patch.object(ci, "sync_commit", return_value=generated) as commit,
                 patch.object(ci, "wait_for_sync_status", return_value="done") as wait,
             ):
                 self.assertEqual(ci.main(), exit_code)
                 ancestor.assert_called_once_with(MAIN, "HEAD")
                 if in_main:
+                    commit.assert_called_once_with(MAIN, 7)
+                else:
+                    commit.assert_not_called()
+                if exit_code == 0:
                     wait.assert_called_once_with(REPO, 7, MAIN, CHILD)
                 else:
                     wait.assert_not_called()
 
-    def test_green_sync_replaces_an_armed_squash_with_a_merge_commit(self):
-        ready = sync_pr(CHILD)
-        squash = {**ready, "auto_merge": {"merge_method": "squash"}}
-        disabled = {**ready, "auto_merge": None}
-        with (
-            patch.object(ci, "api", side_effect=[squash, disabled, ready]) as api,
-            patch.object(ci, "sync_dispatch_state", return_value=(51, "published")),
-            patch.object(ci, "github") as gh,
-        ):
-            self.assertEqual(ci.wait_for_sync_status(REPO, 7, MAIN, CHILD), "done")
-        self.assertEqual(api.call_args_list, [call(REPO, "pulls/7")] * 3)
-        self.assertEqual(gh.call_args_list, [
-            call("pr", "merge", "7", "--repo", REPO, "--disable-auto"),
-            call("pr", "merge", "7", "--repo", REPO, "--auto", "--merge", "--match-head-commit", CHILD),
-        ])
+    def test_green_sync_disarms_existing_auto_merge_and_pins_the_direct_merge(self):
+        ready = {**sync_pr(CHILD), "auto_merge": None}
+        merged = sync_pr(CHILD, merged=True)
+        for method in ("squash", "merge"):
+            armed = {**ready, "auto_merge": {"merge_method": method}}
+            with (
+                self.subTest(method=method),
+                patch.object(ci, "api", side_effect=[armed, ready, {"merged": True}, merged]) as api,
+                patch.object(ci, "sync_dispatch_state", return_value=(51, "published")),
+                patch.object(ci, "dev_contains", return_value=True) as contains,
+                patch.object(ci, "github") as gh,
+            ):
+                self.assertEqual(ci.wait_for_sync_status(REPO, 7, MAIN, CHILD), "done")
+                contains.assert_called_once_with(MAIN)
+                gh.assert_called_once_with("pr", "merge", "7", "--repo", REPO, "--disable-auto")
+                self.assertEqual(api.call_args_list, [
+                    call(REPO, "pulls/7"), call(REPO, "pulls/7"),
+                    call(REPO, "pulls/7/merge", "--method", "PUT", "-f", f"sha={CHILD}", "-f", "merge_method=merge"),
+                    call(REPO, "pulls/7"),
+                ])
 
     def test_retargeted_sync_pr_is_refused_before_and_after_the_merge_request(self):
         live = {**sync_pr(CHILD), "auto_merge": None}
-        retargeted = sync_pr(CHILD, base="other")
-        for reads, merge_calls in (([retargeted], 0), ([live, retargeted], 1)):
+        retargeted = sync_pr(CHILD, base="other", merged=True)
+        for reads, requests in (
+            ([retargeted], 1),
+            ([live, {"merged": True}, retargeted], 3),
+            ([live, subprocess.CalledProcessError(1, ["gh", "api"]), retargeted], 3),
+        ):
             with (
                 self.subTest(reads=reads),
-                patch.object(ci, "api", side_effect=reads),
+                patch.object(ci, "api", side_effect=reads) as api,
                 patch.object(ci, "sync_dispatch_state", return_value=(51, "published")),
+                patch.object(ci, "dev_contains") as contains,
                 patch.object(ci, "github") as gh,
             ):
-                with self.assertRaisesRegex(ValueError, "base or source changed"):
+                with self.assertRaisesRegex(ValueError, "Expected dev, found other"):
                     ci.wait_for_sync_status(REPO, 7, MAIN, CHILD)
-                self.assertEqual(gh.call_count, merge_calls)
+                self.assertEqual(api.call_count, requests)
+                if requests == 3:
+                    self.assertEqual(api.call_args_list[1].args[1], "pulls/7/merge")
+                contains.assert_not_called()
+                gh.assert_not_called()
 
-    def test_superseded_head_cannot_dispatch_or_arm_auto_merge(self):
+    def test_superseded_head_cannot_dispatch_or_merge(self):
         live = {**sync_pr(CHILD), "auto_merge": None}
         for reads, dispatches in (([sync_pr(OLDER)], 0), ([live, sync_pr(OLDER)], 1)):
             with (
@@ -792,34 +858,34 @@ class SyncTest(unittest.TestCase):
     def test_automatically_replaces_failed_dispatch_once(self):
         live = {**sync_pr(CHILD), "auto_merge": None}
         with (
-            patch.object(ci, "api", side_effect=[live] * 5 + [sync_pr(CHILD)]),
+            patch.object(ci, "api", side_effect=[live] * 5 + [{"merged": True}, sync_pr(CHILD, merged=True)]) as api,
             patch.object(ci, "sync_dispatch_state", side_effect=[(0, "missing"), (50, "failed"),
                                                                 (50, "missing"), (51, "published")]) as state,
+            patch.object(ci, "dev_contains", return_value=True),
             patch.object(ci, "github") as gh,
             patch.object(ci.time, "sleep"),
         ):
             self.assertEqual(ci.wait_for_sync_status(REPO, 7, MAIN, CHILD), "done")
-        self.assertEqual([args[0] for args, _ in gh.call_args_list], ["workflow", "workflow", "pr"])
+        self.assertEqual([args[0] for args, _ in gh.call_args_list], ["workflow", "workflow"])
         self.assertEqual(state.call_args_list[-2:], [call(REPO, 7, CHILD, 50)] * 2)
-        self.assertEqual(gh.call_args.args[-2:], ("--match-head-commit", CHILD))
+        self.assertEqual(api.call_args_list[-2].args[1:4], ("pulls/7/merge", "--method", "PUT"))
 
     def test_scheduled_sync_resumes_after_two_failed_dispatches(self):
         live = {**sync_pr(CHILD), "auto_merge": None}
         with (
-            patch.object(ci, "api", side_effect=[live] * 6 + [sync_pr(CHILD)]),
+            patch.object(ci, "api", side_effect=[live] * 6 + [{"merged": True}, sync_pr(CHILD, merged=True)]) as api,
             patch.object(ci, "sync_dispatch_state", side_effect=[
                 (50, "failed"), (50, "failed"), (51, "failed"),
                 (51, "failed"), (51, "failed"), (52, "published"),
             ]),
+            patch.object(ci, "dev_contains", return_value=True),
             patch.object(ci, "github") as gh,
         ):
             with self.assertRaisesRegex(ValueError, "after two attempts"):
                 ci.wait_for_sync_status(REPO, 7, MAIN, CHILD)
             self.assertEqual(ci.wait_for_sync_status(REPO, 7, MAIN, CHILD), "done")
-        self.assertEqual([args[0] for args, _ in gh.call_args_list], ["workflow", "workflow", "pr"])
-        self.assertEqual(gh.call_args.args, (
-            "pr", "merge", "7", "--repo", REPO, "--auto", "--merge", "--match-head-commit", CHILD,
-        ))
+        self.assertEqual([args[0] for args, _ in gh.call_args_list], ["workflow", "workflow"])
+        self.assertEqual(api.call_args_list[-2].args[1:4], ("pulls/7/merge", "--method", "PUT"))
 
     def test_errors_after_bounded_wait_for_missing_status(self):
         with (

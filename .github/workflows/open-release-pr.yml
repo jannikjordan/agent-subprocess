@@ -33,10 +33,6 @@ jobs:
           set -euo pipefail
           [[ "$BRANCH" == release/?* ]]
           git check-ref-format "refs/heads/$BRANCH"
-          if ! git ls-remote --exit-code --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/heads/$STAGING_BASE" > /dev/null; then
-            echo "Could not verify the required staging branch $STAGING_BASE." >&2
-            exit 1
-          fi
           ref=$(git ls-remote --exit-code --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/heads/$BRANCH")
           head=${ref%%$'\t'*}
           [[ "$head" =~ ^[0-9a-f]{40}$ ]]
@@ -49,6 +45,10 @@ jobs:
             -f state=open -f "head=${GITHUB_REPOSITORY_OWNER}:$BRANCH")
           reused=false
           if [[ $(jq length <<< "$prs") == 0 ]]; then
+            if ! git ls-remote --exit-code --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/heads/$STAGING_BASE" > /dev/null; then
+              echo "Could not verify the required staging branch $STAGING_BASE." >&2
+              exit 1
+            fi
             # Opening and synchronizing against this base trigger no PR checks.
             number=$(gh api --method POST "repos/$GITHUB_REPOSITORY/pulls" \
               -f "base=$STAGING_BASE" -F draft=true -f head="$BRANCH" -f "title=Release ${BRANCH#release/}" \
