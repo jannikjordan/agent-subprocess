@@ -20,7 +20,6 @@ LOG_COMMAND = ("/usr/bin/log",)
 LOGGER_IMAGE = "/usr/bin/logger"
 LOG_QUERY_SECONDS = 2
 LOG_REAP_SECONDS = 0.5
-STREAM_DRAIN_SECONDS = 0.25
 IPC_QUERY_SECONDS = 13
 # Budget reaping separately from interpreter startup and delivering the verdict.
 IPC_PROBE_GRACE_SECONDS = LOG_REAP_SECONDS + 0.5
@@ -51,6 +50,9 @@ class StreamFailure(IntEnum):
     EMIT = 99
     MISSING_FOOTER = 100
     COUNT = 101
+    DENIAL = 102
+    REFRESH = 103
+    FIXTURE_RECORDS = 104
 
 
 IPC_ERRORS = {
@@ -76,6 +78,9 @@ IPC_ERRORS = {
     StreamFailure.EMIT: "The private reader could not emit the readiness or start witness.",
     StreamFailure.MISSING_FOOTER: "The unified log stream closed without its completion record.",
     StreamFailure.COUNT: "The unified log completion count did not match the records read.",
+    StreamFailure.DENIAL: "The unified log stream did not deliver the fixture IPC denial.",
+    StreamFailure.REFRESH: "The unified log stream did not deliver the fixture auth refresh.",
+    StreamFailure.FIXTURE_RECORDS: "The unified log stream did not deliver the fixture IPC denial or auth refresh.",
 }
 KEYCHAIN_IPC = frozenset({"com.apple.SecurityServer", "com.apple.securityd"})
 TRUST_IPC = frozenset({
@@ -523,19 +528,30 @@ def stream_command(marker):
     # through a separate callback, enabled by default without --ignore-dropped.
     predicate = (
         f'(process == "logger" AND (eventMessage IN {{{messages}}} OR eventMessage BEGINSWITH {evidence}))'
-        ' OR (type == "lossEvent")'
+        ' OR (type == "lossEvent") OR (eventType == "droppedEvent")'
         f' OR (process == "logd" AND eventMessage MATCHES[c] {json.dumps(STREAM_LOGD_LOSS)})'
+        ' OR (process == "securityd" AND eventMessage ==[c] "Unified log events were lost")'
     )
     return [*LOG_COMMAND, "stream", "--style", "ndjson", "--info", "--debug", "--predicate", predicate]
 
 
-def stream_ipc_events(marker, deadline, ready):
+def fixture_ipc_messages(marker, pid):
+    """Return the two exact records emitted by the authenticated fixture."""
+    prefix = f"{marker}:evidence "
+    return {
+        StreamFailure.DENIAL: f"{prefix}Sandbox: fixture({pid}) deny(1) mach-lookup com.apple.securityd",
+        StreamFailure.REFRESH: f"{prefix}refresh token requested",
+    }
+
+
+def stream_ipc_events(marker, deadline, ready, expected):
     """Capture privately from subscription proof through a drained SIGINT shutdown."""
     process = None
     events = []
     remaining = MAX_LOG_BYTES
     beacon_at = 0.0
-    drain_until = None
+    observed = set()
+    missing = None
     stage = StreamFailure.BEACON
     finished = banner_seen = False
 
@@ -565,27 +581,19 @@ def stream_ipc_events(marker, deadline, ready):
             if stage == StreamFailure.BEACON and now >= beacon_at:
                 emit("ready")
                 beacon_at = time.monotonic() + 0.2
-            if drain_until is not None and now >= drain_until:
-                if process.poll() is not None:
-                    raise IpcStreamError(StreamFailure.MISSING_FOOTER)
-                process.send_signal(signal.SIGINT)
-                stage = StreamFailure.SHUTDOWN
-                drain_until = None
             wake = min(deadline, beacon_at) if stage == StreamFailure.BEACON else deadline
-            if drain_until is not None:
-                wake = min(wake, drain_until)
             for fd in select.select(list(streams), [], [], max(0, wake - time.monotonic()))[0]:
                 chunk = os.read(fd, 8192)
-                pending = streams[fd]
+                partial = streams[fd]
                 if not chunk:
-                    if pending:
+                    if partial:
                         raise IpcStreamError(StreamFailure.FRAMING)
                     del streams[fd]
                     continue
                 remaining -= len(chunk)
                 if remaining < 0:
                     raise IpcStreamError(StreamFailure.LIMIT)
-                lines = (pending + chunk).split(b"\n")
+                lines = (partial + chunk).split(b"\n")
                 streams[fd] = lines.pop()
                 for line in lines:
                     if line.startswith(STREAM_DROP_NOTICE.encode()):
@@ -648,8 +656,23 @@ def stream_ipc_events(marker, deadline, ready):
                     elif stage == StreamFailure.START and message == f"{marker}:start":
                         stage = StreamFailure.END
                         ready()
-                    elif stage == StreamFailure.END and message == f"{marker}:end" and drain_until is None:
-                        drain_until = time.monotonic() + STREAM_DRAIN_SECONDS
+                    if message.startswith(f"{marker}:evidence "):
+                        record = (event["processID"], message)
+                        observed.add(record)
+                        if missing is not None:
+                            missing.pop(record, None)
+                    if stage == StreamFailure.END and message == f"{marker}:end":
+                        missing = {record: reason for record, reason in expected().items() if record not in observed}
+                    if missing is not None and stage != StreamFailure.SHUTDOWN:
+                        if missing:
+                            stage = next(iter(missing.values())) if len(missing) == 1 else StreamFailure.FIXTURE_RECORDS
+                        else:
+                            stage = StreamFailure.SHUTDOWN
+                            if time.monotonic() >= deadline:
+                                raise IpcStreamError(stage)
+                            if process.poll() is not None:
+                                raise IpcStreamError(StreamFailure.MISSING_FOOTER)
+                            process.send_signal(signal.SIGINT)
         if process.wait(timeout=max(0, deadline - time.monotonic())):
             raise IpcStreamError(StreamFailure.EXIT)
         if not finished:
@@ -677,13 +700,21 @@ def stream_ipc_events(marker, deadline, ready):
 
 def stream_ipc(marker, deadline, logger_fixture):
     """Return only the readiness handshake and reduced fixture verdict."""
-    events = stream_ipc_events(marker, deadline, lambda: print("ready", flush=True))
-    try:
-        frames = list(reply_frames(sys.stdin.buffer, deadline))
-    except (OSError, ValueError, RecursionError):
-        raise IpcStreamError(StreamFailure.PID) from None
-    if len(frames) != 1 or set(frames[0]) != {"pid"} or type(pid := frames[0]["pid"]) is not int or pid <= 0:
-        raise IpcStreamError(StreamFailure.PID)
+    pid = None
+
+    def expected():
+        nonlocal pid
+        try:
+            frames = list(reply_frames(sys.stdin.buffer, deadline))
+        except (OSError, ValueError, RecursionError):
+            raise IpcStreamError(StreamFailure.PID) from None
+        if len(frames) != 1 or set(frames[0]) != {"pid"} or type(pid := frames[0]["pid"]) is not int or pid <= 0:
+            raise IpcStreamError(StreamFailure.PID)
+        if not logger_fixture:
+            return {}
+        return {(pid, message): reason for reason, message in fixture_ipc_messages(marker, pid).items()}
+
+    events = stream_ipc_events(marker, deadline, lambda: print("ready", flush=True), expected)
     return stream_ipc_verdict(events, marker, pid, logger_fixture)
 
 
@@ -714,7 +745,14 @@ def stream_ipc_verdict(events, marker, pid, logger_fixture):
             for index, event in enumerate(logger_events) if index not in (start, end)
         ):
             raise IpcStreamError(StreamFailure.COVERAGE)
+        if logger_fixture:
+            messages = {event["eventMessage"] for event in logger_events[start + 1:end] if event["processID"] == pid}
+            for reason, expected in fixture_ipc_messages(marker, pid).items():
+                if expected.removeprefix(prefix) not in messages:
+                    raise IpcStreamError(reason)
         return ipc_from_events(logger_events, marker, pid, logger_fixture, logger_fixture=True)
+    except IpcStreamError:
+        raise
     except ValueError:
         raise IpcStreamError(StreamFailure.COVERAGE) from None
 

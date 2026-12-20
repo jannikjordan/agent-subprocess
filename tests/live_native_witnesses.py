@@ -5,6 +5,7 @@ import subprocess
 import unittest
 
 import live_native as native
+from live_probe import fixture_ipc_messages
 
 
 # Dedicated host check budget, including subscription and reaping.
@@ -24,8 +25,8 @@ class NativeIpcWitnessTest(unittest.TestCase):
             ) as logger:
                 pid = logger.pid
                 logger.communicate(
-                    f"{window.marker}:evidence Sandbox: fixture({pid}) deny(1) mach-lookup com.apple.securityd\n"
-                    f"{window.marker}:evidence refresh token requested\n".encode(), timeout=3,
+                    "".join(f"{message}\n" for message in fixture_ipc_messages(window.marker, pid).values()).encode(),
+                    timeout=3,
                 )
                 self.assertEqual(logger.returncode, 0)
             self.assertEqual(

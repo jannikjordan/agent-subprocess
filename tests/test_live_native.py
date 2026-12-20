@@ -1176,12 +1176,13 @@ class NativeIpcFixtureTest(unittest.TestCase):
         self.assertIn('process == "logger"', predicate)
         self.assertIn('"fixture:evidence "', predicate)
         self.assertIn('type == "lossEvent"', predicate)
+        self.assertIn('eventType == "droppedEvent"', predicate)
         self.assertIn('process == "logd" AND eventMessage MATCHES[c]', predicate)
 
     @unittest.skipIf(os.name == "nt", "The log stream requires POSIX descriptors and signals")
     def test_stream_waits_for_readiness_and_drains_after_end(self):
         source = """
-import json, os, signal, sys
+import json, os, signal, sys, time
 
 case, fd = sys.argv[1:3]
 count = 0
@@ -1190,11 +1191,12 @@ def emit(message, pid=456, image="/usr/bin/logger", timestamp=None):
     global count
     if message.startswith("Sandbox: ") or message == "refresh token requested":
         message = "fixture:evidence " + message
-    print(json.dumps(dict(timezoneName="", messageType="Default", eventType="logEvent",
-                          senderImagePath="/usr/bin/logger", processImagePath=image,
-                          eventMessage=message, processID=pid, machTimestamp=timestamp or (count + 1) * 10),
-                     separators=(",", ":")), flush=True)
     count += 1
+    line = json.dumps(dict(timezoneName="", messageType="Default", eventType="logEvent",
+                           senderImagePath="/usr/bin/logger", processImagePath=image,
+                           eventMessage=message, processID=pid, machTimestamp=timestamp or count * 10),
+                      separators=(",", ":"))
+    os.write(1, (line + "\\n").encode())
 
 def stop(*_):
     if case == "stdout drop":
@@ -1209,6 +1211,8 @@ def stop(*_):
         print(json.dumps({"eventType": "droppedEvent"}), flush=True)
     if case == "textual loss":
         emit("Lost 42 unreliable messages", pid=42, image="/usr/libexec/logd")
+    if case == "securityd loss":
+        emit("Unified log events were lost", pid=42, image="/usr/libexec/securityd")
     if case == "late evidence":
         emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.ocspd", timestamp=160)
         emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.SecurityServer", timestamp=210)
@@ -1237,24 +1241,29 @@ with os.fdopen(int(fd)) as actions:
         elif action == "start":
             emit("fixture:start", timestamp=100)
         elif action == "action":
-            emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd",
-                 pid=456.0 if case == "float PID" else 456, timestamp=110)
+            if case not in {"missing denial", "missing both"}:
+                emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd",
+                     pid=456.0 if case == "float PID" else 456, timestamp=110)
             emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.trustd", pid=789, timestamp=120)
             emit("refresh token requested", pid=789, timestamp=130)
-            if case in {"success", "late evidence"}:
+            if case not in {"late evidence", "wrong PID", "missing both"}:
                 emit("refresh token requested", timestamp=140)
             if case not in {"no end", "early EOF"}:
                 emit("fixture:end", pid=999, timestamp=200)
             if case == "late evidence":
+                time.sleep(0.35)
                 emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.trustd", timestamp=150)
+                emit("refresh token requested", timestamp=140)
             if case == "early EOF":
                 sys.exit(0)
 """
         cases = {
-            "success": None, "late evidence": None, "wrong PID": probe.StreamFailure.COVERAGE,
+            "success": None, "late evidence": None, "wrong PID": probe.StreamFailure.REFRESH,
+            "missing denial": probe.StreamFailure.DENIAL, "missing both": probe.StreamFailure.FIXTURE_RECORDS,
             "stdout drop": probe.StreamFailure.LOSS, "stderr drop": probe.StreamFailure.LOSS,
             "structured loss": probe.StreamFailure.LOSS, "unknown stderr": probe.StreamFailure.DIAGNOSTIC,
             "unattributed drop": probe.StreamFailure.LOSS,
+            "securityd loss": probe.StreamFailure.LOSS,
             "textual loss": probe.StreamFailure.LOSS, "float PID": probe.StreamFailure.RECORD,
             "bool footer": probe.StreamFailure.FOOTER,
             "unknown event": probe.StreamFailure.RECORD, "truncated": probe.StreamFailure.FRAMING,
@@ -1289,6 +1298,7 @@ with os.fdopen(int(fd)) as actions:
                     writer.flush()
 
                 processes = []
+                expected = {(456, message): reason for reason, message in probe.fixture_ipc_messages("fixture", 456).items()}
                 source_command = (sys.executable, "-c", source, case, str(read))
                 deadline = time.monotonic() + 4
                 with (
@@ -1300,17 +1310,47 @@ with os.fdopen(int(fd)) as actions:
                 ):
                     if failure is not None:
                         with self.assertRaises(probe.IpcStreamError) as error:
-                            events = probe.stream_ipc_events("fixture", deadline, ready)
+                            events = probe.stream_ipc_events("fixture", deadline, ready, lambda: expected)
                             probe.stream_ipc_verdict(events, "fixture", 456, True)
                         self.assertEqual(error.exception.code, failure)
                     else:
-                        events = probe.stream_ipc_events("fixture", deadline, ready)
+                        events = probe.stream_ipc_events("fixture", deadline, ready, lambda: expected)
                         verdict = probe.stream_ipc_verdict(events, "fixture", 456, True)
                         services = ["com.apple.securityd"]
                         if case == "late evidence":
                             services = ["com.apple.ocspd", "com.apple.securityd", "com.apple.trustd"]
                         self.assertEqual(verdict, (services, True))
                 self.assertIsNotNone(processes[0].poll())
+
+    @unittest.skipIf(os.name == "nt", "The private stream reader requires POSIX descriptors")
+    def test_stream_end_at_deadline_reports_shutdown_instead_of_missing_end(self):
+        process = Mock()
+        process.poll.return_value = None
+        process.stdout.fileno.return_value = 15
+        process.stderr.fileno.return_value = 16
+        now = 0.0
+        data = b"".join(
+            json.dumps({"eventType": "logEvent", "processImagePath": "/usr/bin/logger",
+                        "eventMessage": f"fixture:{edge}", "processID": 42, "machTimestamp": tick}).encode() + b"\n"
+            for tick, edge in enumerate(("ready", "start", "end"), 1)
+        )
+
+        def expected():
+            nonlocal now
+            now = 1.0
+            return {}
+
+        with (
+            patch.object(probe.subprocess, "Popen", return_value=process),
+            patch.object(probe, "emit_ipc_marker"),
+            patch.object(probe.select, "select", return_value=([15], [], [])),
+            patch.object(probe.os, "read", return_value=data),
+            patch.object(probe.time, "monotonic", side_effect=lambda: now),
+            self.assertRaises(probe.IpcStreamError) as failure,
+        ):
+            probe.stream_ipc_events("fixture", 1.0, Mock(), expected)
+        self.assertEqual(failure.exception.code, probe.StreamFailure.SHUTDOWN)
+        process.send_signal.assert_not_called()
 
     @unittest.skipIf(os.name == "nt", "The private stream reader requires POSIX descriptors")
     def test_stream_supervisor_refuses_a_gap_without_revealing_diagnostics(self):
@@ -1444,6 +1484,8 @@ function run(args) {
             ("structured loss", [*records[:-1], {"process": "securityd", "type": "lossEvent",
                                                  "eventType": "lossEvent"}, records[-1]], None),
             ("unattributed loss", [*records, {"type": "lossEvent", "eventType": "lossEvent"}], None),
+            ("unattributed drop", [*records, {"eventType": "droppedEvent"}], None),
+            ("securityd loss", [*records, {"process": "securityd", "eventMessage": "Unified log events were lost"}], None),
             ("stream loss text", [*records, {"type": "logEvent", "process": "logd",
                                              "eventMessage": "Lost 42 unreliable messages"}], None),
         )
@@ -1454,7 +1496,11 @@ function run(args) {
                      json.dumps([{"type": "logEvent", **event} for event in events]),
                      probe.stream_command("fixture")[-1]], timeout=5,
                 ))
-                if services is not None:
+                if label == "helper denial only":
+                    with self.assertRaises(probe.IpcStreamError) as failure:
+                        probe.stream_ipc_verdict(filtered, "fixture", 456, True)
+                    self.assertEqual(failure.exception.code, probe.StreamFailure.DENIAL)
+                elif services is not None:
                     self.assertEqual(probe.stream_ipc_verdict(filtered, "fixture", 456, True), (services, True))
                 elif label == "stream loss text":
                     self.assertIn(events[-1], filtered)
@@ -1487,6 +1533,8 @@ function run(args) {
         {type: 'logEvent', process: 'logger', eventMessage: 'fixture:evidence refresh token requested'},
         {type: 'logEvent', process: 'logger', eventMessage: 'fixture:end'},
         {type: 'lossEvent', eventType: 'lossEvent'},
+        {eventType: 'droppedEvent'},
+        {type: 'logEvent', process: 'securityd', eventMessage: 'Unified log events were lost'},
         {type: 'logEvent', process: 'logd', eventMessage: 'Lost 42 unreliable messages'},
     ];
     function select(input, expression) {
@@ -1523,7 +1571,7 @@ function run(args) {
             patch.object(probe.signal, "pthread_sigmask", side_effect=[set(), cancelled]),
             self.assertRaises(probe.IpcStreamError) as failure,
         ):
-            probe.stream_ipc_events("fixture", time.monotonic() + 4, Mock())
+            probe.stream_ipc_events("fixture", time.monotonic() + 4, Mock(), Mock())
         self.assertIs(failure.exception, cancelled)
         process.kill.assert_called_once()
         process.wait.assert_called_once_with(timeout=probe.LOG_REAP_SECONDS)
