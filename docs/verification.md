@@ -573,6 +573,9 @@ sign-out passed on macOS. Codex logout failed on the tested Linux profile
 without a Secret Service keyring. The library returned a fixed explanation
 for the provider's recognized failure reason.
 
+Live checks from a Linux GUI host covered successful Codex device sign-in
+and a sign-in attempt that reached its deadline.
+
 Windows device sign-in and sign-out, successful Linux sign-out with a
 working Secret Service keyring, cancellation during a live device sign-in,
 and the effect of logout on other signed-in sessions remain unverified.

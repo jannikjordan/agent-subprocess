@@ -342,7 +342,8 @@ It validates account RPC responses at runtime. `account/read` sets
 the user completes it in ChatGPT on any device. If Codex reports device code
 authorization is disabled, the library returns `auth_device_disabled`.
 See the [Python GUI flow](integration.md#codex-device-sign-in-from-a-gui).
-Device sign-in passed live on Linux and macOS. Sign-out passed on macOS.
+Device sign-in passed live on Linux and macOS. The Linux GUI checks covered
+success and timeout. Sign-out passed on macOS.
 Codex logout failed on the tested Linux profile without a Secret Service
 keyring. The library returned a fixed explanation for the provider's
 recognized failure reason.
@@ -383,7 +384,7 @@ at the OS handles. It does not collect URLs or codes.
 On macOS, the core checks for graphics access in the caller's own login
 session. A caller in an Aqua session can use the GUI route. A headless
 caller, such as a plain SSH session or a system LaunchDaemon, gets
-`desktop_unavailable` in inventory and `auth_terminal_required` at launch.
+`desktop_unavailable` in inventory and `auth_terminal_required` before launch.
 A positive inventory check leaves browser and callback checks deferred.
 GUI sign-in requires safe cleanup, exit zero and a fresh eligible account
 from the same credential store. If the CLI needs a pasted code, finish

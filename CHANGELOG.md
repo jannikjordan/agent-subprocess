@@ -2,9 +2,26 @@
 
 ## Unreleased
 
+## 0.11.0
+
+Released 2026-12-20.
+
 ### Added
 
-- Claude GUI sign-in supports macOS callers in an Aqua session. Headless callers receive terminal sign-in guidance. [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
+- Claude GUI sign-in now works in macOS Aqua sessions. Without desktop access, inventory reports `desktop_unavailable` and sign-in returns `auth_terminal_required` before launch. Live macOS checks covered success, cancellation and SSH refusal. (#247) [Claude GUI sign-in](docs/verification.md#claude-gui-sign-in)
+
+### Changes for consuming projects
+
+- Apps running in a macOS desktop session can offer Claude GUI sign-in. Check `ProviderInfo.feature_status(operation="auth")` for `gui_sign_in` before offering it. On macOS, `install_cli()` still reports the `manual_install` remedy. [Provider setup](docs/integration.md#sign-in-to-the-provider-cli)
+
+### Verification
+
+- Codex device sign-in from a GUI host passed live checks for success and timeout on Linux. [Authentication verification](docs/verification.md#host-authentication-qualification)
+
+### Maintenance
+
+- The release PR opener dispatches release checks before recovering a missing review request. Redundant reviewer requests no longer fail the opener, and obsolete bootstrap steps are gone. (#246)
+- Fixed two recurring CI flakes by removing a race in the Windows cancellation harness and capturing macOS IPC witnesses with `log stream`. (#248)
 
 ## 0.10.0
 
