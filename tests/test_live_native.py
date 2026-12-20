@@ -1245,13 +1245,17 @@ function run(args) {
     @unittest.skipUnless(sys.platform == "darwin", "The predicate uses macOS Foundation")
     def test_logger_fixture_scopes_the_query_and_retains_loss_from_other_processes(self):
         records = [
-            {"process": "logger", "eventMessage": "fixture:start"},
-            {"process": "logger", "processID": 456,
-             "eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"},
-            {"process": "logger", "processID": 456, "eventMessage": "refresh token requested"},
-            {"process": "other", "eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.trustd"},
-            {"process": "logger", "eventMessage": "fixture:end"},
+            {"eventMessage": "fixture:start"},
+            {"processID": 456, "eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"},
+            {"processID": 456, "eventMessage": "refresh token requested"},
+            {"eventMessage": "fixture:end"},
         ]
+        records = [dict(record, process="logger", processImagePath="/usr/bin/logger") for record in records]
+        records.insert(-1,
+            {"process": "other", "eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.trustd"},
+        )
+        helper_denial = {"process": "securityd", "processImagePath": "/usr/libexec/securityd",
+                         "processID": 789, "eventMessage": "Sandbox: securityd(789) deny(1) mach-lookup com.apple.securityd"}
         # Apply the predicate from the actual argv before producing synthetic ndjson.
         source = r"""
 ObjC.import('Foundation');
@@ -1265,15 +1269,20 @@ function run(args) {
     return [...records, {finished: 1}].map(record => JSON.stringify(record)).join('\n');
 }
 """
-        for loss in (None, {"process": "logd", "eventMessage": "Unified log events were lost"},
-                     {"process": "securityd", "eventType": "lossEvent"}):
-            with self.subTest(loss=loss):
-                events = records if loss is None else [*records[:-1], loss, records[-1]]
+        cases = (
+            ("logger denial", records, ["com.apple.securityd"]),
+            ("helper denial only", [records[0], helper_denial, *records[2:]], []),
+            ("textual loss", [*records[:-1], {"process": "logd", "eventMessage": "Unified log events were lost"},
+                              records[-1]], None),
+            ("structured loss", [*records[:-1], {"process": "securityd", "eventType": "lossEvent"}, records[-1]], None),
+        )
+        for label, events, services in cases:
+            with self.subTest(label=label):
                 command = ("/usr/bin/osascript", "-l", "JavaScript", "-e", source, "--", json.dumps(events))
                 with patch.object(probe, "LOG_COMMAND", command):
-                    if loss is None:
+                    if services is not None:
                         self.assertEqual(probe.ipc("start", "end", "fixture", 456, True, logger_fixture=True),
-                                         (["com.apple.securityd"], True))
+                                         (services, True))
                     else:
                         with self.assertRaisesRegex(ValueError, "Incomplete native diagnostic window"):
                             probe.ipc("start", "end", "fixture", 456, True, logger_fixture=True)

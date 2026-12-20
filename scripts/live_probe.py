@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 MAX_REPLY_BYTES = 64 * 1024
 MAX_LOG_BYTES = 2 * 1024 * 1024
 LOG_COMMAND = ("/usr/bin/log",)
+LOGGER_IMAGE = "/usr/bin/logger"
 LOG_QUERY_SECONDS = 2
 LOG_REAP_SECONDS = 0.5
 IPC_QUERY_SECONDS = 13
@@ -227,7 +228,7 @@ def log_loss(event, message):
     return event.get("eventType") in {"lossEvent", "droppedEvent"} or re.search(LOG_LOSS, message, re.I) is not None
 
 
-def ipc_bounds(events, marker):
+def ipc_bounds(events, marker, *, witness_image=None):
     """Find the exact witnesses and refuse loss anywhere in the query."""
     start, end = -1, None
     for index, event in enumerate(events):
@@ -239,6 +240,8 @@ def ipc_bounds(events, marker):
             raise ValueError("Invalid native diagnostics")
         if log_loss(event, message):
             raise ValueError("Incomplete native diagnostic window")
+        if witness_image is not None and event.get("processImagePath") != witness_image:
+            continue
         if message == f"{marker}:start":
             if start != -1 or end is not None:
                 raise ValueError("Invalid native diagnostic witnesses")
@@ -284,15 +287,17 @@ class IpcEvidence:
             self.before_end.update(adverse)
 
 
-def ipc_from_events(events, marker, pid, authenticated, *, provider_trace=False, seen=None):
+def ipc_from_events(events, marker, pid, authenticated, *, provider_trace=False, logger_fixture=False, seen=None):
     """Reduce the bounded snapshot and retain adverse records across retries."""
-    start, end = ipc_bounds(events, marker)
+    start, end = ipc_bounds(events, marker, witness_image=LOGGER_IMAGE if logger_fixture else None)
     services = set()
     adverse = Counter()
     issue = covered = False
     require_provider = authenticated and not provider_trace
     denied = re.compile(r"\(" + str(pid) + r"\) deny\(\d+\) mach-lookup ([\w.-]+)(?=[\s\x22]|$)")
     for event in events[start + 1:end]:
+        if logger_fixture and (event.get("processImagePath") != LOGGER_IMAGE or event.get("processID") != pid):
+            continue
         message = event.get("eventMessage", "")
         denials = []
         if message.startswith("Sandbox: "):
@@ -420,7 +425,8 @@ def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, logger_
     while True:
         events = log_events(start, end, "--predicate", predicate, deadline=deadline, query_timeout=None)
         try:
-            verdict = ipc_from_events(events, marker, pid, authenticated, provider_trace=provider_trace, seen=seen)
+            verdict = ipc_from_events(events, marker, pid, authenticated, provider_trace=provider_trace,
+                                      logger_fixture=logger_fixture, seen=seen)
         except IpcEvidencePending:
             time.sleep(min(0.1, max(0, deadline - time.monotonic())))
             if time.monotonic() >= deadline:
