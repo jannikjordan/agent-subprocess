@@ -969,9 +969,22 @@ opened and the isolated account passed the status check. Cancellation in
 a separate attempt stopped the login process group and closed its callback
 listener.
 
-Pending macOS SDK evidence (A7): live sign-in and cancellation through
-`start_sign_in("claude", method="gui")` on the final branch head, followed
-by a Haiku turn.
+The public Python SDK passed live checks on revision `4643135` with
+macOS 26.6.1 arm64 and Claude CLI 2.1.352. The desktop checks used an
+administrator's Aqua session and an isolated `CLAUDE_CONFIG_DIR`.
+
+- In Aqua, `gui_sign_in` was available with browser and callback checks
+  deferred. In plain SSH, inventory reported `desktop_unavailable`.
+  Starting GUI sign-in from SSH emitted a failed `AuthFinished` with
+  `auth_terminal_required` after 1.0 seconds, without launching a login
+  process.
+- GUI sign-in emitted `AuthStarted`, `AuthGuiStarted` and `AuthFinished`
+  and returned `succeeded` with `signed_in_eligible`. The isolated
+  configuration used a separate Keychain service and no login process
+  survived.
+- Cancelling immediately after `AuthGuiStarted` returned `cancelled`
+  with `signed_out`. The login process group went from one process to zero.
+- A Haiku turn through the SDK succeeded using the default store.
 
 The fake CLI cases use synthetic status and do not open a browser.
 [Host auth tests](../sdks/python/tests/test_host_auth.py)
