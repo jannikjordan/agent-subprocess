@@ -1170,13 +1170,13 @@ assert sys.stdin.read() == ""
 
 class NativeIpcFixtureTest(unittest.TestCase):
     def test_stream_command_preserves_drop_reporting(self):
-        executable, mode, *flags, predicate = probe.stream_command()
+        executable, mode, *flags, predicate = probe.stream_command("fixture")
         self.assertEqual((executable, mode), ("/usr/bin/log", "stream"))
         self.assertEqual(flags, ["--style", "ndjson", "--info", "--debug", "--predicate"])
         self.assertIn('process == "logger"', predicate)
-        self.assertIn(probe.ipc_loss_predicate(), predicate)
+        self.assertIn('"fixture:evidence "', predicate)
         self.assertIn('type == "lossEvent"', predicate)
-        self.assertIn("messages dropped during live streaming", predicate)
+        self.assertIn('process == "logd" AND eventMessage MATCHES[c]', predicate)
 
     @unittest.skipIf(os.name == "nt", "The log stream requires POSIX descriptors and signals")
     def test_stream_waits_for_readiness_and_drains_after_end(self):
@@ -1186,11 +1186,14 @@ import json, os, signal, sys
 case, fd = sys.argv[1:3]
 count = 0
 
-def emit(message, pid=456, image="/usr/bin/logger", **fields):
+def emit(message, pid=456, image="/usr/bin/logger", timestamp=None):
     global count
+    if message.startswith("Sandbox: ") or message == "refresh token requested":
+        message = "fixture:evidence " + message
     print(json.dumps(dict(timezoneName="", messageType="Default", eventType="logEvent",
                           senderImagePath="/usr/bin/logger", processImagePath=image,
-                          eventMessage=message, processID=pid, **fields), separators=(",", ":")), flush=True)
+                          eventMessage=message, processID=pid, machTimestamp=timestamp or (count + 1) * 10),
+                     separators=(",", ":")), flush=True)
     count += 1
 
 def stop(*_):
@@ -1202,6 +1205,13 @@ def stop(*_):
         print("private diagnostics", file=sys.stderr, flush=True)
     if case == "structured loss":
         print(json.dumps({"eventType": "lossEvent", "lossCount": 1}), flush=True)
+    if case == "unattributed drop":
+        print(json.dumps({"eventType": "droppedEvent"}), flush=True)
+    if case == "textual loss":
+        emit("Lost 42 unreliable messages", pid=42, image="/usr/libexec/logd")
+    if case == "late evidence":
+        emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.ocspd", timestamp=160)
+        emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.SecurityServer", timestamp=210)
     if case == "unknown event":
         print(json.dumps({"eventType": "unknownEvent"}), flush=True)
     if case == "truncated":
@@ -1211,7 +1221,7 @@ def stop(*_):
         return
     print("", flush=True)
     if case != "no footer":
-        footer = {"count": count + (case == "wrong count"), "finished": 1}
+        footer = {"count": count + (case == "wrong count"), "finished": True if case == "bool footer" else 1}
         print(json.dumps(footer, separators=(",", ":")), flush=True)
     sys.exit(7 if case == "bad exit" else 0)
 
@@ -1225,22 +1235,28 @@ with os.fdopen(int(fd)) as actions:
         elif action == "ready" and case != "no ready":
             emit("fixture:ready")
         elif action == "start":
-            emit("fixture:start")
+            emit("fixture:start", timestamp=100)
         elif action == "action":
-            emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd")
-            emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.trustd", pid=789)
-            emit("refresh token requested", pid=789)
-            if case == "success":
-                emit("refresh token requested")
+            emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd",
+                 pid=456.0 if case == "float PID" else 456, timestamp=110)
+            emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.trustd", pid=789, timestamp=120)
+            emit("refresh token requested", pid=789, timestamp=130)
+            if case in {"success", "late evidence"}:
+                emit("refresh token requested", timestamp=140)
             if case not in {"no end", "early EOF"}:
-                emit("fixture:end")
+                emit("fixture:end", pid=999, timestamp=200)
+            if case == "late evidence":
+                emit("Sandbox: fixture(456) deny(1) mach-lookup com.apple.trustd", timestamp=150)
             if case == "early EOF":
                 sys.exit(0)
 """
         cases = {
-            "success": None, "wrong PID": probe.IpcEvidencePending,
+            "success": None, "late evidence": None, "wrong PID": probe.StreamFailure.COVERAGE,
             "stdout drop": probe.StreamFailure.LOSS, "stderr drop": probe.StreamFailure.LOSS,
             "structured loss": probe.StreamFailure.LOSS, "unknown stderr": probe.StreamFailure.DIAGNOSTIC,
+            "unattributed drop": probe.StreamFailure.LOSS,
+            "textual loss": probe.StreamFailure.LOSS, "float PID": probe.StreamFailure.RECORD,
+            "bool footer": probe.StreamFailure.FOOTER,
             "unknown event": probe.StreamFailure.RECORD, "truncated": probe.StreamFailure.FRAMING,
             "bad exit": probe.StreamFailure.EXIT, "early EOF": probe.StreamFailure.END,
             "no footer": probe.StreamFailure.MISSING_FOOTER, "wrong count": probe.StreamFailure.COUNT,
@@ -1266,12 +1282,15 @@ with os.fdopen(int(fd)) as actions:
                     writer.flush()
 
                 def ready():
-                    self.assertEqual(calls, ["ready", "ready", "start"])
+                    self.assertEqual(calls[:-1], ["ready"] * (len(calls) - 1))
+                    self.assertGreaterEqual(len(calls), 3)
+                    self.assertEqual(calls[-1], "start")
                     writer.write("action\n")
                     writer.flush()
 
                 processes = []
                 source_command = (sys.executable, "-c", source, case, str(read))
+                deadline = time.monotonic() + 4
                 with (
                     closing(os.fdopen(read, "rb")),
                     os.fdopen(write, "w") as writer,
@@ -1279,15 +1298,18 @@ with os.fdopen(int(fd)) as actions:
                     patch.object(probe, "emit_ipc_marker", side_effect=marker),
                     patch.object(probe.subprocess, "Popen", side_effect=start_process),
                 ):
-                    if isinstance(failure, probe.StreamFailure):
+                    if failure is not None:
                         with self.assertRaises(probe.IpcStreamError) as error:
-                            probe.stream_ipc_events("fixture", time.monotonic() + 1, ready)
+                            events = probe.stream_ipc_events("fixture", deadline, ready)
+                            probe.stream_ipc_verdict(events, "fixture", 456, True)
                         self.assertEqual(error.exception.code, failure)
                     else:
-                        with nullcontext() if failure is None else self.assertRaises(failure):
-                            events = probe.stream_ipc_events("fixture", time.monotonic() + 1, ready)
-                            verdict = probe.ipc_from_events(events, "fixture", 456, True, logger_fixture=True)
-                            self.assertEqual(verdict, (["com.apple.securityd"], True))
+                        events = probe.stream_ipc_events("fixture", deadline, ready)
+                        verdict = probe.stream_ipc_verdict(events, "fixture", 456, True)
+                        services = ["com.apple.securityd"]
+                        if case == "late evidence":
+                            services = ["com.apple.ocspd", "com.apple.securityd", "com.apple.trustd"]
+                        self.assertEqual(verdict, (services, True))
                 self.assertIsNotNone(processes[0].poll())
 
     @unittest.skipIf(os.name == "nt", "The private stream reader requires POSIX descriptors")
@@ -1394,14 +1416,15 @@ function run(args) {
     @unittest.skipUnless(sys.platform == "darwin", "The predicate uses macOS Foundation")
     def test_logger_fixture_scopes_the_query_and_retains_loss_from_other_processes(self):
         records = [
-            {"eventMessage": "fixture:start"},
-            {"processID": 456, "eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"},
-            {"processID": 456, "eventMessage": "refresh token requested"},
-            {"eventMessage": "fixture:end"},
+            {"eventMessage": "fixture:start", "processID": 123, "machTimestamp": 10},
+            {"processID": 456, "machTimestamp": 20,
+             "eventMessage": "fixture:evidence Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"},
+            {"processID": 456, "machTimestamp": 30, "eventMessage": "fixture:evidence refresh token requested"},
+            {"eventMessage": "fixture:end", "processID": 123, "machTimestamp": 40},
         ]
         records = [dict(record, process="logger", processImagePath="/usr/bin/logger") for record in records]
         records.insert(-1,
-            {"process": "other", "eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.trustd"},
+            {"process": "other", "eventMessage": "fixture:evidence Sandbox: fixture(456) deny(1) mach-lookup com.apple.trustd"},
         )
         helper_denial = {"process": "securityd", "processImagePath": "/usr/libexec/securityd",
                          "processID": 789, "eventMessage": "Sandbox: securityd(789) deny(1) mach-lookup com.apple.securityd"}
@@ -1418,21 +1441,125 @@ function run(args) {
             ("helper denial only", [records[0], helper_denial, *records[2:]], []),
             ("textual loss", [*records[:-1], {"process": "logd", "eventMessage": "Unified log events were lost"},
                               records[-1]], None),
-            ("structured loss", [*records[:-1], {"process": "securityd", "eventType": "lossEvent"}, records[-1]], None),
+            ("structured loss", [*records[:-1], {"process": "securityd", "type": "lossEvent",
+                                                 "eventType": "lossEvent"}, records[-1]], None),
             ("unattributed loss", [*records, {"type": "lossEvent", "eventType": "lossEvent"}], None),
+            ("stream loss text", [*records, {"type": "logEvent", "process": "logd",
+                                             "eventMessage": "Lost 42 unreliable messages"}], None),
         )
         for label, events, services in cases:
             with self.subTest(label=label):
                 filtered = json.loads(subprocess.check_output(
                     ["/usr/bin/osascript", "-l", "JavaScript", "-e", source, "--",
-                     json.dumps(events), probe.stream_command()[-1]], timeout=5,
+                     json.dumps([{"type": "logEvent", **event} for event in events]),
+                     probe.stream_command("fixture")[-1]], timeout=5,
                 ))
                 if services is not None:
-                    self.assertEqual(probe.ipc_from_events(filtered, "fixture", 456, True, logger_fixture=True),
-                                     (services, True))
+                    self.assertEqual(probe.stream_ipc_verdict(filtered, "fixture", 456, True), (services, True))
+                elif label == "stream loss text":
+                    self.assertIn(events[-1], filtered)
                 else:
                     with self.assertRaisesRegex(ValueError, "Incomplete native diagnostic window"):
                         probe.ipc_from_events(filtered, "fixture", 456, True, logger_fixture=True)
+
+    @unittest.skipUnless(sys.platform == "darwin", "The predicate uses macOS Foundation")
+    def test_stream_filter_keeps_unrelated_desktop_traffic_under_byte_limit(self):
+        source = """
+ObjC.import('Foundation');
+function run(args) {
+    const noise = [
+        {type: 'metricEvent', process: 'WindowServer', eventMessage: 'Display metrics'},
+        {type: 'logEvent', process: 'securityd', eventMessage: 'Keychain query cache hit'},
+        {type: 'logEvent', process: 'logger', eventMessage: 'Application health check'},
+        {type: 'logEvent', process: 'logd', eventMessage: 'Client lost connection while sending messages'},
+    ];
+    const records = [];
+    for (let i = 0; i < 3600; i++) {
+        for (const record of noise) {
+            records.push(Object.assign({threadID: i, machTimestamp: i, processID: 42,
+                processImagePath: '/usr/libexec/' + record.process, senderImagePath: '/usr/lib/libSystem.B.dylib',
+                subsystem: 'com.apple.example', category: 'default', messageType: 'Debug',
+                timestamp: '2026-12-20 21:00:00.123456+0100'}, record));
+        }
+    }
+    const fixture = [
+        {type: 'logEvent', process: 'logger', eventMessage: 'fixture:start'},
+        {type: 'logEvent', process: 'logger', eventMessage: 'fixture:evidence refresh token requested'},
+        {type: 'logEvent', process: 'logger', eventMessage: 'fixture:end'},
+        {type: 'lossEvent', eventType: 'lossEvent'},
+        {type: 'logEvent', process: 'logd', eventMessage: 'Lost 42 unreliable messages'},
+    ];
+    function select(input, expression) {
+        const predicate = $.NSPredicate.predicateWithFormat(expression);
+        return ObjC.deepUnwrap($(input).filteredArrayUsingPredicate(predicate));
+    }
+    const sizes = args.slice(1).map(expression => select(records, expression)
+        .reduce((bytes, record) => bytes + JSON.stringify(record).length + 1, 0));
+    return JSON.stringify({sizes, selected: select(records.concat(fixture), args[0]), fixture});
+}
+"""
+        previous_branches = [
+            'NOT (type IN {"activityCreateEvent", "activityTransitionEvent", "logEvent", "signpostEvent", '
+            '"stateEvent", "timesyncEvent", "traceEvent", "userActionEvent"})',
+            probe.ipc_loss_predicate(),
+            'process == "logger"',
+            'eventMessage CONTAINS[c] "lost" AND eventMessage CONTAINS[c] " messages"',
+        ]
+        result = json.loads(subprocess.check_output(
+            ["/usr/bin/osascript", "-l", "JavaScript", "-e", source, "--",
+             probe.stream_command("fixture")[-1], *previous_branches], timeout=15,
+        ))
+        self.assertTrue(all(size > 0 for size in result["sizes"]))
+        self.assertGreater(sum(result["sizes"]), probe.MAX_LOG_BYTES)
+        self.assertEqual(result["selected"], result["fixture"])
+
+    @unittest.skipIf(os.name == "nt", "The private stream reader requires POSIX signals")
+    def test_stream_cancellation_during_spawn_reaps_the_child(self):
+        process = Mock()
+        process.poll.return_value = None
+        cancelled = probe.IpcStreamError(probe.StreamFailure.CANCELLED)
+        with (
+            patch.object(probe.subprocess, "Popen", return_value=process),
+            patch.object(probe.signal, "pthread_sigmask", side_effect=[set(), cancelled]),
+            self.assertRaises(probe.IpcStreamError) as failure,
+        ):
+            probe.stream_ipc_events("fixture", time.monotonic() + 4, Mock())
+        self.assertIs(failure.exception, cancelled)
+        process.kill.assert_called_once()
+        process.wait.assert_called_once_with(timeout=probe.LOG_REAP_SECONDS)
+        process.stdout.close.assert_called_once()
+        process.stderr.close.assert_called_once()
+
+    @unittest.skipIf(os.name == "nt", "The private stream reader requires POSIX signals")
+    def test_stream_supervisor_kills_an_exited_readers_group_within_budget(self):
+        process = Mock(pid=456, returncode=None)
+        process.stdout.fileno.return_value = 15
+        now = 10.0
+        waits = []
+
+        def wait(*, timeout):
+            nonlocal now
+            waits.append(timeout)
+            now += timeout
+            if len(waits) == 1:
+                # The reader exits during graceful shutdown, leaving a child in its group.
+                process.returncode = 98
+            return process.returncode
+
+        process.poll.side_effect = lambda: process.returncode
+        process.wait.side_effect = wait
+        with (
+            patch.object(native.subprocess, "Popen", return_value=process),
+            patch.object(native.select, "select", return_value=([15], [], [])),
+            patch.object(native.os, "read", return_value=b"ready\n"),
+            patch.object(native.os, "killpg") as kill_group,
+            patch.object(native.time, "monotonic", side_effect=lambda: now),
+            native.ipc_stream(probe_timeout=4),
+        ):
+            now = 13.5
+        kill_group.assert_called_once_with(456, native.signal.SIGKILL)
+        self.assertEqual(waits, [0.25, 0.25])
+        self.assertEqual(now, 14)
 
     @unittest.skipIf(os.name == "nt", "The log probe requires POSIX descriptors")
     def test_ipc_allows_a_slow_query_with_context_and_provider_records(self):
