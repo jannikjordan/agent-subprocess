@@ -774,7 +774,11 @@ installed using a command shim, point the client at the native executable
 with the `executables` setting. The process runner uses Win32 Job Objects
 for cancellation and cleanup, and requires the default Python Proactor
 event loop. Hosted or embedded applications using a Selector event loop
-can run the library in a dedicated worker process.
+can run the library in a dedicated worker process. If the Python host
+has no console, the SDK starts the core without opening one.
+
+Restricted Claude runs can use a shared temporary base with grants to
+other accounts if those grants cannot replace entries or change permissions.
 
 [Codex release binaries](https://github.com/openai/codex/releases)
 [Claude Code setup on Windows](https://code.claude.com/docs/en/setup#setup-on-windows)

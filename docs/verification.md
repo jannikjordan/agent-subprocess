@@ -239,8 +239,8 @@ On December 19, 2026, on macOS with Claude Code 2.1.353, `claude auth status
 `loggedIn: false` when it was set to `~/.claude`. The native response includes
 `configDirectory`, which resolved to `~/.claude`. Claude auth operations
 therefore export `CLAUDE_CONFIG_DIR` only for a user-configured store and still
-verify the reported `configDirectory`. The Orchestrator checked this live; the
-fake-CLI tests model it with `result_if_env_set`.
+verify the reported `configDirectory`. The fake CLI tests model this
+behavior with `result_if_env_set`.
 
 ### Direct elevated checks
 
@@ -960,8 +960,21 @@ Windows. Fresh status reported an eligible Pro account on both platforms.
 Cancellation settled the login child and its observed descendants.
 In headless tests the CLI stayed active until the harness stopped it.
 
-These runs qualified the native launch. Final SDK checks are pending on
-both Linux and Windows. Record live sign-in, cancellation, and a Haiku
-smoke test for each platform here after testing the final candidate.
-macOS GUI sign-in is unqualified. The fake CLI cases use synthetic status
-and do not open a browser. [Host auth tests](../sdks/python/tests/test_host_auth.py)
+The Python SDK passed live GUI sign-in and cancellation checks on Linux and
+Windows. No visible console window appeared during the live Windows GUI check.
+On macOS, the GUI route reports `unqualified_platform`. The fake CLI cases
+use synthetic status and do not open a browser.
+[Host auth tests](../sdks/python/tests/test_host_auth.py)
+
+### CLI installation
+
+Live Linux checks covered fresh install, no-change, upgrade, proxy use and
+cancellation. On Windows and macOS, `install_cli()` reports the manual-install
+remedy. [Installer details](providers.md#official-cli-installers)
+
+### Restricted Claude runs on Windows
+
+Live runs from Windows administrator accounts passed with a shared temporary
+base that granted write access to other accounts. The checks still reject
+grants that allow replacing entries or changing permissions.
+[Windows setup](providers.md#windows-setup)
