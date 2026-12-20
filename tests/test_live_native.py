@@ -492,6 +492,7 @@ print(json.dumps({"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com
 if "processID == 456" in predicate:
     print(json.dumps({"processID": 456, "eventMessage": "Refreshing token"}))
 print(json.dumps({"eventMessage": "fixture:end"}))
+print(json.dumps({"finished": 1}))
 """
         start, end = "2026-12-11 13:01:00", "2026-12-11 13:02:00"
         with patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", source)):
@@ -1241,37 +1242,41 @@ function run(args) {
         query.assert_called_once()
         self.assertEqual(query.call_args.args[2:], ("--predicate", predicate))
 
-    def test_logger_fixture_scopes_the_query_and_keeps_loss_detection(self):
+    @unittest.skipUnless(sys.platform == "darwin", "The predicate uses macOS Foundation")
+    def test_logger_fixture_scopes_the_query_and_retains_loss_from_other_processes(self):
         records = [
-            {"eventMessage": "fixture:start"},
-            {"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"},
-            {"processID": 456, "eventMessage": "refresh token requested"},
-            {"eventMessage": "fixture:end"},
+            {"process": "logger", "eventMessage": "fixture:start"},
+            {"process": "logger", "processID": 456,
+             "eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"},
+            {"process": "logger", "processID": 456, "eventMessage": "refresh token requested"},
+            {"process": "other", "eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.trustd"},
+            {"process": "logger", "eventMessage": "fixture:end"},
         ]
-        process = MagicMock()
-        process.poll.return_value = 0
-        process.wait.return_value = 0
-
-        def read_events(events):
-            payload = "".join(json.dumps(event) + "\n" for event in events).encode()
-            return patch.object(probe.os, "read", side_effect=[payload, b""])
-
-        for logger_fixture in (False, True):
-            with self.subTest(logger_fixture=logger_fixture), patch.object(
-                probe.subprocess, "Popen", return_value=process,
-            ) as popen, patch.object(probe.select, "select", return_value=([15], [], [])):
-                with read_events(records):
-                    self.assertEqual(probe.ipc("start", "end", "fixture", 456, True, logger_fixture=logger_fixture),
-                                     (["com.apple.securityd"], True))
-                scope = ["--process", "logger", "--no-info", "--no-debug"] if logger_fixture else ["--info", "--debug"]
-                self.assertEqual(popen.call_args.args[0], [
-                    "/usr/bin/log", "show", "--start", "start", "--end", "end", *scope, "--loss",
-                    "--style", "ndjson", "--predicate", probe.ipc_predicate("fixture", 456, True),
-                ])
-                with read_events([*records, {"eventType": "lossEvent"}]), self.assertRaisesRegex(
-                    ValueError, "Incomplete native diagnostic window",
-                ):
-                    probe.ipc("start", "end", "fixture", 456, True, logger_fixture=logger_fixture)
+        # Apply the predicate from the actual argv before producing synthetic ndjson.
+        source = r"""
+ObjC.import('Foundation');
+function run(args) {
+    if (args.slice(1, -1).join(' ') !==
+        'show --start start --end end --info --debug --loss --style ndjson --predicate') {
+        throw Error('Unexpected log arguments');
+    }
+    const predicate = $.NSPredicate.predicateWithFormat(args[args.length - 1]);
+    const records = ObjC.deepUnwrap($(JSON.parse(args[0])).filteredArrayUsingPredicate(predicate));
+    return [...records, {finished: 1}].map(record => JSON.stringify(record)).join('\n');
+}
+"""
+        for loss in (None, {"process": "logd", "eventMessage": "Unified log events were lost"},
+                     {"process": "securityd", "eventType": "lossEvent"}):
+            with self.subTest(loss=loss):
+                events = records if loss is None else [*records[:-1], loss, records[-1]]
+                command = ("/usr/bin/osascript", "-l", "JavaScript", "-e", source, "--", json.dumps(events))
+                with patch.object(probe, "LOG_COMMAND", command):
+                    if loss is None:
+                        self.assertEqual(probe.ipc("start", "end", "fixture", 456, True, logger_fixture=True),
+                                         (["com.apple.securityd"], True))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "Incomplete native diagnostic window"):
+                            probe.ipc("start", "end", "fixture", 456, True, logger_fixture=True)
 
     def test_observe_ipc_logger_fixture_refuses_query_timeout(self):
         window = Mock(start="start", marker="fixture", deadline=None)
@@ -1291,6 +1296,7 @@ print(json.dumps({"eventMessage": "fixture:start"}))
 print(json.dumps({"eventMessage": "Sandbox: fixture(456) deny(1) mach-lookup com.apple.securityd"}))
 print(json.dumps({"processID": 456, "eventMessage": "refresh token requested"}))
 print(json.dumps({"eventMessage": "fixture:end"}))
+print(json.dumps({"finished": 1}))
 """
         command = (sys.executable, "-c", source, str(probe.LOG_QUERY_SECONDS + 0.1))
         with patch.object(probe, "LOG_COMMAND", command):
@@ -1464,6 +1470,18 @@ print(json.dumps({"eventMessage": "fixture:end"}))
             self.assertRaisesRegex(ValueError, "Invalid native diagnostics"),
         ):
             probe.log_events("start", "end", deadline=time.monotonic() + 10, query_timeout=None)
+
+    @unittest.skipIf(os.name == "nt", "The log probe requires POSIX descriptors")
+    def test_ipc_refuses_clean_eof_after_both_witnesses_without_completion(self):
+        source = """
+print('{"eventMessage": "fixture:start"}')
+print('{"eventMessage": "fixture:end"}')
+"""
+        with (
+            patch.object(probe, "LOG_COMMAND", (sys.executable, "-c", source)),
+            self.assertRaisesRegex(ValueError, "final completion record"),
+        ):
+            probe.ipc("start", "end", "fixture", 456, False)
 
     def test_ipc_does_not_retry_a_window_with_log_loss(self):
         start, end = {"eventMessage": "fixture:start"}, {"eventMessage": "fixture:end"}

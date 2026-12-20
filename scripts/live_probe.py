@@ -329,17 +329,15 @@ def ipc_from_events(events, marker, pid, authenticated, *, provider_trace=False,
     return sorted(services & (KEYCHAIN_IPC | TRUST_IPC)), issue
 
 
-def log_events(start, end, *filters, deadline, query_timeout=LOG_QUERY_SECONDS, logger_fixture=False):
+def log_events(start, end, *filters, deadline, query_timeout=LOG_QUERY_SECONDS):
     """Run one bounded log query with no raw diagnostic output to the supervisor."""
     if query_timeout is not None:
         deadline = min(deadline, time.monotonic() + query_timeout)
     if time.monotonic() >= deadline:
         raise LogQueryTimeout
     reap_deadline = deadline + LOG_REAP_SECONDS
-    # All records in the synthetic witness come from logger at its default user.notice priority.
-    scope = ("--process", "logger", "--no-info", "--no-debug") if logger_fixture else ("--info", "--debug")
     process = subprocess.Popen(
-        [*LOG_COMMAND, "show", "--start", start, "--end", end, *scope, "--loss",
+        [*LOG_COMMAND, "show", "--start", start, "--end", end, "--info", "--debug", "--loss",
          "--style", "ndjson", *filters],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
@@ -374,12 +372,15 @@ def log_events(start, end, *filters, deadline, query_timeout=LOG_QUERY_SECONDS, 
     events = [json.loads(line) for line in data.splitlines()]
     if not all(isinstance(event, dict) for event in events):
         raise ValueError("Invalid native diagnostics")
+    # EOF and a successful exit can still leave a complete line but an incomplete snapshot.
+    if not events or "finished" not in events[-1] or any("finished" in event for event in events[:-1]):
+        raise ValueError("Native diagnostics did not include a final completion record")
     if time.monotonic() >= deadline:
         raise LogQueryTimeout
-    return events
+    return events[:-1]
 
 
-def ipc_predicate(marker, pid, authenticated, *, provider_trace=False):
+def ipc_predicate(marker, pid, authenticated, *, provider_trace=False, logger_fixture=False):
     """Select the witnesses, relevant IPC and auth evidence, and log loss."""
     denials = f'eventMessage CONTAINS "({pid}) deny("'
     if authenticated:
@@ -390,13 +391,19 @@ def ipc_predicate(marker, pid, authenticated, *, provider_trace=False):
     # exact loss and denial patterns on the much smaller result set.
     helpers = ", ".join(json.dumps(name) for name in sorted(AUTH_HELPERS))
     subsystems = ", ".join(json.dumps(name) for name in sorted(AUTH_SUBSYSTEMS))
-    predicate = (
-        f'(eventMessage == "{marker}:start" OR eventMessage == "{marker}:end")'
-        f' OR (eventMessage BEGINSWITH "Sandbox: " AND eventMessage CONTAINS " mach-lookup " AND ({denials}))'
-        ' OR ((eventMessage CONTAINS[c] " dropped" OR eventMessage CONTAINS[c] " lost")'
+    witnesses = f'(eventMessage == "{marker}:start" OR eventMessage == "{marker}:end")'
+    loss = (
+        '((eventMessage CONTAINS[c] " dropped" OR eventMessage CONTAINS[c] " lost")'
         ' AND (eventMessage CONTAINS[c] "log " OR eventMessage CONTAINS[c] "trace "))'
         # A structured loss record can have only helper or subsystem attribution.
         f" OR (process IN {{{helpers}}} OR subsystem IN {{{subsystems}}})"
+    )
+    if logger_fixture:
+        # Scope the fixture records without filtering out loss from other processes or levels.
+        return f'(process == "logger" AND ({witnesses} OR processID == {pid})) OR {loss}'
+    predicate = (
+        f'{witnesses} OR (eventMessage BEGINSWITH "Sandbox: "'
+        f' AND eventMessage CONTAINS " mach-lookup " AND ({denials})) OR {loss}'
     )
     if authenticated and not provider_trace:
         # The PID channel must be covered within the same two witnesses.
@@ -406,13 +413,12 @@ def ipc_predicate(marker, pid, authenticated, *, provider_trace=False):
 
 def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, logger_fixture=False, deadline=None):
     """Read unified-log events in a separate process and emit a verdict only."""
-    predicate = ipc_predicate(marker, pid, authenticated, provider_trace=provider_trace)
+    predicate = ipc_predicate(marker, pid, authenticated, provider_trace=provider_trace, logger_fixture=logger_fixture)
     # The supervisor supplies the remaining campaign or dedicated host-check budget.
     deadline = deadline if deadline is not None else time.monotonic() + IPC_QUERY_SECONDS
     seen = IpcEvidence()
     while True:
-        events = log_events(start, end, "--predicate", predicate, deadline=deadline, query_timeout=None,
-                            logger_fixture=logger_fixture)
+        events = log_events(start, end, "--predicate", predicate, deadline=deadline, query_timeout=None)
         try:
             verdict = ipc_from_events(events, marker, pid, authenticated, provider_trace=provider_trace, seen=seen)
         except IpcEvidencePending:
