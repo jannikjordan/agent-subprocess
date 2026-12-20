@@ -962,8 +962,18 @@ In headless tests the CLI stayed active until the harness stopped it.
 
 The Python SDK passed live GUI sign-in and cancellation checks on Linux and
 Windows. No visible console window appeared during the live Windows GUI check.
-On macOS, the GUI route reports `unqualified_platform`. The fake CLI cases
-use synthetic status and do not open a browser.
+
+On 2026-12-20, Claude CLI 2.1.352 completed terminal-free sign-in from an
+Aqua session on macOS 26.6.1 arm64 in 15.4 seconds. The default browser
+opened and the isolated account passed the status check. Cancellation in
+a separate attempt stopped the login process group and closed its callback
+listener.
+
+Pending macOS SDK evidence (A7): live sign-in and cancellation through
+`start_sign_in("claude", method="gui")` on the final branch head, followed
+by a Haiku turn.
+
+The fake CLI cases use synthetic status and do not open a browser.
 [Host auth tests](../sdks/python/tests/test_host_auth.py)
 
 ### CLI installation
