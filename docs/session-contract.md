@@ -684,7 +684,7 @@ The same status and sign-out calls accept `"claude"`. For the default
 Claude credential store, auth leaves `CLAUDE_CONFIG_DIR` unset. A configured
 store is passed to the CLI explicitly.
 
-On qualified Linux and Windows desktops,
+On qualified Linux, macOS and Windows desktops,
 `client.start_sign_in("claude", method="gui")` lets Claude Code start its own
 browser flow on the CLI host. `AuthGuiStarted` confirms the CLI launch and
 carries only a sequence number. The CLI manages input, output and credentials.
