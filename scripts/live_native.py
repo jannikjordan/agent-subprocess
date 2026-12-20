@@ -192,8 +192,9 @@ def begin_ipc(*, deadline=None, start_deadline=None):
     return audit
 
 
-def observe_ipc(window, pid, *, auth=False, provider_trace=False, probe_timeout=IPC_PROBE_TIMEOUT):
+def observe_ipc(window, pid, *, auth=False, provider_trace=False, logger_fixture=False, probe_timeout=IPC_PROBE_TIMEOUT):
     """Return only exact IPC names and the auth-activity verdict for the full window."""
+    mode = "logger-auth" if logger_fixture else "trace" if provider_trace else "auth" if auth else "fixture"
     window.emit("end")
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
     incomplete = "The Keychain or trust IPC diagnostics were incomplete."
@@ -207,8 +208,7 @@ def observe_ipc(window, pid, *, auth=False, provider_trace=False, probe_timeout=
     try:
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "ipc",
-             window.start, end, window.marker, str(pid), "trace" if provider_trace else "auth" if auth else "fixture",
-             str(query_deadline)],
+             window.start, end, window.marker, str(pid), mode, str(query_deadline)],
             env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=probe_deadline - now,
         )

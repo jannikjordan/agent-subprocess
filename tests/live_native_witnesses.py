@@ -28,7 +28,10 @@ class NativeIpcWitnessTest(unittest.TestCase):
                 "refresh token requested\n".encode(), timeout=3,
             )
             self.assertEqual(logger.returncode, 0)
-        self.assertEqual(native.observe_ipc(window, pid, auth=True, probe_timeout=WITNESS_TIMEOUT), (frozenset({"com.apple.securityd"}), True))
+        self.assertEqual(
+            native.observe_ipc(window, pid, logger_fixture=True, probe_timeout=WITNESS_TIMEOUT),
+            (frozenset({"com.apple.securityd"}), True),
+        )
 
 
 if __name__ == "__main__":

@@ -1079,7 +1079,6 @@ class _PublicCase(_CoreCase):
         self.addAsyncCleanup(self.abandon, self.worker)
         self.worker.start()
         await self.worker.receive("started", bound=WORKER_START_BOUND)
-        self.case_started = time.monotonic()
         return self.worker
 
     async def abandon(self, worker: PublicWorker, bound: float = CLOSE_BOUND) -> None:
@@ -1214,14 +1213,43 @@ class PublicFixtureTest(_PublicRunCase):
         self.addCleanup((self.root / "release").touch)
         return RunRequest("codex", self.root, Prompt.text("Synthetic."), deadline_seconds=RUN_DEADLINE)
 
-    async def fail_within(self, bound: float, fault: str, control: dict) -> None:
+    async def fail_within(self, bound: float, fault: str, control: dict, **worker_options) -> None:
         """The faulty case times out within its bound while its core is confirmed alive."""
+        worker = await self.start_public(self.request(), self.SCENARIO, control, fault=fault, **worker_options)
+        # A worker can report startup before the core is spawned or its handle is held.
+        kind, value = await worker.receive("case", "failed", "core", bound=WORKER_START_BOUND)
+        self.assertEqual(kind, "core", f"the case ended before reporting its core: {value}")
+        started = time.monotonic()
         with self.assertRaises(TimeoutError):
-            await self.run_public(self.request(), self.SCENARIO, control, bound, fault=fault)
-        elapsed = time.monotonic() - self.case_started
+            await worker.receive("case", "failed", bound=bound)
+        elapsed = time.monotonic() - started
         self.assertLess(elapsed, bound + SLACK, "the bound did not cover the context exit")
         self.assertTrue(self.worker.cores, "no core was launched")
         self.assertTrue(self.worker.core_alive(), "the core ended before the teardown")
+
+    async def test_case_timeout_starts_after_core_adoption(self):
+        adopting = threading.Event()
+        release = threading.Event()
+
+        class DelayedAdoption(PublicWorker):
+            def _hold(self, pid):
+                adopting.set()
+                if not release.wait(WORKER_START_BOUND):
+                    raise TimeoutError("the test never released core adoption")
+                return super()._hold(pid)
+
+            async def receive(self, *kinds, bound):
+                if "core" in kinds:
+                    if not await wait_until(adopting.is_set, bound):
+                        raise TimeoutError("the reader never attempted core adoption")
+                    release.set()
+                return await super().receive(*kinds, bound=bound)
+
+        try:
+            # With no result budget, the old helper timed out while adoption was still blocked.
+            await self.fail_within(0.0, "never_publish", {}, worker_type=DelayedAdoption)
+        finally:
+            release.set()
 
     async def test_session_handshake_without_a_provider_fixture(self):
         _, _, original = next(entry for entry in CASES["public"] if entry[2]["operation"] == "session")

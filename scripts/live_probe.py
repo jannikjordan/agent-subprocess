@@ -329,15 +329,17 @@ def ipc_from_events(events, marker, pid, authenticated, *, provider_trace=False,
     return sorted(services & (KEYCHAIN_IPC | TRUST_IPC)), issue
 
 
-def log_events(start, end, *filters, deadline, query_timeout=LOG_QUERY_SECONDS):
+def log_events(start, end, *filters, deadline, query_timeout=LOG_QUERY_SECONDS, logger_fixture=False):
     """Run one bounded log query with no raw diagnostic output to the supervisor."""
     if query_timeout is not None:
         deadline = min(deadline, time.monotonic() + query_timeout)
     if time.monotonic() >= deadline:
         raise LogQueryTimeout
     reap_deadline = deadline + LOG_REAP_SECONDS
+    # All records in the synthetic witness come from logger at its default user.notice priority.
+    scope = ("--process", "logger", "--no-info", "--no-debug") if logger_fixture else ("--info", "--debug")
     process = subprocess.Popen(
-        [*LOG_COMMAND, "show", "--start", start, "--end", end, "--info", "--debug", "--loss",
+        [*LOG_COMMAND, "show", "--start", start, "--end", end, *scope, "--loss",
          "--style", "ndjson", *filters],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
@@ -402,14 +404,15 @@ def ipc_predicate(marker, pid, authenticated, *, provider_trace=False):
     return predicate
 
 
-def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, deadline=None):
+def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, logger_fixture=False, deadline=None):
     """Read unified-log events in a separate process and emit a verdict only."""
     predicate = ipc_predicate(marker, pid, authenticated, provider_trace=provider_trace)
     # The supervisor supplies the remaining campaign or dedicated host-check budget.
     deadline = deadline if deadline is not None else time.monotonic() + IPC_QUERY_SECONDS
     seen = IpcEvidence()
     while True:
-        events = log_events(start, end, "--predicate", predicate, deadline=deadline, query_timeout=None)
+        events = log_events(start, end, "--predicate", predicate, deadline=deadline, query_timeout=None,
+                            logger_fixture=logger_fixture)
         try:
             verdict = ipc_from_events(events, marker, pid, authenticated, provider_trace=provider_trace, seen=seen)
         except IpcEvidencePending:
@@ -426,8 +429,9 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:2] == ["ipc"]:
             start, end, marker, pid, mode, deadline = sys.argv[2:]
-            print(json.dumps(ipc(start, end, marker, int(pid), mode in {"auth", "trace"},
-                                 provider_trace=mode == "trace", deadline=float(deadline))))
+            print(json.dumps(ipc(start, end, marker, int(pid), mode in {"auth", "trace", "logger-auth"},
+                                 provider_trace=mode == "trace", logger_fixture=mode == "logger-auth",
+                                 deadline=float(deadline))))
             code = 0
         elif sys.argv[1:2] == ["trace"]:
             code = read_auth_trace(0, float(sys.argv[2]), {"thread/start", "thread/resume"})
