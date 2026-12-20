@@ -38,7 +38,7 @@ jobs:
           ref: refs/heads/main
           fetch-depth: 0
           persist-credentials: false
-      - name: Wait for the prepared sync PR
+      - name: Verify the generated sync head, wait for checks and merge
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}

@@ -1,0 +1,44 @@
+name: Prepare main-to-dev sync
+
+on:
+  workflow_call:
+    outputs:
+      main_sha:
+        value: ${{ jobs.prepare.outputs.main_sha }}
+      pr:
+        value: ${{ jobs.prepare.outputs.pr }}
+      head_sha:
+        value: ${{ jobs.prepare.outputs.head_sha }}
+
+permissions: {}
+
+env:
+  DO_NOT_TRACK: '1'
+  GH_PROMPT_DISABLED: '1'
+
+jobs:
+  prepare:
+    name: Prepare the reserved branch and its PR
+    # Share the lock with scheduled recovery without competing with publication.
+    concurrency:
+      group: release-sync-prepare
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      main_sha: ${{ steps.prepare.outputs.main_sha }}
+      pr: ${{ steps.prepare.outputs.pr }}
+      head_sha: ${{ steps.prepare.outputs.head_sha }}
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+      - name: Reconcile the reserved branch and its PR
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_validation.py sync-dev --output "$GITHUB_OUTPUT"

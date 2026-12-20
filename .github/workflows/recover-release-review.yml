@@ -41,34 +41,18 @@ jobs:
           ' <<< "$jobs" > /dev/null || exit 0
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main
 
-  discover-sync:
-    name: Find a prepared main-to-dev sync
+  prepare-sync:
+    name: Prepare an unfinished main-to-dev sync
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
     permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      main_sha: ${{ steps.candidate.outputs.main_sha }}
-      pr: ${{ steps.candidate.outputs.pr }}
-      head_sha: ${{ steps.candidate.outputs.head_sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Identify the existing sync PR and its exact commits
-        id: candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci_validation.py discover-sync --output "$GITHUB_OUTPUT"
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/prepare-sync.yml
 
   recover-sync:
     name: Recover an unfinished main-to-dev sync
-    needs: discover-sync
-    if: github.event_name == 'schedule' && needs.discover-sync.outputs.pr != ''
+    needs: prepare-sync
+    if: github.event_name == 'schedule' && needs.prepare-sync.outputs.pr != ''
     permissions:
       actions: write
       statuses: read
@@ -76,6 +60,6 @@ jobs:
       pull-requests: write
     uses: ./.github/workflows/finish-sync.yml
     with:
-      pr: ${{ needs.discover-sync.outputs.pr }}
-      main_sha: ${{ needs.discover-sync.outputs.main_sha }}
-      head_sha: ${{ needs.discover-sync.outputs.head_sha }}
+      pr: ${{ needs.prepare-sync.outputs.pr }}
+      main_sha: ${{ needs.prepare-sync.outputs.main_sha }}
+      head_sha: ${{ needs.prepare-sync.outputs.head_sha }}
