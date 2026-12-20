@@ -160,7 +160,8 @@ class Child:
             return self.child, (self.fault, *self.pipes[1:])
 
         def fake_popen(argv, **kwargs):
-            return popen([argv[0], "-c", script], **kwargs)
+            # A venv launcher can leave a grandchild holding the pipes after kill.
+            return popen([sys._base_executable, "-c", script], **kwargs)
 
         with patch.object(_core, "_spawn_core", held), patch.object(_core.subprocess, "Popen", fake_popen):
             try:
@@ -187,6 +188,29 @@ class Child:
 
 
 class SlowStartupTest(unittest.IsolatedAsyncioTestCase):
+    async def test_gated_core_is_the_process_that_runs_the_script(self):
+        python = sys._base_executable
+        launcher = str(CORE.with_name("synthetic-venv-launcher"))
+        popen = subprocess.Popen
+
+        def launch(argv, **kwargs):
+            if argv[0] == launcher:
+                # Model a venv launcher that starts a second interpreter with
+                # the same standard handles before the SDK can kill the launcher.
+                redirect = "import subprocess, sys; subprocess.run(sys.argv[1:], check=True)"
+                argv = [python, "-c", redirect, python, *argv[1:]]
+            return popen(argv, **kwargs)
+
+        with (
+            patch.object(subprocess, "Popen", launch),
+            Child(asyncio.get_running_loop()).gated("import os; print(os.getpid(), flush=True)"),
+            subprocess.Popen([launcher], stdout=subprocess.PIPE) as process,
+        ):
+            output, _ = await asyncio.to_thread(process.communicate, timeout=BOUND)
+            self.assertEqual(process.returncode, 0)
+            # The script itself confirms which process inherited the pipe.
+            self.assertEqual(int(output), process.pid)
+
     def clock(self):
         loop = asyncio.get_running_loop()
         clock = Clock(loop)
