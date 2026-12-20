@@ -24,8 +24,8 @@ class NativeIpcWitnessTest(unittest.TestCase):
             ) as logger:
                 pid = logger.pid
                 logger.communicate(
-                    f"Sandbox: fixture({pid}) deny(1) mach-lookup com.apple.securityd\n"
-                    "refresh token requested\n".encode(), timeout=3,
+                    f"{window.marker}:evidence Sandbox: fixture({pid}) deny(1) mach-lookup com.apple.securityd\n"
+                    f"{window.marker}:evidence refresh token requested\n".encode(), timeout=3,
                 )
                 self.assertEqual(logger.returncode, 0)
             self.assertEqual(

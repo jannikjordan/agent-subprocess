@@ -305,17 +305,21 @@ def ipc_stream(*, logger_fixture=False, probe_timeout=IPC_PROBE_TIMEOUT):
     finally:
         try:
             if process.poll() is None:
-                # Let the reader reap log before falling back to killing its group.
+                # Reserve time for the group kill if the reader cannot reap log.
                 process.terminate()
                 try:
-                    process.wait(timeout=LOG_REAP_SECONDS)
+                    grace = min(LOG_REAP_SECONDS, max(0, deadline - LOG_REAP_SECONDS / 2 - time.monotonic()))
+                    process.wait(timeout=grace)
                 except subprocess.TimeoutExpired:
-                    with suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                    try:
-                        process.wait(timeout=LOG_REAP_SECONDS)
-                    except subprocess.TimeoutExpired:
-                        raise Unestablished(f"{IPC_INCOMPLETE} The stream could not be reaped.") from None
+                    pass
+            if process.returncode != 0:
+                # A failed reader may already have exited while log remains in its group.
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                try:
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    raise Unestablished(f"{IPC_INCOMPLETE} The stream could not be reaped.") from None
         finally:
             process.stdin.close()
             process.stdout.close()

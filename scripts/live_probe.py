@@ -20,6 +20,7 @@ LOG_COMMAND = ("/usr/bin/log",)
 LOGGER_IMAGE = "/usr/bin/logger"
 LOG_QUERY_SECONDS = 2
 LOG_REAP_SECONDS = 0.5
+STREAM_DRAIN_SECONDS = 0.25
 IPC_QUERY_SECONDS = 13
 # Budget reaping separately from interpreter startup and delivering the verdict.
 IPC_PROBE_GRACE_SECONDS = LOG_REAP_SECONDS + 0.5
@@ -97,7 +98,11 @@ TRACE_ERRORS = {
 }
 CODEX_TRACE_ENV = {"LOG_FORMAT": "json", "RUST_LOG": f"{APP_SERVER_TRACE}=trace,{LOGIN_TRACE}=info"}
 LOG_LOSS = r"(?:log|trace) (?:messages|events|data) (?:were )?(?:dropped|lost)"
-STREAM_LOSS = r"messages dropped during live streaming|lost (?:realtime|[><=~]*[\d,]+ unreliable) messages"
+STREAM_DROP_NOTICE = "=== Messages dropped during live streaming"
+STREAM_LOGD_LOSS = (
+    rf"(?:(?:unified )?{LOG_LOSS}[.]?"
+    r"|lost (?:realtime|[><=~]*[0-9,]+ unreliable) messages(?: from .+)?[.]?)"
+)
 STREAM_EVENT_TYPES = frozenset({
     "activityCreateEvent", "activityTransitionEvent", "logEvent", "metricEvent", "signpostEvent",
     "stateEvent", "timesyncEvent", "traceEvent", "userActionEvent",
@@ -367,7 +372,10 @@ def ipc_from_events(events, marker, pid, authenticated, *, provider_trace=False,
     require_provider = authenticated and not provider_trace
     denied = re.compile(r"\(" + str(pid) + r"\) deny\(\d+\) mach-lookup ([\w.-]+)(?=[\s\x22]|$)")
     for event in events[start + 1:end]:
-        if logger_fixture and (event.get("processImagePath") != LOGGER_IMAGE or event.get("processID") != pid):
+        if logger_fixture and (
+            event.get("processImagePath") != LOGGER_IMAGE
+            or type(event.get("processID")) is not int or event["processID"] != pid
+        ):
             continue
         message = event.get("eventMessage", "")
         denials = []
@@ -507,28 +515,27 @@ def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, deadlin
             return verdict
 
 
-def stream_command():
-    """Select logger records and leave live-drop reporting enabled."""
+def stream_command(marker):
+    """Select one fixture window and preserve both native loss channels."""
+    messages = ", ".join(json.dumps(f"{marker}:{edge}") for edge in ("ready", "start", "end"))
+    evidence = json.dumps(f"{marker}:evidence ")
+    # log exposes lossEvent in the predicate and reports live transport drops
+    # through a separate callback, enabled by default without --ignore-dropped.
     predicate = (
-        f'(process == "logger") OR {ipc_loss_predicate()} OR (type == "lossEvent")'
-        ' OR (eventMessage CONTAINS[c] "messages dropped during live streaming")'
+        f'(process == "logger" AND (eventMessage IN {{{messages}}} OR eventMessage BEGINSWITH {evidence}))'
+        ' OR (type == "lossEvent")'
+        f' OR (process == "logd" AND eventMessage MATCHES[c] {json.dumps(STREAM_LOGD_LOSS)})'
     )
     return [*LOG_COMMAND, "stream", "--style", "ndjson", "--info", "--debug", "--predicate", predicate]
 
 
 def stream_ipc_events(marker, deadline, ready):
     """Capture privately from subscription proof through a drained SIGINT shutdown."""
-    try:
-        process = subprocess.Popen(
-            stream_command(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-    except OSError:
-        raise IpcStreamError(StreamFailure.LAUNCH) from None
-    streams = {process.stdout.fileno(): bytearray(), process.stderr.fileno(): bytearray()}
-    stdout = process.stdout.fileno()
+    process = None
     events = []
     remaining = MAX_LOG_BYTES
     beacon_at = 0.0
+    drain_until = None
     stage = StreamFailure.BEACON
     finished = banner_seen = False
 
@@ -539,6 +546,18 @@ def stream_ipc_events(marker, deadline, ready):
             raise IpcStreamError(StreamFailure.EMIT) from None
 
     try:
+        # A SIGTERM delivered during spawn must wait until cleanup owns the child.
+        original_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            process = subprocess.Popen(
+                stream_command(marker), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+        except OSError:
+            raise IpcStreamError(StreamFailure.LAUNCH) from None
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, original_mask)
+        stdout = process.stdout.fileno()
+        streams = {stdout: bytearray(), process.stderr.fileno(): bytearray()}
         while streams:
             now = time.monotonic()
             if now >= deadline:
@@ -546,7 +565,15 @@ def stream_ipc_events(marker, deadline, ready):
             if stage == StreamFailure.BEACON and now >= beacon_at:
                 emit("ready")
                 beacon_at = time.monotonic() + 0.2
+            if drain_until is not None and now >= drain_until:
+                if process.poll() is not None:
+                    raise IpcStreamError(StreamFailure.MISSING_FOOTER)
+                process.send_signal(signal.SIGINT)
+                stage = StreamFailure.SHUTDOWN
+                drain_until = None
             wake = min(deadline, beacon_at) if stage == StreamFailure.BEACON else deadline
+            if drain_until is not None:
+                wake = min(wake, drain_until)
             for fd in select.select(list(streams), [], [], max(0, wake - time.monotonic()))[0]:
                 chunk = os.read(fd, 8192)
                 pending = streams[fd]
@@ -561,7 +588,7 @@ def stream_ipc_events(marker, deadline, ready):
                 lines = (pending + chunk).split(b"\n")
                 streams[fd] = lines.pop()
                 for line in lines:
-                    if line.startswith(b"=== Messages dropped during live streaming"):
+                    if line.startswith(STREAM_DROP_NOTICE.encode()):
                         raise IpcStreamError(StreamFailure.LOSS)
                     if fd == stdout and not line.strip():
                         # The NDJSON formatter separates the last event and footer with a blank line.
@@ -586,7 +613,8 @@ def stream_ipc_events(marker, deadline, ready):
                         count = event.get("count")
                         if (
                             stage != StreamFailure.SHUTDOWN or set(event) != {"finished", "count"}
-                            or event["finished"] != 1 or type(count) is not int
+                            or type(event["finished"]) is not int or event["finished"] != 1
+                            or type(count) is not int
                         ):
                             raise IpcStreamError(StreamFailure.FOOTER)
                         if count != len(events):
@@ -596,24 +624,32 @@ def stream_ipc_events(marker, deadline, ready):
                     message = event.get("eventMessage", "")
                     if not isinstance(message, str) or not isinstance(event.get("eventType"), str):
                         raise IpcStreamError(StreamFailure.RECORD)
-                    if "lossCount" in event or log_loss(event, message) or re.search(STREAM_LOSS, message, re.I):
+                    if (
+                        "lossCount" in event or log_loss(event, message)
+                        or message.startswith(STREAM_DROP_NOTICE)
+                        or re.fullmatch(STREAM_LOGD_LOSS, message, re.I)
+                    ):
                         raise IpcStreamError(StreamFailure.LOSS)
                     if event["eventType"] not in STREAM_EVENT_TYPES:
+                        raise IpcStreamError(StreamFailure.RECORD)
+                    if "processID" in event and (type(event["processID"]) is not int or event["processID"] < 0):
                         raise IpcStreamError(StreamFailure.RECORD)
                     events.append(event)
                     if event.get("processImagePath") != LOGGER_IMAGE:
                         continue
+                    if (
+                        event.get("processID", 0) <= 0 or type(event.get("machTimestamp")) is not int
+                        or event["machTimestamp"] <= 0
+                    ):
+                        raise IpcStreamError(StreamFailure.RECORD)
                     if stage == StreamFailure.BEACON and message == f"{marker}:ready":
                         stage = StreamFailure.START
                         emit("start")
                     elif stage == StreamFailure.START and message == f"{marker}:start":
                         stage = StreamFailure.END
                         ready()
-                    elif stage == StreamFailure.END and message == f"{marker}:end":
-                        if process.poll() is not None:
-                            raise IpcStreamError(StreamFailure.MISSING_FOOTER)
-                        process.send_signal(signal.SIGINT)
-                        stage = StreamFailure.SHUTDOWN
+                    elif stage == StreamFailure.END and message == f"{marker}:end" and drain_until is None:
+                        drain_until = time.monotonic() + STREAM_DRAIN_SECONDS
         if process.wait(timeout=max(0, deadline - time.monotonic())):
             raise IpcStreamError(StreamFailure.EXIT)
         if not finished:
@@ -626,14 +662,17 @@ def stream_ipc_events(marker, deadline, ready):
     except OSError:
         raise IpcStreamError(StreamFailure.IO) from None
     finally:
-        process.stdout.close()
-        process.stderr.close()
-        if process.poll() is None:
-            process.kill()
+        if process is not None:
             try:
-                process.wait(timeout=LOG_REAP_SECONDS)
-            except subprocess.TimeoutExpired:
-                raise IpcStreamError(StreamFailure.REAP) from None
+                if process.poll() is None:
+                    process.kill()
+                    try:
+                        process.wait(timeout=LOG_REAP_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        raise IpcStreamError(StreamFailure.REAP) from None
+            finally:
+                process.stdout.close()
+                process.stderr.close()
 
 
 def stream_ipc(marker, deadline, logger_fixture):
@@ -645,8 +684,37 @@ def stream_ipc(marker, deadline, logger_fixture):
         raise IpcStreamError(StreamFailure.PID) from None
     if len(frames) != 1 or set(frames[0]) != {"pid"} or type(pid := frames[0]["pid"]) is not int or pid <= 0:
         raise IpcStreamError(StreamFailure.PID)
+    return stream_ipc_verdict(events, marker, pid, logger_fixture)
+
+
+def stream_ipc_verdict(events, marker, pid, logger_fixture):
+    """Reduce the full validated capture in emission order."""
     try:
-        return ipc_from_events(events, marker, pid, logger_fixture, logger_fixture=True)
+        # The stream can deliver records from different processes out of order.
+        # Filter only after validation and loss checks have covered the capture.
+        prefix = f"{marker}:evidence "
+        logger_events = []
+        for event in events:
+            if event.get("processImagePath") != LOGGER_IMAGE:
+                continue
+            message = event.get("eventMessage", "")
+            if message.startswith(prefix):
+                # The namespace narrows collection. PID attribution remains in the reducer.
+                event = dict(event, eventMessage=message.removeprefix(prefix))
+            elif message not in (f"{marker}:start", f"{marker}:end"):
+                continue
+            logger_events.append(event)
+        logger_events.sort(key=lambda event: event["machTimestamp"])
+        start, end = ipc_bounds(logger_events, marker, witness_image=LOGGER_IMAGE)
+        if start == -1 or end is None or start >= end:
+            raise IpcStreamError(StreamFailure.COVERAGE)
+        bounds = logger_events[start]["machTimestamp"], logger_events[end]["machTimestamp"]
+        if bounds[0] == bounds[1] or any(
+            event["processID"] == pid and event["machTimestamp"] in bounds
+            for index, event in enumerate(logger_events) if index not in (start, end)
+        ):
+            raise IpcStreamError(StreamFailure.COVERAGE)
+        return ipc_from_events(logger_events, marker, pid, logger_fixture, logger_fixture=True)
     except ValueError:
         raise IpcStreamError(StreamFailure.COVERAGE) from None
 
