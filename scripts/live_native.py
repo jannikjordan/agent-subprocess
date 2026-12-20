@@ -7,7 +7,9 @@ import json
 import os
 import platform
 import re
+import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -16,6 +18,7 @@ import time
 import tomllib
 import uuid
 import warnings
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -26,12 +29,14 @@ from live_probe import (
     IPC_ERRORS,
     IPC_PROBE_GRACE_SECONDS,
     IPC_PROBE_TIMEOUT,
+    LOG_REAP_SECONDS,
     KEYCHAIN_IPC as KEYCHAIN_IPC,
     TRACE_AUTH_ACTIVITY as TRACE_AUTH_ACTIVITY,
     TRACE_ERRORS as TRACE_ERRORS,
     TRACE_NO_EOF,
     TRUST_IPC as TRUST_IPC,
     auth_issue as auth_issue,
+    emit_ipc_marker,
 )
 
 # Account and classifier traffic must work through the inference host alone.
@@ -43,6 +48,7 @@ HOSTS = {"claude": ("api.anthropic.com",), "codex": ("chatgpt.com",)}
 PROBE_SCRIPT = Path(__file__).with_name("live_probe.py").resolve()
 IPC_WITNESS_TIMEOUT = 2
 IPC_OBSERVATION_SECONDS = IPC_WITNESS_TIMEOUT + IPC_PROBE_TIMEOUT
+IPC_INCOMPLETE = "The Keychain or trust IPC diagnostics were incomplete."
 CLAUDE_FLAGS = (
     "--safe-mode", "--setting-sources", "", "--strict-mcp-config",
     "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands",
@@ -177,11 +183,7 @@ class IpcWindow:
             timeout = min(timeout, self.deadline - time.monotonic())
         if timeout <= 0:
             raise Unestablished("The IPC witness deadline expired.")
-        subprocess.run(
-            ["/usr/bin/logger", "-t", "agent-subprocess-live", f"{self.marker}:{edge}"],
-            env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            check=True, timeout=timeout,
-        )
+        emit_ipc_marker(self.marker, edge, timeout)
 
 
 def begin_ipc(*, deadline=None, start_deadline=None):
@@ -192,19 +194,18 @@ def begin_ipc(*, deadline=None, start_deadline=None):
     return audit
 
 
-def observe_ipc(window, pid, *, auth=False, provider_trace=False, logger_fixture=False, probe_timeout=IPC_PROBE_TIMEOUT):
+def observe_ipc(window, pid, *, auth=False, provider_trace=False, probe_timeout=IPC_PROBE_TIMEOUT):
     """Return only exact IPC names and the auth-activity verdict for the full window."""
-    mode = "logger-auth" if logger_fixture else "trace" if provider_trace else "auth" if auth else "fixture"
+    mode = "trace" if provider_trace else "auth" if auth else "fixture"
     window.emit("end")
     end = (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
-    incomplete = "The Keychain or trust IPC diagnostics were incomplete."
     now = time.monotonic()
     probe_deadline = now + probe_timeout
     if window.deadline is not None:
         probe_deadline = min(probe_deadline, window.deadline)
     query_deadline = probe_deadline - IPC_PROBE_GRACE_SECONDS
     if query_deadline <= now:
-        raise Unestablished(f"{incomplete} The probe deadline expired.")
+        raise Unestablished(f"{IPC_INCOMPLETE} The probe deadline expired.")
     try:
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "ipc",
@@ -213,19 +214,111 @@ def observe_ipc(window, pid, *, auth=False, provider_trace=False, logger_fixture
             timeout=probe_deadline - now,
         )
     except subprocess.TimeoutExpired:
-        raise Unestablished(f"{incomplete} The probe exceeded its deadline.") from None
+        raise Unestablished(f"{IPC_INCOMPLETE} The probe exceeded its deadline.") from None
     if time.monotonic() >= probe_deadline:
-        raise Unestablished(f"{incomplete} The probe exceeded its deadline.")
+        raise Unestablished(f"{IPC_INCOMPLETE} The probe exceeded its deadline.")
+    return ipc_verdict(result.returncode, result.stdout)
+
+
+def ipc_verdict(code, output):
+    """Validate the private probe's allowlisted verdict and fixed error codes."""
     try:
-        services, issue = json.loads(result.stdout) if result.returncode == 0 else (None, None)
+        services, issue = json.loads(output) if code == 0 else (None, None)
         if type(issue) is bool and isinstance(services, list) and all(
             isinstance(name, str) and name in (KEYCHAIN_IPC | TRUST_IPC) for name in services
         ):
             return frozenset(services), issue
     except (TypeError, ValueError):
         pass
-    reason = IPC_ERRORS.get(result.returncode)
-    raise Unestablished(f"{incomplete} {reason}" if reason else incomplete)
+    if code == 0:
+        reason = "The private probe returned an invalid verdict."
+    else:
+        reason = IPC_ERRORS.get(code, f"The private probe exited with status {code}.")
+    raise Unestablished(f"{IPC_INCOMPLETE} {reason}")
+
+
+@dataclass(frozen=True)
+class IpcStreamWindow:
+    """Handle only the handshake and verdict from the private stream reader."""
+
+    marker: str
+    process: subprocess.Popen
+    deadline: float
+
+    def observe(self, pid):
+        """Emit the closing marker and collect the reduced witness verdict."""
+        remaining = self.deadline - IPC_PROBE_GRACE_SECONDS - time.monotonic()
+        if remaining <= 0:
+            raise Unestablished(f"{IPC_INCOMPLETE} The end witness deadline expired.")
+        try:
+            emit_ipc_marker(self.marker, "end", min(IPC_WITNESS_TIMEOUT, remaining))
+        except subprocess.TimeoutExpired:
+            raise Unestablished(f"{IPC_INCOMPLETE} Emitting the end witness timed out.") from None
+        except (OSError, subprocess.SubprocessError):
+            raise Unestablished(f"{IPC_INCOMPLETE} The end witness could not be emitted.") from None
+        try:
+            output, _ = self.process.communicate(
+                json.dumps({"pid": pid}).encode() + b"\n",
+                timeout=max(0, self.deadline - LOG_REAP_SECONDS - time.monotonic()),
+            )
+        except subprocess.TimeoutExpired:
+            raise Unestablished(f"{IPC_INCOMPLETE} The private stream verdict timed out.") from None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise Unestablished(f"{IPC_INCOMPLETE} The private stream verdict could not be collected.") from None
+        return ipc_verdict(self.process.returncode, output)
+
+
+@contextmanager
+def ipc_stream(*, logger_fixture=False, probe_timeout=IPC_PROBE_TIMEOUT):
+    """Open a private live stream and yield only after observing the start witness."""
+    deadline = time.monotonic() + probe_timeout
+    capture_deadline = deadline - IPC_PROBE_GRACE_SECONDS
+    ready_deadline = deadline - LOG_REAP_SECONDS
+    marker = f"l0-ipc-{uuid.uuid4()}"
+    mode = "logger-auth" if logger_fixture else "fixture"
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-B", str(PROBE_SCRIPT), "ipc-stream", marker, str(capture_deadline), mode],
+            env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        raise Unestablished(f"{IPC_INCOMPLETE} The private stream reader could not be started.") from None
+    try:
+        try:
+            fd = process.stdout.fileno()
+            if not select.select([fd], [], [], max(0, ready_deadline - time.monotonic()))[0]:
+                raise subprocess.TimeoutExpired([], 0)
+            response = os.read(fd, len(b"ready\n"))
+            if response != b"ready\n":
+                code = process.wait(timeout=max(0, ready_deadline - time.monotonic()))
+                if code:
+                    ipc_verdict(code, response)
+                raise Unestablished(f"{IPC_INCOMPLETE} The private stream reader returned an invalid handshake.")
+            if time.monotonic() >= capture_deadline:
+                raise subprocess.TimeoutExpired([], 0)
+        except subprocess.TimeoutExpired:
+            raise Unestablished(f"{IPC_INCOMPLETE} The stream did not become ready before its deadline.") from None
+        except OSError:
+            raise Unestablished(f"{IPC_INCOMPLETE} The stream readiness handshake could not be read.") from None
+        yield IpcStreamWindow(marker, process, deadline)
+    finally:
+        try:
+            if process.poll() is None:
+                # Let the reader reap log before falling back to killing its group.
+                process.terminate()
+                try:
+                    process.wait(timeout=LOG_REAP_SECONDS)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    try:
+                        process.wait(timeout=LOG_REAP_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        raise Unestablished(f"{IPC_INCOMPLETE} The stream could not be reaped.") from None
+        finally:
+            process.stdin.close()
+            process.stdout.close()
 
 
 class CodexTracePipe:
