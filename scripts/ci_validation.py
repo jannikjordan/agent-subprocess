@@ -45,9 +45,9 @@ def required_jobs(base: str, packaging: bool) -> list[str]:
     if base not in ("dev", "main"):
         raise ValueError(f"Unsupported verdict base {base!r}.")
     expected = [
-        f"Offline fixtures ({runner}{suffix})"
+        f"Fixtures ({runner}, Python {python})"
         for runner in FIXTURE_RUNNERS
-        for suffix in ("", ", Python 3.15")
+        for python in ("3.11", "3.15")
     ]
     if base == "main" or packaging:
         expected.append("Build artifacts / Python wheels and sdist")
@@ -90,7 +90,7 @@ def verify_pr_head(repo: str, number: int, base: str, sha: str) -> None:
 
 
 def verify_ci(repo: str, number: int, base: str, sha: str, run_id: int) -> None:
-    """Use one inventory result for the legacy gate and the base verdict."""
+    """Require the full CI inventory for the live PR candidate."""
     verify_pr_head(repo, number, base, sha)
     for dependency in ("CANDIDATE", "FIXTURES", "CLASSIFY"):
         if os.environ.get(dependency) != "success":
@@ -101,6 +101,7 @@ def verify_ci(repo: str, number: int, base: str, sha: str, run_id: int) -> None:
         raise ValueError(f"Expected Build artifacts to conclude {artifacts}.")
     jobs = paged(repo, f"actions/runs/{run_id}/jobs", "jobs", filter="latest")
     verify_inventory(jobs, required_jobs(base, packaging))
+    verify_pr_head(repo, number, base, sha)
 
 
 def matches_head(pr: dict, base: str, sha: str) -> bool:
@@ -523,11 +524,11 @@ def main() -> int:
     parser = ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("classifier")
-    for name in ("verify-ci", "verify-pr", "wait", "merge"):
+    for name in ("verify-ci", "wait", "merge"):
         command = commands.add_parser(name)
         command.add_argument("--pr", required=True, type=int)
         command.add_argument("--sha", required=True)
-        if name in ("verify-ci", "verify-pr"):
+        if name == "verify-ci":
             command.add_argument("--base", required=True)
         else:
             command.add_argument("--review", required=True, type=int)
@@ -557,8 +558,6 @@ def main() -> int:
             main_sha = git("rev-parse", "HEAD")
             if wait_for_sync_status(repo, args.pr, main_sha, args.sha) == "retry":
                 raise ValueError(f"An older head merged for sync PR #{args.pr}. Rerun Release to prepare a new PR.")
-        elif args.command == "verify-pr":
-            verify_pr_head(repo, args.pr, args.base, args.sha)
         elif args.command == "verify-ci":
             verify_ci(repo, args.pr, args.base, args.sha, int(os.environ["GITHUB_RUN_ID"]))
         else:

@@ -95,16 +95,12 @@ class ArgumentParser(package.ArgumentParser):
 def main() -> int:
     """Print the flags and, for GitHub Actions, write them as step outputs."""
     parser = ArgumentParser()
-    revisions = parser.add_mutually_exclusive_group(required=True)
-    revisions.add_argument("--base", help="the pull request's base commit")
-    revisions.add_argument("--all", action="store_true", help="set every flag (manual runs)")
-    parser.add_argument("--head", help="the pull request's head commit")
+    parser.add_argument("--base", required=True, help="the pull request's base commit")
+    parser.add_argument("--head", required=True, help="the pull request's head commit")
     parser.add_argument("--github-output", action="store_true", help="append the flags to $GITHUB_OUTPUT")
     args = parser.parse_args()
-    if args.base and not args.head:
-        parser.error("--base needs --head")
     try:
-        flags = dict.fromkeys(FLAGS, True) if args.all else classify(changed_paths(args.base, args.head))
+        flags = classify(changed_paths(args.base, args.head))
     except subprocess.CalledProcessError as error:
         print(f"Classification failed. git {error.cmd[1]}: {error.stderr.strip()}", file=sys.stderr)
         return 1

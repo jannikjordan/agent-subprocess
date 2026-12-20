@@ -7,11 +7,6 @@ on:
         description: Existing release/* branch ahead of main
         type: string
         required: true
-  workflow_call:
-    inputs:
-      branch:
-        type: string
-        required: true
 
 permissions: {}
 
@@ -56,6 +51,5 @@ jobs:
                 .head.repo.full_name == $repo and .user.login == "github-actions[bot]") | .number
             ' <<< "$prs") || { echo "A conflicting PR already exists for $BRANCH." >&2; exit 1; }
           fi
-          gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$number/requested_reviewers" \
-            -f 'reviewers[]=jannikjordan' --silent
+          # GitHub requests the code owner on the main PR.
           gh workflow run release-checks.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f pr="$number" -f base=main
