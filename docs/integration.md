@@ -129,9 +129,9 @@ without identifying expiry. Offer a retry with a new code.
 
 Codex `method="browser"` returns `unsupported_setting` before CLI launch.
 The [verification record](verification.md#host-authentication-qualification)
-covers Codex device sign-in on Linux and macOS. Windows device sign-in is
-unverified. The dialog example is tested offline. A live GUI smoke test
-is pending.
+covers Codex device sign-in on Linux and macOS, including success and
+timeout from a Linux GUI host. Windows device sign-in is unverified.
+The dialog example is tested offline.
 
 ### Claude Code sign-in
 

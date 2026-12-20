@@ -742,12 +742,13 @@ session. If that check fails, `gui_sign_in` reports `desktop_unavailable`
 and sign-in returns `auth_terminal_required` before launching login.
 Discovery can still report `not live-verified` for eligible sign-in and
 sign-out routes. The recorded live checks cover Codex device sign-in on
-Linux and macOS, Codex sign-out on macOS, and Claude terminal sign-in,
-status and sign-out on Linux. Claude GUI sign-in and cancellation passed
-live on Linux and Windows. On macOS, the terminal-free native CLI launch
-passed sign-in and cancellation from an Aqua session. Codex logout failed on
-the tested Linux profile without a Secret Service keyring. The library
-returned a fixed explanation for the provider's recognized failure reason.
+Linux and macOS, including success and timeout from a Linux GUI host.
+Codex sign-out passed on macOS. Claude terminal sign-in, status and sign-out
+passed on Linux. Claude GUI sign-in and cancellation passed live on Linux
+and Windows and in a macOS Aqua session. An SSH caller on macOS received the
+terminal sign-in remedy before launch. Codex logout failed on the tested
+Linux profile without a Secret Service keyring. The library returned a
+fixed explanation for the provider's recognized failure reason.
 [Authentication verification](verification.md#host-authentication-qualification)
 
 ## Workspace trust operations

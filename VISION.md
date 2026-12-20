@@ -146,6 +146,8 @@ belong to the consuming orchestrator.
    Version 0.10.0 added opt-in Linux CLI installation, Claude GUI sign-in
    on Linux and Windows, and detailed authentication inventory.
    [Provider setup](docs/integration.md#install-the-provider-cli)
+   Version 0.11.0 adds Claude GUI sign-in in macOS Aqua sessions.
+   [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
 4. **More languages.** Add the C# SDK, then the Node.js SDK. The first
