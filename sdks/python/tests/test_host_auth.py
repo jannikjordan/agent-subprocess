@@ -28,6 +28,7 @@ DEVICE_TIMEOUT_HINT = (
     "in ChatGPT Settings > Security."
 )
 GUI_TERMINAL_HINT = "Run `claude auth login` once in a terminal on this host, then try again."
+GUI_PLATFORMS = ("linux", "darwin", "win32")
 STALE_ID = "00000000-0000-4000-8000-00000000bbbb"
 OUT = {"account": None, "requiresOpenaiAuth": True}
 ELIGIBLE = {"account": {"type": "chatgpt", "planType": "plus", "email": None}, "requiresOpenaiAuth": True}
@@ -37,6 +38,15 @@ HANDSHAKE = [
                                  "platformFamily": "synthetic", "platformOs": "synthetic"}}},
     {"expect": {"method": "initialized"}, "exact": True},
 ]
+
+
+def macos_has_graphic_session():
+    import ctypes
+
+    security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    attributes = ctypes.c_uint32()
+    status = security.SessionGetInfo(ctypes.c_uint32(-1), None, ctypes.byref(attributes))
+    return status == 0 and bool(attributes.value & 0x0010)
 
 
 def read_account(number, result):
@@ -297,6 +307,9 @@ class HostAuthTest(IsolatedAsyncioTestCase):
     def gui_desktop(self):
         if sys.platform == "linux":
             self.enterContext(patch.dict(os.environ, {"DISPLAY": ":42"}))
+        elif sys.platform == "darwin":
+            if not macos_has_graphic_session():
+                self.skipTest("GUI launch cases need a macOS graphics login session")
         elif sys.platform == "win32":
             import ctypes
 
@@ -306,17 +319,12 @@ class HostAuthTest(IsolatedAsyncioTestCase):
             if session.value == 0:
                 self.skipTest("GUI launch cases need a Windows desktop session")
         else:
-            self.skipTest("Claude GUI launch is qualified only on Linux and Windows")
+            self.skipTest("Claude GUI launch is qualified only on Linux, macOS and Windows")
 
     async def test_claude_gui_success_without_terminal_or_login_output(self):
-        if sys.platform not in ("win32", "linux", "darwin"):
-            self.skipTest("This test needs a platform with a supported terminal helper")
+        self.gui_desktop()
         if await self.run_in_test_terminal():
             return
-        if sys.platform == "darwin":
-            await self.test_claude_gui_unqualified()
-            return
-        self.gui_desktop()
         self.enterContext(patch.dict(os.environ, {
             "DBUS_SESSION_BUS_ADDRESS": "unix:path=/fake-session",
             "BROWSER": "not-an-approved-browser-command",
@@ -351,6 +359,8 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         if sys.platform == "linux":
             self.assertEqual(login["env"]["DISPLAY"], ":42")
             self.assertEqual(login["env"]["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/fake-session")
+        elif sys.platform == "darwin":
+            self.assertIsNone(login["env"]["DBUS_SESSION_BUS_ADDRESS"])
         status = [row for row in rows if "--json" in row["argv"]]
         self.assertEqual(len(status), 2)
         self.assertEqual(status[0]["env"]["CLAUDE_CONFIG_DIR"], login["env"]["CLAUDE_CONFIG_DIR"])
@@ -409,7 +419,7 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         self.assertFalse(any(row["argv"] == ["auth", "login"] for row in launches(self.root, "claude")))
 
     async def test_claude_gui_unqualified(self):
-        if sys.platform in ("linux", "win32"):
+        if sys.platform in GUI_PLATFORMS:
             self.skipTest("This test exercises a platform without a qualified GUI route")
         cli = self.install_claude()
         client = Client(executables={"claude": cli})
@@ -423,16 +433,19 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         self.assertEqual(before, launches(self.root, "claude"))
 
     async def test_claude_gui_headless(self):
-        if sys.platform != "linux":
-            self.skipTest("This test exercises Linux desktop environment detection")
+        if sys.platform not in ("linux", "darwin"):
+            self.skipTest("This test exercises Linux and macOS headless detection")
         with patch.dict(os.environ):
             for name in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
                 os.environ.pop(name, None)
+            if sys.platform == "darwin" and macos_has_graphic_session():
+                os.environ["AGENT_SUBPROCESS_CORE_TEST_AUTH_HEADLESS"] = "1"
             cli = self.install_claude()
             client = Client(executables={"claude": cli})
             _, info = await client.list_providers(operation="auth")
             check = next(check for check in info.feature_status(operation="auth") if check.name == "gui_sign_in")
-            self.assertEqual((check.reason, check.remedy), ("desktop_unavailable", GUI_TERMINAL_HINT))
+            self.assertEqual((check.available, check.code, check.reason, check.remedy),
+                             (False, "auth_terminal_required", "desktop_unavailable", GUI_TERMINAL_HINT))
             async with client.start_sign_in("claude", method="gui") as sign_in:
                 result = await sign_in.wait()
             self.assertEqual((result.error.code, result.status, result.error.message),
@@ -554,8 +567,8 @@ class HostAuthTest(IsolatedAsyncioTestCase):
                     self.assertEqual(result.status, "signed_out")
 
     async def test_claude_gui_cancel_before_exec(self):
-        if sys.platform != "linux":
-            self.skipTest("The Unix pre-exec gate is exercised on qualified Linux")
+        if sys.platform not in ("linux", "darwin"):
+            self.skipTest("This test exercises the Unix pre-exec gate")
         self.gui_desktop()
         self.enterContext(patch.dict(os.environ, {
             "AGENT_SUBPROCESS_CORE_TEST_GATE_DELAY": "claude-auth-gui:5000",
@@ -570,8 +583,8 @@ class HostAuthTest(IsolatedAsyncioTestCase):
         self.assertFalse(any(row["argv"] == ["auth", "login"] for row in launches(self.root, "claude")))
 
     async def test_claude_gui_verifies_after_exec_gate_before_confirmation(self):
-        if sys.platform != "linux":
-            self.skipTest("The Unix exec-confirmation race is exercised on qualified Linux")
+        if sys.platform not in ("linux", "darwin"):
+            self.skipTest("This test exercises the Unix exec-confirmation race")
         self.gui_desktop()
         for interrupt in ("cancelled", "timed_out"):
             with self.subTest(interrupt=interrupt), patch.dict(os.environ):

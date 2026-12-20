@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Claude GUI sign-in supports macOS callers in an Aqua session. Headless callers receive terminal sign-in guidance. [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
+
 ## 0.10.0
 
 Released 2026-12-20.
