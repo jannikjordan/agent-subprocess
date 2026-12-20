@@ -380,12 +380,16 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   current main tip. If dev still needs main, recovery uses the same
   preparation lock as **Release** to create a missing sync PR or finish
   preparing an existing one. The same observer then picks up the checks
-  and merges the PR without an owner review or manual merge.
+  and merges the PR without an owner review or manual merge. If a
+  retargeted sync PR was closed or merged elsewhere, recovery opens a
+  fresh PR for the current main tip.
 - The merge request pins the tested head SHA and GitHub applies dev's
   branch rules. GitHub's merge API has no atomic destination precondition.
-  A concurrent retarget can therefore take effect between the dev base
-  check and the merge. The workflow rechecks the PR immediately after
-  the request and fails with the observed base if it changed.
+  A maintainer can retarget the PR in the short window between the final
+  dev base check and the merge. On main, branch rules require owner
+  approval and `ci-ok (main)`, which a sync dispatch cannot provide.
+  The workflow rechecks the PR immediately after the request and fails
+  with the observed base if it changed.
 - If sync conflicts, **Release** comments and leaves the PR open. The
   Orchestrator checks open sync PRs daily for conflicts that appear later.
 - The `OSV scan` workflow scans `core/Cargo.lock` and

@@ -533,29 +533,38 @@ class SyncTest(unittest.TestCase):
                 self.assertEqual(git("show", "-s", "--format=%P %T %s", child),
                                  f"{main} {tree} Sync main into dev (#7)")
 
-    def test_second_release_leases_retained_child_of_historical_bot_pr(self):
-        old_pr = sync_pr(CHILD, merged=True)
+    def test_recovery_opens_fresh_sync_after_historical_pr_closed_or_merged(self):
         fresh_pr = {**sync_pr(base=ci.STAGING_BASE, draft=True), "number": 8}
         next_child = "d" * 40
-        with (
-            patch.object(ci, "git", side_effect=[f"{CHILD}\t{ci.SYNC_REF}", "", f"{OLDER}\nSync main into dev (#7)",
-                                                 OLDER, "", ""]) as git,
-            patch.object(ci, "paged", return_value=[]),
-            patch.object(ci, "is_ancestor", side_effect=[False, True]),
-            patch.object(ci, "sync_commit", side_effect=[CHILD, next_child]) as commit,
-            patch.object(ci, "api", side_effect=[old_pr, fresh_pr, {**sync_pr(next_child, draft=True), "number": 8}]) as api,
-            patch.object(ci, "github") as gh,
-        ):
-            self.assertEqual(ci.update_sync_pr(REPO, MAIN), (8, next_child, MAIN))
-        self.assertEqual(commit.call_args_list, [call(OLDER, 7), call(MAIN, 8)])
-        self.assertEqual(api.call_args_list[0], call(REPO, "pulls/7"))
-        self.assertEqual(api.call_args_list[1].args[4:8], ("-f", f"base={ci.STAGING_BASE}", "-F", "draft=true"))
-        api.assert_called_with(REPO, "pulls/8", "--method", "PATCH", "-f", "base=dev")
-        gh.assert_called_once_with("pr", "ready", "8", "--repo", REPO)
-        self.assertEqual(git.call_args_list[-2:], [
-            call("push", f"--force-with-lease={ci.SYNC_REF}:{CHILD}", "origin", f"{MAIN}:{ci.SYNC_REF}"),
-            call("push", f"--force-with-lease={ci.SYNC_REF}:{MAIN}", "origin", f"{next_child}:{ci.SYNC_REF}"),
-        ])
+        draft = {**sync_pr(next_child, draft=True), "number": 8}
+        ready = {**draft, "draft": False}
+        for base, merged in (("dev", True), ("other", True), ("other", False)):
+            historical = {**sync_pr(CHILD, base=base, merged=merged), "state": "closed"}
+            with (
+                self.subTest(base=base, merged=merged),
+                patch.object(ci, "git", side_effect=[MAIN, OLDER, f"{CHILD}\t{ci.SYNC_REF}", "",
+                                                     f"{OLDER}\nSync main into dev (#7)", OLDER, "", ""]) as git,
+                patch.object(ci, "dev_contains", return_value=False),
+                patch.object(ci, "paged", return_value=[]),
+                patch.object(ci, "is_ancestor", side_effect=[False, True]),
+                patch.object(ci, "sync_commit", side_effect=[CHILD, next_child]) as commit,
+                patch.object(ci, "api", side_effect=[historical, fresh_pr, draft, ready]) as api,
+                patch.object(ci, "github") as gh,
+            ):
+                self.assertEqual(ci.sync_dev(REPO), (MAIN, 8, next_child))
+                self.assertEqual(commit.call_args_list, [call(OLDER, 7), call(MAIN, 8)])
+                self.assertEqual(api.call_args_list[0], call(REPO, "pulls/7"))
+                self.assertEqual(api.call_args_list[1].args[2:8],
+                                 ("--method", "POST", "-f", f"base={ci.STAGING_BASE}", "-F", "draft=true"))
+                self.assertEqual(api.call_args_list[2:], [
+                    call(REPO, "pulls/8", "--method", "PATCH", "-f", "base=dev"),
+                    call(REPO, "pulls/8"),
+                ])
+                gh.assert_called_once_with("pr", "ready", "8", "--repo", REPO)
+                self.assertEqual(git.call_args_list[-2:], [
+                    call("push", f"--force-with-lease={ci.SYNC_REF}:{CHILD}", "origin", f"{MAIN}:{ci.SYNC_REF}"),
+                    call("push", f"--force-with-lease={ci.SYNC_REF}:{MAIN}", "origin", f"{next_child}:{ci.SYNC_REF}"),
+                ])
 
     def test_ref_advanced_while_historical_pr_merged_an_older_head(self):
         with (
@@ -806,13 +815,15 @@ class SyncTest(unittest.TestCase):
                     call(REPO, "pulls/7"),
                 ])
 
-    def test_retargeted_sync_pr_is_refused_before_and_after_the_merge_request(self):
+    def test_retargeted_sync_pr_is_reported_without_retrying_the_merge(self):
         live = {**sync_pr(CHILD), "auto_merge": None}
-        retargeted = sync_pr(CHILD, base="other", merged=True)
-        for reads, requests in (
-            ([retargeted], 1),
-            ([live, {"merged": True}, retargeted], 3),
-            ([live, subprocess.CalledProcessError(1, ["gh", "api"]), retargeted], 3),
+        retargeted = sync_pr(CHILD, base="other")
+        for reads, paths in (
+            ([live, retargeted], ["pulls/7", "pulls/7"]),
+            ([live, live, {"merged": True}, sync_pr(CHILD, base="other", merged=True)],
+             ["pulls/7", "pulls/7", "pulls/7/merge", "pulls/7"]),
+            ([live, live, subprocess.CalledProcessError(1, ["gh", "api"]), retargeted],
+             ["pulls/7", "pulls/7", "pulls/7/merge", "pulls/7"]),
         ):
             with (
                 self.subTest(reads=reads),
@@ -823,9 +834,7 @@ class SyncTest(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, "Expected dev, found other"):
                     ci.wait_for_sync_status(REPO, 7, MAIN, CHILD)
-                self.assertEqual(api.call_count, requests)
-                if requests == 3:
-                    self.assertEqual(api.call_args_list[1].args[1], "pulls/7/merge")
+                self.assertEqual([request.args[1] for request in api.call_args_list], paths)
                 contains.assert_not_called()
                 gh.assert_not_called()
 
@@ -858,7 +867,7 @@ class SyncTest(unittest.TestCase):
     def test_automatically_replaces_failed_dispatch_once(self):
         live = {**sync_pr(CHILD), "auto_merge": None}
         with (
-            patch.object(ci, "api", side_effect=[live] * 5 + [{"merged": True}, sync_pr(CHILD, merged=True)]) as api,
+            patch.object(ci, "api", side_effect=[live] * 6 + [{"merged": True}, sync_pr(CHILD, merged=True)]) as api,
             patch.object(ci, "sync_dispatch_state", side_effect=[(0, "missing"), (50, "failed"),
                                                                 (50, "missing"), (51, "published")]) as state,
             patch.object(ci, "dev_contains", return_value=True),
@@ -873,7 +882,7 @@ class SyncTest(unittest.TestCase):
     def test_scheduled_sync_resumes_after_two_failed_dispatches(self):
         live = {**sync_pr(CHILD), "auto_merge": None}
         with (
-            patch.object(ci, "api", side_effect=[live] * 6 + [{"merged": True}, sync_pr(CHILD, merged=True)]) as api,
+            patch.object(ci, "api", side_effect=[live] * 7 + [{"merged": True}, sync_pr(CHILD, merged=True)]) as api,
             patch.object(ci, "sync_dispatch_state", side_effect=[
                 (50, "failed"), (50, "failed"), (51, "failed"),
                 (51, "failed"), (51, "failed"), (52, "published"),

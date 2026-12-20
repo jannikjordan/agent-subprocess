@@ -295,11 +295,11 @@ def dev_contains(main: str) -> bool:
     return is_ancestor(main, "FETCH_HEAD")
 
 
-def is_sync_pr(pr: dict, repo: str, *, base: str = "dev") -> bool:
-    """Recognize the bot's own sync PR independently of its state."""
+def is_sync_pr(pr: dict, repo: str, *, base: str | None = "dev") -> bool:
+    """Recognize the bot's own sync PR, optionally requiring its destination."""
     return (
         same_repo(pr, repo) and pr["head"]["ref"] == SYNC_BRANCH
-        and pr["base"]["ref"] == base and pr["user"]["login"] == BOT
+        and pr["user"]["login"] == BOT and (base is None or pr["base"]["ref"] == base)
     )
 
 
@@ -338,8 +338,9 @@ def sync_ref_is_owned(repo: str, old: str, main: str, pr: dict | None) -> bool:
     if pr is not None:
         return pr["number"] == number and pr["head"]["sha"] == old
     historical = api(repo, f"pulls/{number}")
+    # A closed PR can vouch for the reserved ref even if it was retargeted.
     # The ref can have advanced to a new child while the older head merged.
-    return (is_sync_pr(historical, repo) and historical["state"] == "closed"
+    return (is_sync_pr(historical, repo, base=None) and historical["state"] == "closed"
             and (historical["head"]["sha"] == old or historical["merged"]))
 
 
@@ -495,12 +496,12 @@ def merge_sync_pr(repo: str, number: int, main: str, head: str, pr: dict) -> str
     path = f"pulls/{number}"
     if pr["auto_merge"] is not None:
         github("pr", "merge", str(number), "--repo", repo, "--disable-auto")
-        pr = api(repo, path)
-        state = sync_pr_state(pr, repo, main, head)
-        if state != "open":
-            return state
-        if pr["auto_merge"] is not None:
-            raise ValueError("The previous sync auto-merge request is still armed.")
+    pr = api(repo, path)
+    state = sync_pr_state(pr, repo, main, head)
+    if state != "open":
+        return state
+    if pr["auto_merge"] is not None:
+        raise ValueError("A sync auto-merge request is still armed.")
     # The merge endpoint pins the head but has no destination precondition.
     # Check the PR again even if GitHub rejects the request.
     try:
