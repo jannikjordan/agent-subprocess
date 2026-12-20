@@ -71,13 +71,14 @@ responses.
 Release checks run the native IPC witness tests serially on macOS before
 the fixture suites. Each test starts a private NDJSON stream and waits to
 see a readiness beacon and the start witness before running the fixture.
-The reader gives delayed records a short interval after the end witness
-before stopping the stream. It drains both pipes and requires a counted
-NDJSON completion record and a clean exit. It checks for drops throughout
-the capture and uses the logger records' monotonic timestamps to assign
-evidence to the window. The filter selects messages tagged for that fixture,
-structured loss events, and known logd loss messages. The stream's separate
-drop reporting stays enabled. Startup, capture, and cleanup share a
+The reader waits for the end witness and every expected record from the
+fixture logger PID before stopping the stream. It drains both pipes and
+requires a counted NDJSON completion record and a clean exit. It checks
+for drops throughout the capture and uses the logger records' monotonic
+timestamps to assign evidence to the window. The filter selects messages
+tagged for that fixture, structured loss and drop events, and known loss
+messages from logd and securityd. The stream's separate drop reporting
+stays enabled. Startup, capture, and cleanup share a
 60-second deadline. Both tests must pass to establish the real-host
 coverage required by #107.
 
