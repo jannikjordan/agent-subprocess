@@ -25,6 +25,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       BRANCH: ${{ inputs.branch }}
+      CODE_OWNER: jannikjordan
     steps:
       - name: Open or reuse the release PR
         run: |
@@ -41,7 +42,9 @@ jobs:
           fi
           prs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
             -f state=open -f "head=${GITHUB_REPOSITORY_OWNER}:$BRANCH")
+          reused=false
           if [[ $(jq length <<< "$prs") == 0 ]]; then
+            # GitHub requests the code owner when the PR opens.
             number=$(gh api --method POST "repos/$GITHUB_REPOSITORY/pulls" \
               -f base=main -f head="$BRANCH" -f "title=Release ${BRANCH#release/}" \
               -f body='Promote the reviewed release branch into main.' --jq .number)
@@ -50,6 +53,34 @@ jobs:
               select(length == 1) | .[] | select(.base.ref == "main" and
                 .head.repo.full_name == $repo and .user.login == "github-actions[bot]") | .number
             ' <<< "$prs") || { echo "A conflicting PR already exists for $BRANCH." >&2; exit 1; }
+            reused=true
           fi
-          # GitHub requests the code owner on the main PR.
           gh workflow run release-checks.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f pr="$number" -f base=main
+
+          [[ "$reused" == true ]] || exit 0
+          pr_api="repos/$GITHUB_REPOSITORY/pulls/$number"
+          if ! live=$(gh api "$pr_api") || ! head=$(jq -er '
+            select(.state == "open" and .base.ref == "main")
+            | .head.sha | select(test("^[0-9a-f]{40}$"))
+          ' <<< "$live"); then
+            echo "::warning::Could not confirm the open release PR #$number for review recovery."
+            exit 0
+          fi
+          if jq -e --arg owner "$CODE_OWNER" 'any(.requested_reviewers[]; .login == $owner)' \
+            <<< "$live" > /dev/null; then
+            exit 0
+          fi
+          if ! reviews=$(gh api --paginate --slurp "$pr_api/reviews"); then
+            echo "::warning::Could not read reviews for release PR #$number."
+            exit 0
+          fi
+          if jq -e --arg owner "$CODE_OWNER" --arg head "$head" '
+            [ .[][] | select(.user.login == $owner and
+              (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")) ]
+            | max_by(.id) | .state == "APPROVED" and .commit_id == $head
+          ' <<< "$reviews" > /dev/null; then
+            exit 0
+          fi
+          if ! gh api --method POST "$pr_api/requested_reviewers" -f "reviewers[]=$CODE_OWNER" --silent; then
+            echo "::warning::Could not request the code owner for release PR #$number."
+          fi

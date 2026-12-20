@@ -123,9 +123,15 @@ prompts out of issues.
   entry before approval.
 - Run **Open release PR** with the existing `release/*` branch. The bot
   opens or reuses the PR into `main` and dispatches **Release checks** for
-  its head. GitHub requests the review from the owner listed in CODEOWNERS.
+  its head. GitHub requests the code owner when the PR opens. On reuse,
+  the bot restores the request if the owner has neither a pending request
+  nor an approval on the current head.
   Wait for `ci-ok (main)` on the final head before asking the owner to
   approve it.
+
+  The command runs the workflow file from the release branch. If that
+  branch predates the reviewer request fix, merge current `dev` into it
+  or recut it from `dev` before running the command.
 
   ```sh
   gh workflow run open-release-pr.yml --ref release/X.Y.Z -f branch=release/X.Y.Z
