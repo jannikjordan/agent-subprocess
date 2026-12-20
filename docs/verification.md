@@ -1007,8 +1007,9 @@ The fake CLI cases use synthetic status and do not open a browser.
 ### CLI installation
 
 Live Linux checks covered fresh install, no-change, upgrade, proxy use and
-cancellation. On Windows and macOS, `install_cli()` reports the manual-install
-remedy. [Installer details](providers.md#official-cli-installers)
+cancellation. On Windows and macOS, `install_cli()` reports `manual_install`
+by default and `update_override` for an explicit executable override.
+[Installer details](providers.md#official-cli-installers)
 
 ### Restricted Claude runs on Windows
 

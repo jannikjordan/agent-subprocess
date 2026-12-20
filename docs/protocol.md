@@ -375,9 +375,9 @@ shape with string-or-null `feature_checks.auth`. A core advertising
 `claude_gui_auth` also includes `operation_facts_v1.gui_sign_in` on opt-in
 auth inventory. It contains a nullable `reason`. A null reason means the
 Claude candidate passed preflight, with browser and callback checks
-deferred. On macOS, lack of desktop access in the caller's login session
-reports `desktop_unavailable`. A GUI sign-in request in that context finishes
-with `auth_terminal_required` before login launch. The SDK requires
+deferred. On macOS, if the desktop access check fails, inventory reports
+`desktop_unavailable` and a GUI sign-in request finishes with
+`auth_terminal_required` before login launch. The SDK requires
 `claude_gui_auth` before sending `method="gui"`.
 
 Progress frames have type `auth_event`, repeat the auth identity and

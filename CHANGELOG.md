@@ -8,11 +8,11 @@ Released 2026-12-20.
 
 ### Added
 
-- Claude GUI sign-in now works in macOS Aqua sessions. Without desktop access, inventory reports `desktop_unavailable` and sign-in returns `auth_terminal_required` before launch. Live macOS checks covered success, cancellation and SSH refusal. (#247) [Claude GUI sign-in](docs/verification.md#claude-gui-sign-in)
+- Claude GUI sign-in now works in macOS Aqua sessions. If the desktop check fails, inventory reports `desktop_unavailable` and sign-in returns `auth_terminal_required` before launch. Live macOS checks covered success, cancellation and SSH refusal. (#247) [Claude GUI sign-in](docs/verification.md#claude-gui-sign-in)
 
 ### Changes for consuming projects
 
-- Apps running in a macOS desktop session can offer Claude GUI sign-in. Check `ProviderInfo.feature_status(operation="auth")` for `gui_sign_in` before offering it. On macOS, `install_cli()` still reports the `manual_install` remedy. [Provider setup](docs/integration.md#sign-in-to-the-provider-cli)
+- Apps running in a macOS desktop session can offer Claude GUI sign-in. Check `ProviderInfo.feature_status(operation="auth")` for `gui_sign_in` before offering it. On macOS, `install_cli()` reports `manual_install` by default and `update_override` for an explicit executable override. [Provider setup](docs/integration.md#sign-in-to-the-provider-cli)
 
 ### Verification
 
