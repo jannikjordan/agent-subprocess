@@ -69,13 +69,19 @@ and `scripts/package.py check-source` on Linux, Windows and macOS 26
 responses.
 
 Release checks run the native IPC witness tests serially on macOS before
-the fixture suites. The tests use synthetic messages in the real unified
-log. Each test retries snapshots of the same witness window for up to 60
-seconds, including probe startup and reaping. Missing witnesses or a query
-timeout still fail the required job: skipping would remove the real-host
-coverage required by #107. This dedicated budget allows delayed log delivery
-on shared runners; ordinary live probes retain their 13-second query budget
-and campaign deadlines. Both tests must run and pass.
+the fixture suites. Each test starts a private NDJSON stream and waits to
+see a readiness beacon and the start witness before running the fixture.
+The reader stops the stream at the end witness and drains both pipes to
+check for drops, the NDJSON completion record, and a clean exit. The
+60-second budget covers startup and reaping. Both tests must pass to
+establish the real-host coverage required by #107.
+
+Provider audits still query the log store within their 13-second query
+budget and campaign deadline. They can filter on the provider PID, which
+may first arrive in the provider's account reply, and require the relevant
+auth diagnostics or a separate provider trace. Moving those audits to a
+stream would require wider capture before the provider PID is known.
+
 To run them from a checkout on macOS,
 use `PYTHONPATH=scripts python3 -B tests/live_native_witnesses.py`.
 

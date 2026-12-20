@@ -5,12 +5,14 @@ import json
 import os
 import re
 import select
+import signal
 import subprocess
 import sys
 import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from enum import IntEnum
 
 MAX_REPLY_BYTES = 64 * 1024
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -23,9 +25,56 @@ IPC_QUERY_SECONDS = 13
 IPC_PROBE_GRACE_SECONDS = LOG_REAP_SECONDS + 0.5
 IPC_PROBE_TIMEOUT = IPC_QUERY_SECONDS + IPC_PROBE_GRACE_SECONDS
 IPC_LOG_TIMEOUT, IPC_EVIDENCE_MISSING = 80, 81
+
+
+class StreamFailure(IntEnum):
+    """Fixed status codes for the private log stream protocol."""
+
+    LAUNCH = 82
+    BEACON = 83
+    START = 84
+    END = 85
+    SHUTDOWN = 86
+    LOSS = 87
+    FRAMING = 88
+    RECORD = 89
+    LIMIT = 90
+    DIAGNOSTIC = 91
+    FOOTER = 92
+    EXIT = 93
+    PID = 94
+    COVERAGE = 95
+    REAP = 96
+    IO = 97
+    CANCELLED = 98
+    EMIT = 99
+    MISSING_FOOTER = 100
+    COUNT = 101
+
+
 IPC_ERRORS = {
     IPC_LOG_TIMEOUT: "A unified log query exceeded its deadline.",
     IPC_EVIDENCE_MISSING: "The unified log did not deliver the required witnesses.",
+    StreamFailure.LAUNCH: "The unified log stream could not be launched.",
+    StreamFailure.BEACON: "The unified log stream did not deliver the readiness beacon.",
+    StreamFailure.START: "The unified log stream did not deliver the start witness.",
+    StreamFailure.END: "The unified log stream did not deliver the end witness.",
+    StreamFailure.SHUTDOWN: "The unified log stream did not finish shutting down before its deadline.",
+    StreamFailure.LOSS: "The unified log stream reported dropped records.",
+    StreamFailure.FRAMING: "The unified log stream returned a partial line.",
+    StreamFailure.RECORD: "The unified log stream returned a malformed or unknown NDJSON record.",
+    StreamFailure.LIMIT: "The unified log stream exceeded its byte limit.",
+    StreamFailure.DIAGNOSTIC: "The unified log stream returned unexpected diagnostic output.",
+    StreamFailure.FOOTER: "The unified log stream returned an invalid or misplaced completion record.",
+    StreamFailure.EXIT: "The unified log stream exited unsuccessfully.",
+    StreamFailure.PID: "The fixture PID was missing or invalid.",
+    StreamFailure.COVERAGE: "The streamed records did not establish the fixture IPC and auth window.",
+    StreamFailure.REAP: "The unified log process could not be reaped.",
+    StreamFailure.IO: "The private reader could not read or stop the unified log stream.",
+    StreamFailure.CANCELLED: "The unified log stream was cancelled.",
+    StreamFailure.EMIT: "The private reader could not emit the readiness or start witness.",
+    StreamFailure.MISSING_FOOTER: "The unified log stream closed without its completion record.",
+    StreamFailure.COUNT: "The unified log completion count did not match the records read.",
 }
 KEYCHAIN_IPC = frozenset({"com.apple.SecurityServer", "com.apple.securityd"})
 TRUST_IPC = frozenset({
@@ -48,6 +97,11 @@ TRACE_ERRORS = {
 }
 CODEX_TRACE_ENV = {"LOG_FORMAT": "json", "RUST_LOG": f"{APP_SERVER_TRACE}=trace,{LOGIN_TRACE}=info"}
 LOG_LOSS = r"(?:log|trace) (?:messages|events|data) (?:were )?(?:dropped|lost)"
+STREAM_LOSS = r"messages dropped during live streaming|lost (?:realtime|[><=~]*[\d,]+ unreliable) messages"
+STREAM_EVENT_TYPES = frozenset({
+    "activityCreateEvent", "activityTransitionEvent", "logEvent", "metricEvent", "signpostEvent",
+    "stateEvent", "timesyncEvent", "traceEvent", "userActionEvent",
+})
 HELPER_DENIAL = (
     r"Sandbox: (?:" + "|".join(sorted(AUTH_HELPERS)) + r")\(\d+\) deny\(\d+\) mach-lookup "
 )
@@ -62,6 +116,14 @@ class LogQueryTimeout(ValueError):
 
 class IpcEvidencePending(ValueError):
     """A complete query returned no evidence of the required coverage."""
+
+
+class IpcStreamError(ValueError):
+    """A stream check failed with an allowlisted reason."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(IPC_ERRORS[code])
 
 
 def reply_frames(stream, deadline):
@@ -228,6 +290,15 @@ def log_loss(event, message):
     return event.get("eventType") in {"lossEvent", "droppedEvent"} or re.search(LOG_LOSS, message, re.I) is not None
 
 
+def emit_ipc_marker(marker, edge, timeout):
+    """Write a credential-free unified log witness."""
+    subprocess.run(
+        [LOGGER_IMAGE, "-t", "agent-subprocess-live", f"{marker}:{edge}"],
+        env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        check=True, timeout=timeout,
+    )
+
+
 def ipc_bounds(events, marker, *, witness_image=None):
     """Find the exact witnesses and refuse loss anywhere in the query."""
     start, end = -1, None
@@ -385,27 +456,27 @@ def log_events(start, end, *filters, deadline, query_timeout=LOG_QUERY_SECONDS):
     return events[:-1]
 
 
-def ipc_predicate(marker, pid, authenticated, *, provider_trace=False, logger_fixture=False):
+def ipc_loss_predicate():
+    """Preserve textual and attributed loss reports through the log filter."""
+    helpers = ", ".join(json.dumps(name) for name in sorted(AUTH_HELPERS))
+    subsystems = ", ".join(json.dumps(name) for name in sorted(AUTH_SUBSYSTEMS))
+    return (
+        '((eventMessage CONTAINS[c] " dropped" OR eventMessage CONTAINS[c] " lost")'
+        ' AND (eventMessage CONTAINS[c] "log " OR eventMessage CONTAINS[c] "trace "))'
+        # A structured loss record can have only helper or subsystem attribution.
+        f" OR (process IN {{{helpers}}} OR subsystem IN {{{subsystems}}})"
+    )
+
+
+def ipc_predicate(marker, pid, authenticated, *, provider_trace=False):
     """Select the witnesses, relevant IPC and auth evidence, and log loss."""
     denials = f'eventMessage CONTAINS "({pid}) deny("'
     if authenticated:
         denials += " OR " + " OR ".join(
             f'eventMessage BEGINSWITH "Sandbox: {name}("' for name in sorted(AUTH_HELPERS)
         )
-    # Use string filters while log show scans the store. The reducer checks
-    # exact loss and denial patterns on the much smaller result set.
-    helpers = ", ".join(json.dumps(name) for name in sorted(AUTH_HELPERS))
-    subsystems = ", ".join(json.dumps(name) for name in sorted(AUTH_SUBSYSTEMS))
     witnesses = f'(eventMessage == "{marker}:start" OR eventMessage == "{marker}:end")'
-    loss = (
-        '((eventMessage CONTAINS[c] " dropped" OR eventMessage CONTAINS[c] " lost")'
-        ' AND (eventMessage CONTAINS[c] "log " OR eventMessage CONTAINS[c] "trace "))'
-        # A structured loss record can have only helper or subsystem attribution.
-        f" OR (process IN {{{helpers}}} OR subsystem IN {{{subsystems}}})"
-    )
-    if logger_fixture:
-        # Scope the fixture records without filtering out loss from other processes or levels.
-        return f'(process == "logger" AND ({witnesses} OR processID == {pid})) OR {loss}'
+    loss = ipc_loss_predicate()
     predicate = (
         f'{witnesses} OR (eventMessage BEGINSWITH "Sandbox: "'
         f' AND eventMessage CONTAINS " mach-lookup " AND ({denials})) OR {loss}'
@@ -416,17 +487,16 @@ def ipc_predicate(marker, pid, authenticated, *, provider_trace=False, logger_fi
     return predicate
 
 
-def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, logger_fixture=False, deadline=None):
+def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, deadline=None):
     """Read unified-log events in a separate process and emit a verdict only."""
-    predicate = ipc_predicate(marker, pid, authenticated, provider_trace=provider_trace, logger_fixture=logger_fixture)
+    predicate = ipc_predicate(marker, pid, authenticated, provider_trace=provider_trace)
     # The supervisor supplies the remaining campaign or dedicated host-check budget.
     deadline = deadline if deadline is not None else time.monotonic() + IPC_QUERY_SECONDS
     seen = IpcEvidence()
     while True:
         events = log_events(start, end, "--predicate", predicate, deadline=deadline, query_timeout=None)
         try:
-            verdict = ipc_from_events(events, marker, pid, authenticated, provider_trace=provider_trace,
-                                      logger_fixture=logger_fixture, seen=seen)
+            verdict = ipc_from_events(events, marker, pid, authenticated, provider_trace=provider_trace, seen=seen)
         except IpcEvidencePending:
             time.sleep(min(0.1, max(0, deadline - time.monotonic())))
             if time.monotonic() >= deadline:
@@ -437,13 +507,167 @@ def ipc(start, end, marker, pid, authenticated, *, provider_trace=False, logger_
             return verdict
 
 
+def stream_command():
+    """Select logger records and leave live-drop reporting enabled."""
+    predicate = (
+        f'(process == "logger") OR {ipc_loss_predicate()} OR (type == "lossEvent")'
+        ' OR (eventMessage CONTAINS[c] "messages dropped during live streaming")'
+    )
+    return [*LOG_COMMAND, "stream", "--style", "ndjson", "--info", "--debug", "--predicate", predicate]
+
+
+def stream_ipc_events(marker, deadline, ready):
+    """Capture privately from subscription proof through a drained SIGINT shutdown."""
+    try:
+        process = subprocess.Popen(
+            stream_command(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError:
+        raise IpcStreamError(StreamFailure.LAUNCH) from None
+    streams = {process.stdout.fileno(): bytearray(), process.stderr.fileno(): bytearray()}
+    stdout = process.stdout.fileno()
+    events = []
+    remaining = MAX_LOG_BYTES
+    beacon_at = 0.0
+    stage = StreamFailure.BEACON
+    finished = banner_seen = False
+
+    def emit(edge):
+        try:
+            emit_ipc_marker(marker, edge, min(2, max(0, deadline - time.monotonic())))
+        except (OSError, subprocess.SubprocessError):
+            raise IpcStreamError(StreamFailure.EMIT) from None
+
+    try:
+        while streams:
+            now = time.monotonic()
+            if now >= deadline:
+                raise IpcStreamError(stage)
+            if stage == StreamFailure.BEACON and now >= beacon_at:
+                emit("ready")
+                beacon_at = time.monotonic() + 0.2
+            wake = min(deadline, beacon_at) if stage == StreamFailure.BEACON else deadline
+            for fd in select.select(list(streams), [], [], max(0, wake - time.monotonic()))[0]:
+                chunk = os.read(fd, 8192)
+                pending = streams[fd]
+                if not chunk:
+                    if pending:
+                        raise IpcStreamError(StreamFailure.FRAMING)
+                    del streams[fd]
+                    continue
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise IpcStreamError(StreamFailure.LIMIT)
+                lines = (pending + chunk).split(b"\n")
+                streams[fd] = lines.pop()
+                for line in lines:
+                    if line.startswith(b"=== Messages dropped during live streaming"):
+                        raise IpcStreamError(StreamFailure.LOSS)
+                    if fd == stdout and not line.strip():
+                        # The NDJSON formatter separates the last event and footer with a blank line.
+                        continue
+                    if (
+                        fd == stdout and not banner_seen and not events
+                        and re.fullmatch(rb'Filtering the log data using ".+"', line)
+                    ):
+                        banner_seen = True
+                        continue
+                    if fd != stdout:
+                        raise IpcStreamError(StreamFailure.DIAGNOSTIC)
+                    if finished:
+                        raise IpcStreamError(StreamFailure.FOOTER)
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, RecursionError):
+                        raise IpcStreamError(StreamFailure.RECORD) from None
+                    if not isinstance(event, dict):
+                        raise IpcStreamError(StreamFailure.RECORD)
+                    if "finished" in event:
+                        count = event.get("count")
+                        if (
+                            stage != StreamFailure.SHUTDOWN or set(event) != {"finished", "count"}
+                            or event["finished"] != 1 or type(count) is not int
+                        ):
+                            raise IpcStreamError(StreamFailure.FOOTER)
+                        if count != len(events):
+                            raise IpcStreamError(StreamFailure.COUNT)
+                        finished = True
+                        continue
+                    message = event.get("eventMessage", "")
+                    if not isinstance(message, str) or not isinstance(event.get("eventType"), str):
+                        raise IpcStreamError(StreamFailure.RECORD)
+                    if "lossCount" in event or log_loss(event, message) or re.search(STREAM_LOSS, message, re.I):
+                        raise IpcStreamError(StreamFailure.LOSS)
+                    if event["eventType"] not in STREAM_EVENT_TYPES:
+                        raise IpcStreamError(StreamFailure.RECORD)
+                    events.append(event)
+                    if event.get("processImagePath") != LOGGER_IMAGE:
+                        continue
+                    if stage == StreamFailure.BEACON and message == f"{marker}:ready":
+                        stage = StreamFailure.START
+                        emit("start")
+                    elif stage == StreamFailure.START and message == f"{marker}:start":
+                        stage = StreamFailure.END
+                        ready()
+                    elif stage == StreamFailure.END and message == f"{marker}:end":
+                        if process.poll() is not None:
+                            raise IpcStreamError(StreamFailure.MISSING_FOOTER)
+                        process.send_signal(signal.SIGINT)
+                        stage = StreamFailure.SHUTDOWN
+        if process.wait(timeout=max(0, deadline - time.monotonic())):
+            raise IpcStreamError(StreamFailure.EXIT)
+        if not finished:
+            raise IpcStreamError(StreamFailure.MISSING_FOOTER if stage == StreamFailure.SHUTDOWN else stage)
+        if time.monotonic() >= deadline:
+            raise IpcStreamError(stage)
+        return events
+    except subprocess.TimeoutExpired:
+        raise IpcStreamError(stage) from None
+    except OSError:
+        raise IpcStreamError(StreamFailure.IO) from None
+    finally:
+        process.stdout.close()
+        process.stderr.close()
+        if process.poll() is None:
+            process.kill()
+            try:
+                process.wait(timeout=LOG_REAP_SECONDS)
+            except subprocess.TimeoutExpired:
+                raise IpcStreamError(StreamFailure.REAP) from None
+
+
+def stream_ipc(marker, deadline, logger_fixture):
+    """Return only the readiness handshake and reduced fixture verdict."""
+    events = stream_ipc_events(marker, deadline, lambda: print("ready", flush=True))
+    try:
+        frames = list(reply_frames(sys.stdin.buffer, deadline))
+    except (OSError, ValueError, RecursionError):
+        raise IpcStreamError(StreamFailure.PID) from None
+    if len(frames) != 1 or set(frames[0]) != {"pid"} or type(pid := frames[0]["pid"]) is not int or pid <= 0:
+        raise IpcStreamError(StreamFailure.PID)
+    try:
+        return ipc_from_events(events, marker, pid, logger_fixture, logger_fixture=True)
+    except ValueError:
+        raise IpcStreamError(StreamFailure.COVERAGE) from None
+
+
+def cancel_stream(_signal, _frame):
+    """Unwind through stream cleanup if the supervisor aborts the fixture."""
+    raise IpcStreamError(StreamFailure.CANCELLED)
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:2] == ["ipc"]:
             start, end, marker, pid, mode, deadline = sys.argv[2:]
-            print(json.dumps(ipc(start, end, marker, int(pid), mode in {"auth", "trace", "logger-auth"},
-                                 provider_trace=mode == "trace", logger_fixture=mode == "logger-auth",
+            print(json.dumps(ipc(start, end, marker, int(pid), mode in {"auth", "trace"},
+                                 provider_trace=mode == "trace",
                                  deadline=float(deadline))))
+            code = 0
+        elif sys.argv[1:2] == ["ipc-stream"]:
+            marker, deadline, mode = sys.argv[2:]
+            signal.signal(signal.SIGTERM, cancel_stream)
+            print(json.dumps(stream_ipc(marker, float(deadline), mode == "logger-auth")))
             code = 0
         elif sys.argv[1:2] == ["trace"]:
             code = read_auth_trace(0, float(sys.argv[2]), {"thread/start", "thread/resume"})
@@ -452,6 +676,8 @@ if __name__ == "__main__":
                            signed_out=sys.argv[1] == "backend", report_pid=True)
         else:
             code = account(sys.argv[1:])
+    except IpcStreamError as error:
+        code = error.code
     except LogQueryTimeout:
         code = IPC_LOG_TIMEOUT
     except IpcEvidencePending:
