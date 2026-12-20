@@ -126,25 +126,13 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.reconcile.outputs.pr != '' &&
           needs.reconcile.outputs.main_sha != '' && needs.reconcile.outputs.head_sha != '' }}
-    concurrency:
-      group: release-sync-pr-${{ needs.reconcile.outputs.pr }}
-      cancel-in-progress: false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 195
     permissions:
       actions: write
       statuses: read
       contents: write
       pull-requests: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.reconcile.outputs.main_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Wait for the prepared sync PR
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ needs.reconcile.outputs.pr }}
-          HEAD_SHA: ${{ needs.reconcile.outputs.head_sha }}
-        run: python3 scripts/ci_validation.py finish-sync --pr "$PR" --sha "$HEAD_SHA"
+    uses: ./.github/workflows/finish-sync.yml
+    with:
+      pr: ${{ needs.reconcile.outputs.pr }}
+      main_sha: ${{ needs.reconcile.outputs.main_sha }}
+      head_sha: ${{ needs.reconcile.outputs.head_sha }}
