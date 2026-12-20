@@ -20,7 +20,7 @@ const TERMINAL_REMEDY: &str =
     "Run `claude auth login` once in a terminal on this host, then try again.";
 
 fn gui_platform() -> Result<()> {
-    if cfg!(any(target_os = "linux", windows)) {
+    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         Ok(())
     } else {
         Err(Failure::new("unqualified_platform", TERMINAL_REMEDY).into())
@@ -34,7 +34,9 @@ fn gui_desktop() -> Result<()> {
         .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()));
     #[cfg(windows)]
     let headless = process::auth_in_session_zero();
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    let headless = !caller_has_graphic_session();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let headless = false;
     if headless {
         return Err(terminal_required().into());
@@ -46,6 +48,33 @@ fn gui_desktop() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn caller_has_graphic_session() -> bool {
+    const CALLER_SECURITY_SESSION: u32 = u32::MAX;
+    const SESSION_HAS_GRAPHIC_ACCESS: u32 = 0x0010;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SessionGetInfo(session: u32, session_id: *mut u32, attributes: *mut u32) -> i32;
+    }
+
+    #[cfg(debug_assertions)]
+    if crate::hooks::enabled(crate::hooks::AUTH_HEADLESS) {
+        return false;
+    }
+    // Query the caller's login session even if another user owns the console.
+    // SAFETY: The session ID output is optional and attributes is writable.
+    let mut attributes = 0;
+    let status = unsafe {
+        SessionGetInfo(
+            CALLER_SECURITY_SESSION,
+            std::ptr::null_mut(),
+            &mut attributes,
+        )
+    };
+    status == 0 && attributes & SESSION_HAS_GRAPHIC_ACCESS != 0
 }
 
 fn terminal_required() -> Failure {

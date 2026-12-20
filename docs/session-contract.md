@@ -737,14 +737,17 @@ Use `list_providers(operation="auth")` and
 Both providers return entries for status, browser, device, GUI, terminal and
 sign-out. Codex offers device sign-in. Claude offers GUI sign-in on qualified
 desktops and terminal sign-in when the caller provides supported handles.
+On macOS, the GUI route requires graphics access in the caller's login
+session. If that check fails, `gui_sign_in` reports `desktop_unavailable`
+and sign-in returns `auth_terminal_required` before launching login.
 Discovery can still report `not live-verified` for eligible sign-in and
 sign-out routes. The recorded live checks cover Codex device sign-in on
 Linux and macOS, Codex sign-out on macOS, and Claude terminal sign-in,
 status and sign-out on Linux. Claude GUI sign-in and cancellation passed
-live on Linux and Windows. On macOS, the GUI route reports
-`unqualified_platform`. Codex logout failed on the tested Linux
-profile without a Secret Service keyring. The library returned a fixed
-explanation for the provider's recognized failure reason.
+live on Linux and Windows. On macOS, the terminal-free native CLI launch
+passed sign-in and cancellation from an Aqua session. Codex logout failed on
+the tested Linux profile without a Secret Service keyring. The library
+returned a fixed explanation for the provider's recognized failure reason.
 [Authentication verification](verification.md#host-authentication-qualification)
 
 ## Workspace trust operations

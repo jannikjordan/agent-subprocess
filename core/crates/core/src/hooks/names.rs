@@ -7,6 +7,9 @@ pub const APPLICATIONS: &str = "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS";
 /// Drops discovery candidates outside this directory and reports them on
 /// stderr. Also confines writer claims and the fake Windows Codex profile.
 pub const CONFINE: &str = "AGENT_SUBPROCESS_CORE_TEST_CONFINE";
+/// Treat the macOS caller's session as headless.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+pub const AUTH_HEADLESS: &str = "AGENT_SUBPROCESS_CORE_TEST_AUTH_HEADLESS";
 /// Linux account home for production-layout claim tests, still verified from `/`.
 pub const CLAIM_ACCOUNT_HOME: &str = "AGENT_SUBPROCESS_CORE_TEST_CLAIM_ACCOUNT_HOME";
 /// `<label>:<milliseconds>`: hold the spawn of that invocation after the process exists.

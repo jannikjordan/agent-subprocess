@@ -135,11 +135,13 @@ is pending.
 
 ### Claude Code sign-in
 
-On Linux and Windows, check `gui_sign_in` in
+On Linux, macOS and Windows, check `gui_sign_in` in
 `ProviderInfo.feature_status(operation="auth")` before offering Claude sign-in.
 Claude Code opens a browser on the CLI host. The user must be able to access
-that desktop. Browser availability and callback completion are checked
-during the sign-in attempt.
+that desktop. On macOS, run the app in the user's Aqua session. A plain SSH
+session or system LaunchDaemon gets `desktop_unavailable` in the feature
+check. Browser availability and callback completion are checked during the
+sign-in attempt.
 
 ```python
 async with client.start_sign_in("claude", method="gui", deadline_seconds=300) as sign_in:
@@ -150,7 +152,7 @@ Show the result's error message if the attempt fails. For
 `auth_terminal_required` or `unqualified_platform`, the action is
 “Run `claude auth login` once in a terminal on this host, then try again.”
 The SDK also supplies that guidance if a launched GUI attempt times out
-with a signed-out or unknown account. macOS uses the terminal route.
+with a signed-out or unknown account.
 [Terminal sign-in API](session-contract.md#host-authentication)
 
 ## Wait for a one-shot result
