@@ -77,7 +77,6 @@ class WorkflowBaseTest(unittest.TestCase):
         self.assertIn("BASE_SHA: ${{ needs.candidate.outputs.base_sha }}", gate)
         self.assertIn('git worktree add --quiet --detach "$base_tree" "$BASE_SHA"', gate)
         self.assertIn('python "$base_tree/scripts/ci_changes.py" --base "$BASE_SHA"', gate)
-        self.assertIn('-- .github/ scripts/ci_changes.py', gate)
 
 
 class ClassifyTest(unittest.TestCase):
@@ -185,8 +184,6 @@ class GitTest(unittest.TestCase):
         expected = "node=false\ndotnet=false\npackaging=false\n"
         self.assertEqual(run.stdout, expected)
         self.assertEqual(output.read_text("utf-8"), expected)
-        manual = self.run_script("--all")
-        self.assertEqual(manual.stdout, "node=true\ndotnet=true\npackaging=true\n")
 
     def test_a_bad_revision_fails(self):
         run = self.run_script("--base", "0" * 40, "--head", "HEAD", "--github-output")

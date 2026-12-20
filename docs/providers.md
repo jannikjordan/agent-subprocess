@@ -342,7 +342,8 @@ It validates account RPC responses at runtime. `account/read` sets
 the user completes it in ChatGPT on any device. If Codex reports device code
 authorization is disabled, the library returns `auth_device_disabled`.
 See the [Python GUI flow](integration.md#codex-device-sign-in-from-a-gui).
-Device sign-in passed live on Linux and macOS. Sign-out passed on macOS.
+Device sign-in passed live on Linux and macOS. The Linux GUI checks covered
+success and timeout. Sign-out passed on macOS.
 Codex logout failed on the tested Linux profile without a Secret Service
 keyring. The library returned a fixed explanation for the provider's
 recognized failure reason.
@@ -373,19 +374,21 @@ in its `auth --help` output. Logout requires a zero exit and a fresh
 signed-out snapshot, including when the account was already signed out.
 
 GUI sign-in runs exactly `claude auth login` with null standard handles on
-qualified Linux and Windows hosts. The CLI opens the browser on the same host
-and handles the callback. Linux forwards `DISPLAY` and
+qualified Linux, macOS and Windows hosts. The CLI opens the browser on the
+same host and handles the callback. Linux forwards `DISPLAY` and
 `DBUS_SESSION_BUS_ADDRESS` from the worker environment. The Unix process
 starts a new session without a controlling terminal. Windows uses a
 contained process without a console window. The core discards login output
 at the OS handles. It does not collect URLs or codes.
 
-The core refuses a known headless context and reports
-`unqualified_platform` on macOS. A positive inventory check leaves browser
-and callback checks deferred. GUI sign-in requires safe cleanup, exit zero
-and a fresh eligible account from the same credential store. If the CLI
-needs a pasted code, finish sign-in with `claude auth login` in a terminal
-on the CLI host.
+On macOS, the core checks for graphics access in the caller's own login
+session. A caller in an Aqua session can use the GUI route. A headless
+caller, such as a plain SSH session or a system LaunchDaemon, gets
+`desktop_unavailable` in inventory and `auth_terminal_required` before launch.
+A positive inventory check leaves browser and callback checks deferred.
+GUI sign-in requires safe cleanup, exit zero and a fresh eligible account
+from the same credential store. If the CLI needs a pasted code, finish
+sign-in with `claude auth login` in a terminal on the CLI host.
 
 Terminal sign-in launches exactly `claude auth login` in the caller's
 foreground controlling terminal on macOS and Linux or existing console on
@@ -396,9 +399,9 @@ is unavailable. The library passes direct handles and emits an empty
 terminal-started event. Whoever provides the terminal can see what Claude
 prints, just as when the user runs `claude auth login` there.
 
-On macOS, the core repeatedly lists descendants during sign-in and cleanup.
-It watches observed descendants that leave Claude's process group without
-signalling their reusable process IDs. If any remains after the sign-in
+On macOS, the core repeatedly lists descendants during GUI and terminal
+sign-in and cleanup. It watches observed descendants that leave Claude's
+process group without signalling their reusable process IDs. If any remains after the sign-in
 deadline and a short grace period, sign-in fails with unknown account state
 and skips the status probe. A descendant can keep running after sign-in
 ends, including one that reparented before the core observed it. Helpers

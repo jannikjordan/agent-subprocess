@@ -69,13 +69,25 @@ and `scripts/package.py check-source` on Linux, Windows and macOS 26
 responses.
 
 Release checks run the native IPC witness tests serially on macOS before
-the fixture suites. The tests use synthetic messages in the real unified
-log. Each test retries snapshots of the same witness window for up to 60
-seconds, including probe startup and reaping. Missing witnesses or a query
-timeout still fail the required job: skipping would remove the real-host
-coverage required by #107. This dedicated budget allows delayed log delivery
-on shared runners; ordinary live probes retain their 13-second query budget
-and campaign deadlines. Both tests must run and pass.
+the fixture suites. Each test starts a private NDJSON stream and waits to
+see a readiness beacon and the start witness before running the fixture.
+The reader waits for the end witness and every expected record from the
+fixture logger PID before stopping the stream. It drains both pipes and
+requires a counted NDJSON completion record and a clean exit. It checks
+for drops throughout the capture and uses the logger records' monotonic
+timestamps to assign evidence to the window. The filter selects messages
+tagged for that fixture, structured loss and drop events, and known loss
+messages from logd and securityd. The stream's separate drop reporting
+stays enabled. Startup, capture, and cleanup share a
+60-second deadline. Both tests must pass to establish the real-host
+coverage required by #107.
+
+Provider audits still query the log store within their 13-second query
+budget and campaign deadline. They can filter on the provider PID, which
+may first arrive in the provider's account reply, and require the relevant
+auth diagnostics or a separate provider trace. Moving those audits to a
+stream would require wider capture before the provider PID is known.
+
 To run them from a checkout on macOS,
 use `PYTHONPATH=scripts python3 -B tests/live_native_witnesses.py`.
 
@@ -561,6 +573,9 @@ sign-out passed on macOS. Codex logout failed on the tested Linux profile
 without a Secret Service keyring. The library returned a fixed explanation
 for the provider's recognized failure reason.
 
+Live checks from a Linux GUI host covered successful Codex device sign-in
+and a sign-in attempt that reached its deadline.
+
 Windows device sign-in and sign-out, successful Linux sign-out with a
 working Secret Service keyring, cancellation during a live device sign-in,
 and the effect of logout on other signed-in sessions remain unverified.
@@ -962,15 +977,39 @@ In headless tests the CLI stayed active until the harness stopped it.
 
 The Python SDK passed live GUI sign-in and cancellation checks on Linux and
 Windows. No visible console window appeared during the live Windows GUI check.
-On macOS, the GUI route reports `unqualified_platform`. The fake CLI cases
-use synthetic status and do not open a browser.
+
+On 2026-12-20, Claude CLI 2.1.352 completed terminal-free sign-in from an
+Aqua session on macOS 26.6.1 arm64 in 15.4 seconds. The default browser
+opened and the isolated account passed the status check. Cancellation in
+a separate attempt stopped the login process group and closed its callback
+listener.
+
+The public Python SDK passed live checks on revision `4643135` with
+macOS 26.6.1 arm64 and Claude CLI 2.1.352. The desktop checks used an
+administrator's Aqua session and an isolated `CLAUDE_CONFIG_DIR`.
+
+- In Aqua, `gui_sign_in` was available with browser and callback checks
+  deferred. In plain SSH, inventory reported `desktop_unavailable`.
+  Starting GUI sign-in from SSH emitted a failed `AuthFinished` with
+  `auth_terminal_required` after 1.0 seconds, without launching a login
+  process.
+- GUI sign-in emitted `AuthStarted`, `AuthGuiStarted` and `AuthFinished`
+  and returned `succeeded` with `signed_in_eligible`. The isolated
+  configuration used a separate Keychain service and no login process
+  survived.
+- Cancelling immediately after `AuthGuiStarted` returned `cancelled`
+  with `signed_out`. The login process group went from one process to zero.
+- A Haiku turn through the SDK succeeded using the default store.
+
+The fake CLI cases use synthetic status and do not open a browser.
 [Host auth tests](../sdks/python/tests/test_host_auth.py)
 
 ### CLI installation
 
 Live Linux checks covered fresh install, no-change, upgrade, proxy use and
-cancellation. On Windows and macOS, `install_cli()` reports the manual-install
-remedy. [Installer details](providers.md#official-cli-installers)
+cancellation. On Windows and macOS, `install_cli()` reports `manual_install`
+by default and `update_override` for an explicit executable override.
+[Installer details](providers.md#official-cli-installers)
 
 ### Restricted Claude runs on Windows
 

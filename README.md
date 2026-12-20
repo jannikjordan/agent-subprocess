@@ -24,7 +24,7 @@ requested permissions.
 - Check CLI compatibility before sending a prompt and run
   [official installers on qualified Linux systems](docs/integration.md#install-the-provider-cli).
 - Offer [Claude GUI sign-in](docs/integration.md#claude-code-sign-in)
-  on Linux and Windows.
+  on qualified Linux, macOS and Windows desktops.
 - Manage [CLI sign-in and sign-out](docs/session-contract.md#host-authentication)
   and [native workspace trust](docs/integration.md#maintain-native-workspace-trust)
   from the Python SDK.

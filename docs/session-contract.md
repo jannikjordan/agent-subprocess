@@ -684,7 +684,7 @@ The same status and sign-out calls accept `"claude"`. For the default
 Claude credential store, auth leaves `CLAUDE_CONFIG_DIR` unset. A configured
 store is passed to the CLI explicitly.
 
-On qualified Linux and Windows desktops,
+On qualified Linux, macOS and Windows desktops,
 `client.start_sign_in("claude", method="gui")` lets Claude Code start its own
 browser flow on the CLI host. `AuthGuiStarted` confirms the CLI launch and
 carries only a sequence number. The CLI manages input, output and credentials.
@@ -737,14 +737,18 @@ Use `list_providers(operation="auth")` and
 Both providers return entries for status, browser, device, GUI, terminal and
 sign-out. Codex offers device sign-in. Claude offers GUI sign-in on qualified
 desktops and terminal sign-in when the caller provides supported handles.
+On macOS, the GUI route requires graphics access in the caller's login
+session. If that check fails, `gui_sign_in` reports `desktop_unavailable`
+and sign-in returns `auth_terminal_required` before launching login.
 Discovery can still report `not live-verified` for eligible sign-in and
 sign-out routes. The recorded live checks cover Codex device sign-in on
-Linux and macOS, Codex sign-out on macOS, and Claude terminal sign-in,
-status and sign-out on Linux. Claude GUI sign-in and cancellation passed
-live on Linux and Windows. On macOS, the GUI route reports
-`unqualified_platform`. Codex logout failed on the tested Linux
-profile without a Secret Service keyring. The library returned a fixed
-explanation for the provider's recognized failure reason.
+Linux and macOS, including success and timeout from a Linux GUI host.
+Codex sign-out passed on macOS. Claude terminal sign-in, status and sign-out
+passed on Linux. Claude GUI sign-in and cancellation passed live on Linux
+and Windows and in a macOS Aqua session. An SSH caller on macOS received the
+terminal sign-in remedy before launch. Codex logout failed on the tested
+Linux profile without a Secret Service keyring. The library returned a
+fixed explanation for the provider's recognized failure reason.
 [Authentication verification](verification.md#host-authentication-qualification)
 
 ## Workspace trust operations

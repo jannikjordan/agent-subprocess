@@ -25,7 +25,7 @@ SDK and build the core from that same checkout with a
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
-git checkout v0.10.0
+git checkout v0.11.0
 python -m pip install ./sdks/python
 cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 ```
@@ -122,9 +122,21 @@ prompts out of issues.
   anything stale. The release reviewer checks the same files against the
   entry before approval.
 - Run **Open release PR** with the existing `release/*` branch. The bot
-  opens the PR into `main`, requests @jannikjordan and dispatches **Release
-  checks** for its head. Wait for `ci-ok (main)` on the final head before
-  asking the owner to approve it.
+  opens or reuses the PR into `main` and dispatches **Release checks** for
+  its head. GitHub requests the code owner when the PR opens. On reuse,
+  the bot restores the request if the owner has neither a pending request
+  nor an approval on the current head.
+  Wait for `ci-ok (main)` on the final head before asking the owner to
+  approve it.
+
+  The command runs the workflow file from the release branch. If that
+  branch predates the reviewer request fix, merge current `dev` into it
+  or recut it from `dev` before running the command.
+
+  ```sh
+  gh workflow run open-release-pr.yml --ref release/X.Y.Z -f branch=release/X.Y.Z
+  ```
+
 - **Release** waits for successful checks on the approved head and merges
   with a merge commit. If the workflow token cannot merge, the owner can
   merge manually when the branch requirements pass. A manual merge starts
@@ -143,7 +155,7 @@ prompts out of issues.
 - Run **Publish release** manually on any branch to rehearse a release. It
   checks the assets and prints what it would publish with a read-only token.
 
-## Branch checks and rollout
+## Branch checks
 
 GitHub requires `ci-ok (dev)` on dev and `ci-ok (main)` on main. The main
 ruleset also requires a code owner approval, dismisses stale reviews and
@@ -151,6 +163,11 @@ requires the branch to be up to date. GitHub Actions app 15368 supplies both
 checks. Any repository workflow can emit a check from that app, so the
 repository trusts its collaborators and reviews their automation changes.
 GitHub applies the live target branch rules when merging.
+
+The verdict checks all six fixture jobs and requires the artifact builds
+and packaged smoke tests for main, sync PRs and dev changes that require
+packaging. The base revision's classifier decides whether a dev change
+needs packaging.
 
 Changing a PR's base dispatches CI for its new target. Title and body edits
 leave the suite alone. CI deduplicates runs for the same PR, head and base.
@@ -170,20 +187,12 @@ A cancelled first attempt without a verdict blocks approval. A cancelled
 rerun without a replacement verdict can use an earlier verdict from the
 same run on the same SHA.
 
-For the first release while **Open release PR** is still being registered
-on main, run the existing **Release checks** workflow at the updated
-`release/*` branch with the `open_release` input. Update the release branch
-from dev first if it predates the new dispatcher.
+If the bot PR is open and its head has no check, dispatch **Release checks**
+from that release branch with the PR number and target branch.
 
 ```sh
-gh workflow run release-checks.yml --ref release/X.Y.Z -f open_release=true
+gh workflow run release-checks.yml --ref release/X.Y.Z -f pr=NUMBER -f base=main
 ```
-
-If the bot PR is already open and lacks a check, dispatch once from its
-updated release branch with `-f pr=NUMBER -f base=main`. Keep the legacy checks until the
-new requirements have passed on both branches. The Orchestrator clears
-armed auto-merge on open main PRs as soon as the bootstrap lands and applies
-the code owner rules before automatic main merges start.
 
 ## Recover a failed release
 

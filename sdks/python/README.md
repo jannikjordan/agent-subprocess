@@ -20,9 +20,11 @@ has a quick start, and the
 [session contract](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/session-contract.md)
 describes the API behavior.
 
-Use the client to check account status and sign out. Sign in with a Codex
-device code or through Claude Code's browser flow on qualified Linux and
-Windows desktops. Claude also supports terminal sign-in. On qualified Linux
+Use the client to check account status and sign out. Codex supports device
+code sign-in. Claude Code supports browser sign-in on qualified Linux,
+macOS and Windows desktops. Check `gui_sign_in` with
+`ProviderInfo.feature_status(operation="auth")` before offering the Claude
+browser flow. Claude also supports terminal sign-in. On qualified Linux
 systems, `Client.install_cli()` runs the official installer.
 [CLI installation](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/integration.md#install-the-provider-cli)
 Native workspace trust inspection, grant and revoke are available for both
