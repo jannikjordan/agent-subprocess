@@ -38,7 +38,8 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(ci.required_jobs("dev", True), main)
         dev = ci.required_jobs("dev", False)
         self.assertEqual(len(dev), 6)
-        self.assertTrue(all(name.startswith("Offline fixtures (") for name in dev))
+        self.assertIn("Fixtures (ubuntu-24.04, Python 3.11)", dev)
+        self.assertIn("Fixtures (macos-26, Python 3.15)", dev)
         self.assertIn("Build artifacts / Smoke (aarch64-pc-windows-msvc)", main)
 
     def test_aggregate_success_cannot_hide_red_missing_or_duplicate_legs(self):
@@ -60,6 +61,16 @@ class InventoryTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Dispatch tested"):
                     ci.verify_ci(REPO, 17, "main", MAIN, 77)
                 api.assert_not_called()
+
+    def test_rejects_a_pr_that_changes_during_inventory_validation(self):
+        env = dict(SYNC_HEAD="", NODE="false", DOTNET="false", PACKAGING="false",
+                   CANDIDATE="success", FIXTURES="success", CLASSIFY="success", ARTIFACTS="skipped")
+        jobs = [{"name": name, "conclusion": "success"} for name in ci.required_jobs("dev", False)]
+        live = {"state": "open", "base": {"ref": "dev"}, "head": {"sha": MAIN}}
+        with (patch.dict(os.environ, env, clear=True), patch.object(ci, "paged", return_value=jobs),
+              patch.object(ci, "api", side_effect=[live, {**live, "head": {"sha": OLDER}}])):
+            with self.assertRaisesRegex(ValueError, "Stale verdict"):
+                ci.verify_ci(REPO, 17, "dev", MAIN, 77)
 
     def test_sync_inventory_requires_packaging_even_with_negative_classification(self):
         env = dict(SYNC_HEAD=CHILD, NODE="false", DOTNET="false", PACKAGING="false",
@@ -232,6 +243,50 @@ class RetargetInputTest(unittest.TestCase):
                     ["ruby", "-rpsych", "-e", parser], input=yaml, text=True, capture_output=True, check=True,
                 )
                 self.assertEqual(response.stdout.strip(), expected)
+
+
+@unittest.skipIf(os.name != "posix", "The release opener test requires POSIX Bash")
+@unittest.skipUnless(all(shutil.which(tool) for tool in ("bash", "jq", "ruby")), "opener test uses Bash, jq, and Ruby")
+class OpenReleaseTest(unittest.TestCase):
+    def test_dispatches_checks_for_new_and_existing_bot_prs(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/open-release-pr.yml"
+        opener = subprocess.check_output([
+            "ruby", "-rpsych", "-e",
+            'puts Psych.safe_load(File.read(ARGV[0]))["jobs"]["open"]["steps"][0]["run"]',
+            str(workflow),
+        ], text=True)
+        shell = r'''
+          git() {
+            case "$1" in
+              check-ref-format) return 0 ;;
+              ls-remote) printf '%s\trefs/heads/%s\n' "$HEAD_SHA" "$BRANCH" ;;
+              *) return 1 ;;
+            esac
+          }
+          gh() {
+            case "$*" in
+              "api repos/$GITHUB_REPOSITORY/compare/main...$HEAD_SHA --jq .ahead_by") echo 1 ;;
+              "api --method GET repos/$GITHUB_REPOSITORY/pulls "*) printf '%s\n' "$PRS" ;;
+              "api --method POST repos/$GITHUB_REPOSITORY/pulls/$PR/requested_reviewers "*) return 1 ;;
+              "api --method POST repos/$GITHUB_REPOSITORY/pulls "*) printf 'opened\n' >&2; echo "$PR" ;;
+              "workflow run release-checks.yml "*) printf '%s\n' "$*" ;;
+              *) return 1 ;;
+            esac
+          }
+        ''' + opener
+        pr = {"number": 17, "base": {"ref": "main"}, "head": {"repo": {"full_name": REPO}},
+              "user": {"login": "github-actions[bot]"}}
+        env = {**os.environ, "BRANCH": "release/1.2.3", "HEAD_SHA": MAIN, "PR": "17",
+               "GITHUB_REPOSITORY": REPO, "GITHUB_REPOSITORY_OWNER": "example",
+               "GITHUB_SERVER_URL": "https://github.com"}
+        for prs in ([], [pr]):
+            with self.subTest(existing=bool(prs)):
+                result = subprocess.run(["bash", "-c", shell], env={**env, "PRS": json.dumps(prs)},
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "" if prs else "opened\n")
+                self.assertEqual(result.stdout.strip(),
+                                 f"workflow run release-checks.yml --repo {REPO} --ref release/1.2.3 -f pr=17 -f base=main")
 
 
 @unittest.skipIf(os.name != "posix", "The publisher shell test requires POSIX Bash")
