@@ -121,17 +121,30 @@ prompts out of issues.
   `sdks/python/README.md` against the new version's changelog entry. Update
   anything stale. The release reviewer checks the same files against the
   entry before approval.
+- Before the first staged release, a maintainer creates the shared
+  `ci/bot-pr-base` branch at a common ancestor of `main` and `dev` that
+  precedes the release head. Keep this branch available as a temporary
+  destination for draft PRs. If the branch is missing, preparation fails
+  before changing an existing PR.
+
+  ```sh
+  git fetch origin main dev
+  staging_commit=$(git merge-base origin/main origin/dev)
+  git push origin "$staging_commit:refs/heads/ci/bot-pr-base"
+  ```
+
 - Run **Open release PR** with the existing `release/*` branch. The bot
-  opens or reuses the PR into `main` and dispatches **Release checks** for
-  its head. GitHub requests the code owner when the PR opens. On reuse,
+  opens a draft against `ci/bot-pr-base`, changes the base to `main`,
+  marks the PR ready and dispatches **Release checks** for its head.
+  GitHub requests the code owner when the PR is marked ready. On reuse,
   the bot restores the request if the owner has neither a pending request
   nor an approval on the current head.
   Wait for `ci-ok (main)` on the final head before asking the owner to
   approve it.
 
   The command runs the workflow file from the release branch. If that
-  branch predates the reviewer request fix, merge current `dev` into it
-  or recut it from `dev` before running the command.
+  branch predates staged PR opening, merge current `dev` into it or
+  recut it from `dev` before running the command.
 
   ```sh
   gh workflow run open-release-pr.yml --ref release/X.Y.Z -f branch=release/X.Y.Z
@@ -170,15 +183,26 @@ packaging. The base revision's classifier decides whether a dev change
 needs packaging.
 
 Changing a PR's base dispatches CI for its new target. Title and body edits
-leave the suite alone. CI deduplicates runs for the same PR, head and base.
+leave the suite alone. CI deduplicates runs for the same event, PR, head and base.
+Each sync dispatch runs independently so it can finish alongside a manual run.
 If a fork or its token prevents routing, a maintainer can dispatch from a
 same-repo ref at the exact PR head. Send `pr` and include `base` if that
 ref's workflow declares it. If the workflow lacks a `pr` input, the router
 asks for a push so CI can start on the new base.
 
+GitHub requires approval for matching PR runs created by `GITHUB_TOKEN`
+on opening, synchronizing or reopening a PR. The branch filters apply to
+the base, so the bot opens drafts against `ci/bot-pr-base` and retargets
+them before marking them ready. The bot dispatches checks on the final
+head. A maintainer push to an open release PR triggers normal PR checks.
+The release approval workflow ignores legacy PR runs started by
+`github-actions[bot]`.
+[GitHub token rules](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs),
+[Branch filters](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#using-filters-to-target-specific-branches-for-pull-request-events)
+
 Only maintainers start reruns. Release waits for active checks for the
-approved PR into main and reads the verdict from its latest suite. For
-older runs that lack the PR and base in their name, Release requires the
+approved PR into main and reads the verdict from its latest eligible suite.
+For older runs that lack the PR and base in their name, Release requires the
 GitHub API to associate the run with that PR, base and head SHA. If that
 association is unavailable, push a commit to the PR branch to start
 fresh CI, then approve the new head.
@@ -337,8 +361,9 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   approve. A changed head needs fresh CI and a new approval. If the
   approval workflow lacks write access, the owner merges manually after
   approval and checks pass.
-- **Release** opens or reuses the bot PR from `sync/main` into dev. The
-  PR head is a child of the selected main commit with the same tree. Release
+- **Release** opens or updates the bot's draft sync PR against
+  `ci/bot-pr-base`, sets the base to dev and marks it ready. The PR head
+  is a child of the selected main commit with the same tree. Release
   dispatches checks at that exact head. The dispatch verifies the full CI
   inventory, including packaging, even if the sampled dev diff would skip
   it. It rechecks the live PR before publishing `ci-ok (dev)` for that head
@@ -349,9 +374,12 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   It uses the pinned main snapshot and retries once if the dispatch reaches
   a terminal failure or finishes without publishing the status. The observer
   waits up to 95 minutes per attempt. If an active run exceeds that limit,
-  the observer reports it overdue and leaves the dispatch running. Inspect
-  failed dispatch logs or wait for an overdue run to finish, then rerun
-  **Release** to recover.
+  the observer reports it overdue and leaves the dispatch running.
+  Twice an hour, scheduled recovery looks for an existing prepared sync PR
+  and runs the same observer. The observer resumes an active dispatch,
+  retries a failed or cancelled dispatch and requests a merge commit when
+  it finds a verified green run for the live sync head. Publication runs
+  through **Release**.
 - If sync conflicts, **Release** comments and leaves the PR open. The
   Orchestrator checks open sync PRs daily for conflicts that appear later.
 - The `OSV scan` workflow scans `core/Cargo.lock` and
