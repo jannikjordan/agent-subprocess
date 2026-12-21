@@ -543,11 +543,15 @@ impl RunState<'_> {
         Ok(Reply::Nothing)
     }
 
-    fn publish_report_updates(&self, updates: Vec<ReportOutput>) {
+    fn publish_report_updates(&mut self, updates: Vec<ReportOutput>) {
         for update in updates {
             let event = match update {
-                ReportOutput::Delta(text) => RunEvent::Plain(EventKind::AnswerDelta, Some(text)),
+                ReportOutput::Delta(text) => {
+                    self.remember_partial(EventKind::AnswerDelta, &text);
+                    RunEvent::Plain(EventKind::AnswerDelta, Some(text))
+                }
                 ReportOutput::Snapshot(text) => {
+                    self.remember_partial(EventKind::AnswerSnapshot, &text);
                     RunEvent::Plain(EventKind::AnswerSnapshot, Some(text))
                 }
                 ReportOutput::Report(report) => RunEvent::Report(report),
@@ -612,17 +616,21 @@ impl RunState<'_> {
         }
         if matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta) {
             self.charge_answer(value.len())?;
-            if let Some(text) = &mut self.partial_text {
-                if kind == EventKind::AnswerSnapshot {
-                    text.clear();
-                }
-                text.push_str(&value);
-            }
+            self.remember_partial(kind, &value);
         }
         if visible {
             self.writer.event(RunEvent::Plain(kind, Some(value)));
         }
         Ok(())
+    }
+
+    fn remember_partial(&mut self, kind: EventKind, value: &str) {
+        if let Some(text) = &mut self.partial_text {
+            if kind == EventKind::AnswerSnapshot {
+                text.clear();
+            }
+            text.push_str(value);
+        }
     }
 
     fn charge_answer(&mut self, bytes: usize) -> std::result::Result<(), Failure> {
@@ -648,16 +656,17 @@ async fn execute(
             .await
             .map_err(Into::into);
     }
+    if let Some(failure) = &request.selector_failure
+        && (request.max_turns.is_none() || failure.code != "unsupported_setting")
+    {
+        return Err(failure.as_ref().clone().into());
+    }
     let platform = check_platform()?;
     if request.max_turns.is_some() {
         crate::turn_limit::check(request, platform)?;
-    }
-    if let Some(failure) = &request.selector_failure {
-        return Err(if request.max_turns.is_some() && failure.code == "unsupported_setting" {
-            crate::turn_limit::unsupported("Native turn limits (max_turns) are unverified for this run.")
-        } else {
-            failure.as_ref().clone()
-        }.into());
+        if let Some(failure) = &request.selector_failure {
+            return Err(crate::turn_limit::unsupported(failure.message.clone()).into());
+        }
     }
     let settings = Settings {
         provider: request.provider,
@@ -2465,9 +2474,9 @@ mod schema_tests {
             "type":"stream_event","session_id":session,"isReplay":replay,
             "event":{"type":"content_block_delta","delta":{"type":"text_delta","text":text}},
         }));
-        let snapshot = |session: &str, replay: bool, text: &str| emit(json!({
+        let snapshot = |session: &str, replay: bool, model: &str, text: &str| emit(json!({
             "type":"assistant","session_id":session,"isReplay":replay,
-            "message":{"content":[{"type":"text","text":text},{"type":"thinking","text":"Hidden"}]},
+            "message":{"model":model,"content":[{"type":"text","text":text},{"type":"thinking","text":"Hidden"}]},
         }));
         let init = emit(json!({"type":"system","subtype":"init","session_id":"fixture",
                               "tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk"}));
@@ -2476,12 +2485,13 @@ mod schema_tests {
         for with_delta in [false, true] {
             let mut steps = vec![init.clone()];
             if with_delta {
-                steps.push(delta("fixture", false, "Draft"));
+                steps.push(delta("fixture", false, "Draft. "));
             }
             steps.extend([
-                snapshot("fixture", false, "Complete"),
-                snapshot("another", false, "Unrelated"),
-                snapshot("fixture", true, "Replay"),
+                snapshot("fixture", false, "claude-test", "Complete"),
+                snapshot("another", false, "claude-test", "Unrelated"),
+                snapshot("fixture", true, "claude-test", "Replay"),
+                snapshot("fixture", false, "<synthetic>", "Synthetic"),
                 delta("", false, "Unattributed"),
                 delta("another", false, "Unrelated"),
                 delta("fixture", true, "Replay"),
@@ -2492,7 +2502,7 @@ mod schema_tests {
             steps.extend([
                 cutoff.clone(),
                 delta("fixture", false, "Late"),
-                snapshot("fixture", false, "Late"),
+                snapshot("fixture", false, "claude-test", "Late"),
                 json!({"exit":1}),
             ]);
             let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
@@ -2500,12 +2510,72 @@ mod schema_tests {
             ).await;
             let result = terminal(&bytes);
             assert_error(&result, "limit_turns");
-            let expected = if with_delta { "Complete answer" } else { "Complete" };
+            let expected = if with_delta { "Draft. Complete answer" } else { "Complete" };
             assert_eq!(result["partial_text"], expected);
             let wire = String::from_utf8(bytes).unwrap();
-            for discarded in ["Unrelated", "Unattributed", "Replay", "Late", "Hidden"] {
+            for discarded in ["Unrelated", "Unattributed", "Replay", "Late", "Hidden", "Synthetic"] {
                 assert!(!wire.contains(discarded), "{wire}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_max_turns_reconciles_assistant_blocks_and_preserves_tool_start() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let native = |event| emit(json!({"type":"stream_event","session_id":"fixture","event":event}));
+        let assistant = |uuid, message, content| emit(json!({
+            "type":"assistant","session_id":"fixture","uuid":uuid,
+            "message":{"id":message,"model":"claude-test","content":content},
+        }));
+        for with_stream in [false, true] {
+            let mut steps = vec![emit(json!({
+                "type":"system","subtype":"init","session_id":"fixture",
+                "tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk",
+            }))];
+            if with_stream {
+                steps.push(native(json!({"type":"message_start","message":{"id":"msg-1"}})));
+            }
+            for (index, uuid, text) in [
+                (0, "00000000-0000-7000-8000-000000000001", "First. "),
+                (1, "00000000-0000-7000-8000-000000000002", "Second. "),
+            ] {
+                if with_stream {
+                    steps.extend([
+                        native(json!({"type":"content_block_start","index":index,
+                                      "content_block":{"type":"text","text":""}})),
+                        native(json!({"type":"content_block_delta","index":index,
+                                      "delta":{"type":"text_delta","text":"Draft. "}})),
+                        native(json!({"type":"content_block_stop","index":index})),
+                    ]);
+                }
+                steps.push(assistant(uuid, "msg-1", json!([{"type":"text","text":text}])));
+            }
+            if with_stream {
+                steps.push(native(json!({"type":"message_stop"})));
+            }
+            steps.extend([
+                assistant("00000000-0000-7000-8000-000000000003", "msg-2", json!([
+                    {"type":"text","text":"Reading."},{"type":"tool_use","name":"Read"},
+                ])),
+                emit(json!({"type":"user","session_id":"fixture",
+                            "message":{"content":[{"type":"tool_result"}]}})),
+                emit(json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                            "session_id":"fixture","num_turns":1})),
+                json!({"exit":1}),
+            ]);
+            let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+                run_wire(Provider::Claude, None, steps, Duration::from_secs(8), |_, _| ready(()))
+            ).await;
+            let result = terminal(&bytes);
+            assert_error(&result, "limit_turns");
+            assert_eq!(result["partial_text"], "First. Second. Reading.");
+            let wire = String::from_utf8(bytes).unwrap();
+            let started = wire.find("\"activity\":\"tool_started\"").expect("tool start");
+            let snapshot = wire.find("\"text\":\"First. Second. Reading.\"").expect("tool answer");
+            let completed = wire.find("\"activity\":\"tool_completed\"").expect("tool completion");
+            assert!(started < snapshot && snapshot < completed, "{wire}");
         }
     }
 

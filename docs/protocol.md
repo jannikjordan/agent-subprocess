@@ -100,7 +100,9 @@ run members.
   the summary. Both payloads use the same seven nullable unsigned 64-bit counts.
   Requests without the opt-in receive legacy frames.
 - A positive `max_turns` integer requires `max_turns` in hello. The core
-  accepts exact integral JSON numbers such as `1.0`. Omit the
+  accepts exact integral JSON numbers such as `1.0`. The number token uses
+  the [shared exact decimal limits](#structured-output), including a 64-byte
+  limit on its spelling. Omit the
   field by default. An older core receives no request when a cap is set.
   A core that refuses the cap sends `limit_unsupported` with a remedy.
   A verified cutoff sends `failed` with `limit_turns`, `limits_hit` set

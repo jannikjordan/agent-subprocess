@@ -241,6 +241,22 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
     tools = native_tool_selection(request.native_tools)
     if request.max_turns is not None:
         validate_max_turns(request.max_turns)
+        if failed := selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas):
+            raise RunSettingError(*failed)
+        if type(request.workspace_trusted) is not bool:
+            raise RunSettingError("invalid_request", "Invalid workspace_trusted. Expected a boolean.")
+        native_artifact_dir(request.artifact_dir, tools)
+        try:
+            _deadline(request.deadline_seconds)
+            if request.approval_timeout_seconds is not None:
+                _deadline(request.approval_timeout_seconds)
+        except WireError as error:
+            raise RunSettingError(error.code, error.message) from None
+        if request.approval_policy is not None and (
+            type(request.approval_policy) is not str
+            or request.approval_policy not in _tables.APPROVAL_POLICY["values"]
+        ):
+            raise RunSettingError("invalid_request", _tables.APPROVAL_POLICY["invalid"])
         mode = RunMode(request.provider, host_os() if os is None else os, request.permissions,
                        "resume" if request.resume_session_id is not None else request.session, features)
         if ((mode.provider, mode.os, mode.permissions, mode.retention)

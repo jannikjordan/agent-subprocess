@@ -106,6 +106,11 @@ class TurnLimitWireTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(RunSettingError) as refused:
                 _run_rules.preflight(replace(candidate, max_turns=value), os="darwin")
             self.assertEqual(refused.exception.code, "invalid_request")
+        for options in ({"approval_timeout_seconds": -1}, {"approval_policy": "malformed"},
+                        {"session": "malformed"}, {"resume_session_id": "malformed"}):
+            with self.subTest(options=options), self.assertRaises(RunSettingError) as refused:
+                _run_rules.preflight(replace(candidate, provider="codex", **options), os="darwin")
+            self.assertEqual(refused.exception.code, "invalid_request")
 
 
 class TurnLimitTransportTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):

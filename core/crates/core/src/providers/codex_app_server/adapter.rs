@@ -1948,24 +1948,36 @@ mod usage_tests {
                 "threadId":"thread","turnId":"previous",
                 "tokenUsage":{"total":{"inputTokens":111,"outputTokens":3}},
             }));
-            for input in 112..=150 {
-                resume.observe(update, &sample("thread", "previous", input));
-            }
-            resume.observe(update, &json!({
+            let output_only = json!({
                 "threadId":"thread","turnId":"previous",
                 "tokenUsage":{"total":{"outputTokens":3}},
-            }));
+            });
+            resume.observe(update, &output_only);
+            for input in 112..=150 {
+                resume.observe(update, &json!({
+                    "threadId":"thread","turnId":"previous",
+                    "tokenUsage":{"total":{"inputTokens":input,"outputTokens":3}},
+                }));
+            }
+            resume.observe(update, &output_only);
+            if !early {
+                assert_eq!(resume.totals.final_totals(), Totals::app_server(&json!({
+                    "tokenUsage":{"total":{"inputTokens":150,"outputTokens":3}},
+                })));
+            }
+            resume.observe(update, &sample("thread", "previous", 151));
+            resume.observe(update, &output_only);
             if early {
                 resume.confirm(&resumed);
             }
             let baseline = resume.totals.final_totals();
             assert_eq!(
                 baseline,
-                Totals::app_server(&sample("thread", "previous", 150))
+                Totals::app_server(&sample("thread", "previous", 151))
             );
             let current = ThreadUsage::new(baseline)
                 .observe(Totals::app_server(&json!({
-                    "tokenUsage":{"total":{"inputTokens":152,"outputTokens":4}},
+                    "tokenUsage":{"total":{"inputTokens":153,"outputTokens":4}},
                 })))
                 .unwrap();
             assert_eq!(current.current.input_tokens, Some(2));

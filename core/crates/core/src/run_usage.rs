@@ -66,6 +66,12 @@ pub(crate) struct Totals([Option<u64>; 5]);
 impl Totals {
     pub(crate) const EMPTY_THREAD: Self = Self([Some(0); 5]);
 
+    fn presence_mask(self) -> usize {
+        self.0.iter().enumerate().fold(0, |mask, (index, count)| {
+            mask | (usize::from(count.is_some()) << index)
+        })
+    }
+
     pub(crate) fn verify(&mut self, total: Self) -> Self {
         Self(std::array::from_fn(|index| {
             let next = total.0[index]?;
@@ -116,6 +122,9 @@ pub(crate) struct CumulativeUsage {
     live: Totals,
     seen: [bool; 5],
     recent: VecDeque<Totals>,
+    // Five optional fields give 32 shapes. Once a sample advances a field,
+    // any older sample of the same shape with that field will regress.
+    by_shape: Box<[Option<Totals>; 32]>,
     pre_completion_totals: Option<Totals>,
     final_totals: Totals,
 }
@@ -127,9 +136,10 @@ impl CumulativeUsage {
             .iter()
             .zip(self.high_water.0)
             .any(|(next, last)| next.zip(last).is_some_and(|(next, last)| next < last));
+        let shape = total.presence_mask();
         if let Some(pre_completion) = self.pre_completion_totals {
             // A regressing record or replay cannot replace final accounting.
-            if old || self.recent.contains(&total) {
+            if old || self.by_shape[shape] == Some(total) {
                 return false;
             }
             // An equal counter cannot restore a field cleared by a later
@@ -143,7 +153,7 @@ impl CumulativeUsage {
             if eligible == Totals::default() && total != eligible {
                 return false;
             }
-            self.remember(total);
+            self.by_shape[shape] = Some(total);
             self.record_counts(eligible);
             // Confirm only fields with evidence after completion. A field
             // omitted here clears even a previously confirmed reading.
@@ -156,6 +166,9 @@ impl CumulativeUsage {
         }
         if old && self.recent.contains(&total) {
             return false;
+        }
+        if !old {
+            self.by_shape[shape] = Some(total);
         }
         self.remember(total);
         self.record_counts(total);

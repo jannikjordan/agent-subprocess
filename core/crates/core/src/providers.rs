@@ -911,11 +911,6 @@ const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
 
 const CLAUDE_TEXT_BLOCK: Shape = Shape::Extended(&CLAUDE_BLOCK, &[("text", Shape::Leaf)]);
 
-const CAPPED_CLAUDE_EVENT: Shape = Shape::Extended(
-    &CLAUDE_EVENT,
-    &[("message", Shape::Object(&[("content", Shape::Array(&CLAUDE_TEXT_BLOCK))]))],
-);
-
 const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
     &CLAUDE_EVENT,
     &[
@@ -936,6 +931,7 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
             "message",
             Shape::Object(&[
                 ("id", Shape::Identity),
+                ("model", Shape::Leaf),
                 ("content", Shape::Array(&CLAUDE_TEXT_BLOCK)),
             ]),
         ),
@@ -1917,6 +1913,7 @@ impl ClaudeReports {
         event: &Map<String, Value>,
         record: &mut ReportRecord,
         remaining: usize,
+        close_unmatched: bool,
     ) -> Result<(), Failure> {
         let mut edit = ClaudeEdit::default();
         let message = event.get("message").unwrap_or(&Value::Null);
@@ -2001,6 +1998,10 @@ impl ClaudeReports {
                 || native_index.is_none_or(|index| text_blocks().any(|(i, _)| i == index)));
         if !associated {
             self.freeze(&mut edit);
+            if close_unmatched {
+                // Later deltas cannot amend a block preceding this snapshot.
+                self.close(&mut edit);
+            }
         }
         let mut completion = None;
         for (index, text) in text_blocks() {
@@ -2091,6 +2092,7 @@ pub struct Decoder {
     pub terminal: bool,
     claude_initialized: bool,
     max_turns: Option<i32>,
+    capped_answer: Option<Box<ClaudeReports>>,
     pub(crate) turn_cutoff: bool,
     native_web_search: bool,
     output_schema: bool,
@@ -2140,6 +2142,7 @@ impl Decoder {
             terminal: false,
             claude_initialized: false,
             max_turns: None,
+            capped_answer: None,
             turn_cutoff: false,
             native_web_search: false,
             output_schema: false,
@@ -2170,6 +2173,11 @@ impl Decoder {
 
     pub(crate) fn expect_max_turns(mut self, limit: Option<i32>) -> Self {
         self.max_turns = limit;
+        // Capped print runs need the same native message/block reconciliation
+        // as reports. A parser without a spec keeps all answer text as prose.
+        self.capped_answer = limit.map(|_| Box::new(ClaudeReports::new(
+            ReportParser::new(None, crate::operation::MAX_ANSWER_BYTES),
+        )));
         self
     }
 
@@ -2307,8 +2315,8 @@ impl Decoder {
         let native_tools = self.provider == Provider::Claude && self.native_web_search;
         let shape = if native_tools {
             &NATIVE_CLAUDE_EVENT
-        } else if self.max_turns.is_some() {
-            &CAPPED_CLAUDE_EVENT
+        } else if self.capped_answer.is_some() {
+            &REPORT_CLAUDE_EVENT
         } else {
             shape
         };
@@ -2363,7 +2371,42 @@ impl Decoder {
         if self.reports.is_some() {
             return self.report_event(&kind, &event, decoded, remaining);
         }
+        if self.capped_answer.is_some() {
+            self.capped_claude_answer(&kind, &event, remaining)?;
+        }
         Ok(decoded)
+    }
+
+    fn capped_claude_answer(
+        &mut self,
+        kind: &str,
+        event: &Map<String, Value>,
+        remaining: usize,
+    ) -> Result<(), Failure> {
+        if !self.claude_invocation_record(event, event.get("session_id").and_then(Value::as_str)) {
+            return Ok(());
+        }
+        let answer = self.capped_answer.as_mut().expect("capped Claude run");
+        let record = &mut self.report_record;
+        if self.terminal {
+            if kind == "result" && self.turn_cutoff {
+                record.events.extend(answer.interrupt());
+            }
+            return Ok(());
+        }
+        if event.get("error").is_some_and(|error| !error.is_null()) {
+            return Ok(());
+        }
+        match kind {
+            "stream_event" if let Some(stream) = event.get("event").and_then(Value::as_object) => {
+                answer.stream(stream, record, remaining)?;
+            }
+            "assistant" if event.get("message").is_some_and(|message| message["model"] != "<synthetic>") => {
+                answer.assistant(event, record, remaining, true)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn report_event(
@@ -2410,7 +2453,7 @@ impl Decoder {
                         {
                             claude.stream(stream, record, remaining)?
                         }
-                        "assistant" => claude.assistant(event, record, remaining)?,
+                        "assistant" => claude.assistant(event, record, remaining, false)?,
                         _ => {}
                     }
                 }
@@ -2663,11 +2706,6 @@ impl Decoder {
         }
         let primary =
             self.claude_initialized && event.get("parent_tool_use_id").is_none_or(Value::is_null);
-        let answer_attributed = primary
-            && (self.max_turns.is_none()
-                || !self.terminal && self.claude_invocation_record(
-                    event, event.get("session_id").and_then(Value::as_str),
-                ));
         if kind == "stream_event" {
             let Some(stream) = event.get("event").and_then(Value::as_object) else {
                 return if self.native_web_search {
@@ -2702,7 +2740,7 @@ impl Decoder {
                     "unexpected_tool",
                 ));
             }
-            if answer_attributed
+            if primary && self.capped_answer.is_none()
                 && stream_type == Some("content_block_delta")
                 && let Some(delta) = stream.get("delta").and_then(Value::as_object)
                 && delta.get("type").and_then(Value::as_str) == Some("text_delta")
@@ -2712,23 +2750,7 @@ impl Decoder {
             }
         }
         if kind == "assistant" {
-            let tool_started = self.check_claude_message(event.get("message"), false)?;
-            if self.max_turns.is_some() && answer_attributed
-                && let Some(content) = event.get("message")
-                    .and_then(|message| message["content"].as_array())
-            {
-                let mut snapshot = String::new();
-                for text in content.iter().filter(|block| block["type"] == "text")
-                    .filter_map(|block| block["text"].as_str())
-                {
-                    check_answer_bytes(text.len(), crate::operation::MAX_ANSWER_BYTES - snapshot.len())?;
-                    snapshot.push_str(text);
-                }
-                if !snapshot.is_empty() {
-                    return Ok(Some((EventKind::AnswerSnapshot, snapshot)));
-                }
-            }
-            if tool_started && primary {
+            if self.check_claude_message(event.get("message"), false)? && primary {
                 return Ok(Some((EventKind::Activity, "tool_started".to_owned())));
             }
         } else if kind == "user" {

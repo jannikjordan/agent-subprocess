@@ -1059,6 +1059,11 @@ The protocol's positive signed 32-bit range is a wire limit. Both cutoff
 rows and the bounds check are pending, so every production route refuses
 the option.
 
+After qualification, the selected CLI's help is the runtime check before
+inference. A CLI may still advertise the flag and ignore it on this route.
+The core returns `protocol_error` when the result reports an overrun, after
+the extra turns may already have run.
+
 | Provider and route | Case | Status |
 | --- | --- | --- |
 | Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and answer text before cutoff. Verify `limit_turns` and the partial answer. | Not yet run |

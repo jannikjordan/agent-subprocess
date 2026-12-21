@@ -642,8 +642,9 @@ All routes currently return `limit_unsupported`. The first candidate is a
 fresh ephemeral Claude print run with `permissions="workspace_read"` on
 macOS and default options. It requires a passing live Haiku receipt.
 Installation discovery checks for the value-taking option in print help.
-The core fails the run with `protocol_error` if Claude reports more turns
-than requested. The count is available after inference.
+A newer Claude CLI may advertise the option and ignore it during a run.
+The core returns `protocol_error` if Claude reports an overrun. That check
+occurs after inference, so extra turns may already have run.
 [Verification](verification.md#native-turn-limit-qualification)
 
 ## List providers and usage

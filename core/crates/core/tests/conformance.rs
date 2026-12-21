@@ -3575,24 +3575,35 @@ fn raw_max_turns_checks_exact_numbers_and_refuses_combinations_before_launch() {
     fs::create_dir(&workspace).unwrap();
     let scenario = json!({"run":{"steps":[]}});
     let executable = fake_override(&root.path, "codex", &scenario);
-    for (number, expected) in [
-        ("1", "limit_unsupported"),
-        ("1.0", "limit_unsupported"),
-        ("1e0", "limit_unsupported"),
-        ("1.0000000000000000001", "invalid_request"),
-        ("null", "invalid_request"),
-        ("2147483648", "invalid_request"),
+    let max_token = format!("1.{}", "0".repeat(62));
+    let oversized_token = format!("{max_token}0");
+    for (number, timeout, policy, expected) in [
+        ("1", 2, None, "limit_unsupported"),
+        ("1.0", 2, None, "limit_unsupported"),
+        ("1e0", 2, None, "limit_unsupported"),
+        ("1", -1, None, "invalid_request"),
+        ("1", -1, Some("auto_approve"), "invalid_request"),
+        ("1", 2, Some("malformed"), "invalid_request"),
+        (&max_token, 2, None, "limit_unsupported"),
+        (&oversized_token, 2, None, "invalid_request"),
+        ("1.0000000000000000001", 2, None, "invalid_request"),
+        ("null", 2, None, "invalid_request"),
+        ("2147483648", 2, None, "invalid_request"),
     ] {
         let mut core = Core::start(Launch {
             env: confined_env(&root.path, None, &[]),
             native_env: Vec::new(), gate: None, inherit: None,
         });
         core.hello();
-        let request = json!({
+        let mut request = json!({
             "type":"run", "run_id":run_id(), "provider":"codex", "cwd":workspace,
             "prompt":"Synthetic.", "permissions":"prompt_only", "deadline_seconds":run_deadline(),
-            "approval_timeout_seconds":2, "executable":executable,
-        }).to_string();
+            "approval_timeout_seconds":timeout, "executable":executable,
+        });
+        if let Some(policy) = policy {
+            request["approval_policy"] = json!(policy);
+        }
+        let request = request.to_string();
         let request = request.strip_suffix('}').unwrap();
         core.send_raw(format!("{request},\"max_turns\":{number}}}\n").as_bytes()).unwrap();
         let Some(Line::Frame(frame)) = core.next_line(GIVE_UP) else {
