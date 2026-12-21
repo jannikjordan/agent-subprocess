@@ -47,6 +47,8 @@ pub const FEATURES: &[&str] = &[
     "native_tools",
     "tool_inventory",
     "app_tools",
+    crate::model_catalog::FEATURE,
+    crate::model_catalog::ALIASES,
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]
@@ -67,6 +69,7 @@ pub struct RunFrame {
     pub cwd: String,
     pub prompt: String,
     pub selection: ModelSelection,
+    pub(crate) model_family: Option<String>,
     pub permissions: String,
     pub(crate) event_window: Option<Value>,
     pub(crate) workspace_trusted: bool,
@@ -99,6 +102,7 @@ pub struct InventoryFrame {
     pub operation_facts_v1: bool,
     pub operation: Option<String>,
     pub include_usage: bool,
+    pub include_models: bool,
     pub deadline_seconds: f64,
     pub codex: Option<Vec<String>>,
     pub claude: Option<Vec<String>>,
@@ -333,6 +337,23 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     native_tool_failure.or(approval_failure).or(bounds_failure)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FamilySelector {
+    family: String,
+}
+
+fn family_selection(frame: &Map<String, Value>, provider: Provider) -> Result<Option<String>, ()> {
+    let Some(value) = raw_object(frame, "model_selector")? else {
+        return Ok(None);
+    };
+    if provider != Provider::Codex || frame.contains_key("model") {
+        return Err(());
+    }
+    let selector: FamilySelector = serde_json::from_str(value.get()).map_err(|_| ())?;
+    crate::model_catalog::family_token(&selector.family).then_some(Some(selector.family)).ok_or(())
+}
+
 fn parse_run(frame: &Map<String, Value>) -> Inbound {
     let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
@@ -368,6 +389,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 .ok_or(())?
                 .to_owned(),
             selection: ModelSelection::parse(frame)?,
+            model_family: family_selection(frame, provider)?,
             permissions: if scoped {
                 frame
                     .get("permissions")
@@ -499,6 +521,11 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             }
             _ => return Err(()),
         };
+        let include_models = match frame.get("include_models") {
+            None => false,
+            Some(value) => value.as_bool().ok_or(())? && matches!(operation.as_deref(), None | Some("run")),
+        };
+        let operation = if include_models && operation.is_none() { Some("run".into()) } else { operation };
         let operation_facts_v1 = match frame.get("operation_facts_v1") {
             None | Some(Value::Bool(false)) => false,
             Some(Value::Bool(true)) if operation.as_deref() == Some("auth") => true,
@@ -508,6 +535,7 @@ fn parse_inventory(frame: &Map<String, Value>) -> Inbound {
             operation_facts_v1,
             operation,
             include_usage,
+            include_models,
             deadline_seconds,
             codex,
             claude,
@@ -815,6 +843,7 @@ const RUN: &[Field] = &[
     plain("cwd"),
     plain("prompt"),
     plain("model"),
+    raw_payload("model_selector"),
     plain("effort"),
     // A numeric decode failure must not discard the feature presence or identity.
     payload("permissions"),
@@ -881,6 +910,7 @@ const INVENTORY: &[Field] = &[
     plain("operation_facts_v1"),
     plain("type"),
     plain("include_usage"),
+    plain("include_models"),
     plain("operation"),
     plain("deadline_seconds"),
     Field {
@@ -1255,6 +1285,7 @@ pub(crate) struct RunResult {
     pub(crate) error: Option<Value>,
     pub(crate) native_session_id: Option<String>,
     pub(crate) actual_model: Option<String>,
+    pub(crate) resolved_model: Option<String>,
     pub(crate) usage: Option<Map<String, Value>>,
     pub(crate) usage_summary: Option<RunUsage>,
     pub(crate) partial_text: Option<String>,
@@ -1269,6 +1300,9 @@ impl Serialize for RunResult {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut result = serializer.serialize_map(None)?;
         result.serialize_entry("actual_model", &self.actual_model)?;
+        if let Some(model) = &self.resolved_model {
+            result.serialize_entry("resolved_model", model)?;
+        }
         result.serialize_entry("error", &self.error)?;
         result.serialize_entry("native_session_id", &self.native_session_id)?;
         result.serialize_entry("provider", self.provider)?;
@@ -2138,6 +2172,7 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         error: Some(failure.to_json()),
         native_session_id: None,
         actual_model: None,
+        resolved_model: None,
         usage: None,
         usage_summary: None,
         partial_text: None,
@@ -2151,6 +2186,32 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_family_wire_keeps_literal_values_and_rejects_ambiguous_frames() {
+        let run = |selection| {
+            let frame = format!(r#"{{"type":"run","run_id":"run","provider":"codex","cwd":".","prompt":"test","permissions":"prompt_only","deadline_seconds":1,{selection}}}"#);
+            parse_frame(frame.as_bytes(), true)
+        };
+        let Inbound::Run(literal) = run(r#""model":"luna""#) else {
+            panic!("literal model must parse");
+        };
+        assert_eq!(literal.selection.model.as_deref(), Some("luna"));
+        assert!(literal.model_family.is_none());
+        let Inbound::Run(alias) = run(r#""model_selector":{"family":"luna"}"#) else {
+            panic!("family selector must parse");
+        };
+        assert_eq!(alias.model_family.as_deref(), Some("luna"));
+        assert!(alias.selection.model.is_none());
+        for selection in [
+            r#""model":"luna","model_selector":{"family":"luna"}"#,
+            r#""model_selector":{"family":"luna","family":"astra"}"#,
+            r#""model_selector":{"family":"o3"}"#,
+        ] {
+            assert!(matches!(run(selection), Inbound::InvalidRun { .. }));
+        }
+    }
+
     use crate::exact_json::{Payload, ReadError};
 
     #[test]
@@ -2840,6 +2901,7 @@ mod tests {
             error: Some(json!({"code":"cancelled","message":"Cancelled."})),
             native_session_id: None,
             actual_model: None,
+        resolved_model: None,
             usage: None,
             usage_summary: None,
             partial_text: None,

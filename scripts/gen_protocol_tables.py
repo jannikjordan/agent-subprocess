@@ -52,6 +52,7 @@ ENUMS = (
     ("PROVIDERS", "common", "/$defs/provider"),
     ("ERROR_CODES", "common", "/$defs/error_code"),
     ("RUN_ONLY_ERROR_CODES", "common", "/$defs/run_error_code/anyOf/1"),
+    ("CONFIGURED_RUN_ONLY_ERROR_CODES", "common", "/$defs/configured_run_only_error_code"),
     ("SESSION_ERROR_CODES", "common", "/$defs/session_error_code/anyOf/1"),
     ("SDK_ERROR_CODES", "common", "/$defs/sdk_error_code"),
     ("ERROR_REASONS", "common", "/$defs/error_reason"),
@@ -135,6 +136,7 @@ def closed_enums(schema: str, path: str = "", seen: set | None = None) -> set[tu
 def tables() -> dict:
     """Every table, from the schema files."""
     result = {name: values(pointer(load(schema), path)) for name, schema, path in ENUMS}
+    result["RUN_ONLY_ERROR_CODES"].extend(result["CONFIGURED_RUN_ONLY_ERROR_CODES"])
     result["DROPPABLE"] = [
         (rule["kind"], rule.get("status")) for rule in load("session-event")["x-droppable"]
     ]

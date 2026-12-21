@@ -179,6 +179,8 @@ class AppToolsConfig:
 class RunRequest(_ModelSelection, _RunInput):
     """Instructions and launch settings for one provider run.
 
+    Use `model_literal=True` to send a bare Codex model ID without family selection.
+
     `session="persistent"` lets the CLI keep the session; the result's
     `native_session_id` names it. `resume_session_id` continues such a
     session and needs `persistent`. Resume only an ID your application
@@ -224,6 +226,7 @@ class RunRequest(_ModelSelection, _RunInput):
 
     max_used_percent: Mapping[RateLimitKind, float] | None = field(default=None, kw_only=True)
     on_unavailable: Literal["refuse", "allow"] = field(default="refuse", kw_only=True)
+    model_literal: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -331,6 +334,20 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
+class ModelInfo:
+    """A CLI catalog entry with its model ID and native launch selector."""
+
+    id: str
+    model: str
+    display_name: str
+    effort_levels: tuple[str, ...] = ()
+    context_window: int | None = None
+    aliases: tuple[str, ...] = ()
+
+    __setstate__ = _restore_slots
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderInfo:
     """The installed CLI and a privacy-safe snapshot of its account status."""
 
@@ -351,6 +368,8 @@ class ProviderInfo:
     _auth_detection: tuple[str | None, str] | None = field(default=None, repr=False, compare=False, init=False)
     installer: "InstallerAvailability | None" = field(default=None, compare=False, init=False)
     _gui_auth: FeatureStatus | None = field(default=None, repr=False, compare=False, init=False)
+    models: tuple[ModelInfo, ...] | None = None
+    model_catalog_error: RunError | None = None
 
     __setstate__ = _restore_slots
 
@@ -470,6 +489,7 @@ class RunResult:
     tool_inventory: ToolInventory | None = None
     usage_readings: tuple[RateLimitWindow, ...] = ()
     image_cleanup_error: RunError | None = None
+    resolved_model: str | None = None
 
     __setstate__ = _restore_slots
 

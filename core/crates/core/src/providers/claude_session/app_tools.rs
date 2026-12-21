@@ -367,7 +367,7 @@ pub(crate) async fn run(
     .await?;
     let model = request.selection.model.as_deref();
     let effort = request.selection.effort.as_deref();
-    crate::providers::validate_model_effort(model, effort)?;
+    crate::providers::validate_model_effort(request.provider, model, effort)?;
     let run = launch(config, model, effort);
     let env = policy.environment(process::restricted_environment());
     ACTIVE_POLICY
@@ -835,7 +835,7 @@ impl Turn<'_> {
         }
         let model = frame["model"]
             .as_str()
-            .filter(|model| crate::providers::is_token(model))
+            .filter(|model| crate::providers::is_model_token(crate::providers::Provider::Claude, model))
             .ok_or_else(codec::invalid)?;
         for expected in [initial_model, self.request.selection.model.as_deref()]
             .into_iter()

@@ -38,6 +38,7 @@ mod host_install;
 mod image_input;
 #[doc(hidden)]
 pub use image_input::{DecoderAllocator, VALIDATOR_FLAG, validator_entry};
+mod model_catalog;
 mod operation;
 pub mod platform;
 mod process;

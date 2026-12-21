@@ -135,6 +135,10 @@
       "description": "Prompt text, at most 1 MiB as UTF-8. The SDK reads prompt files; the core never opens them.",
       "type": "string"
     },
+    "model_selector": {
+      "type": "object", "additionalProperties": false, "required": ["family"],
+      "properties": {"family": {"type": "string", "pattern": "^[a-z]{1,200}$"}}
+    },
     "model": {
       "$ref": "common.schema.json#/$defs/optional_string"
     },
@@ -200,6 +204,10 @@
     }
   },
   "allOf": [
+    {
+      "if": {"required": ["model_selector"]},
+      "then": {"properties": {"provider": {"const": "codex"}}, "not": {"required": ["model"]}}
+    },
     {
       "if": {"properties": {"permissions": {"const": "app_tools"}}},
       "then": {

@@ -134,7 +134,8 @@ class OperationDiscoveryTest(unittest.TestCase):
                           'run_usage', 'live_usage', 'max_turns')
         a = entry()
         run = statuses(a)
-        self.assertEqual(tuple(run), (*expected_names, 'usage_headroom', 'image_input', 'web_search', 'web_fetch', 'image_generation',
+        self.assertEqual(tuple(run), (*expected_names, 'usage_headroom', 'image_input', 'model_catalog', 'codex_model_aliases',
+                                     'web_search', 'web_fetch', 'image_generation',
                                      'sub_agents', 'codex_browser_use', 'codex_computer_use',
                                      'codex_memories', 'codex_view_image'))
         self.assertEqual({name for name, value in run.items() if value.available},
@@ -293,10 +294,11 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     ]}, observed)
                     with patch.object(_client, "CoreTransport",
                                       side_effect=lambda _, operation, sink: self.scoped_transport(binary, operation, sink)):
-                        codex, claude = await Client().list_providers(operation="auth")
+                        codex, claude = await Client().list_providers(operation="auth", include_models=True)
                     received = b"".join(bytes.fromhex(row["hex"])
                                         for row in read_observations(directory / observed) if row["event"] == "read")
                     request = json.loads(received)
+                    self.assertNotIn("include_models", request)
                     self.assertEqual(request.get("operation_facts_v1"),
                                      True if "operation_facts_v1" in features else None)
                     if mode in ("legacy", "valid", "gui"):

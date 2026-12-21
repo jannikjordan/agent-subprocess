@@ -1415,6 +1415,30 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn claude_context_alias_ignores_other_family_effort_cap() {
+        let (case, mut request, fixture) = setup(Some("sonnet[1m]"), None);
+        request.selection.effort = Some("high".into());
+        let settings = json!({"modelSettings":{"opus":{"maxEffortLevel":"low"}}});
+        fs::write(case.home.join(".claude/settings.json"), settings.to_string()).unwrap();
+        let reported = "claude-sonnet-5[1m]";
+        edit(&case, |value| {
+            let steps = value["session"]["script"].as_array_mut().unwrap();
+            steps[3]["send"]["model"] = json!(reported);
+            steps[3]["send"]["effort"] = json!("high");
+            steps[4]["send"]["message"]["model"] = json!(reported);
+        });
+
+        let (result, _) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert_eq!(result["result"]["actual_model"], reported);
+        assert!(records(&case).iter().any(|record| {
+            record["argv"].as_array().is_some_and(|argv| {
+                argv.windows(2).any(|pair| pair == ["--model", "sonnet[1m]"])
+            })
+        }));
+    }
+
+    #[tokio::test]
     async fn uc_early_init_remains_supported() {
         let (case, request, fixture) = setup(None, None);
         edit(&case, |v| {

@@ -686,6 +686,12 @@ async fn execute(
     {
         return Err(failure.as_ref().clone().into());
     }
+    if request.model_family.is_some() {
+        return Err(Failure::new(
+            crate::model_catalog::UNAVAILABLE,
+            "Codex family selectors require a configured ephemeral run. Use a literal model ID for restricted runs.",
+        ).into());
+    }
     let platform = check_platform()?;
     if request.max_turns.is_some() {
         crate::turn_limit::check(request, platform)?;
@@ -723,7 +729,7 @@ async fn execute(
             return Err(failure.into());
         }
         let compiled = OptIn::compile(request)?;
-        crate::providers::validate_model_effort(settings.model, settings.effort)?;
+        crate::providers::validate_model_effort(settings.provider, settings.model, settings.effort)?;
         Some((selection, compiled))
     };
     let cwd = platform::resolve(Path::new(&request.cwd))
@@ -1112,6 +1118,7 @@ impl<'a> RunCleanup<'a> {
 /// A run's outcome before the core settles its orphans.
 pub struct RunOutcome {
     run_id: String,
+    resolved_model: Option<String>,
     provider: Provider,
     error: Option<Failure>,
     decoder: Decoder,
@@ -1204,6 +1211,7 @@ impl RunOutcome {
             error: error.as_ref().map(Failure::to_json),
             native_session_id: decoder.native_session_id,
             actual_model: decoder.actual_model,
+            resolved_model: self.resolved_model,
             usage: decoder.usage,
             usage_summary: decoder.usage_summary.and_then(crate::run_usage::RunUsage::known),
             partial_text: self.partial_text.filter(|_| {
@@ -1350,6 +1358,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     let early_reported = cleanup.reported();
     RunOutcome {
         run_id: request.run_id,
+        resolved_model: request.selection.model,
         provider: request.provider,
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
@@ -1381,6 +1390,9 @@ pub struct ProviderInfo {
     pub(crate) plan: Option<String>,
     limits: Vec<Window>,
     usage_status: &'static str,
+    models: Option<Vec<crate::model_catalog::Model>>,
+    model_catalog_error: Option<Failure>,
+    model_aliases: bool,
     pub(crate) error: Option<Failure>,
 }
 
@@ -1398,6 +1410,16 @@ impl ProviderInfo {
             "error": self.error.as_ref().map(Failure::to_json),
         });
         let mut features = self.features.clone();
+        if let Some(models) = &self.models {
+            entry["models"] = json!(models);
+            features.push(crate::model_catalog::FEATURE);
+        }
+        if let Some(error) = &self.model_catalog_error {
+            entry["model_catalog_error"] = error.to_json();
+        }
+        if self.model_aliases {
+            features.push(crate::model_catalog::ALIASES);
+        }
         if self.interactive {
             features.push(evidence::INTERACTIVE);
             features.extend(
@@ -1433,6 +1455,7 @@ async fn probe_provider(
     info: &mut ProviderInfo,
     executable: Option<&[String]>,
     include_usage: bool,
+    include_models: bool,
     operation: Option<&str>,
     stop: &Stop,
     deadline: Instant,
@@ -1512,6 +1535,12 @@ async fn probe_provider(
                 deadline,
             )
             .await;
+            if include_models && outcome.is_ok() {
+                match crate::auth::inventory_models(provider, &installation.argv, check.path(), stop, deadline).await {
+                    Ok(models) => info.models = Some(models),
+                    Err(error) => info.model_catalog_error = Some(error.into_failure()),
+                }
+            }
             let version_facts = installation.version_facts().await?;
             info.version = version_facts.version();
             if operation != Some("run") {
@@ -1598,6 +1627,7 @@ async fn probe_provider(
                     route_checks
                         .insert("user_cli/ephemeral/answer_deltas".into(), json!(configured));
                 }
+                info.model_aliases = provider == Provider::Codex && configured.is_none();
                 route_checks.insert("user_cli/ephemeral".into(), json!(configured));
                 Ok(json!({"route_checks": route_checks}))
             }
@@ -1718,10 +1748,23 @@ async fn account_info(
     Ok(())
 }
 
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) async fn provider_info_for(
     provider: Provider,
     executable: Option<&[String]>,
     include_usage: bool,
+    operation: Option<&str>,
+    stop: &Stop,
+    deadline: Instant,
+) -> ProviderInfo {
+    provider_info_with_models(provider, executable, include_usage, false, operation, stop, deadline).await
+}
+
+async fn provider_info_with_models(
+    provider: Provider,
+    executable: Option<&[String]>,
+    include_usage: bool,
+    include_models: bool,
     operation: Option<&str>,
     stop: &Stop,
     deadline: Instant,
@@ -1738,6 +1781,9 @@ pub(crate) async fn provider_info_for(
         auth_status: "unknown",
         plan: None,
         limits: Vec::new(),
+        models: None,
+        model_catalog_error: None,
+        model_aliases: false,
         usage_status: if include_usage {
             "unavailable"
         } else {
@@ -1764,6 +1810,7 @@ pub(crate) async fn provider_info_for(
         &mut info,
         executable,
         include_usage,
+        include_models,
         operation,
         stop,
         deadline,
@@ -1780,6 +1827,9 @@ pub(crate) async fn provider_info_for(
             info.error = Some(failure);
         }
         Err(Error::Os(error)) => info.error = Some(os_failure(&error)),
+    }
+    if include_models && info.models.is_none() && info.model_catalog_error.is_none() {
+        info.model_catalog_error = Some(crate::model_catalog::unavailable());
     }
     if let Some(operation) = operation {
         if info.feature_checks.is_none() {
@@ -1814,18 +1864,20 @@ pub(crate) async fn provider_info_for(
 pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> Vec<ProviderInfo> {
     let deadline = deadline_after(request.deadline_seconds, start);
     let (codex, claude) = tokio::join!(
-        provider_info_for(
+        provider_info_with_models(
             Provider::Codex,
             request.codex.as_deref(),
             request.include_usage,
+            request.include_models,
             request.operation.as_deref(),
             stop,
             deadline
         ),
-        provider_info_for(
+        provider_info_with_models(
             Provider::Claude,
             request.claude.as_deref(),
             request.include_usage,
+            request.include_models,
             if request.operation_facts_v1 {
                 Some("auth_with_gui")
             } else {
@@ -1856,6 +1908,10 @@ pub fn finish_inventory(
             } else {
                 cleanup.clone()
             } {
+                if info.models.take().is_some() || info.model_catalog_error.is_some() {
+                    info.model_catalog_error = Some(failure.clone());
+                }
+                info.model_aliases = false;
                 info.error = Some(failure);
                 info.compatible = false;
                 info.auth_status = "unknown";
@@ -2638,6 +2694,7 @@ mod schema_tests {
         }
         std::fs::write(&scenario_path, scenario.to_string()).unwrap();
         let request = RunFrame {
+            model_family: None,
             event_window: None,
             workspace_trusted: false,
             approval_timeout_seconds: None,

@@ -32,6 +32,16 @@ schemas and every case file.
 The [provider guide](providers.md) records the versions exercised in live
 smoke tests. The checks below describe the evidence a release needs.
 
+## Model catalog qualification
+
+Fake CLIs cover catalog parsing and configured Codex selection, including
+refusal before a turn for a missing family. Live qualification remains
+pending on macOS, Linux and Windows. The configured Codex row requires
+`resolved_model` and `actual_model` to match the newest visible `luna` ID
+returned by the catalog under the run's configuration. Use Haiku for Claude
+inventory and run checks. Restricted Codex rows also require equivalent
+catalog isolation and effective model attestation.
+
 ## Library checks
 
 Use synthetic child processes and event fixtures so the normal test suite

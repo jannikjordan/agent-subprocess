@@ -2616,3 +2616,67 @@ pub(super) fn delta_case() -> (Case, RunFrame, Fixture) {
     let fixture = codex.case.fixture();
     (codex.case, request, fixture)
 }
+
+#[tokio::test]
+async fn model_family_resolves_with_same_server_and_attests_before_prompt() {
+    for mismatch in [false, true] {
+        let codex = Codex::new();
+        let mut steps = codex.turn(answer("Answer"));
+        let start = steps.iter().position(|step| step["expect"]["method"] == "thread/start").unwrap();
+        if mismatch {
+            steps[start + 1]["send"]["result"]["model"] = json!("gpt-5.6-luna");
+            // The adapter rechecks trust, then compares the opened model.
+            steps.truncate(start + 4);
+            steps.push(json!({"expect_eof": true}));
+        }
+        let row = |id| json!({"id":id,"model":id,"displayName":"Luna","hidden":false,
+            "supportedReasoningEfforts":[{"reasoningEffort":"low"}]});
+        let catalog = [
+            json!({"expect":{"id":5,"method":"model/list","params":{"limit":50,"cursor":null,"includeHidden":false}},"exact":true}),
+            json!({"send":{"id":5,"result":{"data":[row(MODEL),row("gpt-5.6-luna")],"nextCursor":null}}}),
+        ];
+        for step in &mut steps[start..] {
+            for kind in ["expect", "send"] {
+                if let Some(id) = step[kind]["id"].as_u64() {
+                    step[kind]["id"] = json!(id + 1);
+                }
+            }
+        }
+        steps.splice(start..start, catalog);
+        codex.script(steps);
+        let mut request = codex.request();
+        request.selection.model = None;
+        request.model_family = Some("luna".into());
+        let (result, _) = codex.case.run(request, codex.case.fixture()).await;
+        assert_eq!(result["result"]["resolved_model"], MODEL, "{result}");
+        if mismatch {
+            assert_eq!(result["result"]["error"]["code"], "model_selection_mismatch", "{result}");
+            assert!(codex.methods().iter().all(|method| method != "turn/start"));
+        } else {
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+            assert_eq!(result["result"]["actual_model"], MODEL);
+        }
+        assert_eq!(codex.sessions(), 1);
+        codex.assert_no_failed_assertions();
+    }
+}
+
+#[tokio::test]
+async fn model_family_refuses_unknown_family_before_thread() {
+    let codex = Codex::new();
+    let mut steps = codex.preflight(Codex::account(), Value::Null, codex.trusted());
+    steps.extend([
+        json!({"expect":{"id":5,"method":"model/list"}}),
+        json!({"send":{"id":5,"result":{"data":[],"nextCursor":null}}}),
+        json!({"expect_eof":true}),
+    ]);
+    codex.script(steps);
+    let mut request = codex.request();
+    request.selection.model = None;
+    request.model_family = Some("luna".into());
+    let (result, _) = codex.case.run(request, codex.case.fixture()).await;
+    assert_eq!(result["result"]["error"]["code"], "unknown_model_family", "{result}");
+    assert!(result["result"].get("resolved_model").is_none());
+    assert_eq!(codex.methods().last().unwrap(), "model/list");
+    codex.assert_no_failed_assertions();
+}

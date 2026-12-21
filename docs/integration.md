@@ -6,6 +6,36 @@ worker. These examples use the [public Python API](session-contract.md).
 Follow the [personal-use scope](#personal-use) for
 subscription-backed runs.
 
+## Model catalog and family selectors
+
+Call `await client.list_providers(operation="run", include_models=True)`
+to get the installed CLI's model list on each `ProviderInfo`. Omitting
+`operation` selects run inventory when `include_models=True`. Auth and
+interactive inventory ignore the flag.
+
+Each `ModelInfo` has an `id`, a native launch selector in `model`,
+a display name and the CLI's reported effort levels. `context_window` is
+`None` when the CLI omits it. `models=None` means unrequested or unavailable,
+and `models=()` means the CLI returned an empty catalog. A failed catalog
+probe sets `model_catalog_error` alongside the installation and account facts.
+Use `feature_status(operation="run", permissions="user_cli")` to check
+whether a configured run is eligible for Codex family selection. Each run
+checks its own catalog.
+
+In a configured Codex `RunRequest`, a bare lowercase word such as
+`model="luna"` selects the newest eligible ID for that family. Use
+`model_literal=True` to pass an alphabetic ID verbatim. Values with digits,
+dots or hyphens already pass through literally. An unreadable catalog,
+missing family, ambiguous order or unsupported effort produces a typed
+`RunResult.error` before the prompt is sent. Restricted runs accept literal
+IDs and refuse family selectors.
+
+`RunResult.resolved_model` reports the concrete ID selected for a Codex
+family, including if the run later fails. For literal Codex IDs and Claude
+names such as `haiku`, it echoes the supplied selector. `actual_model`
+reports the provider's observed model when available. `resolved_model`
+is `None` when omitted, unresolved or returned by an older core.
+
 ## Personal use
 
 The subscription-backed integration is for personal, non-commercial

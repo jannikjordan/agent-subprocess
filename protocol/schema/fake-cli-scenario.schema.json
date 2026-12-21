@@ -698,6 +698,16 @@
           }
         },
         {
+          "description": "Write raw provider output followed by a newline.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["send_raw"],
+          "properties": {
+            "send_raw": {"type": "string"},
+            "repeat": {"$ref": "#/$defs/repeat"}
+          }
+        },
+        {
           "description": "Take the next frame in wire order; it must contain the pattern (objects match by subset, arrays element by element at equal length, other values by equality), or equal it when exact is true. Frames matching a defer pattern stay queued for later steps; any other frame fails the run. capture stores values from the frame by JSON pointer.",
           "type": "object",
           "additionalProperties": false,

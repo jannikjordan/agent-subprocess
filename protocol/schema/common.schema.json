@@ -3,7 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/common.schema.json",
   "title": "Shared protocol definitions",
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
-  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "max_turns", "usage_headroom", "image_input"],
+  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases"],
   "x-persistent-session-commands": ["set_mode", "set_title"],
   "x-native-tool-rules": {
     "tools": {
@@ -99,10 +99,15 @@
       "type": "string",
       "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$"
     },
+    "configured_run_only_error_code": {
+      "description": "Additional run errors a configured run can report in its terminal command barrier.",
+      "enum": ["limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch"]
+    },
     "run_error_code": {
       "anyOf": [
         {"$ref": "#/$defs/error_code"},
-        {"enum": ["output_invalid", "limit_turns", "limit_unsupported", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed"]}
+        {"enum": ["output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed"]},
+        {"$ref": "#/$defs/configured_run_only_error_code"}
       ]
     },
     "run_error": {
@@ -378,6 +383,7 @@
         "native_session_id": {
           "$ref": "#/$defs/optional_string"
         },
+        "resolved_model": {"type": "string"},
         "actual_model": {
           "$ref": "#/$defs/optional_string"
         },
@@ -543,6 +549,22 @@
           "uniqueItems": true,
           "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
         },
+        "models": {
+          "type": "array", "maxItems": 512,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["id", "model", "display_name", "effort_levels", "context_window", "aliases"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1},
+              "model": {"type": "string", "minLength": 1},
+              "display_name": {"type": "string", "minLength": 1},
+              "effort_levels": {"type": "array", "items": {"type": "string", "minLength": 1}},
+              "context_window": {"type": ["integer", "null"], "minimum": 1},
+              "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}}
+            }
+          }
+        },
+        "model_catalog_error": {"$ref": "#/$defs/run_error"},
         "feature_checks": {
           "description": "Privacy-safe facts from separate run and interactive candidate selections. No extra executable paths or raw output.",
           "type": "object",

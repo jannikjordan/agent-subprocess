@@ -255,7 +255,10 @@ impl Session<'_> {
     /// Perform one script step. `Some(code)` ends the process.
     fn step(&mut self, step: &Map<String, Value>) -> StepResult {
         if let Some(frame) = step.get("send") {
-            self.send(step, frame)?;
+            let frame = resolve(frame, &self.vars)?;
+            self.send(step, &frame.to_string())?;
+        } else if let Some(raw) = step.get("send_raw").and_then(Value::as_str) {
+            self.send(step, raw)?;
         } else if let Some(pattern) = step.get("expect") {
             let pattern = resolve(pattern, &self.vars)?;
             let exact = match step.get("exact") {
@@ -298,8 +301,8 @@ impl Session<'_> {
         Ok(None)
     }
 
-    fn send(&mut self, step: &Map<String, Value>, frame: &Value) -> Result<(), String> {
-        let line = format!("{}\n", resolve(frame, &self.vars)?);
+    fn send(&mut self, step: &Map<String, Value>, frame: &str) -> Result<(), String> {
+        let line = format!("{frame}\n");
         let repeat = count(step, "repeat")?.unwrap_or(1);
         if repeat > MAX_REPEAT {
             return Err(format!("repeat {repeat} exceeds {MAX_REPEAT} frames"));

@@ -692,6 +692,11 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 return "limit_unsupported", TURN_LIMIT_REMEDY
             if "max_turns" not in hello:
                 return "limit_unsupported", TURN_LIMIT_UPGRADE
+        if "codex_model_aliases" in names and (
+            operation != "run" or info.provider != "codex" or profile != "user_cli" or keep != "ephemeral"
+            or "codex_model_aliases" not in hello or "codex_model_aliases" not in info.features
+        ):
+            return "model_catalog_unavailable", "Codex family selectors require a compatible configured ephemeral run."
         if operation == "run":
             if usage and (opts or limit or tools or "native_tools" in names or approval_mode != "ask"
                           or any(x in names for x in ("auto_approve", "auto_deny"))):
@@ -827,8 +832,36 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             live_verified=False,
         )
 
+    def model_status(name):
+        reason = None
+        message = None
+        if name not in hello:
+            reason, message = "worker", "Upgrade the SDK and bundled core together."
+        elif name == "model_catalog":
+            if info.models is None:
+                reason = "model_catalog_unavailable" if info.model_catalog_error else "missing_inventory"
+                message = (info.model_catalog_error.message if info.model_catalog_error else
+                           "Request run inventory with include_models=True.")
+        elif info.provider != "codex" or permissions != "user_cli" or retention != "ephemeral":
+            reason, message = "unsupported_route", "Codex family selectors require a configured ephemeral run."
+        elif name not in info.features:
+            problem = dict(facts.get("route_checks", ())).get("user_cli/ephemeral")
+            if problem is None:
+                reason, message = "missing_inventory", "Request run inventory for a compatible configured Codex CLI."
+            else:
+                reason, message = "unsupported_route", problem
+        return FeatureStatus(
+            name, reason is None, "model_catalog_unavailable" if reason else None, message,
+            reason=reason, deferred_checks=("model_catalog",) if name == "codex_model_aliases" and reason is None else (),
+            live_verified=False,
+        )
+
     checks = []
     for name in registry:
+        if name in ("model_catalog", "codex_model_aliases"):
+            if operation == "run":
+                checks.append(model_status(name))
+            continue
         if name in admission_names:
             if operation == "run":
                 checks.append(admission_status(name))

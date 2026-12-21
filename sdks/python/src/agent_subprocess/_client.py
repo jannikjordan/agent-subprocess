@@ -389,7 +389,7 @@ class Client:
 
     async def list_providers(
         self, *, include_usage: bool = False, deadline_seconds: float = 15,
-        operation: Literal["run", "interactive", "auth"] | None = None
+        operation: Literal["run", "interactive", "auth"] | None = None, include_models: bool = False,
     ) -> tuple[ProviderInfo, ProviderInfo]:
         """Read provider snapshots without inference; operation opts into extra capability probes."""
         if operation is not None and operation not in ("run", "interactive", "auth"):
@@ -400,7 +400,12 @@ class Client:
             _deadline(deadline_seconds)
         except WireError as error:
             raise ValueError(error.message) from None
-        operation = InventoryOperation(include_usage, deadline_seconds, self._executables, operation)
+        if type(include_models) is not bool:
+            raise ValueError("include_models must be a boolean.")
+        include_models = include_models and operation in (None, "run")
+        if include_models:
+            operation = "run"
+        operation = InventoryOperation(include_usage, deadline_seconds, self._executables, operation, include_models)
         transport = CoreTransport(self._core, operation, lambda frame: None)
         try:
             finished = await transport.result()

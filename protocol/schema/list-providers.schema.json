@@ -17,6 +17,7 @@
     },
     "operation": {"type": "string", "pattern": "^(run|interactive|auth)$"},
     "operation_facts_v1": {"type": "boolean"},
+    "include_models": {"type": "boolean"},
     "include_usage": {
       "type": "boolean"
     },

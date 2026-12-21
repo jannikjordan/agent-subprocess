@@ -39,6 +39,7 @@ pub(crate) struct Reader<R, T> {
     pub(crate) input: R,
     line: Vec<u8>,
     limit: usize,
+    budget: Option<usize>,
     frame: std::marker::PhantomData<fn() -> T>,
 }
 
@@ -52,6 +53,7 @@ impl<R: AsyncBufRead + Unpin, T: DecodeFrame> Reader<R, T> {
             input,
             line: Vec::new(),
             limit,
+            budget: None,
             frame: std::marker::PhantomData,
         }
     }
@@ -60,9 +62,18 @@ impl<R: AsyncBufRead + Unpin, T: DecodeFrame> Reader<R, T> {
         !self.line.is_empty()
     }
 
+    /// Limit raw incoming bytes for a bounded exchange, including framing.
+    pub(crate) fn set_budget(&mut self, budget: Option<usize>) {
+        self.budget = budget;
+    }
+
     /// Read and decode one frame. A framing error ends the connection.
     pub(crate) async fn next(&mut self) -> std::result::Result<Option<T>, ReadError> {
-        let remaining = self.limit - self.line.len();
+        let limit = self.limit.min(self.budget.unwrap_or(self.limit));
+        let remaining = limit.saturating_sub(self.line.len());
+        if remaining == 0 {
+            return Err(ReadError::LineTooLong);
+        }
         (&mut self.input)
             .take(remaining as u64)
             .read_until(b'\n', &mut self.line)
@@ -71,11 +82,14 @@ impl<R: AsyncBufRead + Unpin, T: DecodeFrame> Reader<R, T> {
         match self.line.last() {
             None => Ok(None),
             Some(b'\n') => {
+                if let Some(budget) = &mut self.budget {
+                    *budget -= self.line.len();
+                }
                 let message = T::decode(&self.line).ok_or(ReadError::InvalidMessage);
                 self.line.clear();
                 message.map(Some)
             }
-            Some(_) if self.line.len() == self.limit => Err(ReadError::LineTooLong),
+            Some(_) if self.line.len() == limit => Err(ReadError::LineTooLong),
             Some(_) => Err(ReadError::UnterminatedLine),
         }
     }
