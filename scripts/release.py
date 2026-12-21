@@ -442,8 +442,8 @@ def prepare(
     """Write the tag and notes for a version that needs publication."""
     metadata = current_metadata(dry_run, main_sha)
     if metadata is not None:
-        plan.write_text(json.dumps(metadata), encoding="utf-8")
-    with output.open("a", encoding="utf-8") as stream:
+        plan.write_text(json.dumps(metadata), encoding="utf-8", newline="\n")
+    with output.open("a", encoding="utf-8", newline="\n") as stream:
         stream.write(f"publish={'true' if metadata is not None else 'false'}\n")
         if metadata is not None:
             stream.write(f"sha={metadata['commit']}\n")
@@ -725,4 +725,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace", newline="\n")
     sys.exit(main())

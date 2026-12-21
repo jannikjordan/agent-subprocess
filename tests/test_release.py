@@ -165,12 +165,12 @@ class ChangelogTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.changelog = self.root / "CHANGELOG.md"
-        self.changelog.write_text(CHANGELOG, encoding="utf-8")
+        self.changelog.write_text(CHANGELOG, encoding="utf-8", newline="\n")
         self.fragments = self.root / "changes"
         self.fragments.mkdir()
         metadata = self.root / NEW_METADATA
         metadata.parent.mkdir(parents=True)
-        metadata.write_text('[project]\nversion = "0.3.0"\n', encoding="utf-8")
+        metadata.write_text('[project]\nversion = "0.3.0"\n', encoding="utf-8", newline="\n")
 
     def run_changelog(self, *args):
         return subprocess.run(
@@ -178,13 +178,24 @@ class ChangelogTest(unittest.TestCase):
             cwd=self.root, capture_output=True, encoding="utf-8",
         )
 
+    def test_collection_writes_utf8_even_with_a_cp1252_console(self):
+        fragment = self.fragments / "encoding.fixed.md"
+        summary = "Preserve the UTF-8 text 東京."
+        fragment.write_bytes(f"{summary}\n".encode("utf-8"))
+        with patch.dict(os.environ, PYTHONIOENCODING="cp1252"):
+            collected = self.run_changelog()
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        self.assertIn(summary, collected.stdout)
+        self.assertIn(summary.encode("utf-8"), self.changelog.read_bytes())
+        self.assertFalse(fragment.exists())
+
     def test_preview_and_release_use_the_same_sorted_fragments(self):
         for name, line in (
             ("tool.added.md", "Add tools."),
             ("247.added.md", "Add sign-in. [#247](https://example.com/issues/247)"),
             ("auth.security.md", "Redact credentials."),
         ):
-            (self.fragments / name).write_text(line + "\n", encoding="utf-8")
+            (self.fragments / name).write_text(line + "\n", encoding="utf-8", newline="\n")
         added = "Add sign-in. [#247](https://example.com/issues/247)"
         body = f"### Added\n\n- {added}\n- Add tools.\n\n### Security\n\n- Redact credentials.\n"
         preview = self.run_changelog("--dry-run")
@@ -208,7 +219,7 @@ class ChangelogTest(unittest.TestCase):
 
     def test_invalid_fragments_leave_changelog_and_other_fragments_in_place(self):
         good = self.fragments / "247.fixed.md"
-        good.write_text("Fix sign-in.\n", encoding="utf-8")
+        good.write_text("Fix sign-in.\n", encoding="utf-8", newline="\n")
         for name, text, error in (
             ("unknown.other.md", "Unexpected.", "Unknown changelog group"),
             ("empty.added.md", " \n", "one nonempty line"),
@@ -220,7 +231,7 @@ class ChangelogTest(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 invalid = self.fragments / name
-                invalid.write_text(text, encoding="utf-8")
+                invalid.write_text(text, encoding="utf-8", newline="\n")
                 collected = self.run_changelog()
                 self.assertEqual(collected.returncode, 1)
                 self.assertIn(error, collected.stderr)
@@ -232,9 +243,9 @@ class ChangelogTest(unittest.TestCase):
     def test_refuses_to_overwrite_a_version_or_cut_an_empty_release(self):
         self.assertIn("No changelog fragments", self.run_changelog().stderr)
         previous = CHANGELOG.replace("## 0.2.10", "## 0.3.0")
-        self.changelog.write_text(previous, encoding="utf-8")
+        self.changelog.write_text(previous, encoding="utf-8", newline="\n")
         fragment = self.fragments / "auth.fixed.md"
-        fragment.write_text("Fix sign-in.", encoding="utf-8")
+        fragment.write_text("Fix sign-in.", encoding="utf-8", newline="\n")
         self.assertIn("already has a section", self.run_changelog().stderr)
         self.assertEqual(self.changelog.read_text(encoding="utf-8"), previous)
         self.assertTrue(fragment.is_file())
@@ -282,7 +293,7 @@ class ReleaseTest(unittest.TestCase):
             f"{hashlib.sha256((self.assets / name).read_bytes()).hexdigest()}  {name}\n"
             for name in names
         )
-        (self.assets / "SHA256SUMS").write_text(sums, encoding="utf-8")
+        (self.assets / "SHA256SUMS").write_text(sums, encoding="utf-8", newline="\n")
 
     def attach(self, name, data=None, state="uploaded"):
         """Put an asset on the fake release, by default the local bytes."""
@@ -620,6 +631,7 @@ class ReleaseTest(unittest.TestCase):
         self.plan.write_text(
             json.dumps({"tag": TAG, "commit": AFTER, "notes": "Other notes"}),
             encoding="utf-8",
+            newline="\n",
         )
         with self.assertRaisesRegex(ValueError, "pinned metadata"):
             release.publish(self.plan, self.assets, main_sha=AFTER)
@@ -758,7 +770,7 @@ class RevisionVersionTest(unittest.TestCase):
             self.commit(NEW_METADATA, f'[project]\nversion="{version}"\n')
             result = self.release_cli("prepare", "--dry-run", "--plan", "plan", "--output", "output")
             self.assertEqual(result.returncode, 0, result.stderr)
-            plan = json.loads((self.root / "plan").read_text())
+            plan = json.loads((self.root / "plan").read_text(encoding="utf-8"))
             self.assertEqual(plan["tag"], f"v{version}")
             self.assertIn(f'/blob/{plan["commit"]}/docs/start.md "Start. Here"', plan["notes"])
             self.assertNotIn("Full changelog", plan["notes"])
@@ -780,7 +792,9 @@ class RevisionVersionTest(unittest.TestCase):
         self.assertIn("still has changelog fragments", self.changelog_check(main, "HEAD", dev).stderr)
         collected = self.release_cli("changelog")
         self.assertEqual(collected.returncode, 0, collected.stderr)
-        generated = (self.root / "CHANGELOG.md").read_text()
+        # A locale-dependent read would corrupt the "Café" in release history.
+        with patch("io.text_encoding", side_effect=lambda encoding, *_: encoding or "cp1252"):
+            generated = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
         self.commit("CHANGELOG.md", generated.replace("Fix the issue.", "Handwritten."))
         self.assertIn("must collect every source fragment", self.changelog_check(main, "HEAD", dev).stderr)
         self.commit("CHANGELOG.md", generated)
@@ -852,7 +866,7 @@ class RevisionVersionTest(unittest.TestCase):
             os.chdir(previous)
 
     def test_catch_up_uses_the_first_parent_tip_after_a_version_neutral_commit(self):
-        (self.root / "CHANGELOG.md").write_text(CHANGELOG, "utf-8")
+        (self.root / "CHANGELOG.md").write_text(CHANGELOG, encoding="utf-8", newline="\n")
         self.commit(NEW_METADATA, '[project]\nversion="0.2.0"\n')
         self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
         bump = self.git("rev-parse", "HEAD")
