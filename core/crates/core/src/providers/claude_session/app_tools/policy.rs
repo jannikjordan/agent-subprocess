@@ -1,0 +1,364 @@
+//! Supervisor enrollment and local managed-policy checks for a restricted worker.
+
+use super::{policy_failure, unsupported};
+use crate::failure::Failure;
+use crate::platform::{self, Platform};
+use crate::process::{self, Spec};
+use crate::providers::Provider;
+use crate::user_cli::screen::Screen;
+use serde::Deserialize;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
+
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Enrollment {
+    worker: String,
+    executable: PathBuf,
+    executable_identity: Vec<i128>,
+    #[serde(default)]
+    prefix: Vec<String>,
+    credential_store: PathBuf,
+    credential_store_identity: Vec<i128>,
+    login_generation: String,
+    policy_generation: String,
+    expires_at: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct Sources {
+    record: PathBuf,
+    managed_root: PathBuf,
+    worker: String,
+    fixture: bool,
+}
+
+#[cfg(test)]
+tokio::task_local! { pub(super) static TEST_SOURCES: Sources; }
+
+impl Sources {
+    fn host(platform: Platform) -> Option<Self> {
+        #[cfg(test)]
+        if let Ok(sources) = TEST_SOURCES.try_with(Clone::clone) {
+            return Some(sources);
+        }
+        let worker = worker()?;
+        let root = match platform {
+            Platform::Darwin => "/private/etc/agent-subprocess/app-tools",
+            Platform::Linux => "/etc/agent-subprocess/app-tools",
+            Platform::Win32 => return None,
+        };
+        Some(Self {
+            record: Path::new(root).join(format!("{worker}.json")),
+            managed_root: super::super::configured::Sources::default().root()?,
+            worker,
+            fixture: false,
+        })
+    }
+
+    fn local_policy(&self, store: &Path, deadline: Instant) -> Result<(), Failure> {
+        let unresolved = |_| {
+            policy_failure(
+                "managed_policy_unresolved",
+                "Claude managed policy could not be ruled out.",
+            )
+        };
+        let present = || {
+            policy_failure(
+                "managed_policy_present",
+                "Claude managed policy is present.",
+            )
+        };
+        let mut screen = Screen::new(Provider::Claude, Default::default(), deadline);
+        let root = &self.managed_root;
+        if !self.fixture {
+            #[cfg(target_os = "linux")]
+            if crate::providers::codex_app_server::trust::detect_wsl(&[]) != Some(false) {
+                return Err(policy_failure(
+                    "managed_policy_unresolved",
+                    "Claude managed policy could not be ruled out on this host.",
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let name = platform::account_name().ok_or_else(|| {
+                    policy_failure(
+                        "managed_policy_unresolved",
+                        "Could not resolve the worker account for managed policy checks.",
+                    )
+                })?;
+                let root = Path::new("/Library/Managed Preferences");
+                let domain = "com.anthropic.claudecode.plist";
+                for path in [root.join(domain), root.join(name).join(domain)] {
+                    if screen.read_bytes(&path).map_err(unresolved)?.is_some() {
+                        return Err(present());
+                    }
+                }
+            }
+        }
+        if !screen
+            .json_directory(&root.join("managed-settings.d"))
+            .map_err(unresolved)?
+            .is_empty()
+        {
+            return Err(present());
+        }
+        for path in [
+            root.join("managed-settings.json"),
+            root.join("managed-mcp.json"),
+            store.join("remote-settings.json"),
+        ] {
+            if screen.read_bytes(&path).map_err(unresolved)?.is_some() {
+                return Err(present());
+            }
+        }
+        screen.recheck_namespace(deadline).map_err(unresolved)
+    }
+
+    fn read(&self, deadline: Instant) -> Result<Enrollment, Failure> {
+        let unverified = || {
+            policy_failure(
+                "enrollment_unverified",
+                "Claude app_tools requires a current supervisor enrollment for this worker.",
+            )
+        };
+        if !self.fixture && !trusted_record(&self.record) {
+            return Err(unverified());
+        }
+        let mut screen = Screen::new(Provider::Claude, Default::default(), deadline);
+        let bytes = screen
+            .read(&self.record)
+            .map_err(|_| unverified())?
+            .ok_or_else(unverified)?;
+        let record: Enrollment = serde_json::from_slice(&bytes).map_err(|_| unverified())?;
+        if record.worker != self.worker
+            || !super::super::super::is_token(&record.login_generation)
+            || !super::super::super::is_token(&record.policy_generation)
+        {
+            return Err(unverified());
+        }
+        Ok(record)
+    }
+}
+
+pub(super) struct Policy {
+    source: Sources,
+    record: Enrollment,
+    deadline: Instant,
+}
+
+impl Policy {
+    pub(super) fn acquire(
+        platform: Platform,
+        executable: Option<&[String]>,
+        cwd: &Path,
+        deadline: Instant,
+    ) -> Result<Self, Failure> {
+        let source = Sources::host(platform).ok_or_else(|| {
+            unsupported("Claude app_tools cannot resolve this worker's managed policy.")
+        })?;
+        let record = source.read(deadline)?;
+        let policy = Self {
+            source,
+            record,
+            deadline,
+        };
+        let record = &policy.record;
+        let selected = match executable {
+            Some(argv) => argv
+                .first()
+                .and_then(|path| platform::resolve(Path::new(path)).ok()),
+            None => super::default_candidate(platform),
+        };
+        if selected.as_ref() != Some(&record.executable)
+            || executable.map_or(&[][..], |argv| &argv[1..]) != record.prefix
+            || record.credential_store.starts_with(cwd)
+            || policy.source.record.starts_with(cwd)
+        {
+            return Err(policy_failure(
+                "enrollment_mismatch",
+                "Claude app_tools enrollment does not cover the selected launch.",
+            ));
+        }
+        policy.check()?;
+        Ok(policy)
+    }
+
+    pub(super) fn argv(&self) -> Vec<OsString> {
+        process::command(
+            &[self.record.executable.as_os_str().into()],
+            &self.record.prefix,
+        )
+    }
+
+    pub(super) fn store(&self) -> crate::claims::Store {
+        crate::claims::Store::new(Provider::Claude, Some(self.record.credential_store.clone()))
+    }
+
+    pub(super) fn environment(&self) -> Vec<(OsString, OsString)> {
+        let mut env = process::restricted_environment();
+        env.retain(|(name, _)| !name.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
+        env.push((
+            "CLAUDE_CONFIG_DIR".into(),
+            self.record.credential_store.as_os_str().into(),
+        ));
+        env
+    }
+
+    pub(super) fn check(&self) -> Result<(), Failure> {
+        process::check_deadline(self.deadline)?;
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let expiry = std::time::Duration::from_secs(self.record.expires_at);
+        if wall
+            .and_then(|now| now.checked_add(remaining))
+            .is_none_or(|end| end >= expiry)
+        {
+            return Err(policy_failure(
+                "enrollment_expired",
+                "Claude app_tools enrollment must cover the run deadline.",
+            ));
+        }
+        if self.source.read(self.deadline)? != self.record
+            || identity(&self.record.executable, false).as_ref()
+                != Some(&self.record.executable_identity)
+            || identity(&self.record.credential_store, true).as_ref()
+                != Some(&self.record.credential_store_identity)
+        {
+            return Err(policy_failure(
+                "enrollment_changed",
+                "Claude app_tools enrollment or its bound login or executable changed.",
+            ));
+        }
+        self.source
+            .local_policy(&self.record.credential_store, self.deadline)
+    }
+
+    pub(super) fn check_spec(&self, spec: &Spec) -> Result<(), Failure> {
+        let prefix = self.argv();
+        if !spec.argv.starts_with(&prefix) || spec.env != self.environment() {
+            return Err(policy_failure(
+                "enrollment_mismatch",
+                "Claude app_tools enrollment does not cover the provider launch.",
+            ));
+        }
+        self.check()
+    }
+}
+
+#[cfg(unix)]
+fn worker() -> Option<String> {
+    // SAFETY: geteuid reads process metadata and has no pointer arguments.
+    let uid = unsafe { libc::geteuid() };
+    (uid != 0).then(|| uid.to_string())
+}
+
+#[cfg(not(unix))]
+fn worker() -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn trusted_record(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path.ancestors().enumerate().all(|(index, path)| {
+        let safe = fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.uid() == 0
+                && meta.mode() & 0o022 == 0
+                && if index == 0 {
+                    meta.is_file()
+                } else {
+                    meta.is_dir()
+                }
+        });
+        #[cfg(target_os = "macos")]
+        let safe = safe
+            && crate::user_cli::filesystem::open(path)
+                .and_then(|file| crate::claims::check_schema_acl(&file))
+                .is_ok();
+        safe
+    })
+}
+
+#[cfg(not(unix))]
+fn trusted_record(_: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn identity(path: &Path, directory: bool) -> Option<Vec<i128>> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if if directory {
+        !meta.is_dir()
+    } else {
+        !meta.is_file()
+    } {
+        return None;
+    }
+    if platform::resolve(path).ok()?.as_path() != path {
+        return None;
+    }
+    let mut id = vec![meta.dev().into(), meta.ino().into()];
+    if !directory {
+        id.extend([
+            i128::from(meta.size()),
+            i128::from(meta.mtime()),
+            i128::from(meta.mtime_nsec()),
+            i128::from(meta.ctime()),
+            i128::from(meta.ctime_nsec()),
+        ]);
+    }
+    Some(id)
+}
+
+#[cfg(not(unix))]
+fn identity(_: &Path, _: bool) -> Option<Vec<i128>> {
+    None
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn fixture(directory: &Path, binary: &Path, prefix: String) -> Sources {
+    let source = Sources {
+        record: directory.join("enrollment.json"),
+        managed_root: directory.join("managed"),
+        worker: "test-worker".to_owned(),
+        fixture: true,
+    };
+    let store = directory.join("credentials");
+    fs::create_dir(&store).unwrap();
+    let record = serde_json::json!({
+        "worker": source.worker,
+        "executable": binary,
+        "executable_identity": identity(binary, false).unwrap(),
+        "prefix": [prefix],
+        "credential_store": store,
+        "credential_store_identity": identity(&store, true).unwrap(),
+        "login_generation": "login-1",
+        "policy_generation": "policy-1",
+        "expires_at": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 600,
+    });
+    fs::write(&source.record, record.to_string()).unwrap();
+    source
+}
+
+#[cfg(all(test, unix))]
+impl Sources {
+    pub(super) fn modify(&self, field: &str, value: serde_json::Value) {
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&self.record).unwrap()).unwrap();
+        record[field] = value;
+        fs::write(&self.record, record.to_string()).unwrap();
+    }
+
+    pub(super) fn remove(&self) {
+        fs::remove_file(&self.record).unwrap();
+    }
+
+    pub(super) fn managed(&self) -> &Path {
+        &self.managed_root
+    }
+}

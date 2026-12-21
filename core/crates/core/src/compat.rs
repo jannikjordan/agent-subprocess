@@ -306,6 +306,10 @@ impl VersionFacts {
         inventory_version(self.provider, &self.output).map(str::to_owned)
     }
 
+    pub(crate) fn app_tools_failure(&self, minimum: [u32; 3]) -> Option<Failure> {
+        version_failure(self.provider, &self.output, minimum, "app_tools")
+    }
+
     pub(crate) fn configured_failure(&self) -> Option<Failure> {
         version_failure(
             self.provider,

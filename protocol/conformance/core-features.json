@@ -17,7 +17,9 @@
     "answer_deltas",
     "workspace_trust",
     "approval_policy",
-    "native_tools"
+    "native_tools",
+    "tool_inventory",
+    "app_tools"
   ],
   "debug": [
     "auth",
@@ -37,6 +39,8 @@
     "workspace_trust",
     "approval_policy",
     "native_tools",
+    "tool_inventory",
+    "app_tools",
     "x_test_interactive",
     "x_test_interactive_control"
   ],

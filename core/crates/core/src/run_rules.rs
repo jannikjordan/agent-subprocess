@@ -6,7 +6,7 @@
 //! starts. Evaluation reads only the selection and an evidence predicate: no
 //! probe, flag, path or login.
 #[rustfmt::skip]
-mod table;
+pub(crate) mod table;
 
 use crate::failure::Failure;
 pub(crate) use table::{

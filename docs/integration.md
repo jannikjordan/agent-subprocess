@@ -604,3 +604,77 @@ cancellation, caller loss or an uncertain result.
 The [core protocol](protocol.md#workspace-trust) describes the wire format.
 The [2026-12-18 live checks](verification.md#live-signed-in-checks-2026-12-18)
 record the tested CLI versions and results for each operating system.
+
+## Run with app-owned tools
+
+Check the selected worker before opening a run or granting app authority.
+Await `Client.list_providers(operation="run")` and inspect the Claude
+entry's `feature_status(operation="run", permissions="app_tools")`. The
+profile is pending live qualification. The transport support in the
+core handshake is independent of route availability.
+
+After qualification, enroll a dedicated worker with a supervisor that
+controls the executable, launcher prefix, credential store and Claude
+login under a dedicated unprivileged worker UID. On Unix workers the root-owned enrollment lives under
+`/etc/agent-subprocess/app-tools/<effective-uid>.json` (the resolved
+`/private/etc` path on macOS). Its parent directories and record must
+be root-owned and unwritable by group and others. Keep the store and
+record outside the run workspace. The record carries the effective UID
+as a string in `worker`, absolute resolved `executable`, literal
+`prefix`, absolute `credential_store`, `login_generation`,
+`policy_generation` and an integer Unix timestamp `expires_at`.
+`executable_identity` lists the device, inode, size, mtime seconds and
+nanoseconds, and ctime seconds and nanoseconds. The directory
+`credential_store_identity` lists device and inode. The supervisor verifies the launcher prefix and keeps its executable
+operands stable through settlement. It attests that no local,
+server-managed, MDM or organization policy applies and revokes enrollment
+and app grants before changing the bound login or executable.
+
+This example assumes the application has a broker and an enrolled worker.
+The reference passed in argv identifies a run. The server authenticates
+independently when binding the broker grant. Configure the broker to revoke
+on expiry, supervisor invalidation and server loss. The app also revokes
+before its run context exits as shown below.
+
+```python
+from agent_subprocess import AppToolsConfig, Prompt, RunRequest
+
+providers = await client.list_providers(operation="run")
+claude = next(info for info in providers if info.provider == "claude")
+profile, = claude.feature_status(operation="run", permissions="app_tools")
+if profile.available:
+    app_names = ("lookup",)
+    grant = await broker.reserve(
+        caller=caller, allowed_tools=app_names, policy_generation=worker.policy_generation,
+    )
+    try:
+        request = RunRequest(
+            "claude", worker.workspace, Prompt.text("Look up the requested record."),
+            permissions="app_tools", model="haiku", host_policy_attested=True,
+            app_tools=AppToolsConfig(
+                worker.server_executable, ("--run-ref", grant.reference),
+                allowed_tools=app_names, native_tools=("Read",),
+            ),
+        )
+        async with client.start(request) as run:
+            try:
+                async for event in run.events():
+                    if event.tool_inventory is not None:
+                        show_inventory(event.tool_inventory)
+                    if event.app_tool is not None:
+                        show_tool_status(event.app_tool)
+                result = await run.wait()
+            finally:
+                await broker.revoke(grant)
+    finally:
+        await broker.revoke(grant)  # Idempotent, including failed context entry.
+```
+
+The example opts into `Read`. Use the default empty native list for an
+app-only inventory. The app server authorizes each lookup before effects.
+See the [app tools contract](session-contract.md#app-tools) for the init
+window, filesystem reach and commit fencing.
+
+For any run, check `result.tool_inventory` before displaying the loaded
+tools. A value of `None` means the provider did not supply a usable
+inventory. If streaming, update the display on each `tool_inventory` event.

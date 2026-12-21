@@ -21,6 +21,8 @@ from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_rules import preflight
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
+    AppToolEvent,
+    ToolInventory,
     EventKind, Provider, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, RunUsage,
     SessionRequest, TaskReport,
 )
@@ -142,6 +144,7 @@ class Session:
         self._overflow = False
         self._ordinary = 0
         self._usage_summary: RunUsage | None = None
+        self._tool_inventory: ToolInventory | None = None
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
         self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
@@ -294,8 +297,11 @@ class Session:
         if isinstance(frame, RunEvent):
             if frame.kind == "usage":
                 self._usage_summary = frame.usage_summary
+            if frame.tool_inventory is not None:
+                self._tool_inventory = frame.tool_inventory
             self._emit(frame.kind, frame.text, frame.activity, report=frame.report,
-                       usage_summary=frame.usage_summary)
+                       usage_summary=frame.usage_summary, tool_inventory=frame.tool_inventory,
+                       app_tool=frame.app_tool)
 
     def _emit(
         self,
@@ -306,6 +312,8 @@ class Session:
         *,
         report: TaskReport | None = None,
         usage_summary: RunUsage | None = None,
+        tool_inventory: ToolInventory | None = None,
+        app_tool: AppToolEvent | None = None,
         required: bool = False,
     ) -> None:
         """Queue presentation and usage with independent bounds and one sequence."""
@@ -315,7 +323,7 @@ class Session:
         self._sequence += 1
         event = RunEvent(
             self.run_id, self._provider, self._sequence, kind, text, activity, result,
-            report, usage_summary,
+            report, usage_summary, tool_inventory=tool_inventory, app_tool=app_tool,
         )
         if kind == "usage":
             if len(self._usage_events) == _BUFFERED_USAGE_EVENTS:
@@ -332,7 +340,8 @@ class Session:
         summary = result.usage_summary
         if finished.synthesized and self._usage_summary != RunUsage():
             summary = self._usage_summary
-        result = replace(result, tags=self._tags, usage_summary=summary)
+        inventory = self._tool_inventory if finished.synthesized else result.tool_inventory
+        result = replace(result, tags=self._tags, usage_summary=summary, tool_inventory=inventory)
         finished = replace(finished, result=result)
         if self._credited_queue is not None:
             self._credited_queue.finish()

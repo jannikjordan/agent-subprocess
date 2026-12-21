@@ -52,6 +52,7 @@ mod run_test_hooks;
 mod schema_subset;
 mod session;
 mod time;
+mod tool_inventory;
 mod trust;
 mod user_cli;
 

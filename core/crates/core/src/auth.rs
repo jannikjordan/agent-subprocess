@@ -701,6 +701,25 @@ fn decode_claude_account(
     }
 }
 
+pub(crate) async fn check_app_tools_subscription(
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+    store: &crate::claims::Store,
+) -> Result<()> {
+    let account = claude_account(argv, cwd, stop, deadline, Some(store)).await?;
+    claude_subscription_plan(account).map(|_| ())
+}
+
+fn claude_subscription_plan(account: ClaudeAccount) -> Result<String> {
+    match account {
+        ClaudeAccount::Out => Err(signed_out(Provider::Claude).into()),
+        ClaudeAccount::Ineligible => Err(subscription_required().into()),
+        ClaudeAccount::Eligible(plan) => Ok(plan),
+    }
+}
+
 async fn check_claude(
     argv: &[OsString],
     cwd: &Path,
@@ -708,11 +727,7 @@ async fn check_claude(
     deadline: Instant,
     include_usage: bool,
 ) -> Result<Subscription> {
-    let plan = match claude_account(argv, cwd, stop, deadline, None).await? {
-        ClaudeAccount::Out => return Err(signed_out(Provider::Claude).into()),
-        ClaudeAccount::Ineligible => return Err(subscription_required().into()),
-        ClaudeAccount::Eligible(plan) => plan,
-    };
+    let plan = claude_subscription_plan(claude_account(argv, cwd, stop, deadline, None).await?)?;
     let mut limits = Vec::new();
     if include_usage {
         let mut probe = ClaudeUsageRead {

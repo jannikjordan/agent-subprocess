@@ -353,6 +353,7 @@ impl OptIn {
 struct RunState<'a> {
     decoder: Decoder,
     answer_bytes: usize,
+    inventory_events: bool,
     writer: &'a Writer,
     claim: Option<Claim>,
     schema: Option<SchemaRun>,
@@ -530,9 +531,11 @@ fn validate_output(
 impl RunState<'_> {
     fn record(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
         let before = self.decoder.usage_summary;
+        let had_inventory = self.decoder.tool_inventory.is_some();
         let event = self.decoder.decode_with_report_budget(record, MAX_ANSWER_BYTES - self.answer_bytes);
         self.publish_usage(before);
         let event = event?;
+        self.publish_inventory(had_inventory);
         self.publish(event, true)?;
         let record = self.decoder.take_report_record();
         // The adapter accepted the original native bytes before editing
@@ -563,6 +566,7 @@ impl RunState<'_> {
     ) -> std::result::Result<Reply, Failure> {
         let terminal = self.decoder.terminal;
         let before = self.decoder.usage_summary;
+        let had_inventory = self.decoder.tool_inventory.is_some();
         let decoded = self.decoder.decode(record);
         self.publish_usage(before);
         let schema = self.schema.as_mut().expect("schema route");
@@ -570,6 +574,7 @@ impl RunState<'_> {
         match decoded {
             Ok(event) => {
                 let visible = schema.malformed.is_none();
+                self.publish_inventory(had_inventory);
                 self.publish(event, visible)?;
                 if !terminal && self.decoder.terminal {
                     self.schema.as_mut().expect("schema route").terminal(
@@ -587,6 +592,14 @@ impl RunState<'_> {
             Err(error) => return Err(error),
         }
         Ok(Reply::Nothing)
+    }
+
+    fn publish_inventory(&self, had_inventory: bool) {
+        if self.inventory_events && !had_inventory
+            && let Some(inventory) = &self.decoder.tool_inventory
+        {
+            self.writer.event(RunEvent::ToolInventory(inventory.clone()));
+        }
     }
 
     fn publish_usage(&self, before: Option<crate::run_usage::RunUsage>) {
@@ -661,7 +674,7 @@ async fn execute(
     .into_iter()
     .filter_map(|(present, name)| present.then_some(name))
     .collect();
-    let opt_in = if features.is_empty() {
+    let opt_in = if features.is_empty() || request.app_tools.is_some() {
         None
     } else {
         let selection = select_run(&settings, true)?;
@@ -694,6 +707,11 @@ async fn execute(
         .into());
     }
     check_executable(request.executable.as_deref())?;
+    if let Some(config) = &request.app_tools {
+        return crate::providers::claude_session::app_tools::run(
+            request, config, &cwd, &mut state.decoder, state.writer, stop, deadline,
+        ).await;
+    }
     let selection = match &opt_in {
         Some((selection, _)) => *selection,
         None => match crate::providers::RunLaunch::select(request, false)? {
@@ -947,6 +965,7 @@ impl RunOutcome {
             actual_model: decoder.actual_model,
             usage: decoder.usage,
             usage_summary: decoder.usage_summary.and_then(crate::run_usage::RunUsage::known),
+            tool_inventory: decoder.tool_inventory,
             structured_output: self.structured_output.filter(|_| error.is_none()),
         }
     }
@@ -964,6 +983,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
             .persistent(request.persistent, request.resume_session_id.as_deref())
             .collect_usage(request.run_usage),
         answer_bytes: 0,
+        inventory_events: request.inventory_events,
         writer,
         claim: None,
         schema: None,
@@ -971,7 +991,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         structured_output: None,
     };
     let guarded =
-        request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas;
+        request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas
+            || request.app_tools.is_some();
     let mut claude_profile_directory = None;
     let execution = async {
         if request.provider != Provider::Claude {
@@ -1227,7 +1248,26 @@ async fn probe_provider(
                         .insert("user_cli/ephemeral/answer_deltas".into(), json!(configured));
                 }
                 route_checks.insert("user_cli/ephemeral".into(), json!(configured));
-                Ok(json!({"route_checks": route_checks}))
+                let app_minimum = claude_session::app_tools::minimum(provider, platform);
+                let app_problem = match app_minimum {
+                    Some(_) if executable.is_none() && claude_session::app_tools::default_candidate(platform)
+                        .is_none_or(|path| installation.argv.first() != Some(&path.into_os_string())) =>
+                    {
+                        Some("Select the enrolled Claude executable explicitly to check app_tools on that candidate.".to_owned())
+                    }
+                    Some(minimum) => match version_facts.app_tools_failure(minimum) {
+                        Some(problem) => Some(problem.message),
+                        None => installation.missing(&[&account, &claude_session::app_tools::requirements()]).await?,
+                    },
+                    None => Some(claude_session::app_tools::availability_problem(provider).to_owned()),
+                };
+                Ok(json!({
+                    "route_checks": route_checks,
+                    "app_tools": {
+                        "problem": app_problem,
+                        "minimum_version": app_minimum.map(|[a, b, c]| format!("{a}.{b}.{c}")),
+                    },
+                }))
             }
             .await;
             // Observational usage receipts use the base route checks above.
@@ -1427,6 +1467,15 @@ pub(crate) async fn provider_info_for(
             }
             info.feature_checks = Some(json!({operation: facts}));
         }
+    }
+    if operation == Some("run")
+        && let Some(checks) = &mut info.feature_checks
+        && checks["run"].get("app_tools").is_none()
+    {
+        checks["run"]["app_tools"] = json!({
+            "problem": claude_session::app_tools::availability_problem(provider),
+            "minimum_version": null,
+        });
     }
     info
 }
@@ -2225,6 +2274,8 @@ mod schema_tests {
             reports: WIRE_REPORTS.try_with(Clone::clone).ok(),
             answer_deltas: false,
             run_usage: false,
+            inventory_events: false,
+            app_tools: None,
         };
         let (output, sink) = io::pipe().unwrap();
         crate::process::start_test_spawner();

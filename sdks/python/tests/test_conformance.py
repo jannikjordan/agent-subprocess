@@ -103,6 +103,11 @@ def opt_in_fields(spec: dict) -> dict:
     fields = {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
     if "reports" in fields:
         fields["reports"] = report_spec(fields["reports"])
+    if "app_tools" in spec:
+        from agent_subprocess import AppToolsConfig
+        fields["app_tools"] = AppToolsConfig(**spec["app_tools"])
+    if "host_policy_attested" in spec:
+        fields["host_policy_attested"] = spec["host_policy_attested"]
     return {**fields, **exact_schema_fields(spec)}
 
 
@@ -318,10 +323,15 @@ def report_scenario(provider: str, marker: str) -> dict:
     return {"expect_argv": {"contains": ["--append-system-prompt", "--no-session-persistence"]}, "steps": steps}
 
 
+def inventory_view(value):
+    return None if value is None else json.loads(json.dumps(asdict(value)))
+
+
 def event_view(event) -> dict:
     # getattr: opt-in members exist only once their feature is supported.
     report = getattr(event, "report", None)
     summary = getattr(event, "usage_summary", None)
+    app_tool = getattr(event, "app_tool", None)
     return {
         "sequence": event.sequence,
         "kind": event.kind,
@@ -329,6 +339,8 @@ def event_view(event) -> dict:
         "activity": event.activity,
         "report": None if report is None else {"name": report.name, "fields": dict(report.fields)},
         "usage_summary": None if summary is None else asdict(summary),
+        "tool_inventory": inventory_view(getattr(event, "tool_inventory", None)),
+        "app_tool": None if app_tool is None else asdict(app_tool),
     }
 
 
@@ -346,6 +358,7 @@ def result_view(result) -> dict:
         "usage": result.usage,
         "usage_summary": None if summary is None else asdict(summary),
         "structured_output": getattr(result, "structured_output", None),
+        "tool_inventory": inventory_view(getattr(result, "tool_inventory", None)),
     }
 
 
@@ -463,7 +476,7 @@ class _CaseMixin(ScopedCoreTestMixin):
         self.assertEqual(view["status"], expected["status"], context)
         if "error" in expected:
             self.assert_error(view["error"], expected["error"], context)
-        for key in ("text", "native_session_id", "actual_model", "usage", "usage_summary", "structured_output"):
+        for key in ("text", "native_session_id", "actual_model", "usage", "usage_summary", "structured_output", "tool_inventory"):
             if key in expected:
                 self.assert_json(view[key], expected[key], key)
         if "structured_output_json" in expected:
@@ -896,6 +909,8 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
                 # The raw-core cases without the opt-in still describe the
                 # legacy presentation. Public usage is checked by its cases.
                 events = [event for event in events if event.kind != "usage"]
+            if "tool_inventory" not in spec:
+                events = [event for event in events if event.kind != "tool_inventory"]
             self.assert_events(expect.get("events", {}), events)
         self.assert_result(expect["result"], result)
         self.assert_redacted(

@@ -1046,3 +1046,37 @@ token counts unknown. Mark fields or cells unqualified when attribution,
 baseline or completion order cannot be proved. Record `live_usage` only
 when a correlated native sample arrives before native completion. Add default
 route receipts to `protocol/run-evidence.json` and regenerate the tables.
+
+## Claude app tools
+
+Full qualification is pending. Run each row on every proposed OS and
+architecture with explicit Haiku. Record the Claude version, exact argv,
+frame order, signal fields and independent effect markers. Keep credentials
+and transcripts out of Git. The Claude Code 2.1.353 Haiku spike observed
+the connected app MCP inventory before the prompt and `system/init`
+afterward. The spike did not qualify the route.
+
+| Live row | Evidence to collect | Result |
+| --- | --- | --- |
+| App-only and native opt-in | No native tools by default. Repeat for each eligible tool and a mixed selection. Match inventory and correlate both app calls and effect markers. | Not run |
+| Tool exclusion | Extra app inventory blocks the prompt. An excluded tool has a denial witness. Built-ins and helpers outside the native allowlist stay absent, and read reach is measured with fixture data. | Not run |
+| Settings and auto memory | Positive controls load inherited instructions, settings, hooks, plugins, skills, a same-name server and an existing memory sentinel. The app launch excludes their effects, context and memory writes. | Not run |
+| Managed policy and active invalidation | Managed-file fixtures are refused before launch. Invalidation while an action is pending fails the core and fences the commit. | Not run |
+| App denial and server loss | Exercise startup crash, policy denial and mid-call crash with same-inventory replacement. Check outcomes and effect markers. | Not run |
+| Late and transient inventory change | An observed late tool stops the run. Mutation and reversal between polls cannot restore grant authority. | Not run |
+| Pending cancellation and timeout | Pause an action before commit on both routes. Confirm revocation or expiry prevents its commit. | Not run |
+| Inventory on existing Claude routes | Check init inventory on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Not run |
+
+The opt-in SDK checks in `tests/test_live_app_tools.py` take a
+supervisor-prepared manifest from `AGENT_SUBPROCESS_LIVE_APP_TOOLS`.
+Use a qualification build on an enrolled worker. The manifest supplies
+the `claude` executable and prefix and a `rows` object named by the
+test's required rows. Each row supplies a scratch `cwd`, app `server`,
+`allowed_tools`, fixture `prompt`, `deadline_seconds`, expected
+`status` and numeric `witness_counts` keyed by absolute path. Optional
+row members cover `args`, `native_tools`, `error_code`, expected
+`phases`, whether to check `full_inventory` and a `cancel_at` witness.
+The supervisor supplies the per-row broker grants, independently records
+provider frame order and marker counts, makes any planned policy changes,
+and revokes the grant before raising a cancellation witness. Ordinary
+test discovery skips the live suite when the manifest is absent.

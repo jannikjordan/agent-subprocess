@@ -12,11 +12,11 @@ Provider = Literal["codex", "claude"]
 AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknown"]
 UsageStatus = Literal["not_requested", "available", "unavailable"]
 RateLimitKind = Literal["session", "weekly"]
-Permission = Literal["prompt_only", "workspace_read", "user_cli"]
+Permission = Literal["prompt_only", "workspace_read", "user_cli", "app_tools"]
 SessionMode = Literal["ephemeral", "persistent"]
 RunStatus = Literal["succeeded", "failed", "timed_out", "cancelled"]
 EventKind = Literal[
-    "started", "activity", "answer_delta", "answer_snapshot", "report", "usage", "finished"
+    "started", "activity", "answer_delta", "answer_snapshot", "report", "usage", "tool_inventory", "app_tool", "finished"
 ]
 ReportFieldType = Literal["string", "number", "integer", "boolean"]
 
@@ -148,6 +148,22 @@ class _RunInput(_ProviderTarget):
 
 
 @dataclass(frozen=True, slots=True)
+class AppToolsConfig:
+    """One app-owned stdio server and its exact per-run tool allowlists."""
+
+    command: str | Path = field(repr=False)
+    args: tuple[str, ...] | list[str] = field(default=(), repr=False)
+    allowed_tools: tuple[str, ...] | list[str] = field(kw_only=True)
+    native_tools: tuple[str, ...] | list[str] = field(default=(), kw_only=True)
+
+    def __post_init__(self) -> None:
+        for name in ("args", "allowed_tools", "native_tools"):
+            value = getattr(self, name)
+            if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+                object.__setattr__(self, name, tuple(value))
+
+
+@dataclass(frozen=True, slots=True)
 class RunRequest(_ModelSelection, _RunInput):
     """Instructions and launch settings for one provider run.
 
@@ -163,6 +179,8 @@ class RunRequest(_ModelSelection, _RunInput):
     Only qualified ephemeral routes can launch. Optional approval policies and
     native deltas require their own qualification; request deltas explicitly with
     answer_deltas=True. Use events and reply for manual cards.
+    The app_tools profile takes an AppToolsConfig and requires explicit
+    host_policy_attested=True on a supervisor-enrolled worker.
     An excluded schema, report or delta selection raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
@@ -182,6 +200,9 @@ class RunRequest(_ModelSelection, _RunInput):
     native_tools: tuple[str, ...] | list[str] = field(default=(), kw_only=True)
     artifact_dir: str | Path | None = field(default=None, repr=False, kw_only=True)
     tags: Mapping[str, str] | None = field(default=None, repr=False, kw_only=True)
+
+    app_tools: AppToolsConfig | None = field(default=None, repr=False, kw_only=True)
+    host_policy_attested: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -279,6 +300,7 @@ class FeatureStatus:
     reason: str | None = None
     remedy: str | None = None
     live_verified: bool | None = None
+    eligible_native_tools: tuple[str, ...] = ()
 
     __setstate__ = _restore_slots
 
@@ -378,6 +400,34 @@ class RunUsage:
 
 
 @dataclass(frozen=True, slots=True)
+class McpServer:
+    """One reported MCP server. Unknown tools or provenance are None."""
+
+    name: str
+    status: str
+    source: str | None
+    tools: tuple[str, ...] | None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolInventory:
+    """Provider-reported tool inventory. Native tools may be unknown before init."""
+
+    native_tools: tuple[str, ...] | None
+    mcp_servers: tuple[McpServer, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AppToolEvent:
+    """Status of one app tool call, without arguments or results."""
+
+    name: str
+    call_id: str
+    phase: Literal["call", "result", "denied"]
+    is_error: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RunResult:
     """The terminal outcome, with a structured object after opted-in success."""
 
@@ -393,6 +443,8 @@ class RunResult:
     artifacts: tuple[RunArtifact, ...] = ()
     usage_summary: RunUsage | None = None
     tags: Mapping[str, str] | None = field(default=None, repr=False)
+
+    tool_inventory: ToolInventory | None = None
 
     __setstate__ = _restore_slots
 
@@ -411,5 +463,8 @@ class RunEvent:
     report: TaskReport | None = field(default=None, repr=False)
     usage_summary: RunUsage | None = None
     tags: Mapping[str, str] | None = field(default=None, repr=False)
+
+    tool_inventory: ToolInventory | None = None
+    app_tool: AppToolEvent | None = None
 
     __setstate__ = _restore_slots
