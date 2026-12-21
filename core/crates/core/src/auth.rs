@@ -907,6 +907,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_probes_close_without_a_prompt() {
+        crate::process::start_test_spawner();
         for (provider, script, expected) in [
             (Provider::Codex, vec![
                 json!({"expect":{"id":1,"method":"initialize"}}),
