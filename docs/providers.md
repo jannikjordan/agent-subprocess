@@ -26,7 +26,7 @@ coverage and limits.
 | [One-shot runs with live events](#provider-compatibility) [2] | S | S | S | S | S | S |
 | [Restricted `workspace_read` runs](#compatibility-checks) [2] | S | S | R | R | R | R |
 | [Persistent interactive chat](#interactive-compatibility) | S | S | S | S | S | S |
-| [Run resume by session ID](#codex) [3] | S | S | S | N | S | N |
+| [Run resume by session ID](#codex) [3] | S | S | S | S | S | S |
 | [Interactive resume by session ID](#interactive-compatibility) | S | S | S | S | S | S |
 | [Ephemeral interactive chat](#interactive-compatibility) [4] | S | S | S | S | S | S |
 | [Clean run answer deltas (`answer_deltas=True`)](#answer-deltas) [5] | S | R | S | R | S | R |
@@ -64,7 +64,10 @@ provider inventory source is unavailable.
    [deltas](#answer-deltas) for those workflow checks.
 3. The [Claude adapter](#claude-code) and [Codex adapter](#codex) describe
    restricted resume. Claude's Linux and Windows resume evidence is in
-   [answer deltas](#answer-deltas). Interactive resume is a separate row.
+   [answer deltas](#answer-deltas); Codex's is in the
+   [schema qualification](verification.md#persistent-and-resumed-structured-output),
+   which includes a plain `prompt_only` resume. Interactive resume is a
+   separate row.
 4. Claude Code 2.1.346+ or Codex CLI 0.177.4+, stable versions only.
 5. Claude: fresh ephemeral, fresh persistent and resume with `prompt_only`
    on all three OSes, plus `workspace_read` on macOS. Clean Codex runs
@@ -141,7 +144,8 @@ Before the account check and the prompt, each operation probes the binary:
 - Optional inventory evaluates configured floors from that same metadata
   reply, including a missing reply, without starting another version probe.
   Successful version output is shared by full command arguments within one
-  operation. Failed probes are not cached.
+  operation. A failed probe is not cached for later required checks. Only
+  the `max_turns` check reuses it, so inventory does not probe twice.
 - Ephemeral chat checks the CLI version before opening a session.
   [Minimum versions and banner requirements](session-contract.md#interactive-sessions)
 - Every option the operation is about to pass must be declared in the `Options:`
