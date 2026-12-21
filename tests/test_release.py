@@ -883,6 +883,61 @@ class RevisionVersionTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("Keep reference definitions", result.stderr)
 
+    def test_ci_ignores_reference_definitions_in_html_comments(self):
+        definitions = "<!--\n~~~\n[guide]: docs/hidden.md\n-->\n[guide]: docs/active.md\n\n"
+        changelog = CHANGELOG.replace("## 0.2.10", definitions + "## 0.2.10").replace(
+            "Café release notes.", "Read [guide].",
+        )
+        self.assertIn(
+            f"[guide]({TREE}/{AFTER}/docs/active.md)",
+            release.release_notes(changelog, "0.2.1", REPO, AFTER),
+        )
+        self.commit("CHANGELOG.md", changelog)
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        base = self.git("rev-parse", "HEAD")
+
+        self.commit("CHANGELOG.md", changelog.replace("docs/hidden.md", "docs/new-hidden.md"))
+        result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.commit("CHANGELOG.md", changelog.replace("docs/active.md", "docs/new-active.md"))
+        result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Keep reference definitions", result.stderr)
+
+    def test_ci_protects_reference_title_on_the_following_line(self):
+        changelog = CHANGELOG.replace(
+            "## 0.2.10", '[guide]: docs/guide.md\n  "Original title"\n\n## 0.2.10',
+        ).replace("Café release notes.", "Read [guide].")
+        self.assertIn(
+            f'[guide]({TREE}/{AFTER}/docs/guide.md "Original title")',
+            release.release_notes(changelog, "0.2.1", REPO, AFTER),
+        )
+        self.commit("CHANGELOG.md", changelog)
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        base = self.git("rev-parse", "HEAD")
+
+        self.commit("CHANGELOG.md", changelog.replace("Original title", "Changed title"))
+        result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Keep reference definitions", result.stderr)
+
+    def test_ci_ignores_escaped_reference_brackets(self):
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        for text, linked in ((r"\[guide]", False), (r"\\[guide]", True)):
+            with self.subTest(text=text):
+                changelog = CHANGELOG.replace(
+                    "## 0.2.10", "[guide]: docs/guide.md\n\n## 0.2.10",
+                ).replace("Café release notes.", f"Read {text}.")
+                notes = release.release_notes(changelog, "0.2.1", REPO, AFTER)
+                self.assertEqual(f"[guide]({TREE}/{AFTER}/docs/guide.md)" in notes, linked)
+                self.commit("CHANGELOG.md", changelog)
+                base = self.git("rev-parse", "HEAD")
+
+                self.commit("CHANGELOG.md", changelog.replace("docs/guide.md", "docs/new-guide.md"))
+                result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
+                self.assertEqual(result.returncode, int(linked), result.stderr)
+
     def test_reads_both_layouts_from_a_subdirectory(self):
         self.commit(OLD_METADATA, '[project]\nversion="0.2.0"\n')
         (self.root / OLD_METADATA).unlink()

@@ -34,14 +34,16 @@ LINK_TITLE = r'''"[^"]*"|'[^']*'|\([^()]*\)'''
 LABEL_TEXT = r"(?:\\.|[^\[\]\\\n]|\[(?:\\.|[^\[\]\\\n])*\])+"
 REFERENCE = re.compile(
     rf"^ {{0,3}}\[({LABEL_TEXT})\]:[ \t]*(?:\n[ \t]*)?"
-    rf"({LINK_TARGET})(?:[ \t]+({LINK_TITLE}))?[ \t]*$",
+    rf"({LINK_TARGET})(?:(?:[ \t]+|[ \t]*\n[ \t]*)({LINK_TITLE}))?[ \t]*$",
     re.MULTILINE,
 )
+INLINE_CODE = r"(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)"
+COMMENT_TOKEN = re.compile(rf"{INLINE_CODE}|\\[\\<]|<!--")
 # Skip punctuation inside inline Markdown when looking for sentence endings.
 NOTE_TOKENS = re.compile(
-    r"(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)"
+    rf"{INLINE_CODE}|\\[\\\[\]]"
     rf"|(?P<label>\[{LABEL_TEXT}\])(?:\([ \t]*(?P<target>{LINK_TARGET})"
-    rf"(?:[ \t]+(?P<title>{LINK_TITLE}))?[ \t]*\)|\[(?P<ref>[^\]]*)\])?"
+    rf"(?:[ \t]+(?P<title>{LINK_TITLE}))?[ \t]*\)|\[(?P<ref>(?:\\.|[^\[\]\\\n])*)\])?"
     r"|(?P<end>[.!?](?=\s|$))"
 )
 # The account that creates releases with the workflow token.
@@ -79,21 +81,41 @@ def package_version(metadata: str) -> str:
     return version
 
 
-def markdown_without_fences(markdown: str) -> str:
-    """Mask fenced blocks while preserving original offsets and newlines."""
+def visible_markdown(markdown: str) -> str:
+    """Mask fences and HTML comments while preserving offsets and newlines."""
     lines = []
     fence = ""
+    in_comment = False
     for line in markdown.splitlines(keepends=True):
-        match = FENCE.fullmatch(line.rstrip("\r\n"))
-        if fence or match:
-            lines.append(re.sub(r"[^\r\n]", " ", line))
-        else:
-            lines.append(line)
+        content = line.rstrip("\r\n")
+        match = FENCE.fullmatch(content) if not in_comment else None
         if fence:
+            lines.append(re.sub(r"[^\r\n]", " ", line))
             if match and match[1].startswith(fence) and not match[2].strip():
                 fence = ""
         elif match:
             fence = match[1]
+            lines.append(re.sub(r"[^\r\n]", " ", line))
+        elif not in_comment and content == FRAGMENT_MARKER:
+            lines.append(line)
+        else:
+            offset = 0
+            while offset < len(content):
+                if in_comment:
+                    close = content.find("-->", offset)
+                    end = len(content) if close < 0 else close + 3
+                    lines.append(" " * (end - offset))
+                    offset = end
+                    in_comment = close < 0
+                else:
+                    token = COMMENT_TOKEN.search(content, offset)
+                    if token is None:
+                        break
+                    lines.append(content[offset:token.start()])
+                    in_comment = token[0] == "<!--"
+                    lines.append(" " * 4 if in_comment else token[0])
+                    offset = token.end()
+            lines.append(line[offset:])
     return "".join(lines)
 
 
@@ -122,7 +144,7 @@ def reference_key(label: str) -> str:
 
 
 def reference_definitions(markdown: str) -> dict[str, re.Match[str]]:
-    """Find the first definition for each label in fence-masked Markdown."""
+    """Find the first definition for each label in visible Markdown."""
     definitions = {}
     for definition in REFERENCE.finditer(markdown):
         definitions.setdefault(reference_key(definition[1]), definition)
@@ -200,7 +222,7 @@ def version_changelog(previous: str, version: str, body: str) -> tuple[str, str]
     if not body:
         raise ValueError("No changelog fragments in changes/.")
     previous = changelog_lf(previous)
-    sections = list(CHANGELOG_SECTION.finditer(markdown_without_fences(previous)))
+    sections = list(CHANGELOG_SECTION.finditer(visible_markdown(previous)))
     if any(heading[1].strip() == version for heading in sections):
         raise ValueError(f"CHANGELOG.md already has a section for {version}.")
     if any(heading[1].strip() == "Unreleased" for heading in sections):
@@ -245,7 +267,7 @@ def release_notes(
     changelog: str, version: str, repository: str, commit: str, *, link_changelog: bool = True
 ) -> str:
     """Generate notes from the matching changelog section at the pinned commit."""
-    changelog = markdown_without_fences(changelog_lf(changelog))
+    changelog = visible_markdown(changelog_lf(changelog))
     references = {
         key: (definition[2], definition[3] or "")
         for key, definition in reference_definitions(changelog).items()
@@ -313,7 +335,7 @@ def committed_fragment_body(blobs: dict[str, str]) -> str:
 def released_sections(changelog: str) -> list[str]:
     """Return version sections with their original whitespace apart from CRLF."""
     changelog = changelog_lf(changelog)
-    headings = list(CHANGELOG_SECTION.finditer(markdown_without_fences(changelog)))
+    headings = list(CHANGELOG_SECTION.finditer(visible_markdown(changelog)))
     boundaries = [*(heading.start() for heading in headings), len(changelog)]
     return [
         changelog[heading.start():end]
@@ -324,10 +346,10 @@ def released_sections(changelog: str) -> list[str]:
 
 def released_references(changelog: str, sections: list[str]) -> dict[str, str]:
     """Return effective definitions used by released sections, in original text."""
-    definitions = reference_definitions(markdown_without_fences(changelog_lf(changelog)))
+    definitions = reference_definitions(visible_markdown(changelog_lf(changelog)))
     used = {}
     for section in sections:
-        body = REFERENCE.sub("", markdown_without_fences(section))
+        body = REFERENCE.sub("", visible_markdown(section))
         for paragraph in re.split(r"\n[ \t]*\n", body):
             text = " ".join(line.strip() for line in paragraph.splitlines())
             for token in NOTE_TOKENS.finditer(text):
