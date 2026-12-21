@@ -1203,13 +1203,22 @@ frame order and named controls, and revokes the grant before raising the
 `grant_revoked` witness used for cancellation. Ordinary test discovery
 skips the live suite when the manifest is absent.
 
-The one-shot harness covers the hardened evidence assertions above.
-Qualification also needs an interactive harness with these rows before app chat
-can be enabled:
+Set `AGENT_SUBPROCESS_LIVE_APP_INTERACTIVE` to an independent manifest for the
+interactive qualification tests. It declares absolute Claude and Codex
+launcher argv and rows `app_chat`, `claude_manual`, `claude_auto_deny`,
+`codex_manual` and `codex_auto_deny`. Every row includes `cwd`,
+`deadline_seconds` and named `witnesses` with independent initialized counter
+paths. The chat row supplies `name`, `server`, optional `args` and two
+`prompts`. Each approval row supplies `prompt` and `next_prompt`. Manual
+rows specify the approval decision as `approve`. The tests require successful
+admission and therefore fail against a core with the applicable capability
+gated. They do not emit receipts or override evidence.
+
+The remaining interactive live evidence includes these rows:
 
 | Worker | Additional live evidence |
 | --- | --- |
-| Linux Claude, per architecture | Verify admitted upstream argv, empty inherited environment, cgroup membership, cleanup after core death and exclusive shim authentication. Exercise wrong-peer, wrong-token and reconnect refusals. Capture the effective mode and complete tool inventory before the prompt. Correlate Claude tool-use IDs with MCP requests, record the turn-open acknowledgement, token and sequence, withheld stale requests, and ordered end marker. Witness the broker seal before the next send, zero post-fence effects and zero success frames when revocation races with backpressure. Verify that instruction-like results cannot authorize another tool. Repeat system-text checks on each app route with positive and no-text controls and inherited instruction exclusion. Record inventory delivery independently. |
+| Linux Claude, per architecture | Verify admitted upstream argv, empty inherited environment, cgroup membership and exclusive shim authentication. Kill the core before and after handoff and witness removal of the registered endpoint and cgroup. Exercise wrong-peer, wrong-token and reconnect refusals. Capture the effective mode and complete tool inventory before the prompt. Correlate Claude tool-use IDs with MCP requests, record the turn-open acknowledgement, token and sequence, withheld stale requests, and ordered end marker. Witness the broker seal before the next send, zero post-fence effects and zero success frames when revocation races with backpressure. Exercise success publication with a result larger than `PIPE_BUF`. Verify that instruction-like results cannot authorize another tool. Repeat system-text checks on each app route with positive and no-text controls and inherited instruction exclusion. Record inventory delivery independently. |
 | macOS Claude | Establish Keychain enrollment, equivalent containment and shim peer identity before repeating the Linux app rows. |
 | Windows Claude | Establish independent enrollment, handle allowlisting and containment before repeating the app rows. |
 | macOS and Linux, Claude and Codex | Fresh ephemeral `ask` interactive `user_cli` with `auto_deny`: capture a manual positive control, an automatic denial with zero effects, and a successful next turn. Use Claude Haiku and Codex gpt-6-luna low. |

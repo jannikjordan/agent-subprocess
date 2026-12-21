@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 const ROOT: &str = "/sys/fs/cgroup";
 
+#[derive(Clone)]
 pub(super) struct Containment {
     membership: PathBuf,
     directory: PathBuf,

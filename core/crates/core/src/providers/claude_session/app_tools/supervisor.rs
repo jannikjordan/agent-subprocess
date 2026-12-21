@@ -17,6 +17,7 @@ pub(super) struct Control {
     task: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
     seal: mpsc::Sender<oneshot::Sender<()>>,
+    fenced: watch::Receiver<Option<bool>>,
 }
 
 impl Drop for Control {
@@ -27,6 +28,10 @@ impl Drop for Control {
 }
 
 impl Control {
+    pub(super) fn fenced(&self) -> watch::Receiver<Option<bool>> {
+        self.fenced.clone()
+    }
+
     pub(super) async fn seal(&self, stop: &Stop, deadline: Instant) -> Result<()> {
         let (ack, sealed) = oneshot::channel();
         process::before_stop(
@@ -48,6 +53,7 @@ pub(super) async fn attach(
     operation: &str,
     generation: &str,
     lock: (u64, u64),
+    endpoint: Option<&str>,
     fence: watch::Sender<bool>,
     stop: &Stop,
     deadline: Instant,
@@ -55,8 +61,15 @@ pub(super) async fn attach(
     let (read, mut write) = tokio::io::split(stream);
     let mut read = Reader::<_, Value>::with_limit(BufReader::new(read), 4096);
     let message = |kind| json!({"type":kind,"operation":operation,"generation":generation,"generation_lock":lock});
-    let request = message("subscribe");
-    let ready = message("subscribed");
+    let subscription = |kind| {
+        let mut frame = message(kind);
+        if let Some(endpoint) = endpoint {
+            frame["shim_endpoint"] = json!(endpoint);
+        }
+        frame
+    };
+    let request = subscription("subscribe");
+    let ready = subscription("subscribed");
     let revoke = message("revoke");
     let seal_request = message("seal");
     let sealed = message("sealed");
@@ -82,11 +95,17 @@ pub(super) async fn attach(
     )
     .await??;
     let (seal, mut commands) = mpsc::channel::<oneshot::Sender<()>>(1);
-    let (outbound, mut writes) = mpsc::channel::<Vec<u8>>(2);
+    type Write = (Vec<u8>, Option<oneshot::Sender<bool>>);
+    let (outbound, mut writes) = mpsc::channel::<Write>(2);
+    let (fenced, fenced_state) = watch::channel(None);
     let writer_fence = fence.clone();
     let writer = tokio::spawn(async move {
-        while let Some(bytes) = writes.recv().await {
-            if write.write_all(&bytes).await.is_err() {
+        while let Some((bytes, sent)) = writes.recv().await {
+            let written = write.write_all(&bytes).await.is_ok();
+            if let Some(sent) = sent {
+                let _ = sent.send(written);
+            }
+            if !written {
                 writer_fence.send_replace(true);
                 break;
             }
@@ -109,7 +128,7 @@ pub(super) async fn attach(
                 },
                 command = commands.recv(), if pending.is_none() => {
                     let Some(ack) = command else { break false };
-                    if seal_requested || outbound.try_send(format!("{seal_request}\n").into_bytes()).is_err() {
+                    if seal_requested || outbound.try_send((format!("{seal_request}\n").into_bytes(), None)).is_err() {
                         break false;
                     }
                     seal_requested = true;
@@ -119,15 +138,26 @@ pub(super) async fn attach(
         };
         // The supervisor closes broker and generation authority before revoke.
         fence.send_replace(true);
-        if valid_revoke {
-            let _ = outbound.try_send(b"{\"type\":\"fenced\"}\n".to_vec());
-        }
+        let delivered = if valid_revoke {
+            let (sent, delivery) = oneshot::channel();
+            outbound
+                .try_send((b"{\"type\":\"fenced\"}\n".to_vec(), Some(sent)))
+                .is_ok()
+                && matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(2), delivery).await,
+                    Ok(Ok(true))
+                )
+        } else {
+            false
+        };
+        fenced.send_replace(Some(delivered));
     });
     Ok(Control {
         cgroup,
         task,
         writer,
         seal,
+        fenced: fenced_state,
     })
 }
 
@@ -156,6 +186,7 @@ async fn operation_bound_revocation_and_control_loss_close_the_fence() {
         "disconnect",
         "seal-then-revoke",
         "revoke-during-seal",
+        "endpoint-mismatch",
     ] {
         let (worker, supervisor) = tokio::io::duplex(8192);
         let (fence, mut revoked) = watch::channel(false);
@@ -166,15 +197,21 @@ async fn operation_bound_revocation_and_control_loss_close_the_fence() {
             supervisor.read_line(&mut line).await.unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(&line).unwrap(),
-                json!({"type":"subscribe","operation":"app","generation":"fixture","generation_lock":[1,2]})
+                json!({"type":"subscribe","operation":"app","generation":"fixture","generation_lock":[1,2],
+                    "shim_endpoint":"/private/operation/relay.sock"})
             );
+            let endpoint = if mode == "endpoint-mismatch" {
+                "/other/relay.sock"
+            } else {
+                "/private/operation/relay.sock"
+            };
+            let reply = json!({"type":"subscribed","operation":"app","generation":"fixture","generation_lock":[1,2],
+                "shim_endpoint":endpoint,"cgroup":"/op"});
             supervisor
-                .write_all(
-                    b"{\"type\":\"subscribed\",\"operation\":\"app\",\"generation\":\"fixture\",\"generation_lock\":[1,2],\"cgroup\":\"/op\"}\n",
-                )
+                .write_all(format!("{reply}\n").as_bytes())
                 .await
                 .unwrap();
-            if mode != "disconnect" {
+            if !matches!(mode, "disconnect" | "endpoint-mismatch") {
                 if matches!(mode, "seal-then-revoke" | "revoke-during-seal") {
                     line.clear();
                     supervisor.read_line(&mut line).await.unwrap();
@@ -209,17 +246,22 @@ async fn operation_bound_revocation_and_control_loss_close_the_fence() {
             }
         };
         let operation = async {
-            let control = attach(
+            let result = attach(
                 worker,
                 "app",
                 "fixture",
                 (1, 2),
+                Some("/private/operation/relay.sock"),
                 fence,
                 &stop,
                 Instant::now() + std::time::Duration::from_secs(2),
             )
-            .await
-            .unwrap();
+            .await;
+            if mode == "endpoint-mismatch" {
+                assert!(result.is_err());
+                return;
+            }
+            let control = result.unwrap();
             assert_eq!(control.cgroup, "/op");
             if matches!(mode, "seal-then-revoke" | "revoke-during-seal") {
                 let result = control
@@ -228,6 +270,11 @@ async fn operation_bound_revocation_and_control_loss_close_the_fence() {
                 assert_eq!(result.is_ok(), mode == "seal-then-revoke");
             }
             revoked.wait_for(|closed| *closed).await.unwrap();
+            let mut delivery = control.fenced();
+            assert_eq!(
+                *delivery.wait_for(Option::is_some).await.unwrap(),
+                Some(!matches!(mode, "wrong-operation" | "disconnect"))
+            );
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 while !control.task.is_finished() || !control.writer.is_finished() {
                     tokio::task::yield_now().await;

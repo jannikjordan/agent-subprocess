@@ -1119,20 +1119,21 @@ remain disabled pending [live qualification](verification.md#claude-app-tools).
 Codex, Windows and macOS workers return `unsupported_setting` before
 launch. macOS enrollment requires attestation of the active Keychain login.
 
-The Linux qualification path can authenticate a single-use stdio shim and
-compare the raw inventory of a separately admitted upstream process. It leaves
-prompt release closed. The Linux Haiku probe observed mode reporting before
-the prompt, full tool names afterward, and no provider turn marker on MCP.
+The Linux qualification candidate uses a one-time authentication token for
+the stdio shim and checks the raw inventory of a separately admitted upstream
+process. The Linux Haiku probe observed mode reporting before the prompt
+and full tool names afterward. Its MCP stream lacked a provider turn marker.
 See the [two-turn spike](verification.md#linux-two-turn-spike).
 
 The launch uses `--restricted`, strict MCP configuration, empty setting
 sources and explicit settings for disabling hooks, connectors, fast mode
 and auto memory. A Haiku spike on Claude Code 2.1.353 observed
 `--safe-mode` suppressing the app server. The app launch omits that flag.
-A correlated `initialize` reply must attest the full tool inventory, effective
+To qualify prompt release, a correlated `initialize` reply must attest the full tool inventory, effective
 mode, workspace and subscription authentication. A connected `mcp_status`
 reply must identify the exact app server instance and tools before the prompt.
-The core polls during the turn and cross-checks `system/init`.
+The fake-run harness exercises active polling and `system/init` cross-checks.
+The Linux shim candidate stops at startup.
 See the [permission boundary](session-contract.md#app-tools).
 
 ## Run tool inventory
@@ -1149,8 +1150,8 @@ metadata. An observed empty inventory is represented by empty lists.
 ## App-only interactive sessions
 
 The Python request accepts one named app MCP server for fresh ephemeral
-Claude chat. Admission is closed on every worker. The shim uses core-issued
-turn tokens, one-use native call permits and a sequenced end marker. The
+Claude chat. Admission is closed on every worker. Tests cover a core-issued
+turn token, one-use native call permits and a sequenced shim end marker. The
 multi-turn route needs independent evidence that the CLI and MCP call IDs
 identify the same tool action and that the next turn cannot inherit stale work.
 System prompt delivery and

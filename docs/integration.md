@@ -653,6 +653,9 @@ the generation through the first prompt write and when publishing
 success. A missing or busy lock prevents either publication.
 On Linux, the core expects the root supervisor at the enrollment's sibling
 `<effective-uid>.sock`. The core checks the peer UID and sends `subscribe`.
+For shim operations the request carries `shim_endpoint`, the absolute socket
+path. The supervisor takes ownership of cleanup and echoes the path in
+`subscribed` before the core binds the listener.
 The supervisor replies `subscribed` after placing the core in a dedicated,
 root-owned cgroup v2 with `cgroup.kill`. The core and its children must inherit
 `NoNewPrivs` and empty permitted, effective, and ambient capability sets.
@@ -660,17 +663,20 @@ The reply supplies the cgroup path
 relative to the unified hierarchy, with a leading slash. Control requests and
 replies bind `operation`, policy `generation`, and the `generation_lock` device
 and inode. The core verifies child membership before exec and shim membership
-before accepting its connection. The supervisor owns cgroup cleanup after
-core loss.
+before accepting its connection. After core loss the supervisor removes the
+registered endpoint and its operation directory and kills the cgroup.
 
 The broker takes the same shared generation lock through the irreversible
 commit step. The supervisor takes its exclusive side to close effect authority
 before sending `revoke`. The core closes its local fence before replying
-`fenced` and treats control loss as revocation. A `seal` request requires a
+`fenced`, waits for the acknowledgement write before ordinary control
+teardown and treats control loss as revocation. A `seal` request requires a
 `sealed` reply after the broker has settled and closed grants. Only then can
-the core publish success. Linux success currently fits one atomic pipe write
-while holding the generation lock. When the pipe is full, the writer releases
-the lock and checks it again before retrying.
+the core publish success. The experimental Linux writer can fence a success
+frame that fits one atomic pipe write. On a full pipe it releases the lock,
+checks the generation again and retries while the supervisor reader remains
+active. App prompt release stays closed pending a publisher that supports
+the full result size contract.
 
 macOS requires independent Keychain login attestation before
 enrollment can be enabled. Windows enrollment is unavailable.
@@ -731,10 +737,13 @@ For app-only chat, query the worker using `list_providers(operation="interactive
 and `feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`.
 The profile is unavailable. Its enrollment must cover a separate upstream
 process with an empty inherited environment and an authenticated relay. The
-Linux candidate passes a private socket path and core PID through static
-per-server MCP environment settings. Both ends verify operating-system peer
-credentials and the bundled executable identity. The core also verifies the
-shim's Claude parent and cgroup before unlinking the one-use listener.
+Linux candidate sends the socket path, core PID and one-time operation token
+in a per-server env over the CLI control stream. The token must reach only
+the configured shim. Both ends verify peer credentials and executable
+identity. The core checks the token, Claude parent and cgroup before
+unlinking the listener. The upstream uses a separately admitted executable
+file descriptor, explicit argv and an empty environment. Select a native
+Linux executable for the descriptor-based launch.
 The supervisor must own process
 containment and invalidate active turn grants before changing app policy.
 The application still authorizes each caller and argument and owns idempotent

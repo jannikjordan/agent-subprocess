@@ -573,6 +573,8 @@ struct Exec {
     close_range: bool,
     #[cfg(target_os = "linux")]
     core: libc::pid_t,
+    #[cfg(target_os = "linux")]
+    executable: Option<libc::c_int>,
 }
 
 /// Write `bytes` to a pipe from the forked child, ignoring errors.
@@ -705,6 +707,20 @@ unsafe fn exec_child(exec: &Exec) -> ! {
             }
         }
         if libc::chdir(exec.cwd.as_ptr()) != 0 {
+            fail_child(exec.status);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = exec.executable {
+            // execveat with AT_EMPTY_PATH binds exec to the admitted file even
+            // if the selected path is replaced after the gate opens.
+            libc::syscall(
+                libc::SYS_execveat,
+                fd,
+                c"".as_ptr(),
+                exec.argv.as_ptr(),
+                exec.env.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            );
             fail_child(exec.status);
         }
         libc::execve(exec.program.as_ptr(), exec.argv.as_ptr(), exec.env.as_ptr());
@@ -981,7 +997,30 @@ pub fn auth_terminal_available() -> bool {
     auth_console().is_ok()
 }
 
+type ExecCheck<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<
+        Output = crate::failure::Result<Option<crate::providers::claude_session::app_tools::ExecPermit>>,
+    > + Send + 'a>,
+>;
+
 pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
+    spawn_impl(spec, mode, None)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn spawn_bound(
+    spec: &Spec,
+    mode: StdioMode,
+    executable: &std::fs::File,
+) -> crate::failure::Result<Child> {
+    spawn_impl(spec, mode, Some(executable.as_raw_fd()))
+}
+
+fn spawn_impl(
+    spec: &Spec,
+    mode: StdioMode,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] executable: Option<libc::c_int>,
+) -> crate::failure::Result<Child> {
     let terminal = if mode == StdioMode::Terminal {
         Some(auth_console().map_err(|_| {
             Failure::new(
@@ -1087,6 +1126,8 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
         #[cfg(target_os = "linux")]
         // SAFETY: getpid has no preconditions.
         core: unsafe { libc::getpid() },
+        #[cfg(target_os = "linux")]
+        executable,
     };
     let mut held = held();
     // SAFETY: the child branch only runs `exec_child`, which is
@@ -1637,12 +1678,13 @@ impl Tree {
     /// the cleanup ends: by PID before the gate opened, as a confirmed group
     /// after.
     pub async fn start(&mut self) -> crate::failure::Result<()> {
-        self.start_with(None).await
+        self.start_with(None, None).await
     }
 
     pub(super) async fn start_with(
         &mut self,
-        before_exec: Option<std::pin::Pin<Box<dyn std::future::Future<Output = crate::failure::Result<()>> + Send + '_>>>,
+        before_exec: Option<ExecCheck<'_>>,
+        fence: Option<&crate::providers::claude_session::app_tools::Policy>,
     ) -> crate::failure::Result<()> {
         let Some(status) = self.status.as_mut() else {
             return Ok(());
@@ -1669,9 +1711,10 @@ impl Tree {
             if let Some(delay) = self.gate_delay {
                 tokio::time::sleep(delay).await;
             }
-            if let Some(check) = before_exec {
-                check.await?;
-            }
+            let permit = match before_exec {
+                Some(check) => check.await?,
+                None => None,
+            };
             if PANICKING.load(Ordering::SeqCst) {
                 return Err(io::Error::other("the core is stopping").into());
             }
@@ -1682,7 +1725,14 @@ impl Tree {
                 return Err(io::Error::other("the exec gate is closed").into());
             };
             // SAFETY: writes one byte from a live buffer to an empty pipe.
-            let opened = unsafe { libc::write(gate.as_raw_fd(), [1u8].as_ptr().cast(), 1) } == 1;
+            let open = || unsafe { libc::write(gate.as_raw_fd(), [1u8].as_ptr().cast(), 1) } == 1;
+            let opened = match fence {
+                Some(policy) => policy
+                    .while_live(open)
+                    .ok_or_else(crate::providers::claude_session::app_tools::revoked)?,
+                None => open(),
+            };
+            drop(permit);
             if !opened {
                 return Err(last_error().into());
             }

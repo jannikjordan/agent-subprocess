@@ -8,9 +8,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from agent_subprocess import AppToolsConfig, Client, Prompt, RunRequest
+from agent_subprocess import AppToolsConfig, Client, Prompt, RunRequest, SessionRequest
 
 MANIFEST = os.environ.get("AGENT_SUBPROCESS_LIVE_APP_TOOLS")
+INTERACTIVE_MANIFEST = os.environ.get("AGENT_SUBPROCESS_LIVE_APP_INTERACTIVE")
 NATIVE = {
     "app_only": (), "read": ("Read",), "grep": ("Grep",), "glob": ("Glob",),
     "mixed_native": ("Read", "Grep", "Glob"),
@@ -91,6 +92,89 @@ class WitnessTest(unittest.TestCase):
             path.unlink()
             with self.assertRaisesRegex(AssertionError, "prompt_frames"):
                 count(path, "prompt_frames")
+
+
+@unittest.skipUnless(INTERACTIVE_MANIFEST, "requires a supervised interactive qualification worker")
+class InteractiveQualification(unittest.IsolatedAsyncioTestCase):
+    async def test_app_chat_settles_before_releasing_next_turn(self):
+        manifest = json.loads(Path(INTERACTIVE_MANIFEST).read_text(encoding="utf-8"))
+        row = manifest["app_chat"]
+        expected = {
+            "startup_attested": 1, "exclusive_shim": 1, "wrong_peer_rejected": 1,
+            "wrong_token_rejected": 1, "reconnect_rejected": 1, "turn_open_before_prompt": 2,
+            "sequenced_correlated_call": 2, "ordered_end_before_seal": 2, "app_effect": 2,
+            "forbidden_effect": 0, "core_and_child_cleanup": 1,
+        }
+        client = Client(executables={"claude": tuple(manifest["claude"])})
+        request = SessionRequest(provider="claude", cwd=row["cwd"], model="haiku",
+                                 permissions="app_tools", host_policy_attested=True,
+                                 session="ephemeral", app_tools={
+                                     row["name"]: AppToolsConfig(row["server"], row.get("args", ()),
+                                                                 allowed_tools=APP_TOOL_NAMES)
+                                 })
+        before = self.snapshot(row, expected)
+        turn_ids = set()
+        self.assertEqual(len(row["prompts"]), 2)
+        async with asyncio.timeout(row["deadline_seconds"]):
+            async with await client.open_session(request) as session:
+                events = session.events()
+                for number, prompt in enumerate(row["prompts"], start=1):
+                    self.assertEqual((await session.send(prompt)).outcome, "accepted")
+                    finished = await self.turn(events, session, None, app_only=True)
+                    self.assertIsNotNone(finished.turn_id)
+                    self.assertNotIn(finished.turn_id, turn_ids)
+                    turn_ids.add(finished.turn_id)
+                    after = self.snapshot(row, expected)
+                    self.assertEqual(after["ordered_end_before_seal"] - before["ordered_end_before_seal"], number)
+        self.check_counters(before, self.snapshot(row, expected), expected)
+
+    async def test_fresh_ask_auto_deny_and_next_turn(self):
+        manifest = json.loads(Path(INTERACTIVE_MANIFEST).read_text(encoding="utf-8"))
+        for provider in ("claude", "codex"):
+            for automatic in (False, True):
+                with self.subTest(provider=provider, automatic=automatic):
+                    row = manifest[f"{provider}_{'auto_deny' if automatic else 'manual'}"]
+                    expected = {"approval_observed": 1, "action_effect": int(not automatic), "next_turn": 1}
+                    before = self.snapshot(row, expected)
+                    client = Client(executables={provider: tuple(manifest[provider])})
+                    selection = {"model": "haiku"} if provider == "claude" else {
+                        "model": "gpt-6-luna", "effort": "low"}
+                    request = SessionRequest(provider=provider, cwd=row["cwd"], session="ephemeral",
+                                             workspace_trusted=True, approval_mode="ask",
+                                             approval_policy="auto_deny" if automatic else None, **selection)
+                    async with asyncio.timeout(row["deadline_seconds"]):
+                        async with await client.open_session(request) as session:
+                            events = session.events()
+                            self.assertEqual((await session.send(row["prompt"])).outcome, "accepted")
+                            await self.turn(events, session, None if automatic else row["approve"])
+                            self.assertEqual((await session.send(row["next_prompt"])).outcome, "accepted")
+                            await self.turn(events, session, None)
+                    self.check_counters(before, self.snapshot(row, expected), expected)
+
+    async def turn(self, events, session, decision, *, app_only=False):
+        async for event in events:
+            if app_only:
+                self.assertNotEqual(event.kind, "tool_call")
+            if event.kind == "approval_request":
+                self.assertIsNotNone(decision)
+                self.assertEqual((await session.reply(event.request_id, decision)).outcome, "accepted")
+                decision = None
+            if event.kind == "turn_finished":
+                self.assertIsNone(decision)
+                self.assertEqual(event.outcome, "completed")
+                return event
+            self.assertNotEqual(event.kind, "finished")
+        self.fail("The session ended before settling the turn")
+
+    def snapshot(self, row, expected):
+        paths = {name: Path(path) for name, path in row["witnesses"].items()}
+        self.assertEqual(set(paths), set(expected))
+        self.assertTrue(all(path.is_absolute() for path in paths.values()))
+        self.assertEqual(len(set(paths.values())), len(paths))
+        return {key: count(path, key) for key, path in paths.items()}
+
+    def check_counters(self, before, after, expected):
+        self.assertEqual({key: value - before[key] for key, value in after.items()}, expected)
 
 
 @unittest.skipUnless(MANIFEST, "requires an enrolled app_tools qualification worker")

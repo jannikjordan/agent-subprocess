@@ -292,13 +292,13 @@ impl Policy {
         env
     }
 
-    pub(super) fn check(&self) -> Result<(), Failure> {
+    pub(crate) fn check(&self) -> Result<(), Failure> {
         self.check_host()?;
         let _permit = self.current_generation()?;
         Ok(())
     }
 
-    pub(super) async fn supervise(&self, operation: &str, stop: &Stop, deadline: Instant) -> CoreResult<()> {
+    pub(super) async fn supervise(&self, operation: &str, endpoint: Option<&Path>, stop: &Stop, deadline: Instant) -> CoreResult<()> {
         #[cfg(test)]
         if self.source.fixture {
             return Ok(());
@@ -307,17 +307,32 @@ impl Policy {
         {
             let socket = self.source.record.with_extension("sock");
             let stream = super::supervisor::connect(&socket, stop, deadline).await?;
+            let endpoint = endpoint.map(|path| path.to_str().ok_or_else(unverified)).transpose()?;
             let control = super::supervisor::attach(
-                stream, operation, &self.record.policy_generation, self.lock_id, self.revoked.clone(), stop, deadline,
+                stream, operation, &self.record.policy_generation, self.lock_id, endpoint, self.revoked.clone(), stop, deadline,
             ).await?;
-            let containment = super::containment::Containment::open(&control.cgroup)?;
+            let path = control.cgroup.clone();
+            let containment = process::bounded_fs("app-cgroup-enrollment", deadline,
+                "The app tools cgroup could not be verified.", move || super::containment::Containment::open(&path)).await?;
             *self.supervisor.lock().unwrap() = Some(Supervision { control: Arc::new(control), containment });
             Ok(())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (operation, stop, deadline);
+            let _ = (operation, endpoint, stop, deadline);
             Err(unsupported("This platform has no qualified app tools supervisor channel.").into())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn fence_delivery(&self) -> Option<tokio::sync::watch::Receiver<Option<bool>>> {
+        self.supervisor.lock().unwrap().as_ref().map(|state| state.control.fenced())
+    }
+
+    pub(super) async fn await_fence_delivery(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(mut delivery) = self.fence_delivery() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), delivery.wait_for(Option::is_some)).await;
         }
     }
 
@@ -354,7 +369,9 @@ impl Policy {
         if self.source.fixture {
             return Ok(());
         }
-        self.supervisor.lock().unwrap().as_ref().ok_or_else(unverified)?.containment.check(pid)
+        let containment = self.supervisor.lock().unwrap().as_ref()
+            .ok_or_else(unverified)?.containment.clone();
+        containment.check(pid)
     }
 
     pub(super) async fn wait_revoked(&self) {
@@ -371,6 +388,7 @@ impl Policy {
         (!*state).then(action)
     }
 
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     pub(super) fn under_generation<T>(&self, write: impl FnOnce() -> T) -> Result<T, Failure> {
         let _generation = self.current_generation().map_err(|_| super::revoked())?;
         self.while_live(write).ok_or_else(super::revoked)
@@ -410,7 +428,7 @@ impl Policy {
         Ok(())
     }
 
-    fn current_generation(&self) -> Result<Permit, Failure> {
+    pub(super) fn current_generation(&self) -> Result<Permit, Failure> {
         if *self.revoked.borrow() {
             return Err(super::revoked());
         }

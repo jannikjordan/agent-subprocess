@@ -28,6 +28,8 @@ pub(super) fn validate_selection(command: &str, args: &[String]) -> Result<(), F
 pub(crate) struct LaunchAdmission {
     argv: Vec<OsString>,
     cwd: PathBuf,
+    #[cfg(target_os = "linux")]
+    executable: std::fs::File,
 }
 
 impl LaunchAdmission {
@@ -37,13 +39,33 @@ impl LaunchAdmission {
         cwd: &Path,
     ) -> Result<(Arc<Self>, Spec), Failure> {
         validate_selection(&config.command, &config.args)?;
+        #[cfg(target_os = "linux")]
+        let (command, executable) = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let command =
+                std::fs::canonicalize(&config.command).map_err(|_| invalid_executable())?;
+            let executable = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(&command)
+                .map_err(|_| invalid_executable())?;
+            let meta = executable.metadata().map_err(|_| invalid_executable())?;
+            if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                return Err(invalid_executable());
+            }
+            (command.into_os_string(), executable)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let command = OsString::from(&config.command);
         let admission = Arc::new(Self {
-            argv: std::iter::once(config.command.as_str())
-                .chain(config.args.iter().map(String::as_str))
-                .map(OsString::from)
+            argv: std::iter::once(command)
+                .chain(config.args.iter().map(OsString::from))
                 .collect(),
             cwd: cwd.to_owned(),
+            #[cfg(target_os = "linux")]
+            executable,
         });
+        admission.check_executable()?;
         let spec = Spec {
             argv: admission.argv.clone(),
             cwd: admission.cwd.clone(),
@@ -65,12 +87,39 @@ impl LaunchAdmission {
 
     pub(crate) fn check_executable(&self) -> Result<(), Failure> {
         let executable = Path::new(&self.argv[0]);
-        if !executable.is_absolute() || !executable.is_file() {
-            return Err(Failure::new(
-                "permission_denied",
-                "The admitted upstream MCP executable is unavailable.",
-            ));
+        if !executable.is_absolute() {
+            return Err(invalid_executable());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+            let pinned = self
+                .executable
+                .metadata()
+                .map_err(|_| invalid_executable())?;
+            let current =
+                std::fs::symlink_metadata(executable).map_err(|_| invalid_executable())?;
+            if !current.is_file() || identity(pinned) != identity(current) {
+                return Err(invalid_executable());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if !executable.is_file() {
+            return Err(invalid_executable());
         }
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn executable(&self) -> &std::fs::File {
+        &self.executable
+    }
+}
+
+fn invalid_executable() -> Failure {
+    Failure::new(
+        "permission_denied",
+        "The admitted upstream MCP executable is unavailable or changed.",
+    )
 }

@@ -2,13 +2,14 @@
 
 import ast
 import json
+import pickle
 import re
 import unittest
 from dataclasses import fields, replace
 from decimal import Decimal
 from pathlib import Path
 
-from agent_subprocess import Prompt, RunRequest, _protocol_tables
+from agent_subprocess import AppToolsConfig, Prompt, RunRequest, _protocol_tables
 from agent_subprocess._models import SessionRequest
 from agent_subprocess._session_wire import SessionFrames, encode_command, encode_open_session
 from agent_subprocess._wire import WireError, encode_run
@@ -29,6 +30,17 @@ def provider_literals(source: str) -> list[tuple[int, str]]:
 
 
 class SessionWireTest(unittest.TestCase):
+    def test_app_session_pickle_restores_read_only_server_mapping(self):
+        config = AppToolsConfig("/fixture", allowed_tools=("ping",))
+        request = SessionRequest(provider="claude", cwd="/work", permissions="app_tools",
+                                 host_policy_attested=True, session="ephemeral",
+                                 app_tools={"fixture": config})
+        restored = pickle.loads(pickle.dumps(request))
+        self.assertEqual(restored, request)
+        self.assertEqual(encode_open_session("s1", restored), encode_open_session("s1", request))
+        with self.assertRaises(TypeError):
+            restored.app_tools["other"] = config
+
     def test_run_output_error_is_invalid_in_a_session(self):
         decoder = SessionFrames("s1", "claude")
         decoder.accept(_HELLO)

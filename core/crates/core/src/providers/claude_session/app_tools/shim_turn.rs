@@ -1,4 +1,4 @@
-//! Single-use shim authority for MCP requests correlated by the core.
+//! Turn-scoped shim authority for MCP requests correlated by the core.
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -9,23 +9,33 @@ fn invalid() -> io::Error {
 }
 
 #[derive(Default)]
-pub(super) enum Turn {
+pub(super) struct Turn {
+    state: State,
+    issued: HashSet<String>,
+    tokens: HashSet<String>,
+}
+
+#[derive(Default)]
+enum State {
     #[default]
     Startup,
     Open {
         token: String,
         sequence: u64,
         permits: HashMap<String, (String, Value)>,
-        issued: HashSet<String>,
     },
     Closed,
 }
 
 impl Turn {
+    pub(super) fn starting(&self) -> bool {
+        matches!(self.state, State::Startup)
+    }
+
     pub(super) fn request(&mut self, frame: Value) -> io::Result<Value> {
         let method = frame["method"].as_str().ok_or_else(invalid)?;
-        match self {
-            Self::Startup
+        match &mut self.state {
+            State::Startup
                 if matches!(
                     method,
                     "initialize" | "ping" | "tools/list" | "notifications/initialized"
@@ -33,12 +43,18 @@ impl Turn {
             {
                 Ok(json!({"type":"mcp", "frame":frame}))
             }
-            Self::Open {
+            State::Open {
                 token,
                 sequence,
                 permits,
                 ..
             } if method == "tools/call" => {
+                if frame["jsonrpc"] != "2.0"
+                    || !(frame["id"].is_i64()
+                        || crate::tool_inventory::label(&frame["id"]).is_some())
+                {
+                    return Err(invalid());
+                }
                 let id =
                     crate::tool_inventory::label(&frame["params"]["_meta"]["claudecode/toolUseId"])
                         .ok_or_else(invalid)?;
@@ -58,23 +74,23 @@ impl Turn {
             .as_str()
             .filter(|value| value.len() == 32 && value.bytes().all(|c| c.is_ascii_hexdigit()))
             .ok_or_else(invalid)?;
-        match (&mut *self, frame["type"].as_str()) {
-            (Self::Startup, Some("open_turn")) => {
-                *self = Self::Open {
+        match (&mut self.state, frame["type"].as_str()) {
+            (State::Startup | State::Closed, Some("open_turn"))
+                if self.tokens.len() < 4096 && self.tokens.insert(token.to_owned()) =>
+            {
+                self.state = State::Open {
                     token: token.to_owned(),
                     sequence: 0,
                     permits: HashMap::new(),
-                    issued: HashSet::new(),
                 };
                 Ok(json!({"type":"turn_opened","turn_token":token}))
             }
             // Only a command from the authenticated core channel can grant a
             // provider tool-use ID. Arrival during a turn grants nothing.
             (
-                Self::Open {
+                State::Open {
                     token: expected,
                     permits,
-                    issued,
                     ..
                 },
                 Some("authorize_call"),
@@ -85,14 +101,17 @@ impl Turn {
                     .get("arguments")
                     .filter(|args| args.is_object())
                     .ok_or_else(invalid)?;
-                if permits.len() >= 32 || issued.len() >= 4096 || !issued.insert(id.to_owned()) {
+                if permits.len() >= 32
+                    || self.issued.len() >= 4096
+                    || !self.issued.insert(id.to_owned())
+                {
                     return Err(invalid());
                 }
                 permits.insert(id.to_owned(), (name.to_owned(), args.clone()));
                 Ok(json!({"type":"call_authorized","turn_token":token,"tool_use_id":id}))
             }
             (
-                Self::Open {
+                State::Open {
                     token: expected,
                     sequence,
                     permits,
@@ -102,7 +121,7 @@ impl Turn {
             ) if token == expected && permits.is_empty() => {
                 let ended =
                     json!({"type":"turn_ended","turn_token":token,"last_sequence":sequence});
-                *self = Self::Closed;
+                self.state = State::Closed;
                 Ok(ended)
             }
             _ => Err(invalid()),
@@ -111,10 +130,11 @@ impl Turn {
 }
 
 #[test]
-fn single_turn_shim_refuses_unbound_and_late_calls() {
-    let call = || json!({"id":2,"method":"tools/call","params":{"name":"ping","arguments":{},"_meta":{"claudecode/toolUseId":"item"}}});
+fn shim_refuses_unbound_late_and_reused_calls_across_turns() {
+    let call = || json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ping","arguments":{},"_meta":{"claudecode/toolUseId":"item"}}});
     let token = "0123456789abcdef0123456789abcdef";
     let mut turn = Turn::default();
+    assert!(turn.starting());
     assert!(turn.request(call()).is_err());
     let opened = turn
         .control(&json!({"type":"open_turn","turn_token":token}))
@@ -138,6 +158,19 @@ fn single_turn_shim_refuses_unbound_and_late_calls() {
     assert!(turn.request(call()).is_err());
     assert!(
         turn.control(&json!({"type":"open_turn","turn_token":token}))
+            .is_err()
+    );
+    let next = "fedcba9876543210fedcba9876543210";
+    turn.control(&json!({"type":"open_turn","turn_token":next}))
+        .unwrap();
+    assert!(turn.request(call()).is_err());
+    assert!(
+        turn.control(&json!({"type":"authorize_call","turn_token":next,
+        "tool_use_id":"item","name":"ping","arguments":{}}))
+            .is_err()
+    );
+    assert!(
+        turn.control(&json!({"type":"end_turn","turn_token":token}))
             .is_err()
     );
 }

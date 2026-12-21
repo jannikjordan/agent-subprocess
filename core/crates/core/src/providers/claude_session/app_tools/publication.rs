@@ -74,7 +74,17 @@ impl Drop for AtomicPipe<'_> {
 pub(crate) fn stdout(policy: &Policy, frame: &[u8]) -> Result<(), Failure> {
     // SAFETY: the core owns stdout until its sole writer thread exits.
     let fd = unsafe { BorrowedFd::borrow_raw(libc::STDOUT_FILENO) };
-    publish(fd, policy, frame)
+    let result = publish(fd, policy, frame);
+    if result.is_err()
+        && policy.while_live(|| ()).is_none()
+        && let Some(delivery) = policy.fence_delivery()
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while delivery.borrow().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    result
 }
 
 #[cfg(test)]

@@ -1779,8 +1779,8 @@ A core that implements the app profile advertises `app_tools` in
 `app_tools: {command, args, allowed_tools, native_tools}`. The latter two
 lists refer to the unqualified app MCP tool names and exact native tool
 names respectively. `args` and the native list default to empty. The
-profile accepts ephemeral Claude runs only. Both app config fields are
-exclusive to this profile and are forbidden on `open_session`.
+run profile accepts ephemeral Claude runs only. The reserved session
+shape below uses the same profile name and a server-name map.
 
 The core assigns the MCP server `app` and requires same-process
 `initialize` and `mcp_status` replies with complete tools, permission mode,
@@ -1810,8 +1810,7 @@ duplicate keys. App-only admission, `system_prompt`, and typed interactive
 inventory are gated separately. Current cores reject app-only admission
 before provider launch.
 
-The candidate Linux one-shot transport stages output before publishing a
-success. Publication requires a sealed broker grant, a current generation and
-one nonblocking pipe write. An oversized success frame or a missing atomic
-pipe produces a failure. The qualification path withholds the prompt until
-the provider's pre-prompt guarantees can be established.
+The experimental Linux publication test uses one nonblocking pipe write
+against the generation fence. Its pipe-size limit cannot carry every valid
+run result. App prompt release stays closed pending pre-prompt attestation
+and a publication mechanism that preserves the run result size contract.

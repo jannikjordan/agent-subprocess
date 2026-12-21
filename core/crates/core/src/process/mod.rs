@@ -263,14 +263,17 @@ struct PolicyAdmission {
 #[derive(Clone)]
 enum SpawnPolicy {
     Claude(Arc<app_tools::Policy>, Vec<(OsString, OsString)>),
-    Upstream(Arc<app_tools::upstream::LaunchAdmission>),
+    Upstream(Arc<app_tools::upstream::LaunchAdmission>, Arc<app_tools::Policy>),
 }
 
 impl SpawnPolicy {
     fn check(&self, spec: &Spec) -> std::result::Result<(), Failure> {
         match self {
             Self::Claude(policy, environment) => policy.check_spec(spec, environment),
-            Self::Upstream(policy) => policy.check(spec),
+            Self::Upstream(upstream, operation) => {
+                operation.check()?;
+                upstream.check(spec)
+            }
         }
     }
 }
@@ -331,6 +334,10 @@ fn spawn_thread(
                                 Ok(())
                             }
                         })?;
+                        #[cfg(target_os = "linux")]
+                        if let SpawnPolicy::Upstream(upstream, _) = admission.policy {
+                            return sys::spawn_bound(&spec, mode, upstream.executable());
+                        }
                     } else if mode != StdioMode::Pipes {
                         if stop.is_set() {
                             return Err(Failure::cancelled().into());
@@ -614,14 +621,15 @@ async fn start_child_in_mode(
     let started = async {
         #[cfg(unix)]
         if let Ok(policy) = app_tools::upstream::ACTIVE.try_with(Arc::clone) {
+            let operation = app_tools::spawn_policy()
+                .ok_or_else(|| app_tools::unsupported("App tools upstream launch requires an enrolled operation."))?;
             return child.tree.start_with(Some(Box::pin(async {
                 #[cfg(target_os = "linux")]
-                if let Some(operation) = app_tools::spawn_policy() {
+                {
+                    let operation = Arc::clone(&operation);
                     bounded_fs(hook_label!("app-upstream-cgroup"), deadline, "The upstream MCP cgroup could not be verified.", move || {
                         operation.check_member(child_pid)
                     }).await?;
-                } else if !cfg!(test) {
-                    return Err(app_tools::unsupported("App tools upstream launch requires an enrolled operation cgroup.").into());
                 }
                 bounded_fs(hook_label!("app-upstream-exec"), deadline, "The upstream MCP executable could not be verified.", move || {
                     policy.check_executable()
@@ -629,8 +637,8 @@ async fn start_child_in_mode(
                 if stop.is_set() {
                     return Err(Failure::cancelled().into());
                 }
-                check_deadline(deadline).map_err(Into::into)
-            }))).await;
+                Ok(Some(operation.admit(stop, deadline).await?))
+            })), Some(&operation)).await;
         }
         #[cfg(unix)]
         if let Some(policy) = app_tools::spawn_policy() {
@@ -648,8 +656,9 @@ async fn start_child_in_mode(
                 if stop.is_set() {
                     return Err(Failure::cancelled().into());
                 }
-                check_deadline(deadline).map_err(Into::into)
-            }))).await;
+                check_deadline(deadline)?;
+                Ok(None)
+            })), None).await;
         }
         child.tree.start().await
     };
@@ -972,8 +981,14 @@ async fn spawn_contained_with_status(
             StartFailure::after_spawn(io::Error::other("the spawner stopped"))
         }
     };
-    let policy = app_tools::upstream::ACTIVE.try_with(Arc::clone).ok().map(SpawnPolicy::Upstream)
-        .or_else(|| app_tools::spawn_policy().map(|policy| SpawnPolicy::Claude(policy, restricted_environment())));
+    let policy = if let Ok(upstream) = app_tools::upstream::ACTIVE.try_with(Arc::clone) {
+        let operation = app_tools::spawn_policy().ok_or_else(|| StartFailure::before_spawn(
+            app_tools::unsupported("App tools upstream launch requires an enrolled operation.")
+        ))?;
+        Some(SpawnPolicy::Upstream(upstream, operation))
+    } else {
+        app_tools::spawn_policy().map(|policy| SpawnPolicy::Claude(policy, restricted_environment()))
+    };
     let admission = policy.map(|policy| PolicyAdmission {
         policy,
         state: Arc::new(AtomicU8::new(Admission::Checking as u8)),

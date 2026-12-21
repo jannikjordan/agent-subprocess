@@ -109,7 +109,7 @@ fn start_stdio(
 
 // Tests inject typed frames and a writer here so they use the same dispatch,
 // stop handling and settlement as stdio.
-pub(crate) async fn serve<F: FnOnce()>(
+pub(crate) async fn serve<F: FnOnce() + Send + 'static>(
     start_io: impl FnOnce(
         Arc<Mutex<Option<RunIdentity>>>,
         mpsc::Sender<Inbound>,
@@ -129,7 +129,7 @@ pub(crate) async fn serve<F: FnOnce()>(
     };
     let code = dispatch(&writer, &identity, frames, close, stop_handle, stop).await;
     if code == 0 {
-        finish_output();
+        let _ = tokio::task::spawn_blocking(finish_output).await;
     }
     code
 }

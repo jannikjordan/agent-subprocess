@@ -252,7 +252,17 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
         if isinstance(self.app_tools, Mapping):
             object.__setattr__(self, "app_tools", MappingProxyType(dict(self.app_tools)))
 
-    __setstate__ = _restore_slots
+    def __getstate__(self) -> list[object]:
+        state = []
+        for definition in fields(self):
+            value = getattr(self, definition.name)
+            state.append(dict(value) if definition.name == "app_tools" and isinstance(value, Mapping) else value)
+        return state
+
+    def __setstate__(self, state: list[object]) -> None:
+        _restore_slots(self, state)
+        if isinstance(self.app_tools, Mapping):
+            object.__setattr__(self, "app_tools", MappingProxyType(dict(self.app_tools)))
 
 
 @dataclass(frozen=True, slots=True)

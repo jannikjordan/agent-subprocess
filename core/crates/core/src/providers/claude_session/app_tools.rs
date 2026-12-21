@@ -33,6 +33,8 @@ use crate::providers::{
 use crate::session::{CONTROL_QUEUE, CONTROL_TIMEOUT, transport};
 use crate::tool_inventory::{self, ToolInventory};
 pub(crate) use policy::Policy;
+#[cfg(unix)]
+pub(crate) use policy::Permit as ExecPermit;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -67,7 +69,7 @@ fn startup_budget() -> Duration {
 }
 const APP_PREFIX: &str = "mcp__app__";
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     command: String,
@@ -392,6 +394,8 @@ pub(crate) async fn discovery(
         {
             return Err(unsupported("Select the enrolled Claude executable explicitly to check app_tools on that candidate.").into());
         }
+        let operation = format!("discovery-{}", std::process::id());
+        policy.supervise(&operation, None, stop, deadline).await?;
         let profiles = crate::platform::schema_file::profile_directory::ProfileDirectory::new()?;
         let env = policy.environment(crate::operation::isolated_claude_environment(&profiles));
         let result = ACTIVE_POLICY
@@ -417,7 +421,12 @@ pub(crate) async fn discovery(
                 }),
             )
             .await;
-        result.and(profiles.cleanup().map_err(Into::into))
+        let cleanup = profiles.cleanup();
+        if policy.while_live(|| ()).is_none() {
+            policy.await_fence_delivery().await;
+            return Err(revoked().into());
+        }
+        result.and(cleanup.map_err(Into::into))
     };
     json!({
         "problem": probe.await.err().map(|error| error.into_failure().message),
@@ -445,15 +454,28 @@ pub(crate) async fn run(
         deadline,
     )
     .await?;
-    policy.supervise(&request.run_id, stop, deadline.min(Instant::now() + startup_budget())).await?;
     let model = request.selection.model.as_deref();
     let effort = request.selection.effort.as_deref();
     crate::providers::validate_model_effort(model, effort)?;
     #[cfg(target_os = "linux")]
-    let endpoint = policy.requires_live_relay().then(shim::Endpoint::bind).transpose()?;
+    let endpoint = if policy.requires_live_relay() {
+        Some(process::before_stop(
+            process::bounded_fs("app-shim-reserve", deadline,
+                "The app MCP endpoint could not be reserved.",
+                || shim::Endpoint::reserve().map_err(crate::failure::Error::into_failure)),
+            stop, deadline,
+        ).await??)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let endpoint_path = endpoint.as_ref().map(shim::Endpoint::path);
+    #[cfg(not(target_os = "linux"))]
+    let endpoint_path = None;
+    policy.supervise(&request.run_id, endpoint_path, stop, deadline.min(Instant::now() + startup_budget())).await?;
     #[cfg(target_os = "linux")]
     let run = match &endpoint {
-        Some(endpoint) => launch_with_mcp(config, model, effort, endpoint.config("app")?),
+        Some(_) => launch_with_mcp(config, model, effort, r#"{"mcpServers":{}}"#.to_owned()),
         None => launch(config, model, effort),
     };
     #[cfg(not(target_os = "linux"))]
@@ -521,10 +543,16 @@ pub(crate) async fn run(
         )
         .await;
     if policy.while_live(|| ()).is_none() {
+        policy.await_fence_delivery().await;
         return Err(revoked().into());
     }
     outcome?;
-    policy.seal(stop, deadline).await?;
+    if let Err(error) = policy.seal(stop, deadline).await {
+        if policy.while_live(|| ()).is_none() {
+            policy.await_fence_delivery().await;
+        }
+        return Err(error);
+    }
     Ok(policy)
 }
 
@@ -573,13 +601,29 @@ struct Turn<'a> {
 struct PolicyInput<I> {
     inner: I,
     policy: Arc<Policy>,
+    permit: Option<tokio::task::JoinHandle<std::result::Result<policy::Permit, Failure>>>,
 }
 
-impl<I: transport::Input> AsyncWrite for PolicyInput<I> {
+impl<I> PolicyInput<I> {
+    fn new(inner: I, policy: Arc<Policy>) -> Self {
+        Self { inner, policy, permit: None }
+    }
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for PolicyInput<I> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.policy.under_generation(|| Pin::new(&mut this.inner).poll_write(cx, bytes))
-            .unwrap_or_else(|_| Poll::Ready(Err(io::Error::new(io::ErrorKind::PermissionDenied, "app tools revoked"))))
+        use std::future::Future;
+        let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "app tools revoked");
+        let task = this.permit.get_or_insert_with(|| {
+            let policy = Arc::clone(&this.policy);
+            tokio::task::spawn_blocking(move || policy.current_generation())
+        });
+        let permit = std::task::ready!(Pin::new(task).poll(cx));
+        this.permit = None;
+        let _permit = permit.map_err(|_| denied())?.map_err(|_| denied())?;
+        this.policy.while_live(|| Pin::new(&mut this.inner).poll_write(cx, bytes))
+            .unwrap_or_else(|| Poll::Ready(Err(denied())))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -674,7 +718,7 @@ impl Turn<'_> {
         stdout: impl AsyncRead + Unpin,
     ) -> Result<()> {
         let mut input = Some(transport::Writer::new(
-            PolicyInput { inner: stdin, policy: Arc::clone(&self.policy) },
+            PolicyInput::new(stdin, Arc::clone(&self.policy)),
             CONTROL_QUEUE,
             "Claude",
             "claude-approval-write",
