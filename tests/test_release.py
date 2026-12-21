@@ -44,6 +44,37 @@ Older notes
 
 
 class ReleaseNotesTest(unittest.TestCase):
+    def test_bracketed_labels_split_references_and_hashtag_continuations(self):
+        source = """## 0.2.1
+
+### Added
+
+- See [the [API] guide](docs/guide.md) and [the reference][SDK] for
+#usage examples. Details follow.
+
+[sdk]:
+  docs/sdk.md "SDK guide"
+"""
+        self.assertIn(
+            f"- See [the [API] guide]({TREE}/{AFTER}/docs/guide.md) and "
+            f'[the reference]({TREE}/{AFTER}/docs/sdk.md "SDK guide") for #usage examples.',
+            release.release_notes(source, "0.2.1", REPO, AFTER),
+        )
+
+    def test_migrated_usage_fragments_preserve_source_and_consumer_scope(self):
+        root = SCRIPT.parents[1]
+        body = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+        for name in ("250.added.md", "265.fixed.md"):
+            path = root / "changes" / name
+            if path.exists():
+                body += path.read_text(encoding="utf-8")
+        self.assertIn("One-shot runs expose typed `RunUsage` and terminal summaries", body)
+        self.assertIn("SDK request tags follow events, approval receipts, and results", body)
+        self.assertIn(
+            "Late Codex App Server usage updates clear omitted token counts in usage events "
+            "and terminal summaries", body,
+        )
+
     def test_links_code_continuations_and_fenced_examples(self):
         source = """## 0.3.0
 
@@ -704,7 +735,7 @@ class RevisionVersionTest(unittest.TestCase):
 
     def commit(self, path, text):
         (self.root / path).parent.mkdir(parents=True, exist_ok=True)
-        (self.root / path).write_text(text, "utf-8")
+        (self.root / path).write_text(text, "utf-8", newline="\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", path)
 
@@ -712,6 +743,12 @@ class RevisionVersionTest(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(SCRIPT), *args], cwd=self.root, capture_output=True,
             encoding="utf-8",
+        )
+
+    def changelog_check(self, base, head, source, *, target="main", branch="release/0.3.0"):
+        return self.release_cli(
+            "check-changelog", "--base", base, "--head", head, "--release-source", source,
+            "--base-branch", target, "--head-branch", branch,
         )
 
     def test_rehearsal_prefers_pending_fragments_before_and_after_a_bump(self):
@@ -733,27 +770,51 @@ class RevisionVersionTest(unittest.TestCase):
         path = "changes/412.fixed.md"
         self.commit(path, "Fix the issue.\n")
         dev = self.git("rev-parse", "HEAD")
-        self.assertEqual(self.release_cli(
-            "check-changelog", "--base", main, "--head", dev, "--release-source", dev,
-        ).returncode, 0)
+        self.assertEqual(self.changelog_check(main, dev, dev, target="dev", branch="fix/sign-in").returncode, 0)
         self.git("rm", path)
         self.git("commit", "-qm", "regular deletion")
-        result = self.release_cli(
-            "check-changelog", "--base", dev, "--head", "HEAD", "--release-source", dev,
-        )
+        result = self.changelog_check(dev, "HEAD", dev, target="dev", branch="fix/sign-in")
         self.assertIn("Only a release can remove fragments", result.stderr)
         self.git("checkout", "--detach", dev)
         self.commit(NEW_METADATA, '[project]\nversion="0.3.0"\n')
-        args = ("check-changelog", "--base", main, "--head", "HEAD", "--release-source", dev)
-        self.assertIn("still has changelog fragments", self.release_cli(*args).stderr)
+        self.assertIn("still has changelog fragments", self.changelog_check(main, "HEAD", dev).stderr)
         collected = self.release_cli("changelog")
         self.assertEqual(collected.returncode, 0, collected.stderr)
         generated = (self.root / "CHANGELOG.md").read_text()
         self.commit("CHANGELOG.md", generated.replace("Fix the issue.", "Handwritten."))
-        self.assertIn("must collect every source fragment", self.release_cli(*args).stderr)
+        self.assertIn("must collect every source fragment", self.changelog_check(main, "HEAD", dev).stderr)
         self.commit("CHANGELOG.md", generated)
-        result = self.release_cli(*args)
+        result = self.changelog_check(main, "HEAD", dev)
         self.assertEqual(result.returncode, 0, result.stderr)
+        for target, branch in (("dev", "release/0.3.0"), ("main", "fix/sign-in")):
+            with self.subTest(target=target, branch=branch):
+                result = self.changelog_check(main, "HEAD", dev, target=target, branch=branch)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Only a release/* branch targeting main", result.stderr)
+
+    def test_ci_preserves_all_existing_version_sections_byte_for_byte(self):
+        preface = "# Changelog\n\n"
+        legacy = "## Unreleased\n\n- Pending legacy change.\n\n"
+        history = CHANGELOG.removeprefix(preface)
+        self.commit("CHANGELOG.md", preface + legacy + history)
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        base = self.git("rev-parse", "HEAD")
+        self.commit("CHANGELOG.md", CHANGELOG)
+        result = self.changelog_check(base, "HEAD", base, target="dev", branch="chore/migrate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        current_start = CHANGELOG.index("## 0.2.1\n")
+        older_start = CHANGELOG.index("## 0.2.0\n")
+        for invalid in (
+            CHANGELOG[:current_start] + CHANGELOG[older_start:],
+            CHANGELOG.replace("Older notes", "Older notes "),
+            CHANGELOG.replace("Other notes\n", "Other notes\r\n"),
+            CHANGELOG.replace("Older notes\n", "Older notes"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.commit("CHANGELOG.md", invalid)
+                result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("version sections byte-identical", result.stderr)
 
     def test_reads_both_layouts_from_a_subdirectory(self):
         self.commit(OLD_METADATA, '[project]\nversion="0.2.0"\n')

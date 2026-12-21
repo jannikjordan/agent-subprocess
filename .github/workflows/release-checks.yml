@@ -59,6 +59,7 @@ jobs:
       base: ${{ steps.resolve.outputs.base }}
       base_sha: ${{ steps.resolve.outputs.base_sha }}
       head_sha: ${{ steps.resolve.outputs.head_sha }}
+      head_branch: ${{ steps.resolve.outputs.head_branch }}
     steps:
       - name: Resolve candidate
         id: resolve
@@ -91,6 +92,9 @@ jobs:
             jq -r '[.base.ref, .head.sha] | join(" ")' <<< "$live"
             exit 1
           fi
+          head_branch=$(jq -er '.head.ref' <<< "$live")
+          git check-ref-format "refs/heads/$head_branch"
+          printf 'head_branch=%s\n' "$head_branch" >> "$GITHUB_OUTPUT"
           if [[ -n "$SYNC_HEAD" ]]; then
             [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/sync/main &&
                "$base" == dev && "$SYNC_HEAD" == "$head_sha" ]]
@@ -279,12 +283,10 @@ jobs:
           BASE: ${{ needs.candidate.outputs.base }}
           BASE_SHA: ${{ needs.candidate.outputs.base_sha }}
           HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
-        run: |
-          source="$BASE_SHA"
-          if [[ "$BASE" == main ]]; then
-            source=refs/remotes/origin/dev
-          fi
-          python scripts/release.py check-changelog --base "$BASE_SHA" --head "$HEAD_SHA" --release-source "$source"
+          HEAD_BRANCH: ${{ needs.candidate.outputs.head_branch }}
+        run: >-
+          python scripts/release.py check-changelog --base "$BASE_SHA" --head "$HEAD_SHA"
+          --base-branch "$BASE" --head-branch "$HEAD_BRANCH" --release-source refs/remotes/origin/dev
       - name: Verify the live PR and required jobs
         env:
           GH_TOKEN: ${{ github.token }}

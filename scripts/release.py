@@ -24,20 +24,23 @@ UPSTREAM = "jannikjordan/agent-subprocess"
 NOTE_GROUPS = ("Added", "Fixed", "Changed", "Security", "Maintenance")
 FRAGMENT_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.([a-z]+)\.md")
 FRAGMENT_MARKER = "<!-- Generated from changes/ -->"
-CHANGELOG_SECTION = re.compile(r"^## +([^\n]+)(?:\n|$)", re.MULTILINE)
+CHANGELOG_SECTION = re.compile(r"^## +([^\r\n]+)(?:\r?\n|$)", re.MULTILINE)
 NOTE_SECTIONS = re.compile(r"^### +([^\n]+)\n", re.MULTILINE)
+ATX_HEADING = re.compile(r"#{1,6}(?:[ \t]|$)")
 BULLET = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 LINK_TARGET = r'<[^<>\n]+>|(?:[^()\s<>]|\([^()\s]*\))+'
 LINK_TITLE = r'''"[^"]*"|'[^']*'|\([^()]*\)'''
+LABEL_TEXT = r"(?:\\.|[^\[\]\\\n]|\[(?:\\.|[^\[\]\\\n])*\])+"
 REFERENCE = re.compile(
-    rf"^ {{0,3}}\[([^\]]+)\]:[ \t]*({LINK_TARGET})(?:[ \t]+({LINK_TITLE}))?[ \t]*$",
+    rf"^ {{0,3}}\[({LABEL_TEXT})\]:[ \t]*(?:\n[ \t]*)?"
+    rf"({LINK_TARGET})(?:[ \t]+({LINK_TITLE}))?[ \t]*$",
     re.MULTILINE,
 )
 # Skip punctuation inside inline Markdown when looking for sentence endings.
 NOTE_TOKENS = re.compile(
     r"(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)"
-    rf"|(?P<label>\[[^\]]+\])(?:\([ \t]*(?P<target>{LINK_TARGET})"
+    rf"|(?P<label>\[{LABEL_TEXT}\])(?:\([ \t]*(?P<target>{LINK_TARGET})"
     rf"(?:[ \t]+(?P<title>{LINK_TITLE}))?[ \t]*\)|\[(?P<ref>[^\]]*)\])?"
     r"|(?P<end>[.!?](?=\s|$))"
 )
@@ -53,7 +56,7 @@ def git(*args: str) -> str:
 
 def git_raw(*args: str) -> str:
     """Read Git output without stripping file contents."""
-    return subprocess.check_output(["git", *args], encoding="utf-8")
+    return subprocess.check_output(["git", *args]).decode("utf-8")
 
 
 def revision_version(revision: str) -> str:
@@ -77,20 +80,21 @@ def package_version(metadata: str) -> str:
 
 
 def markdown_without_fences(markdown: str) -> str:
-    """Hide fenced blocks from heading, bullet, and reference parsing."""
+    """Mask fenced blocks while preserving original offsets and newlines."""
     lines = []
     fence = ""
-    for line in markdown.splitlines():
-        match = FENCE.fullmatch(line)
+    for line in markdown.splitlines(keepends=True):
+        match = FENCE.fullmatch(line.rstrip("\r\n"))
+        if fence or match:
+            lines.append(re.sub(r"[^\r\n]", " ", line))
+        else:
+            lines.append(line)
         if fence:
             if match and match[1].startswith(fence) and not match[2].strip():
                 fence = ""
         elif match:
             fence = match[1]
-            lines.append("")
-        else:
-            lines.append(line)
-    return "\n".join(lines)
+    return "".join(lines)
 
 
 def note_bullets(body: str) -> list[str]:
@@ -102,7 +106,10 @@ def note_bullets(body: str) -> list[str]:
         if marker and not line.startswith(("  ", "\t")):
             bullets.append(line[marker.end():].strip())
             active = bool(bullets[-1])
-        elif not line.strip() or BULLET.match(line.lstrip()) or line.lstrip().startswith(("#", ">")):
+        elif (
+            not line.strip() or BULLET.match(line.lstrip())
+            or ATX_HEADING.match(line.lstrip()) or line.lstrip().startswith(">")
+        ):
             active = False
         elif active:
             bullets[-1] += " " + line.strip()
@@ -173,7 +180,7 @@ def version_changelog(previous: str, version: str, body: str) -> tuple[str, str]
     """Insert a generated version section before the release history."""
     if not body:
         raise ValueError("No changelog fragments in changes/.")
-    sections = list(CHANGELOG_SECTION.finditer(previous))
+    sections = list(CHANGELOG_SECTION.finditer(markdown_without_fences(previous)))
     if any(heading[1].strip() == version for heading in sections):
         raise ValueError(f"CHANGELOG.md already has a section for {version}.")
     if any(heading[1].strip() == "Unreleased" for heading in sections):
@@ -218,7 +225,7 @@ def release_notes(
     changelog: str, version: str, repository: str, commit: str, *, link_changelog: bool = True
 ) -> str:
     """Generate notes from the matching changelog section at the pinned commit."""
-    changelog = markdown_without_fences(changelog)
+    changelog = markdown_without_fences(changelog.replace("\r\n", "\n"))
     references: dict[str, tuple[str, str]] = {}
     for label, target, title in REFERENCE.findall(changelog):
         references.setdefault(" ".join(label.casefold().split()), (target, title))
@@ -282,7 +289,20 @@ def committed_fragment_body(blobs: dict[str, str]) -> str:
     return fragment_body({name: git_raw("cat-file", "blob", oid) for name, oid in blobs.items()})
 
 
-def check_changelog(base: str, head: str, release_source: str) -> None:
+def released_sections(changelog: str) -> list[str]:
+    """Return original version sections, including their whitespace and line endings."""
+    headings = list(CHANGELOG_SECTION.finditer(markdown_without_fences(changelog)))
+    boundaries = [*(heading.start() for heading in headings), len(changelog)]
+    return [
+        changelog[heading.start():end]
+        for heading, end in zip(headings, boundaries[1:], strict=True)
+        if VERSION.fullmatch(heading[1].strip())
+    ]
+
+
+def check_changelog(
+    base: str, head: str, release_source: str, *, base_branch: str, head_branch: str
+) -> None:
     """Reject fragment deletions outside releases and verify release collection."""
     baseline = git("merge-base", base, head)
     remaining = fragment_blobs(head)
@@ -291,8 +311,14 @@ def check_changelog(base: str, head: str, release_source: str) -> None:
         removed = fragment_blobs(baseline).keys() - remaining.keys()
         if removed:
             raise ValueError(f"Only a release can remove fragments: {', '.join(sorted(removed))}.")
+        previous_log = git_raw("show", f"{baseline}:CHANGELOG.md")
+        current_log = git_raw("show", f"{head}:CHANGELOG.md")
+        if released_sections(previous_log) != released_sections(current_log):
+            raise ValueError("Keep existing changelog version sections byte-identical outside a release.")
         committed_fragment_body(remaining)
         return
+    if base_branch != "main" or not head_branch.startswith("release/") or head_branch == "release/":
+        raise ValueError("Only a release/* branch targeting main can collect changelog fragments.")
     if version_key(current) <= version_key(revision_version(base)):
         raise ValueError("A release must increase the package version.")
 
@@ -651,6 +677,8 @@ def main() -> int:
     check_parser.add_argument("--base", required=True)
     check_parser.add_argument("--head", required=True)
     check_parser.add_argument("--release-source", required=True)
+    check_parser.add_argument("--base-branch", required=True)
+    check_parser.add_argument("--head-branch", required=True)
     prepare_parser = commands.add_parser("prepare", help="select the version and notes")
     prepare_parser.add_argument("--plan", type=Path, required=True)
     prepare_parser.add_argument("--output", type=Path, required=True)
@@ -668,7 +696,10 @@ def main() -> int:
         if args.command == "changelog":
             print(build_changelog(Path.cwd(), dry_run=args.dry_run), end="")
         elif args.command == "check-changelog":
-            check_changelog(args.base, args.head, args.release_source)
+            check_changelog(
+                args.base, args.head, args.release_source,
+                base_branch=args.base_branch, head_branch=args.head_branch,
+            )
         elif args.command == "prepare":
             prepare(args.plan, args.output, main_sha=args.main_sha, dry_run=args.dry_run)
         else:
