@@ -1582,6 +1582,169 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
 }
 
 #[tokio::test]
+async fn configured_codex_requires_confirmation_before_outer_drain_expires() {
+    let codex = Codex::new();
+    codex.script(codex.turn(answer("Answer")));
+    let hold = crate::process::test_cleanup::Scope::new(&codex.case.cwd);
+    let (result, _) = codex.case.run_controlled(
+        codex.request(), codex.case.fixture(), vec![],
+        |_, _, _| async {
+            hold.gate.entered.notified().await;
+            tokio::time::pause();
+            tokio::time::advance(CLOSE_GRACE + Duration::from_millis(100)).await;
+            tokio::time::resume();
+            hold.gate.release.notify_one();
+        },
+    ).await;
+    assert_eq!(result["result"]["error"]["code"], "protocol_error", "{result}");
+    assert_eq!(result["result"]["error"]["message"], "Codex did not confirm a clean configured close.");
+    assert!(result["result"]["text"].is_null());
+}
+
+#[tokio::test]
+async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
+    for (case, expected) in [
+        ("clean", "protocol_error"), ("cancel", "cancelled"), ("production cancel", "cancelled"),
+        ("drop", "cancelled"), ("deadline", "timeout"), ("expired", "protocol_error"),
+    ] {
+        let codex = Codex::new();
+        let mut steps = codex.turn(answer("Answer"));
+        steps.extend([
+            json!({"touch":"stdin-was-closed"}),
+            json!({"wait_for_file":"finish-close","timeout_ms":15000}),
+            json!({"exit":0}),
+        ]);
+        codex.script(steps);
+        let mut request = codex.request();
+        if case == "deadline" {
+            request.deadline_seconds = 8.0;
+        }
+        let base = codex.base.clone();
+        let run = codex.case.run_controlled(
+            request, codex.case.fixture(), vec![],
+            |writer, stop, _| async move {
+                wait_file(&base.join("stdin-was-closed")).await.unwrap();
+                if matches!(case, "cancel" | "production cancel") {
+                    stop.request(StopReason::Cancel);
+                    return;
+                }
+                if case == "drop" {
+                    stop.request(StopReason::Eof);
+                    return;
+                }
+                tokio::time::pause();
+                tokio::time::advance(match case {
+                    "clean" => CLOSE_GRACE + Duration::from_millis(100),
+                    "deadline" => Duration::from_secs(8),
+                    _ => crate::process::CODEX_CLOSE_OBSERVATION + Duration::from_millis(100),
+                }).await;
+                tokio::time::resume();
+                if case == "clean" {
+                    assert!(writer.take_finished_for_test().is_none());
+                    fs::write(base.join("finish-close"), []).unwrap();
+                }
+            },
+        );
+        let (result, _) = if case == "production cancel" {
+            run.await
+        } else {
+            TEST_CLOSE_DIAGNOSTIC.scope(false, run).await
+        };
+        assert_eq!(result["result"]["error"]["code"], expected, "{case}: {result}");
+        if case == "clean" {
+            assert!(result["result"]["error"]["message"].as_str().unwrap().contains("diagnostic finished"));
+        }
+        assert!(result["result"]["text"].is_null());
+        codex.script(codex.turn(answer("Again")));
+        let (again, _) = codex.run().await;
+        assert_eq!(again["result"]["text"], "Again", "{case}: {again}");
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[tokio::test]
+async fn configured_codex_diagnostic_contains_detached_linux_children() {
+    const WORKER: &str = "AGENT_SUBPROCESS_TEST_CODEX_CLOSE_LINUX";
+    let Some(verified) = std::env::var_os(WORKER) else {
+        // The orphan drain belongs to the whole core process.
+        let root = crate::platform::TemporaryDirectory::for_test();
+        let verified = root.path().join("diagnostic-verified");
+        let mut worker = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session::one_turn::tests::codex::configured_codex_diagnostic_contains_detached_linux_children"])
+            .env(WORKER, &verified)
+            .spawn()
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(status) = worker.try_wait().unwrap() {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            panic!("the isolated diagnostic did not finish");
+        });
+        assert!(status.success());
+        assert!(verified.is_file(), "the isolated test did not execute");
+        return;
+    };
+    crate::process::lead_own_group();
+    assert!(crate::process::diagnostic_adoption_available());
+    for (case, expected) in [
+        ("clean", "protocol_error"), ("cancel", "cancelled"),
+        ("drop", "cancelled"), ("deadline", "timeout"),
+    ] {
+        let codex = Codex::new();
+        let mut traffic = vec![
+            json!({"spawn":{"steps":[
+                {"setsid":true}, {"close_stdio":true}, {"write_pid":"detached.pid"},
+                {"wait_for_file":"release-detached","timeout_ms":15000}, {"touch":"detached-exited"}
+            ]}}),
+            json!({"wait_for_file":"detached.pid"}),
+        ];
+        traffic.extend(answer("Answer"));
+        let mut steps = codex.turn(traffic);
+        steps.extend([json!({"write_pid":"leader.pid"}), json!({"exit":0})]);
+        codex.script(steps);
+        let mut request = codex.request();
+        if case == "deadline" {
+            request.deadline_seconds = 8.0;
+        }
+        let base = codex.base.clone();
+        let (result, _) = TEST_CLOSE_DIAGNOSTIC.scope(false, codex.case.run_controlled(
+            request, codex.case.fixture(), vec![],
+            |writer, stop, _| async move {
+                let leader = poll_fixture(|| fs::read_to_string(base.join("leader.pid"))
+                    .ok().and_then(|pid| pid.parse::<u32>().ok())).await.unwrap();
+                let proc_entry = PathBuf::from("/proc").join(leader.to_string());
+                poll_fixture(|| (!proc_entry.exists()).then_some(())).await.unwrap();
+                assert!(writer.take_finished_for_test().is_none());
+                match case {
+                    "clean" => fs::write(base.join("release-detached"), []).unwrap(),
+                    "cancel" => stop.request(StopReason::Cancel),
+                    "drop" => stop.request(StopReason::Eof),
+                    _ => {
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_secs(8)).await;
+                        tokio::time::resume();
+                    }
+                }
+            },
+        )).await;
+        assert_eq!(result["result"]["error"]["code"], expected, "{case}: {result}");
+        let pid = fs::read_to_string(codex.base.join("detached.pid")).unwrap();
+        assert!(!PathBuf::from("/proc").join(pid).exists(), "{case}: child survived finished");
+        assert_eq!(codex.base.join("detached-exited").exists(), case == "clean");
+        if case == "clean" {
+            assert!(result["result"]["error"]["message"].as_str().unwrap().contains("diagnostic finished"));
+        }
+    }
+    fs::write(verified, []).unwrap();
+}
+
+#[tokio::test]
 async fn configured_codex_fails_closed_on_account_changes_before_the_prompt() {
     let login = notify(
         "account/login/completed",

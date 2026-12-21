@@ -1117,8 +1117,38 @@ Nonzero reasoning inclusion remains unverified.
 | Direct App Server fresh | Pre-completion evidence only | An empty thread reply, then turn start, then a correlated update of `13616 / 8960 / 5`, then completion 9 ms later. No usage update during the two-second post-completion window. |
 | Direct App Server cold resume | Pre-completion evidence only | Resume replied with the prior completed turn, then replayed the prior usage before turn start. The next update reported cumulative `32605 / 22573 / 10` and last-turn `18989 / 13613 / 5`. The cumulative difference matched the last-turn counters. Completion followed 3 ms later, with no usage update during the two-second post-completion window. |
 
-The configured retry settled within the close budget. A separate configured
-tool turn and successive late updates were outside this follow-up.
+The configured retry settled in about 20 ms, within the production close
+budget. A separate configured tool turn and successive late updates were
+outside this follow-up.
+
+### Configured Codex close diagnostic
+
+For the configured text and controlled tool cases, first measure close with
+the current production budget. If the close times out, repeat in a guarded
+scratch workspace with the debug core's `--observe-codex-close=native`
+argument and the same configured run request. The guarded macOS
+`scripts/live-run` launcher accepts `codex_close_diagnostic="native"` for
+this launch. On Linux, start the debug core directly. It requires kernel
+child subreaping and readable child lists before accepting a request, and
+reaps descendants that leave the provider group. The Windows core refuses
+diagnostic arguments before starting any provider.
+Use the core's stdio protocol and keep stdin open for cancellation until the
+terminal result. Drain stderr and retain only `codex-close` timing records.
+Use the `=wrapped` variant if the configured executable is a wrapper.
+In a direct launch the wrapper stage is absent. In a wrapped launch
+the core measures the wrapper and leaves native exit unobserved unless
+the harness can witness it independently.
+
+Retain timings and status for stdin EOF, validated stdout EOF, native exit,
+wrapper exit and tree settlement. The `close_verdict` status is zero for a
+validated clean close. `tree_reaped` also records cleanup after failures.
+The diagnostic extends the observation window to at most 60 seconds after
+the close starts, within the caller's deadline. The core retains process
+containment and reaps on cancellation or expiry. The diagnostic returns
+no successful run result.
+Qualification requires a conclusive observation for the route. Raise the
+production budget only for a stage that the timing identifies as slow.
+
 ### Lab Linux host x86-64, 2026-12-21
 
 The Python SDK and debug core at `bbe14d9` used synthetic workspaces.
@@ -1163,7 +1193,9 @@ Use the installed Claude Code with Haiku selected explicitly. Use a
 synthetic file and a prompt that invokes an allowed read tool. Record the
 CLI version, value-taking print option, native result, exit status, usage
 and process cleanup before adding a receipt to `protocol/run-evidence.json`.
-Check which values the native option accepts and record the verified bounds.
+Check the accepted native range and record `native_min` and `native_max`
+in the route receipt. The core and SDK refuse out-of-range values before
+launch after the route is qualified.
 The protocol's positive signed 32-bit range is a wire limit. Both cutoff
 rows and the bounds check are pending, so every production route refuses
 the option.
@@ -1180,6 +1212,46 @@ the extra turns may already have run.
 | Claude Haiku, macOS fresh ephemeral `workspace_read` | Verify the native accepted range and use a supported value above one on a controlled run. | Not yet run |
 | Claude Haiku, Linux and Windows | Tool-using cutoff awaits an eligible restricted tool route. | Unqualified |
 | Codex, all platforms | Native enforcement awaits a verified control. | Unqualified |
+
+## Persistent and resumed structured output
+
+On macOS, Linux x86-64 and Windows, run a fresh persistent `prompt_only`
+request and resume the returned ID. Supply different schemas on the two
+turns and choose distinct synthetic marker values, so prior output cannot
+satisfy the resumed schema. Capture the selected CLI's help, flag scope,
+native event order, session continuity, validated result and cleanup. For
+Codex, also verify plain persistent/resume on Linux x86-64 and confirm the
+macOS receipt. Check private schema-file cleanup after success and failure.
+
+For Claude, select Haiku and capture primary init and result session IDs,
+the absence or position of replay/nested records, and the terminal object's
+validation. Check that the exact unknown ID before init gives
+`session_not_found` with the schema option installed.
+
+Codex exec's documented output may omit turn IDs. Capture `thread.started`,
+one `turn.started`, the current final assistant item's `item.completed`
+and `turn.completed` in order, followed by clean exit. Verify the ID in
+`thread.started` is a canonical lowercase UUID and matches the requested
+resume ID on resume. Any turn ID seen after the start must agree with the
+ID established by `turn.started`. Record whether a prior-turn assistant item
+replayed. A visible replay needs an unambiguous distinction from
+current-turn completions.
+Leave the route unqualified if its ordered records cannot account for
+which invocation produced the final item.
+[Codex exec event reference](https://learn.chatgpt.com/docs/non-interactive-mode#make-output-machine-readable)
+
+## Claude task-report qualification
+
+Run the macOS Haiku R2c.2 fresh ephemeral, fresh persistent and resume
+sequence on an unpublished candidate. Use ordinary prompts that request
+the task without spelling out the marker line. With the causal observer,
+capture primary init and native result attribution, public marker delivery
+before the final message's `message_stop`, the valid declared payload and
+normal final prose. Check that the observer binds resume to the requested
+persistent ID and matches the final assistant snapshot's text to that
+invocation's result. The snapshot's message ID must have its own
+`message_stop` paired with `message_start`.
+Enable all three routes together only after the full sequence passes.
 
 ## Claude app tools
 

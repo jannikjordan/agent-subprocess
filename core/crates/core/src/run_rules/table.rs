@@ -217,3 +217,4 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("run_usage", "codex", "linux", "prompt_only", "persistent"),
     ("live_usage", "codex", "darwin", "user_cli", "ephemeral"),
 ];
+pub(crate) const NATIVE_TURN_BOUNDS: Option<(i32, i32)> = None;

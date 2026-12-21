@@ -67,7 +67,7 @@ fn help(provider: Provider, schema: bool) -> String {
 }
 
 fn init(tools: &[&str], servers: Value) -> Value {
-    json!({"emit": {"type": "system", "subtype": "init", "tools": tools, "mcp_servers": servers}})
+    json!({"emit": {"type": "system", "subtype": "init", "session_id": RESUME_ID, "tools": tools, "mcp_servers": servers}})
 }
 
 fn tool(name: &str, kind: &str, stream: bool) -> Value {
@@ -82,7 +82,7 @@ fn tool(name: &str, kind: &str, stream: bool) -> Value {
 fn terminal(provider: Provider) -> Vec<Value> {
     match provider {
         Provider::Claude => vec![
-            json!({"emit": {"type": "result", "subtype": "success", "is_error": false, "result": "ok", "structured_output": {"n": 9223372036854775807_i64}}}),
+            json!({"emit": {"type": "result", "subtype": "success", "session_id": RESUME_ID, "is_error": false, "result": "ok", "structured_output": {"n": 9223372036854775807_i64}}}),
         ],
         Provider::Codex => vec![
             json!({"emit": {"type": "item.completed", "item": {"id": "answer", "type": "agent_message", "text": r#"{"n":9223372036854775807}"#}}}),
@@ -646,7 +646,10 @@ async fn codex_schema_resume_checks_parent_and_nested_help_separately() {
     // Exercise Windows checkout line endings on every host.
     let as_crlf = |help: &str| help.lines().collect::<Vec<_>>().join("\r\n");
     for (parent_schema, nested_positionals) in [(true, true), (false, true), (true, false)] {
-        let fake = Fake::new(provider, false, vec![], terminal(provider));
+        let fake = Fake::new(provider, false, vec![
+            json!({"emit":{"type":"thread.started","thread_id":RESUME_ID}}),
+            json!({"emit":{"type":"turn.started"}}),
+        ], terminal(provider));
         let scenario_path = fake.root.path().join("scenario.json");
         let store = fake.root.path().join("store");
         platform::create_private_directory(&store).unwrap();

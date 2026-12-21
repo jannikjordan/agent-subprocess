@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{self, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -99,6 +99,10 @@ fn run_common(base: &Path, step: &Map<String, Value>) -> Result<Option<Option<i3
         None
     } else if let Some(name) = step.get("touch").and_then(Value::as_str) {
         touch(base, name)?
+    } else if let Some(name) = step.get("write_pid").and_then(Value::as_str) {
+        std::fs::write(resolve(base, name)?, process::id().to_string())
+            .map_err(|error| format!("write_pid {name}: {error}"))?;
+        None
     } else if let Some(name) = step.get("mkdir").and_then(Value::as_str) {
         std::fs::create_dir(resolve(base, name)?).map_err(|error| error.to_string())?;
         None

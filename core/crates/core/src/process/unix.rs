@@ -177,6 +177,17 @@ pub(super) fn orphan_adoption_available() -> bool {
 /// orphan adopted while a pass runs is caught by the next `waitid`.
 #[cfg(target_os = "linux")]
 pub fn orphans_gone() -> bool {
+    check_orphans(true)
+}
+
+/// Reap exited orphans while observing whether living ones exit on their own.
+#[cfg(target_os = "linux")]
+pub(super) fn orphans_settled() -> bool {
+    check_orphans(false)
+}
+
+#[cfg(target_os = "linux")]
+fn check_orphans(terminate: bool) -> bool {
     if !ADOPTS_ORPHANS.load(Ordering::SeqCst) {
         return true;
     }
@@ -201,7 +212,7 @@ pub fn orphans_gone() -> bool {
             break;
         }
     }
-    if let Ok(children) = own_children() {
+    if terminate && let Ok(children) = own_children() {
         for pid in children {
             // Confirm these are still direct children without reaping. The
             // held registry excludes other reapers until signalling is done.

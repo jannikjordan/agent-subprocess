@@ -21,7 +21,10 @@ from _process_fixture import eventually
 from _scenarios import install_fake, workspace_directory
 from agent_subprocess import Client, Prompt, RunRequest, _client
 from agent_subprocess._core import CORE_PATH_VARIABLE
-from test_conformance import fixture_preflight, CONFINE_HOOK, FIXTURE_ACCOUNTS, HOOK_PREFIX, report_scenario, report_spec
+from test_conformance import (
+    CONFINE_HOOK, FIXTURE_ACCOUNTS, FIXTURE_SESSION_ID, HOOK_PREFIX,
+    fixture_preflight, report_scenario, report_spec,
+)
 
 MARKER = '@@report {"name":"checks_finished","fields":{"passed":true,"count":2}}'
 SPEC = report_spec({"reports": [{"name": "checks_finished", "fields": {"passed": "boolean", "count": "integer"}}]})
@@ -33,12 +36,12 @@ class VerdictTest(unittest.TestCase):
         stamp = lambda order: _report_timing.Observation("run", order, 0)
         completions = [(1, stamp(1)), (2, stamp(3))]
         for provider in ("claude", "codex"):
-            self.assertEqual(_report_timing.verdict(provider, completions, [stamp(2)]), _report_timing.PASS)
-            self.assertEqual(_report_timing.verdict(provider, completions, [stamp(3)]), _report_timing.INCONCLUSIVE)
-            self.assertEqual(_report_timing.verdict(provider, completions, [stamp(4)]), _report_timing.FAIL)
-            self.assertEqual(_report_timing.verdict(provider, completions, []), _report_timing.FAIL)
-        self.assertEqual(_report_timing.verdict("codex", [(1, stamp(3))], [stamp(2)]), _report_timing.FAIL)
-        self.assertEqual(_report_timing.verdict("codex", completions, [stamp(1)]), _report_timing.FAIL)
+            self.assertEqual(_report_timing._verdict(provider, completions, [stamp(2)]), _report_timing.PASS)
+            self.assertEqual(_report_timing._verdict(provider, completions, [stamp(3)]), _report_timing.INCONCLUSIVE)
+            self.assertEqual(_report_timing._verdict(provider, completions, [stamp(4)]), _report_timing.FAIL)
+            self.assertEqual(_report_timing._verdict(provider, completions, []), _report_timing.FAIL)
+        self.assertEqual(_report_timing._verdict("codex", [(1, stamp(3))], [stamp(2)]), _report_timing.FAIL)
+        self.assertEqual(_report_timing._verdict("codex", completions, [stamp(1)]), _report_timing.FAIL)
 
     def test_delta_verdict_requires_the_final_message_and_causal_order(self):
         stamp = lambda order: _report_timing.Observation("run", order, 0)
@@ -52,9 +55,9 @@ class VerdictTest(unittest.TestCase):
     def test_unrelated_runs_and_legacy_timestamps_cannot_qualify(self):
         completed = [(1, _report_timing.Observation("one", 3, 100))]
         unrelated = _report_timing.Observation("two", 2, 0)
-        self.assertEqual(_report_timing.verdict("claude", completed, [unrelated]), _report_timing.INCONCLUSIVE)
+        self.assertEqual(_report_timing._verdict("claude", completed, [unrelated]), _report_timing.INCONCLUSIVE)
         self.assertEqual(_report_timing.delta_verdict(completed, [(1, unrelated)]), _report_timing.INCONCLUSIVE)
-        self.assertEqual(_report_timing.verdict("claude", [(1, 200)], [100]), _report_timing.INCONCLUSIVE)
+        self.assertEqual(_report_timing._verdict("claude", [(1, 200)], [100]), _report_timing.INCONCLUSIVE)
         self.assertEqual(_report_timing.delta_verdict([(1, 200)], [(1, 100)]), _report_timing.INCONCLUSIVE)
 
     def test_messages_count_each_first_completion_once(self):
@@ -75,6 +78,21 @@ class VerdictTest(unittest.TestCase):
         self.assertIsNone(unknown.delta(delta))
         item = {"type": "item.completed", "item": {"type": "agent_message", "id": "a"}}
         self.assertEqual([messages.completion(item), messages.completion(item)], [2, None])
+
+    def test_claude_completion_requires_the_primary_current_session(self):
+        messages = _report_timing.Messages()
+        init = {"type": "system", "subtype": "init", "session_id": FIXTURE_SESSION_ID}
+        start = {"type": "stream_event", "session_id": FIXTURE_SESSION_ID,
+                 "event": {"type": "message_start", "message": {"id": "current"}}}
+        stop = start | {"event": {"type": "message_stop"}}
+        self.assertIsNone(messages.completion(init))
+        self.assertIsNone(messages.completion(start))
+        for marker in ({"session_id": "foreign"}, {"isReplay": True}, {"agent_id": "nested"}):
+            self.assertIsNone(messages.completion(stop | marker))
+        self.assertEqual(messages.completion(stop), 1)
+        replay = start | {"event": {"type": "message_start", "message": {"id": "stale"}}, "isReplay": True}
+        self.assertIsNone(messages.completion(replay))
+        self.assertIsNone(messages.completion(stop | {"isReplay": True}))
 
 
 class LauncherTest(unittest.TestCase):
@@ -129,10 +147,85 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual([message for message, _ in completions], [1, 2])
             self.assertEqual(_report_timing.delta_verdict(completions, delivered), _report_timing.PASS)
             self.assertEqual(_report_timing.delta_verdict(completions, [(1, delivered[0][1])]), _report_timing.FAIL)
-            self.assertEqual(_report_timing.verdict("claude", completions, [delivered[0][1]]), _report_timing.PASS)
+            self.assertEqual(_report_timing.verdict("claude", log, [delivered[0][1]]), _report_timing.FAIL)
             late = _report_timing.record_delivery(log, 2)
             self.assertEqual(_report_timing.delta_verdict(completions, [(2, late)]), _report_timing.FAIL)
-            self.assertEqual(_report_timing.verdict("claude", completions, [late]), _report_timing.FAIL)
+
+    def test_claude_resume_verdict_uses_the_requested_invocations_final_message(self):
+        for final_streamed, final_text, expected in (
+            (False, "Final answer.", _report_timing.FAIL),
+            (True, "Final answer.", _report_timing.PASS),
+            (True, "Different answer.", _report_timing.FAIL),
+        ):
+            with self.subTest(final_streamed=final_streamed, expected=expected):
+                self.check_claude_resume_verdict(final_streamed, final_text, expected)
+
+    def check_claude_resume_verdict(self, final_streamed, final_text, expected):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            log = root / "timing.jsonl"
+            child = [sys.executable, "-u", "-c", "import sys; sys.stdout.writelines(sys.stdin)"]
+            executable = _report_timing.install(root, child, log)
+            resumed_id = FIXTURE_SESSION_ID
+            foreign_id = "11234567-89ab-cdef-0123-456789abcdef"
+            init = {"type": "system", "subtype": "init", "session_id": resumed_id}
+            result = {"type": "result", "subtype": "success", "session_id": resumed_id,
+                      "is_error": False, "result": "Final answer."}
+            stop = {"type": "stream_event", "session_id": resumed_id, "event": {"type": "message_stop"}}
+
+            def start(identity, **scope):
+                return (stop | {"event": {"type": "message_start", "message": {"id": identity}}}
+                        | scope)
+
+            def snapshot(identity, text, **scope):
+                return ({"type": "assistant", "session_id": resumed_id,
+                         "message": {"id": identity, "content": [{"type": "text", "text": text}]}}
+                        | scope)
+
+            with (subprocess.Popen([*executable, "--resume", resumed_id],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process,
+                  ThreadPoolExecutor(max_workers=1) as reader):
+                def send(*records):
+                    for record in records:
+                        line = json.dumps(record) + "\n"
+                        process.stdin.write(line)
+                        process.stdin.flush()
+                        self.assertEqual(reader.submit(process.stdout.readline).result(timeout=15), line)
+
+                try:
+                    send(init | {"session_id": foreign_id}, start("foreign", session_id=foreign_id),
+                         stop | {"session_id": foreign_id}, result | {"session_id": foreign_id},
+                         start("before-init"), stop, init | {"isReplay": True}, init,
+                         start("intermediate"))
+                    self.assertEqual(_report_timing.read_completions(log), [])
+                    early = _report_timing.record_delivery(log)
+                    send(snapshot("intermediate", "Checking."), stop)
+                    if final_streamed:
+                        send(start("final"))
+                    send(snapshot("final", final_text))
+                    if final_streamed:
+                        send(stop)
+                    send(stop)
+                    late = _report_timing.record_delivery(log)
+                    send(start("replay", isReplay=True), stop | {"isReplay": True},
+                         start("nested", agent_id="child"), stop | {"agent_id": "child"},
+                         start("foreign-again", session_id=foreign_id), stop | {"session_id": foreign_id},
+                         snapshot("foreign", "Foreign.", session_id=foreign_id),
+                         snapshot("replay", "Replay.", isReplay=True),
+                         result | {"isReplay": True}, result | {"session_id": foreign_id})
+                    self.assertEqual(_report_timing.verdict("claude", log, [early]), _report_timing.FAIL)
+                    send(stop, result, start("after-result"), stop)
+                    process.stdin.close()
+                    self.assertEqual(process.wait(timeout=15), 0)
+                finally:
+                    if process.poll() is None:
+                        process.stdin.close()
+                        process.kill()
+            self.assertEqual([message for message, _ in _report_timing.read_completions(log)],
+                             [1, 2] if final_streamed else [1])
+            self.assertEqual(_report_timing.verdict("claude", log, [early]), expected)
+            self.assertEqual(_report_timing.verdict("claude", log, [late]), _report_timing.FAIL)
+            self.assertNotIn(resumed_id, log.read_text("utf-8"))
 
     def test_native_interpreter_launcher_preserves_arguments_and_stdin(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -190,18 +283,18 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
         for provider in ("claude", "codex"):
             for quantum in (1, 15_600_000, 10**30):
                 with self.subTest(provider=provider, quantum=quantum):
-                    completions, reports = await self.observe(provider, final_only=False, quantum=quantum)
+                    completions, reports, verdict = await self.observe(provider, final_only=False, quantum=quantum)
                     if provider == "codex":
                         self.assertTrue(_report_timing.precedes(completions[0][1], reports[0]))
-                    self.assertEqual(_report_timing.verdict(provider, completions, reports), _report_timing.PASS)
+                    self.assertEqual(verdict, _report_timing.PASS)
 
     @needs_debug_core
     async def test_report_from_the_final_codex_item_fails(self):
         for quantum in (1, 15_600_000, 10**30):
             with self.subTest(quantum=quantum):
-                completions, reports = await self.observe("codex", final_only=True, quantum=quantum)
+                _, reports, verdict = await self.observe("codex", final_only=True, quantum=quantum)
                 self.assertEqual(len(reports), 1)
-                self.assertEqual(_report_timing.verdict("codex", completions, reports), _report_timing.FAIL)
+                self.assertEqual(verdict, _report_timing.FAIL)
 
     async def observe(self, provider: str, *, final_only: bool, quantum: int):
         """Run the fixture route through the observer; return its log and report times."""
@@ -221,6 +314,8 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
                     {"emit": {"type": "assistant", "message": {"id": "primary", "content": [{"type": "thinking", "thinking": "Synthetic."}]}}},
                     {"emit": {"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}}},
                 ]
+                for step in steps[2:5]:
+                    step["emit"]["session_id"] = FIXTURE_SESSION_ID
             if final_only:
                 steps[:2] = [{"emit": {"type": "item.completed", "item": {
                     "id": "final", "type": "agent_message", "text": MARKER + "\nDone."}}}]
@@ -249,9 +344,9 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
             completions = _report_timing.read_completions(log)
             diagnostics = _report_timing.read_log(log)
             self.assertEqual(diagnostics, [(message, stamp.timestamp_ns) for message, stamp in completions])
-            self.assertEqual(_report_timing.verdict(provider, diagnostics, [stamp.timestamp_ns for stamp in reports]),
+            self.assertEqual(_report_timing.verdict(provider, log, [stamp.timestamp_ns for stamp in reports]),
                              _report_timing.INCONCLUSIVE)
             if quantum == 10**30:
                 self.assertEqual({stamp.timestamp_ns for _, stamp in completions} |
                                  {stamp.timestamp_ns for stamp in reports}, {0})
-            return completions, reports
+            return completions, reports, _report_timing.verdict(provider, log, reports)

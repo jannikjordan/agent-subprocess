@@ -219,8 +219,9 @@ Use `RunRequest.output_schema` for a final object validated by the core,
 and check `result.structured_output` after success. Apply application
 validation and authorization before acting on that object. Use
 `RunRequest.reports` for model-reported milestones, which remain unverified
-claims. Claude task reports do not work and are refused on every route;
-Codex supports only the verified fresh ephemeral `prompt_only` routes.
+claims. Codex reports are verified on fresh ephemeral `prompt_only`.
+Claude reports and persistent or resumed schemas await live qualification.
+On a supported route, supply the schema on each invocation that needs validation.
 
 Catch `RunSettingError` around operation entry for schema, report and
 explicit delta requests. Check `ProviderInfo.feature_status()` before
