@@ -93,10 +93,12 @@ class AnalysisJobTest(unittest.TestCase):
                 ):
                     proposal = {"action": action, "summary": "Synthetic summary."}
                     if provider == "claude":
+                        session_id = "00000000-0000-4000-8000-000000000001"
                         events = [
                             {
                                 "kind": "system",
                                 "subtype": "init",
+                                "session_id": session_id,
                                 "tools": ["StructuredOutput"],
                                 "mcp_servers": [],
                             },
@@ -105,7 +107,7 @@ class AnalysisJobTest(unittest.TestCase):
                                 "subtype": "success",
                                 "is_error": False,
                                 "result": "",
-                                "session_id": "00000000-0000-4000-8000-000000000001",
+                                "session_id": session_id,
                                 "structured_output": proposal,
                             },
                         ]

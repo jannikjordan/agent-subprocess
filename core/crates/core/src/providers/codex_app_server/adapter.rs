@@ -139,10 +139,12 @@ struct NativeSession {
     ephemeral: bool,
     /// Screened ordinary sources, rechecked immediately before the App Server spawn.
     screen: Option<Arc<crate::user_cli::screen::Screen>>,
+    close_diagnostic: Option<bool>,
 }
 
 enum Next {
     Close,
+    Drained,
     Reopen {
         mode: String,
         deadline: Instant,
@@ -180,6 +182,7 @@ impl Adapter for AppServer {
                 .configured
                 .then(crate::session::one_turn::screened)
                 .flatten(),
+            close_diagnostic: crate::session::one_turn::close_diagnostic(),
         };
         transport::worker(
             events,
@@ -232,6 +235,8 @@ impl AppServer {
             };
             let context = &mut request;
             let controls = &mut *controls;
+            let trace = context.close_diagnostic.map(process::CloseDiagnostic::new);
+            let diagnostic = trace.as_ref();
             // A configured close has one deadline for stdout EOF, exit and settlement.
             let close_by = std::sync::OnceLock::new();
             let close_by = &close_by;
@@ -257,16 +262,16 @@ impl AppServer {
                         mode_changes_after,
                     ))
                     .await?;
-                connection.drive(controls, &self.store, close_by).await
+                connection.drive(controls, &self.store, close_by, diagnostic).await
             };
             let session =
                 process::with_session_child(spec, stop, startup, exchange, |next| match next {
-                    Next::Close if self.configured => {
-                        Some(*close_by.get_or_init(|| one_turn_close(events)))
+                    Next::Close | Next::Drained if self.configured => {
+                        Some(*close_by.get_or_init(|| one_turn_close(events, diagnostic)))
                     }
-                    Next::Close => events.graceful_close_deadline(),
+                    Next::Close | Next::Drained => events.graceful_close_deadline(),
                     Next::Reopen { .. } => None,
-                });
+                }, diagnostic);
             // A configured answer also needs a zero exit and settled descendants. The
             // worker already consumed the close, so a failed verdict is reported here.
             let session = async {
@@ -274,15 +279,21 @@ impl AppServer {
                     return session.await;
                 }
                 let (next, verdict) = process::one_turn_exit(stop, session).await?;
+                let clean = verdict.is_ok() && matches!(next, Next::Drained);
+                if let Some(trace) = diagnostic {
+                    trace.record("close_verdict", Some(i32::from(!clean)));
+                }
                 if let Err(error) = verdict {
                     events
                         .send(ProviderEvent::Failed(error.into_failure()))
                         .await?;
+                } else if clean {
+                    events.confirm_run_close().await?;
                 }
                 Ok(next)
             };
             match session.await? {
-                Next::Close => {
+                Next::Close | Next::Drained => {
                     events.close_input(|| {}).await?;
                     return Ok(());
                 }
@@ -942,6 +953,7 @@ impl<'a> Connection<'a> {
         controls: &mut mpsc::Receiver<Control>,
         store: &Store,
         close_by: &std::sync::OnceLock<Instant>,
+        diagnostic: Option<&process::CloseDiagnostic>,
     ) -> Result<Next> {
         let mut turn: Option<Turn> = None;
         // A configured turn keeps its authority after it ends, through stdout EOF.
@@ -956,8 +968,11 @@ impl<'a> Connection<'a> {
                     // The child can observe EOF as soon as the writer shuts down.
                     let until = self
                         .configured
-                        .then(|| *close_by.get_or_init(|| one_turn_close(self.events)));
+                        .then(|| *close_by.get_or_init(|| one_turn_close(self.events, diagnostic)));
                     self.writer.finish().await.map_err(write_failure)?;
+                    if let Some(trace) = diagnostic {
+                        trace.record("stdin_eof", None);
+                    }
                     if let Some(until) = until {
                         // The worker already consumed this close, so a late failure is
                         // reported here and the connection still closes normally.
@@ -972,10 +987,16 @@ impl<'a> Connection<'a> {
                             self.events,
                             until,
                         );
-                        if let Err(error) = late.await {
-                            self.events
-                                .send(ProviderEvent::Failed(error.into_failure()))
-                                .await?;
+                        match late.await {
+                            Ok(()) => {
+                                if let Some(trace) = diagnostic {
+                                    trace.record("stdout_eof", None);
+                                }
+                                return Ok(Next::Drained);
+                            }
+                            Err(error) => {
+                                self.events.send(ProviderEvent::Failed(error.into_failure())).await?;
+                            }
                         }
                     }
                     return Ok(Next::Close);
@@ -1717,8 +1738,14 @@ fn turn_id(value: &Value) -> Result<&str> {
 
 /// Configured runs settle within the one-turn close budget, so the exit and
 /// settlement verdict lands before the session's own drain deadline.
-fn one_turn_close(events: &ProviderEvents) -> Instant {
-    let budget = Instant::now() + process::ONE_TURN_CLOSE;
+fn one_turn_close(events: &ProviderEvents, diagnostic: Option<&process::CloseDiagnostic>) -> Instant {
+    let duration = if let Some(trace) = diagnostic {
+        trace.record("close_started", None);
+        process::CODEX_CLOSE_OBSERVATION
+    } else {
+        process::ONE_TURN_CLOSE
+    };
+    let budget = Instant::now() + duration;
     events
         .graceful_close_deadline()
         .map_or(budget, |until| until.min(budget))

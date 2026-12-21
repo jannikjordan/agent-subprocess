@@ -2622,6 +2622,9 @@ mod schema_tests {
         pub(super) static WIRE_REPORTS: Box<RawValue>;
         static WIRE_NATIVE_SEARCH: ();
         static WIRE_MAX_TURNS: &'static str;
+        static WIRE_TURN_VALUE: i32;
+        pub(super) static WIRE_SESSION: Session<'static>;
+        static WIRE_RUN_EXPECT: Value;
     }
 
     pub(super) async fn run_wire_with<W: Write, F: Future<Output = Vec<u8>>>(
@@ -2636,6 +2639,14 @@ mod schema_tests {
         let root = platform::TemporaryDirectory::for_test();
         let cwd = root.path().join("workspace");
         std::fs::create_dir(&cwd).unwrap();
+        let native_store = root.path().join("native-store");
+        platform::create_private_directory(&native_store).unwrap();
+        let claims = root.path().join("claims");
+        platform::create_private_directory(&claims).unwrap();
+        let mut environment = restricted_environment();
+        environment.extend(["CODEX_HOME", "CLAUDE_CONFIG_DIR"].map(|variable| {
+            (variable.into(), native_store.as_os_str().to_owned())
+        }));
         let scenario_path = root.path().join("scenario.json");
         let (help, account) = match provider {
             Provider::Codex => (
@@ -2655,18 +2666,31 @@ mod schema_tests {
                 json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}),
             ),
         };
-        let max_turns = WIRE_MAX_TURNS.try_with(|_| 1).ok();
+        let session = WIRE_SESSION.try_with(|session| *session).unwrap_or(Session::Ephemeral);
+        let max_turns = WIRE_MAX_TURNS.try_with(|_| WIRE_TURN_VALUE.try_with(|value| *value).unwrap_or(1)).ok();
         let help = WIRE_MAX_TURNS.try_with(|declaration| {
             help.replacen("Options:\n", &format!("Options:\n{declaration}"), 1)
         }).unwrap_or_else(|_| help.to_owned());
+        let help = if provider == Provider::Codex && matches!(session, Session::Resume(_)) {
+            format!("{}\n{help}", include_str!("../../../../protocol/conformance/help/codex-exec-resume.txt"))
+        } else {
+            help
+        };
         let mut scenario = json!({
             "help": {"raw": help},
             "account": {"result": account},
             "run": {"steps": steps},
         });
-        if max_turns.is_some() {
-            scenario["run"]["expect_argv"] = json!({"options":{"--max-turns":"1"}});
+        if let Some(value) = max_turns {
+            scenario["run"]["expect_argv"] = json!({"options":{"--max-turns":value.to_string()}});
             scenario["observe"] = json!("observed.jsonl");
+        }
+        if let Ok(expect) = WIRE_RUN_EXPECT.try_with(Clone::clone) {
+            scenario["run"]["expect_argv"] = expect;
+            scenario["observe"] = json!("observed.jsonl");
+            if provider == Provider::Codex {
+                scenario["run"]["record_file_arg"] = json!("--output-schema");
+            }
         }
         std::fs::write(&scenario_path, scenario.to_string()).unwrap();
         let request = RunFrame {
@@ -2689,8 +2713,8 @@ mod schema_tests {
                 evidence::schema_fake_cli().to_str().unwrap().to_owned(),
                 scenario_path.to_str().unwrap().to_owned(),
             ]),
-            persistent: false,
-            resume_session_id: None,
+            persistent: session != Session::Ephemeral,
+            resume_session_id: match session { Session::Resume(id) => Some(id.to_owned()), _ => None },
             selector_failure: None,
             native_web_search: WIRE_NATIVE_SEARCH.try_with(|_| ()).is_ok(),
             output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),
@@ -2720,7 +2744,11 @@ mod schema_tests {
             provider,
             platform,
             permission: if max_turns.is_some() { Permission::WorkspaceRead } else { Permission::PromptOnly },
-            retention: Retention::Ephemeral,
+            retention: match session {
+                Session::Ephemeral => Retention::Ephemeral,
+                Session::Persistent => Retention::Persistent,
+                Session::Resume(_) => Retention::Resume,
+            },
         }];
         let control = async {
             // Hold stdin open after the controller returns so EOF cannot decide the run.
@@ -2729,8 +2757,12 @@ mod schema_tests {
             (input, bytes)
         };
         // The slow probe and filesystem bounds on Windows run under CI too.
+        let bounds = crate::turn_limit::TEST_NATIVE_BOUNDS.try_with(|bounds| *bounds).unwrap_or((1, 1));
+        let serve = Box::pin(crate::process::CHILD_ENVIRONMENT.scope(environment,
+            crate::claims::TEST_NAMESPACE.scope(claims,
+                crate::turn_limit::TEST_NATIVE_BOUNDS.scope(bounds, evidence::TEST_RUN_ROUTES.scope(routes, Box::pin(serve))))));
         let (code, (_input, bytes)) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(evidence::TEST_RUN_ROUTES.scope(routes, serve), control)
+            tokio::join!(serve, control)
         })
         .await
         .expect("run or controller stalled");
@@ -2980,6 +3012,135 @@ mod schema_tests {
             assert_error(&result, "limit_unsupported");
             assert_eq!(result["error"]["remedy"], crate::turn_limit::REMEDY);
             assert!(!bytes.windows(b"\"kind\":\"started\"".len()).any(|part| part == b"\"kind\":\"started\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn capped_claude_reconciles_late_and_repeated_singletons() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let native = |event| emit(json!({"type":"stream_event","session_id":"fixture","event":event}));
+        let singleton = |uuid, message, text| emit(json!({
+            "type":"assistant","uuid":uuid,"session_id":"fixture",
+            "message":{"id":message,"content":[{"type":"text","text":text}]},
+        }));
+        let id = "00000000-0000-7000-8000-000000000001";
+        for (stream_blocks, conflict, expected) in [
+            (0, None, "Complete. Complete. "),
+            (1, None, "Complete. Complete. "),
+            (2, None, "Draft. Draft. Complete. "),
+            (0, Some(("m", "Changed")), ""),
+            (0, Some(("different", "Complete. ")), ""),
+        ] {
+            let mut steps = vec![emit(json!({"type":"system","subtype":"init",
+                "session_id":"fixture","tools":["Read"],"mcp_servers":[]}))];
+            if stream_blocks > 0 {
+                steps.push(native(json!({"type":"message_start","message":{"id":"m"}})));
+                for index in 0..stream_blocks {
+                    steps.extend([
+                        native(json!({"type":"content_block_start","index":index,
+                            "content_block":{"type":"text","text":"Draft. "}})),
+                        native(json!({"type":"content_block_stop","index":index})),
+                    ]);
+                }
+                steps.push(native(json!({"type":"message_stop"})));
+            }
+            steps.extend([
+                singleton(id, "m", "Complete. "),
+                singleton(id, "m", "Complete. "),
+                singleton("00000000-0000-7000-8000-000000000002", "other", "Complete. "),
+            ]);
+            if let Some((message, text)) = conflict {
+                steps.push(singleton(id, message, text));
+            }
+            steps.extend([
+                emit(json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                            "session_id":"fixture","num_turns":1})),
+                json!({"exit":1}),
+            ]);
+            let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+                wire(Provider::Claude, None, steps)).await;
+            let result = terminal(&bytes);
+            if conflict.is_some() {
+                assert_error(&result, "protocol_error");
+                assert!(result.get("partial_text").is_none());
+            } else {
+                assert_error(&result, "limit_turns");
+                assert_eq!(result["partial_text"], expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn capped_claude_reconciles_a_late_singleton_without_closing_the_next_message() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let native = |event| emit(json!({"type":"stream_event","session_id":"fixture","event":event}));
+        for explicit_stop in [false, true] {
+            let mut steps = vec![
+                emit(json!({"type":"system","subtype":"init",
+                    "session_id":"fixture","tools":["Read"],"mcp_servers":[]})),
+                native(json!({"type":"message_start","message":{"id":"first"}})),
+                native(json!({"type":"content_block_start","index":1,
+                    "content_block":{"type":"text","text":"Draft. "}})),
+                native(json!({"type":"content_block_stop","index":1})),
+            ];
+            if explicit_stop {
+                steps.push(native(json!({"type":"message_stop"})));
+            }
+            steps.extend([
+                native(json!({"type":"message_start","message":{"id":"second"}})),
+                native(json!({"type":"content_block_start","index":0,
+                    "content_block":{"type":"text","text":"Second"}})),
+                emit(json!({"type":"assistant","uuid":"00000000-0000-7000-8000-000000000001",
+                    "session_id":"fixture","message":{"id":"first","content":[
+                        {"type":"text","text":"First. "}
+                    ]}})),
+                native(json!({"type":"content_block_delta","index":0,
+                    "delta":{"type":"text_delta","text":" continues."}})),
+                native(json!({"type":"content_block_stop","index":0})),
+                native(json!({"type":"message_stop"})),
+                emit(json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                    "session_id":"fixture","num_turns":1})),
+                json!({"exit":1}),
+            ]);
+            let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+                wire(Provider::Claude, None, steps)).await;
+            let result = terminal(&bytes);
+            assert_error(&result, "limit_turns");
+            assert_eq!(result["partial_text"], "First. Second continues.");
+        }
+    }
+
+    #[tokio::test]
+    async fn capped_claude_checks_native_bounds_before_any_cli_launch() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        for (value, allowed) in [(1, false), (2, true), (3, true), (4, false)] {
+            let steps = vec![
+                emit(json!({"type":"system","subtype":"init","session_id":"fixture","tools":["Read"],"mcp_servers":[]})),
+                emit(json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                            "session_id":"fixture","num_turns":value})),
+                json!({"exit":1}),
+            ];
+            let bytes = crate::turn_limit::TEST_NATIVE_BOUNDS.scope((2, 3),
+                WIRE_TURN_VALUE.scope(value, WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+                    run_wire_with(Provider::Claude, None, steps, Duration::from_secs(8), |sink| sink,
+                        |_, root, mut output| async move {
+                            tokio::task::spawn_blocking(move || {
+                                let mut bytes = vec![];
+                                output.read_to_end(&mut bytes).unwrap();
+                                assert_eq!(root.join("observed.jsonl").exists(), allowed);
+                                bytes
+                            }).await.unwrap()
+                        },
+                    ),
+                )),
+            ).await;
+            assert_error(&terminal(&bytes), if allowed { "limit_turns" } else { "limit_unsupported" });
         }
     }
 
@@ -3252,27 +3413,217 @@ mod schema_tests {
         }
     }
 
+    const SCHEMA_SESSION: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
     fn claude_init() -> Value {
         emit(
-            json!({"type":"system","subtype":"init","tools":["StructuredOutput"],"mcp_servers":[]}),
+            json!({"type":"system","subtype":"init","session_id":SCHEMA_SESSION,"tools":["StructuredOutput"],"mcp_servers":[]}),
         )
     }
 
     fn claude_output(text: &str, raw: &str) -> Value {
         let text = json!(text);
         json!({"stdout": format!(
-            "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":{text}{raw}}}\n"
+            "{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"{SCHEMA_SESSION}\",\"is_error\":false,\"result\":{text}{raw}}}\n"
         )})
+    }
+
+    #[tokio::test]
+    async fn claude_schema_filters_unattributed_records_after_tool_checks() {
+        for (key, value) in [
+            ("isReplay", json!(true)),
+            ("agent_id", json!("nested")),
+            ("session_id", json!("different")),
+        ] {
+            let mut stale = json!({"type":"result","subtype":"success","session_id":SCHEMA_SESSION,
+                "is_error":false,"result":"Stale","structured_output":{"n":1}});
+            stale[key] = value.clone();
+            let mut tool = json!({"type":"assistant","session_id":SCHEMA_SESSION,"message":{"content":[
+                {"type":"tool_use","name":"Bash"}
+            ]}});
+            tool[key] = value;
+            for forbidden in [false, true] {
+                let mut steps = vec![claude_init(), emit(stale.clone())];
+                if forbidden {
+                    steps.push(emit(tool.clone()));
+                }
+                steps.push(claude_output("Current", r#","structured_output":{"n":2}"#));
+                let bytes = WIRE_SESSION.scope(Session::Resume(SCHEMA_SESSION),
+                    wire(Provider::Claude, Some(SCHEMA), steps)).await;
+                let result = terminal(&bytes);
+                assert!(!String::from_utf8_lossy(&bytes).contains("Stale"));
+                if forbidden {
+                    assert_error(&result, "permission_denied");
+                } else {
+                    assert_eq!(result["structured_output"], json!({"n":2}), "{result}");
+                    assert_eq!(result["native_session_id"], SCHEMA_SESSION);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_persistent_schema_is_supplied_again_on_resume() {
+        const NEXT_SCHEMA: &str =
+            r#"{"type":"object","properties":{"stage":{"type":"string"}},"required":["stage"],"additionalProperties":false}"#;
+        for (session, schema, output) in [
+            (Session::Persistent, SCHEMA, json!({"n":1})),
+            (Session::Resume(SCHEMA_SESSION), NEXT_SCHEMA, json!({"stage":"reviewed"})),
+        ] {
+            let mut options = json!({"--json-schema":schema, "--system-prompt-snapshot":"off"});
+            if matches!(session, Session::Resume(_)) {
+                options["--resume"] = json!(SCHEMA_SESSION);
+            }
+            let steps = vec![claude_init(), claude_output("Current", &format!(",\"structured_output\":{output}"))];
+            let bytes = WIRE_SESSION.scope(session, WIRE_RUN_EXPECT.scope(
+                json!({"options":options,"absent":["--no-session-persistence"]}),
+                wire(Provider::Claude, Some(schema), steps),
+            )).await;
+            let result = terminal(&bytes);
+            assert_eq!(result["structured_output"], output, "{result}");
+            assert_eq!(result["native_session_id"], SCHEMA_SESSION);
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_schema_preserves_exact_missing_session_before_init() {
+        for (id, initialized, code) in [
+            (SCHEMA_SESSION, false, "session_not_found"),
+            ("11234567-89ab-cdef-0123-456789abcdef", false, "provider_error"),
+            (SCHEMA_SESSION, true, "provider_error"),
+        ] {
+            for stderr in [false, true] {
+                let mut steps = vec![];
+                if initialized {
+                    steps.push(claude_init());
+                }
+                let diagnostic = format!("No conversation found with session ID: {id}");
+                steps.push(if stderr {
+                    json!({"stderr":diagnostic})
+                } else {
+                    emit(json!({"type":"result","subtype":"error_during_execution","is_error":true,
+                        "session_id":SCHEMA_SESSION,"errors":[diagnostic]}))
+                });
+                steps.push(json!({"exit":1}));
+                let bytes = WIRE_SESSION.scope(Session::Resume(SCHEMA_SESSION),
+                    wire(Provider::Claude, Some(SCHEMA), steps)).await;
+                let expected = if stderr && code == "provider_error" { "protocol_error" } else { code };
+                assert_error(&terminal(&bytes), expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_persistent_schema_uses_ordered_exec_without_item_turn_ids() {
+        for (session, schema, value) in [
+            (Session::Persistent, SCHEMA, json!(2)),
+            (Session::Resume(SCHEMA_SESSION),
+                r#"{"type":"object","properties":{"n":{"type":"string"}},"required":["n"],"additionalProperties":false}"#,
+                json!("new")),
+        ] {
+            for case in ["ordered", "scoped start", "old before turn", "wrong thread", "second turn",
+                "missing thread", "invalid object", "root turn ID", "item turn ID", "terminal turn ID"] {
+                let mut item = codex_item("same-id", Some("final_answer"),
+                    &json!({"n":if case == "invalid object" { json!(false) } else { value.clone() }}).to_string());
+                if matches!(case, "scoped start" | "root turn ID") {
+                    item["turn_id"] = json!("item-turn");
+                }
+                if case == "item turn ID" {
+                    item["item"]["turn_id"] = json!("item-turn");
+                }
+                let completed = emit(item);
+                let mut steps = vec![];
+                if case != "missing thread" {
+                    steps.push(emit(json!({"type":"thread.started","thread_id":
+                        if case == "wrong thread" && matches!(session, Session::Resume(_)) {
+                            "another"
+                        } else { SCHEMA_SESSION }})));
+                }
+                if case == "old before turn" {
+                    steps.push(completed.clone());
+                }
+                steps.push(emit(if case == "scoped start" {
+                    json!({"type":"turn.started","turn_id":"item-turn"})
+                } else {
+                    json!({"type":"turn.started"})
+                }));
+                if case == "second turn" {
+                    steps.push(emit(json!({"type":"turn.started"})));
+                }
+                let mut done = json!({"type":"turn.completed"});
+                if case == "terminal turn ID" {
+                    done["turn_id"] = json!("item-turn");
+                }
+                steps.extend([completed.clone(), completed, emit(done)]);
+                let suffix = if matches!(session, Session::Resume(_)) {
+                    json!(["resume", SCHEMA_SESSION, "-"])
+                } else {
+                    json!(["-"])
+                };
+                let bytes = WIRE_SESSION.scope(session, WIRE_RUN_EXPECT.scope(
+                    json!({"contains":["--output-schema","--sandbox","read-only"],
+                           "absent":["--ephemeral"],"suffix":suffix}),
+                    run_wire_with(Provider::Codex, Some(schema), steps, Duration::from_secs(8), |sink| sink,
+                        |_, root, mut output| async move {
+                            tokio::task::spawn_blocking(move || {
+                                let mut bytes = Vec::new();
+                                output.read_to_end(&mut bytes).unwrap();
+                                let records = std::fs::read_to_string(root.join("observed.jsonl")).unwrap();
+                                let file = records.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+                                    .find_map(|frame| frame.get("file_arg").cloned())
+                                    .unwrap_or_else(|| panic!("missing schema operand: {}", terminal(&bytes)));
+                                assert_eq!(serde_json::from_str::<Value>(file["content"].as_str().unwrap()).unwrap(),
+                                    serde_json::from_str::<Value>(schema).unwrap());
+                                assert!(!Path::new(file["path"].as_str().unwrap()).exists());
+                                bytes
+                            }).await.unwrap()
+                        },
+                    ),
+                )).await;
+                let result = terminal(&bytes);
+                match case {
+                    "ordered" | "scoped start" => assert_eq!(result["structured_output"], json!({"n":value}), "{result}"),
+                    "wrong thread" if session == Session::Persistent =>
+                        assert_eq!(result["structured_output"], json!({"n":value}), "{result}"),
+                    "invalid object" => assert_error(&result, "output_invalid"),
+                    _ => assert_error(&result, "protocol_error"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_schema_requires_a_resumable_canonical_uuid() {
+        for id in ["synthetic-session", &SCHEMA_SESSION.to_ascii_uppercase()] {
+            let claude = vec![
+                emit(json!({"type":"system","subtype":"init","session_id":id,
+                    "tools":["StructuredOutput"],"mcp_servers":[]})),
+                emit(json!({"type":"result","subtype":"success","session_id":id,
+                    "is_error":false,"result":"Done","structured_output":{"n":1}})),
+            ];
+            let codex = vec![
+                emit(json!({"type":"thread.started","thread_id":id})),
+                emit(json!({"type":"turn.started"})),
+                emit(codex_item("answer", Some("final_answer"), r#"{"n":1}"#)),
+                emit(json!({"type":"turn.completed"})),
+            ];
+            for (provider, steps) in [(Provider::Claude, claude), (Provider::Codex, codex)] {
+                let bytes = WIRE_SESSION.scope(Session::Persistent, wire(provider, Some(SCHEMA), steps)).await;
+                let result = terminal(&bytes);
+                assert_error(&result, "protocol_error");
+                assert!(result["native_session_id"].is_null(), "{result}");
+            }
+        }
     }
 
     #[tokio::test]
     async fn claude_schema_requires_terminal_object_after_tool_retry() {
         let tool = |id: &str, n: Value, failed: bool| {
             [
-                emit(json!({"type":"assistant","message":{"content":[{
+                emit(json!({"type":"assistant","session_id":SCHEMA_SESSION,"message":{"content":[{
                     "type":"tool_use","id":id,"name":"StructuredOutput","input":{"n":n}
                 }]}})),
-                emit(json!({"type":"user","message":{"content":[{
+                emit(json!({"type":"user","session_id":SCHEMA_SESSION,"message":{"content":[{
                     "type":"tool_result","tool_use_id":id,"is_error":failed,"content":"synthetic tool response"
                 }]}})),
             ]
@@ -3871,7 +4222,7 @@ mod schema_tests {
     #[tokio::test]
     async fn schema_run_enforces_existing_answer_budget() {
         let delta = json!({
-            "type":"stream_event","event":{
+            "type":"stream_event","session_id":SCHEMA_SESSION,"event":{
                 "type":"content_block_delta","delta":{"type":"text_delta","text":"x".repeat(MAX_ANSWER_BYTES / 8)}
             }
         });
@@ -3894,7 +4245,7 @@ mod schema_tests {
 #[cfg(test)]
 mod report_tests {
     use super::run_producer_barrier::RunProducerBarrier;
-    use super::schema_tests::{WIRE_REPORTS, codex_item, emit, run_wire_with, terminal, wire};
+    use super::schema_tests::{WIRE_REPORTS, WIRE_SESSION, codex_item, emit, run_wire_with, terminal, wire};
     use super::*;
     use crate::protocol::Inbound;
     use crate::reports::Output;
@@ -4352,11 +4703,11 @@ mod report_tests {
     }
 
     fn init() -> Value {
-        json!({"type":"system","subtype":"init","tools":[],"mcp_servers":[]})
+        json!({"type":"system","subtype":"init","session_id":ID,"tools":[],"mcp_servers":[]})
     }
 
     fn stream(event: Value) -> Value {
-        json!({"type":"stream_event","parent_tool_use_id":null,"event":event})
+        json!({"type":"stream_event","session_id":ID,"parent_tool_use_id":null,"event":event})
     }
 
     fn message_start(id: Option<&str>) -> Value {
@@ -4378,7 +4729,7 @@ mod report_tests {
     }
 
     fn assistant(id: Option<&str>, text: &str) -> Value {
-        json!({"type":"assistant","parent_tool_use_id":null,"message":{
+        json!({"type":"assistant","session_id":ID,"parent_tool_use_id":null,"message":{
             "id":id,"content":[{"type":"text","text":text}]
         }})
     }
@@ -4407,7 +4758,7 @@ mod report_tests {
     }
 
     fn result(text: &str) -> Value {
-        json!({"type":"result","subtype":"success","is_error":false,"result":text})
+        json!({"type":"result","subtype":"success","session_id":ID,"is_error":false,"result":text})
     }
 
     fn milestone(name: &str) -> Value {
@@ -4766,7 +5117,7 @@ mod report_tests {
                 assistant(Some("a"), "No completion identity"),
                 "No completion identity",
             ),
-            (json!({"type":"assistant"}), ""),
+            (json!({"type":"assistant","session_id":ID}), ""),
         ] {
             let mut decoder = decoder(Provider::Claude);
             let mut seen = Observed::default();
@@ -4919,10 +5270,10 @@ mod report_tests {
         diagnostic["error"] = json!("unknown");
         let mut nested_result = result(MARKER);
         nested_result["parent_tool_use_id"] = json!("tool");
-        let reasoning = json!({"type":"assistant","message":{"id":"primary","content":[
+        let reasoning = json!({"type":"assistant","session_id":ID,"message":{"id":"primary","content":[
             {"type":"thinking","text":MARKER}
         ]}});
-        let tool_result = json!({"type":"user","message":{"content":[
+        let tool_result = json!({"type":"user","session_id":ID,"message":{"content":[
             {"type":"tool_result","text":MARKER}
         ]}});
         seen.feed(
@@ -5096,6 +5447,7 @@ mod report_tests {
             assert_eq!(instructions.len(), usize::from(spec.is_some()));
             if let Some(pair) = instructions.first() {
                 assert!(pair[1].contains(&format!(r#""{expected}":{{"name":"string"}}"#)));
+                assert!(pair[1].lines().any(|line| line.starts_with("@@report ") && line.contains(expected)));
                 assert_eq!(pair[1].contains("\"checked\""), expected == "checked");
                 assert!(
                     launch
@@ -5103,6 +5455,42 @@ mod report_tests {
                         .any(|scope| scope.options.contains(&"--append-system-prompt"))
                 );
                 assert!(!argv.contains(&"--allowedTools"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_reports_ignore_stale_results_but_enforce_tool_profile() {
+        for (key, value) in [
+            ("isReplay", json!(true)),
+            ("parent_tool_use_id", json!("nested")),
+            ("session_id", json!("different")),
+        ] {
+            let mut stale = completed(Some("stale"), &[MARKER]);
+            stale[key] = value.clone();
+            let mut stale_result = result("Stale");
+            stale_result[key] = value.clone();
+            let mut forbidden = stream(json!({"type":"content_block_start","index":1,
+                "content_block":{"type":"tool_use","name":"Bash"}}));
+            forbidden[key] = value;
+            for use_tool in [false, true] {
+                let mut steps = vec![emit(init()), emit(stale.clone()), emit(stale_result.clone())];
+                if use_tool {
+                    steps.push(emit(forbidden.clone()));
+                }
+                steps.extend([emit(completed(Some("current"), &[MARKER, "Current"])), emit(result("Current"))]);
+                let bytes = WIRE_SESSION.scope(Session::Resume(ID),
+                    WIRE_REPORTS.scope(report_spec(SPEC), wire(Provider::Claude, None, steps))).await;
+                let result = terminal(&bytes);
+                assert!(!String::from_utf8_lossy(&bytes).contains("Stale"));
+                assert_eq!(String::from_utf8_lossy(&bytes).matches(r#""kind":"report""#).count(),
+                    usize::from(!use_tool));
+                if use_tool {
+                    assert_eq!(result["error"]["code"], "permission_denied", "{result}");
+                } else {
+                    assert_eq!(result["native_session_id"], ID);
+                    assert_eq!(result["text"], "Current");
+                }
             }
         }
     }

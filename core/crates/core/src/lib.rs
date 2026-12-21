@@ -74,9 +74,26 @@ const INVALID_FRAME_EXIT: i32 = 2;
 /// Exit status when the core cannot set up its own runtime.
 const STARTUP_EXIT: i32 = 70;
 
+/// Run a harness-only Codex close diagnostic on stdio.
+#[cfg(all(debug_assertions, unix))]
+pub fn observe_codex_close(wrapped: bool) -> ! {
+    process::lead_own_group();
+    #[cfg(target_os = "linux")]
+    if !process::diagnostic_adoption_available() {
+        eprintln!("The Codex close diagnostic requires Linux child subreaping and readable child lists.");
+        std::process::exit(STARTUP_EXIT);
+    }
+    session::one_turn::enable_close_diagnostic(wrapped);
+    serve_stdio()
+}
+
 /// Serve one operation on stdin and stdout, then exit.
 pub fn main_entry() -> ! {
     process::lead_own_group();
+    serve_stdio()
+}
+
+fn serve_stdio() -> ! {
     process::install_panic_cleanup();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

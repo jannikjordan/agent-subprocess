@@ -282,13 +282,31 @@ class GeneratorTest(unittest.TestCase):
     def test_evidence_is_ordered_by_table_order_not_file_order(self):
         row = {"feature": "reports", "provider": "claude", "os": "darwin", "permissions": "prompt_only",
                "retention": "ephemeral", "receipt": "synthetic receipt"}
-        forward = self.generate(edit_routes=lambda rows: rows.append(row))["evidence"]
-        backward = self.generate(edit_routes=lambda rows: (rows.append(row), rows.reverse()))["evidence"]
+        sequence = [row | {"retention": retention} for retention in ("ephemeral", "persistent", "resume")]
+        forward = self.generate(edit_routes=lambda rows: rows.extend(sequence))["evidence"]
+        backward = self.generate(edit_routes=lambda rows: (rows.extend(sequence), rows.reverse()))["evidence"]
         self.assertEqual(forward, backward)
         self.assertEqual([row for row in forward if row[0] == "reports" and row[2] == "darwin"], [
             ("reports", "claude", "darwin", "prompt_only", "ephemeral"),
+            ("reports", "claude", "darwin", "prompt_only", "persistent"),
+            ("reports", "claude", "darwin", "prompt_only", "resume"),
             ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
         ])
+
+    def test_claude_reports_require_the_whole_sequence(self):
+        row = {"feature": "reports", "provider": "claude", "os": "darwin", "permissions": "prompt_only",
+               "retention": "resume", "receipt": "synthetic receipt"}
+        with self.assertRaisesRegex(ValueError, "all three"):
+            self.generate(edit_routes=lambda rows: rows.append(row))
+
+    def test_max_turns_receipt_requires_verified_bounds(self):
+        row = {"feature": "max_turns", "provider": "claude", "os": "darwin", "permissions": "workspace_read",
+               "retention": "ephemeral", "receipt": "synthetic receipt"}
+        for bounds in ({}, {"native_min": 2, "native_max": 1}, {"native_min": True, "native_max": 3}):
+            with self.subTest(bounds=bounds), self.assertRaises(ValueError):
+                self.generate(edit_routes=lambda rows: rows.append(row | bounds))
+        tables = self.generate(edit_routes=lambda rows: rows.append(row | {"native_min": 2, "native_max": 3}))
+        self.assertEqual(tables["native_turn_bounds"], (2, 3))
 
     def test_validation_templates_are_generated_and_consumed(self):
         from agent_subprocess import _wire
@@ -324,6 +342,37 @@ class GeneratorTest(unittest.TestCase):
             self.assertIn(json.dumps(message), rust)
         for route in _protocol_tables.RUN_EVIDENCE:
             self.assertIn("(" + ", ".join(json.dumps(value) for value in route) + ")", rust)
+
+
+class CappedRunPreflightTest(unittest.TestCase):
+    def test_invalid_configured_inputs_take_precedence_over_the_cap(self):
+        for consent, timeout, message in (
+            (False, None, "consent"), (True, 315360001, "timeout"),
+        ):
+            request = RunRequest(provider="claude", cwd=Path.cwd(), prompt=Prompt.text("Synthetic"),
+                                 permissions="user_cli", max_turns=1, workspace_trusted=consent,
+                                 approval_timeout_seconds=timeout)
+            with self.subTest(message=message), self.assertRaises(RunSettingError) as raised:
+                preflight(request)
+            self.assertEqual(raised.exception.code, "invalid_request")
+            self.assertEqual(str(raised.exception), _protocol_tables.CONFIGURED_RUN[message])
+
+    def test_native_bounds_can_be_narrower_than_the_wire(self):
+        for bounds, value, code in (
+            (None, 2, "limit_unsupported"),
+            ((2, 3), 1, "limit_unsupported"), ((2, 3), 2, None),
+            ((2, 3), 3, None), ((2, 3), 4, "limit_unsupported"),
+            ((2, 3), 0, "invalid_request"),
+        ):
+            request = RunRequest(provider="claude", cwd=Path.cwd(), prompt=Prompt.text("Synthetic"),
+                                 permissions="workspace_read", max_turns=value)
+            with self.subTest(bounds=bounds, value=value), patch.object(_protocol_tables, "NATIVE_TURN_BOUNDS", bounds):
+                if code is None:
+                    preflight(request, os="darwin", eligible=lambda *_: True)
+                else:
+                    with self.assertRaises(RunSettingError) as raised:
+                        preflight(request, os="darwin", eligible=lambda *_: True)
+                    self.assertEqual(raised.exception.code, code)
 
 
 if __name__ == "__main__":

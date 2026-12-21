@@ -297,6 +297,7 @@ FIXTURE_ACCOUNTS = {
     "codex": {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": True},
     "claude": {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"},
 }
+FIXTURE_SESSION_ID = "01234567-89ab-cdef-0123-456789abcdef"
 
 
 def report_scenario(provider: str, marker: str) -> dict:
@@ -323,6 +324,8 @@ def report_scenario(provider: str, marker: str) -> dict:
         stream({"type": "message_stop"}),
         {"emit": {"type": "result", "subtype": "success", "is_error": False, "result": text}},
     ]
+    for step in steps:
+        step["emit"]["session_id"] = FIXTURE_SESSION_ID
     return {"expect_argv": {"contains": ["--append-system-prompt", "--no-session-persistence"]}, "steps": steps}
 
 
@@ -648,8 +651,10 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         else:
             account = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}
             run = {"steps": [
-                {"emit": {"type": "system", "subtype": "init", "tools": ["StructuredOutput"], "mcp_servers": []}},
-                {"emit_raw": '{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":' + raw + '}'},
+                {"emit": {"type": "system", "subtype": "init", "session_id": FIXTURE_SESSION_ID,
+                          "tools": ["StructuredOutput"], "mcp_servers": []}},
+                {"emit_raw": '{"type":"result","subtype":"success","is_error":false,"result":"",'
+                             f'"session_id":"{FIXTURE_SESSION_ID}","structured_output":' + raw + '}'},
             ]}
         run["steps"].insert(0, {"read_stdin": {"expect": "Return the synthetic value."}})
         literal = _wire._snapshot_exact_object(schema, _wire.MAX_SCHEMA_BYTES).compact().decode()

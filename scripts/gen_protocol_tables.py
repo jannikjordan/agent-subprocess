@@ -300,12 +300,16 @@ def run_mode() -> dict:
         or not set(usage_features) <= set(load("common")["x-discovery-features"])):
         raise ValueError("Invalid run usage feature registry")
     keys = set()
+    native_turn_bounds = None
+    wire_max_turns = load("run")["properties"]["max_turns"]["maximum"]
     for route in routes:
         if route["feature"] == "approval_policy":
             continue
         key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
+        bounded = route["feature"] == "max_turns"
+        extra = {"native_min", "native_max"} if bounded else set()
         if (
-            set(route) != {"feature", *ROUTE_KEYS, "receipt"}
+            set(route) != {"feature", *ROUTE_KEYS, "receipt", *extra}
             or route["feature"] not in (*features, "max_turns")
             or any(route[name] not in domains[name] for name in ROUTE_KEYS)
             or not route["receipt"].strip()
@@ -314,7 +318,17 @@ def run_mode() -> dict:
                 and key != ("max_turns", "claude", "darwin", "workspace_read", "ephemeral"))
         ):
             raise ValueError(f"run evidence row {key} is unknown, duplicated or has no receipt")
+        if bounded:
+            low, high = route["native_min"], route["native_max"]
+            if type(low) is not int or type(high) is not int or not 1 <= low <= high <= wire_max_turns:
+                raise ValueError("max_turns evidence requires verified native bounds within the wire range")
+            native_turn_bounds = (low, high)
         keys.add(key)
+    for os_name in domains["os"]:
+        actual = {(profile, retention) for feature, provider, os_, profile, retention in keys
+                  if (feature, provider, os_) == ("reports", "claude", os_name)}
+        if actual and actual != {("prompt_only", retention) for retention in domains["retention"]}:
+            raise ValueError("Claude reports require all three prompt_only retention receipts on the same OS")
     configured_keys = set()
     for route in evidence_file.get("configured_routes", []):
         key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
@@ -368,6 +382,7 @@ def run_mode() -> dict:
         "remedy": {**remedy, "settings": tuple(settings)},
         "evidence": evidence,
         "usage_features": usage_features,
+        "native_turn_bounds": native_turn_bounds,
     }
 
 
@@ -430,6 +445,7 @@ def render_python(data: dict) -> str:
     lines.append(f"RUN_FEATURES = {tuple(run['features'])!r}")
     lines.append(f"RUN_USAGE_FEATURES = {run['usage_features']!r}")
     lines.append(f"MAX_TURNS = {load('run')['properties']['max_turns']['maximum']}")
+    lines.append(f"NATIVE_TURN_BOUNDS = {run['native_turn_bounds']!r}")
     lines.append("RUN_RULES = (")
     lines.extend(f"    {rule!r}," for rule in run["rules"])
     lines.append(")")
@@ -663,6 +679,8 @@ def render_rust(data: dict) -> str:
     lines.append("pub(crate) const EVIDENCE: &[Route] = &[")
     lines.extend(f"    ({', '.join(rust_str(item) for item in key)})," for key in run["evidence"])
     lines.append("];")
+    bounds = run["native_turn_bounds"]
+    lines.append(f"pub(crate) const NATIVE_TURN_BOUNDS: Option<(i32, i32)> = {'None' if bounds is None else f'Some({bounds})'};")
     return "\n".join(lines) + "\n"
 
 

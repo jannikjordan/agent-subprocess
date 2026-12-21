@@ -631,8 +631,14 @@ class Launch:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        *,
+        codex_close_diagnostic: str | None = None,
     ) -> Provider:
         """Start the launch's one provider with its environment in its own process group."""
+        if codex_close_diagnostic is not None:
+            if codex_close_diagnostic not in {"native", "wrapped"} or len(argv) != 1:
+                raise HarnessError("The Codex close diagnostic needs one debug core and a native or wrapped CLI.")
+            argv = [*argv, f"--observe-codex-close={codex_close_diagnostic}"]
         check_control_apart({"the provider directory": cwd})
         control = control_dir()
         with self._lock, file_lock(control / SPAWN_LOCK, fcntl.LOCK_EX):
