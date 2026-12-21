@@ -637,7 +637,7 @@ qualification.
 | Claude restricted print, fresh ephemeral, fresh persistent and resume | `result.usage` and `result.num_turns` for the invocation. Cache reads and writes are separate from regular input. | At the attributable result. |
 | Claude configured ephemeral | Same counts for an attested, prompt-attributed top-level result, including a reported failure with counts. | At the attributable result. |
 | Codex restricted exec, fresh ephemeral and fresh persistent | `turn.completed.usage`. Cached input is included in input. Nonzero reasoning remains unverified. | At native turn completion. |
-| Codex restricted exec, resume | The macOS run reported cumulative output in `turn.completed.usage`. Turn-local accounting remains unqualified. | At native turn completion. |
+| Codex restricted exec, resume | The macOS and Linux runs reported cumulative output in `turn.completed.usage`. Turn-local accounting remains unqualified. | At native turn completion. |
 | Codex configured ephemeral | `thread/tokenUsage/updated` cumulative totals, less a same-thread pre-turn baseline. | Live readings before completion. Terminal token counts require a distinct correlated update after completion within the close window. |
 | Codex App Server native resume | Requires a same-thread pre-turn baseline with a matching prior completion followed by a distinct cumulative update. | Provider-only qualification. Public configured runs accept fresh ephemeral requests. |
 
