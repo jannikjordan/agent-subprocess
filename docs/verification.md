@@ -1183,3 +1183,70 @@ The supervisor supplies the per-row broker grants, captures provider
 frame order and named controls, and revokes the grant before raising the
 `grant_revoked` witness used for cancellation. Ordinary test discovery
 skips the live suite when the manifest is absent.
+
+## Subscription usage guard
+
+All rows are pending. Claude witnesses use explicit `model="haiku"`.
+Each platform and provider needs a settled quota-only read and allowed
+and refused guarded runs. Record session and weekly readings separately.
+A quota-only probe and each refusal must send no user input and start no
+inference. An all-zero snapshot leaves the over-threshold witness pending.
+
+| OS | Provider | Quota-only read | Allowed run | Refused run | Session | Weekly |
+| --- | --- | --- | --- | --- | --- | --- |
+| macOS | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
+| macOS | Codex | Pending | Pending | Pending | Pending | Pending |
+| Linux | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
+| Linux | Codex | Pending | Pending | Pending | Pending | Pending |
+| Windows | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
+| Windows | Codex | Pending | Pending | Pending | Pending | Pending |
+
+Record sanitized account binding across the probe and inference CLI,
+effective backend and credential store, a runtime fresh-fetch signal,
+clock skew, the settled exit, and the window resets. Codex requires a
+matching quota `accountId` and an independent pre-prompt binding to exec.
+The guard recognizes `workspaceRoutingReady`, the value in the tagged
+Serde declaration and generated schema. Confirm it for the installed CLI
+during qualification.
+[Account routing](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L672)
+[Quota response](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L392)
+[Quota reader](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/account_processor.rs#L1215)
+[Notification declaration](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L703)
+[Generated notification schema](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/schema/json/v2/AccountUpdatedNotification.json)
+
+## Image input qualification
+
+| OS | Restricted ephemeral Claude Haiku | Held-turn release | Guard with images |
+| --- | --- | --- | --- |
+| macOS | Pending | Pending | Pending |
+| Linux | Pending | Pending | Pending |
+| Windows | Pending | Pending | Closed pending delivery proof |
+
+Use synthetic files to witness one PNG, one JPEG, repeated attachments,
+and a portrait 1080x1920 still. Confirm the effective canonical Haiku ID
+before sending content. Capture a sanitized request-level receipt
+showing the held submission, positive post-conversion acceptance with
+each source SHA-256 digest in attachment order, and one trigger that
+delivers exactly the accepted images with the
+original prompt text. A matched answer must describe a detail available
+only in the still. Also prove zero inference for a held or refused turn,
+and verify process settlement, retention, private residue, disabled
+tools and hooks, and restricted subscription routing. The combined
+witness repeats both qualifications and covers expiry during the hold.
+The synthetic receipt parser is compiled only into unit tests.
+Production requires a live-qualified native acceptance adapter and a
+matching route receipt. The combined witness must also verify that expiry
+prevents delivery while the inference trigger is blocked on stdin.
+Windows needs proof that the quota deadline holds through completion of
+the overlapped pipe write before the combined route can qualify.
+
+The contained JPEG validator uses `zune-jpeg` 0.5.17 with strict mode and
+platform SIMD disabled. It adds `zune-core` 0.5.5. The previous
+`jpeg-decoder` 0.3.2 is in maintenance mode. The crate registry records
+new stable zune JPEG and core releases in December 2026. RustSec showed
+no applicable advisory for the selected versions.
+[zune-jpeg registry](https://index.crates.io/zu/ne/zune-jpeg)
+[zune-core registry](https://index.crates.io/zu/ne/zune-core)
+[jpeg-decoder maintenance notice](https://github.com/image-rs/jpeg-decoder)
+[RustSec](https://github.com/RustSec/advisory-db)
+[Claude message contract](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage)

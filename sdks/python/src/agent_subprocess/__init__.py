@@ -7,6 +7,7 @@ from ._auth import (
 )
 from . import _core
 from ._client import Client, Session
+from ._image_input import ImageInput
 from ._install import InstalledCli, InstallerAvailability, InstallResult
 from ._models import (
     AuthStatus,
@@ -81,6 +82,7 @@ __all__ = [
     "McpServer",
     "ToolInventory",
     "Permission",
+    "ImageInput",
     "Prompt",
     "Provider",
     "ProviderInfo",

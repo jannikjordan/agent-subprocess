@@ -35,6 +35,9 @@ pub mod hooks;
 mod hooks;
 mod host_auth;
 mod host_install;
+mod image_input;
+#[doc(hidden)]
+pub use image_input::{DecoderAllocator, VALIDATOR_FLAG, validator_entry};
 mod operation;
 pub mod platform;
 mod process;
@@ -56,6 +59,7 @@ mod time;
 mod tool_inventory;
 mod trust;
 mod user_cli;
+mod usage_headroom;
 
 use process::{Stop, StopHandle, StopReason, stop_channel};
 use protocol::{Inbound, RunIdentity, Writer};
@@ -160,6 +164,8 @@ async fn dispatch(
     }
     if let Inbound::Run(request) = &first
         && request.permissions == "user_cli"
+        && request.usage_guard.is_none()
+        && request.images.is_empty()
     {
         if let Inbound::Run(request) = first {
             session::one_turn::run(request, writer, frames, close, &stop, start).await;
@@ -181,10 +187,9 @@ async fn dispatch(
     match first {
         Inbound::Run(request) => {
             let deadline = operation::deadline_after(request.deadline_seconds, start);
-            let outcome = operation::run(request, writer, &stop, deadline).await;
-            // The run still owns resources the provider may be reading.
-            let cleanup = process::settle_orphans(deadline).await;
-            outcome.finish(writer, &stop, cleanup.err(), deadline).await;
+            let mut outcome = operation::run(request, writer, &stop, deadline).await;
+            let cleanup = outcome.settle(writer, &stop, deadline).await;
+            outcome.finish(writer, &stop, cleanup, deadline).await;
         }
         Inbound::Auth(id, request) => host_auth::run(id, request, writer, &stop, start).await,
         Inbound::WorkspaceTrust(id, request) => {

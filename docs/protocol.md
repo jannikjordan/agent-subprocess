@@ -1797,3 +1797,33 @@ Claude `app_tools` runs report MCP inventory from `mcp_status` before the
 prompt. Other Claude runs use the inventory in `system/init` for
 reporting only, just after the prompt.
 Both event kinds use the ordinary run event sequence and truncation rules.
+
+## Subscription headroom and image input
+
+`usage_headroom` and `image_input` are independent hello capabilities.
+A run that uses both requires both bits. The SDK writes no request when a
+required bit is missing. Both opt-ins keep `prompt` as a string and use
+the existing run lifecycle.
+
+- `max_used_percent` is an object containing `session`, `weekly`, or
+  both. Values are finite numbers from 0 to 100. `on_unavailable` is
+  `"refuse"` by default and may be `"allow"`. Empty, absent or null
+  thresholds disable the policy. When disabled, the SDK omits both fields.
+  The terminal `usage_readings` array uses rate-limit window objects.
+  It contains unique requested windows in session then weekly order,
+  with durations 300 and 10080 minutes and a verified reset. No readings
+  means the field is omitted. An over-threshold reading requires
+  `usage_headroom` and takes precedence over a missing window.
+- `images` is a nonempty ordered array of closed objects with a
+  `data` string containing canonical padded base64. The SDK omits an
+  empty tuple. Duplicate members and invalid envelopes fail before
+  routing. The frame limit includes the newline, deadline slot and any
+  negotiated extension.
+- `finished.result.image_cleanup_error` is a closed object containing
+  `code: "image_cleanup_failed"` and either `reason: "process_unsettled"`
+  or `reason: "private_residue"`. It is valid only on a failed,
+  timed-out or cancelled image request. The SDK rejects an unsolicited
+  or malformed reading, guard error or cleanup field.
+
+See [the session contract](session-contract.md#subscription-usage-guard)
+and [qualification ledger](verification.md#subscription-usage-guard).
