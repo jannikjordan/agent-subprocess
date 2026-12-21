@@ -372,11 +372,17 @@ pub fn is_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:/+-".contains(byte))
 }
 
+/// Split a Claude selector into its model and extended-context flag.
+pub(crate) fn claude_context_selector(value: &str) -> (&str, bool) {
+    value.strip_suffix("[1m]").map_or((value, false), |base| (base, true))
+}
+
 pub(crate) fn is_model_token(provider: Provider, value: &str) -> bool {
-    if provider == Provider::Claude && let Some(base) = value.strip_suffix("[1m]") {
-        return value.len() <= 200 && is_token(base);
-    }
-    is_token(value)
+    let base = match provider {
+        Provider::Claude => claude_context_selector(value).0,
+        Provider::Codex => value,
+    };
+    value.len() <= 200 && is_token(base)
 }
 
 fn workspace_has_codex_config(cwd: &Path) -> bool {

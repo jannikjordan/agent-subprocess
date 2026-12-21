@@ -1,6 +1,7 @@
 //! Configured Claude model attestation and informational init metadata checks.
 
 use super::*;
+use crate::providers::claude_context_selector;
 use crate::user_cli::screen::Screen;
 
 const UNRESOLVED: &str = "Claude user configuration could not establish the administrator-managed model before launch. Use a worker that can resolve the applicable managed policy; no CLI was launched.";
@@ -13,15 +14,14 @@ pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
     if !valid(requested) || !valid(reported) {
         return false;
     }
+    let (requested, requested_context) = claude_context_selector(requested);
+    let (reported, reported_context) = claude_context_selector(reported);
+    if requested_context != reported_context {
+        return false;
+    }
     if let Some(id) = requested.strip_prefix("claude-") {
         return !id.is_empty() && requested == reported;
     }
-    let requested = match requested.strip_suffix("[1m]") {
-        Some(alias) if reported.ends_with("[1m]") => alias,
-        Some(_) => return false,
-        None if !reported.ends_with("[1m]") => requested,
-        None => return false,
-    };
     let Some((family, rest)) = reported
         .strip_prefix("claude-")
         .and_then(|v| v.split_once('-'))
