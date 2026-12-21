@@ -1,0 +1,27 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An excluded schema route is refused before persistent-session evidence, schema validation or workspace policy.",
+  "operation": "run",
+  "run_evidence": [{"feature": "output_schema", "provider": "codex", "permissions": "prompt_only", "retention": "persistent", "present": true}, {"feature": "output_schema", "provider": "codex", "permissions": "workspace_read", "retention": "persistent", "present": false}],
+  "requires": ["output_schema", "session"],
+  "setup": {
+    "codex_config_in_parent": true,
+    "host_env": {"AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "codex:session"}
+  },
+  "request": {
+    "provider": "codex",
+    "session": "persistent",
+    "permissions": "workspace_read",
+    "prompt": {"text": "Return the synthetic count."},
+    "output_schema_json": "{\"type\":\"string\"}"
+  },
+  "fake": {"codex": {"version": "codex-cli 0.177.4"}},
+  "expect": {
+    "events": {"kinds": ["finished"]},
+    "result": {"status": "failed", "error": {
+      "code": "unsupported_setting",
+      "message_contains": "Codex structured output (output_schema) is unverified for permissions=\"workspace_read\" with fresh persistent on macOS in this build."
+    }, "structured_output_json": null},
+    "observed": {"codex": {"invocations": []}}
+  }
+}

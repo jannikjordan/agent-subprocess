@@ -1,0 +1,16 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Compatible installations advertise schemas and Claude answer deltas, and only Claude advertises verified task reports.",
+  "operation": "list_providers",
+  "run_evidence": [{"feature": "output_schema", "provider": "codex", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "output_schema", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "answer_deltas", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "reports", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}],
+  "requires": ["output_schema", "interactive"],
+  "request": {"include_usage": false, "deadline_seconds": 15},
+  "fake": {
+    "codex": {"version": "codex-cli 0.177.4", "account": {"result": {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": true}}},
+    "claude": {"version": "2.1.347 (Claude Code)", "account": {"result": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}}}
+  },
+  "expect": {"providers": [
+    {"provider": "codex", "executable": "fake", "version": "codex-cli 0.177.4", "compatible": true, "error": null, "features": ["output_schema", "interactive", "interactive_auto_review", "interactive_full_access"]},
+    {"provider": "claude", "executable": "fake", "version": "2.1.347 (Claude Code)", "compatible": true, "error": null, "features": ["output_schema", "reports", "answer_deltas", "interactive", "interactive_auto_review", "interactive_full_access"]}
+  ]}
+}

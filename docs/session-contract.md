@@ -34,8 +34,10 @@ and `Decimal` within the wire limits. Request and result reprs omit both
 payloads. [Schema subset and numeric limits](protocol.md#structured-output)
 
 Pass the schema on every invocation that needs a validated object. Use
-`feature_status` with the selected retention and resume settings. Fresh
-persistent and resume candidates require live qualification.
+`feature_status` with the selected retention and resume settings. Both
+providers support schemas for fresh ephemeral `prompt_only` runs on macOS,
+Linux x64 and Windows 11. macOS also supports fresh persistent and resumed
+`prompt_only` runs with either provider.
 
 The result has `structured_output=None` when the run fails or the caller
 omits the schema. A supported request that lacks a conforming final
@@ -80,8 +82,8 @@ other live events when a queue overflows; the result stays
 authoritative. Excluded selections raise `RunSettingError` at operation
 entry as described above. Only fresh ephemeral `prompt_only` Codex
 runs on macOS, Linux x64 and Windows 11 are verified.
-Claude reports remain gated on a passing fresh ephemeral, fresh persistent
-and resume sequence. [Qualification](https://github.com/jannikjordan/agent-subprocess/issues/142)
+Claude reports are supported on macOS for fresh ephemeral, fresh persistent
+and resumed `prompt_only` runs. Linux and Windows await live qualification.
 [Provider evidence](providers.md#task-reports) and
 [inventory exception](providers.md#list-providers-and-usage).
 [Wire rules](protocol.md#task-reports)

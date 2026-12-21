@@ -71,8 +71,10 @@ provider inventory source is unavailable.
    provide snapshots and refuse this selector. Interactive Codex chat has
    its own delta events; the run selector does not govern chat.
 6. Verified schemas and Codex reports cover fresh ephemeral `prompt_only`.
-   Persistent and resumed schemas and Claude reports passed on macOS.
-   Linux and Windows await live evidence.
+   On macOS, both providers also support schemas on fresh persistent and
+   resumed `prompt_only` runs. Claude reports are supported on all three
+   `prompt_only` routes on macOS. These additional routes await live evidence
+   on Linux and Windows.
    Schema, report and explicit delta selectors cannot be combined.
    Check mode eligibility with [feature_status](#static-run-feature-checks).
 7. On macOS, Claude TUI handoff passed with a pre-trusted workspace.
@@ -463,12 +465,13 @@ Apple Silicon macOS with Claude Code 2.1.347 (`haiku`) and codex-cli
 0.177.4 (`gpt-6-luna`, low effort), and on Linux x64 (Debian 13) with
 Claude Code 2.1.348 (`haiku`) and codex-cli 0.177.4. On December 16,
 2026, the same routes passed on Windows 11 with Claude Code 2.1.348 and
-codex-cli 0.177.4. Other run routes return `unsupported_setting` for
-`output_schema`. Fresh persistent and explicit resume runs use the
+codex-cli 0.177.4. On macOS, fresh persistent and explicit resume runs use the
 same `prompt_only` restrictions and validate the schema supplied for that
 invocation. On December 21, 2026, both persistent routes passed on macOS
 arm64 with Claude Code 2.1.353 (`haiku`) and codex-cli 0.179.0
-(`gpt-6-luna`, low effort). [Qualification](verification.md#persistent-and-resumed-structured-output)
+(`gpt-6-luna`, low effort). Requests for `output_schema` outside these
+verified routes return `unsupported_setting`.
+[Qualification](verification.md#persistent-and-resumed-structured-output)
 
 Claude Code print mode accepts an inline `--json-schema` argument. The
 schema can appear in the process list. Use schemas without secrets. The
@@ -726,10 +729,11 @@ CLI is compatible, sign-in status, and the plan when available.
 
 `features` includes `output_schema` and, for Claude, `answer_deltas` when
 the displayed executable has the required help for the verified fresh
-ephemeral `prompt_only` route. Neither provider lists `reports`: Claude has
-no passing route, and Codex inventory cannot establish that its instruction
-key works without inference. Use `feature_status()` for static Codex report
-eligibility, then let launch perform the deferred checks.
+ephemeral `prompt_only` route. Claude also lists `reports` when the selected
+executable meets the help checks for the verified macOS route. Codex
+inventory omits `reports` because its instruction key requires inference
+to verify. Use `feature_status()` for static Codex report eligibility, then
+let launch perform the deferred checks.
 Interactive discovery can select another compatible installation.
 A direct run checks the installation it selects.
 
