@@ -249,7 +249,7 @@ fn reasons(mode: RunMode<'_>, eligible: Eligible<'_>) -> Vec<(&'static str, Stri
             if !found.is_empty() {
                 break;
             }
-            mode.requested()
+            let missing = mode.requested()
                 // Usage receipts qualify discovery without adding a run option or remedy.
                 .chain(
                     table::RUN_USAGE_FEATURES
@@ -257,8 +257,9 @@ fn reasons(mode: RunMode<'_>, eligible: Eligible<'_>) -> Vec<(&'static str, Stri
                         .copied()
                         .filter(|name| mode.features.contains(name)),
                 )
-                .filter(|feature| !eligible(feature, mode))
-                .collect()
+                .filter(|feature| !eligible(feature, mode));
+            found.extend(missing.map(|feature| (rule.code, render(rule.reason, mode, &[feature]))));
+            break;
         } else if mode.requested().count() >= rule.min_features
             && selects(rule.provider, mode.provider)
             && selects(rule.os, mode.os)
@@ -483,6 +484,21 @@ mod tests {
             let plain = mode(provider, "linux", "workspace_read", "resume", &[]);
             assert!(check(plain, &packaged).is_none());
         }
+    }
+
+    #[test]
+    fn missing_usage_receipts_have_one_reason_per_feature() {
+        let selection = mode(
+            "claude",
+            "darwin",
+            "prompt_only",
+            "ephemeral",
+            &["run_usage", "live_usage"],
+        );
+        let (code, message) = check(selection, &|_, _| false).unwrap();
+        assert_eq!(code, "unsupported_setting");
+        assert!(message.contains("Claude run_usage is unverified"));
+        assert!(message.contains("Claude live_usage is unverified"));
     }
 
     #[test]
