@@ -585,16 +585,44 @@ null stdin and used the provider's default release channel.
 | Codex | Exit zero, native launcher target under the expected standalone releases directory, CLI 0.179.0 | Exit zero, identical binary content | SIGTERM during an active bootstrap, zero group members after 15 ms, installed binary unchanged |
 
 Both SDK calls returned `installer_unavailable` with
-`unqualified_platform`. The core only implements the Linux x86-64 recipes,
-so SDK install, no-change and cancellation remain unqualified on macOS.
+`unqualified_platform`. At the time, the core implemented only the Linux
+x86-64 recipes. SDK installation remained unqualified on macOS.
 The test account stayed signed out and its installer-created files were
 removed.
 
 On December 21, 2026, a repeat as the same account with a system-only PATH
 confirmed that `list_providers` reports `unqualified_platform` for both
-providers and `install_cli` returns `installer_unavailable`. The core
-compiles the install recipes for Linux only. macOS SDK installation is
-unavailable in this release. Nothing was installed.
+providers and `install_cli` returns `installer_unavailable`.
+
+### Pending macOS arm64 SDK installer rows
+
+Run each row as a disposable non-admin account on a macOS arm64 host.
+Use a dedicated debug build of the candidate revision with
+`AGENT_SUBPROCESS_BUILD_TEST_MACOS_INSTALL=1 cargo build --manifest-path core/Cargo.toml -p agent-subprocess-core`.
+Regular builds require a passing provider row in
+`protocol/run-evidence.json` before exposing the route.
+
+```sh
+PYTHONPATH=sdks/python/src:scripts python3 tests/live_install_macos.py fresh \
+  --provider claude --core core/target/debug/agent-subprocess-core \
+  --disposable-account "$(id -un)"
+```
+
+Run `fresh` for each provider on a clean account. Use `repeat` for the
+same release and confirm `installer_no_change`. Run `update` with an earlier
+standalone install in the disposable account after a newer release becomes
+available on the default channel. It must change the installed binary,
+select it through ordinary discovery and detect the signed-out state.
+Record the candidate revision and version pairs as evidence. Dispose of the
+test account after recording the results.
+
+| Provider | Fresh install | No change | Update | Sign-in detection |
+| --- | --- | --- | --- | --- |
+| Claude Code | Pending | Pending | Pending | Pending signed-out inventory |
+| Codex | Pending | Pending | Pending | Pending signed-out inventory |
+
+The fake installer tests cover download failures, invalid payloads, refused
+destinations, deadlines, cancellation and cleanup.
 
 ## Host authentication qualification
 

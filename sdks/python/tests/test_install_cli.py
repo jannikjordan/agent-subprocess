@@ -96,7 +96,20 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
     @skipIf(sys.platform.startswith("linux"), "the Linux installer can execute")
     async def test_unqualified_platform_exposes_manual_setup(self):
         real_core()
-        reply = await Client().install_cli("codex")
+        async with self.case_directory() as root:
+            with patch.dict(os.environ, {
+                "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(root),
+                "AGENT_SUBPROCESS_CORE_TEST_SYSTEM_BIN_DIRS": str(root),
+                "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS": str(root),
+                "HOME": str(root),
+                "USERPROFILE": str(root),
+                "PATH": str(root),
+            }):
+                client = Client()
+                codex = next(item for item in await client.list_providers(operation="auth")
+                             if item.provider == "codex")
+                self.assertEqual(codex.installer.reason, "unqualified_platform")
+                reply = await client.install_cli("codex")
         self.assertEqual(reply.error.reason, "unqualified_platform")
         self.assertEqual(reply.remedy, "manual_install")
         self.assertEqual(reply.setup_url, "https://developers.openai.com/codex/cli/")

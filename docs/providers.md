@@ -668,8 +668,12 @@ policies blocked unattended execution. The PowerShell bootstrap steps also
 failed to use the configured proxy. Both official bootstraps passed fresh
 install, no-change and process-group cancellation checks on macOS arm64.
 SDK installation on macOS is unavailable in this release. The SDK reports
-`manual_install` on macOS and Windows. Its install recipes are available on
-Linux x86-64. [Installer verification](verification.md#official-installer-qualification)
+`manual_install` on macOS and Windows. The macOS arm64 backend uses the same
+bootstrap URLs, redirect allowlists and per-user destinations as Linux. It
+bounds bootstrap writes through the system Bash and uses the system
+`shasum` for binary content checks. It refuses to run when discovery finds
+a Homebrew or npm install. The SDK route requires a passing macOS receipt
+for each provider. [Installer verification](verification.md#official-installer-qualification)
 [Claude Code setup](https://code.claude.com/docs/en/setup) ·
 [Codex CLI setup](https://developers.openai.com/codex/cli/)
 

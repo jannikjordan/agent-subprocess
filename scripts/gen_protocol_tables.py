@@ -486,6 +486,19 @@ def app_tools_routes() -> tuple:
     return tuple((os, arch, version) for (os, arch), version in sorted(result.items()))
 
 
+def macos_installer_routes() -> tuple:
+    """Providers with passing macOS arm64 SDK installer receipts."""
+    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["macos_installer_routes"]
+    providers = set()
+    for row in rows:
+        provider = row["provider"]
+        if (set(row) != {"provider", "receipt"} or provider not in ("codex", "claude")
+                or provider in providers or not row["receipt"].strip()):
+            raise ValueError(f"invalid macOS installer qualification: {provider}")
+        providers.add(provider)
+    return tuple(sorted(providers))
+
+
 def native_tool_candidates() -> tuple:
     """Provisional routes approved for runtime checks, with their live status."""
     keys = ("tool", "provider", "os", "operation", "permissions", "retention")
@@ -609,6 +622,8 @@ def render_rust(data: dict) -> str:
     app_routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
                            for os, arch, version in app_tools_routes())
     lines.append(f"pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[{app_routes}];")
+    lines.append('#[cfg(target_os = "macos")]')
+    lines.append(f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};")
     lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")
     for *key, minimum, model in admission_routes():
         version = "None" if minimum is None else f"Some({list(minimum)})"

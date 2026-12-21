@@ -23,10 +23,10 @@ pub struct Request {
 struct Recipe {
     source: &'static str,
     setup: &'static str,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     hosts: [&'static str; 2],
-    #[cfg(target_os = "linux")]
-    interpreter: &'static str,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    shell: &'static str,
 }
 
 fn recipe(provider: Provider) -> Recipe {
@@ -34,18 +34,18 @@ fn recipe(provider: Provider) -> Recipe {
         Provider::Claude => Recipe {
             source: "https://claude.ai/install.sh",
             setup: "https://code.claude.com/docs/en/setup",
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
             hosts: ["claude.ai", "downloads.claude.ai"],
-            #[cfg(target_os = "linux")]
-            interpreter: "/usr/bin/bash",
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            shell: "bash",
         },
         Provider::Codex => Recipe {
             source: "https://chatgpt.com/codex/install.sh",
             setup: "https://developers.openai.com/codex/cli/",
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
             hosts: ["chatgpt.com", "releases.openai.com"],
-            #[cfg(target_os = "linux")]
-            interpreter: "/usr/bin/sh",
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            shell: "sh",
         },
     }
 }
@@ -56,7 +56,13 @@ fn unavailable(provider: Provider, custom: bool) -> Option<&'static str> {
     }
     #[cfg(target_os = "linux")]
     if cfg!(target_arch = "x86_64") {
-        return linux::unavailable(&recipe(provider));
+        return unix::unavailable(&recipe(provider));
+    }
+    #[cfg(target_os = "macos")]
+    if cfg!(target_arch = "aarch64")
+        && (crate::evidence::macos_installer(provider) || unix::macos_test_route())
+    {
+        return unix::unavailable(&recipe(provider));
     }
     let _ = provider;
     Some("unqualified_platform")
@@ -79,18 +85,18 @@ pub(crate) async fn inventory(
         unavailable(Provider::Codex, overrides[0]),
         unavailable(Provider::Claude, overrides[1]),
     ];
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let common = if reasons.iter().all(Option::is_some) {
         None
     } else if stop.is_set() || Instant::now() >= deadline {
         Some("prerequisite_check_failed")
     } else {
-        linux::prerequisites(stop, deadline)
+        unix::prerequisites(stop, deadline)
             .await
             .err()
             .map(|error| prerequisite_reason(&error))
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let common = {
         let _ = (stop, deadline);
         None
@@ -101,7 +107,7 @@ pub(crate) async fn inventory(
     ]
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn prerequisite_reason(error: &Failure) -> &'static str {
     error.reason().unwrap_or("prerequisite_check_failed")
 }
@@ -140,9 +146,9 @@ pub(crate) async fn run(
             )
             .with_reason(reason));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let home = match linux::prerequisites(stop, deadline).await {
+            let home = match unix::prerequisites(stop, deadline).await {
                 Ok(home) => home,
                 Err(error) if matches!(error.code, "cancelled" | "timeout") => return Err(error),
                 Err(error) => {
@@ -152,9 +158,9 @@ pub(crate) async fn run(
                     return Err(error);
                 }
             };
-            linux::install(id.provider, &home, &mut result, stop, deadline).await
+            unix::install(id.provider, &home, &mut result, stop, deadline).await
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Err(Failure::new(
             "core_error",
             "No installer recipe was available.",
@@ -185,7 +191,7 @@ pub(crate) async fn run(
     result
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod transport {
     use super::*;
 
@@ -250,7 +256,7 @@ mod transport {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux;
 #[cfg(test)]
 mod tests;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;

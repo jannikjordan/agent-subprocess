@@ -1748,7 +1748,7 @@ async fn account_info(
     Ok(())
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) async fn provider_info_for(
     provider: Provider,
     executable: Option<&[String]>,
