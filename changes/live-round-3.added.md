@@ -1,0 +1,1 @@
+Support structured output on persistent and resumed Codex `prompt_only` runs on Linux. Verify the model catalog inventory and Codex family selectors in configured runs on macOS, Linux and Windows. [Model catalog evidence](docs/verification.md#model-catalog-qualification)

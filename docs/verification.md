@@ -35,23 +35,34 @@ smoke tests. The checks below describe the evidence a release needs.
 ## Model catalog qualification
 
 Fake CLIs cover catalog parsing and configured Codex selection, including
-refusal before a turn for a missing family. Live qualification passed on
-Windows and remains pending on macOS and Linux. The configured Codex row requires
+refusal before a turn for a missing family. The configured Codex row requires
 `resolved_model` and `actual_model` to match the newest visible `luna` ID
 returned by the catalog under the run's configuration. Use Haiku for Claude
 inventory and run checks. Restricted Codex rows also require equivalent
-catalog isolation and effective model attestation.
+catalog isolation and effective model attestation, so restricted family
+selection stays refused.
 
-Windows evidence (2026-12-21, base `131a63b`, debug core, lab Windows host,
-Codex 0.178.0 and Claude Code 2.1.353, versions observed, not pinned):
-`list_providers(operation="run", include_models=True)` returned nine Codex
-entries and five Claude entries with no catalog error, each with picker `id`
-and launch `model`. A configured Codex run in a synthetic scratch workspace
-with `model="luna"` and low effort succeeded. The catalog held `gpt-6-luna` and
-`gpt-5.6-luna`; `resolved_model` and `actual_model` were both `gpt-6-luna`.
-Workspace trust was granted and revoked through the SDK. The Codex
-`config.toml` hash was identical before and after. The Claude catalog needed
-no Claude run. Restricted Codex family selection stays refused.
+On December 21, 2026, both rows passed through the Python SDK and a debug
+core on macOS arm64, a lab Linux host (x86-64) and a lab Windows host (x64).
+No receipt route covers the catalog, so this section is the evidence. The
+versions identify the runs.
+
+| Host | Codex CLI | Claude Code | Codex entries | Claude entries |
+| --- | --- | --- | --- | --- |
+| macOS | 0.179.0 | 2.1.353 | 9 | 5 |
+| Linux | 0.179.0 | 2.1.353 | 9 | 5 |
+| Windows | 0.178.0 | 2.1.353 | 9 | 5 |
+
+- Inventory: `list_providers(operation="run", include_models=True)` reported
+  no catalog error. Each entry had a picker `id` and a launch `model`. On
+  macOS, the Claude entries `default` and `opus` shared one ID, no ID had a
+  context suffix such as `[1m]` and `context_window` was absent.
+- Family selector: a configured `user_cli` run in a synthetic trusted
+  workspace with `model="luna"` and low effort succeeded. Each catalog held
+  `gpt-6-luna` and `gpt-5.6-luna`, and `resolved_model` and `actual_model`
+  were both `gpt-6-luna`.
+- Configuration: on Linux and Windows, trust was granted and revoked through
+  the SDK, and the Codex `config.toml` hash matched before and after.
 
 ## Library checks
 
@@ -1402,9 +1413,32 @@ cumulative usage, as in the usage rows. An unknown resume ID with the schema
 option returned `session_not_found` on both providers. An invalid Claude
 object (wrong type for the schema) returned `output_invalid`. No schema
 residue remained in the temporary folder after the runs. The Claude routes
-qualified. Both Codex routes remain unqualified. A rerun is planned to
-capture the ordered native records and explicitly observe whether prior-turn
-assistant items replay.
+qualified here. The Codex routes needed the ordered native records and an
+explicit replay observation, which the next section records.
+
+### Lab Linux host x86-64, Codex persistent and resume, 2026-12-21
+
+Codex 0.179.0 (`gpt-6-luna`, low effort), release path through the Python SDK
+with a pass-through wrapper that recorded each `codex exec` invocation's flags,
+native stdout and exit status. Transcripts stay outside Git. The help of
+`exec` and `exec resume` listed `--output-schema`. Fresh persistent `prompt_only`
+with schema `alpha`, then resume of the returned ID with schema `beta` and a
+different marker. Both argv lists carried `--json` and `--output-schema
+<private file>`, and the resume argv had `resume <id>` after the schema flag.
+Each schema file had mode 600 and was gone after the run, and both processes
+exited 0.
+
+Native records, in order, for both runs: `thread.started`, `turn.started`, one
+`item.completed` of type `agent_message`, `turn.completed`. Neither run
+carried a turn ID. The fresh `thread_id` was a canonical lowercase UUID and the
+resume run's `thread.started` carried the same ID. Replay observation: the
+resumed stream held exactly one assistant item, the current turn's `beta`
+object, so no prior-turn assistant item replayed and nothing needed
+distinguishing. The SDK returned the validated `alpha` then `beta` objects
+with one session ID, one usage event and `finished` each. A plain persistent
+run followed by a resume without a schema showed the same record order and
+recalled the earlier marker. The two receipts are in the registry. The
+Claude rows and the unknown-ID and failure cases were not repeated here.
 
 ## Claude task-report qualification
 

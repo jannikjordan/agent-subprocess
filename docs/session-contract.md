@@ -37,8 +37,7 @@ Pass the schema on every invocation that needs a validated object. Use
 `feature_status` with the selected retention and resume settings. Both
 providers support schemas for fresh ephemeral `prompt_only` runs on macOS,
 Linux x64 and Windows 11. Fresh persistent and resumed `prompt_only` runs
-support schemas with either provider on macOS and Windows 11, and with Claude
-on Linux x64.
+support schemas with either provider on the same platforms.
 
 The result has `structured_output=None` when the run fails or the caller
 omits the schema. A supported request that lacks a conforming final
