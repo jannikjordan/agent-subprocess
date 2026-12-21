@@ -379,6 +379,70 @@ fn find_on_host(provider: Provider, platform: Platform) -> Vec<PathBuf> {
     candidates(provider, &platform::environment(), &Host::current(platform))
 }
 
+/// Detect known package manager installations without executing their launchers.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_package_installation(
+    provider: Provider,
+    env: &Environment,
+    host: &Host,
+) -> bool {
+    let brew = env
+        .get(OsStr::new("HOMEBREW_PREFIX"))
+        .and_then(|path| absolute_path(Some(path)))
+        .map(|path| path.join("bin"));
+    let package_path = |path: &Path| {
+        path.components().any(|component| {
+            matches!(
+                component.as_os_str().to_str(),
+                Some("Caskroom" | "Cellar" | "node_modules")
+            )
+        })
+    };
+    candidate_paths(provider, env, host)
+        .into_iter()
+        .any(|path| {
+            platform::resolve(&path).is_ok_and(|binary| {
+                binary.is_file()
+                    && (path.starts_with("/opt/homebrew/bin")
+                        || brew.as_ref().is_some_and(|bin| path.starts_with(bin))
+                        || package_path(&path)
+                        || package_path(&binary))
+            })
+        })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_package_installations_are_detected_without_running_them() {
+    let home = platform::TemporaryDirectory::new().unwrap();
+    let bin = home.path().join("bin");
+    let cask = home.path().join("Caskroom/codex/current/codex");
+    let npm = home
+        .path()
+        .join(".local/lib/node_modules/@openai/codex/vendor/aarch64-apple-darwin/bin/codex");
+    let env = Environment::from([
+        ("HOME".into(), home.path().as_os_str().into()),
+        ("PATH".into(), bin.as_os_str().into()),
+    ]);
+    let host = Host {
+        platform: Platform::Darwin,
+        machine: "arm64".into(),
+        system_bin_dirs: vec![],
+        mac_applications: home.path().join("Applications"),
+    };
+    let provider = Provider::Codex;
+    assert!(!macos_package_installation(provider, &env, &host));
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir_all(cask.parent().unwrap()).unwrap();
+    std::fs::write(&cask, b"cask").unwrap();
+    std::os::unix::fs::symlink(&cask, bin.join("codex")).unwrap();
+    assert!(macos_package_installation(provider, &env, &host));
+    std::fs::remove_file(bin.join("codex")).unwrap();
+    std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
+    std::fs::write(npm, b"npm").unwrap();
+    assert!(macos_package_installation(provider, &env, &host));
+}
+
 /// Host discovery split by the [`hooks::CONFINE`] guard into the candidates
 /// kept and those dropped for lying outside the confinement root.
 #[cfg(debug_assertions)]

@@ -556,7 +556,7 @@ impl TemporaryDirectory {
     }
 
     /// Create a private directory under a parent the caller has verified.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn under_trusted_parent(parent: &Path) -> io::Result<Self> {
         Self::create_in(parent, true, resolve)
     }

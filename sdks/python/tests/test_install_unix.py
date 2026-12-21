@@ -52,8 +52,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 @needs_debug_core
-@skipUnless(sys.platform == "linux" and os.uname().machine == "x86_64", "qualified Linux recipe required")
-class LinuxInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
+@skipUnless(
+    sys.platform in {"linux", "darwin"}
+    and (sys.platform, os.uname().machine) in {("linux", "x86_64"), ("darwin", "arm64")},
+    "Linux x86-64 or macOS arm64 installer required",
+)
+class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         real_core()
@@ -95,12 +99,14 @@ class LinuxInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, {
             "AGENT_SUBPROCESS_CORE_TEST_INSTALL_PORT": str(self.port),
             "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(self.root),
+            "AGENT_SUBPROCESS_CORE_TEST_SYSTEM_BIN_DIRS": str(self.path),
+            "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS": str(self.root / "Applications"),
             "HOME": str(self.home),
             "PATH": str(self.path),
             "CODEX_HOME": str(self.home / ".codex"),
             "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
         }))
-        for name in _PROXY_NAMES:
+        for name in (*_PROXY_NAMES, "HOMEBREW_PREFIX", "NPM_CONFIG_PREFIX"):
             os.environ.pop(name, None)
         self.client = Client()
 
@@ -117,9 +123,10 @@ class LinuxInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                   if provider == "codex" else self.home / ".local/share/claude/versions/fixture")
         launcher = self.home / ".local/bin" / provider
         install_sidecar(self.cli, source, self.scenario(provider, version, **fields), "probe.jsonl")
-        # Give two fixture versions different native bytes while preserving ELF execution.
-        with source.open("ab") as stream:
-            stream.write(version.encode())
+        if sys.platform == "linux":
+            # Give fixture versions different bytes while preserving ELF execution.
+            with source.open("ab") as stream:
+                stream.write(version.encode())
         native_path, launcher_path, source_path = map(shlex.quote, map(str, (native, launcher, source)))
         self.reply = (200, (
             "set -eu\n"
@@ -176,20 +183,26 @@ class LinuxInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.assertEqual((await self.install()).error.code, "installer_no_change")
 
     async def test_cancel_releases_claim_for_re_detection_and_retry(self):
-        self.reply = (200, b"touch started\nsleep 30\n", {})
+        self.reply = (200, b"sleep 30 &\nprintf '%s\n' \"$!\" > child\nwait\n", {})
         task = asyncio.create_task(self.install())
+        child = None
         try:
             async def started():
-                while not list(self.home.glob("provider-cli-check-*/started")):
+                while True:
+                    for marker in self.home.glob("provider-cli-check-*/child"):
+                        if raw_pid := marker.read_text():
+                            return int(raw_pid)
                     await asyncio.sleep(0.02)
 
-            await asyncio.wait_for(started(), 6)
+            child = await asyncio.wait_for(started(), 6)
             self.assertEqual((await self.install()).error.code, "installer_busy")
         finally:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self.assertFalse(list(self.home.glob("provider-cli-check-*")))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
         codex, _ = await self.client.list_providers(operation="auth")
         self.assertEqual(codex.error.code, "cli_missing")
         self.assertTrue(codex.installer.available)
@@ -250,6 +263,7 @@ class LinuxInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                 self.assertFalse(marker.exists())
                 self.assertFalse(list(self.home.glob("provider-cli-check-*")))
 
+    @skipUnless(sys.platform == "linux", "reads curl argv through Linux procfs")
     async def test_proxy_casing_and_diagnostic_redaction(self):
         requests = []
         secret = "installer-fixture-password"
@@ -326,3 +340,60 @@ class LinuxInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.assertEqual(codex.executable, executable)
         self.assertEqual(codex.auth_status, "signed_out")
         self.assertEqual(codex.installer.reason, "prerequisite_check_failed")
+
+    @skipUnless(sys.platform == "darwin", "macOS destination preflight")
+    async def test_macos_refuses_homebrew_and_npm_before_downloading(self):
+        executable = self.root / "Caskroom" / "codex" / "1" / "codex"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"existing Homebrew CLI")
+        launcher = self.path / "codex"
+        launcher.symlink_to(executable)
+        result = await self.install()
+        self.assertEqual(result.error.code, "installer_verification_failed")
+        self.assertIn("Homebrew or npm", result.error.message)
+        self.assertEqual(executable.read_bytes(), b"existing Homebrew CLI")
+        self.assertEqual(launcher.resolve(), executable)
+        launcher.unlink()
+
+        executable = (self.home / ".local/lib/node_modules/@openai/codex/vendor"
+                      / "aarch64-apple-darwin/bin/codex")
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"existing npm CLI")
+        result = await self.install()
+        self.assertEqual(result.error.code, "installer_verification_failed")
+        self.assertIn("Homebrew or npm", result.error.message)
+        self.assertEqual(executable.read_bytes(), b"existing npm CLI")
+        self.assertEqual(self.requests, [])
+        self.assertFalse((self.home / ".local/bin/codex").exists())
+
+    @skipUnless(sys.platform == "darwin", "macOS destination preflight")
+    async def test_macos_refuses_unwritable_destination_before_downloading(self):
+        destination = self.home / ".local/bin"
+        destination.mkdir(parents=True)
+        destination.chmod(0o500)
+        try:
+            result = await self.install()
+        finally:
+            destination.chmod(0o700)
+        self.assertEqual(result.error.code, "installer_verification_failed")
+        self.assertEqual(self.requests, [])
+
+    async def test_invalid_installed_payload_is_refused_and_scratch_removed(self):
+        self.reply = (200, b"""
+mkdir -p "$HOME/.local/bin" "$HOME/.codex/packages/standalone/releases"
+target="$HOME/.codex/packages/standalone/releases/invalid"
+printf 'not a native executable\n' > "$target"
+chmod 700 "$target"
+ln -s "$target" "$HOME/.local/bin/codex"
+""", {})
+        self.assertEqual((await self.install()).error.code, "installer_verification_failed")
+        self.assertFalse(list(self.home.glob("provider-cli-check-*")))
+
+    async def test_timeout_removes_children_and_scratch(self):
+        marker = self.home / "child"
+        self.reply = (200, b"sleep 30 &\nprintf '%s\n' \"$!\" > \"$HOME/child\"\nwait\n", {})
+        result = await self.client.install_cli("codex", deadline_seconds=4)
+        self.assertEqual(result.error.code, "timeout")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(marker.read_text()), 0)
+        self.assertFalse(list(self.home.glob("provider-cli-check-*")))

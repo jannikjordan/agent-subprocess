@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use tokio::time::{Duration, Instant};
 
 const CURL: &str = "/usr/bin/curl";
+#[cfg(target_os = "linux")]
 const SHA256SUM: &str = "/usr/bin/sha256sum";
+#[cfg(target_os = "macos")]
+const SHA256SUM: &str = "/usr/bin/shasum";
 const SYSTEM_PATH: &str = "/usr/bin:/bin";
 const PROXY_NAMES: &[&str] = &[
     "http_proxy",
@@ -33,7 +36,8 @@ pub(super) fn unavailable(recipe: &Recipe) -> Option<&'static str> {
             || libc::geteuid() != libc::getuid()
             || libc::getegid() != libc::getgid()
     };
-    if elevated
+    #[cfg(target_os = "linux")]
+    let elevated = elevated
         || !fs::read_to_string("/proc/self/status").is_ok_and(|status| {
             ["CapPrm:", "CapEff:", "CapAmb:"].iter().all(|field| {
                 status
@@ -41,11 +45,14 @@ pub(super) fn unavailable(recipe: &Recipe) -> Option<&'static str> {
                     .find_map(|line| line.strip_prefix(field))
                     .is_some_and(|value| u64::from_str_radix(value.trim(), 16) == Ok(0))
             })
-        })
-    {
+        });
+    if elevated {
         return Some("elevated_context");
     }
-    if [recipe.interpreter, CURL, SHA256SUM].iter().any(|path| {
+    let tools = [interpreter(recipe.shell), CURL.into(), SHA256SUM.into()];
+    #[cfg(target_os = "macos")]
+    let tools = tools.into_iter().chain([interpreter("bash")]);
+    if tools.into_iter().any(|path| {
         !fs::metadata(path).is_ok_and(|meta| {
             meta.is_file()
                 && meta.uid() == 0
@@ -56,6 +63,14 @@ pub(super) fn unavailable(recipe: &Recipe) -> Option<&'static str> {
         return Some("missing_prerequisite");
     }
     None
+}
+
+fn interpreter(shell: &str) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    let directory = "/usr/bin";
+    #[cfg(target_os = "macos")]
+    let directory = "/bin";
+    Path::new(directory).join(shell)
 }
 
 fn environment(home: &Path) -> Vec<(OsString, OsString)> {
@@ -183,6 +198,8 @@ impl Context<'_> {
                 url.into(),
             ]),
         );
+        #[cfg(target_os = "macos")]
+        let argv = macos_file_limit(argv);
         let line = self.capture(&argv, transport::failed()).await?;
         let length = script.check()?;
         Ok((transport::response(&line)?.to_owned(), length))
@@ -191,7 +208,10 @@ impl Context<'_> {
     async fn execute(&self, recipe: &Recipe, script: &Path) -> Result<(), Failure> {
         process::run_auth_command(
             Spec {
-                argv: vec![recipe.interpreter.into(), script.as_os_str().into()],
+                argv: vec![
+                    interpreter(recipe.shell).into_os_string(),
+                    script.as_os_str().into(),
+                ],
                 cwd: self.cwd.into(),
                 env: self.env.clone(),
                 label: hook_label!("installer-script"),
@@ -205,12 +225,29 @@ impl Context<'_> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_file_limit(argv: Vec<OsString>) -> Vec<OsString> {
+    // macOS Bash counts KiB. Older curl checks --max-filesize only when
+    // it knows the length up front.
+    process::command(
+        &[
+            interpreter("bash").into_os_string(),
+            "-c".into(),
+            "ulimit -f \"$1\" && shift && exec \"$@\"".into(),
+            "installer-download".into(),
+            (transport::MAX_BYTES / 1024).to_string().into(),
+        ],
+        argv,
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Artifact {
     binary: PathBuf,
     digest: String,
 }
 
+#[derive(Clone)]
 struct Destination {
     launcher: PathBuf,
     root: PathBuf,
@@ -247,6 +284,63 @@ impl Destination {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    async fn check_macos_preflight(
+        &self,
+        provider: Provider,
+        home: &Path,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let destination = self.clone();
+        let home = home.to_path_buf();
+        process::before_stop(
+            process::bounded_fs(
+                "installer-destination",
+                deadline,
+                "The installer destination check did not finish.",
+                move || {
+                    use crate::discovery::{Host, macos_package_installation};
+                    use platform::Platform;
+
+                    destination.check_roots(&home)?;
+                    let mut env = platform::environment();
+                    env.insert("HOME".into(), home.into_os_string());
+                    if macos_package_installation(provider, &env, &Host::current(Platform::Darwin)) {
+                        return Err(Failure::new(
+                            "installer_verification_failed",
+                            "An existing Homebrew or npm installation was found. Update it with its package manager.",
+                        ));
+                    }
+                    destination.check_writable()
+                },
+            ),
+            stop,
+            deadline,
+        )
+        .await?
+        .map_err(|error| error.into_failure())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_writable(&self) -> Result<(), Failure> {
+        use std::os::unix::ffi::OsStrExt;
+
+        for directory in [self.root.as_path(), self.launcher.parent().unwrap()] {
+            let nearest = directory
+                .ancestors()
+                .find(|path| path.is_dir())
+                .ok_or_else(destination_failure)?;
+            let name = std::ffi::CString::new(nearest.as_os_str().as_bytes())
+                .map_err(|_| destination_failure())?;
+            // SAFETY: name points to a NUL-terminated path.
+            if unsafe { libc::access(name.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+                return Err(destination_failure());
+            }
+        }
+        Ok(())
+    }
+
     async fn fingerprint(&self, ctx: &Context<'_>) -> Result<Option<Artifact>, Failure> {
         match fs::symlink_metadata(&self.launcher) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -265,11 +359,20 @@ impl Destination {
         File::open(&binary)
             .and_then(|mut file| file.read_exact(&mut magic))
             .map_err(|_| destination_failure())?;
-        if &magic != b"\x7fELF" {
+        if !native_magic(magic) {
             return Err(destination_failure());
         }
 
+        #[cfg(target_os = "linux")]
         let argv = [SHA256SUM.into(), "--".into(), binary.as_os_str().into()];
+        #[cfg(target_os = "macos")]
+        let argv = [
+            SHA256SUM.into(),
+            "-a".into(),
+            "256".into(),
+            "--".into(),
+            binary.as_os_str().into(),
+        ];
         let line = ctx.capture(&argv, destination_failure()).await?;
         let digest = line
             .get(..64)
@@ -285,6 +388,21 @@ impl Destination {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn native_magic(magic: [u8; 4]) -> bool {
+    &magic == b"\x7fELF"
+}
+
+#[cfg(target_os = "macos")]
+fn native_magic(magic: [u8; 4]) -> bool {
+    // A 64-bit Mach-O or universal container must still pass the provider probe.
+    matches!(
+        u32::from_be_bytes(magic),
+        0xcffa_edfe | 0xcafe_babe | 0xcafe_babf
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn curl_can_bound_streams(version: &str) -> bool {
     // Older curl only enforces --max-filesize when the size is known up front.
     let Some(token) = version
@@ -346,6 +464,19 @@ fn fixture() -> Option<(PathBuf, u16)> {
     }
     #[cfg(not(debug_assertions))]
     None
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn macos_test_route() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        // Only a dedicated debug build may exercise the real route for qualification.
+        fixture().is_some()
+            || (option_env!("AGENT_SUBPROCESS_BUILD_TEST_MACOS_INSTALL") == Some("1")
+                && crate::hooks::enabled("AGENT_SUBPROCESS_CORE_TEST_INSTALL_MACOS_LIVE"))
+    }
+    #[cfg(not(debug_assertions))]
+    false
 }
 
 fn fixture_curl_args() -> Vec<OsString> {
@@ -415,18 +546,21 @@ pub(super) async fn prerequisites(stop: &Stop, deadline: Instant) -> Result<Path
     )
     .await?
     .map_err(|error| error.into_failure())?;
-    let ctx = Context {
-        cwd: Path::new("/"),
-        env: environment(&home),
-        stop,
-        deadline,
-    };
-    let refusal = || prerequisite("missing_prerequisite", "The host needs curl 8.4 or newer.");
-    let version = ctx
-        .capture(&[CURL.into(), "-q".into(), "--version".into()], refusal())
-        .await?;
-    if !curl_can_bound_streams(&version) {
-        return Err(refusal());
+    #[cfg(target_os = "linux")]
+    {
+        let ctx = Context {
+            cwd: Path::new("/"),
+            env: environment(&home),
+            stop,
+            deadline,
+        };
+        let refusal = || prerequisite("missing_prerequisite", "The host needs curl 8.4 or newer.");
+        let version = ctx
+            .capture(&[CURL.into(), "-q".into(), "--version".into()], refusal())
+            .await?;
+        if !curl_can_bound_streams(&version) {
+            return Err(refusal());
+        }
     }
     Ok(home)
 }
@@ -446,8 +580,18 @@ pub(super) async fn install(
         TryLockError::WouldBlock => failure("installer_busy"),
         TryLockError::Error(_) => destination_failure(),
     })?;
-    let scratch =
-        TemporaryDirectory::under_trusted_parent(home).map_err(|_| transport::failed())?;
+    let destination = Destination::new(home, provider);
+    #[cfg(target_os = "macos")]
+    destination
+        .check_macos_preflight(provider, home, stop, deadline)
+        .await?;
+    let scratch = TemporaryDirectory::under_trusted_parent(home).map_err(|_| {
+        if cfg!(target_os = "macos") {
+            destination_failure()
+        } else {
+            transport::failed()
+        }
+    })?;
     let script = Script::new(scratch.path().join("install.sh"))?;
     let ctx = Context {
         cwd: scratch.path(),
@@ -455,7 +599,7 @@ pub(super) async fn install(
         stop,
         deadline,
     };
-    let destination = Destination::new(home, provider);
+    #[cfg(target_os = "linux")]
     destination.check_roots(home)?;
     let before = destination.fingerprint(&ctx).await?;
 
@@ -467,6 +611,10 @@ pub(super) async fn install(
         deadline,
     )
     .await?;
+    #[cfg(target_os = "macos")]
+    destination
+        .check_macos_preflight(provider, home, stop, deadline)
+        .await?;
     script.check()?;
     ctx.execute(&recipe, &script.path).await?;
     destination.check_roots(home)?;
@@ -564,7 +712,11 @@ mod tests {
         fs::create_dir_all(&destination.root).unwrap();
         fs::create_dir_all(destination.launcher.parent().unwrap()).unwrap();
         let binary = destination.root.join("native");
-        fs::write(&binary, b"\x7fELF-content-before").unwrap();
+        #[cfg(target_os = "linux")]
+        let magic = b"\x7fELF";
+        #[cfg(target_os = "macos")]
+        let magic = b"\xcf\xfa\xed\xfe";
+        fs::write(&binary, [magic.as_slice(), b"before"].concat()).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
         symlink(&binary, &destination.launcher).unwrap();
         let before = changed(None, destination.fingerprint(&ctx).await.unwrap()).unwrap();
@@ -576,7 +728,7 @@ mod tests {
             "installer_no_change"
         );
 
-        fs::write(&binary, b"\x7fELF-content-after").unwrap();
+        fs::write(&binary, [magic.as_slice(), b"after"].concat()).unwrap();
         assert!(changed(Some(&before), destination.fingerprint(&ctx).await.unwrap()).is_ok());
         fs::remove_file(&destination.launcher).unwrap();
         symlink("/usr/bin/sh", &destination.launcher).unwrap();
@@ -593,6 +745,102 @@ mod tests {
         fs::rename(&path, home.path().join("old")).unwrap();
         fs::write(&path, b"replacement").unwrap();
         assert!(script.check().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_download_limit_applies_to_unknown_length_output() {
+        process::start_test_spawner();
+        let scratch = TemporaryDirectory::new().unwrap();
+        let (_handle, stop) = process::stop_channel();
+        let ctx = Context {
+            cwd: scratch.path(),
+            env: environment(scratch.path()),
+            stop: &stop,
+            deadline: Instant::now() + Duration::from_secs(8),
+        };
+        let argv = macos_file_limit(
+            [
+                "/bin/dd",
+                "if=/dev/zero",
+                "of=payload",
+                "bs=65536",
+                "count=5",
+            ]
+            .map(OsString::from)
+            .into(),
+        );
+        assert_eq!(
+            ctx.capture(&argv, transport::failed())
+                .await
+                .unwrap_err()
+                .code,
+            "installer_download_failed"
+        );
+        assert_eq!(
+            fs::metadata(scratch.path().join("payload")).unwrap().len(),
+            transport::MAX_BYTES
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_destination_requires_write_access() {
+        let home = TemporaryDirectory::new().unwrap();
+        let destination = Destination::new(home.path(), Provider::Codex);
+        let bin = destination.launcher.parent().unwrap();
+        fs::create_dir_all(bin).unwrap();
+        assert!(destination.check_writable().is_ok());
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o500)).unwrap();
+        let refusal = destination.check_writable();
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(refusal.unwrap_err().code, "installer_verification_failed");
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_timed_out_script_settles_children_before_cleanup() {
+        process::start_test_spawner();
+        let home = TemporaryDirectory::new().unwrap();
+        let recipe = super::super::recipe(Provider::Codex);
+        for cancel in [true, false] {
+            let scratch = TemporaryDirectory::under_trusted_parent(home.path()).unwrap();
+            let script = scratch.path().join("install.sh");
+            let marker = scratch.path().join("child");
+            fs::write(
+                &script,
+                b"sleep 30 &\nprintf '%s\\n' \"$!\" > child\nwait\n",
+            )
+            .unwrap();
+            let (handle, stop) = process::stop_channel();
+            let ctx = Context {
+                cwd: scratch.path(),
+                env: environment(home.path()),
+                stop: &stop,
+                deadline: Instant::now() + Duration::from_secs(2),
+            };
+            let (outcome, ()) = tokio::join!(ctx.execute(&recipe, &script), async {
+                if cancel {
+                    while Instant::now() < ctx.deadline {
+                        if fs::read_to_string(&marker).is_ok_and(|pid| !pid.is_empty()) {
+                            handle.request(process::StopReason::Cancel);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            });
+            let child: libc::pid_t = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+            assert_eq!(
+                outcome.unwrap_err().code,
+                if cancel { "cancelled" } else { "timeout" }
+            );
+            // SAFETY: Signal zero checks whether the recorded child still exists.
+            assert_eq!(unsafe { libc::kill(child, 0) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+            let path = scratch.path().to_path_buf();
+            drop(scratch);
+            assert!(!path.exists());
+        }
     }
 
     #[tokio::test]
