@@ -312,11 +312,27 @@ or in an elevated mode. A fresh session in a legacy mode may proceed
 without that report. The core checks the workspace, mode, and native
 session ID against Claude's `system/init`. If Claude reports an effort that
 conflicts with the caller's explicit choice, the session fails attestation
-with `unsupported_setting`. When Claude sends `system/init` during the
-first turn, the prompt and hooks can run before that check even when
-the early mode matched. The core holds approvals until attestation and
-denies pending requests if attestation fails. Call
-`set_approval_mode(mode, *, acknowledge_unrestricted=False)` between
+with `unsupported_setting`.
+
+If the reader has observed `system/init` and attestation is still pending,
+the core blocks new prompt writes based on that state. The writer uses the
+reader's latest snapshot when deciding whether to start a write. An init
+emitted after that snapshot can race the write. If stdin has already accepted
+part of the prompt frame, the writer finishes the frame even if attestation
+fails in the meantime. On a mismatch, the core rejects the session and stops
+the CLI. A prompt or hooks can still run before the core detects the mismatch,
+even when the early mode matched. The core holds approvals until attestation
+and denies pending requests if attestation fails.
+
+In a live check on 2026-12-21 with Claude Code 2.1.353 and Haiku, Claude
+emitted no `system/init` before the first prompt, either with stdin idle or
+after the `initialize` control request. The check ran no inference. The
+early-init gate handles init defensively when it arrives early. Waiting for
+init before every first prompt would deadlock startup on the tested version.
+The version is test evidence only. The core checks the installed CLI's
+behavior at runtime.
+
+Call `set_approval_mode(mode, *, acknowledge_unrestricted=False)` between
 turns. A successful switch reopens the CLI on the same native ID, ends
 process-scoped grants and repeats attestation. The core carries the resolved
 model and any explicit or reported effort to the new process. If the caller

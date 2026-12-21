@@ -10,11 +10,14 @@ use serde_json::Value;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Poll, ready};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 // Thread results and escaped tool data can be larger than one capped SDK field.
 pub(crate) const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -82,6 +85,7 @@ type EncodeApproval = Box<dyn Fn(&approval::Reply) -> Option<Value> + Send + Syn
 
 enum Outbound {
     Frame(Vec<u8>, Option<oneshot::Sender<()>>),
+    Prompt(Box<GuardedPrompt>),
     TurnStart(Vec<u8>, Arc<ProviderEvents>, u64, oneshot::Sender<()>),
     Approval(Arc<ProviderEvents>, Box<approval::Dispatch>, EncodeApproval),
 }
@@ -155,7 +159,31 @@ impl Writer {
     ) -> Self {
         let (queue, mut pending) = mpsc::channel::<Outbound>(capacity);
         let worker = tokio::spawn(async move {
-            while let Some(frame) = pending.recv().await {
+            let mut prompt: Option<Box<GuardedPrompt>> = None;
+            loop {
+                let gate = prompt.as_ref().map(|prompt| Arc::clone(&prompt.gate));
+                let attempt = std::future::poll_fn(|cx| match &mut prompt {
+                    Some(prompt) => prompt.poll_start(&mut output, cx),
+                    None => Poll::Pending,
+                });
+                let frame = tokio::select! {
+                    biased;
+                    frame = pending.recv() => frame,
+                    started = attempt => {
+                        let prompt = prompt.take().expect("polled prompt");
+                        if let Some(written) = started? {
+                            // A pipe can accept a short write. Once started, finish
+                            // the same line before handling another command.
+                            output.write_all(&prompt.line[written..]).await?;
+                            output.flush().await?;
+                        }
+                        continue;
+                    }
+                    () = async { gate.as_ref().unwrap().changed.notified().await }, if gate.is_some() => continue,
+                };
+                let Some(frame) = frame else {
+                    return Ok(());
+                };
                 match frame {
                     Outbound::Frame(line, flushed) => {
                         output.write_all(&line).await?;
@@ -163,6 +191,18 @@ impl Writer {
                         if let Some(flushed) = flushed {
                             let _ = flushed.send(());
                         }
+                    }
+                    Outbound::Prompt(next) => {
+                        if prompt.as_ref().is_some_and(|job| {
+                            job.started
+                                .as_ref()
+                                .is_some_and(|sender| !sender.is_closed())
+                        }) {
+                            return Err(io::Error::other("A provider prompt is already queued"));
+                        }
+                        #[cfg(debug_assertions)]
+                        crate::hooks::pause_at("claude-prompt-write").await;
+                        prompt = Some(next);
                     }
                     Outbound::TurnStart(line, events, turn, revoked) => {
                         write_turn_start(&mut output, &line, &events, turn, revoked).await?;
@@ -185,7 +225,6 @@ impl Writer {
                     }
                 }
             }
-            Ok(())
         });
         Self {
             queue,
@@ -228,6 +267,30 @@ impl Writer {
         self.enqueue(message, None)
     }
 
+    /// Queue a complete user frame for the writer to admit when stdout allows it.
+    pub(crate) fn guarded_prompt(
+        &self,
+        frame: Value,
+        gate: Arc<PromptGate>,
+        events: Arc<ProviderEvents>,
+        turn: Option<u64>,
+    ) -> io::Result<PromptReceipt> {
+        let line = encode(frame.clone())?;
+        let (started, receipt) = oneshot::channel();
+        self.queue(Outbound::Prompt(Box::new(GuardedPrompt {
+            frame,
+            line,
+            gate: Arc::clone(&gate),
+            events,
+            turn,
+            started: Some(started),
+        })))?;
+        Ok(PromptReceipt {
+            receipt: Some(receipt),
+            gate,
+        })
+    }
+
     pub(crate) fn turn_start(
         &self,
         message: Value,
@@ -261,6 +324,192 @@ impl Writer {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Provider input close timed out"))?
             .map_err(|_| writer_closed())?
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attestation {
+    AwaitingInit,
+    Pending,
+    Verified,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StdoutState {
+    Reading,
+    Partial,
+    Drained,
+}
+
+struct PromptGateState {
+    attestation: Attestation,
+    stdout: StdoutState,
+    checked_until: Option<Instant>,
+    session_id: String,
+}
+
+/// Claude's reader publishes readiness here. The writer holds the same lock
+/// through the first stdin poll, giving each whole frame a single start point.
+pub(crate) struct PromptGate {
+    state: Mutex<PromptGateState>,
+    changed: Notify,
+}
+
+impl PromptGate {
+    pub(crate) fn new(session_id: Option<&str>) -> Self {
+        Self {
+            state: Mutex::new(PromptGateState {
+                attestation: Attestation::AwaitingInit,
+                stdout: StdoutState::Reading,
+                checked_until: None,
+                session_id: session_id.unwrap_or("default").to_owned(),
+            }),
+            changed: Notify::new(),
+        }
+    }
+
+    pub(crate) fn attest(&self, attestation: Attestation, session_id: Option<&str>) {
+        let mut state = self.state.lock().unwrap();
+        state.attestation = attestation;
+        if attestation == Attestation::Pending {
+            state.checked_until = None;
+        }
+        if let Some(id) = session_id {
+            state.session_id = id.to_owned();
+        }
+        self.changed.notify_one();
+    }
+
+    pub(crate) fn checked_until(&self, deadline: Instant) {
+        let mut state = self.state.lock().unwrap();
+        if state.checked_until != Some(deadline) {
+            state.checked_until = Some(deadline);
+            self.changed.notify_one();
+        }
+    }
+
+    pub(crate) fn poll_stdout<R: AsyncRead + Unpin, T: DecodeFrame>(
+        &self,
+        reader: &mut Reader<BufReader<R>, T>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::result::Result<Option<T>, ReadError>> {
+        let mut state = self.state.lock().unwrap();
+        let frame = std::pin::pin!(reader.next()).poll(cx);
+        let stdout = if frame.is_ready()
+            || !reader.input.buffer().is_empty()
+            || !tokio::task::coop::has_budget_remaining()
+        {
+            StdoutState::Reading
+        } else if reader.has_partial() {
+            StdoutState::Partial
+        } else {
+            StdoutState::Drained
+        };
+        if state.stdout != stdout {
+            state.stdout = stdout;
+            self.changed.notify_one();
+        }
+        frame
+    }
+}
+
+pub(crate) struct PromptReceipt {
+    receipt: Option<oneshot::Receiver<()>>,
+    gate: Arc<PromptGate>,
+}
+
+impl PromptReceipt {
+    pub(crate) fn started(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        match &mut self.receipt {
+            Some(receipt) => Pin::new(receipt).poll(cx).map(|result| result.is_ok()),
+            None => Poll::Pending,
+        }
+    }
+
+    pub(crate) fn try_started(&mut self) -> Option<bool> {
+        match self.receipt.as_mut()?.try_recv() {
+            Ok(()) => Some(true),
+            Err(oneshot::error::TryRecvError::Closed) => Some(false),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+        }
+    }
+
+    /// Cancel under the writer's start lock and report whether it already started.
+    pub(crate) fn cancel(&mut self) -> bool {
+        let _state = self.gate.state.lock().unwrap();
+        let started = self
+            .receipt
+            .take()
+            .is_some_and(|mut receipt| receipt.try_recv().is_ok());
+        self.gate.changed.notify_one();
+        started
+    }
+}
+
+impl Drop for PromptReceipt {
+    fn drop(&mut self) {
+        if self.receipt.is_some() {
+            self.cancel();
+        }
+    }
+}
+
+struct GuardedPrompt {
+    frame: Value,
+    line: Vec<u8>,
+    gate: Arc<PromptGate>,
+    events: Arc<ProviderEvents>,
+    turn: Option<u64>,
+    started: Option<oneshot::Sender<()>>,
+}
+
+impl GuardedPrompt {
+    fn poll_start(
+        &mut self,
+        output: &mut impl Input,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Option<usize>>> {
+        let state = self.gate.state.lock().unwrap();
+        if self.started.as_ref().is_none_or(oneshot::Sender::is_closed)
+            || state.attestation == Attestation::Failed
+        {
+            return Poll::Ready(Ok(None));
+        }
+        if state.stdout == StdoutState::Partial {
+            #[cfg(debug_assertions)]
+            if let Some(directory) = crate::hooks::exit_gate_directory("claude-partial-init") {
+                let _ = crate::hooks::touch(&directory.join("partial-prompt-blocked"));
+            }
+        }
+        if state.stdout != StdoutState::Drained
+            || state.attestation == Attestation::Pending
+            || state
+                .checked_until
+                .is_none_or(|deadline| Instant::now() >= deadline)
+        {
+            return Poll::Pending;
+        }
+        if self.frame["session_id"] != state.session_id {
+            self.frame["session_id"] = Value::String(state.session_id.clone());
+            self.line = encode(self.frame.clone())?;
+        }
+        self.events
+            .while_active(self.turn, || {
+                let count = ready!(Pin::new(output).poll_write(cx, &self.line))?;
+                if count == 0 {
+                    return Poll::Ready(Err(writer_closed()));
+                }
+                Poll::Ready(Ok(Some(count)))
+            })
+            .unwrap_or(Poll::Ready(Ok(None)))
+            .map(|result| {
+                if matches!(result, Ok(Some(_))) {
+                    // Publication must precede reader handling of any native reply.
+                    let _ = self.started.take().expect("prompt is starting").send(());
+                }
+                result
+            })
     }
 }
 

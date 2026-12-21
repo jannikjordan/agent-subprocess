@@ -84,6 +84,34 @@ fn raw_json_step_preserves_one_line_and_its_tokens() {
     assert_eq!(output.stdout, format!("{raw}\n").as_bytes());
 }
 
+#[cfg(unix)]
+#[test]
+fn raw_stdout_step_writes_the_partial_line_with_the_preceding_frame() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixDatagram;
+
+    let batch = "{\"type\":\"control_response\"}\n{\"type\":";
+    let scenario = Scenario::new(json!({"run":{"steps":[{"stdout":batch}]}}));
+    // A datagram preserves write boundaries even if the fake has already exited.
+    let (reader, writer) = UnixDatagram::pair().unwrap();
+    assert!(
+        Command::new(FAKE)
+            .arg(&scenario.path)
+            .arg("--print")
+            .current_dir(&scenario.directory)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .status()
+            .unwrap()
+            .success()
+    );
+    reader.set_nonblocking(true).unwrap();
+    let mut buffer = [0; 128];
+    let size = reader.recv(&mut buffer).unwrap();
+    assert_eq!(std::str::from_utf8(&buffer[..size]).unwrap(), batch);
+}
+
 #[test]
 fn version_probe_prints_the_configured_line() {
     let scenario = Scenario::new(json!({ "version": "codex-cli 0.171.0" }));

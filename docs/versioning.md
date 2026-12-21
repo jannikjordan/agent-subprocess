@@ -124,8 +124,9 @@ prompts out of issues.
 - Before the first staged release, a maintainer creates the shared
   `ci/bot-pr-base` branch at a common ancestor of `main` and `dev` that
   precedes the release head. Keep this branch available as a temporary
-  destination for draft PRs. If the branch is missing, preparation fails
-  before changing an existing PR.
+  destination for draft PRs. Creating a bot PR or staging a new sync head
+  requires this branch. An existing ready release PR can be reused while
+  the staging branch is absent.
 
   ```sh
   git fetch origin main dev
@@ -220,13 +221,14 @@ gh workflow run release-checks.yml --ref release/X.Y.Z -f pr=NUMBER -f base=main
 
 ## Recover a failed release
 
-Rerun the failed **Release** run to reconcile main and dev after an
+Rerun the failed **Release** run to reconcile publication after an
 interrupted merge. If the approved head has already merged into main, the
-merge step is skipped and reconciliation still runs. When an eligible
-owner review fails to complete publication or sync, a recovery workflow
-dispatches **Release** on main. A maintainer can also dispatch **Release**
-on main to reconcile it. This dispatch can publish and sync. Use
-**Publish release** for a write-free rehearsal.
+merge step is skipped and reconciliation still runs. When reconciliation
+fails after an eligible owner review, a recovery workflow dispatches
+**Release** on main. A maintainer can also dispatch **Release** on main
+to publish and sync. Use **Publish release** for a write-free rehearsal.
+Scheduled sync recovery runs separately and only prepares the sync PR,
+dispatches its checks and merges it.
 
 After main advances past the sync workflow update, recover a **Release**
 run started before that update by dispatching a fresh run on main. The old
@@ -367,19 +369,27 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   dispatches checks at that exact head. The dispatch verifies the full CI
   inventory, including packaging, even if the sampled dev diff would skip
   it. It rechecks the live PR before publishing `ci-ok (dev)` for that head
-  and destination branch. GitHub evaluates dev's required source and current
-  mergeability when merging.
-- After publication and sync branch preparation release the lock, a job
-  keyed to the sync PR waits for the status before requesting auto-merge.
-  It uses the pinned main snapshot and retries once if the dispatch reaches
-  a terminal failure or finishes without publishing the status. The observer
-  waits up to 95 minutes per attempt. If an active run exceeds that limit,
-  the observer reports it overdue and leaves the dispatch running.
-  Twice an hour, scheduled recovery looks for an existing prepared sync PR
-  and runs the same observer. The observer resumes an active dispatch,
-  retries a failed or cancelled dispatch and requests a merge commit when
-  it finds a verified green run for the live sync head. Publication runs
-  through **Release**.
+  and destination branch.
+- After preparation, a job keyed to the sync PR recreates the expected
+  child of the selected main snapshot and verifies its SHA. It uses a
+  verified passing dispatch or waits for an active dispatch for that PR
+  and head, even if a newer dispatch was cancelled. It retries once after a
+  terminal failure or if a passing dispatch yields no status. It waits up
+  to 95 minutes per attempt and leaves overdue runs active.
+- Twice an hour, scheduled recovery checks whether dev contains the
+  current main tip. If dev still needs main, recovery uses the same
+  preparation lock as **Release** to create a missing sync PR or finish
+  preparing an existing one. The same observer then picks up the checks
+  and merges the PR without an owner review or manual merge. If a
+  retargeted sync PR was closed or merged elsewhere, recovery opens a
+  fresh PR for the current main tip.
+- The merge request pins the tested head SHA and GitHub applies dev's
+  branch rules. GitHub's merge API has no atomic destination precondition.
+  A maintainer can retarget the PR in the short window between the final
+  dev base check and the merge. On main, branch rules require owner
+  approval and `ci-ok (main)`, which a sync dispatch cannot provide.
+  The workflow rechecks the PR immediately after the request and fails
+  with the observed base if it changed.
 - If sync conflicts, **Release** comments and leaves the PR open. The
   Orchestrator checks open sync PRs daily for conflicts that appear later.
 - The `OSV scan` workflow scans `core/Cargo.lock` and

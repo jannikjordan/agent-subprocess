@@ -914,11 +914,13 @@ for each provider.
 
 Configured one-shot runs are enabled on macOS, Linux and Windows. The private adapter tests
 use auth status for subscription and first-party account checks, followed by a
-correlated initialize response before sending the prompt. Claude emits
-`system/init` after the first user frame. The core withholds answer deltas,
+correlated initialize response before sending the prompt. Claude Code 2.1.353
+emitted no `system/init` before the first user frame in the live check. The
+core also accepts early `system/init`. It withholds answer deltas,
 snapshots, tool cards and results until init and writer verification pass.
 A mismatch interrupts the native turn and fails before publishing its answers.
-The existing control deadline bounds this wait; early init remains supported.
+The existing control deadline bounds this wait. The session contract describes
+the [early-init prompt gate and its timing limits](session-contract.md#workspace-and-modes).
 The init must report the expected model, workspace, manual mode, session ID,
 tool and MCP arrays, and `apiKeySource="none"`. Missing or contradictory startup
 data refuses the run. The same checks apply to later init and mode reports.

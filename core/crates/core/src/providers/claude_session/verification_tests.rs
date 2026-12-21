@@ -1,7 +1,11 @@
 //! The writer verdict is held explicitly so event ordering needs no timing assumptions.
 
 use super::*;
+use crate::process::ChildInput;
 use crate::user_cli::screen::Screen;
+use std::io;
+use std::task::Context;
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, Lines};
 use tokio::sync::oneshot;
 
 const ID: &str = "00000000-0000-4000-8000-000000000c1a";
@@ -42,6 +46,262 @@ fn input_pipe() -> (ChildInput, tokio::io::DuplexStream) {
 fn input_pipe() -> (ChildInput, std::fs::File) {
     let (input, peer, _) = process::stdin_pipe_for_test().unwrap();
     (input, peer)
+}
+
+struct TestInput<const OVERLAPPED: bool> {
+    pipe: DuplexStream,
+    blocked: Arc<tokio::sync::Notify>,
+}
+
+impl<const OVERLAPPED: bool> AsyncWrite for TestInput<OVERLAPPED> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if OVERLAPPED {
+            assert!(bytes.ends_with(b"\n"), "submit the full remaining line");
+        }
+        let result = Pin::new(&mut self.pipe).poll_write(cx, bytes);
+        if result.is_pending() {
+            self.blocked.notify_one();
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_shutdown(cx)
+    }
+}
+
+impl<const OVERLAPPED: bool> transport::Input for TestInput<OVERLAPPED> {
+    const OVERLAPPED: bool = OVERLAPPED;
+
+    fn poll_write_completion(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        assert!(
+            !OVERLAPPED,
+            "Claude prompt writes must not probe overlapped completion"
+        );
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn read_frame(lines: &mut Lines<BufReader<DuplexStream>>) -> Value {
+    serde_json::from_str(&lines.next_line().await.unwrap().expect("native frame")).unwrap()
+}
+
+async fn write_frame(stdout: &mut DuplexStream, frame: Value) {
+    stdout
+        .write_all(&transport::encode(frame).unwrap())
+        .await
+        .unwrap();
+}
+
+async fn expect_event(
+    events: &mut mpsc::Receiver<ProviderEvent>,
+    matching: impl Fn(&ProviderEvent) -> bool,
+) {
+    while let Some(event) = events.recv().await {
+        assert!(
+            !matches!(event, ProviderEvent::Failed(_)),
+            "unexpected provider failure"
+        );
+        if matching(&event) {
+            return;
+        }
+    }
+    panic!("provider closed before the expected event");
+}
+
+enum PromptCase {
+    First,
+    Interrupt,
+    Burst,
+}
+
+async fn prompt_exchange<const OVERLAPPED: bool>(case: PromptCase) {
+    let dir = crate::platform::TemporaryDirectory::for_test();
+    let cwd = crate::platform::resolve(dir.path()).unwrap();
+    let store = Store::new(Provider::Claude, Some(cwd.clone()))
+        .with_fixture_namespace(dir.path().to_owned());
+    store.bind(false, false).unwrap();
+    let mut settings = settings();
+    settings.configured = None;
+    settings.cwd = cwd.to_str().unwrap().into();
+    let (events, mut received) = ProviderEvents::for_test_with_store(store.clone());
+    let (input, peer) = tokio::io::duplex(128);
+    let (mut stdout, output) = tokio::io::duplex(64 * 1024);
+    let blocked = Arc::new(tokio::sync::Notify::new());
+    let mut connection = Connection::new(
+        &settings,
+        &events,
+        &store,
+        false,
+        TestInput::<OVERLAPPED> {
+            pipe: input,
+            blocked: Arc::clone(&blocked),
+        },
+        Box::new(output),
+    );
+    let (control, mut controls) = mpsc::channel(1);
+    let mut lines = BufReader::new(peer).lines();
+    let burst = matches!(case, PromptCase::Burst);
+    let interrupt = matches!(case, PromptCase::Interrupt);
+    let text = if interrupt {
+        "x".repeat(4096)
+    } else {
+        "first".to_owned()
+    };
+    if burst {
+        let ready = json!({"type":"keep_alive"}).to_string() + "\n";
+        stdout
+            .write_all(ready.repeat(CONTROL_QUEUE * 3).as_bytes())
+            .await
+            .unwrap();
+        connection.prompt = Some(Prompt {
+            input: Input::Turn(1, text.clone()),
+            deadline: Instant::now() + CONTROL_TIMEOUT,
+            store_check: None,
+            policy_check: None,
+            write: None,
+        });
+    }
+    let initialized = AtomicBool::new(false);
+    let drive = async {
+        if burst {
+            connection.drive(&mut controls).await
+        } else {
+            connection
+                .exchange(
+                    &mut controls,
+                    Instant::now() + CONTROL_TIMEOUT,
+                    &initialized,
+                )
+                .await
+        }
+    };
+    let fake = async {
+        if !burst {
+            assert_eq!(
+                read_frame(&mut lines).await,
+                codec::control("initialize", "initialize")
+            );
+            write_frame(
+                &mut stdout,
+                json!({"type":"control_response","response":{
+                    "request_id":"initialize","subtype":"success","response":{}
+                }}),
+            )
+            .await;
+        }
+        expect_event(&mut received, |event| {
+            matches!(event, ProviderEvent::Ready(_, _))
+        })
+        .await;
+        if !burst {
+            control
+                .send(Control::Send {
+                    turn: 1,
+                    text: text.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        if interrupt {
+            blocked.notified().await;
+            events.stop_grants(1);
+            control.send(Control::Interrupt(1)).await.unwrap();
+            // The one-slot channel stays full until the adapter receives the interrupt.
+            drop(control.reserve().await.unwrap());
+        }
+        let prompt = read_frame(&mut lines).await;
+        assert_eq!(prompt["message"]["content"], text);
+        assert_eq!(prompt["session_id"], "default");
+        write_frame(
+            &mut stdout,
+            json!({"type":"system","subtype":"init",
+            "permissionMode":"default","session_id":ID,"model":"claude-haiku-5-5","cwd":cwd}),
+        )
+        .await;
+        expect_event(&mut received, |event| {
+            matches!(event, ProviderEvent::Attested(_, _))
+        })
+        .await;
+        if interrupt {
+            assert_eq!(
+                read_frame(&mut lines).await,
+                codec::control("interrupt-1", "interrupt")
+            );
+            write_frame(
+                &mut stdout,
+                json!({"type":"control_response","response":{
+                    "request_id":"interrupt-1","subtype":"success"
+                }}),
+            )
+            .await;
+            write_frame(
+                &mut stdout,
+                json!({"type":"result","subtype":"error_during_execution",
+                "is_error":true,"terminal_reason":"aborted_tools","session_id":ID}),
+            )
+            .await;
+            expect_event(&mut received, |event| {
+                matches!(
+                    event,
+                    ProviderEvent::FinishedAfterInterrupt(1, "interrupted")
+                )
+            })
+            .await;
+        }
+        if interrupt {
+            control
+                .send(Control::Send {
+                    turn: 2,
+                    text: "next".into(),
+                })
+                .await
+                .unwrap();
+            let next = read_frame(&mut lines).await;
+            assert_eq!(next["message"]["content"], "next");
+            assert_eq!(next["session_id"], ID);
+        }
+        write_frame(
+            &mut stdout,
+            json!({"type":"result","subtype":"success","is_error":false,"session_id":ID}),
+        )
+        .await;
+        let turn = if interrupt { 2 } else { 1 };
+        expect_event(
+            &mut received,
+            |event| matches!(event, ProviderEvent::Finished(id, "completed") if *id == turn),
+        )
+        .await;
+        control.send(Control::Close).await.unwrap();
+        assert!(lines.next_line().await.unwrap().is_none());
+    };
+    let (result, ()) = tokio::time::timeout(CONTROL_TIMEOUT, async { tokio::join!(drive, fake) })
+        .await
+        .expect("Claude exchange completed");
+    assert!(matches!(result, Ok(Next::Close)), "{:?}", result.err());
+}
+
+#[tokio::test]
+async fn overlapped_first_prompt_can_trigger_init() {
+    prompt_exchange::<true>(PromptCase::First).await;
+}
+
+#[tokio::test]
+async fn interrupt_during_backpressure_keeps_stdin_usable() {
+    prompt_exchange::<false>(PromptCase::Interrupt).await;
+}
+
+#[tokio::test]
+async fn a_buffered_stdout_burst_does_not_fill_stdin_queue() {
+    prompt_exchange::<false>(PromptCase::Burst).await;
 }
 
 fn tool_use() -> Value {

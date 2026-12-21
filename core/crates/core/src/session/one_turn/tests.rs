@@ -1394,6 +1394,56 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn uc_reads_early_init_during_the_final_policy_check() {
+        let (case, request, fixture) = setup(None, None);
+        edit(&case, |value| {
+            let steps = value["session"]["script"].as_array_mut().unwrap();
+            let mut bad_init = steps[3].clone();
+            bad_init["send"]["permissionMode"] = json!("auto");
+            steps.truncate(2);
+            steps.extend([
+                json!({"wait_for_file":"send-policy-probe"}),
+                json!({"send":{"type":"control_request","request_id":"probe",
+                    "request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"tool-1"}}}),
+                json!({"expect":{"type":"control_response","response":{"request_id":"probe",
+                    "response":{"behavior":"deny"}}}}),
+                bad_init,
+                json!({"touch":"bad-init-sent"}),
+            ]);
+        });
+        let hold = Arc::new(transport::ApprovalHold::default());
+        let (result, _) = crate::providers::claude_session::configured::TEST_PROMPT_CHECK
+            .scope(
+                hold.clone(),
+                case.run_controlled(request, fixture, vec![], |_, _, _| {
+                    let case = &case;
+                    async move {
+                        hold.entered.notified().await;
+                        fs::write(case.root.path().join("send-policy-probe"), "").unwrap();
+                        tokio::time::timeout(
+                            CONTROL_TIMEOUT,
+                            wait_file(&case.root.path().join("bad-init-sent")),
+                        )
+                        .await
+                        .expect("stdout and control writes must progress during the policy check")
+                        .unwrap();
+                        hold.resume.notify_one();
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            result["result"]["error"]["code"], "unsupported_setting",
+            "{result}"
+        );
+        assert!(
+            !records(&case)
+                .iter()
+                .any(|entry| entry["received"]["type"] == "user")
+        );
+    }
+
+    #[tokio::test]
     async fn uc_pre_init_answers_and_cards_are_held_until_checks_pass() {
         for mismatch in [false, true] {
             let (case, request, fixture) =

@@ -83,7 +83,15 @@ fn run_common(base: &Path, step: &Map<String, Value>) -> Result<Option<Option<i3
         }
         write_json_line(step, || Ok(line.to_owned()))?
     } else if let Some(text) = step.get("stdout").and_then(Value::as_str) {
-        write_text(&mut stdout(), step, text)?
+        // A raw chunk can contain both a newline and the start of the next
+        // frame. Both need to reach the pipe in the same write.
+        match crate::stdio::unbuffered_stdout() {
+            Ok(inner) => write_text(&mut Stdout::new(inner), step, text)?,
+            Err(error) => {
+                note_failure(error);
+                None
+            }
+        }
     } else if let Some(text) = step.get("stderr").and_then(Value::as_str) {
         write_text(&mut io::stderr(), step, text)?
     } else if let Some(millis) = count(step, "sleep_ms")? {
@@ -232,15 +240,21 @@ static STDOUT_FAILURE: Mutex<Option<io::ErrorKind>> = Mutex::new(None);
 
 /// Stdout that counts the bytes it flushed successfully, so a caller can tell
 /// that a step really put output on the pipe.
-pub struct Stdout {
-    inner: io::Stdout,
+pub struct Stdout<W> {
+    inner: W,
     unflushed: u64,
 }
 
-pub fn stdout() -> Stdout {
-    Stdout {
-        inner: io::stdout(),
-        unflushed: 0,
+pub fn stdout() -> Stdout<io::Stdout> {
+    Stdout::new(io::stdout())
+}
+
+impl<W> Stdout<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            unflushed: 0,
+        }
     }
 }
 
@@ -266,7 +280,7 @@ fn note_failure(error: io::Error) -> io::Error {
     error
 }
 
-impl Write for Stdout {
+impl<W: Write> Write for Stdout<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let written = self.inner.write(data).map_err(note_failure)?;
         self.unflushed += written as u64;
