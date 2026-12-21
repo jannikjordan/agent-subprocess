@@ -878,9 +878,12 @@ fn claude_early_init_is_attested_before_a_queued_prompt() {
         );
     }
 
-    let work = Workspace::new();
+    let mut work = Workspace::new();
     let mut steps = initialize(None);
     let response = steps.pop().unwrap()["send"].clone();
+    if !hooks_ignored() {
+        work.gate("claude-partial-init");
+    }
     steps.extend([
         // The init prefix must arrive with the response. A response alone
         // lets Claude receive the first prompt that may trigger init.
@@ -894,6 +897,9 @@ fn claude_early_init_is_attested_before_a_queued_prompt() {
     let mut core = work.open(&work.script(steps, "manual", false), json!({}));
     prompt(&mut core, "must never reach Claude", "queued");
     status(&core, "queued", true);
+    if !hooks_ignored() {
+        work.wait("partial-prompt-blocked");
+    }
     work.touch("finish-early-init");
     finish(core, Some("unsupported_setting"), "approval_request");
     assert!(
@@ -918,6 +924,47 @@ fn claude_early_init_is_attested_before_a_queued_prompt() {
     });
     work.close_after_output(&mut core, false);
     finish(core, None, "approval_request");
+}
+
+#[test]
+fn claude_queued_write_waits_for_early_init() {
+    if hooks_ignored() {
+        return;
+    }
+    for valid in [false, true] {
+        let mut work = Workspace::new();
+        work.gate("claude-prompt-write");
+        let mut steps = initialize(None);
+        steps.extend([
+            json!({"wait_for_file":"send-early-init"}),
+            init(if valid { "default" } else { "auto" }),
+        ]);
+        if valid {
+            steps.extend([user("queued prompt", ID), result()]);
+        }
+        let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+        session(&core, "awaiting_attestation", "ask");
+        prompt(&mut core, "queued prompt", "queued");
+        work.wait("exited");
+        work.touch("send-early-init");
+        if valid {
+            session(&core, "attested", "ask");
+            work.touch("resume");
+            until(&core, |frame| frame["kind"] == "turn_finished");
+            work.close_after_output(&mut core, false);
+            finish(core, None, "approval_request");
+        } else {
+            work.wait("prompt-revoked");
+            work.touch("resume");
+            finish(core, Some("unsupported_setting"), "approval_request");
+            assert!(
+                !work
+                    .records()
+                    .iter()
+                    .any(|r| r["received"]["type"] == "user")
+            );
+        }
+    }
 }
 
 #[test]

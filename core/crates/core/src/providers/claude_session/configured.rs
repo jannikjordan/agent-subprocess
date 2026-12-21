@@ -114,6 +114,13 @@ pub(crate) struct Policy {
     pub model: Option<String>,
     pub screen: Arc<Screen>,
     environment: Vec<(OsString, OsString)>,
+    #[cfg(test)]
+    prompt_check: Option<Arc<crate::session::transport::ApprovalHold>>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_PROMPT_CHECK: Arc<crate::session::transport::ApprovalHold>;
 }
 
 impl Policy {
@@ -182,6 +189,8 @@ impl Policy {
             model,
             screen,
             environment: environment.clone().into_iter().collect(),
+            #[cfg(test)]
+            prompt_check: TEST_PROMPT_CHECK.try_with(Clone::clone).ok(),
         }
     }
     pub(crate) async fn check(&self) -> Result<()> {
@@ -189,6 +198,15 @@ impl Policy {
             .check_async(self.environment.clone().into_iter().collect())
             .await?;
         Ok(())
+    }
+
+    pub(super) async fn check_prompt(&self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(hold) = &self.prompt_check {
+            hold.entered.notify_one();
+            hold.resume.notified().await;
+        }
+        self.check().await
     }
     pub(crate) fn selection(&self, caller: &ModelSelection) -> ModelSelection {
         ModelSelection {

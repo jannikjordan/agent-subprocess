@@ -28,6 +28,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::task::{Poll, ready};
 use tokio::io::BufReader;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -564,7 +565,26 @@ enum Input {
 struct Prompt {
     input: Input,
     deadline: Instant,
-    check: Option<StoreCheck>,
+    store_check: Option<StoreCheck>,
+    policy_check: Option<StoreCheck>,
+    write: Option<PromptWrite>,
+}
+
+struct PromptWrite {
+    frame: Option<transport::DirectWrite>,
+    reservation: transport::Reservation,
+    id: String,
+}
+
+enum ExchangeInput {
+    Frame(std::result::Result<Option<Value>, transport::ReadError>),
+    Checked(Result<()>),
+    Written(Result<bool>),
+}
+
+fn check_prompt_policy(policy: Option<&configured::Policy>) -> Option<StoreCheck> {
+    let policy = policy?.clone();
+    Some(Box::pin(async move { policy.check_prompt().await }))
 }
 
 async fn checked(check: Option<&mut StoreCheck>) -> Result<()> {
@@ -589,6 +609,7 @@ struct Connection<'a> {
     events: &'a Arc<ProviderEvents>,
     store: &'a Store,
     pinned: bool,
+    input: transport::SharedInput,
     writer: transport::Writer,
     reader: transport::Reader<BufReader<ChildOutput>, Value>,
     workspace: Option<crate::session::approval::filesystem::Workspace>,
@@ -639,6 +660,7 @@ impl<'a> Connection<'a> {
         stdin: ChildInput,
         stdout: ChildOutput,
     ) -> Self {
+        let input = transport::SharedInput::new(stdin);
         Self {
             deferred: Vec::new(),
             configured_turn: configured::Turn::default(),
@@ -646,7 +668,13 @@ impl<'a> Connection<'a> {
             events,
             store,
             pinned,
-            writer: transport::Writer::new(stdin, CONTROL_QUEUE, "Claude", "claude-approval-write"),
+            writer: transport::Writer::new(
+                input.clone(),
+                CONTROL_QUEUE,
+                "Claude",
+                "claude-approval-write",
+            ),
+            input,
             reader: transport::Reader::new(BufReader::new(stdout)),
             workspace: crate::session::approval::filesystem::Workspace::retain(Path::new(
                 &settings.cwd,
@@ -692,6 +720,7 @@ impl<'a> Connection<'a> {
                 if !matches!(command, Some(Control::Close) | None) {
                     return Err(codec::invalid().into());
                 }
+                drop(self.input);
                 self.writer.finish().await?;
                 return Ok(Next::Close);
             }
@@ -812,6 +841,7 @@ impl<'a> Connection<'a> {
                 return self.stdout_closed().await;
             }
             if closing && self.events.close_input(|| {}).await? {
+                drop(self.input);
                 self.writer.finish().await?;
                 if self.settings.configured.is_some() {
                     configured::drain(
@@ -830,11 +860,108 @@ impl<'a> Connection<'a> {
             let attest_by = self.attest_by;
             let prompt_by = self.prompt.as_ref().map(|prompt| prompt.deadline);
             let rename_by = self.rename.as_ref().map(|rename| rename.deadline);
-            let prompt_ready = self.verification.is_none()
-                && self
-                    .prompt
-                    .as_ref()
-                    .is_some_and(|prompt| prompt.check.is_none());
+            if self.verification.is_none()
+                && let Some(prompt) = &mut self.prompt
+                && prompt.store_check.is_none()
+                && prompt.policy_check.is_none()
+                && prompt.write.is_none()
+            {
+                prompt.write = Some(PromptWrite {
+                    frame: None,
+                    reservation: self.writer.reserve().map_err(|_| connection_closed())?,
+                    id: self.prompt_ids.next(),
+                });
+            }
+            let verifying = self.verification.is_some();
+            let io = std::future::poll_fn(|cx| {
+                // Poll stdout again on every write attempt, including after the
+                // writer reservation or stdin readiness wakes the driver.
+                if !stdout_ended
+                    && let Poll::Ready(frame) = std::pin::pin!(self.reader.next()).poll(cx)
+                {
+                    return Poll::Ready(ExchangeInput::Frame(frame));
+                }
+                let Some(prompt) = &mut self.prompt else {
+                    return Poll::Pending;
+                };
+                if let Some(check) = &mut prompt.store_check {
+                    let result = ready!(check.as_mut().poll(cx));
+                    prompt.store_check = None;
+                    return Poll::Ready(ExchangeInput::Checked(result));
+                }
+                if verifying {
+                    return Poll::Pending;
+                }
+                if let Some(check) = &mut prompt.policy_check {
+                    let result = ready!(check.as_mut().poll(cx));
+                    prompt.policy_check = None;
+                    return Poll::Ready(ExchangeInput::Checked(result));
+                }
+                let Some(write) = &mut prompt.write else {
+                    return Poll::Pending;
+                };
+                let (turn, text) = match &prompt.input {
+                    Input::Turn(id, text) => (Some(*id), text),
+                    Input::Rename(title) if self.rename_builtin => (None, title),
+                    Input::Rename(_) => return Poll::Ready(ExchangeInput::Written(Ok(false))),
+                };
+                let prefix = self.events.while_active(turn, || -> Poll<Result<()>> {
+                    ready!(write.reservation.poll(cx))?;
+                    if self.reader.has_partial() {
+                        #[cfg(debug_assertions)]
+                        if let Some(directory) =
+                            crate::hooks::exit_gate_directory("claude-partial-init")
+                        {
+                            let _ = crate::hooks::touch(&directory.join("partial-prompt-blocked"));
+                        }
+                        return Poll::Pending;
+                    }
+                    process::check_deadline(prompt.deadline)?;
+                    if write.frame.is_none() {
+                        let text = if turn.is_some() {
+                            text.clone()
+                        } else {
+                            format!("/rename {text}")
+                        };
+                        let message = codec::user(text, self.native_id.as_deref(), &write.id);
+                        write.frame =
+                            Some(transport::DirectWrite::new(self.input.clone(), message)?);
+                    }
+                    write
+                        .frame
+                        .as_mut()
+                        .expect("prepared frame")
+                        .poll_prefix(cx)
+                        .map_err(Error::from)
+                });
+                let Some(prefix) = prefix else {
+                    return Poll::Ready(ExchangeInput::Written(Ok(false)));
+                };
+                if let Err(error) = ready!(prefix) {
+                    return Poll::Ready(ExchangeInput::Written(Err(error)));
+                }
+                // Only the closing bytes can make the prefix a usable message.
+                // Check stdout again after the prefix has reached the pipe.
+                if !stdout_ended
+                    && let Poll::Ready(frame) = std::pin::pin!(self.reader.next()).poll(cx)
+                {
+                    return Poll::Ready(ExchangeInput::Frame(frame));
+                }
+                if self.reader.has_partial() {
+                    return Poll::Pending;
+                }
+                let committed = self.events.while_active(turn, || {
+                    write
+                        .frame
+                        .as_mut()
+                        .expect("prepared frame")
+                        .poll_commit(cx)
+                        .map(|result| result.map(|()| true).map_err(Error::from))
+                });
+                committed
+                    .unwrap_or(Poll::Ready(Ok(false)))
+                    .map(ExchangeInput::Written)
+            });
             tokio::select! {
                 biased;
                 error = self.writer.failure() => return Err(error.into()),
@@ -846,6 +973,8 @@ impl<'a> Connection<'a> {
                     Some(Control::SetMode { mode, deadline }) if !self.failed && !closing && self.turn.is_none() => {
                         let id = self.native_id.ok_or_else(codec::invalid)?;
                         let selection = ModelSelection { model: self.model, effort: self.effort };
+                        self.prompt = None;
+                        drop(self.input);
                         self.writer.finish().await?;
                         return Ok(Next::Reopen { mode, deadline, id, selection, title: self.title });
                     }
@@ -872,14 +1001,10 @@ impl<'a> Connection<'a> {
                         self.fail(error).await?;
                     } else {
                         self.complete_verification().await?;
+                        if let Some(prompt) = &mut self.prompt {
+                            prompt.policy_check = check_prompt_policy(self.settings.configured.as_ref());
+                        }
                         self.finish_turn().await?;
-                    }
-                }
-                result = checked(self.prompt.as_mut().and_then(|prompt| prompt.check.as_mut())) => {
-                    if let Err(error) = result {
-                        self.fail(error).await?;
-                    } else {
-                        self.prompt.as_mut().expect("checked prompt").check = None;
                     }
                 }
                 () = sleep_until(attest_by.unwrap_or_else(Instant::now)), if attest_by.is_some() => {
@@ -891,7 +1016,11 @@ impl<'a> Connection<'a> {
                 () = sleep_until(rename_by.unwrap_or_else(Instant::now)), if rename_by.is_some() => {
                     self.fail(Failure::new("provider_error", "Claude did not confirm the title change.").into()).await?;
                 }
-                frame = self.reader.next(), if !stdout_ended => {
+                input = io => match input {
+                    ExchangeInput::Checked(Ok(())) => {}
+                    ExchangeInput::Checked(Err(error)) | ExchangeInput::Written(Err(error)) => self.fail(error).await?,
+                    ExchangeInput::Written(Ok(written)) => self.input_written(written).await?,
+                    ExchangeInput::Frame(frame) => {
                     let Some(frame) = frame.map_err(read_failure)? else {
                         if self.settings.configured.is_some() && !self.failed
                             && self.verification.is_some()
@@ -906,18 +1035,22 @@ impl<'a> Connection<'a> {
                     if let Err(error) = self.receive(frame, closing).await {
                         self.fail(error).await?;
                     }
-                }
-                // A buffered early init takes precedence over prompt dispatch.
-                () = std::future::ready(()), if prompt_ready && !self.reader.has_partial() => {
-                    if !self.reader.has_partial() && let Err(error) = self.start_input().await {
-                        self.fail(error).await?;
+                    // Yield an unused reservation so any control traffic queued
+                    // by this frame can reach Claude ahead of the prompt.
+                    if let Some(prompt) = &mut self.prompt
+                        && prompt.write.as_ref().is_some_and(|write| write.frame.is_none())
+                    {
+                        prompt.write = None;
                     }
-                }
+                    }
+                },
             }
         }
     }
 
-    async fn stdout_closed(self) -> Result<Next> {
+    async fn stdout_closed(mut self) -> Result<Next> {
+        self.prompt = None;
+        drop(self.input);
         if self.settings.configured.is_some()
             && !self.failed
             && self.attested
@@ -946,7 +1079,7 @@ impl<'a> Connection<'a> {
         let deadline = control_deadline(timer);
         let store = self.store.clone();
         let pinned = self.pinned;
-        let check = Box::pin(process::bounded_fs(
+        let store_check = Box::pin(process::bounded_fs(
             stage,
             deadline,
             STORE_FAILURE,
@@ -955,41 +1088,54 @@ impl<'a> Connection<'a> {
         self.prompt = Some(Prompt {
             input,
             deadline,
-            check: Some(check),
+            store_check: Some(store_check),
+            policy_check: check_prompt_policy(self.settings.configured.as_ref()),
+            write: None,
         });
     }
 
-    async fn start_input(&mut self) -> Result<()> {
+    async fn input_written(&mut self, written: bool) -> Result<()> {
         let Prompt {
-            input, deadline, ..
+            input,
+            deadline,
+            write,
+            ..
         } = self.prompt.take().expect("ready prompt");
-        process::check_deadline(deadline)?;
-        if let Some(policy) = &self.settings.configured {
-            policy.check().await?;
-        }
-        let (id, text) = match input {
-            Input::Turn(id, text) => (id, text),
-            Input::Rename(title) => return self.start_rename(title, deadline).await,
-        };
-        let prompt_id = self.prompt_ids.next();
-        if self.events.send_if_active(Some(id), || {
-            self.send(codec::user(text, self.native_id.as_deref(), &prompt_id))
-        })? {
-            if self.settings.configured.is_some() {
-                self.configured_turn.prompt = Some(prompt_id.clone());
-                if !self.attested && self.verification.is_none() {
-                    self.attest_by = Some(deadline);
-                }
+        if !written {
+            if matches!(input, Input::Rename(_)) && !self.rename_builtin {
+                self.events
+                    .send(ProviderEvent::TitleResult(Err(rename_unavailable())))
+                    .await?;
             }
-            self.output.start_turn();
-            self.turn = Some(Turn {
-                id,
-                prompt_id,
-                interrupt: None,
-                interrupt_ack: false,
-                outcome: None,
-            });
+            return Ok(());
         }
+        let prompt_id = write.expect("written prompt").id;
+        let id = match input {
+            Input::Turn(id, _) => id,
+            Input::Rename(title) => {
+                self.rename = Some(Rename {
+                    title,
+                    prompt_id,
+                    deadline,
+                    notified: false,
+                });
+                return Ok(());
+            }
+        };
+        if self.settings.configured.is_some() {
+            self.configured_turn.prompt = Some(prompt_id.clone());
+            if !self.attested && self.verification.is_none() {
+                self.attest_by = Some(deadline);
+            }
+        }
+        self.output.start_turn();
+        self.turn = Some(Turn {
+            id,
+            prompt_id,
+            interrupt: None,
+            interrupt_ack: false,
+            outcome: None,
+        });
         Ok(())
     }
 
@@ -1004,6 +1150,10 @@ impl<'a> Connection<'a> {
             error
         };
         self.events.stop_grants(u64::MAX);
+        #[cfg(debug_assertions)]
+        if let Some(directory) = crate::hooks::exit_gate_directory("claude-prompt-write") {
+            let _ = crate::hooks::touch(&directory.join("prompt-revoked"));
+        }
         if self.settings.configured.is_some() && !self.failed {
             self.deferred.clear();
             if let Some(turn) = &self.turn {
@@ -1267,31 +1417,6 @@ impl<'a> Connection<'a> {
         self.events
             .send(ProviderEvent::TitleResult(Err(failure)))
             .await?;
-        Ok(())
-    }
-
-    async fn start_rename(&mut self, title: String, deadline: Instant) -> Result<()> {
-        if !self.rename_builtin {
-            self.events
-                .send(ProviderEvent::TitleResult(Err(rename_unavailable())))
-                .await?;
-            return Ok(());
-        }
-        let prompt_id = self.prompt_ids.next();
-        if self.events.send_if_active(None, || {
-            self.send(codec::user(
-                format!("/rename {title}"),
-                self.native_id.as_deref(),
-                &prompt_id,
-            ))
-        })? {
-            self.rename = Some(Rename {
-                title,
-                prompt_id,
-                deadline,
-                notified: false,
-            });
-        }
         Ok(())
     }
 

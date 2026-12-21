@@ -82,6 +82,7 @@ type EncodeApproval = Box<dyn Fn(&approval::Reply) -> Option<Value> + Send + Syn
 
 enum Outbound {
     Frame(Vec<u8>, Option<oneshot::Sender<()>>),
+    Pause(oneshot::Sender<()>, oneshot::Receiver<()>),
     TurnStart(Vec<u8>, Arc<ProviderEvents>, u64, oneshot::Sender<()>),
     Approval(Arc<ProviderEvents>, Box<approval::Dispatch>, EncodeApproval),
 }
@@ -164,6 +165,13 @@ impl Writer {
                             let _ = flushed.send(());
                         }
                     }
+                    Outbound::Pause(ready, resume) => {
+                        #[cfg(debug_assertions)]
+                        crate::hooks::pause_at("claude-prompt-write").await;
+                        if ready.send(()).is_ok() {
+                            let _ = resume.await;
+                        }
+                    }
                     Outbound::TurnStart(line, events, turn, revoked) => {
                         write_turn_start(&mut output, &line, &events, turn, revoked).await?;
                     }
@@ -228,6 +236,18 @@ impl Writer {
         self.enqueue(message, None)
     }
 
+    /// Pause at a frame boundary so the session driver can poll stdin and stdout together.
+    pub(crate) fn reserve(&self) -> io::Result<Reservation> {
+        let (ready, wait) = oneshot::channel();
+        let (resume, released) = oneshot::channel();
+        self.queue(Outbound::Pause(ready, released))?;
+        Ok(Reservation {
+            wait,
+            _resume: resume,
+            ready: false,
+        })
+    }
+
     pub(crate) fn turn_start(
         &self,
         message: Value,
@@ -261,6 +281,133 @@ impl Writer {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Provider input close timed out"))?
             .map_err(|_| writer_closed())?
+    }
+}
+
+pub(crate) struct Reservation {
+    wait: oneshot::Receiver<()>,
+    _resume: oneshot::Sender<()>,
+    ready: bool,
+}
+
+impl Reservation {
+    pub(crate) fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        if !self.ready {
+            ready!(Pin::new(&mut self.wait).poll(cx)).map_err(|_| writer_closed())?;
+            self.ready = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Provider stdin shared with a driver that reserves a frame boundary.
+#[derive(Clone)]
+pub(crate) struct SharedInput(Arc<std::sync::Mutex<Option<crate::process::ChildInput>>>);
+
+impl SharedInput {
+    pub(crate) fn new(input: crate::process::ChildInput) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(input))))
+    }
+
+    fn with_input<T>(
+        &self,
+        use_input: impl FnOnce(&mut crate::process::ChildInput) -> T,
+    ) -> io::Result<T> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(use_input)
+            .ok_or_else(writer_closed)
+    }
+}
+
+impl AsyncWrite for SharedInput {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.with_input(|input| Pin::new(input).poll_write(cx, bytes))?
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        self.with_input(|input| Pin::new(input).poll_flush(cx))?
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.with_input(|input| Pin::new(input).poll_shutdown(cx))?
+    }
+}
+
+impl Input for SharedInput {
+    const OVERLAPPED: bool = <crate::process::ChildInput as Input>::OVERLAPPED;
+
+    fn poll_write_completion(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        self.with_input(|input| input.poll_write_completion(cx))?
+    }
+
+    fn cancel_write(&mut self) {
+        let _ = self.with_input(Input::cancel_write);
+    }
+
+    fn abandon_write(&self) {
+        if let Some(mut input) = self.0.lock().unwrap().take() {
+            input.cancel_write();
+            input.abandon_write();
+        }
+    }
+}
+
+/// Poll a reserved frame while the driver can still prioritize provider stdout.
+pub(crate) struct DirectWrite {
+    input: SharedInput,
+    line: Vec<u8>,
+    offset: usize,
+}
+
+impl DirectWrite {
+    pub(crate) fn new(input: SharedInput, message: Value) -> io::Result<Self> {
+        Ok(Self {
+            input,
+            line: encode(message)?,
+            offset: 0,
+        })
+    }
+
+    pub(crate) fn poll_prefix(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        let end = self.line.len() - 2;
+        ready!(poll_frame(
+            &mut self.input,
+            cx,
+            &self.line,
+            &mut self.offset,
+            end
+        ))?;
+        // Confirm the prefix before submitting the closing brace and delimiter.
+        // Pending or cancelled prefixes cannot be parsed as a user message.
+        self.input.poll_write_completion(cx)
+    }
+
+    pub(crate) fn poll_commit(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        poll_frame(
+            &mut self.input,
+            cx,
+            &self.line,
+            &mut self.offset,
+            self.line.len(),
+        )
+    }
+}
+
+impl Drop for DirectWrite {
+    fn drop(&mut self) {
+        if self.offset != 0 && self.offset != self.line.len() {
+            self.input.abandon_write();
+        }
     }
 }
 

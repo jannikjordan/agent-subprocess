@@ -814,17 +814,6 @@ impl ProviderEvents {
         });
     }
 
-    /// Recheck the turn before sending a prompt that waited on attestation or a claim.
-    pub(crate) fn send_if_active<E>(
-        &self,
-        turn: Option<u64>,
-        send: impl FnOnce() -> std::result::Result<(), E>,
-    ) -> std::result::Result<bool, E> {
-        self.while_active(turn, send)
-            .transpose()
-            .map(|sent| sent.is_some())
-    }
-
     /// Keep a synchronous provider write poll ordered with revocation.
     pub(crate) fn while_active<T>(&self, turn: Option<u64>, send: impl FnOnce() -> T) -> Option<T> {
         let state = self.gate.lock().unwrap();
