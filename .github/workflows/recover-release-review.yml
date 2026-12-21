@@ -55,7 +55,8 @@ jobs:
     if: github.event_name == 'schedule' && needs.prepare-sync.outputs.pr != ''
     permissions:
       actions: write
-      statuses: read
+      checks: read
+      statuses: write
       contents: write
       pull-requests: write
     uses: ./.github/workflows/finish-sync.yml
