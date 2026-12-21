@@ -103,7 +103,7 @@ const OPT_IN_FIELDS: [&str; 11] = [
 const OPT_IN_EVENT_KINDS: [(&str, &str); 4] = [
     ("report", "reports"), ("usage", "run_usage"), ("tool_inventory", "tool_inventory"), ("app_tool", "app_tools"),
 ];
-const OPT_IN_RESULT_FIELDS: [(&str, &str); 2] = [("structured_output", "output_schema"), ("usage_summary", "run_usage")];
+const OPT_IN_RESULT_FIELDS: [(&str, &str); 3] = [("structured_output", "output_schema"), ("usage_summary", "run_usage"), ("tool_inventory", "tool_inventory")];
 const OPT_IN_ERROR_CODES: [(&str, &str); 3] = [
     ("output_invalid", "output_schema"),
     ("session_not_found", "resume_session_id"),

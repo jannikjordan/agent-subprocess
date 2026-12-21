@@ -1779,6 +1779,6 @@ to receive `event(kind="tool_inventory")`. The event's `tool_inventory`
 object carries `native_tools` and `mcp_servers`. Each server has
 `name`, `status`, `source` and `tools`. An unknown native or server
 tool list or unknown source is `null`. The latest usable observation is
-available on the result when known. An absent result member means
+available on the result when known and requested. An absent result member means
 unavailable. The SDK can use an older core with the inventory unavailable.
 Both event kinds use the ordinary run event sequence and truncation rules.

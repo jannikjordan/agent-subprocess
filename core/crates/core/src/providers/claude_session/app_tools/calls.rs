@@ -22,8 +22,15 @@ pub(crate) struct ToolEvent {
 struct Call {
     name: String,
     input: Option<String>,
-    result: Option<String>,
+    result: Option<(String, bool)>,
     denied: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Assistant,
+    PartialAssistant,
+    User,
 }
 
 #[derive(Default)]
@@ -58,9 +65,20 @@ impl Calls {
         }
         match kind {
             "assistant" | "user" => {
+                if frame["message"]
+                    .get("role")
+                    .is_some_and(|role| role != kind)
+                {
+                    return Err(bad().into());
+                }
+                let origin = if kind == "assistant" {
+                    Origin::Assistant
+                } else {
+                    Origin::User
+                };
                 if let Some(blocks) = frame["message"]["content"].as_array() {
                     for block in blocks {
-                        self.block(block, config, writer, true)?;
+                        self.block(block, config, writer, origin)?;
                     }
                 } else if kind == "assistant" || !frame["message"]["content"].is_string() {
                     return Err(bad().into());
@@ -69,12 +87,21 @@ impl Calls {
             "stream_event" => {
                 let event = &frame["event"];
                 match event["type"].as_str() {
-                    Some("content_block_start") => {
-                        self.block(&event["content_block"], config, writer, false)?
-                    }
+                    Some("content_block_start") => self.block(
+                        &event["content_block"],
+                        config,
+                        writer,
+                        Origin::PartialAssistant,
+                    )?,
                     Some("message_start") => {
+                        if event["message"]
+                            .get("role")
+                            .is_some_and(|role| role != "assistant")
+                        {
+                            return Err(bad().into());
+                        }
                         for block in event["message"]["content"].as_array().ok_or_else(bad)? {
-                            self.block(block, config, writer, false)?;
+                            self.block(block, config, writer, Origin::PartialAssistant)?;
                         }
                     }
                     Some(
@@ -160,14 +187,14 @@ impl Calls {
         block: &Value,
         config: &Config,
         writer: &Writer,
-        complete: bool,
+        origin: Origin,
     ) -> Result<()> {
         let bad = || Failure::protocol("Claude sent malformed app_tools content or call metadata.");
         match block["type"].as_str() {
-            Some("tool_use") => {
+            Some("tool_use") if origin != Origin::User => {
                 let name = block["name"].as_str().ok_or_else(bad)?;
                 let id = tool_inventory::label(&block["id"]).ok_or_else(bad)?;
-                let input = if complete {
+                let input = if origin == Origin::Assistant {
                     Some(fingerprint(
                         block
                             .get("input")
@@ -185,15 +212,15 @@ impl Calls {
                     call.input = Some(input);
                 }
             }
-            Some("tool_result") => {
+            Some("tool_result") if origin == Origin::User => {
                 let id = tool_inventory::label(&block["tool_use_id"]).ok_or_else(bad)?;
                 let call = self.items.get_mut(id).ok_or_else(bad)?;
                 let error = match block.get("is_error") {
                     Some(error) => error.as_bool().ok_or_else(bad)?,
                     None => false,
                 };
-                let result = fingerprint(block)?;
-                if call.result.as_ref().is_some_and(|prior| *prior != result) {
+                let result = (fingerprint(block)?, error);
+                if call.denied || call.result.as_ref().is_some_and(|prior| *prior != result) {
                     return Err(bad().into());
                 }
                 if call.result.replace(result).is_none() {
@@ -206,6 +233,7 @@ impl Calls {
                     );
                 }
             }
+            Some("tool_use" | "tool_result") => return Err(bad().into()),
             Some("text" | "thinking" | "redacted_thinking") => {}
             Some(_) => {
                 return Err(
@@ -241,6 +269,12 @@ impl Calls {
         if call.name != name {
             return Err(Failure::protocol(
                 "Claude reused an app_tools call ID for a different tool.",
+            )
+            .into());
+        }
+        if denied && call.result.as_ref().is_some_and(|(_, error)| !error) {
+            return Err(Failure::protocol(
+                "Claude denied a tool call after reporting its success.",
             )
             .into());
         }

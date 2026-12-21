@@ -1,16 +1,17 @@
 //! Supervisor enrollment and local managed-policy checks for a restricted worker.
 
 use super::{policy_failure, unsupported};
-use crate::failure::Failure;
+use crate::failure::{Failure, Result as CoreResult};
 use crate::platform::{self, Platform};
-use crate::process::{self, Spec};
+use crate::process::{self, Spec, Stop};
 use crate::providers::Provider;
 use crate::user_cli::screen::Screen;
 use serde::Deserialize;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
@@ -23,6 +24,7 @@ struct Enrollment {
     prefix: Vec<String>,
     credential_store: PathBuf,
     credential_store_identity: Vec<i128>,
+    credential_identity: Vec<i128>,
     login_generation: String,
     policy_generation: String,
     expires_at: u64,
@@ -47,7 +49,8 @@ impl Sources {
         }
         let worker = worker()?;
         let root = match platform {
-            Platform::Darwin => "/private/etc/agent-subprocess/app-tools",
+            // A Keychain account can change independently of the files in CLAUDE_CONFIG_DIR.
+            Platform::Darwin => return None,
             Platform::Linux => "/etc/agent-subprocess/app-tools",
             Platform::Win32 => return None,
         };
@@ -81,22 +84,6 @@ impl Sources {
                     "managed_policy_unresolved",
                     "Claude managed policy could not be ruled out on this host.",
                 ));
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let name = platform::account_name().ok_or_else(|| {
-                    policy_failure(
-                        "managed_policy_unresolved",
-                        "Could not resolve the worker account for managed policy checks.",
-                    )
-                })?;
-                let root = Path::new("/Library/Managed Preferences");
-                let domain = "com.anthropic.claudecode.plist";
-                for path in [root.join(domain), root.join(name).join(domain)] {
-                    if screen.read_bytes(&path).map_err(unresolved)?.is_some() {
-                        return Err(present());
-                    }
-                }
             }
         }
         if !screen
@@ -144,22 +131,46 @@ impl Sources {
     }
 }
 
-pub(super) struct Policy {
+pub(crate) struct Policy {
     source: Sources,
     record: Enrollment,
     deadline: Instant,
 }
 
 impl Policy {
-    pub(super) fn acquire(
+    pub(super) async fn acquire(
         platform: Platform,
         executable: Option<&[String]>,
-        cwd: &Path,
+        cwd: Option<&Path>,
+        stop: &Stop,
         deadline: Instant,
-    ) -> Result<Self, Failure> {
+    ) -> CoreResult<Arc<Self>> {
         let source = Sources::host(platform).ok_or_else(|| {
             unsupported("Claude app_tools cannot resolve this worker's managed policy.")
         })?;
+        let executable = executable.map(<[String]>::to_vec);
+        let cwd = cwd.map(Path::to_owned);
+        Ok(Arc::new(
+            bounded(stop, deadline, move || {
+                Self::load(
+                    source,
+                    platform,
+                    executable.as_deref(),
+                    cwd.as_deref(),
+                    deadline,
+                )
+            })
+            .await?,
+        ))
+    }
+
+    fn load(
+        source: Sources,
+        platform: Platform,
+        executable: Option<&[String]>,
+        cwd: Option<&Path>,
+        deadline: Instant,
+    ) -> Result<Self, Failure> {
         let record = source.read(deadline)?;
         let policy = Self {
             source,
@@ -175,8 +186,9 @@ impl Policy {
         };
         if selected.as_ref() != Some(&record.executable)
             || executable.map_or(&[][..], |argv| &argv[1..]) != record.prefix
-            || record.credential_store.starts_with(cwd)
-            || policy.source.record.starts_with(cwd)
+            || cwd.is_some_and(|cwd| {
+                record.credential_store.starts_with(cwd) || policy.source.record.starts_with(cwd)
+            })
         {
             return Err(policy_failure(
                 "enrollment_mismatch",
@@ -198,8 +210,10 @@ impl Policy {
         crate::claims::Store::new(Provider::Claude, Some(self.record.credential_store.clone()))
     }
 
-    pub(super) fn environment(&self) -> Vec<(OsString, OsString)> {
-        let mut env = process::restricted_environment();
+    pub(super) fn environment(
+        &self,
+        mut env: Vec<(OsString, OsString)>,
+    ) -> Vec<(OsString, OsString)> {
         env.retain(|(name, _)| !name.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
         env.push((
             "CLAUDE_CONFIG_DIR".into(),
@@ -227,6 +241,12 @@ impl Policy {
                 != Some(&self.record.executable_identity)
             || identity(&self.record.credential_store, true).as_ref()
                 != Some(&self.record.credential_store_identity)
+            || identity(
+                &self.record.credential_store.join(".credentials.json"),
+                false,
+            )
+            .as_ref()
+                != Some(&self.record.credential_identity)
         {
             return Err(policy_failure(
                 "enrollment_changed",
@@ -237,9 +257,22 @@ impl Policy {
             .local_policy(&self.record.credential_store, self.deadline)
     }
 
-    pub(super) fn check_spec(&self, spec: &Spec) -> Result<(), Failure> {
+    pub(crate) async fn validate(
+        self: &Arc<Self>,
+        stop: &Stop,
+        deadline: Instant,
+    ) -> CoreResult<()> {
+        let policy = Arc::clone(self);
+        bounded(stop, deadline.min(self.deadline), move || policy.check()).await
+    }
+
+    pub(crate) fn check_spec(
+        &self,
+        spec: &Spec,
+        environment: &[(OsString, OsString)],
+    ) -> Result<(), Failure> {
         let prefix = self.argv();
-        if !spec.argv.starts_with(&prefix) || spec.env != self.environment() {
+        if !spec.argv.starts_with(&prefix) || spec.env != environment {
             return Err(policy_failure(
                 "enrollment_mismatch",
                 "Claude app_tools enrollment does not cover the provider launch.",
@@ -247,6 +280,37 @@ impl Policy {
         }
         self.check()
     }
+}
+
+async fn bounded<T: Send + 'static>(
+    stop: &Stop,
+    deadline: Instant,
+    check: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> CoreResult<T> {
+    let by = deadline.min(Instant::now() + Duration::from_secs(1));
+    let result = process::before_stop(
+        process::bounded_fs(
+            "app-tools-policy",
+            by,
+            "Claude app_tools policy could not be checked.",
+            check,
+        ),
+        stop,
+        deadline,
+    )
+    .await?;
+    if by < deadline
+        && result
+            .as_ref()
+            .is_err_and(|error| error.code() == Some("timeout"))
+    {
+        return Err(policy_failure(
+            "managed_policy_unresolved",
+            "Claude app_tools policy could not be checked within its filesystem budget.",
+        )
+        .into());
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -330,6 +394,8 @@ pub(super) fn fixture(directory: &Path, binary: &Path, prefix: String) -> Source
     };
     let store = directory.join("credentials");
     fs::create_dir(&store).unwrap();
+    let credentials = store.join(".credentials.json");
+    fs::write(&credentials, "synthetic login revision").unwrap();
     let record = serde_json::json!({
         "worker": source.worker,
         "executable": binary,
@@ -337,6 +403,7 @@ pub(super) fn fixture(directory: &Path, binary: &Path, prefix: String) -> Source
         "prefix": [prefix],
         "credential_store": store,
         "credential_store_identity": identity(&store, true).unwrap(),
+        "credential_identity": identity(&credentials, false).unwrap(),
         "login_generation": "login-1",
         "policy_generation": "policy-1",
         "expires_at": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 600,
@@ -360,5 +427,28 @@ impl Sources {
 
     pub(super) fn managed(&self) -> &Path {
         &self.managed_root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_does_not_wait_for_a_stalled_policy_lookup() {
+        let (cancel, stop) = process::stop_channel();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let check = bounded(&stop, Instant::now() + Duration::from_secs(2), move || {
+            entered.send(()).unwrap();
+            let _ = paused.recv();
+            Ok(())
+        });
+        let (failure, ()) = tokio::join!(check, async {
+            waiting.await.unwrap();
+            cancel.request(process::StopReason::Cancel);
+        });
+        resume.send(()).unwrap();
+        assert_eq!(failure.unwrap_err().code(), Some("cancelled"));
     }
 }

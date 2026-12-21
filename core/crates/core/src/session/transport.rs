@@ -143,6 +143,11 @@ impl Input for crate::process::ChildInput {
 #[cfg(test)]
 tokio::task_local! { pub(crate) static TEST_APPROVAL_HOLD: std::sync::Arc<ApprovalHold>; }
 #[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_PROMPT_HOLD: Arc<ApprovalHold>;
+    pub(crate) static TEST_PROMPT_BYTES: Arc<std::sync::atomic::AtomicUsize>;
+}
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct ApprovalHold {
     pub entered: tokio::sync::Notify,
@@ -158,6 +163,8 @@ impl Writer {
         approval_gate: &'static str,
     ) -> Self {
         let (queue, mut pending) = mpsc::channel::<Outbound>(capacity);
+        #[cfg(test)]
+        let prompt_hold = TEST_PROMPT_HOLD.try_with(Arc::clone).ok();
         let worker = tokio::spawn(async move {
             let mut prompt: Option<Box<GuardedPrompt>> = None;
             loop {
@@ -199,6 +206,11 @@ impl Writer {
                                 .is_some_and(|sender| !sender.is_closed())
                         }) {
                             return Err(io::Error::other("A provider prompt is already queued"));
+                        }
+                        #[cfg(test)]
+                        if let Some(hold) = &prompt_hold {
+                            hold.entered.notify_one();
+                            hold.resume.notified().await;
                         }
                         #[cfg(debug_assertions)]
                         crate::hooks::pause_at("claude-prompt-write").await;
@@ -292,6 +304,8 @@ impl Writer {
             gate: Arc::clone(&gate),
             authorize: Box::new(authorize),
             started: Some(started),
+            #[cfg(test)]
+            bytes: TEST_PROMPT_BYTES.try_with(Arc::clone).ok(),
         })))?;
         Ok(PromptReceipt {
             receipt: Some(receipt),
@@ -473,6 +487,8 @@ struct GuardedPrompt {
     gate: Arc<PromptGate>,
     authorize: Box<AuthorizePrompt>,
     started: Option<oneshot::Sender<()>>,
+    #[cfg(test)]
+    bytes: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl GuardedPrompt {
@@ -507,6 +523,10 @@ impl GuardedPrompt {
         }
         (self.authorize)(&mut || {
             let count = ready!(Pin::new(&mut *output).poll_write(cx, &self.line))?;
+            #[cfg(test)]
+            if let Some(bytes) = &self.bytes {
+                bytes.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            }
             if count == 0 {
                 return Poll::Ready(Err(writer_closed()));
             }

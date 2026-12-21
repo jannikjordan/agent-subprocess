@@ -614,7 +614,7 @@ pub(crate) async fn run(
                     error
                 }), native_session_id: None,
                 actual_model: state.model.take(), usage: None,
-                usage_summary, tool_inventory: state.tool_inventory.take(), structured_output: None,
+                usage_summary, tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events), structured_output: None,
             }
         })
     }).await;

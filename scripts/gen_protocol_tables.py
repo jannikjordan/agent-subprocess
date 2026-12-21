@@ -406,6 +406,13 @@ def render_python(data: dict) -> str:
     lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
     lines.append(f"NATIVE_TOOL_RULES = {native_tool_rules()!r}")
     lines.append(f"APP_TOOLS_NATIVE = {tuple(load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
+    app_reasons = load("common")["$defs"]["run_error"]["else"]["then"]["oneOf"]
+    app_codes = {
+        reason: branch["properties"]["code"]["const"]
+        for branch in app_reasons for reason in branch["properties"]["reason"]["enum"]
+        if reason != "workspace_untrusted"
+    }
+    lines.append(f"APP_TOOLS_ERROR_REASONS = {app_codes!r}")
     lines.append(f"NATIVE_TOOL_CANDIDATES = frozenset({native_tool_candidates()!r})")
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")

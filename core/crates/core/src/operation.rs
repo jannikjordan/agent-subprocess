@@ -354,6 +354,7 @@ struct RunState<'a> {
     decoder: Decoder,
     answer_bytes: usize,
     inventory_events: bool,
+    app_policy: Option<Arc<claude_session::app_tools::Policy>>,
     writer: &'a Writer,
     claim: Option<Claim>,
     schema: Option<SchemaRun>,
@@ -708,9 +709,11 @@ async fn execute(
     }
     check_executable(request.executable.as_deref())?;
     if let Some(config) = &request.app_tools {
-        return crate::providers::claude_session::app_tools::run(
+        // Keep the control-stream driver off the legacy run futures' stack.
+        state.app_policy = Some(Box::pin(claude_session::app_tools::run(
             request, config, &cwd, &mut state.decoder, state.writer, stop, deadline,
-        ).await;
+        )).await?);
+        return Ok(());
     }
     let selection = match &opt_in {
         Some((selection, _)) => *selection,
@@ -931,23 +934,30 @@ pub struct RunOutcome {
     claim: Option<Claim>,
     schema_file: Option<SchemaFile>,
     claude_profile_directory: Option<ProfileDirectory>,
+    app_policy: Option<Arc<claude_session::app_tools::Policy>>,
+    inventory_events: bool,
     structured_output: Option<Box<RawValue>>,
 }
 
 impl RunOutcome {
     /// Build the `finished` result after cleanup settles or reaches its bound.
     /// An invalid frame received during cleanup still wins.
-    pub fn finish(self, stop: &Stop, cleanup: Option<Failure>) -> RunResult {
+    pub async fn finish(self, stop: &Stop, cleanup: Option<Failure>, deadline: Instant) -> RunResult {
         drop(self.schema_file);
         let profile_cleanup = self
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
         let release_error = Claim::release(self.claim).err();
-        let error = if stop.reason() == Some(StopReason::Invalid) {
-            Some(Failure::invalid_frame())
-        } else {
-            self.error.or(cleanup).or(profile_cleanup).or(release_error)
-        };
+        let mut error = self.error.or(cleanup).or(profile_cleanup).or(release_error);
+        if error.is_none() && let Some(policy) = &self.app_policy {
+            error = policy.validate(stop, deadline).await.err().map(Error::into_failure);
+            if error.is_none() {
+                error = if stop.is_set() { Some(Failure::cancelled()) } else { check_deadline(deadline).err() };
+            }
+        }
+        if stop.reason() == Some(StopReason::Invalid) {
+            error = Some(Failure::invalid_frame());
+        }
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
             Some("timeout") => "timed_out",
@@ -965,10 +975,20 @@ impl RunOutcome {
             actual_model: decoder.actual_model,
             usage: decoder.usage,
             usage_summary: decoder.usage_summary.and_then(crate::run_usage::RunUsage::known),
-            tool_inventory: decoder.tool_inventory,
+            tool_inventory: decoder.tool_inventory.filter(|_| self.inventory_events),
             structured_output: self.structured_output.filter(|_| error.is_none()),
         }
     }
+}
+
+pub(crate) fn isolated_claude_environment(profiles: &ProfileDirectory) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env = restricted_environment();
+    env.retain(|(key, _)| {
+        !key.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR")
+            && !key.eq_ignore_ascii_case("ANTHROPIC_PROFILE")
+    });
+    env.push(("ANTHROPIC_CONFIG_DIR".into(), profiles.path().as_os_str().into()));
+    env
 }
 
 /// Run one provider session and return its outcome.
@@ -984,6 +1004,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
             .collect_usage(request.run_usage),
         answer_bytes: 0,
         inventory_events: request.inventory_events,
+        app_policy: None,
         writer,
         claim: None,
         schema: None,
@@ -1002,15 +1023,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         // Claude can load Anthropic profiles even with --safe-mode --restricted.
         // Keep subscription credentials in their usual store and isolate profiles.
         let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
-        let mut env = restricted_environment();
-        env.retain(|(key, _)| {
-            !key.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR")
-                && !key.eq_ignore_ascii_case("ANTHROPIC_PROFILE")
-        });
-        env.push((
-            "ANTHROPIC_CONFIG_DIR".into(),
-            profiles.path().as_os_str().into(),
-        ));
+        let env = isolated_claude_environment(profiles);
         crate::process::CHILD_ENVIRONMENT
             .scope(env, execute(&request, &mut state, stop, deadline))
             .await
@@ -1034,6 +1047,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         claim: state.claim,
         schema_file: state.schema_file,
         claude_profile_directory,
+        app_policy: state.app_policy,
+        inventory_events: state.inventory_events,
         structured_output: state.structured_output,
     }
 }
@@ -1248,26 +1263,7 @@ async fn probe_provider(
                         .insert("user_cli/ephemeral/answer_deltas".into(), json!(configured));
                 }
                 route_checks.insert("user_cli/ephemeral".into(), json!(configured));
-                let app_minimum = claude_session::app_tools::minimum(provider, platform);
-                let app_problem = match app_minimum {
-                    Some(_) if executable.is_none() && claude_session::app_tools::default_candidate(platform)
-                        .is_none_or(|path| installation.argv.first() != Some(&path.into_os_string())) =>
-                    {
-                        Some("Select the enrolled Claude executable explicitly to check app_tools on that candidate.".to_owned())
-                    }
-                    Some(minimum) => match version_facts.app_tools_failure(minimum) {
-                        Some(problem) => Some(problem.message),
-                        None => installation.missing(&[&account, &claude_session::app_tools::requirements()]).await?,
-                    },
-                    None => Some(claude_session::app_tools::availability_problem(provider).to_owned()),
-                };
-                Ok(json!({
-                    "route_checks": route_checks,
-                    "app_tools": {
-                        "problem": app_problem,
-                        "minimum_version": app_minimum.map(|[a, b, c]| format!("{a}.{b}.{c}")),
-                    },
-                }))
+                Ok(json!({"route_checks": route_checks}))
             }
             .await;
             // Observational usage receipts use the base route checks above.
@@ -1468,14 +1464,12 @@ pub(crate) async fn provider_info_for(
             info.feature_checks = Some(json!({operation: facts}));
         }
     }
-    if operation == Some("run")
-        && let Some(checks) = &mut info.feature_checks
-        && checks["run"].get("app_tools").is_none()
-    {
-        checks["run"]["app_tools"] = json!({
-            "problem": claude_session::app_tools::availability_problem(provider),
-            "minimum_version": null,
-        });
+    if operation == Some("run") && let Some(checks) = &mut info.feature_checks {
+        if let Some(platform) = platform::current() {
+            checks["run"]["app_tools"] = Box::pin(claude_session::app_tools::discovery(
+                provider, platform, executable, info.executable.as_deref(), stop, deadline,
+            )).await;
+        }
     }
     info
 }

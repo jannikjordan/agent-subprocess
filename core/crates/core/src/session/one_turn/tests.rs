@@ -1214,6 +1214,37 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn configured_claude_inventory_at_init_is_negotiated_and_fail_closed() {
+        for (requested, malformed) in [(true, false), (false, false), (true, true)] {
+            let (case, mut request, fixture) = setup(None, None);
+            request.inventory_events = requested;
+            edit(&case, |scenario| {
+                let script = scenario["session"]["script"].as_array_mut().unwrap();
+                let init = script.iter_mut().filter_map(|step| step.get_mut("send"))
+                    .find(|frame| frame["type"] == "system" && frame["subtype"] == "init").unwrap();
+                init["tools"] = if malformed { json!(["Read", "Read"]) } else { json!(["Read", "mcp__fixture__lookup"]) };
+                init["mcp_servers"] = json!([{"name":"fixture","status":"connected","source":"project"}]);
+            });
+            let (result, frames) = case.run(request, fixture).await;
+            let events: Vec<_> = frames.iter().filter(|frame| frame["kind"] == "tool_inventory").collect();
+            let inventory = result["result"].get("tool_inventory");
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+            if requested && !malformed {
+                let expected = json!({
+                    "native_tools":["Read"],
+                    "mcp_servers":[{"name":"fixture","status":"connected","source":"project","tools":["lookup"]}]
+                });
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0]["tool_inventory"], expected);
+                assert_eq!(inventory, Some(&expected));
+            } else {
+                assert!(inventory.is_none());
+                assert!(events.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn configured_claude_completes_a_tool_only_turn_with_empty_text() {
         for result_text in [None, Some("")] {
             let (case, request, fixture) = setup(None, None);

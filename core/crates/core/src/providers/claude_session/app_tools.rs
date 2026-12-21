@@ -17,7 +17,7 @@ use crate::providers::{
 };
 use crate::session::{CONTROL_QUEUE, CONTROL_TIMEOUT, transport};
 use crate::tool_inventory::{self, ToolInventory};
-use policy::Policy;
+pub(crate) use policy::Policy;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -31,6 +31,7 @@ use tokio::time::{Instant, sleep_until};
 const POLL: Duration = Duration::from_millis(250);
 const FIRST_MCP_RETRY: Duration = Duration::from_millis(25);
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
+const RELEASE_LEASE: Duration = Duration::from_millis(50);
 
 #[cfg(test)]
 tokio::task_local! { static TEST_STARTUP_BUDGET: Duration; }
@@ -280,10 +281,62 @@ pub(crate) fn requirements() -> Launch {
     launch(&example, Some("haiku"), Some("low"))
 }
 
-pub(crate) fn check_spawn(spec: &Spec) -> std::result::Result<(), Failure> {
-    ACTIVE_POLICY
-        .try_with(|policy| policy.check_spec(spec))
-        .unwrap_or(Ok(()))
+pub(crate) fn spawn_policy() -> Option<Arc<Policy>> {
+    ACTIVE_POLICY.try_with(Arc::clone).ok()
+}
+
+pub(crate) async fn discovery(
+    provider: Provider,
+    platform: platform::Platform,
+    executable: Option<&[String]>,
+    candidate: Option<&str>,
+    stop: &Stop,
+    deadline: Instant,
+) -> Value {
+    let minimum = minimum(provider, platform);
+    let probe = async {
+        let minimum = minimum.ok_or_else(|| unsupported(availability_problem(provider)))?;
+        let policy = Policy::acquire(platform, executable, None, stop, deadline).await?;
+        if policy
+            .argv()
+            .first()
+            .map(|path| platform::display_path(path))
+            .as_deref()
+            != candidate
+        {
+            return Err(unsupported("Select the enrolled Claude executable explicitly to check app_tools on that candidate.").into());
+        }
+        let profiles = crate::platform::schema_file::profile_directory::ProfileDirectory::new()?;
+        let env = policy.environment(crate::operation::isolated_claude_environment(&profiles));
+        let result = ACTIVE_POLICY
+            .scope(
+                Arc::clone(&policy),
+                process::CHILD_ENVIRONMENT.scope(env, async {
+                    let check = crate::operation::probe_directory(provider)?;
+                    let account = crate::auth::account_launch(provider, check.path())?;
+                    let mut installation = Installation::new(
+                        provider,
+                        policy.argv(),
+                        check.path(),
+                        stop,
+                        deadline,
+                        HelpCache::default(),
+                    );
+                    installation.require_version(minimum, "app_tools").await?;
+                    installation.check(&[&account, &requirements()]).await?;
+                    if let Some(problem) = installation.problem {
+                        return Err(Failure::new("unsupported_setting", problem).into());
+                    }
+                    Ok::<_, crate::failure::Error>(())
+                }),
+            )
+            .await;
+        result.and(profiles.cleanup().map_err(Into::into))
+    };
+    json!({
+        "problem": probe.await.err().map(|error| error.into_failure().message),
+        "minimum_version": minimum.map(|[a, b, c]| format!("{a}.{b}.{c}")),
+    })
 }
 
 pub(crate) async fn run(
@@ -294,21 +347,23 @@ pub(crate) async fn run(
     writer: &Writer,
     stop: &Stop,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<Arc<Policy>> {
     let platform = crate::operation::check_platform()?;
     let minimum = minimum(request.provider, platform)
         .ok_or_else(|| unsupported(availability_problem(request.provider)))?;
-    let policy = Arc::new(Policy::acquire(
+    let policy = Policy::acquire(
         platform,
         request.executable.as_deref(),
-        cwd,
+        Some(cwd),
+        stop,
         deadline,
-    )?);
+    )
+    .await?;
     let model = request.selection.model.as_deref();
     let effort = request.selection.effort.as_deref();
     crate::providers::validate_model_effort(model, effort)?;
     let run = launch(config, model, effort);
-    let env = policy.environment();
+    let env = policy.environment(process::restricted_environment());
     ACTIVE_POLICY
         .scope(
             Arc::clone(&policy),
@@ -362,11 +417,11 @@ pub(crate) async fn run(
                     classify_policy_conflict,
                 )
                 .await?;
-                policy.check()?;
-                Ok(())
+                Ok::<_, crate::failure::Error>(())
             }),
         )
-        .await
+        .await?;
+    Ok(policy)
 }
 
 fn classify_policy_conflict(error: crate::failure::Error, stderr: &str) -> crate::failure::Error {
@@ -500,6 +555,7 @@ impl Turn<'_> {
         let mut sent = false;
         let mut initialized = false;
         let mut initialized_model: Option<String> = None;
+        let prompt_id = codec::PromptIds::default().next();
         let mut server_identity = None;
         let mut calls = Calls::default();
         let mut answer_bytes = 0;
@@ -529,8 +585,14 @@ impl Turn<'_> {
                 .into());
             }
             if now >= next_policy {
-                self.policy.check()?;
-                next_policy = now + POLL;
+                self.policy.validate(self.stop, self.deadline).await?;
+                if !sent && receipt.is_some() {
+                    let checked = Instant::now();
+                    gate.checked_until(self.startup.min(checked + RELEASE_LEASE));
+                    next_policy = checked + RELEASE_LEASE / 2;
+                } else {
+                    next_policy = Instant::now() + POLL;
+                }
             }
             if expired(next_status) {
                 next_status = None;
@@ -568,7 +630,6 @@ impl Turn<'_> {
                 () = sleep_until(wake) => continue,
                 accepted = poll_fn(|cx| receipt.as_mut().unwrap().started(cx)), if receipt.is_some() && !sent => {
                     if !accepted {
-                        self.policy.check()?;
                         return Err(Failure::protocol("Claude app_tools prompt release was withdrawn.").into());
                     }
                     sent = true;
@@ -617,6 +678,7 @@ impl Turn<'_> {
                                 || server.get("scope").is_some_and(|value| value != "dynamic")
                                 || reported_launch.is_some_and(|launch| {
                                     !launch.is_object()
+                                        || launch.get("type").is_some_and(|kind| kind != "stdio")
                                         || launch.get("command").is_some_and(|command| command != &self.config.command)
                                         || launch.get("args").is_some_and(|args| args != &json!(self.config.args))
                                 })
@@ -636,23 +698,20 @@ impl Turn<'_> {
                             next_status = Some(Instant::now() + POLL);
                         }
                         if ready && !sent && receipt.is_none() {
-                            self.policy.check()?;
+                            self.policy.validate(self.stop, self.startup).await?;
+                            let checked = Instant::now();
+                            next_policy = checked + RELEASE_LEASE / 2;
                             if self.request.inventory_events {
                                 self.writer.event(RunEvent::ToolInventory(inventory.clone()));
                             }
                             self.decoder.tool_inventory = Some(inventory);
                             let stop = self.stop.clone();
-                            let policy = self.policy.clone();
-                            gate.checked_until(self.startup);
+                            gate.checked_until(self.startup.min(checked + RELEASE_LEASE));
                             gate.attest(transport::Attestation::Verified, None);
-                            let mut ids = codec::PromptIds::default();
                             receipt = Some(input.as_ref().unwrap().guarded_prompt_with(
-                                codec::user(self.request.prompt.clone(), None, &ids.next()),
+                                codec::user(self.request.prompt.clone(), None, &prompt_id),
                                 Arc::clone(&gate),
                                 move |write| {
-                                    if policy.check().is_err() {
-                                        return Some(std::task::Poll::Ready(Ok(None)));
-                                    }
                                     stop.with_reason(|stop| {
                                         (stop.is_none() && Instant::now() < startup).then(write)
                                     })
@@ -686,12 +745,10 @@ impl Turn<'_> {
                     if (kind == "result" || frame.get("session_id").is_some()) && frame["session_id"] != native_id {
                         return Err(mismatch("Claude reported a contradictory app_tools session ID.").into());
                     }
-                    if frame.get("model").is_some_and(|model| {
-                        !model.as_str().zip(self.decoder.actual_model.as_deref())
-                            .is_some_and(|(reported, expected)| configured::model_matches(expected, reported))
-                    }) || frame.get("effort").zip(self.request.selection.effort.as_deref()).is_some_and(|(reported, expected)| reported != expected) {
-                        return Err(mismatch("Claude reported a contradictory app_tools model or effort.").into());
+                    if codec::prompt_match(&frame, &prompt_id) == Some(false) {
+                        return Err(mismatch("Claude reported a contradictory app_tools prompt ID.").into());
                     }
+                    self.check_turn_selection(&frame)?;
                     if self.decoder.terminal {
                         return Err(Failure::protocol("Claude sent a turn record after its terminal result.").into());
                     }
@@ -711,6 +768,33 @@ impl Turn<'_> {
                 }
             }
         }
+    }
+
+    fn check_turn_selection(&self, frame: &Value) -> Result<()> {
+        let model = self
+            .decoder
+            .actual_model
+            .as_deref()
+            .expect("attested model");
+        let models = [
+            frame.get("model"),
+            frame["message"].get("model"),
+            frame["event"]["message"].get("model"),
+        ];
+        if models.into_iter().flatten().any(|reported| {
+            !reported
+                .as_str()
+                .is_some_and(|reported| configured::model_matches(model, reported))
+        }) || frame
+            .get("effort")
+            .zip(self.request.selection.effort.as_deref())
+            .is_some_and(|(reported, expected)| reported != expected)
+        {
+            return Err(
+                mismatch("Claude reported a contradictory app_tools model or effort.").into(),
+            );
+        }
+        Ok(())
     }
 
     fn attest_init(&self, frame: &Value, initial_model: Option<&str>) -> Result<ToolInventory> {

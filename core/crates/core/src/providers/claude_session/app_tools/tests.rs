@@ -241,6 +241,16 @@ async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
             "protocol_error",
         ),
     ];
+    refused.push((
+        "contradictory config transport",
+        json!({
+            "mcpServers":[{
+                "name":"app", "source":"dynamic", "status":"connected",
+                "config":{"type":"http"}, "tools":[{"name":"ping"}],
+            }]
+        }),
+        "permission_denied",
+    ));
     for status in ["failed", "needs-auth", "disconnected"] {
         refused.push((
             status,
@@ -269,7 +279,15 @@ async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
             script.push(json!({"exit":0}));
         }
         let fake = Fake::new(script);
-        let (result, _) = fake.run().await;
+        let bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (result, _) = transport::TEST_PROMPT_BYTES
+            .scope(Arc::clone(&bytes), fake.run())
+            .await;
+        assert_eq!(
+            bytes.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "{name}"
+        );
         assert_eq!(
             result["error"]["code"],
             code,
@@ -495,43 +513,50 @@ async fn app_tools_invalid_enrollment_and_managed_policy_launch_nothing() {
 
 #[tokio::test]
 async fn app_tools_active_enrollment_invalidation_stops_a_quiet_run() {
-    let mut script = starting();
-    script.extend([
-        response(json!({"mcpServers":[server("connected")]})),
-        json!({"expect":{"type":"user"}}),
-    ]);
-    let fake = Fake::new(script);
-    update(&fake, |scenario| {
-        scenario["session"]["script"]
-            .as_array_mut()
-            .unwrap()
-            .extend([
-                init(&fake, &[]),
-                json!({"touch":"initialized"}),
-                json!({"wait_for_file":"never"}),
-            ])
-    });
-    let seen = fake.directory.join("initialized");
-    let source = &fake.source;
-    let (result, _) = fake
-        .run_with(|_| async move {
-            let by = Instant::now() + Duration::from_secs(8);
-            while !seen.exists() {
-                assert!(Instant::now() < by);
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            source.modify("policy_generation", json!("policy-2"));
-        })
-        .await;
-    assert_eq!(
-        result["error"]["reason"], "enrollment_changed",
-        "{result:?}"
-    );
-    assert!(
-        transcript(&fake)
-            .iter()
-            .any(|frame| frame["type"] == "user")
-    );
+    for credential_change in [false, true] {
+        let mut script = starting();
+        script.extend([
+            response(json!({"mcpServers":[server("connected")]})),
+            json!({"expect":{"type":"user"}}),
+        ]);
+        let fake = Fake::new(script);
+        update(&fake, |scenario| {
+            scenario["session"]["script"]
+                .as_array_mut()
+                .unwrap()
+                .extend([
+                    init(&fake, &[]),
+                    json!({"touch":"initialized"}),
+                    json!({"wait_for_file":"never"}),
+                ])
+        });
+        let seen = fake.directory.join("initialized");
+        let source = &fake.source;
+        let credential = fake.directory.join("credentials/.credentials.json");
+        let (result, _) = fake
+            .run_with(|_| async move {
+                let by = Instant::now() + Duration::from_secs(8);
+                while !seen.exists() {
+                    assert!(Instant::now() < by);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if credential_change {
+                    fs::write(credential, "changed active synthetic login").unwrap();
+                } else {
+                    source.modify("policy_generation", json!("policy-2"));
+                }
+            })
+            .await;
+        assert_eq!(
+            result["error"]["reason"], "enrollment_changed",
+            "{result:?}"
+        );
+        assert!(
+            transcript(&fake)
+                .iter()
+                .any(|frame| frame["type"] == "user")
+        );
+    }
 }
 
 #[test]
@@ -566,6 +591,11 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
     for case in [
         "input_conflict",
         "result_conflict",
+        "denial_after_success",
+        "partial_settlement",
+        "wrong_prompt_uuid",
+        "wrong_assistant_model",
+        "wrong_stream_model",
         "pending",
         "drift",
         "mode",
@@ -595,6 +625,33 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
                     settlement["content"] = json!("Two");
                     steps.push(wrap("user", settlement));
                 }
+                "denial_after_success" => {
+                    steps.push(wrap("user", settlement.clone()));
+                    let mut terminal = result();
+                    terminal["send"]["permission_denials"] =
+                        json!([{"tool_name":"mcp__app__ping","tool_use_id":"toolu_1"}]);
+                    steps.push(terminal);
+                }
+                "partial_settlement" => {
+                    steps.push(json!({"send":{"type":"stream_event","event":{
+                        "type":"content_block_start","content_block":settlement
+                    }}}));
+                    steps.push(result());
+                }
+                "wrong_prompt_uuid" => {
+                    steps.push(wrap("user", settlement));
+                    let mut terminal = result();
+                    terminal["send"]["user_message_uuid"] = json!(ID);
+                    steps.push(terminal);
+                }
+                "wrong_assistant_model" => {
+                    steps.push(json!({"send":{"type":"assistant","message":{
+                        "model":"claude-opus-4-7","content":[{"type":"text","text":"Never deliver"}]
+                    }}}))
+                }
+                "wrong_stream_model" => steps.push(json!({"send":{"type":"stream_event","event":{
+                    "type":"message_start","message":{"model":"claude-opus-4-7","content":[]}
+                }}})),
                 "pending" => steps.push(result()),
                 "drift" => steps.extend([
                     expect("mcp_status"),
@@ -618,7 +675,8 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
             result["error"]["code"],
             match case {
                 "drift" | "timeout" => "provider_error",
-                "mode" => "permission_denied",
+                "mode" | "wrong_prompt_uuid" | "wrong_assistant_model" | "wrong_stream_model" =>
+                    "permission_denied",
                 _ => "protocol_error",
             },
             "{case}: {result:?}"
@@ -652,4 +710,220 @@ async fn app_tools_rejects_unqualified_version_and_missing_capability_before_ses
             fake.observed()
         );
     }
+}
+
+#[tokio::test]
+async fn app_tools_cancellation_after_attestation_keeps_the_writer_closed() {
+    let mut script = starting();
+    script.extend([
+        response(json!({"mcpServers":[server("connected")]})),
+        json!({"expect_eof": true}),
+    ]);
+    let fake = Fake::new(script);
+    let hold = Arc::new(transport::ApprovalHold::default());
+    let bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (result, events) = transport::TEST_PROMPT_HOLD
+        .scope(
+            Arc::clone(&hold),
+            transport::TEST_PROMPT_BYTES.scope(
+                Arc::clone(&bytes),
+                fake.run_with(|stop| async move {
+                    tokio::time::timeout(Duration::from_secs(8), hold.entered.notified())
+                        .await
+                        .unwrap();
+                    stop.request(process::StopReason::Cancel);
+                    hold.resume.notify_one();
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(result["status"], "cancelled", "{result}");
+    assert!(events.iter().any(|event| event["kind"] == "tool_inventory"));
+    assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(transcript(&fake).len(), 2);
+    assert!(fake.observed().iter().any(|row| row["stdin_eof"] == true));
+}
+
+#[tokio::test]
+async fn app_tools_rechecks_at_spawn_and_after_orphan_settlement() {
+    let fake = Fake::new(vec![]);
+    let source = fake.source.clone();
+    let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+    let marked = attempts.clone();
+    let (refusal, _) = crate::run_test_hooks::BEFORE_SPAWN
+        .scope(
+            Box::new(move |_| {
+                marked.set(marked.get() + 1);
+                source.modify("policy_generation", json!("revoked-before-spawn"));
+                Ok(())
+            }),
+            fake.run(),
+        )
+        .await;
+    assert_ne!(attempts.get(), 0);
+    assert_eq!(refusal["error"]["reason"], "enrollment_changed");
+    assert!(fake.observed().is_empty());
+
+    let fake = Fake::new(vec![]);
+    let source = fake.source.clone();
+    let (refusal, _) = crate::run_test_hooks::BEFORE_PROVIDER_EXEC
+        .scope(
+            Box::new(move || source.modify("policy_generation", json!("revoked-before-exec"))),
+            fake.run(),
+        )
+        .await;
+    assert_eq!(
+        refusal["error"]["reason"], "enrollment_changed",
+        "{refusal}"
+    );
+    assert!(fake.observed().is_empty());
+
+    let mut script = starting();
+    script.extend([
+        response(json!({"mcpServers":[server("connected")]})),
+        json!({"expect":{"type":"user"}}),
+    ]);
+    let fake = Fake::new(script);
+    update(&fake, |scenario| {
+        scenario["session"]["script"]
+            .as_array_mut()
+            .unwrap()
+            .extend([init(&fake, &[]), result()])
+    });
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    let (outcome, _) = crate::run_test_hooks::SETTLEMENT
+        .scope(
+            std::cell::RefCell::new(Some(crate::run_test_hooks::SettlementGate {
+                entered,
+                resume: paused,
+            })),
+            fake.run_with(|_| async {
+                waiting.await.unwrap();
+                fake.source
+                    .modify("policy_generation", json!("revoked-during-settlement"));
+                resume.send(()).unwrap();
+            }),
+        )
+        .await;
+    assert_eq!(
+        outcome["error"]["reason"], "enrollment_changed",
+        "{outcome}"
+    );
+    assert!(outcome["text"].is_null());
+}
+
+#[tokio::test]
+async fn app_tools_refuses_in_place_credential_changes() {
+    let fake = Fake::new(vec![]);
+    fs::write(
+        fake.directory.join("credentials/.credentials.json"),
+        "changed synthetic login",
+    )
+    .unwrap();
+    let (result, _) = fake.run().await;
+    assert_eq!(result["error"]["reason"], "enrollment_changed", "{result}");
+    assert!(fake.observed().is_empty());
+}
+
+#[tokio::test]
+async fn app_tools_discovery_checks_enrollment_and_uses_the_bound_environment() {
+    process::start_test_spawner();
+    let fake = Fake::new(vec![]);
+    update(&fake, |scenario| {
+        scenario["record_env"] = json!(["CLAUDE_CONFIG_DIR", "ANTHROPIC_CONFIG_DIR"])
+    });
+    let binary = fake.request["executable"][0].as_str().unwrap();
+    let argv: Vec<_> = fake.request["executable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_owned())
+        .collect();
+    let (_, stop) = process::stop_channel();
+    let clocks = Instant::now() + Duration::from_secs(5);
+    let query = || {
+        discovery(
+            Provider::Claude,
+            platform::current().unwrap(),
+            Some(&argv),
+            Some(binary),
+            &stop,
+            clocks,
+        )
+    };
+    let facts = crate::evidence::APP_TOOLS_TEST_MINIMUM
+        .scope(
+            [2, 1, 353],
+            policy::TEST_SOURCES.scope(fake.source.clone(), query()),
+        )
+        .await;
+    assert!(facts["problem"].is_null(), "{facts}");
+    let observed = fake.observed();
+    let probes: Vec<_> = observed
+        .iter()
+        .filter(|row| row.get("argv").is_some())
+        .collect();
+    assert!(!probes.is_empty());
+    assert!(
+        probes.iter().all(|row| row["env"]["CLAUDE_CONFIG_DIR"]
+            == json!(fake.directory.join("credentials"))
+            && row["env"]["ANTHROPIC_CONFIG_DIR"].is_string()
+            && row["kind"] != "session"),
+        "{probes:?}"
+    );
+    fake.source.remove();
+    let facts = crate::evidence::APP_TOOLS_TEST_MINIMUM
+        .scope(
+            [2, 1, 353],
+            policy::TEST_SOURCES.scope(fake.source.clone(), query()),
+        )
+        .await;
+    assert!(facts["problem"].is_string());
+    assert_eq!(fake.observed(), observed);
+}
+
+#[tokio::test]
+async fn app_tools_revoked_writer_drains_only_control_bytes_through_eof() {
+    use tokio::io::AsyncReadExt;
+    let (pipe, mut witness) = tokio::io::duplex(16);
+    let hold = Arc::new(transport::ApprovalHold::default());
+    let writer = transport::TEST_PROMPT_HOLD
+        .scope(Arc::clone(&hold), async {
+            transport::Writer::new(pipe, CONTROL_QUEUE, "Claude", "claude-approval-write")
+        })
+        .await;
+    let gate = Arc::new(transport::PromptGate::new(None));
+    // Use a pipe with a live writer so stdout reaches Drained instead of EOF.
+    let (_provider, from_provider) = tokio::io::duplex(16);
+    let mut stdout = transport::Reader::<_, Value>::new(BufReader::new(from_provider));
+    let frame = codec::control("init", "initialize");
+    let expected = transport::encode(frame.clone()).unwrap();
+    let mut transcript = vec![0; expected.len()];
+    writer.send(frame).unwrap();
+    witness.read_exact(&mut transcript).await.unwrap();
+    gate.attest(transport::Attestation::Verified, None);
+    gate.checked_until(Instant::now() + Duration::from_secs(2));
+    poll_fn(|cx| {
+        assert!(gate.poll_stdout(&mut stdout, cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    let (cancel, stop) = process::stop_channel();
+    let mut receipt = writer
+        .guarded_prompt_with(
+            codec::user(PROMPT.to_owned(), None, ID),
+            gate,
+            move |write| stop.with_reason(|stop| stop.is_none().then(write)),
+        )
+        .unwrap();
+    hold.entered.notified().await;
+    cancel.request(process::StopReason::Cancel);
+    hold.resume.notify_one();
+    assert!(!poll_fn(|cx| receipt.started(cx)).await);
+    let (finished, read) = tokio::join!(writer.finish(), witness.read_to_end(&mut transcript));
+    assert!(finished.is_ok());
+    assert_eq!(read.unwrap(), 0);
+    assert_eq!(transcript, expected);
+    drop(receipt);
 }

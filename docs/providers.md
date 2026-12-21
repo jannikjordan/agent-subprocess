@@ -13,8 +13,9 @@ for chat.
 
 ## Feature support
 
-`S` = supported on a live-verified route. `R` = refused with
-`RunSettingError` at run entry. See the footnotes for coverage and limits.
+`S` = supported on a live-verified route. `R` = refused before provider
+launch. Static SDK refusals raise `RunSettingError`. See the footnotes for
+coverage and limits.
 
 | Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -31,7 +32,7 @@ for chat.
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Typed run usage](#run-usage) | N | N | N | N | N | N |
-| [Claude app tools](#app-tool-runs) | P | R | P | R | P | R |
+| [Claude app tools](#app-tool-runs) | P | R | P | R | R | R |
 | [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | N | N | N | N | N |
 | [Structured output](#structured-output) [6] | S | S | S | S | S | S |
@@ -1083,7 +1084,8 @@ on stdin and stdout. It loads one dynamic stdio MCP server named `app`.
 The app supplies its exact tool allowlist. The optional native allowlist
 accepts `Read`, `Grep` and `Glob` and defaults to empty. Production cells
 remain disabled pending [live qualification](verification.md#claude-app-tools).
-Codex returns `unsupported_setting` before launch.
+Codex and Windows workers return `unsupported_setting` before launch.
+macOS also requires a way to attest changes to the active Keychain login.
 
 The launch uses `--restricted`, strict MCP configuration, empty setting
 sources and explicit settings for disabling hooks, connectors, fast mode
@@ -1096,8 +1098,8 @@ mode. See the [permission boundary](session-contract.md#app-tools).
 
 ## Run tool inventory
 
-Claude restricted and configured runs read the tool inventory from
-`system/init`. The app profile first publishes `mcp_status`, with native
+Claude restricted and configured runs publish the tool inventory when
+`system/init` arrives. The app profile first publishes `mcp_status`, with native
 tools unknown until init. The inventory includes only names, server
 status, provenance and known tool lists.
 

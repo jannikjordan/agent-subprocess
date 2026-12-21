@@ -1070,13 +1070,17 @@ afterward. The spike did not qualify the route.
 The opt-in SDK checks in `tests/test_live_app_tools.py` take a
 supervisor-prepared manifest from `AGENT_SUBPROCESS_LIVE_APP_TOOLS`.
 Use a qualification build on an enrolled worker. The manifest supplies
-the `claude` executable and prefix and a `rows` object named by the
-test's required rows. Each row supplies a scratch `cwd`, app `server`,
-`allowed_tools`, fixture `prompt`, `deadline_seconds`, expected
-`status` and numeric `witness_counts` keyed by absolute path. Optional
-row members cover `args`, `native_tools`, `error_code`, expected
-`phases`, whether to check `full_inventory` and a `cancel_at` witness.
-The supervisor supplies the per-row broker grants, independently records
-provider frame order and marker counts, makes any planned policy changes,
-and revokes the grant before raising a cancellation witness. Ordinary
-test discovery skips the live suite when the manifest is absent.
+the `claude` executable and prefix and the exact `rows` set named in the
+test. Each row supplies a scratch `cwd`, fixture `prompt`,
+`deadline_seconds` and a `witnesses` object mapping the required witness
+names to independent absolute counter paths. The test owns expected
+outcomes and counter deltas. App rows also supply the `server` executable
+and optional literal `args`. The app-only and native rows require two
+successful calls to `ping` and `lookup`, each with one correlated call ID
+and result. The restricted resume row supplies a previous `resume_session_id`.
+The configured row loads `Read` and an MCP server named `fixture` with
+one tool named `lookup`.
+The supervisor supplies the per-row broker grants, captures provider
+frame order and named controls, and revokes the grant before raising the
+`grant_revoked` witness used for cancellation. Ordinary test discovery
+skips the live suite when the manifest is absent.
