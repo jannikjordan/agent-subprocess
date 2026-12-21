@@ -140,7 +140,6 @@ class TurnLimitTransportTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCa
         with (patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
               patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN_ID)),
               patch.object(_run_rules, "host_os", return_value="darwin"),
-              patch.object(_run_rules._tables, "NATIVE_TURN_BOUNDS", (1, 3)),
               patch.object(_run_rules._tables, "RUN_EVIDENCE", evidence)):
             async with Client().start(request) as run:
                 events = [event async for event in run.events()]

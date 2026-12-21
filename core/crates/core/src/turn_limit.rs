@@ -18,19 +18,6 @@ pub(crate) fn add_to_launch(launch: &mut Launch, max_turns: i32) {
     launch.args.extend([FLAG.to_owned(), max_turns.to_string()]);
 }
 
-#[cfg(test)]
-tokio::task_local! {
-    pub(crate) static TEST_NATIVE_BOUNDS: (i32, i32);
-}
-
-fn native_bounds() -> Option<(i32, i32)> {
-    #[cfg(test)]
-    if let Ok(bounds) = TEST_NATIVE_BOUNDS.try_with(|bounds| *bounds) {
-        return Some(bounds);
-    }
-    crate::run_rules::NATIVE_TURN_BOUNDS
-}
-
 /// Check the request shape and packaged live evidence before probing a CLI.
 pub(crate) fn check(request: &RunFrame, platform: Platform) -> Result<(), Failure> {
     if request.permissions == "app_tools" || request.app_tools.is_some() {
@@ -57,12 +44,6 @@ pub(crate) fn check(request: &RunFrame, platform: Platform) -> Result<(), Failur
         || !crate::evidence::supports_turn_limit(route, request.executable.as_deref())
     {
         return Err(unsupported("Native turn limits (max_turns) are unverified for this run."));
-    }
-    let Some((low, high)) = native_bounds() else {
-        return Err(unsupported("The accepted native max_turns range is unverified."));
-    };
-    if request.max_turns.is_none_or(|value| !(low..=high).contains(&value)) {
-        return Err(unsupported(format!("This route supports max_turns from {low} to {high}.")));
     }
     Ok(())
 }

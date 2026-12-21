@@ -711,14 +711,15 @@ is limited to macOS. [Live verification matrix](verification.md#run-usage-qualif
 
 All routes currently return `limit_unsupported`. The first candidate is a
 fresh ephemeral Claude print run with `permissions="workspace_read"` on
-macOS and default options. It requires a passing live Haiku receipt with
-verified native bounds. Requests outside those bounds fail before CLI launch.
+macOS and default options. It requires a passing live Haiku receipt.
 Installation discovery and run inventory require Claude Code 2.1.353 or
 later and check the other flags in scoped help. Claude can accept
 `--max-turns` even when help omits it.
-The core verifies the result's session attribution, cutoff count, output
-drain and exit status at runtime. It returns `protocol_error` if Claude
-reports an overrun. Extra turns may already have run by then.
+The core verifies session attribution, output drain and exit status at
+runtime. An `error_max_turns` result can report the requested count.
+It can also report one more if its terminal reason is `max_turns`.
+Other counts above the cap return `protocol_error`. Extra turns may
+already have run by then.
 Claude `app_tools` with `max_turns` returns `limit_unsupported` before launch.
 On December 21, 2026, Claude Code 2.1.353 print help did not declare
 `--max-turns`, so the macOS candidate stayed unqualified.

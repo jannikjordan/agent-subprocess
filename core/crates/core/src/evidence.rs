@@ -257,7 +257,7 @@ pub(crate) fn supports_turn_limit(route: RunRoute, _executable: Option<&[String]
     if let Some(allowed) = test_run_route(route, _executable) {
         return allowed;
     }
-    run_rules::NATIVE_TURN_BOUNDS.is_some() && run_rules::EVIDENCE.contains(&(
+    run_rules::EVIDENCE.contains(&(
         feature, route.provider.name(), route.platform.name(),
         route.permission.name(), route.retention.name(),
     ))

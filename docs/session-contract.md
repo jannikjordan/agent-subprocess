@@ -151,8 +151,9 @@ are hidden from representations.
 
 ## Native turn limit
 
-`RunRequest.max_turns` is a keyword-only positive integer. The wire accepts
-values up to 2,147,483,647. Claude's native bounds await live verification.
+`RunRequest.max_turns` is a keyword-only integer. The library accepts
+values from 1 to 2,147,483,647 and returns `invalid_request` for integers
+outside that range.
 The default `None` leaves the provider's turn behavior in effect. The core
 requires native enforcement on a qualified route with a compatible Claude
 installation. An ineligible request raises `RunSettingError` with code
@@ -161,8 +162,10 @@ or an incompatible CLI settles the handle with the same code.
 [Provider eligibility](providers.md#native-turn-limit)
 Claude `app_tools` also rejects `max_turns` with `limit_unsupported`.
 
-The cutoff contract applies once a route is qualified. When Claude confirms
-that it reached the limit and exits as expected,
+The cutoff contract applies once a route is qualified. Claude can report
+the requested count in an `error_max_turns` result or report one more if
+the terminal reason is `max_turns`. When Claude confirms the cutoff and
+exits as expected,
 the result has `status="failed"`, `error.code="limit_turns"` and
 `limits_hit=("max_turns",)`. The core builds `partial_text` from answer
 snapshots and deltas within its 4 MiB answer budget. An empty string means
