@@ -31,7 +31,7 @@ pub(crate) struct LaunchAdmission {
 }
 
 impl LaunchAdmission {
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn prepare(
         config: &super::Config,
         cwd: &Path,

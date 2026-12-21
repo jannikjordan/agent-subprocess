@@ -1509,6 +1509,11 @@ mod darwin_descendants {
 }
 
 impl Tree {
+    #[cfg(target_os = "linux")]
+    pub(super) fn leader_pid(&self) -> u32 {
+        self.pid as u32
+    }
+
     /// Observe the leader's exit without reaping it.
     fn exited(&mut self) -> Option<i32> {
         if self.code.is_some() || self.reaped {

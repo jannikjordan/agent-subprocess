@@ -15,10 +15,14 @@ fn main() {
 }
 
 /// Serve a command line. The SDKs start the core without arguments, so a
-/// release build refuses any before it says hello, reads stdin or starts a
-/// provider; only a debug build knows the discovery probe.
+/// release build refuses public arguments before reading stdin or starting
+/// a provider. The Linux shim first authenticates its private channel.
 #[cfg_attr(not(debug_assertions), allow(unused_variables))]
 fn command_line(arguments: &[OsString]) -> i32 {
+    #[cfg(target_os = "linux")]
+    if let Some(status) = agent_subprocess_core::maybe_app_mcp_shim(arguments) {
+        return status;
+    }
     #[cfg(debug_assertions)]
     if let [flag, provider] = arguments
         && flag == "--test-discover"

@@ -69,6 +69,14 @@ const INVALID_FRAME_EXIT: i32 = 2;
 /// Exit status when the core cannot set up its own runtime.
 const STARTUP_EXIT: i32 = 70;
 
+/// Serve the internal, kernel-authenticated Linux MCP shim transport.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn maybe_app_mcp_shim(arguments: &[std::ffi::OsString]) -> Option<i32> {
+    use providers::claude_session::app_tools::shim;
+    matches!(arguments, [arg] if arg == shim::ARGUMENT).then(shim::stdio)
+}
+
 /// Serve one operation on stdin and stdout, then exit.
 pub fn main_entry() -> ! {
     process::lead_own_group();

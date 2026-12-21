@@ -186,16 +186,13 @@ pub(crate) struct Policy {
     deadline: Instant,
     revoked: tokio::sync::watch::Sender<bool>,
     #[cfg(target_os = "linux")]
-    supervisor: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    supervisor: std::sync::Mutex<Option<Supervision>>,
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for Policy {
-    fn drop(&mut self) {
-        if let Some(task) = self.supervisor.get_mut().unwrap().take() {
-            task.abort();
-        }
-    }
+struct Supervision {
+    control: Arc<super::supervisor::Control>,
+    containment: super::containment::Containment,
 }
 
 impl Policy {
@@ -311,9 +308,10 @@ impl Policy {
             let socket = self.source.record.with_extension("sock");
             let stream = super::supervisor::connect(&socket, stop, deadline).await?;
             let control = super::supervisor::attach(
-                stream, operation, &self.record.policy_generation, self.revoked.clone(), stop, deadline,
+                stream, operation, &self.record.policy_generation, self.lock_id, self.revoked.clone(), stop, deadline,
             ).await?;
-            *self.supervisor.lock().unwrap() = Some(control);
+            let containment = super::containment::Containment::open(&control.cgroup)?;
+            *self.supervisor.lock().unwrap() = Some(Supervision { control: Arc::new(control), containment });
             Ok(())
         }
         #[cfg(not(target_os = "linux"))]
@@ -321,6 +319,42 @@ impl Policy {
             let _ = (operation, stop, deadline);
             Err(unsupported("This platform has no qualified app tools supervisor channel.").into())
         }
+    }
+
+    pub(super) async fn seal(&self, stop: &Stop, deadline: Instant) -> CoreResult<()> {
+        #[cfg(test)]
+        if self.source.fixture {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let control = self.supervisor.lock().unwrap().as_ref()
+                .map(|supervisor| Arc::clone(&supervisor.control)).ok_or_else(unverified)?;
+            tokio::select! {
+                biased;
+                () = self.wait_revoked() => Err(super::revoked().into()),
+                result = control.seal(stop, deadline) => result,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (stop, deadline);
+            Err(unverified().into())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn requires_live_relay(&self) -> bool {
+        !self.source.fixture
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_member(&self, pid: u32) -> Result<(), Failure> {
+        #[cfg(test)]
+        if self.source.fixture {
+            return Ok(());
+        }
+        self.supervisor.lock().unwrap().as_ref().ok_or_else(unverified)?.containment.check(pid)
     }
 
     pub(super) async fn wait_revoked(&self) {
@@ -335,6 +369,11 @@ impl Policy {
     pub(crate) fn while_live<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
         let state = self.revoked.borrow();
         (!*state).then(action)
+    }
+
+    pub(super) fn under_generation<T>(&self, write: impl FnOnce() -> T) -> Result<T, Failure> {
+        let _generation = self.current_generation().map_err(|_| super::revoked())?;
+        self.while_live(write).ok_or_else(super::revoked)
     }
 
     fn check_host(&self) -> Result<(), Failure> {

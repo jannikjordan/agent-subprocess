@@ -607,10 +607,22 @@ async fn start_child_in_mode(
     #[cfg(test)]
     crate::run_test_hooks::before_spawn(&spec).map_err(StartFailure::before_spawn)?;
     let mut child = spawn_contained_with_status(spec, stop, deadline, mode, None).await?;
+    #[cfg(target_os = "linux")]
+    let child_pid = child.tree.leader_pid();
+    #[cfg(target_os = "linux")]
+    let _ = app_tools::shim::CLI_PID.try_with(|published| published.send_replace(child_pid));
     let started = async {
         #[cfg(unix)]
         if let Ok(policy) = app_tools::upstream::ACTIVE.try_with(Arc::clone) {
             return child.tree.start_with(Some(Box::pin(async {
+                #[cfg(target_os = "linux")]
+                if let Some(operation) = app_tools::spawn_policy() {
+                    bounded_fs(hook_label!("app-upstream-cgroup"), deadline, "The upstream MCP cgroup could not be verified.", move || {
+                        operation.check_member(child_pid)
+                    }).await?;
+                } else if !cfg!(test) {
+                    return Err(app_tools::unsupported("App tools upstream launch requires an enrolled operation cgroup.").into());
+                }
                 bounded_fs(hook_label!("app-upstream-exec"), deadline, "The upstream MCP executable could not be verified.", move || {
                     policy.check_executable()
                 }).await?;
@@ -625,6 +637,13 @@ async fn start_child_in_mode(
             return child.tree.start_with(Some(Box::pin(async {
                 #[cfg(test)]
                 crate::run_test_hooks::before_provider_exec();
+                #[cfg(target_os = "linux")]
+                {
+                    let operation = Arc::clone(&policy);
+                    bounded_fs(hook_label!("app-claude-cgroup"), deadline, "The app tools cgroup could not be verified.", move || {
+                        operation.check_member(child_pid)
+                    }).await?;
+                }
                 policy.validate(stop, deadline).await?;
                 if stop.is_set() {
                     return Err(Failure::cancelled().into());

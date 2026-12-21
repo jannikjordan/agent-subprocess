@@ -1809,3 +1809,9 @@ The app omits workspace trust and approval settings. The receiver rejects
 duplicate keys. App-only admission, `system_prompt`, and typed interactive
 inventory are gated separately. Current cores reject app-only admission
 before provider launch.
+
+The candidate Linux one-shot transport stages output before publishing a
+success. Publication requires a sealed broker grant, a current generation and
+one nonblocking pipe write. An oversized success frame or a missing atomic
+pipe produces a failure. The qualification path withholds the prompt until
+the provider's pre-prompt guarantees can be established.

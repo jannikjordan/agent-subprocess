@@ -1146,12 +1146,31 @@ the extra turns may already have run.
 
 ## Claude app tools
 
+### Linux two-turn spike
+
+Claude Code 2.1.353 on Linux with explicit Haiku completed two turns. The
+terminal model usage identifies `claude-haiku-5-5`. This is an observation
+from the scratch probe. Each qualification row still needs its own receipt.
+
+| Checklist | Observation |
+| --- | --- |
+| Launch and environment | The fixture's parent PID matched the Claude PID. Its argv identified the fixture and `--serve`. The synthetic MCP env name appeared in the fixture and was absent from the controller's Claude launch environment. This proves static per-server env delivery in the observed launch. The logs do not establish exclusivity among other Claude children or control-stream env delivery. |
+| Startup | Correlated `initialize` reported `current_permission_mode: "dontAsk"` and the Claude PID. It supplied no complete tool inventory or workspace. The first `mcp_status` reported the single server as `pending`. The probe sent the first user frame about 103 ms before the fixture started. The fixture received an opaque request, replied method-not-found, and then completed MCP `initialize`, `notifications/initialized`, and `tools/list`. Claude's first `system/init` arrived about 124 ms after the first user frame. It and the second init showed only the app tool, `dontAsk`, and `apiKeySource: "none"`. Init also reported plugin entries whose provenance is unresolved. |
+| Turn attribution | Both turns followed user input, `tool_use`, MCP `tools/call` and reply, `tool_result`, then successful `result`. The first post-result `mcp_status` preceded the second user frame. MCP carried `_meta["claudecode/toolUseId"]` and a progress token, but no authenticated turn token, turn-open acknowledgment or end marker. The separate log redaction maps do not establish equality between the MCP and Claude tool IDs. |
+| Drift and shutdown | Both post-turn status replies showed the same connected inventory and `serverInfo`. No unique server-instance ID or identifiable policy or inventory notification appeared. Two upstream calls completed. The controller closed stdin and Claude exited zero about 114 ms later. The fixture emitted no EOF record, so this trace gives no fixture shutdown or containment witness. |
+
+Use the shim channel for core-issued turn tokens and end markers. A shim must
+attribute each incoming request before stamping it. An idle status reply,
+empty queues or a marker emitted solely because stdout reported `result` cannot
+prove that a later MCP request belongs to the next turn. Keep multi-turn app
+admission closed until attribution is proven. Keep the app run closed until
+the pre-prompt, containment and broker/publication gates have evidence.
+
 Full qualification is pending. Run each row on every proposed OS and
 architecture with explicit Haiku. Record the Claude version, exact argv,
 frame order, signal fields and independent effect markers. Keep credentials
-and transcripts out of Git. The Claude Code 2.1.353 Haiku spike observed
-the connected app MCP inventory before the prompt and `system/init`
-afterward. The spike did not qualify the route.
+and transcripts out of Git. An earlier separate probe observed connected app
+MCP inventory before its prompt. Neither probe qualified the route.
 
 | Live row | Evidence to collect | Result |
 | --- | --- | --- |
@@ -1190,11 +1209,12 @@ can be enabled:
 
 | Worker | Additional live evidence |
 | --- | --- |
-| Linux Claude, per architecture | Verify admitted upstream argv, empty inherited environment, cgroup membership and exclusive shim authentication. Exercise wrong-peer, wrong-token and reconnect refusals. Record turn-open acknowledgement before the prompt, token and sequence correlation, withheld stale requests, the ordered end marker and broker seal before the next send. Verify that instruction-like results cannot authorize another tool. Repeat system-text checks on each app route with positive and no-text controls and inherited instruction exclusion. Record inventory delivery independently. |
+| Linux Claude, per architecture | Verify admitted upstream argv, empty inherited environment, cgroup membership, cleanup after core death and exclusive shim authentication. Exercise wrong-peer, wrong-token and reconnect refusals. Capture the effective mode and complete tool inventory before the prompt. Correlate Claude tool-use IDs with MCP requests, record the turn-open acknowledgement, token and sequence, withheld stale requests, and ordered end marker. Witness the broker seal before the next send, zero post-fence effects and zero success frames when revocation races with backpressure. Verify that instruction-like results cannot authorize another tool. Repeat system-text checks on each app route with positive and no-text controls and inherited instruction exclusion. Record inventory delivery independently. |
 | macOS Claude | Establish Keychain enrollment, equivalent containment and shim peer identity before repeating the Linux app rows. |
 | Windows Claude | Establish independent enrollment, handle allowlisting and containment before repeating the app rows. |
 | macOS and Linux, Claude and Codex | Fresh ephemeral `ask` interactive `user_cli` with `auto_deny`: capture a manual positive control, an automatic denial with zero effects, and a successful next turn. Use Claude Haiku and Codex gpt-6-luna low. |
 
 Run each app row with explicit Claude Haiku and record CLI help, version,
 ordered control frames, effect counters and cleanup. Production remains
-closed pending the relay handoff, supervisor fence and these receipts.
+closed pending live proof of the relay handoff, supervisor fence and the
+other rows above.

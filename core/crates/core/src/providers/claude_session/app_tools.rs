@@ -1,7 +1,17 @@
 //! Fresh Claude print runs whose app MCP inventory is verified before stdin release.
 
 mod calls;
+#[cfg(target_os = "linux")]
+mod containment;
 mod policy;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) mod publication;
+#[cfg(any(test, target_os = "linux"))]
+mod relay;
+#[cfg(target_os = "linux")]
+pub(crate) mod shim;
+#[cfg(any(test, target_os = "linux"))]
+mod shim_turn;
 #[cfg(any(test, target_os = "linux"))]
 mod supervisor;
 #[cfg(test)]
@@ -283,6 +293,10 @@ fn same_names(actual: &[String], expected: &[String]) -> bool {
 }
 
 fn launch(config: &Config, model: Option<&str>, effort: Option<&str>) -> Launch {
+    launch_with_mcp(config, model, effort, config.mcp_config())
+}
+
+fn launch_with_mcp(config: &Config, model: Option<&str>, effort: Option<&str>, mcp: String) -> Launch {
     let base = crate::providers::claude_launch(
         Permission::PromptOnly,
         model,
@@ -301,7 +315,7 @@ fn launch(config: &Config, model: Option<&str>, effort: Option<&str>) -> Launch 
             }
             "--mcp-config" | "--settings" | "--tools" => {
                 let value = match arg.as_str() {
-                    "--mcp-config" => config.mcp_config(),
+                    "--mcp-config" => mcp.clone(),
                     "--tools" => config.native_tools.join(","),
                     _ => r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fastMode":false,"autoMemoryEnabled":false}"#.to_owned(),
                 };
@@ -435,6 +449,14 @@ pub(crate) async fn run(
     let model = request.selection.model.as_deref();
     let effort = request.selection.effort.as_deref();
     crate::providers::validate_model_effort(model, effort)?;
+    #[cfg(target_os = "linux")]
+    let endpoint = policy.requires_live_relay().then(shim::Endpoint::bind).transpose()?;
+    #[cfg(target_os = "linux")]
+    let run = match &endpoint {
+        Some(endpoint) => launch_with_mcp(config, model, effort, endpoint.config("app")?),
+        None => launch(config, model, effort),
+    };
+    #[cfg(not(target_os = "linux"))]
     let run = launch(config, model, effort);
     let env = policy.environment(process::restricted_environment());
     let outcome = ACTIVE_POLICY
@@ -471,6 +493,10 @@ pub(crate) async fn run(
                     label: hook_label!("run"),
                 };
                 let startup = deadline.min(Instant::now() + startup_budget());
+                #[cfg(target_os = "linux")]
+                if let Some(endpoint) = endpoint {
+                    return relay::check_handoff(endpoint, spec, config, &policy, stop, startup).await;
+                }
                 let turn = Turn {
                     request,
                     config,
@@ -498,6 +524,7 @@ pub(crate) async fn run(
         return Err(revoked().into());
     }
     outcome?;
+    policy.seal(stop, deadline).await?;
     Ok(policy)
 }
 
@@ -551,8 +578,8 @@ struct PolicyInput<I> {
 impl<I: transport::Input> AsyncWrite for PolicyInput<I> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.policy.while_live(|| Pin::new(&mut this.inner).poll_write(cx, bytes))
-            .unwrap_or_else(|| Poll::Ready(Err(io::Error::new(io::ErrorKind::PermissionDenied, "app tools revoked"))))
+        this.policy.under_generation(|| Pin::new(&mut this.inner).poll_write(cx, bytes))
+            .unwrap_or_else(|_| Poll::Ready(Err(io::Error::new(io::ErrorKind::PermissionDenied, "app tools revoked"))))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -927,7 +954,8 @@ impl Turn<'_> {
             return Err(unsupported("Claude did not attest its complete tool inventory before the prompt.").into());
         };
         if !same_names(&tools, &self.config.all_tools())
-            || frame["permissionMode"] != "dontAsk"
+            || frame.get("current_permission_mode").or_else(|| frame.get("permissionMode"))
+                .is_none_or(|mode| mode != "dontAsk")
             || frame["cwd"].as_str().is_none_or(|cwd| platform::simplify(cwd.into()) != self.cwd)
         {
             return Err(mismatch("Claude app_tools startup contradicts the selected tools, mode or workspace.").into());
@@ -993,9 +1021,8 @@ impl Turn<'_> {
 }
 
 fn check_mode(frame: &Value) -> Result<()> {
-    if frame
-        .get("permissionMode")
-        .is_some_and(|mode| mode != "dontAsk")
+    if ["permissionMode", "current_permission_mode"].iter()
+        .any(|key| frame.get(*key).is_some_and(|mode| mode != "dontAsk"))
     {
         return Err(mismatch("Claude reported a different app_tools permission mode.").into());
     }

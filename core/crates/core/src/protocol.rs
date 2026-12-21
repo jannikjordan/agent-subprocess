@@ -6,6 +6,7 @@
 use crate::failure::Failure;
 use crate::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
+use crate::providers::claude_session::app_tools;
 use crate::reports::TaskReport;
 use crate::tool_inventory::ToolInventory;
 use crate::run_rules::{EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, RECEIPT_BYTES, TITLE_PERMITS};
@@ -1312,6 +1313,8 @@ enum Finished {
     Other(Value),
 }
 
+type AtomicPublication = fn(&app_tools::Policy, &[u8]) -> Result<(), Failure>;
+
 impl Serialize for Finished {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -1696,13 +1699,26 @@ impl Writer {
     pub fn start(
         identity: Arc<Mutex<Option<RunIdentity>>>,
     ) -> io::Result<(Self, std::thread::JoinHandle<()>)> {
-        Self::start_sink(identity, || io::stdout().lock())
+        #[cfg(target_os = "linux")]
+        let publication = Some(app_tools::publication::stdout as AtomicPublication);
+        #[cfg(not(target_os = "linux"))]
+        let publication = None;
+        Self::start_output(identity, || io::stdout().lock(), publication)
     }
 
     /// Run the real writer against a sink created on its output thread.
+    #[cfg(test)]
     pub(crate) fn start_sink<W: Write>(
         identity: Arc<Mutex<Option<RunIdentity>>>,
         sink: impl FnOnce() -> W + Send + 'static,
+    ) -> io::Result<(Self, std::thread::JoinHandle<()>)> {
+        Self::start_output(identity, sink, None)
+    }
+
+    fn start_output<W: Write>(
+        identity: Arc<Mutex<Option<RunIdentity>>>,
+        sink: impl FnOnce() -> W + Send + 'static,
+        publication: Option<AtomicPublication>,
     ) -> io::Result<(Self, std::thread::JoinHandle<()>)> {
         let writer = Self::new();
         let shared = Arc::clone(&writer.shared);
@@ -1710,7 +1726,7 @@ impl Writer {
         let thread = std::thread::Builder::new()
             .name("stdout".to_owned())
             .spawn(move || {
-                write_frames(&mut sink(), &shared, &identity);
+                write_frames(&mut sink(), &shared, &identity, publication);
                 let auth = {
                     let mut queue = shared
                         .0
@@ -1961,6 +1977,7 @@ fn write_frames(
     output: &mut impl Write,
     shared: &(Mutex<Queue>, Condvar),
     identity: &Mutex<Option<RunIdentity>>,
+    publication: Option<AtomicPublication>,
 ) {
     let (lock, ready) = shared;
     let mut sequence = 0u64;
@@ -2093,19 +2110,35 @@ fn write_frames(
                 continue;
             }
             (None, Some(mut finished)) => {
-                if let Finished::Run { result, app_policy: Some(policy), .. } = &mut finished
-                    && result.status == "succeeded"
-                    && policy.while_live(|| ()).is_none()
-                {
-                    result.status = "failed";
-                    result.text = None;
-                    result.error = Some(crate::providers::claude_session::app_tools::revoked().to_json());
-                    result.structured_output = None;
-                }
                 if let (Some(error), Finished::Other(frame)) = (undelivered_auth, &mut finished)
                     && frame["auth"]["outcome"] == "succeeded"
                 {
                     crate::host_auth::set_outcome(&mut frame["auth"], Some(error));
+                }
+                if let Finished::Run { result, app_policy: Some(policy), .. } = &finished
+                    && result.status == "succeeded"
+                {
+                    if output.flush().is_err() {
+                        return;
+                    }
+                    let published = publication
+                        .ok_or_else(|| app_tools::unsupported("App tools success requires a qualified atomic publication transport."))
+                        .and_then(|publish| {
+                            let mut bytes = serde_json::to_vec(&finished)
+                                .map_err(|_| Failure::protocol("The app tools result could not be encoded."))?;
+                            bytes.push(b'\n');
+                            publish(policy, &bytes)
+                        });
+                    match published {
+                        Ok(()) => return,
+                        Err(error) => {
+                            let Finished::Run { result, .. } = &mut finished else { unreachable!() };
+                            result.status = "failed";
+                            result.text = None;
+                            result.error = Some(error.to_json());
+                            result.structured_output = None;
+                        }
+                    }
                 }
                 let _ = write_line(output, &finished);
                 return;
@@ -2498,6 +2531,7 @@ mod tests {
                 },
                 &shared,
                 &Mutex::new(None),
+                None,
             )
         });
         let read = || {
@@ -2720,7 +2754,7 @@ mod tests {
             writer: &writer,
             next_turn: None,
         };
-        write_frames(&mut output, &writer.shared, &Mutex::new(None));
+        write_frames(&mut output, &writer.shared, &Mutex::new(None), None);
         assert!(
             output.next_turn.is_some(),
             "the follow-up could not reserve its turn"

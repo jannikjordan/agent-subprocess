@@ -653,10 +653,25 @@ the generation through the first prompt write and when publishing
 success. A missing or busy lock prevents either publication.
 On Linux, the core expects the root supervisor at the enrollment's sibling
 `<effective-uid>.sock`. The core checks the peer UID and sends `subscribe`.
-The supervisor replies `subscribed` before launch. Both frames and any later
-`revoke` include the same `operation` and policy `generation`. The supervisor
-fences the broker before sending `revoke`. The core closes its local fence
-before replying `fenced` and treats control loss as revocation.
+The supervisor replies `subscribed` after placing the core in a dedicated,
+root-owned cgroup v2 with `cgroup.kill`. The core and its children must inherit
+`NoNewPrivs` and empty permitted, effective, and ambient capability sets.
+The reply supplies the cgroup path
+relative to the unified hierarchy, with a leading slash. Control requests and
+replies bind `operation`, policy `generation`, and the `generation_lock` device
+and inode. The core verifies child membership before exec and shim membership
+before accepting its connection. The supervisor owns cgroup cleanup after
+core loss.
+
+The broker takes the same shared generation lock through the irreversible
+commit step. The supervisor takes its exclusive side to close effect authority
+before sending `revoke`. The core closes its local fence before replying
+`fenced` and treats control loss as revocation. A `seal` request requires a
+`sealed` reply after the broker has settled and closed grants. Only then can
+the core publish success. Linux success currently fits one atomic pipe write
+while holding the generation lock. When the pipe is full, the writer releases
+the lock and checks it again before retrying.
+
 macOS requires independent Keychain login attestation before
 enrollment can be enabled. Windows enrollment is unavailable.
 
@@ -715,7 +730,11 @@ after the prompt.
 For app-only chat, query the worker using `list_providers(operation="interactive")`
 and `feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`.
 The profile is unavailable. Its enrollment must cover a separate upstream
-process with an empty inherited environment and an authenticated relay.
+process with an empty inherited environment and an authenticated relay. The
+Linux candidate passes a private socket path and core PID through static
+per-server MCP environment settings. Both ends verify operating-system peer
+credentials and the bundled executable identity. The core also verifies the
+shim's Claude parent and cgroup before unlinking the one-use listener.
 The supervisor must own process
 containment and invalidate active turn grants before changing app policy.
 The application still authorizes each caller and argument and owns idempotent

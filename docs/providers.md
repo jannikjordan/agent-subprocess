@@ -32,8 +32,8 @@ coverage and limits.
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Typed run usage](#run-usage) | S | S | N | N | N | N |
-| [Claude app tools](#app-tool-runs) | R | R | N | R | R | R |
-| [App-only interactive sessions](#app-only-interactive-sessions) | R | R | N | R | R | R |
+| [Claude app tools](#app-tool-runs) | R | R | R | R | R | R |
+| [App-only interactive sessions](#app-only-interactive-sessions) | R | R | R | R | R | R |
 | [Interactive app system prompts and inventory](#app-only-interactive-sessions) | R | R | N | R | R | R |
 | [Interactive `user_cli` auto-deny](#interactive-compatibility) | N | N | N | N | R | R |
 | [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
@@ -1119,6 +1119,12 @@ remain disabled pending [live qualification](verification.md#claude-app-tools).
 Codex, Windows and macOS workers return `unsupported_setting` before
 launch. macOS enrollment requires attestation of the active Keychain login.
 
+The Linux qualification path can authenticate a single-use stdio shim and
+compare the raw inventory of a separately admitted upstream process. It leaves
+prompt release closed. The Linux Haiku probe observed mode reporting before
+the prompt, full tool names afterward, and no provider turn marker on MCP.
+See the [two-turn spike](verification.md#linux-two-turn-spike).
+
 The launch uses `--restricted`, strict MCP configuration, empty setting
 sources and explicit settings for disabling hooks, connectors, fast mode
 and auto memory. A Haiku spike on Claude Code 2.1.353 observed
@@ -1143,7 +1149,11 @@ metadata. An observed empty inventory is represented by empty lists.
 ## App-only interactive sessions
 
 The Python request accepts one named app MCP server for fresh ephemeral
-Claude chat. Admission is closed on every worker. System prompt delivery and
+Claude chat. Admission is closed on every worker. The shim uses core-issued
+turn tokens, one-use native call permits and a sequenced end marker. The
+multi-turn route needs independent evidence that the CLI and MCP call IDs
+identify the same tool action and that the next turn cannot inherit stale work.
+System prompt delivery and
 interactive inventory have independent qualification requirements. Codex app
 chat requires a verified pre-dispatch allowlist. Interactive `user_cli`
 `auto_deny` requires separate evidence from configured runs. See the

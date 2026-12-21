@@ -66,7 +66,7 @@ impl Fake {
                 if let Some(body) = entry.pointer_mut("/send/response/response")
                     && body.get("fixtureStartup") == Some(&Value::Bool(true))
                 {
-                    *body = json!({"permissionMode":"dontAsk","cwd":self.workspace,
+                    *body = json!({"current_permission_mode":"dontAsk","cwd":self.workspace,
                         "apiKeySource":"none","tools":tools});
                 }
             }
@@ -281,6 +281,48 @@ async fn app_tools_relay_fixture_blocks_upstream_call_requested_by_result_conten
 }
 
 #[tokio::test]
+async fn app_tools_startup_relay_refuses_calls_before_attestation() {
+    let initialize = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"fixture"}});
+    let fake = Fake::new(vec![
+        json!({"expect":initialize}),
+        json!({"send":{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"fixture","capabilities":{}}}}),
+    ]);
+    let argv = fake.request["executable"].as_array().unwrap();
+    let config = Config {
+        command: argv[0].as_str().unwrap().to_owned(),
+        args: vec![argv[1].as_str().unwrap().into(), "--input-format".into(), "stream-json".into()],
+        allowed_tools: vec!["ping".into()],
+        native_tools: Vec::new(),
+    };
+    process::start_test_spawner();
+    let (_handle, stop) = process::stop_channel();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (shim, fixture) = tokio::io::duplex(8192);
+    let (admission, spec) = upstream::LaunchAdmission::prepare(&config, &fake.workspace).unwrap();
+    let running = upstream::ACTIVE.scope(admission, process::with_session_child(
+        spec, &stop, deadline, |input, output| relay::startup(shim, input, output, &config), |_| None,
+    ));
+    let fixture = async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let mut fixture = BufReader::new(fixture);
+        fixture.write_all(format!("{}\n", json!({"type":"mcp","frame":initialize})).as_bytes()).await.unwrap();
+        let mut line = String::new();
+        fixture.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["frame"]["id"], 0);
+        let premature = json!({"type":"call","turn_token":"made-up","sequence":1,
+            "frame":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping"}}});
+        fixture.write_all(format!("{premature}\n").as_bytes()).await.unwrap();
+        line.clear();
+        assert_eq!(fixture.read_line(&mut line).await.unwrap(), 0);
+    };
+    let (result, ()) = tokio::join!(running, fixture);
+    assert_eq!(result.unwrap_err().code(), Some("protocol_error"));
+    let messages = transcript(&fake);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["method"], "initialize");
+}
+
+#[tokio::test]
 async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
     let mut scenarios = vec![
         (
@@ -302,6 +344,13 @@ async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
                 expect("initialize"),
                 response(json!({"permissionMode":"default"})),
             ],
+            "permission_denied",
+        ),
+        (
+            "conflicting initialize modes",
+            vec![expect("initialize"), response(json!({
+                "current_permission_mode":"default","permissionMode":"dontAsk"
+            }))],
             "permission_denied",
         ),
         ("incomplete startup attestation",
