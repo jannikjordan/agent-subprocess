@@ -398,7 +398,9 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 _ => return Err(()),
             },
             max_turns: frame.get(crate::turn_limit::FEATURE).map(|value| {
-                value.as_i64().and_then(|turns| i32::try_from(turns).ok())
+                value.as_str().and_then(crate::exact_json::Decimal::read)
+                    .and_then(crate::exact_json::Decimal::as_i64)
+                    .and_then(|turns| i32::try_from(turns).ok())
                     .filter(|&turns| turns > 0).ok_or(())
             }).transpose()?,
             native_web_search: frame
@@ -792,7 +794,7 @@ const RUN: &[Field] = &[
     raw_payload("reports"),
     payload("answer_deltas"),
     payload(RUN_USAGE),
-    payload(crate::turn_limit::FEATURE),
+    raw_payload(crate::turn_limit::FEATURE),
     payload("native_tools"),
     payload("artifact_dir"),
     payload("approval_policy"),

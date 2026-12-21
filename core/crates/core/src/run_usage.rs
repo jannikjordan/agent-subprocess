@@ -114,7 +114,7 @@ impl From<RunUsage> for UsageObservation {
 pub(crate) struct CumulativeUsage {
     high_water: Totals,
     live: Totals,
-    live_seen: [bool; 5],
+    seen: [bool; 5],
     recent: VecDeque<Totals>,
     pre_completion_totals: Option<Totals>,
     final_totals: Totals,
@@ -132,8 +132,19 @@ impl CumulativeUsage {
             if old || self.recent.contains(&total) {
                 return false;
             }
+            // An equal counter cannot restore a field cleared by a later
+            // sample. This holds even after the replay window expires.
+            let eligible = Totals(std::array::from_fn(|index| {
+                total.0[index].filter(|next| {
+                    !self.seen[index] || self.live.0[index].is_some()
+                        || self.high_water.0[index].is_none_or(|previous| *next > previous)
+                })
+            }));
+            if eligible == Totals::default() && total != eligible {
+                return false;
+            }
             self.remember(total);
-            self.live = self.high_water.verify(total);
+            self.record_counts(eligible);
             // Confirm only fields with evidence after completion. A field
             // omitted here clears even a previously confirmed reading.
             self.final_totals = Totals(std::array::from_fn(|index| {
@@ -147,11 +158,15 @@ impl CumulativeUsage {
             return false;
         }
         self.remember(total);
+        self.record_counts(total);
+        true
+    }
+
+    fn record_counts(&mut self, total: Totals) {
         self.live = self.high_water.verify(total);
-        for (seen, count) in self.live_seen.iter_mut().zip(self.live.0) {
+        for (seen, count) in self.seen.iter_mut().zip(self.live.0) {
             *seen |= count.is_some();
         }
-        true
     }
 
     fn remember(&mut self, total: Totals) {
@@ -167,7 +182,7 @@ impl CumulativeUsage {
     pub(crate) fn complete(&mut self) {
         self.pre_completion_totals.get_or_insert_with(|| {
             Totals(std::array::from_fn(|index| {
-                self.high_water.0[index].filter(|_| self.live_seen[index])
+                self.high_water.0[index].filter(|_| self.seen[index])
             }))
         });
     }

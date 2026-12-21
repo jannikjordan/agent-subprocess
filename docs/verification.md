@@ -1054,10 +1054,15 @@ Use the installed Claude Code with Haiku selected explicitly. Use a
 synthetic file and a prompt that invokes an allowed read tool. Record the
 CLI version, value-taking print option, native result, exit status, usage
 and process cleanup before adding a receipt to `protocol/run-evidence.json`.
+Check which values the native option accepts and record the verified bounds.
+The protocol's positive signed 32-bit range is a wire limit. Both cutoff
+rows and the bounds check are pending, so every production route refuses
+the option.
 
 | Provider and route | Case | Status |
 | --- | --- | --- |
 | Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and answer text before cutoff. Verify `limit_turns` and the partial answer. | Not yet run |
 | Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and no answer text before cutoff. Verify `limit_turns` and empty partial text. | Not yet run |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | Verify the native accepted range and use a supported value above one on a controlled run. | Not yet run |
 | Claude Haiku, Linux and Windows | Tool-using cutoff awaits an eligible restricted tool route. | Unqualified |
 | Codex, all platforms | Native enforcement awaits a verified control. | Unqualified |

@@ -452,10 +452,13 @@ async fn configured_codex_late_sample_replaces_omitted_fields() {
             .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
         if late {
             steps.extend([
-                token_usage(ID, TURN, json!({"inputTokens":9, "outputTokens":3})),
                 token_usage(ID, TURN, json!({"outputTokens":3})),
                 token_usage(ID, TURN, json!({"inputTokens":9, "outputTokens":3})),
-                token_usage(ID, TURN, json!({"inputTokens":8, "outputTokens":4})),
+            ]);
+            steps.extend((10..=50).map(|input| token_usage(ID, TURN, json!({"inputTokens":input}))));
+            steps.extend([
+                token_usage(ID, TURN, json!({"outputTokens":3})),
+                token_usage(ID, TURN, json!({"inputTokens":49, "outputTokens":4})),
             ]);
         }
         if failed {
@@ -478,13 +481,9 @@ async fn configured_codex_late_sample_replaces_omitted_fields() {
             .map(|frame| &frame["usage_summary"])
             .collect();
         if late {
-            assert!(summary["input_tokens"].is_null());
-            assert_eq!(summary["output_tokens"], 3);
-            assert_eq!(
-                readings.iter().map(|sample| sample["input_tokens"].as_u64()).collect::<Vec<_>>(),
-                [Some(8), None, Some(9), None],
-                "{frames:?}",
-            );
+            assert_eq!(summary["input_tokens"], 50);
+            assert!(summary["output_tokens"].is_null());
+            assert!(readings.iter().any(|sample| sample["output_tokens"] == 3));
             assert_eq!(readings.last().copied(), Some(summary));
         } else {
             assert_eq!(summary["input_tokens"], 8);

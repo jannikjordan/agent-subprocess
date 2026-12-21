@@ -381,21 +381,6 @@ impl<'a> Installation<'a> {
         self.problem.is_none()
     }
 
-    /// The bounded help probe must declare a value-taking limit on this launch.
-    pub(crate) async fn check_max_turns(&self, launch: &Launch) -> Result<()> {
-        let scope = &launch.scope;
-        let probe = self.help.probe(&self.argv, scope);
-        if probe.get_or_try_init(|| self.read_help(scope)).await?.as_ref()
-            .is_some_and(|help| help.has_usage && help.options.contains("--print")
-                && help.max_turns_operand && help.names(scope, &[]))
-        {
-            return Ok(());
-        }
-        Err(crate::turn_limit::unsupported(
-            "The selected Claude CLI does not declare a value for --max-turns on its print launch.",
-        ).into())
-    }
-
     /// Verify the options of every launch.
     pub async fn check(&mut self, launches: &[&Launch]) -> Result<()> {
         self.problem = self.missing(launches).await?;
@@ -421,6 +406,15 @@ impl<'a> Installation<'a> {
                 .is_some_and(|positionals| !help.names(scope, positionals))
             {
                 return Ok(Some("The CLI lacks a required subcommand.".to_owned()));
+            }
+            if required.options.contains(&crate::turn_limit::FLAG)
+                && !(help.has_usage && help.options.contains("--print")
+                    && help.max_turns_operand && help.names(scope, &[]))
+            {
+                return Ok(Some(
+                    "The Claude CLI does not declare a value for --max-turns on its print launch."
+                        .to_owned(),
+                ));
             }
             absent.extend(
                 required

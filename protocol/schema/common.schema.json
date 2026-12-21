@@ -321,7 +321,7 @@
           "$ref": "#/$defs/usage"
         },
         "limits_hit": {"const": ["max_turns"]},
-        "partial_text": {"type": "string", "maxLength": 4194304},
+        "partial_text": {"type": "string", "maxLength": 4194304, "description": "Wire limit in Unicode characters. The core uses a 4 MiB UTF-8 budget to build the answer."},
         "usage_summary": {
           "$ref": "#/$defs/run_usage",
           "description": "Final per-run usage when negotiated and at least one count is known.",

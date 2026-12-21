@@ -559,6 +559,11 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     tools = native_tool_selection(native_tools)
 
     def native_status(name, names, selection):
+        if "max_turns" in names:
+            return FeatureStatus(
+                name, False, "limit_unsupported", "Native tools have no verified max_turns route.",
+                remedy=TURN_LIMIT_REMEDY, live_verified=False,
+            )
         if any(feature in _tables.RUN_USAGE_FEATURES for feature in names):
             return FeatureStatus(name, False, "unsupported_setting", usage_combination, live_verified=False)
         profile = "user_cli" if "user_cli" in names or operation == "interactive" else (

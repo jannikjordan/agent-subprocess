@@ -507,10 +507,10 @@ pub(crate) async fn run(
             let consent = request.workspace_trusted;
             #[cfg(test)]
             let consent = FIXTURE.try_with(|fixture| fixture.workspace_trusted).unwrap_or(consent);
-            if let Some(failure) = &request.selector_failure { return Err((**failure).clone()); }
             if request.max_turns.is_some() {
                 return Err(crate::turn_limit::unsupported("Configured runs cannot enforce max_turns."));
             }
+            if let Some(failure) = &request.selector_failure { return Err((**failure).clone()); }
             let route = crate::providers::RunLaunch::select(&request, consent)?;
             if !crate::evidence::configured(request.provider, crate::operation::check_platform()?) {
                 return Err(Failure::new("unsupported_setting", crate::evidence::CONFIGURED_UNAVAILABLE));

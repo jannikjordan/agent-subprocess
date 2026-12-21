@@ -32,7 +32,7 @@ for chat.
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Typed run usage](#run-usage) | N | N | N | N | N | N |
 | [Pre-terminal run usage](#run-usage) | N | N | N | N | N | N |
-| [Native run turn limit](#native-turn-limit) | N | R | R | R | R | R |
+| [Native run turn limit](#native-turn-limit) | R | R | R | R | R | R |
 | [Structured output](#structured-output) [6] | S | S | S | S | S | S |
 | [Task reports](#task-reports) [6] | R | S | R | S | R | S |
 | [SDK to native CLI and back](#interactive-compatibility) [7] | S | S | S | S | S | S |
@@ -624,8 +624,9 @@ the adapter paths awaiting live verification.
 
 Each accepted Codex App Server update replaces the previous reading.
 Fields omitted by a late update become unknown, including in the partial
-summary of a run that fails after native completion. A failed run with no
-accepted late update can retain its last live reading.
+summary of a run that fails after native completion. A cleared field needs
+a higher cumulative count to appear in a later reading. A failed run with
+no accepted late update can retain its last live reading.
 
 Use `list_providers(operation="run")` and
 `feature_status(operation="run", ...)` to check `run_usage` for terminal
@@ -637,13 +638,13 @@ is limited to macOS. [Live verification matrix](verification.md#run-usage-qualif
 
 ## Native turn limit
 
-The first candidate is a fresh ephemeral Claude print run with
-`permissions="workspace_read"` on macOS and default options. The adapter
-requires a passing live receipt and checks that the selected executable's
-print help declares `--max-turns` with an operand. The candidate is pending
-live verification and currently returns `limit_unsupported`. Configured,
-persistent and resumed runs, Codex, and all other profiles also return
-`limit_unsupported`. [Verification](verification.md#native-turn-limit-qualification)
+All routes currently return `limit_unsupported`. The first candidate is a
+fresh ephemeral Claude print run with `permissions="workspace_read"` on
+macOS and default options. It requires a passing live Haiku receipt.
+Installation discovery checks for the value-taking option in print help.
+The core fails the run with `protocol_error` if Claude reports more turns
+than requested. The count is available after inference.
+[Verification](verification.md#native-turn-limit-qualification)
 
 ## List providers and usage
 

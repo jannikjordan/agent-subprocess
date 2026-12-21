@@ -3568,6 +3568,47 @@ fn explicit_null_resume_id_is_refused_before_discovery() {
     assert!(observed.is_empty(), "the CLI was probed: {observed:?}");
 }
 
+#[test]
+fn raw_max_turns_checks_exact_numbers_and_refuses_combinations_before_launch() {
+    let root = TempDir::new("max-turns-raw");
+    let workspace = root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let scenario = json!({"run":{"steps":[]}});
+    let executable = fake_override(&root.path, "codex", &scenario);
+    for (number, expected) in [
+        ("1", "limit_unsupported"),
+        ("1.0", "limit_unsupported"),
+        ("1e0", "limit_unsupported"),
+        ("1.0000000000000000001", "invalid_request"),
+        ("null", "invalid_request"),
+        ("2147483648", "invalid_request"),
+    ] {
+        let mut core = Core::start(Launch {
+            env: confined_env(&root.path, None, &[]),
+            native_env: Vec::new(), gate: None, inherit: None,
+        });
+        core.hello();
+        let request = json!({
+            "type":"run", "run_id":run_id(), "provider":"codex", "cwd":workspace,
+            "prompt":"Synthetic.", "permissions":"prompt_only", "deadline_seconds":run_deadline(),
+            "approval_timeout_seconds":2, "executable":executable,
+        }).to_string();
+        let request = request.strip_suffix('}').unwrap();
+        core.send_raw(format!("{request},\"max_turns\":{number}}}\n").as_bytes()).unwrap();
+        let Some(Line::Frame(frame)) = core.next_line(GIVE_UP) else {
+            panic!("expected terminal result");
+        };
+        assert_eq!(frame["type"], "finished", "{frame}");
+        assert_eq!(frame["result"]["error"]["code"], expected, "{frame}");
+        if expected == "limit_unsupported" {
+            assert!(frame["result"]["error"]["remedy"].is_string(), "{frame}");
+        }
+        assert!(core.wait_exit(Duration::from_secs(10)).unwrap().success());
+    }
+    let observed = observations(&root.path.join("codex.observations.jsonl")).unwrap();
+    assert!(observed.is_empty(), "the CLI was probed: {observed:?}");
+}
+
 /// How the fake records an environment value: text, or hex bytes.
 #[cfg(unix)]
 fn recorded(value: &std::ffi::OsStr) -> Value {

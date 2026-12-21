@@ -36,11 +36,14 @@ class TurnLimitWireTest(unittest.TestCase):
             (True, "Selected CLI lacks --max-turns.", False),
             (True, None, True),
         ):
-            candidate = entry("claude", bits=("max_turns",))
+            candidate = entry("claude", bits=("max_turns", "native_tools"))
             facts = dict(candidate._feature_checks)
             run = dict(facts["run"])
             run["evidence"] = (("max_turns", "workspace_read", "ephemeral"),) if qualified else ()
-            run["route_checks"] = (*run["route_checks"], ("workspace_read/ephemeral/max_turns", problem))
+            run["route_checks"] = (
+                *run["route_checks"], ("workspace_read/ephemeral/max_turns", problem),
+                ("workspace_read/ephemeral/web_search", None),
+            )
             facts["run"] = tuple(run.items())
             object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
             evidence = _run_rules._tables.RUN_EVIDENCE | {
@@ -53,6 +56,17 @@ class TurnLimitWireTest(unittest.TestCase):
                 self.assertEqual(check.code, None if available else "limit_unsupported")
                 excluded = statuses(candidate, permissions="workspace_read", selected=("answer_deltas",))
                 self.assertEqual(excluded["max_turns"].code, "limit_unsupported")
+                if available:
+                    self.assertTrue(statuses(candidate, permissions="workspace_read")["web_search"].available)
+                    limited = statuses(candidate, permissions="workspace_read", selected=("max_turns",))
+                    self.assertEqual(limited["web_search"].code, "limit_unsupported")
+
+    def test_wire_partial_text_bound_counts_characters(self):
+        partial = "ü" * (3 * 1024 * 1024)
+        inbound = InboundFrames(RUN_ID, "claude", frozenset({"max_turns"}))
+        inbound.accept(json.dumps(HELLO).encode())
+        frame = {"type": "finished", "result": {**cutoff(), "partial_text": partial}}
+        self.assertEqual(inbound.accept(json.dumps(frame, ensure_ascii=False).encode()).result.partial_text, partial)
 
     def test_limit_fields_and_codes_are_gated(self):
         complete = cutoff()

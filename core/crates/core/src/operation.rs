@@ -648,12 +648,16 @@ async fn execute(
             .await
             .map_err(Into::into);
     }
-    if let Some(failure) = &request.selector_failure {
-        return Err(failure.as_ref().clone().into());
-    }
     let platform = check_platform()?;
     if request.max_turns.is_some() {
         crate::turn_limit::check(request, platform)?;
+    }
+    if let Some(failure) = &request.selector_failure {
+        return Err(if request.max_turns.is_some() && failure.code == "unsupported_setting" {
+            crate::turn_limit::unsupported("Native turn limits (max_turns) are unverified for this run.")
+        } else {
+            failure.as_ref().clone()
+        }.into());
     }
     let settings = Settings {
         provider: request.provider,
@@ -773,9 +777,6 @@ async fn execute(
                 failure
             }
             .into());
-        }
-        if request.max_turns.is_some() {
-            installation.check_max_turns(&run).await?;
         }
         check_subscription(
             request.provider,
@@ -1226,15 +1227,11 @@ async fn probe_provider(
                         );
                         let route = RunRoute::new(provider, platform, permission, session);
                         if evidence::supports_turn_limit(route, executable) {
-                            let problem = match installation.check_max_turns(&launch).await {
-                                Ok(()) => None,
-                                Err(error) if error.code() == Some("limit_unsupported") =>
-                                    Some(error.into_failure().message),
-                                Err(error) => return Err(error),
-                            };
+                            let mut capped = base_run(permission, session)?;
+                            capped.args.extend([crate::turn_limit::FLAG.to_owned(), "1".to_owned()]);
                             route_checks.insert(
                                 format!("{}/{retention}/max_turns", permission.name()),
-                                json!(problem),
+                                json!(installation.missing(&[&account, &capped]).await?),
                             );
                         }
                         if crate::run_rules::native_tool_candidate(
@@ -1623,6 +1620,33 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn max_turns_discovery_skips_candidates_that_declare_a_switch() {
+        crate::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let mut candidates = Vec::new();
+        for (slot, declaration) in [("switch", "--max-turns"), ("operand", "--max-turns <count>")] {
+            let path = inventory_candidate(root.path(), slot, "2.1.351 (Claude Code)", &[]);
+            let help = include_str!("../../../../protocol/conformance/help/claude.txt")
+                .replacen("Options:\n", &format!("Options:\n  {declaration}\n"), 1);
+            std::fs::write(
+                path.with_file_name("claude.exe.scenario.json"),
+                json!({"help":{"raw":help}}).to_string(),
+            ).unwrap();
+            candidates.push(path);
+        }
+        let expected = candidates[1].clone();
+        let mut launch = claude_launch(Permission::WorkspaceRead, None, None, "text", Session::Ephemeral);
+        launch.args.extend([crate::turn_limit::FLAG.to_owned(), "1".to_owned()]);
+        let (_handle, stop) = crate::process::stop_channel();
+        let installation = TEST_DISCOVERY_CANDIDATES.scope(candidates, find_installation(
+            Provider::Claude, platform::current().unwrap(), None, &[&launch], root.path(),
+            &stop, Instant::now() + Duration::from_secs(8),
+        )).await.unwrap();
+        assert!(installation.compatible(), "{:?}", installation.problem);
+        assert_eq!(installation.argv[0], expected.as_os_str());
     }
 
     #[tokio::test]
@@ -2386,7 +2410,7 @@ mod schema_tests {
         }
         let init = emit(json!({"type":"system","subtype":"init","session_id":"fixture",
                               "tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk"}));
-        let delta = emit(json!({"type":"stream_event","event":{
+        let delta = emit(json!({"type":"stream_event","session_id":"fixture","event":{
             "type":"content_block_delta","delta":{"type":"text_delta","text":"Partial."}
         }}));
         for (subtype, session_id, turns, exit, show_text, expected) in [
@@ -2396,14 +2420,16 @@ mod schema_tests {
             ("error_max_turns", "fixture", 2, 1, false, "protocol_error"),
             ("error_max_turns", "other", 1, 1, false, "protocol_error"),
             ("error_during_execution", "fixture", 1, 1, true, "provider_error"),
+            ("error_during_execution", "fixture", 2, 1, true, "protocol_error"),
+            ("success", "fixture", 2, 0, true, "protocol_error"),
         ] {
             let mut steps = vec![init.clone(), json!({"hold_lock":"running"})];
             if show_text {
                 steps.extend(std::iter::repeat_n(delta.clone(), 300));
             }
             steps.extend([
-                emit(json!({"type":"result","subtype":subtype,"is_error":true,
-                            "session_id":session_id,"num_turns":turns})),
+                emit(json!({"type":"result","subtype":subtype,"is_error":subtype!="success",
+                            "session_id":session_id,"num_turns":turns,"result":"Synthetic."})),
                 json!({"exit":exit}),
             ]);
             let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
@@ -2426,6 +2452,59 @@ mod schema_tests {
             } else {
                 assert!(result.get("limits_hit").is_none());
                 assert!(result.get("partial_text").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_max_turns_keeps_only_attributed_answers_before_cutoff() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let delta = |session: &str, replay: bool, text: &str| emit(json!({
+            "type":"stream_event","session_id":session,"isReplay":replay,
+            "event":{"type":"content_block_delta","delta":{"type":"text_delta","text":text}},
+        }));
+        let snapshot = |session: &str, replay: bool, text: &str| emit(json!({
+            "type":"assistant","session_id":session,"isReplay":replay,
+            "message":{"content":[{"type":"text","text":text},{"type":"thinking","text":"Hidden"}]},
+        }));
+        let init = emit(json!({"type":"system","subtype":"init","session_id":"fixture",
+                              "tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk"}));
+        let cutoff = emit(json!({"type":"result","subtype":"error_max_turns",
+                                "is_error":true,"session_id":"fixture","num_turns":1}));
+        for with_delta in [false, true] {
+            let mut steps = vec![init.clone()];
+            if with_delta {
+                steps.push(delta("fixture", false, "Draft"));
+            }
+            steps.extend([
+                snapshot("fixture", false, "Complete"),
+                snapshot("another", false, "Unrelated"),
+                snapshot("fixture", true, "Replay"),
+                delta("", false, "Unattributed"),
+                delta("another", false, "Unrelated"),
+                delta("fixture", true, "Replay"),
+            ]);
+            if with_delta {
+                steps.push(delta("fixture", false, " answer"));
+            }
+            steps.extend([
+                cutoff.clone(),
+                delta("fixture", false, "Late"),
+                snapshot("fixture", false, "Late"),
+                json!({"exit":1}),
+            ]);
+            let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+                run_wire(Provider::Claude, None, steps, Duration::from_secs(8), |_, _| ready(()))
+            ).await;
+            let result = terminal(&bytes);
+            assert_error(&result, "limit_turns");
+            let expected = if with_delta { "Complete answer" } else { "Complete" };
+            assert_eq!(result["partial_text"], expected);
+            let wire = String::from_utf8(bytes).unwrap();
+            for discarded in ["Unrelated", "Unattributed", "Replay", "Late", "Hidden"] {
+                assert!(!wire.contains(discarded), "{wire}");
             }
         }
     }

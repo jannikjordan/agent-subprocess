@@ -145,14 +145,16 @@ are hidden from representations.
 
 ## Native turn limit
 
-`RunRequest.max_turns` is a keyword-only positive integer up to 2,147,483,647.
+`RunRequest.max_turns` is a keyword-only positive integer. The wire accepts
+values up to 2,147,483,647. Claude's native bounds await live verification.
 The default `None` leaves the provider's turn behavior in effect. The core
 requires native enforcement on a qualified route. An ineligible request
 raises `RunSettingError` with code `limit_unsupported` and a remedy before
 creating a run handle. An older core or an incompatible CLI settles the
 handle with the same code. [Provider eligibility](providers.md#native-turn-limit)
 
-When Claude confirms that it reached the limit and exits as expected,
+The cutoff contract applies once a route is qualified. When Claude confirms
+that it reached the limit and exits as expected,
 the result has `status="failed"`, `error.code="limit_turns"` and
 `limits_hit=("max_turns",)`. The core builds `partial_text` from answer
 snapshots and deltas within its 4 MiB answer budget. An empty string means

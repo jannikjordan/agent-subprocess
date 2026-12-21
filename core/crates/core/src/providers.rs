@@ -909,7 +909,12 @@ const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
     ],
 );
 
-const REPORT_CLAUDE_BLOCK: Shape = Shape::Extended(&CLAUDE_BLOCK, &[("text", Shape::Leaf)]);
+const CLAUDE_TEXT_BLOCK: Shape = Shape::Extended(&CLAUDE_BLOCK, &[("text", Shape::Leaf)]);
+
+const CAPPED_CLAUDE_EVENT: Shape = Shape::Extended(
+    &CLAUDE_EVENT,
+    &[("message", Shape::Object(&[("content", Shape::Array(&CLAUDE_TEXT_BLOCK))]))],
+);
 
 const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
     &CLAUDE_EVENT,
@@ -923,7 +928,7 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
                 &[
                     ("index", Shape::Leaf),
                     ("message", Shape::Object(&[("id", Shape::Identity)])),
-                    ("content_block", REPORT_CLAUDE_BLOCK),
+                    ("content_block", CLAUDE_TEXT_BLOCK),
                 ],
             ),
         ),
@@ -931,7 +936,7 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
             "message",
             Shape::Object(&[
                 ("id", Shape::Identity),
-                ("content", Shape::Array(&REPORT_CLAUDE_BLOCK)),
+                ("content", Shape::Array(&CLAUDE_TEXT_BLOCK)),
             ]),
         ),
     ],
@@ -2299,8 +2304,14 @@ impl Decoder {
         } else {
             shape
         };
-        let strict = self.provider == Provider::Claude && self.native_web_search;
-        let shape = if strict { &NATIVE_CLAUDE_EVENT } else { shape };
+        let native_tools = self.provider == Provider::Claude && self.native_web_search;
+        let shape = if native_tools {
+            &NATIVE_CLAUDE_EVENT
+        } else if self.max_turns.is_some() {
+            &CAPPED_CLAUDE_EVENT
+        } else {
+            shape
+        };
         let accounting: &[(_, _)] = match (self.collect_usage || self.max_turns.is_some(), self.provider) {
             (false, _) => &[],
             (true, Provider::Codex) if self.codex_authority.is_none() =>
@@ -2310,7 +2321,7 @@ impl Decoder {
                 ("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf), ("num_turns", Shape::Count),
             ],
         };
-        let strict = strict || self.max_turns.is_some();
+        let strict = native_tools || self.max_turns.is_some();
         let Some(Value::Object(event)) = parse_projection(text, Projection { shape, accounting, strict })
         else {
             return Err(invalid_record());
@@ -2327,7 +2338,7 @@ impl Decoder {
         {
             return Ok(None);
         }
-        if strict
+        if native_tools
             && !matches!(
                 kind.as_str(),
                 "system"
@@ -2652,6 +2663,11 @@ impl Decoder {
         }
         let primary =
             self.claude_initialized && event.get("parent_tool_use_id").is_none_or(Value::is_null);
+        let answer_attributed = primary
+            && (self.max_turns.is_none()
+                || !self.terminal && self.claude_invocation_record(
+                    event, event.get("session_id").and_then(Value::as_str),
+                ));
         if kind == "stream_event" {
             let Some(stream) = event.get("event").and_then(Value::as_object) else {
                 return if self.native_web_search {
@@ -2686,7 +2702,7 @@ impl Decoder {
                     "unexpected_tool",
                 ));
             }
-            if primary
+            if answer_attributed
                 && stream_type == Some("content_block_delta")
                 && let Some(delta) = stream.get("delta").and_then(Value::as_object)
                 && delta.get("type").and_then(Value::as_str) == Some("text_delta")
@@ -2696,7 +2712,23 @@ impl Decoder {
             }
         }
         if kind == "assistant" {
-            if self.check_claude_message(event.get("message"), false)? && primary {
+            let tool_started = self.check_claude_message(event.get("message"), false)?;
+            if self.max_turns.is_some() && answer_attributed
+                && let Some(content) = event.get("message")
+                    .and_then(|message| message["content"].as_array())
+            {
+                let mut snapshot = String::new();
+                for text in content.iter().filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                {
+                    check_answer_bytes(text.len(), crate::operation::MAX_ANSWER_BYTES - snapshot.len())?;
+                    snapshot.push_str(text);
+                }
+                if !snapshot.is_empty() {
+                    return Ok(Some((EventKind::AnswerSnapshot, snapshot)));
+                }
+            }
+            if tool_started && primary {
                 return Ok(Some((EventKind::Activity, "tool_started".to_owned())));
             }
         } else if kind == "user" {
@@ -2784,6 +2816,14 @@ impl Decoder {
         Failure::protocol("Claude sent invalid tool capability metadata.")
     }
 
+    fn claude_invocation_record(&self, event: &Map<String, Value>, session: Option<&str>) -> bool {
+        self.claude_initialized
+            && session.is_some()
+            && session == self.native_session_id.as_deref()
+            && self.resume.as_deref().is_none_or(|resume| Some(resume) == session)
+            && run_usage::claude_invocation(event)
+    }
+
     fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         let schema_failure = if self.output_schema {
             self.claude_schema_failure(event)?
@@ -2794,11 +2834,7 @@ impl Decoder {
         // The print invocation submits one text input and does not request
         // replay. Correlate with the init before updating the legacy identity.
         let result_id = token(event.get("session_id"));
-        let attributable = self.claude_initialized
-            && result_id.is_some()
-            && result_id == self.native_session_id
-            && self.resume.as_ref().is_none_or(|resume| Some(resume) == result_id.as_ref())
-            && run_usage::claude_invocation(event);
+        let attributable = self.claude_invocation_record(event, result_id.as_deref());
         if self.collect_usage
             && attributable
             && event.get("subtype").and_then(Value::as_str).is_some()
@@ -2820,11 +2856,15 @@ impl Decoder {
         let subtype = event.get("subtype");
         let is_error = event.get("is_error");
         if let Some(max_turns) = self.max_turns {
-            let turns = event.get("num_turns").and_then(Value::as_i64);
+            let turns = event.get("num_turns").and_then(Value::as_u64);
+            let bound = max_turns as u64;
+            if turns.is_some_and(|turns| turns > bound) {
+                return Err(Failure::protocol("Claude reported more turns than the requested limit."));
+            }
             match subtype.and_then(Value::as_str) {
                 Some("error_max_turns") => {
                     if !attributable || is_error != Some(&Value::Bool(true))
-                        || turns != Some(i64::from(max_turns))
+                        || turns != Some(bound)
                     {
                         return Err(Failure::protocol("Claude emitted an invalid native turn cutoff."));
                     }
@@ -2832,7 +2872,7 @@ impl Decoder {
                     return Ok(None);
                 }
                 Some("success") if is_error == Some(&Value::Bool(false))
-                    && (!attributable || !turns.is_some_and(|turns| (1..=i64::from(max_turns)).contains(&turns))) =>
+                    && (!attributable || !turns.is_some_and(|turns| turns > 0)) =>
                 {
                     return Err(Failure::protocol("Claude did not confirm the requested turn limit."));
                 }

@@ -81,7 +81,7 @@
   ],
   "properties": {
     "run_usage": {"const": true, "description": "Opt in to typed run usage when advertised in hello."},
-    "max_turns": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Native turn limit on qualified routes. Requires max_turns in hello."},
+    "max_turns": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Exact integral JSON number within the wire range. Requires max_turns in hello and a qualified native route."},
     "event_window": {"$ref": "open-session.schema.json#/properties/event_window"},
     "workspace_trusted": {"type": "boolean", "description": "Required true for user_cli. Acknowledges workspace and CLI setup."},
     "artifact_dir": {

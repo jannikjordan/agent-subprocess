@@ -201,12 +201,12 @@ become unknown. Pass a job identifier in
 `RunRequest.tags` to correlate events, approvals and the result in your
 application. [Run usage and tags](session-contract.md#run-usage-and-tags)
 
-To require a native turn limit, check `max_turns` in
+All routes currently refuse a requested native turn limit. Check `max_turns` in
 `ProviderInfo.feature_status(operation="run", permissions="workspace_read")`.
 Catch `RunSettingError` at operation entry and handle `limit_unsupported`
 in the terminal result as well. A `limit_turns` result includes any
-available partial answer in `result.partial_text`. Route qualification
-is pending. [Native turn limit](session-contract.md#native-turn-limit)
+available partial answer in `result.partial_text`.
+[Native turn limit](session-contract.md#native-turn-limit)
 
 Set `session="persistent"` in `RunRequest` to let the provider save the
 conversation. To continue it, pass the saved `native_session_id` as

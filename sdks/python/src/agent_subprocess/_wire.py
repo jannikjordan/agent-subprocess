@@ -1181,8 +1181,7 @@ _RESULT = {
     "usage_summary": _USAGE_SUMMARY,
     "limits_hit": Field(lambda value: value == ["max_turns"], required=False, inner=(None,), unique=True),
     "partial_text": Field(
-        lambda value: isinstance(value, str) and len(value) <= 4 * 1024 * 1024
-        and len(value.encode("utf-8", "surrogatepass")) <= 4 * 1024 * 1024,
+        lambda value: isinstance(value, str) and len(value) <= 4 * 1024 * 1024,
         required=False, unique=True,
     ),
     "run_id": Field(_matches(_RUN_ID)),

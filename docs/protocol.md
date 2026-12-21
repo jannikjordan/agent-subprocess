@@ -99,12 +99,15 @@ run members.
   and omits `text`, `activity` and `report`. Other event kinds cannot carry
   the summary. Both payloads use the same seven nullable unsigned 64-bit counts.
   Requests without the opt-in receive legacy frames.
-- A positive `max_turns` integer requires `max_turns` in hello. Omit the
+- A positive `max_turns` integer requires `max_turns` in hello. The core
+  accepts exact integral JSON numbers such as `1.0`. Omit the
   field by default. An older core receives no request when a cap is set.
   A core that refuses the cap sends `limit_unsupported` with a remedy.
   A verified cutoff sends `failed` with `limit_turns`, `limits_hit` set
   to `["max_turns"]` and `partial_text` set to the bounded answer earned
-  before cutoff. Both fields are required for that outcome. These codes
+  before cutoff. Both fields are required for that outcome. The wire schema
+  caps `partial_text` at 4,194,304 Unicode characters. The core enforces a
+  4 MiB UTF-8 answer budget when building the text. These codes
   and fields require the request opt-in and do not change protocol major 1.
 - `answer_deltas=true` requires the `answer_deltas` hello bit. SDKs omit false;
   the core treats an explicit false as absent and rejects non-booleans.
