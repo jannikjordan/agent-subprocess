@@ -855,6 +855,7 @@ fn claude_early_init_is_attested_before_a_queued_prompt() {
             } else {
                 (response, bad)
             };
+            // Present both records together when the core has no test gate.
             steps.push(json!({"stdout":format!("{first}\n{second}\n")}));
         }
         let mut core = work.open(&work.script(steps, "manual", false), json!({}));
@@ -881,6 +882,8 @@ fn claude_early_init_is_attested_before_a_queued_prompt() {
     let mut steps = initialize(None);
     let response = steps.pop().unwrap()["send"].clone();
     steps.extend([
+        // The init prefix must arrive with the response. A response alone
+        // lets Claude receive the first prompt that may trigger init.
         json!({"stdout":format!("{response}\n{{\"type\":")}),
         json!({"wait_for_file":"finish-early-init"}),
         json!({"stdout":format!(

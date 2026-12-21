@@ -97,6 +97,20 @@ pub fn unbuffered_stdin() -> io::Result<File> {
     }
 }
 
+/// Stdout without the standard library's automatic flush at a newline.
+pub fn unbuffered_stdout() -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        Ok(File::from(io::stdout().as_fd().try_clone_to_owned()?))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        Ok(File::from(io::stdout().as_handle().try_clone_to_owned()?))
+    }
+}
+
 /// Whether a read of stdin can start without blocking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Readiness {
