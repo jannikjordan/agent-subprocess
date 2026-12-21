@@ -34,16 +34,14 @@ LINK_TITLE = r'''"[^"]*"|'[^']*'|\([^()]*\)'''
 LABEL_TEXT = r"(?:\\.|[^\[\]\\\n]|\[(?:\\.|[^\[\]\\\n])*\])+"
 REFERENCE = re.compile(
     rf"^ {{0,3}}\[({LABEL_TEXT})\]:[ \t]*(?:\n[ \t]*)?"
-    rf"({LINK_TARGET})(?:(?:[ \t]+|[ \t]*\n[ \t]*)({LINK_TITLE}))?[ \t]*$",
+    rf"({LINK_TARGET})(?:[ \t]+({LINK_TITLE}))?[ \t]*$",
     re.MULTILINE,
 )
-INLINE_CODE = r"(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)"
-COMMENT_TOKEN = re.compile(rf"{INLINE_CODE}|\\[\\<]|<!--")
 # Skip punctuation inside inline Markdown when looking for sentence endings.
 NOTE_TOKENS = re.compile(
-    rf"{INLINE_CODE}|\\[\\\[\]]"
+    r"(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)"
     rf"|(?P<label>\[{LABEL_TEXT}\])(?:\([ \t]*(?P<target>{LINK_TARGET})"
-    rf"(?:[ \t]+(?P<title>{LINK_TITLE}))?[ \t]*\)|\[(?P<ref>(?:\\.|[^\[\]\\\n])*)\])?"
+    rf"(?:[ \t]+(?P<title>{LINK_TITLE}))?[ \t]*\)|\[(?P<ref>[^\]]*)\])?"
     r"|(?P<end>[.!?](?=\s|$))"
 )
 # The account that creates releases with the workflow token.
@@ -81,41 +79,21 @@ def package_version(metadata: str) -> str:
     return version
 
 
-def visible_markdown(markdown: str) -> str:
-    """Mask fences and HTML comments while preserving offsets and newlines."""
+def markdown_without_fences(markdown: str) -> str:
+    """Mask fenced blocks while preserving original offsets and newlines."""
     lines = []
     fence = ""
-    in_comment = False
     for line in markdown.splitlines(keepends=True):
-        content = line.rstrip("\r\n")
-        match = FENCE.fullmatch(content) if not in_comment else None
-        if fence:
+        match = FENCE.fullmatch(line.rstrip("\r\n"))
+        if fence or match:
             lines.append(re.sub(r"[^\r\n]", " ", line))
+        else:
+            lines.append(line)
+        if fence:
             if match and match[1].startswith(fence) and not match[2].strip():
                 fence = ""
         elif match:
             fence = match[1]
-            lines.append(re.sub(r"[^\r\n]", " ", line))
-        elif not in_comment and content == FRAGMENT_MARKER:
-            lines.append(line)
-        else:
-            offset = 0
-            while offset < len(content):
-                if in_comment:
-                    close = content.find("-->", offset)
-                    end = len(content) if close < 0 else close + 3
-                    lines.append(" " * (end - offset))
-                    offset = end
-                    in_comment = close < 0
-                else:
-                    token = COMMENT_TOKEN.search(content, offset)
-                    if token is None:
-                        break
-                    lines.append(content[offset:token.start()])
-                    in_comment = token[0] == "<!--"
-                    lines.append(" " * 4 if in_comment else token[0])
-                    offset = token.end()
-            lines.append(line[offset:])
     return "".join(lines)
 
 
@@ -138,19 +116,6 @@ def note_bullets(body: str) -> list[str]:
     return [bullet for bullet in bullets if bullet]
 
 
-def reference_key(label: str) -> str:
-    """Normalize a reference label for matching."""
-    return " ".join(label.casefold().split())
-
-
-def reference_definitions(markdown: str) -> dict[str, re.Match[str]]:
-    """Find the first definition for each label in visible Markdown."""
-    definitions = {}
-    for definition in REFERENCE.finditer(markdown):
-        definitions.setdefault(reference_key(definition[1]), definition)
-    return definitions
-
-
 def note_summary(
     bullet: str, tree_url: str, references: dict[str, tuple[str, str]], *, shorten: bool
 ) -> str:
@@ -168,7 +133,7 @@ def note_summary(
             return token[0]
         target, title = token.group("target"), token.group("title")
         if target is None:
-            key = reference_key(token.group("ref") or label[1:-1])
+            key = " ".join((token.group("ref") or label[1:-1]).casefold().split())
             if key not in references:
                 return token[0]
             target, title = references[key]
@@ -222,7 +187,7 @@ def version_changelog(previous: str, version: str, body: str) -> tuple[str, str]
     if not body:
         raise ValueError("No changelog fragments in changes/.")
     previous = changelog_lf(previous)
-    sections = list(CHANGELOG_SECTION.finditer(visible_markdown(previous)))
+    sections = list(CHANGELOG_SECTION.finditer(markdown_without_fences(previous)))
     if any(heading[1].strip() == version for heading in sections):
         raise ValueError(f"CHANGELOG.md already has a section for {version}.")
     if any(heading[1].strip() == "Unreleased" for heading in sections):
@@ -267,11 +232,10 @@ def release_notes(
     changelog: str, version: str, repository: str, commit: str, *, link_changelog: bool = True
 ) -> str:
     """Generate notes from the matching changelog section at the pinned commit."""
-    changelog = visible_markdown(changelog_lf(changelog))
-    references = {
-        key: (definition[2], definition[3] or "")
-        for key, definition in reference_definitions(changelog).items()
-    }
+    changelog = markdown_without_fences(changelog_lf(changelog))
+    references: dict[str, tuple[str, str]] = {}
+    for label, target, title in REFERENCE.findall(changelog):
+        references.setdefault(" ".join(label.casefold().split()), (target, title))
     sections = CHANGELOG_SECTION.split(REFERENCE.sub("", changelog))
     entries = [
         notes.strip()
@@ -332,39 +296,10 @@ def committed_fragment_body(blobs: dict[str, str]) -> str:
     return fragment_body({name: git_raw("cat-file", "blob", oid) for name, oid in blobs.items()})
 
 
-def released_sections(changelog: str) -> list[str]:
-    """Return version sections with their original whitespace apart from CRLF."""
-    changelog = changelog_lf(changelog)
-    headings = list(CHANGELOG_SECTION.finditer(visible_markdown(changelog)))
-    boundaries = [*(heading.start() for heading in headings), len(changelog)]
-    return [
-        changelog[heading.start():end]
-        for heading, end in zip(headings, boundaries[1:], strict=True)
-        if VERSION.fullmatch(heading[1].strip())
-    ]
-
-
-def released_references(changelog: str, sections: list[str]) -> dict[str, str]:
-    """Return effective definitions used by released sections, in original text."""
-    definitions = reference_definitions(visible_markdown(changelog_lf(changelog)))
-    used = {}
-    for section in sections:
-        body = REFERENCE.sub("", visible_markdown(section))
-        for paragraph in re.split(r"\n[ \t]*\n", body):
-            text = " ".join(line.strip() for line in paragraph.splitlines())
-            for token in NOTE_TOKENS.finditer(text):
-                label = token.group("label")
-                if label is not None and token.group("target") is None:
-                    key = reference_key(token.group("ref") or label[1:-1])
-                    if key in definitions:
-                        used[key] = definitions[key][0]
-    return used
-
-
 def check_changelog(
     base: str, head: str, release_source: str, *, base_branch: str, head_branch: str
 ) -> None:
-    """Reject fragment deletions outside releases and verify release collection."""
+    """Protect the changelog and fragments outside releases and verify collection."""
     baseline = git("merge-base", base, head)
     remaining = fragment_blobs(head)
     previous, current = revision_version(baseline), revision_version(head)
@@ -374,11 +309,10 @@ def check_changelog(
             raise ValueError(f"Only a release can remove fragments: {', '.join(sorted(removed))}.")
         previous_log = git_raw("show", f"{baseline}:CHANGELOG.md")
         current_log = git_raw("show", f"{head}:CHANGELOG.md")
-        history = released_sections(previous_log)
-        if history != released_sections(current_log):
-            raise ValueError("Keep existing changelog version sections byte-identical apart from CRLF.")
-        if released_references(previous_log, history) != released_references(current_log, history):
-            raise ValueError("Keep reference definitions used by existing changelog version sections byte-identical apart from CRLF.")
+        if changelog_lf(previous_log) != changelog_lf(current_log):
+            raise ValueError(
+                "Keep CHANGELOG.md byte-identical apart from CRLF. Add release notes in changes/."
+            )
         committed_fragment_body(remaining)
         return
     if base_branch != "main" or not head_branch.startswith("release/") or head_branch == "release/":
