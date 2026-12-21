@@ -26,11 +26,10 @@ jobs:
       group: release-sync-pr-${{ inputs.pr }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 200
+    timeout-minutes: 195
     permissions:
       actions: write
-      checks: read
-      statuses: write
+      statuses: read
       contents: write
       pull-requests: write
     steps:

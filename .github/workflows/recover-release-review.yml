@@ -45,8 +45,11 @@ jobs:
     name: Prepare an unfinished main-to-dev sync
     if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
     permissions:
+      actions: read
+      checks: read
       contents: write
       pull-requests: write
+      statuses: write
     uses: ./.github/workflows/prepare-sync.yml
 
   recover-sync:
@@ -55,8 +58,7 @@ jobs:
     if: github.event_name == 'schedule' && needs.prepare-sync.outputs.pr != ''
     permissions:
       actions: write
-      checks: read
-      statuses: write
+      statuses: read
       contents: write
       pull-requests: write
     uses: ./.github/workflows/finish-sync.yml
