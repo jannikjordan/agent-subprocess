@@ -20,8 +20,8 @@ coverage and limits.
 | Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
 | --- | --- | --- | --- | --- | --- | --- |
 | [Discovery, compatibility and sign-in checks](#compatibility-checks) [1] | S | S | N | N | N | N |
-| [Model catalog inventory](#model-catalog) | N | N | N | N | S | S |
-| [Codex family selectors in configured runs](#model-catalog) | R | N | R | N | R | S |
+| [Model catalog inventory](#model-catalog) | S | S | S | S | S | S |
+| [Codex family selectors in configured runs](#model-catalog) | R | S | R | S | R | S |
 | [Codex family selectors in restricted runs](#model-catalog) | R | R | R | R | R | R |
 | [One-shot runs with live events](#provider-compatibility) [2] | S | S | S | S | S | S |
 | [Restricted `workspace_read` runs](#compatibility-checks) [2] | S | S | R | R | R | R |
@@ -42,7 +42,7 @@ coverage and limits.
 | [Image input](#image-input) [12] | P | R | P | R | P | R |
 | [Native run turn limit](#native-turn-limit) | P | R | R | R | R | R |
 | [Structured output in fresh ephemeral runs](#structured-output) [6] | S | S | S | S | S | S |
-| [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | S | P | S | S |
+| [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | S | S | S | S |
 | [Task reports](#task-reports) [6] | S | S | R | S | R | S |
 | [SDK to native CLI and back](#interactive-compatibility) [7] | S | S | S | S | S | S |
 | [Interactive `ask`, `accept_edits`, `plan`](#interactive-compatibility) | S | S | S | S | S | S |
@@ -72,10 +72,9 @@ provider inventory source is unavailable.
    its own delta events; the run selector does not govern chat.
 6. Verified schemas and Codex reports cover fresh ephemeral `prompt_only`.
    Both providers also support schemas on fresh persistent and resumed
-   `prompt_only` runs on macOS and Windows 11. On Linux x64, Claude supports
-   those schema routes and Codex awaits qualification. Claude reports are
-   supported on all three
-   `prompt_only` routes on macOS and await evidence on Linux and Windows.
+   `prompt_only` runs on macOS, Linux x64 and Windows 11. Claude reports are
+   supported on all three `prompt_only` routes on macOS and await evidence on
+   Linux and Windows.
    Schema, report and explicit delta selectors cannot be combined.
    Check mode eligibility with [feature_status](#static-run-feature-checks).
 7. On macOS, Claude TUI handoff passed with a pre-trusted workspace.
@@ -108,13 +107,9 @@ separately. The current catalog replies omit numeric context windows.
 Observed on macOS, Codex CLI `0.179.0` returned nine visible entries through
 App Server's stdio `model/list`. Claude Code `2.1.353` returned five entries
 from the `initialize` response of a restricted ephemeral stream-JSON process
-started with Haiku and no prompt. These are catalog observations. Live SDK
-qualification passed on Windows (below) and remains pending on macOS and Linux.
-
-On the lab Windows host, Codex CLI `0.178.0` returned nine entries and Claude
-Code `2.1.353` returned five, each with picker `id` and launch `model`. A
-configured Codex run with `model="luna"` and low effort resolved to the
-newest `luna` ID of that catalog and attested it.
+started with Haiku and no prompt. Inventory
+through the SDK and a configured `luna` run at low effort also passed on
+macOS, Linux and Windows. [Evidence](verification.md#model-catalog-qualification)
 
 Configured Codex runs can select a family with a bare lowercase word such as
 `luna`. The core reads the same App Server connection's catalog before opening
@@ -474,9 +469,8 @@ Claude Code 2.1.348 (`haiku`) and codex-cli 0.177.4. On December 16,
 codex-cli 0.177.4. On December 21, 2026, fresh persistent and explicit
 resume `prompt_only` runs qualified on macOS arm64 with Claude Code 2.1.353
 (`haiku`) and Codex CLI 0.179.0 (`gpt-6-luna`, low effort), and on
-Windows 11 with Claude Code 2.1.353 and codex-cli 0.178.0. Claude also
-qualified on Linux x64. Linux Codex awaits an ordered native witness and
-replay observation for both routes. Each qualified run validates the
+Linux x64 and Windows 11 with Claude Code 2.1.353 and codex-cli 0.179.0 and
+0.178.0. Each qualified run validates the
 schema supplied for that invocation. Requests for
 `output_schema` outside verified routes return `unsupported_setting`.
 [Qualification](verification.md#persistent-and-resumed-structured-output)
