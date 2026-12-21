@@ -293,8 +293,10 @@ fn evidence_allows(case: &Value, os: &str, rows: &[Value]) -> bool {
 
 fn expected_inventory_features(provider: &str, run_capable: bool, interactive: &[&str]) -> Value {
     let os = platform::current().unwrap().name();
-    let features: Vec<_> = ["output_schema", "answer_deltas"]
+    let features: Vec<_> = ["output_schema", "reports", "answer_deltas"]
         .into_iter()
+        // Only Claude lists reports: Codex inventory cannot establish them without inference.
+        .filter(|feature| *feature != "reports" || provider == "claude")
         .filter(|feature| {
             let condition = json!({"feature":feature,"provider":provider,
                 "permissions":"prompt_only","retention":"ephemeral"});
