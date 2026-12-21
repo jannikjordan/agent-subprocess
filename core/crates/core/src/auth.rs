@@ -619,8 +619,11 @@ async fn claude_account_with(
     cleanup: Option<&crate::operation::RunCleanup<'_>>,
 ) -> Result<ClaudeAccount> {
     let usage_guard = cleanup.is_some();
-    let mut status = Vec::new();
+    // The record handler and the cleanup observer run in sequence, but both
+    // need access to the reply before the probe releases process ownership.
+    let status = std::sync::Mutex::new(Vec::new());
     let mut collect = |record: &[u8]| {
+        let mut status = status.lock().unwrap();
         if status.len() + record.len() > MAX_STATUS_BYTES {
             return Err(unverified());
         }
@@ -649,21 +652,31 @@ async fn claude_account_with(
         label: hook_label!("account"),
     };
     let exit_code = if let Some(cleanup) = cleanup {
-        guard::run_probe(invocation, &mut collect, stop, deadline, cleanup).await?.code
+        let diagnose = |exit: &crate::process::Exit| {
+            let status = status.lock().unwrap();
+            match decode_guarded_claude_status(&status, exit.code) {
+                Ok((_, ClaudeAccount::Out)) => Some(signed_out(Provider::Claude)),
+                Ok((_, ClaudeAccount::Ineligible)) => Some(subscription_required()),
+                Ok((_, ClaudeAccount::Eligible(_))) => None,
+                Err(failure) => Some(failure),
+            }
+        };
+        guard::run_probe(invocation, &mut collect, stop, deadline, cleanup, diagnose)
+            .await?
+            .code
     } else {
         run_child(invocation, &mut collect, stop, deadline, None).await?.complete()?.code
     };
+    let status = status.into_inner().unwrap();
     let data = if usage_guard {
-        guard::strict_record(&status, MAX_STATUS_BYTES)?.as_object().cloned().ok_or_else(guard::probe_failed)?
-    } else {
-        object(&status, &CLAUDE_STATUS)?
-    };
-    if usage_guard {
-        let account = decode_claude_account(&data, exit_code, true)?;
+        let (data, account) = decode_guarded_claude_status(&status, exit_code)?;
         if !matches!(account, ClaudeAccount::Eligible(_)) {
             return Ok(account);
         }
-    }
+        data
+    } else {
+        object(&status, &CLAUDE_STATUS)?
+    };
     if let Some(store) = bound_store {
         let path = data
             .get("configDirectory")
@@ -684,6 +697,17 @@ async fn claude_account_with(
         .await??;
     }
     decode_claude_account(&data, exit_code, bound_store.is_some()).map_err(Into::into)
+}
+
+fn decode_guarded_claude_status(
+    status: &[u8],
+    code: i32,
+) -> std::result::Result<(Map<String, Value>, ClaudeAccount), Failure> {
+    let Value::Object(data) = guard::strict_record(status, MAX_STATUS_BYTES)? else {
+        return Err(guard::probe_failed());
+    };
+    let account = decode_claude_account(&data, code, true)?;
+    Ok((data, account))
 }
 
 fn decode_claude_account(
