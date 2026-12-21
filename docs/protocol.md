@@ -1736,8 +1736,10 @@ Ordinary run events retain their existing lossy 128-event SDK allowance.
 Configured runs seal commands with the same `commands_done` barrier before draining
 remaining events. A successful run uses `closed` in this control barrier and
 `succeeded` in its final run result; the SDK validates their equivalent outcomes.
-Failed run barriers carry the final error code. Older cores without the advertised
-credit capability keep the legacy configured control path.
+Failed run barriers carry the final error code. Configured run barriers accept
+the shared error codes, `limit_unsupported` and model selection errors.
+Older cores without the advertised credit capability keep the legacy configured
+control path.
 
 ## Native tool selections
 

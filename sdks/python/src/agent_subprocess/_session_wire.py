@@ -411,7 +411,7 @@ _DONE = {
 }
 _DONE = {name: replace(field, unique=True) for name, field in _DONE.items()}
 _RUN_DONE = {**_DONE, "error_code": replace(
-    _DONE["error_code"], check=lambda value: value is None or _one_of(*tables.ERROR_CODES, *tables.RUN_ONLY_ERROR_CODES)(value),
+    _DONE["error_code"], check=lambda value: value is None or _one_of(*tables.ERROR_CODES, *tables.CONFIGURED_RUN_ONLY_ERROR_CODES)(value),
 )}
 _TABLES = {"hello": _HELLO, "session_event": _EVENT, "finished": _FINISHED, "commands_done": _DONE}
 

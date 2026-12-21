@@ -442,6 +442,15 @@
       }
     },
     {
+      "name": "invalid error code model_catalog_unavailable",
+      "direction": "inbound",
+      "input": "{\"type\":\"commands_done\",\"session_ref\":\"s1\",\"provider\":\"claude\",\"last_sequence\":0,\"ordinary_count\":0,\"close_id\":null,\"status\":\"failed\",\"error_code\":\"model_catalog_unavailable\"}",
+      "expect": {
+        "accept": false,
+        "code": "core_error"
+      }
+    },
+    {
       "name": "receipt is outside admitted prefix",
       "direction": "inbound",
       "frames": [

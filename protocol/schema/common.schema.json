@@ -99,10 +99,15 @@
       "type": "string",
       "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$"
     },
+    "configured_run_only_error_code": {
+      "description": "Additional run errors a configured run can report in its terminal command barrier.",
+      "enum": ["limit_unsupported", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch"]
+    },
     "run_error_code": {
       "anyOf": [
         {"$ref": "#/$defs/error_code"},
-        {"enum": ["output_invalid", "limit_turns", "limit_unsupported", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed", "model_catalog_unavailable", "unknown_model_family", "model_family_unverifiable", "model_effort_unsupported", "model_selection_mismatch"]}
+        {"enum": ["output_invalid", "limit_turns", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed"]},
+        {"$ref": "#/$defs/configured_run_only_error_code"}
       ]
     },
     "run_error": {

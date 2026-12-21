@@ -52,7 +52,7 @@
           "$ref": "common.schema.json#/$defs/session_error_code"
         },
         {
-          "$ref": "common.schema.json#/$defs/run_error_code"
+          "$ref": "common.schema.json#/$defs/configured_run_only_error_code"
         },
         {
           "type": "null"
@@ -60,7 +60,7 @@
       ]
     }
   },
-  "description": "Negotiated terminal command barrier. Configured runs use run error codes. Counts require unsigned integer tokens. Null error exactly for closed. No sequence.",
+  "description": "Negotiated terminal command barrier. Interactive sessions use session error codes. Configured runs use shared error codes and their configured-run additions. Counts require unsigned integer tokens. Null error exactly for closed. No sequence.",
   "allOf": [
     {
       "if": {

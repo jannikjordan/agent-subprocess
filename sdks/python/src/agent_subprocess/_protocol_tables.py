@@ -48,6 +48,9 @@ RUN_ONLY_ERROR_CODES = frozenset({"image_cleanup_failed", "image_validation_fail
     "model_family_unverifiable", "model_selection_mismatch", "output_invalid",
     "unknown_model_family", "unsupported_input", "usage_headroom", "usage_probe_failed",
     "usage_unavailable"})
+CONFIGURED_RUN_ONLY_ERROR_CODES = frozenset({"limit_unsupported", "model_catalog_unavailable",
+    "model_effort_unsupported", "model_family_unverifiable", "model_selection_mismatch",
+    "unknown_model_family"})
 SESSION_ERROR_CODES = frozenset({"command_limit", "session_closing", "turn_active",
     "unsupported_operation"})
 SDK_ERROR_CODES = frozenset({"consumer_stalled"})

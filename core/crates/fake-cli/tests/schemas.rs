@@ -1114,6 +1114,14 @@ impl ReferenceCodec<'_> {
         let credited = context["event_credit"] == true;
         match kind {
             "commands_done" if member == "session" && credited && identity(&frame) => {
+                let definitions = &self.common_schema["$defs"];
+                if definitions["configured_run_only_error_code"]["enum"]
+                    .as_array()
+                    .expect("configured run error codes")
+                    .contains(&frame["error_code"])
+                {
+                    return Err("configured run error code on an interactive barrier".into());
+                }
                 let count = frame["ordinary_count"]
                     .as_u64()
                     .ok_or("invalid receipt count")? as usize;
