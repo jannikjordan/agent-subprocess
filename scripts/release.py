@@ -116,6 +116,19 @@ def note_bullets(body: str) -> list[str]:
     return [bullet for bullet in bullets if bullet]
 
 
+def reference_key(label: str) -> str:
+    """Normalize a reference label for matching."""
+    return " ".join(label.casefold().split())
+
+
+def reference_definitions(markdown: str) -> dict[str, re.Match[str]]:
+    """Find the first definition for each label in fence-masked Markdown."""
+    definitions = {}
+    for definition in REFERENCE.finditer(markdown):
+        definitions.setdefault(reference_key(definition[1]), definition)
+    return definitions
+
+
 def note_summary(
     bullet: str, tree_url: str, references: dict[str, tuple[str, str]], *, shorten: bool
 ) -> str:
@@ -133,7 +146,7 @@ def note_summary(
             return token[0]
         target, title = token.group("target"), token.group("title")
         if target is None:
-            key = " ".join((token.group("ref") or label[1:-1]).casefold().split())
+            key = reference_key(token.group("ref") or label[1:-1])
             if key not in references:
                 return token[0]
             target, title = references[key]
@@ -233,9 +246,10 @@ def release_notes(
 ) -> str:
     """Generate notes from the matching changelog section at the pinned commit."""
     changelog = markdown_without_fences(changelog_lf(changelog))
-    references: dict[str, tuple[str, str]] = {}
-    for label, target, title in REFERENCE.findall(changelog):
-        references.setdefault(" ".join(label.casefold().split()), (target, title))
+    references = {
+        key: (definition[2], definition[3] or "")
+        for key, definition in reference_definitions(changelog).items()
+    }
     sections = CHANGELOG_SECTION.split(REFERENCE.sub("", changelog))
     entries = [
         notes.strip()
@@ -308,6 +322,23 @@ def released_sections(changelog: str) -> list[str]:
     ]
 
 
+def released_references(changelog: str, sections: list[str]) -> dict[str, str]:
+    """Return effective definitions used by released sections, in original text."""
+    definitions = reference_definitions(markdown_without_fences(changelog_lf(changelog)))
+    used = {}
+    for section in sections:
+        body = REFERENCE.sub("", markdown_without_fences(section))
+        for paragraph in re.split(r"\n[ \t]*\n", body):
+            text = " ".join(line.strip() for line in paragraph.splitlines())
+            for token in NOTE_TOKENS.finditer(text):
+                label = token.group("label")
+                if label is not None and token.group("target") is None:
+                    key = reference_key(token.group("ref") or label[1:-1])
+                    if key in definitions:
+                        used[key] = definitions[key][0]
+    return used
+
+
 def check_changelog(
     base: str, head: str, release_source: str, *, base_branch: str, head_branch: str
 ) -> None:
@@ -321,8 +352,11 @@ def check_changelog(
             raise ValueError(f"Only a release can remove fragments: {', '.join(sorted(removed))}.")
         previous_log = git_raw("show", f"{baseline}:CHANGELOG.md")
         current_log = git_raw("show", f"{head}:CHANGELOG.md")
-        if released_sections(previous_log) != released_sections(current_log):
+        history = released_sections(previous_log)
+        if history != released_sections(current_log):
             raise ValueError("Keep existing changelog version sections byte-identical apart from CRLF.")
+        if released_references(previous_log, history) != released_references(current_log, history):
+            raise ValueError("Keep reference definitions used by existing changelog version sections byte-identical apart from CRLF.")
         committed_fragment_body(remaining)
         return
     if base_branch != "main" or not head_branch.startswith("release/") or head_branch == "release/":

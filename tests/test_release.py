@@ -852,6 +852,37 @@ class RevisionVersionTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("version sections byte-identical", result.stderr)
 
+    def test_ci_preserves_reference_definitions_used_by_released_versions(self):
+        used = '[SDK guide]: docs/sdk.md "SDK guide"\n'
+        unused = "[draft]: docs/draft.md\n"
+        changelog = CHANGELOG.replace(
+            "# Changelog\n\n", f"# Changelog\n\n{used}{unused}\n",
+        ).replace("Older notes", "Older notes about [the SDK][sdk GUIDE]")
+        self.commit("CHANGELOG.md", changelog)
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        base = self.git("rev-parse", "HEAD")
+
+        for updated in (
+            changelog.replace(unused, ""),
+            changelog.replace("\n", "\r\n"),
+            changelog.replace(unused, unused + "[sdk guide]: docs/shadowed.md\n"),
+        ):
+            with self.subTest(updated=updated):
+                self.commit("CHANGELOG.md", updated)
+                result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+        for updated in (
+            changelog.replace(used, ""),
+            changelog.replace("docs/sdk.md", "docs/new-sdk.md"),
+            changelog.replace(used, "[sdk guide]: docs/shadow.md\n" + used),
+        ):
+            with self.subTest(updated=updated):
+                self.commit("CHANGELOG.md", updated)
+                result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Keep reference definitions", result.stderr)
+
     def test_reads_both_layouts_from_a_subdirectory(self):
         self.commit(OLD_METADATA, '[project]\nversion="0.2.0"\n')
         (self.root / OLD_METADATA).unlink()

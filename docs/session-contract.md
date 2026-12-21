@@ -1039,10 +1039,11 @@ requested window is unavailable and no verified reading exceeds its
 threshold. Explicit `"allow"` still requires independent proof of the
 inference account, credential backend and endpoint. Both providers
 currently return `auth_check_failed` when that proof is unavailable.
-A failed or unsettled probe returns `usage_probe_failed`. The core can
-report unconfirmed cleanup while retaining the probe process and its
-resources. Login failure, invalid routing, timeout, and cancellation still
-stop the run. A guard on
+A failed or unsettled probe without a specific diagnosis returns
+`usage_probe_failed`. A complete Claude auth status reply can report
+`auth_required` or `subscription_required` while the core still owns
+the probe process and its resources. Login failure, invalid routing,
+timeout, and cancellation stop the run. A guard on
 an excluded route raises `RunSettingError` with `limit_unsupported` at entry. An
 older core without the hello bit returns the same code as a terminal
 result before receiving request data.

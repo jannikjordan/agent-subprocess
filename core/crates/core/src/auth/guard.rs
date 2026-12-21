@@ -43,7 +43,7 @@ async fn settle_probe(
         records: RecordMode::BoundedJson(MAX_STATUS_BYTES),
         label: hook_label!("usage-guard"),
     };
-    let exit = run_probe(invocation, &mut reply, stop, deadline, cleanup).await?;
+    let exit = run_probe(invocation, &mut reply, stop, deadline, cleanup, |_| None).await?;
     if exit.code != 0 {
         return Err(probe_failed().into());
     }
@@ -56,8 +56,11 @@ pub(super) async fn run_probe(
     stop: &Stop,
     deadline: Instant,
     cleanup: &crate::operation::RunCleanup<'_>,
+    diagnose: impl Fn(&crate::process::Exit) -> Option<Failure> + Sync,
 ) -> Result<crate::process::Exit> {
-    let report = |primary: Option<&Failure>| {
+    let report = |primary: Option<&Failure>, exit: Option<&crate::process::Exit>| {
+        let diagnosis = exit.and_then(|exit| exit.incomplete().or_else(|| diagnose(exit)));
+        let primary = primary.or(diagnosis.as_ref());
         let failure = if let Some(primary) = primary.filter(|failure| {
             matches!(failure.code, "cancelled" | "timeout" | "auth_required" | "subscription_required" | "auth_check_failed")
         }) {
@@ -70,16 +73,12 @@ pub(super) async fn run_probe(
         cleanup.probe_unsettled(failure);
     };
     let outcome = run_child_with_settlement(
-        invocation, collect, stop, deadline, None,
-        &|primary, exit| {
-            let incomplete = exit.and_then(crate::process::Exit::incomplete);
-            report(primary.or(incomplete.as_ref()));
-        },
+        invocation, collect, stop, deadline, None, &report,
     ).await;
     let outcome = outcome.and_then(|exit| exit.complete());
     let primary = match &outcome { Err(Error::Fail(failure)) => Some(failure), _ => None };
     while settle_orphans(deadline.min(Instant::now())).await.is_err() {
-        report(primary);
+        report(primary, outcome.as_ref().ok());
     }
     settled_probe_result(outcome, cleanup.reported(), stop, deadline)
 }
