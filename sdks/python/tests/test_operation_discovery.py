@@ -294,10 +294,11 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     ]}, observed)
                     with patch.object(_client, "CoreTransport",
                                       side_effect=lambda _, operation, sink: self.scoped_transport(binary, operation, sink)):
-                        codex, claude = await Client().list_providers(operation="auth")
+                        codex, claude = await Client().list_providers(operation="auth", include_models=True)
                     received = b"".join(bytes.fromhex(row["hex"])
                                         for row in read_observations(directory / observed) if row["event"] == "read")
                     request = json.loads(received)
+                    self.assertNotIn("include_models", request)
                     self.assertEqual(request.get("operation_facts_v1"),
                                      True if "operation_facts_v1" in features else None)
                     if mode in ("legacy", "valid", "gui"):

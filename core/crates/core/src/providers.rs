@@ -372,6 +372,13 @@ pub fn is_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:/+-".contains(byte))
 }
 
+pub(crate) fn is_model_token(provider: Provider, value: &str) -> bool {
+    if provider == Provider::Claude && let Some(base) = value.strip_suffix("[1m]") {
+        return value.len() <= 200 && is_token(base);
+    }
+    is_token(value)
+}
+
 fn workspace_has_codex_config(cwd: &Path) -> bool {
     // The user's default CLI configuration is suppressed by --ignore-user-config.
     let home = platform::home_directory().map(|home| platform::resolve_lenient(&home));
@@ -592,16 +599,17 @@ pub fn codex_run_launch(
 }
 
 pub(crate) fn validate_model_effort(
+    provider: Provider,
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<(), Failure> {
-    for value in [model, effort].into_iter().flatten() {
-        if !is_token(value) {
-            return Err(Failure::new(
-                "invalid_request",
-                "Model or effort is not a valid identifier.",
-            ));
-        }
+    if model.is_some_and(|model| !is_model_token(provider, model))
+        || effort.is_some_and(|effort| !is_token(effort))
+    {
+        return Err(Failure::new(
+            "invalid_request",
+            "Model or effort is not a valid identifier.",
+        ));
     }
     Ok(())
 }
@@ -612,7 +620,7 @@ pub(crate) fn select_run<'a>(
     schema: bool,
 ) -> Result<(Permission, Session<'a>), Failure> {
     if !schema {
-        validate_model_effort(settings.model, settings.effort)?;
+        validate_model_effort(settings.provider, settings.model, settings.effort)?;
     }
     let permissions = match settings.permissions {
         "prompt_only" => Permission::PromptOnly,
@@ -2844,7 +2852,7 @@ impl Decoder {
             return Err(invalid_capabilities());
         }
         self.native_session_id = token(event.get("session_id"));
-        self.actual_model = token(event.get("model"));
+        self.actual_model = event.get("model").and_then(Value::as_str).filter(|model| is_model_token(Provider::Claude, model)).map(str::to_owned);
         self.tool_inventory = crate::tool_inventory::ToolInventory::from_init(&Value::Object(event.clone()));
         self.claude_initialized = true;
         Ok(Some((EventKind::Activity, "turn_started".to_owned())))
@@ -3584,6 +3592,7 @@ impl<'a> RunLaunch<'a> {
             ));
         }
         validate_model_effort(
+            request.provider,
             request.selection.model.as_deref(),
             request.selection.effort.as_deref(),
         )?;

@@ -729,7 +729,7 @@ async fn execute(
             return Err(failure.into());
         }
         let compiled = OptIn::compile(request)?;
-        crate::providers::validate_model_effort(settings.model, settings.effort)?;
+        crate::providers::validate_model_effort(settings.provider, settings.model, settings.effort)?;
         Some((selection, compiled))
     };
     let cwd = platform::resolve(Path::new(&request.cwd))

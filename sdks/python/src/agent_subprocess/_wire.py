@@ -1716,7 +1716,7 @@ class InboundFrames:
         if "workspace_trusted" in opt_ins and not {"images", "max_used_percent"} & opt_ins:
             from ._session_wire import SessionFrames, _TABLES as session_tables
             self._tables = {**self._tables, "session_event": session_tables["session_event"], "commands_done": session_tables["commands_done"]}
-            self._controls = SessionFrames(*self._run, ephemeral=True)
+            self._controls = SessionFrames(*self._run, ephemeral=True, configured_run=True)
             self._controls._greeted = True
 
     def select_operation_facts(self) -> None:

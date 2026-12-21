@@ -222,7 +222,7 @@ impl OpenSession {
         };
         let environment = user_cli::launch_environment(&crate::platform::environment(), &names)?;
         let selection = ModelSelection::parse(&frame).map_err(|()| invalid())?;
-        validate_model_effort(selection.model.as_deref(), selection.effort.as_deref())?;
+        validate_model_effort(provider, selection.model.as_deref(), selection.effort.as_deref())?;
         let cwd = frame
             .get("cwd")
             .and_then(Value::as_str)

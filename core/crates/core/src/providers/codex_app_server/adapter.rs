@@ -778,6 +778,13 @@ impl<'a> Connection<'a> {
     }
 
     async fn resolve_family(&mut self, family: &str, effort: Option<&str>, startup: Instant) -> Result<String> {
+        self.reader.set_budget(Some(crate::model_catalog::REPLY_BUDGET));
+        let result = self.read_family_catalog(family, effort, startup).await;
+        self.reader.set_budget(None);
+        result
+    }
+
+    async fn read_family_catalog(&mut self, family: &str, effort: Option<&str>, startup: Instant) -> Result<String> {
         use crate::model_catalog::{CodexCatalog, unavailable};
         let deadline = startup.min(Instant::now() + Duration::from_secs(5));
         let mut catalog = CodexCatalog::default();
@@ -785,7 +792,8 @@ impl<'a> Connection<'a> {
         loop {
             let page = self.call("model/list", CodexCatalog::params(cursor.as_deref()), deadline, None).await
                 .map_err(|error| {
-                    if error.code() == Some("cancelled") || Instant::now() >= startup { error }
+                    if matches!(error.code(), Some("cancelled" | "auth_required" | "subscription_required"))
+                        || Instant::now() >= startup { error }
                     else { unavailable().into() }
                 })?;
             cursor = catalog.page(&page)?;

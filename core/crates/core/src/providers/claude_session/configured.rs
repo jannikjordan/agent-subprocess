@@ -9,9 +9,19 @@ const CONFLICT: &str = "Claude user configuration selects an administrator-manag
 /// The CLI resolves aliases itself and reports the canonical ID in system/init.
 /// Full IDs require equality; bare lowercase aliases match only their own family.
 pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
-    if let Some(id) = requested.strip_prefix("claude-") {
-        return !id.is_empty() && super::super::is_token(requested) && requested == reported;
+    let valid = |model| super::super::is_model_token(crate::providers::Provider::Claude, model);
+    if !valid(requested) || !valid(reported) {
+        return false;
     }
+    if let Some(id) = requested.strip_prefix("claude-") {
+        return !id.is_empty() && requested == reported;
+    }
+    let requested = match requested.strip_suffix("[1m]") {
+        Some(alias) if reported.ends_with("[1m]") => alias,
+        Some(_) => return false,
+        None if !reported.ends_with("[1m]") => requested,
+        None => return false,
+    };
     let Some((family, rest)) = reported
         .strip_prefix("claude-")
         .and_then(|v| v.split_once('-'))
@@ -22,7 +32,6 @@ pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
         && requested.bytes().all(|c| c.is_ascii_lowercase())
         && requested == family
         && !rest.is_empty()
-        && super::super::is_token(reported)
 }
 
 /// Model identifiers are bounded and quoted so diagnostics cannot inject log lines.
@@ -161,7 +170,7 @@ impl Policy {
                     model = Some(
                         value
                             .as_str()
-                            .filter(|s| super::super::is_token(s))
+                            .filter(|s| super::super::is_model_token(crate::providers::Provider::Claude, s))
                             .ok_or_else(unresolved)?
                             .to_owned(),
                     );

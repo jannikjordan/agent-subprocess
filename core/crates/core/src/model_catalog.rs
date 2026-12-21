@@ -1,10 +1,11 @@
 //! Model metadata from the installed provider CLIs.
 use crate::failure::Failure;
-use crate::providers::is_token;
+use crate::providers::{Provider, is_model_token, is_token};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+pub(crate) const REPLY_BUDGET: usize = 2 * 1024 * 1024;
 pub(crate) const FEATURE: &str = "model_catalog";
 pub(crate) const ALIASES: &str = "codex_model_aliases";
 pub(crate) const UNAVAILABLE: &str = "model_catalog_unavailable";
@@ -92,7 +93,6 @@ fn efforts(value: &Value, read: impl Fn(&Value) -> Option<&str>) -> Result<Vec<S
 #[derive(Default)]
 pub(crate) struct CodexCatalog {
     pages: usize,
-    bytes: usize,
     rows: usize,
     cursors: HashSet<String>,
     models: Vec<Model>,
@@ -106,10 +106,9 @@ impl CodexCatalog {
     /// Append a validated page and return the opaque cursor for the next one.
     pub(crate) fn page(&mut self, value: &Value) -> Result<Option<String>, Failure> {
         self.pages += 1;
-        self.bytes += value.to_string().len();
         let data = value["data"].as_array().ok_or_else(unavailable)?;
         self.rows += data.len();
-        if self.pages > 16 || self.rows > 512 || self.bytes > 2 * 1024 * 1024 {
+        if self.pages > 16 || self.rows > 512 {
             return Err(unavailable());
         }
         for row in data {
@@ -208,10 +207,14 @@ pub(crate) fn claude_models(value: &Value) -> Result<Vec<Model>, Failure> {
         .ok_or_else(unavailable)?
         .iter()
         .map(|row| {
-            let model = token_field(row, "value")?;
+            let selector = |key| {
+                let value = field(row, key)?;
+                is_model_token(Provider::Claude, value).then_some(value).ok_or_else(unavailable)
+            };
+            let model = selector("value")?;
             let id = match row.get("resolvedModel") {
                 None | Some(Value::Null) => model,
-                _ => token_field(row, "resolvedModel")?,
+                _ => selector("resolvedModel")?,
             };
             let effort_levels = match row.get("supportedEffortLevels") {
                 None | Some(Value::Null) => Vec::new(),

@@ -510,29 +510,29 @@ impl ControlProbe for CatalogProbe {
     fn handle(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
         use crate::model_catalog::{CodexCatalog, claude_models, unavailable};
         self.bytes += record.len();
-        if self.bytes > 2 * 1024 * 1024 {
+        if self.bytes > crate::model_catalog::REPLY_BUDGET {
             return Err(unavailable());
         }
-        let message: Value = serde_json::from_slice(record).map_err(|_| unavailable())?;
+        let message = object(record, &Shape::Unique).map_err(|_| unavailable())?;
         if self.models.is_some() {
             return Ok(Reply::Nothing);
         }
         if self.provider == Provider::Claude {
-            if message["type"] != "control_response" {
+            if message.get("type").and_then(Value::as_str) != Some("control_response") {
                 return Ok(Reply::Nothing);
             }
-            let response = &message["response"];
+            let response = message.get("response").ok_or_else(unavailable)?;
             if response["request_id"] != "catalog" || response["subtype"] != "success" {
                 return Err(unavailable());
             }
             self.models = Some(claude_models(&response["response"])?);
             return Ok(Reply::Close);
         }
-        if message.get("id").is_none() && message["method"].is_string() {
+        if message.get("id").is_none() && message.get("method").is_some_and(Value::is_string) {
             return Ok(Reply::Nothing);
         }
-        if message["id"].as_u64() != Some(self.request_id)
-            || message.get("error").is_some() || !message["result"].is_object()
+        if message.get("id").and_then(Value::as_u64) != Some(self.request_id)
+            || message.contains_key("error") || !message.get("result").is_some_and(Value::is_object)
         {
             return Err(unavailable());
         }
@@ -890,6 +890,21 @@ async fn check_claude(
 mod tests {
     use super::*;
 
+    #[test]
+    fn model_catalog_rejects_duplicate_members_in_native_replies() {
+        for (provider, id, record) in [
+            (Provider::Codex, 1, br#"{"id":2,"id":1,"result":{}}"#.as_slice()),
+            (Provider::Codex, 2, br#"{"id":2,"result":{"data":[],"nextCursor":"first","nextCursor":null}}"#.as_slice()),
+            (Provider::Codex, 2, br#"{"id":2,"result":{"data":[{"id":"one","id":"two"}],"nextCursor":null}}"#.as_slice()),
+            (Provider::Claude, 1, br#"{"type":"control_response","response":{"request_id":"other","request_id":"catalog","subtype":"success","response":{"models":[]}}}"#.as_slice()),
+        ] {
+            let mut probe = CatalogProbe {
+                provider, bytes: 0, request_id: id, catalog: Default::default(), models: None,
+            };
+            assert!(matches!(probe.handle(record), Err(error) if error.code == crate::model_catalog::UNAVAILABLE));
+        }
+    }
+
     #[tokio::test]
     async fn model_catalog_probes_close_without_a_prompt() {
         for (provider, script, expected) in [
@@ -907,10 +922,10 @@ mod tests {
             (Provider::Claude, vec![
                 json!({"expect":{"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}}}),
                 json!({"send":{"type":"control_response","response":{"request_id":"catalog","subtype":"success",
-                    "response":{"models":[{"value":"haiku","resolvedModel":"claude-haiku-test",
+                    "response":{"models":[{"value":"sonnet[1m]","resolvedModel":"claude-sonnet-test[1m]",
                     "displayName":"Haiku","supportedEffortLevels":["low"]}]}}}}),
                 json!({"expect_eof": true}),
-            ], "claude-haiku-test"),
+            ], "claude-sonnet-test[1m]"),
         ] {
             let directory = crate::operation::probe_directory(provider).unwrap();
             let scenario = directory.path().join("catalog.json");

@@ -1570,7 +1570,7 @@ impl<'a> Connection<'a> {
         })?;
         let model = frame["model"]
             .as_str()
-            .filter(|model| super::is_token(model));
+            .filter(|model| super::is_model_token(crate::providers::Provider::Claude, model));
         if self.settings.generation > 1 && self.settings.selection.model.as_deref() != model {
             return Err(selection_mismatch().into());
         }

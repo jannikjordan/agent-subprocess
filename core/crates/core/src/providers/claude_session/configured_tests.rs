@@ -20,7 +20,9 @@ fn configured_model_aliases_match_only_their_canonical_family() {
         ("claude-", "claude-", false),
         ("claude-3-haiku-20240307", "claude-3-haiku-20240307", true),
         ("claude-3-haiku-20240307", "claude-3-haiku-20240308", false),
-        ("claude-3-haiku[1m]", "claude-3-haiku[1m]", false),
+        ("claude-sonnet-5[1m]", "claude-sonnet-5[1m]", true),
+        ("sonnet[1m]", "claude-sonnet-5[1m]", true),
+        ("sonnet[1m]", "claude-sonnet-5", false),
         ("haiku", "claude-haiku-5[1m]", false),
     ] {
         assert_eq!(

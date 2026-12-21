@@ -101,6 +101,12 @@ prompt. Codex reports its picker ID and native launch selector separately.
 Claude reports the CLI's resolved ID when supplied and the CLI's own selector
 separately. The current catalog replies omit numeric context windows.
 
+Observed on macOS, Codex CLI `0.179.0` returned nine visible entries through
+App Server's stdio `model/list`. Claude Code `2.1.353` returned five entries
+from the `initialize` response of a restricted ephemeral stream-JSON process
+started with Haiku and no prompt. These are catalog observations. Live SDK
+qualification on macOS, Linux and Windows remains pending.
+
 Configured Codex runs can select a family with a bare lowercase word such as
 `luna`. The core reads the same App Server connection's catalog before opening
 the thread. It checks the newest numeric version against the CLI's order,
