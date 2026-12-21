@@ -275,14 +275,22 @@ impl Writer {
         events: Arc<ProviderEvents>,
         turn: Option<u64>,
     ) -> io::Result<PromptReceipt> {
+        self.guarded_prompt_with(frame, gate, move |write| events.while_active(turn, write))
+    }
+
+    pub(crate) fn guarded_prompt_with(
+        &self,
+        frame: Value,
+        gate: Arc<PromptGate>,
+        authorize: impl Fn(&mut PromptWrite) -> Option<WritePoll> + Send + Sync + 'static,
+    ) -> io::Result<PromptReceipt> {
         let line = encode(frame.clone())?;
         let (started, receipt) = oneshot::channel();
         self.queue(Outbound::Prompt(Box::new(GuardedPrompt {
             frame,
             line,
             gate: Arc::clone(&gate),
-            events,
-            turn,
+            authorize: Box::new(authorize),
             started: Some(started),
         })))?;
         Ok(PromptReceipt {
@@ -455,12 +463,15 @@ impl Drop for PromptReceipt {
     }
 }
 
+type WritePoll = Poll<io::Result<Option<usize>>>;
+type PromptWrite<'a> = dyn FnMut() -> WritePoll + 'a;
+type AuthorizePrompt = dyn Fn(&mut PromptWrite) -> Option<WritePoll> + Send + Sync;
+
 struct GuardedPrompt {
     frame: Value,
     line: Vec<u8>,
     gate: Arc<PromptGate>,
-    events: Arc<ProviderEvents>,
-    turn: Option<u64>,
+    authorize: Box<AuthorizePrompt>,
     started: Option<oneshot::Sender<()>>,
 }
 
@@ -494,22 +505,21 @@ impl GuardedPrompt {
             self.frame["session_id"] = Value::String(state.session_id.clone());
             self.line = encode(self.frame.clone())?;
         }
-        self.events
-            .while_active(self.turn, || {
-                let count = ready!(Pin::new(output).poll_write(cx, &self.line))?;
-                if count == 0 {
-                    return Poll::Ready(Err(writer_closed()));
-                }
-                Poll::Ready(Ok(Some(count)))
-            })
-            .unwrap_or(Poll::Ready(Ok(None)))
-            .map(|result| {
-                if matches!(result, Ok(Some(_))) {
-                    // Publication must precede reader handling of any native reply.
-                    let _ = self.started.take().expect("prompt is starting").send(());
-                }
-                result
-            })
+        (self.authorize)(&mut || {
+            let count = ready!(Pin::new(&mut *output).poll_write(cx, &self.line))?;
+            if count == 0 {
+                return Poll::Ready(Err(writer_closed()));
+            }
+            Poll::Ready(Ok(Some(count)))
+        })
+        .unwrap_or(Poll::Ready(Ok(None)))
+        .map(|result| {
+            if matches!(result, Ok(Some(_))) {
+                // Publication must precede reader handling of any native reply.
+                let _ = self.started.take().expect("prompt is starting").send(());
+            }
+            result
+        })
     }
 }
 

@@ -1,0 +1,30 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A valid Claude init reports a known empty tool inventory, ahead of the terminal answer.",
+  "operation": "run",
+  "requires": ["tool_inventory"],
+  "request": {"provider": "claude", "prompt": {"text": "Synthetic."}, "tool_inventory": true},
+  "fake": {
+    "claude": {
+      "version": "2.1.400 (Claude Code)",
+      "account": {"result": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}},
+      "run": {
+        "steps": [
+          {"read_stdin": {"expect": "Synthetic."}},
+          {"emit": {"type": "system", "subtype": "init", "tools": [], "mcp_servers": []}},
+          {"emit": {"type": "result", "subtype": "success", "is_error": false, "result": "Ready."}}
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": ["started", "tool_inventory", "activity", "answer_snapshot", "finished"],
+      "head": [
+        {"kind": "started"},
+        {"kind": "tool_inventory", "tool_inventory": {"native_tools": [], "mcp_servers": []}}
+      ]
+    },
+    "result": {"status": "succeeded", "text": "Ready.", "tool_inventory": {"native_tools": [], "mcp_servers": []}}
+  }
+}

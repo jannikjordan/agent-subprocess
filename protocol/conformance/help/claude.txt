@@ -30,6 +30,7 @@ Options:
       --restricted is mentioned in a wrapped description
   --disable-slash-commands
       --restricted is mentioned in a wrapped description
+  --setting-sources <sources>
   --strict-mcp-config
       --restricted is mentioned in a wrapped description
   --mcp-config <configs...>

@@ -9,6 +9,8 @@ path or login.
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import json
+from pathlib import Path
 import re
 import sys
 
@@ -215,10 +217,61 @@ def native_tool_failure(
     return "unsupported_setting", f"{_NATIVE_MESSAGES[message_key]} {remedy}", reason, tool, remedy
 
 
+def app_tools_config(request):
+    """Validate the app profile before preparing its wire fields."""
+    from ._models import AppToolsConfig, RunSettingError
+    from ._wire import WireError, _path_text
+
+    if request.permissions != "app_tools":
+        if request.app_tools is not None or request.host_policy_attested is not False:
+            raise RunSettingError("unsupported_setting", 'App tools settings require permissions="app_tools".')
+        return None
+    if request.provider != "claude":
+        raise RunSettingError("unsupported_setting", "The app_tools permission profile is available only with Claude.")
+    if request.host_policy_attested is not True:
+        raise RunSettingError("unsupported_setting", "Claude app_tools requires host_policy_attested=True and an enrolled worker.")
+    if (request.session != "ephemeral" or request.resume_session_id is not None
+            or request.native_tools != () or request.artifact_dir is not None
+            or request.workspace_trusted is not False or request.approval_policy is not None
+            or request.approval_timeout_seconds is not None or request.output_schema is not None
+            or request.reports is not None or request.answer_deltas is not False):
+        raise RunSettingError("unsupported_setting", "Claude app_tools requires a fresh ephemeral run and its own tool allowlists.")
+    config = request.app_tools
+    bad = ("invalid_request", "Supply a valid app_tools config with an absolute command and distinct app tool names.")
+    if not isinstance(config, AppToolsConfig):
+        raise RunSettingError(*bad)
+    try:
+        command = _path_text(config.command, "app tools command")
+    except WireError:
+        raise RunSettingError(*bad) from None
+    args, allowed, native = config.args, config.allowed_tools, config.native_tools
+    if (not Path(command).is_absolute() or type(args) is not tuple or len(args) > 64
+            or any(type(arg) is not str or "\0" in arg or "${" in arg for arg in (command, *args))
+            or type(allowed) is not tuple or not 1 <= len(allowed) <= 32
+            or any(type(name) is not str or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name) for name in allowed)
+            or len(set(allowed)) != len(allowed)):
+        raise RunSettingError(*bad)
+    if (type(native) is not tuple
+            or any(type(name) is not str or name not in _tables.APP_TOOLS_NATIVE for name in native)
+            or len(set(native)) != len(native)):
+        raise RunSettingError("unsupported_setting", "Claude app_tools native tools must be distinct names from Read, Grep and Glob.")
+    mcp = {"mcpServers": {"app": {"type": "stdio", "command": command, "args": args}}}
+    try:
+        config_size = len(json.dumps(mcp, ensure_ascii=False, separators=(",", ":")).encode())
+    except UnicodeEncodeError:
+        raise RunSettingError(*bad) from None
+    if config_size + len(",".join(f"mcp__app__{name}" for name in allowed)) > 8192:
+        raise RunSettingError(*bad)
+    return dict(command=command, args=args, allowed_tools=allowed, native_tools=native)
+
+
 def preflight(request, *, eligible: Eligible = verified, os: str | None = None) -> None:
     """Refuse excluded S/T/D requests before allocating an operation or reading specs."""
     from ._models import RunSettingError
     from ._wire import WireError, _deadline, _provider, _working_directory
+
+    if app_tools_config(request) is not None:
+        return
 
     features = tuple(name for name in FEATURES if (
         request.answer_deltas is True if name == "answer_deltas" else getattr(request, name) is not None
@@ -323,6 +376,16 @@ def freeze_facts(raw: dict) -> tuple:
             rows = facts["evidence"]
             if any(type(row) is not list or len(row) != 3 or any(type(x) is not str for x in row) for row in rows):
                 raise ValueError()
+            app = facts.get("app_tools")
+            if app is not None:
+                if (type(app) is not dict or set(app) != {"problem", "minimum_version"}
+                        or app["problem"] is not None and type(app["problem"]) is not str
+                        or app["minimum_version"] is not None and (
+                            type(app["minimum_version"]) is not str
+                            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", app["minimum_version"])
+                        ) or app["minimum_version"] is None and app["problem"] is None):
+                    raise ValueError()
+                parsed["app_tools"] = (app["problem"], app["minimum_version"])
             caps = facts.get("capabilities")
             if type(caps) is not dict or type(facts.get("session")) is not bool:
                 raise ValueError()
@@ -402,7 +465,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     session = ("persistent" if operation == "interactive" else "ephemeral") if session is None else session
     if type(resume) is not bool or session not in ("ephemeral", "persistent") or (resume and session != "persistent"):
         raise ValueError("Invalid session or resume selector.")
-    if permissions not in ("prompt_only", "workspace_read", "user_cli"):
+    if permissions not in ("prompt_only", "workspace_read", "user_cli", "app_tools"):
         raise ValueError("Invalid permissions selector.")
     if approval_mode not in _tables.APPROVAL_MODES:
         raise ValueError("Invalid approval_mode selector.")
@@ -415,6 +478,26 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     hello = getattr(info, "_hello_features", ())
     label = _label("provider", info.provider)
     retention = "resume" if resume else session
+
+    if permissions == "app_tools":
+        problem, minimum = facts.get("app_tools", (None, None))
+        reason = "unqualified_platform"
+        if info.provider != "claude" or operation != "run":
+            problem, reason = "The app_tools profile requires a Claude run.", "unsupported_route"
+        elif retention != "ephemeral" or selected or native_tools or approval_mode != "ask":
+            problem, reason = "Choose a fresh ephemeral Claude app_tools run with its own tool allowlists.", "unsupported_combination"
+        elif "app_tools" not in hello:
+            problem, reason = "Upgrade the SDK and bundled core together for app_tools support.", "worker"
+        elif "app_tools" not in facts:
+            problem, reason = 'Request a provider inventory with operation="run".', "missing_inventory"
+        elif minimum is not None:
+            reason = "candidate"
+        return (FeatureStatus(
+            "app_tools", problem is None, "unsupported_setting" if problem else None, problem,
+            minimum_version=minimum, reason=reason if problem else None,
+            deferred_checks=("host_enrollment", "managed_policy", "account", "mcp_status", "system_init") if not problem else (),
+            live_verified=minimum is not None, eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum else (),
+        ),)
 
     usage_combination = "Run usage evidence covers default options for the selected profile and retention."
 

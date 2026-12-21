@@ -305,7 +305,7 @@ pub fn is_session_id(value: &str) -> bool {
         })
 }
 
-const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
+pub(crate) const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 
 const CODEX_COMMON_CONFIG: [&str; 7] = [
     "analytics.enabled=false",
@@ -2075,6 +2075,7 @@ pub struct Decoder {
     collect_usage: bool,
     exec_scope: ExecScope,
     pub(crate) usage_summary: Option<RunUsage>,
+    pub(crate) tool_inventory: Option<crate::tool_inventory::ToolInventory>,
     provider: Provider,
     permissions: Permission,
     pub text: Option<String>,
@@ -2085,6 +2086,7 @@ pub struct Decoder {
     pub hint: Option<Failure>,
     pub terminal: bool,
     claude_initialized: bool,
+    app_tool_names: Option<Vec<String>>,
     native_web_search: bool,
     output_schema: bool,
     codex_authority: Option<CodexAuthority>,
@@ -2124,6 +2126,7 @@ impl Decoder {
             collect_usage: false,
             exec_scope: ExecScope::default(),
             usage_summary: None,
+            tool_inventory: None,
             text: None,
             native_session_id: None,
             actual_model: None,
@@ -2132,6 +2135,7 @@ impl Decoder {
             hint: None,
             terminal: false,
             claude_initialized: false,
+            app_tool_names: None,
             native_web_search: false,
             output_schema: false,
             codex_authority: None,
@@ -2244,7 +2248,18 @@ impl Decoder {
         )
     }
 
+    pub(crate) fn attest_app_init(&mut self, id: &str, model: &str, tools: Vec<String>) {
+        self.start();
+        self.claude_initialized = true;
+        self.native_session_id = Some(id.to_owned());
+        self.actual_model = Some(model.to_owned());
+        self.app_tool_names = Some(tools);
+    }
+
     fn allows_claude_tool(&self, name: &str) -> bool {
+        if let Some(tools) = &self.app_tool_names {
+            return tools.iter().any(|tool| tool == name);
+        }
         if self.output_schema && name == "StructuredOutput" {
             return true;
         }
@@ -2766,6 +2781,7 @@ impl Decoder {
         }
         self.native_session_id = token(event.get("session_id"));
         self.actual_model = token(event.get("model"));
+        self.tool_inventory = crate::tool_inventory::ToolInventory::from_init(&Value::Object(event.clone()));
         self.claude_initialized = true;
         Ok(Some((EventKind::Activity, "turn_started".to_owned())))
     }
@@ -2794,7 +2810,7 @@ impl Decoder {
             && event.get("is_error").and_then(Value::as_bool).is_some()
         {
             let mut summary = RunUsage::claude(event);
-            if self.permissions == Permission::PromptOnly && !self.native_web_search && !self.output_schema {
+            if self.permissions == Permission::PromptOnly && !self.native_web_search && !self.output_schema && self.app_tool_names.is_none() {
                 summary.tool_calls = Some(0);
             }
             self.usage_summary = Some(summary);

@@ -28,6 +28,9 @@ from typing import TYPE_CHECKING, Any, Literal
 from . import _protocol_tables
 from ._run_rules import invalid_selector
 from ._models import (
+    AppToolEvent,
+    McpServer,
+    ToolInventory,
     Prompt,
     Provider,
     ProviderInfo,
@@ -80,6 +83,9 @@ _EVENT_KINDS = ("started", "activity", "answer_delta", "answer_snapshot")
 # Opt-in request fields and the feature `hello` must list for each.
 _OPT_IN_FIELDS = {
     "run_usage": "run_usage",
+    "app_tools": "app_tools",
+    "host_policy_attested": "app_tools",
+    "tool_inventory": "tool_inventory",
     "output_schema": "output_schema",
     "session": "session",
     "resume_session_id": "session",
@@ -109,8 +115,8 @@ def _reject(_value: object) -> bool:
 
 # Values a core sends only for a request that carried the opt-in field named
 # here (docs/protocol.md, Versioning). Unsolicited, each is a frame error.
-_OPT_IN_EVENT_KINDS = {"report": "reports", "usage": "run_usage"}
-_OPT_IN_EVENT_MEMBERS = {"report": "reports", "usage_summary": "run_usage"}
+_OPT_IN_EVENT_KINDS = {"report": "reports", "usage": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"}
+_OPT_IN_EVENT_MEMBERS = {"report": "reports", "usage_summary": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"}
 _OPT_IN_ERROR_CODES = {
     "output_invalid": "output_schema",
     "session_not_found": "resume_session_id",
@@ -213,9 +219,11 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
     from ._models import RunSettingError
-    from ._run_rules import native_artifact_dir, native_tool_selection
+    from ._run_rules import app_tools_config, native_artifact_dir, native_tool_selection
 
     try:
+        if (app_tools := app_tools_config(request)) is not None:
+            return {"app_tools": app_tools, "host_policy_attested": True}
         tools = native_tool_selection(request.native_tools)
         artifact_dir = native_artifact_dir(request.artifact_dir, tools)
     except RunSettingError as error:
@@ -1167,7 +1175,30 @@ _USAGE_SUMMARY = Field(_is_object, required=False, inner=_ClosedMembers({
     name: Field(lambda value: value is None or _USAGE_COUNT(value), required=False)
     for name in _USAGE_COUNTS
 }))
+_INVENTORY_LABEL = Field(lambda value: isinstance(value, str) and 0 < len(value) <= 256
+                         and all(ord(c) >= 32 and not 127 <= ord(c) <= 159 for c in value))
+_INVENTORY_NAMES = Field(
+    lambda value: value is None or isinstance(value, list) and len(value) <= 1024
+    and all(_INVENTORY_LABEL.check(item) for item in value),
+    inner=(None,),
+)
+_TOOL_INVENTORY = Field(_is_object, required=False, inner=_ClosedMembers({
+    "native_tools": _INVENTORY_NAMES,
+    "mcp_servers": Field(lambda value: isinstance(value, list) and len(value) <= 128, inner=(_ClosedMembers({
+        "name": _INVENTORY_LABEL,
+        "status": _INVENTORY_LABEL,
+        "source": Field(lambda value: value is None or _INVENTORY_LABEL.check(value)),
+        "tools": _INVENTORY_NAMES,
+    }),)),
+}))
+_APP_TOOL = Field(_is_object, required=False, inner=_ClosedMembers({
+    "name": Field(_matches(re.compile(r"[a-z][a-z0-9_]{0,63}"))),
+    "call_id": _INVENTORY_LABEL,
+    "phase": Field(_one_of("call", "result", "denied")),
+    "is_error": Field(_is_bool, required=False),
+}))
 _RESULT = {
+    "tool_inventory": _TOOL_INVENTORY,
     "usage_summary": _USAGE_SUMMARY,
     "run_id": Field(_matches(_RUN_ID)),
     "provider": Field(_one_of(*_PROVIDERS)),
@@ -1214,6 +1245,8 @@ _HELLO = {
     "features": _FEATURE_LIST,
 }
 _EVENT = {
+    "tool_inventory": _TOOL_INVENTORY,
+    "app_tool": _APP_TOOL,
     "run_id": Field(_matches(_RUN_ID)),
     "provider": Field(_one_of(*_PROVIDERS)),
     "sequence": Field(_whole(1)),
@@ -1362,6 +1395,19 @@ def _run_usage(raw: dict[str, Any]) -> RunUsage:
     return RunUsage(**{name: int(value) for name, value in raw.items() if value is not None})
 
 
+def _tool_inventory(raw: dict[str, Any]) -> ToolInventory:
+    def names(value):
+        if value is not None and len(set(value)) != len(value):
+            raise _bad_frame("The core sent duplicate tool names.")
+        return None if value is None else tuple(value)
+
+    servers = tuple(McpServer(item["name"], item["status"], item["source"], names(item["tools"]))
+                    for item in raw["mcp_servers"])
+    if len({server.name for server in servers}) != len(servers):
+        raise _bad_frame("The core sent duplicate MCP servers.")
+    return ToolInventory(names(raw["native_tools"]), servers)
+
+
 def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResult:
     if raw["run_id"] != run_id or raw["provider"] != provider:
         raise _bad_frame("The core answered for a different run.")
@@ -1398,6 +1444,7 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
         structured_output=None if output is None else output.value(),
         artifacts=artifacts,
         usage_summary=summary,
+        tool_inventory=_tool_inventory(raw["tool_inventory"]) if "tool_inventory" in raw else None,
     )
 
 
@@ -1579,6 +1626,10 @@ class InboundFrames:
         """Require the extension on every entry after the request opts in."""
         self._operation_facts = True
 
+    def select_tool_inventory(self) -> None:
+        """Permit typed inventory updates after feature negotiation."""
+        self._opt_ins |= {"tool_inventory"}
+
     def select_run_usage(self) -> None:
         """Register the optional extension before sending the run request."""
         self._opt_ins |= {"run_usage"}
@@ -1638,6 +1689,13 @@ class InboundFrames:
             self._solicited(_OPT_IN_ERROR_CODES.get(error["code"]))
             details = error.keys() & {"reason", "tool", "remedy"}
             if details == {"reason"}:
+                if "app_tools" in self._opt_ins and error["reason"] in {
+                    "enrollment_unverified", "enrollment_mismatch", "enrollment_expired", "enrollment_changed",
+                    "managed_policy_unresolved", "managed_policy_present", "managed_mcp_conflict",
+                    "mcp_sideload_disabled", "mcp_server_filtered",
+                    "app_server_startup", "app_server_lost", "app_mcp_timeout",
+                }:
+                    return
                 self._solicited("workspace_trusted")
                 if (self._run is None or self._run[1] != "codex"
                         or error["code"] != "unsupported_setting"
@@ -1679,8 +1737,21 @@ class InboundFrames:
             usage = _run_usage(frame["usage_summary"])
         elif "usage_summary" in frame:
             raise _bad_frame("The core sent usage on a different event kind.")
+        for name in ("tool_inventory", "app_tool"):
+            if (frame["kind"] == name) != (name in frame) or (
+                name in frame and frame.keys() & {"text", "activity", "report", "usage_summary"}
+            ):
+                raise _bad_frame("The core sent inconsistent app tool or inventory event fields.")
+        inventory = _tool_inventory(frame["tool_inventory"]) if "tool_inventory" in frame else None
+        call = None
+        if "app_tool" in frame:
+            item = frame["app_tool"]
+            if (item["phase"] == "result") != ("is_error" in item):
+                raise _bad_frame("The core sent an invalid app tool phase.")
+            call = AppToolEvent(**item)
         self._last_sequence = sequence
-        return RunEvent(run_id, provider, sequence, frame["kind"], text, activity, report=report, usage_summary=usage)
+        return RunEvent(run_id, provider, sequence, frame["kind"], text, activity, report=report,
+                        usage_summary=usage, tool_inventory=inventory, app_tool=call)
 
     def _report(self, frame: dict[str, Any], text: str | None, activity: str | None) -> TaskReport:
         """Accept only a report of a declared type, alone on a report event."""

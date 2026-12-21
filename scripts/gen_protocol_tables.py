@@ -405,6 +405,7 @@ def render_python(data: dict) -> str:
     lines.append(f"PERSISTENT_SESSION_COMMANDS = {tuple(load('common')['x-persistent-session-commands'])!r}")
     lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
     lines.append(f"NATIVE_TOOL_RULES = {native_tool_rules()!r}")
+    lines.append(f"APP_TOOLS_NATIVE = {tuple(load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
     lines.append(f"NATIVE_TOOL_CANDIDATES = frozenset({native_tool_candidates()!r})")
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
@@ -425,6 +426,21 @@ def render_python(data: dict) -> str:
     lines.extend(f"    {key!r}," for key in run["evidence"])
     lines.append("})")
     return "\n".join(lines) + "\n"
+
+
+def app_tools_routes() -> tuple:
+    """Passing Claude app_tools cells and their minimum stable versions."""
+    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["app_tools_routes"]
+    result = {}
+    for row in rows:
+        key = (row["os"], row["arch"])
+        minimum = row["minimum"]
+        if (key in result or key[0] not in ("darwin", "linux", "win32") or key[1] not in ("x64", "arm64")
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum)
+                or not row["receipt"]):
+            raise ValueError(f"invalid app_tools qualification: {key}")
+        result[key] = tuple(map(int, minimum.split(".")))
+    return tuple((os, arch, version) for (os, arch), version in sorted(result.items()))
 
 
 def native_tool_candidates() -> tuple:
@@ -547,6 +563,9 @@ def render_rust(data: dict) -> str:
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
     for name, message in load("run")["x-configured-run"].items():
         lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
+    app_routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
+                           for os, arch, version in app_tools_routes())
+    lines.append(f"pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[{app_routes}];")
     native = native_tool_rules()
     tools = ", ".join(f"({rust_str(name)}, {rust_strs(providers)})" for name, providers in native["tools"].items())
     lines.append(f"pub(super) const NATIVE_TOOLS: &[(&str, &[&str])] = &[{tools}];")

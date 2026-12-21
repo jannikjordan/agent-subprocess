@@ -18,6 +18,7 @@ your Python SDK and core setup before signing in to a provider.
 | Read one-shot run accounting or carry local job metadata | [Run usage and tags](session-contract.md#run-usage-and-tags) |
 | Continue a chat in the native CLI | [Handoff contract](session-contract.md#closing-titles-and-resume) |
 | Check one-shot native tool eligibility | [Native tools](providers.md#native-tools) |
+| Configure app-owned tools and observe loaded tools | [App-owned tools](integration.md#run-with-app-owned-tools) |
 | Require native live text | [Answer deltas and current refusals](session-contract.md#answer-deltas) |
 | Look up request fields, events and error codes | [Python session contract](session-contract.md) |
 | Check CLI versions, installation paths or permission modes | [Provider compatibility](providers.md) |

@@ -527,6 +527,7 @@ async fn start_child_in_mode(
         spec.check_argument_size()
             .map_err(StartFailure::before_spawn)?;
     }
+    crate::providers::claude_session::app_tools::check_spawn(&spec).map_err(StartFailure::before_spawn)?;
     #[cfg(test)]
     crate::run_test_hooks::before_spawn(&spec).map_err(StartFailure::before_spawn)?;
     let mut child = spawn_contained_with_status(spec, stop, deadline, mode, None).await?;
@@ -752,13 +753,27 @@ where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    with_one_turn_child_diagnostics(spec, stop, deadline, exchange, |error, _| error).await
+}
+
+pub(crate) async fn with_one_turn_child_diagnostics<T, F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    deadline: Instant,
+    exchange: F,
+    classify: impl FnOnce(Error, &str) -> Error,
+) -> Result<T>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
     let session = with_session_child_diagnostics(
         spec,
         stop,
         deadline,
         |input, output| async move { before_stop(exchange(input, output), stop, deadline).await? },
         |_| Some(deadline.min(Instant::now() + ONE_TURN_CLOSE)),
-        |error, _| error,
+        classify,
     );
     let (value, verdict) = one_turn_exit(stop, session).await?;
     verdict.map(|()| value)
