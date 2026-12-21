@@ -64,9 +64,12 @@ def packaged_cases():
         f'Claude task reporting (reports) is unverified for permissions="{profile}" '
         f"with fresh ephemeral on {label} in this build. {claude_reports}" + REPORTS_FRESH)
     if os != "darwin":
-        yield {"permissions": "workspace_read", "output_schema": None}, (
+        message = (
             f'Claude structured output (output_schema) cannot use permissions="workspace_read" on {label}. '
             "Workspace reads require macOS. " + schema)
+        yield {"permissions": "workspace_read", "output_schema": None}, message
+        if os == "linux":
+            yield {"permissions": "workspace_read", "session": "persistent", "output_schema": {"type": "string"}}, message
     codex_schema = expected_alternative("output_schema", "codex", os, SCHEMA_FRESH)
     overlap = ("Codex cannot combine structured output (output_schema), task reports (reports) in one run. "
                "Codex task reports (reports) require fresh ephemeral exec instructions. ")

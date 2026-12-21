@@ -1,1 +1,1 @@
-Add Linux x64 receipts for structured output on persistent and resumed runs and pre-terminal Codex configured usage.
+Add Linux x64 support for structured output on fresh persistent and resumed Claude `prompt_only` runs and pre-terminal usage on configured Codex runs.

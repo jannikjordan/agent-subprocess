@@ -182,8 +182,6 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("output_schema", "codex", "darwin", "prompt_only", "persistent"),
     ("output_schema", "codex", "darwin", "prompt_only", "resume"),
     ("output_schema", "codex", "linux", "prompt_only", "ephemeral"),
-    ("output_schema", "codex", "linux", "prompt_only", "persistent"),
-    ("output_schema", "codex", "linux", "prompt_only", "resume"),
     ("output_schema", "codex", "win32", "prompt_only", "ephemeral"),
     ("reports", "claude", "darwin", "prompt_only", "ephemeral"),
     ("reports", "claude", "darwin", "prompt_only", "persistent"),

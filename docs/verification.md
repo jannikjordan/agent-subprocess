@@ -1213,8 +1213,8 @@ Claude Code 2.1.353 selected Haiku explicitly and reported
 
 Claude counts list regular input, cache reads, cache writes and output.
 Codex counts list input, cached input, cache writes, output and reasoning.
-Each successful SDK run below emitted one usage event matching its terminal
-summary. Claude usage came with the native result. Codex exec usage came
+Each successful restricted SDK run below emitted one usage event matching
+its terminal summary. Claude usage came with the native result. Codex exec usage came
 with `turn.completed`. In both cases the SDK usage event preceded
 `finished`. The SDK received no additional usage events on these routes.
 
@@ -1322,8 +1322,10 @@ emitted one usage event before `finished`. The Codex resumed run reported
 cumulative usage, as in the usage rows. An unknown resume ID with the schema
 option returned `session_not_found` on both providers. An invalid Claude
 object (wrong type for the schema) returned `output_invalid`. No schema
-residue remained in the temporary folder after the runs. The Codex
-event-order and replay capture was not repeated beyond the core's own checks.
+residue remained in the temporary folder after the runs. The Claude routes
+qualified. Both Codex routes remain unqualified. A rerun is planned to
+capture the ordered native records and explicitly observe whether prior-turn
+assistant items replay.
 
 ## Claude task-report qualification
 

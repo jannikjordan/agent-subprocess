@@ -42,7 +42,7 @@ coverage and limits.
 | [Image input](#image-input) [12] | P | R | P | R | P | R |
 | [Native run turn limit](#native-turn-limit) | P | R | R | R | R | R |
 | [Structured output in fresh ephemeral runs](#structured-output) [6] | S | S | S | S | S | S |
-| [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | S | S | P | P |
+| [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | S | P | P | P |
 | [Task reports](#task-reports) [6] | S | S | R | S | R | S |
 | [SDK to native CLI and back](#interactive-compatibility) [7] | S | S | S | S | S | S |
 | [Interactive `ask`, `accept_edits`, `plan`](#interactive-compatibility) | S | S | S | S | S | S |
@@ -72,8 +72,9 @@ provider inventory source is unavailable.
    its own delta events; the run selector does not govern chat.
 6. Verified schemas and Codex reports cover fresh ephemeral `prompt_only`.
    Both providers also support schemas on fresh persistent and resumed
-   `prompt_only` runs on macOS and Linux x64. These schema routes await live
-   evidence on Windows. Claude reports are supported on all three
+   `prompt_only` runs on macOS. On Linux x64, Claude supports those schema
+   routes and Codex awaits qualification. Both providers await evidence on
+   Windows for those routes. Claude reports are supported on all three
    `prompt_only` routes on macOS and await evidence on Linux and Windows.
    Schema, report and explicit delta selectors cannot be combined.
    Check mode eligibility with [feature_status](#static-run-feature-checks).
@@ -466,9 +467,11 @@ Apple Silicon macOS with Claude Code 2.1.347 (`haiku`) and codex-cli
 Claude Code 2.1.348 (`haiku`) and codex-cli 0.177.4. On December 16,
 2026, the same routes passed on Windows 11 with Claude Code 2.1.348 and
 codex-cli 0.177.4. On December 21, 2026, fresh persistent and explicit
-resume `prompt_only` runs passed on macOS arm64 and Linux x64 with Claude Code
-2.1.353 (`haiku`) and Codex CLI 0.179.0 (`gpt-6-luna`, low effort). These
-runs validate the schema supplied for that invocation. Requests for
+resume `prompt_only` runs qualified on macOS arm64 with Claude Code 2.1.353
+(`haiku`) and Codex CLI 0.179.0 (`gpt-6-luna`, low effort). Claude also
+qualified on Linux x64. Linux Codex awaits an ordered native witness and
+replay observation for both routes. Each qualified run validates the
+schema supplied for that invocation. Requests for
 `output_schema` outside verified routes return `unsupported_setting`.
 [Qualification](verification.md#persistent-and-resumed-structured-output)
 
