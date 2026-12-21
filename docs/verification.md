@@ -540,7 +540,23 @@ On Windows, the default Restricted policy blocked script files and the
 downloader omitted the Internet origin marker. With the marker present,
 RemoteSigned also blocked the tested scripts. The PowerShell download steps
 ignored `HTTPS_PROXY`. Automated Windows installation remains unavailable.
-The macOS recipe and live tests through the final SDK are pending.
+
+On December 21, 2026, both vendor bootstraps installed successfully on a
+lab macOS host (26.6.1 arm64). A non-admin test account started with a clean
+login environment, a system-only PATH and neither CLI on PATH. The recipes
+used the documented HTTPS bootstrap URLs and redirect allowlists, ran with
+null stdin and used the provider's default release channel.
+
+| Provider | Fresh install | Repeat | Recipe cancellation |
+| --- | --- | --- | --- |
+| Claude Code | Exit zero, native launcher target under the expected versions directory, CLI 2.1.353 | Exit zero, identical binary content | SIGTERM during an active bootstrap, zero group members after 15 ms, installed binary unchanged |
+| Codex | Exit zero, native launcher target under the expected standalone releases directory, CLI 0.179.0 | Exit zero, identical binary content | SIGTERM during an active bootstrap, zero group members after 15 ms, installed binary unchanged |
+
+Both SDK calls returned `installer_unavailable` with
+`unqualified_platform`. The core only implements the Linux x86-64 recipes,
+so SDK install, no-change and cancellation remain unqualified on macOS.
+The test account stayed signed out and its installer-created files were
+removed.
 
 ## Host authentication qualification
 
@@ -1014,10 +1030,8 @@ The fake CLI cases use synthetic status and do not open a browser.
 Live Linux checks covered fresh install, no-change, upgrade, proxy use and
 cancellation. On Windows and macOS, `install_cli()` reports `manual_install`
 by default and `update_override` for an explicit executable override.
-The macOS lab passed fresh install, no-change and cancellation with the
-official installer recipes. The SDK installer remains unqualified on macOS
-and returned `installer_unavailable` with reason `unqualified_platform`.
-[Installer details](providers.md#official-cli-installers)
+The official macOS bootstraps passed the recipe checks.
+[Installer qualification](#official-installer-qualification)
 
 ### Restricted Claude runs on Windows
 
@@ -1081,16 +1095,31 @@ counters were separate from regular input.
 | Codex configured successive late updates | Unqualified | No successive late updates were observed. |
 | Codex direct App Server fresh and resumed | Pre-completion evidence only | An empty fresh thread emitted cumulative input, cached input and output of `20182 / 11520 / 6` before completion. The resume response contained the prior completed turn. The prior usage sample replayed after that response and before the resumed turn started. The resumed sample had cumulative `41545 / 31666 / 12` and native last-turn counts of `21363 / 20146 / 6`, before completion. The cumulative difference matched the last-turn counts. `totalTokens` equaled input plus output with nonzero cached input, confirming cached input is included. Reasoning and cache writes were zero, leaving nonzero reasoning inclusion unverified. Neither turn delivered a distinct post-completion update during the observation window. |
 
-In the macOS lab follow-up with Codex CLI 0.179.0, the default launch
-refused an untrusted workspace. With process-local workspace trust, the
-guarded configured ephemeral rerun observed usage at 2.400 s and native
-completion at 2.401 s. Close started at 2.402 s and settled at 2.422 s,
-about 20 ms later. The slow close did not reproduce, so the production
-budget and configured usage qualification stay unchanged. Restricted
-resume reported 10 cumulative output tokens after an earlier 5,
-leaving turn-local usage unavailable. Direct App Server resume replayed
-prior usage before the turn started and sent no post-completion usage
-update within two seconds.
+### Codex follow-up on macOS arm64, 2026-12-21 (#274)
+
+A lab macOS host (26.6.1) ran base revision `336d2c5` with local timing
+probes in the debug core, Codex CLI 0.179.0 and `gpt-6-luna` at low effort.
+The restricted workspace and its ancestors had no project `.codex` marker.
+The harness reported no changes to guarded settings, archived both
+persistent threads and removed the scratch runs.
+
+Counts below are input, cached input and output. Every sample included
+zero cache writes and zero reasoning tokens. Direct App Server
+`totalTokens` equaled input plus output with nonzero cached input.
+Nonzero reasoning inclusion remains unverified.
+
+| Route | Result | Observed order and counts |
+| --- | --- | --- |
+| Restricted fresh ephemeral prompt | Pass for terminal usage | Native `turn.started`, then `turn.completed.usage` with `11261 / 6656 / 5`, then one SDK usage event, then `finished` with a matching summary. One turn, zero tool calls. No separate native usage update. |
+| Restricted fresh persistent prompt | Pass for terminal usage | Same order and counts as fresh ephemeral. |
+| Restricted resume | Unqualified | Same session and event order. Native completion and the SDK summary reported `22538 / 17914 / 10`, including cumulative output after a prior five-token turn. The SDK reported one turn and zero tool calls. |
+| Configured ephemeral prompt | Pass for pre-terminal usage | The default launch refused with `workspace_untrusted` before inference. A retry used a process-local trust entry. Native usage `15770 / 9856 / 5` arrived at 2.400 s, native completion at 2.401 s and stdin close started at 2.402 s, all relative to row start. The SDK emitted a matching live reading, then a turn-only usage event. The CLI exited zero at 2.421 s and settlement completed at 2.422 s. No post-completion usage arrived. `finished` succeeded with one turn and unknown terminal token counts. |
+| Direct App Server fresh | Pre-completion evidence only | An empty thread reply, then turn start, then a correlated update of `13616 / 8960 / 5`, then completion 9 ms later. No usage update during the two-second post-completion window. |
+| Direct App Server cold resume | Pre-completion evidence only | Resume replied with the prior completed turn, then replayed the prior usage before turn start. The next update reported cumulative `32605 / 22573 / 10` and last-turn `18989 / 13613 / 5`. The cumulative difference matched the last-turn counters. Completion followed 3 ms later, with no usage update during the two-second post-completion window. |
+
+The configured retry settled in about 20 ms, within the production close
+budget. A separate configured tool turn and successive late updates were
+outside this follow-up.
 
 ### Configured Codex close diagnostic
 
@@ -1117,8 +1146,8 @@ The diagnostic extends the observation window to at most 60 seconds after
 the close starts, within the caller's deadline. The core retains process
 containment and reaps on cancellation or expiry. The diagnostic returns
 no successful run result.
-Inconclusive timing leaves the usage row unavailable and the production
-budget unchanged. Raise only the measured slow stage's budget.
+Qualification requires a conclusive observation for the route. Raise the
+production budget only for a stage that the timing identifies as slow.
 
 ## Native turn limit qualification
 
@@ -1225,3 +1254,70 @@ The supervisor supplies the per-row broker grants, captures provider
 frame order and named controls, and revokes the grant before raising the
 `grant_revoked` witness used for cancellation. Ordinary test discovery
 skips the live suite when the manifest is absent.
+
+## Subscription usage guard
+
+All rows are pending. Claude witnesses use explicit `model="haiku"`.
+Each platform and provider needs a settled quota-only read and allowed
+and refused guarded runs. Record session and weekly readings separately.
+A quota-only probe and each refusal must send no user input and start no
+inference. An all-zero snapshot leaves the over-threshold witness pending.
+
+| OS | Provider | Quota-only read | Allowed run | Refused run | Session | Weekly |
+| --- | --- | --- | --- | --- | --- | --- |
+| macOS | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
+| macOS | Codex | Pending | Pending | Pending | Pending | Pending |
+| Linux | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
+| Linux | Codex | Pending | Pending | Pending | Pending | Pending |
+| Windows | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
+| Windows | Codex | Pending | Pending | Pending | Pending | Pending |
+
+Record sanitized account binding across the probe and inference CLI,
+effective backend and credential store, a runtime fresh-fetch signal,
+clock skew, the settled exit, and the window resets. Codex requires a
+matching quota `accountId` and an independent pre-prompt binding to exec.
+The guard recognizes `workspaceRoutingReady`, the value in the tagged
+Serde declaration and generated schema. Confirm it for the installed CLI
+during qualification.
+[Account routing](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L672)
+[Quota response](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L392)
+[Quota reader](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/account_processor.rs#L1215)
+[Notification declaration](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L703)
+[Generated notification schema](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/schema/json/v2/AccountUpdatedNotification.json)
+
+## Image input qualification
+
+| OS | Restricted ephemeral Claude Haiku | Held-turn release | Guard with images |
+| --- | --- | --- | --- |
+| macOS | Pending | Pending | Pending |
+| Linux | Pending | Pending | Pending |
+| Windows | Pending | Pending | Closed pending delivery proof |
+
+Use synthetic files to witness one PNG, one JPEG, repeated attachments,
+and a portrait 1080x1920 still. Confirm the effective canonical Haiku ID
+before sending content. Capture a sanitized request-level receipt
+showing the held submission, positive post-conversion acceptance with
+each source SHA-256 digest in attachment order, and one trigger that
+delivers exactly the accepted images with the
+original prompt text. A matched answer must describe a detail available
+only in the still. Also prove zero inference for a held or refused turn,
+and verify process settlement, retention, private residue, disabled
+tools and hooks, and restricted subscription routing. The combined
+witness repeats both qualifications and covers expiry during the hold.
+The synthetic receipt parser is compiled only into unit tests.
+Production requires a live-qualified native acceptance adapter and a
+matching route receipt. The combined witness must also verify that expiry
+prevents delivery while the inference trigger is blocked on stdin.
+Windows needs proof that the quota deadline holds through completion of
+the overlapped pipe write before the combined route can qualify.
+
+The contained JPEG validator uses `zune-jpeg` 0.5.17 with strict mode and
+platform SIMD disabled. It adds `zune-core` 0.5.5. The previous
+`jpeg-decoder` 0.3.2 is in maintenance mode. The crate registry records
+new stable zune JPEG and core releases in December 2026. RustSec showed
+no applicable advisory for the selected versions.
+[zune-jpeg registry](https://index.crates.io/zu/ne/zune-jpeg)
+[zune-core registry](https://index.crates.io/zu/ne/zune-core)
+[jpeg-decoder maintenance notice](https://github.com/image-rs/jpeg-decoder)
+[RustSec](https://github.com/RustSec/advisory-db)
+[Claude message contract](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage)

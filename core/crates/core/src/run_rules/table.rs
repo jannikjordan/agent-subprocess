@@ -16,6 +16,26 @@ pub(crate) const CONFIGURED_CONSENT: &str = "Configured runs require workspace_t
 pub(crate) const CONFIGURED_SHAPE: &str = "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.";
 pub(crate) const CONFIGURED_TIMEOUT: &str = "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.";
 pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[];
+pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
+    ("image_input", "claude", "darwin", "prompt_only", "ephemeral", "", None, None),
+    ("image_input", "claude", "linux", "prompt_only", "ephemeral", "", None, None),
+    ("image_input", "claude", "win32", "prompt_only", "ephemeral", "", None, None),
+    ("usage_headroom", "claude", "darwin", "prompt_only", "ephemeral", "session", None, None),
+    ("usage_headroom", "claude", "darwin", "prompt_only", "ephemeral", "weekly", None, None),
+    ("usage_headroom", "claude", "linux", "prompt_only", "ephemeral", "session", None, None),
+    ("usage_headroom", "claude", "linux", "prompt_only", "ephemeral", "weekly", None, None),
+    ("usage_headroom", "claude", "win32", "prompt_only", "ephemeral", "session", None, None),
+    ("usage_headroom", "claude", "win32", "prompt_only", "ephemeral", "weekly", None, None),
+    ("usage_headroom", "codex", "darwin", "prompt_only", "ephemeral", "session", None, None),
+    ("usage_headroom", "codex", "darwin", "prompt_only", "ephemeral", "weekly", None, None),
+    ("usage_headroom", "codex", "linux", "prompt_only", "ephemeral", "session", None, None),
+    ("usage_headroom", "codex", "linux", "prompt_only", "ephemeral", "weekly", None, None),
+    ("usage_headroom", "codex", "win32", "prompt_only", "ephemeral", "session", None, None),
+    ("usage_headroom", "codex", "win32", "prompt_only", "ephemeral", "weekly", None, None),
+    ("usage_headroom_with_images", "claude", "darwin", "prompt_only", "ephemeral", "", None, None),
+    ("usage_headroom_with_images", "claude", "linux", "prompt_only", "ephemeral", "", None, None),
+    ("usage_headroom_with_images", "claude", "win32", "prompt_only", "ephemeral", "", None, None),
+];
 pub(super) const NATIVE_TOOLS: &[(&str, &[&str])] = &[("web_search", &["codex", "claude"]), ("web_fetch", &["claude"]), ("image_generation", &["codex"]), ("sub_agents", &["codex", "claude"]), ("codex_browser_use", &[]), ("codex_computer_use", &[]), ("codex_memories", &[]), ("codex_view_image", &[])];
 pub(super) const NATIVE_TOOL_CANDIDATES: &[NativeToolRoute] = &[("web_search", "claude", "darwin", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "linux", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "win32", "run", "prompt_only", "ephemeral"), ("web_search", "claude", "darwin", "run", "workspace_read", "ephemeral")];
 pub(super) const NATIVE_INVALID: &str = "native_tools must contain distinct registered tool names.";
@@ -188,5 +208,8 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("run_usage", "claude", "darwin", "prompt_only", "persistent"),
     ("run_usage", "claude", "darwin", "prompt_only", "resume"),
     ("run_usage", "claude", "darwin", "workspace_read", "ephemeral"),
+    ("run_usage", "codex", "darwin", "prompt_only", "ephemeral"),
+    ("run_usage", "codex", "darwin", "prompt_only", "persistent"),
+    ("live_usage", "codex", "darwin", "user_cli", "ephemeral"),
 ];
 pub(crate) const NATIVE_TURN_BOUNDS: Option<(i32, i32)> = None;

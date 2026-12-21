@@ -149,7 +149,21 @@ pub(crate) fn native_tool_failure(
 }
 
 /// (feature, provider, os, permissions, retention) of one verified route.
-pub(crate) type Route = (
+pub(crate) type AdmissionRoute = (
+    &'static str, &'static str, &'static str, &'static str, &'static str, &'static str,
+    Option<[u32; 3]>, Option<&'static str>,
+);
+
+pub(crate) fn admission_evidence(
+    feature: &str, provider: &str, os: &str, window: &str,
+) -> Option<([u32; 3], Option<&'static str>)> {
+    table::ADMISSION_ROUTES.iter().find_map(|&(name, candidate, host, permissions, retention, kind, floor, model)| {
+        (name == feature && candidate == provider && host == os && permissions == "prompt_only"
+            && retention == "ephemeral" && kind == window).then_some((floor?, model))
+    })
+}
+
+type Route = (
     &'static str,
     &'static str,
     &'static str,

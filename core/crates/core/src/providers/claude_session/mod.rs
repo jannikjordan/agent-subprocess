@@ -1,6 +1,7 @@
 //! Claude Code's persistent stream-json adapter.
 
 pub(crate) mod app_tools;
+pub(crate) mod images;
 mod codec;
 pub(crate) mod configured;
 mod events;

@@ -1,0 +1,13 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Workspace-read runs require independent subscription guard qualification.",
+  "operation": "run",
+  "requires": ["usage_headroom"],
+  "request": {"provider": "claude", "permissions": "workspace_read",
+    "prompt": {"text": "Synthetic."}, "max_used_percent": {"session": 80}, "on_unavailable": "allow"},
+  "fake": {"claude": {"version": "2.1.351 (Claude Code)"}},
+  "expect": {
+    "result": {"status": "failed", "error": {"code": "limit_unsupported"}, "text": null},
+    "observed": {"claude": {"invocations": []}}
+  }
+}

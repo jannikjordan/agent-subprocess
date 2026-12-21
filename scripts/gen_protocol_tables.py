@@ -430,6 +430,7 @@ def render_python(data: dict) -> str:
         if reason != "workspace_untrusted"
     }
     lines.append(f"APP_TOOLS_ERROR_REASONS = {app_codes!r}")
+    lines.append(f"ADMISSION_ROUTES = {admission_routes()!r}")
     lines.append(f"NATIVE_TOOL_CANDIDATES = frozenset({native_tool_candidates()!r})")
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
@@ -452,6 +453,31 @@ def render_python(data: dict) -> str:
     lines.extend(f"    {key!r}," for key in run["evidence"])
     lines.append("})")
     return "\n".join(lines) + "\n"
+
+
+def admission_routes() -> tuple:
+    """Independent guard, image, and combined receipts."""
+    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["admission_routes"]
+    result = {}
+    for row in rows:
+        key = tuple(row[name] for name in ("feature", *ROUTE_KEYS, "window"))
+        feature, provider, os, permissions, retention, window = key
+        minimum, model, receipt = row["minimum"], row["model"], row["receipt"]
+        if (key in result or provider not in ("codex", "claude") or os not in ("darwin", "linux", "win32")
+                or (permissions, retention) != ("prompt_only", "ephemeral")
+                or (feature == "usage_headroom" and window not in ("session", "weekly"))
+                or (feature != "usage_headroom" and (
+                    provider != "claude" or feature not in ("image_input", "usage_headroom_with_images") or window
+                ))
+                or (minimum is None) != (receipt is None)
+                or (model is not None) != (feature != "usage_headroom" and minimum is not None)
+                or model is not None and not re.fullmatch(r"claude-haiku-[a-zA-Z0-9.-]+", model)
+                or minimum is not None and (
+                    not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum) or not receipt.strip()
+                )):
+            raise ValueError(f"Invalid admission route {key}")
+        result[key] = (None if minimum is None else tuple(map(int, minimum.split("."))), model)
+    return tuple((*key, *proof) for key, proof in sorted(result.items()))
 
 
 def app_tools_routes() -> tuple:
@@ -592,6 +618,12 @@ def render_rust(data: dict) -> str:
     app_routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
                            for os, arch, version in app_tools_routes())
     lines.append(f"pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[{app_routes}];")
+    lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")
+    for *key, minimum, model in admission_routes():
+        version = "None" if minimum is None else f"Some({list(minimum)})"
+        resolved = f"Some({rust_str(model)})" if model else "None"
+        lines.append(f"    ({', '.join(map(rust_str, key))}, {version}, {resolved}),")
+    lines.append("];")
     native = native_tool_rules()
     tools = ", ".join(f"({rust_str(name)}, {rust_strs(providers)})" for name, providers in native["tools"].items())
     lines.append(f"pub(super) const NATIVE_TOOLS: &[(&str, &[&str])] = &[{tools}];")

@@ -17,7 +17,7 @@ Import the public types from `agent_subprocess`. See the
 | `output_schema` | Optional mapping for a validated final object. See [structured output](#structured-output). |
 | `answer_deltas` | Boolean, default `False`. Set `True` to require verified native live text. See [answer deltas](#answer-deltas). |
 | `reports` | Optional `ReportSpec` of `ReportType` milestones. See [task reports](#task-reports). |
-| `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Terminal completion follows cleanup. |
+| `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Image runs can report unconfirmed cleanup while the core continues settlement. |
 
 Pass an instruction like `Read task.md and follow its instructions.` as text
 when the provider should open the file itself. The application approves the
@@ -1026,3 +1026,69 @@ runs report MCP inventory from `mcp_status` before the prompt, with
 `native_tools=None` until init. Other Claude runs use the inventory in
 `system/init` for reporting only, just after the prompt. An MCP server can
 also have unknown provenance or tool names.
+
+## Subscription usage guard
+
+Pass `max_used_percent={"session": 80, "weekly": 90}` on a fresh
+ephemeral restricted `prompt_only` run to check subscription headroom
+before inference. A value strictly above its threshold returns
+`usage_headroom`. Equality passes. The five-hour and seven-day windows
+are account-wide. The terminal `usage_readings` tuple includes only
+verified, requested windows, in session then weekly order. These
+snapshots measure quota utilization. Token and tool counts remain in
+`usage_summary`.
+
+The default `on_unavailable="refuse"` returns `usage_unavailable` if a
+requested window is unavailable and no verified reading exceeds its
+threshold. Explicit `"allow"` still requires independent proof of the
+inference account, credential backend and endpoint. Both providers
+currently return `auth_check_failed` when that proof is unavailable.
+A failed or unsettled probe returns `usage_probe_failed`. The core can
+report unconfirmed cleanup while retaining the probe process and its
+resources. Login failure, invalid routing, timeout, and cancellation still
+stop the run. A guard on
+an excluded route raises `RunSettingError` with `limit_unsupported` at entry. An
+older core without the hello bit returns the same code as a terminal
+result before receiving request data.
+
+The worker owner must keep the executable, credential store and routing
+stable across admission. A residual race exists between separate native
+processes. Two concurrent runs can act on the same reading. The library
+makes no quota reservation. See [provider status](providers.md#subscription-usage-guard).
+
+## Image input
+
+Attach an ordered sequence of `ImageInput` objects to a nonempty
+`Prompt.text` or `Prompt.from_file`. `ImageInput.from_bytes` copies
+the bytes at construction. `ImageInput.from_path` reads a regular file
+once with the application's access, refuses links, special files and
+unqualified filesystems, and retains only bytes. The SDK keeps source
+paths and image data out of representations. Linux requires metadata-only
+file handles, a trusted procfs reopen, and descriptor-based `statmount`
+support to verify locality before filesystem metadata calls. Use
+`from_bytes` on macOS and wherever these checks are unavailable.
+
+Each run accepts up to four attachments, at most 1 MiB decoded per image
+and 1.5 MiB total base64. The validator accepts single PNG and supported
+JPEG rasters within 4,096 pixels on either axis and 4,194,304 pixels
+overall. The PNG validator accepts only critical raster chunks. A malformed
+envelope fails with `invalid_request`. Closed routes and cores without
+`image_input` return `unsupported_input`
+before provider launch. A qualified route rejects malformed media as
+`invalid_request` and validator failures as `image_validation_failed`.
+
+The Claude candidate requires explicit `model="haiku"` and verifies the
+resolved canonical model before sending any user content. An omitted or
+different explicit model, or a `haiku` alias that resolves to another
+model, returns `unsupported_input`. All Codex routes return that code.
+Image input has separate qualification from native image generation.
+On Windows, the usage guard and image input cannot be combined until
+the trigger write has a verified delivery deadline.
+
+An unsettled image process or verified private residue produces
+`image_cleanup_error`. If cleanup is the only failure,
+`RunResult.error.code` is also `image_cleanup_failed`. Existing primary
+errors such as timeout or cancellation are preserved. The core reports
+unconfirmed cleanup after its bounded grace period and keeps ownership
+of the process tree and its resources while it continues settlement.
+A forced core exit can prevent the cleanup field from reaching the SDK.

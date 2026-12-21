@@ -7,9 +7,11 @@ Evaluation reads only the selection and packaged evidence: no probe, flag,
 path or login.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 import json
+import math
+from types import MappingProxyType
 from pathlib import Path
 import re
 import sys
@@ -292,11 +294,68 @@ def app_tools_config(request):
     return dict(command=command, args=args, allowed_tools=allowed, native_tools=native)
 
 
+GUARD_REMEDY = "Use a fresh restricted prompt_only run without other opt-ins, or omit max_used_percent."
+IMAGE_REFUSAL = "Image input has no live-qualified route for this request."
+
+
+def snapshot_usage_guard(request):
+    """Validate and freeze thresholds at run entry."""
+    from ._models import RunSettingError
+
+    if type(request.on_unavailable) is not str or request.on_unavailable not in ("refuse", "allow"):
+        raise RunSettingError("invalid_request", "Choose refuse or allow for on_unavailable.")
+    thresholds = request.max_used_percent
+    if thresholds is None:
+        return request
+    error = RunSettingError("invalid_request", "Set each session or weekly usage threshold once, from 0 to 100.")
+    if not isinstance(thresholds, Mapping):
+        raise error
+    copied = {}
+    try:
+        for index, key in enumerate(thresholds):
+            if index >= 2 or type(key) is not str or key not in ("session", "weekly") or key in copied:
+                raise ValueError()
+            value = thresholds[key]
+            if type(value) not in (int, float) or not 0 <= value <= 100 or not math.isfinite(value):
+                raise ValueError()
+            copied[key] = float(value)
+    except Exception:
+        raise error from None
+    return replace(request, max_used_percent=MappingProxyType(copied) if copied else None)
+
+
+def admission_preflight(request) -> None:
+    """Check independent guard and image route selectors before provider work."""
+    from ._models import MAX_PROMPT_BYTES, Prompt, RunSettingError
+
+    images = request.prompt.images if isinstance(request.prompt, Prompt) else ()
+    if images:
+        prompt = request.prompt.content
+        try:
+            valid = isinstance(prompt, str) and prompt.strip() and "\0" not in prompt and len(prompt.encode()) <= MAX_PROMPT_BYTES
+        except UnicodeError:
+            valid = False
+        if not valid:
+            raise RunSettingError("invalid_request", "Supply nonempty UTF-8 prompt text within 1 MiB.")
+    if request.max_used_percent and not images and (
+        request.provider not in ("claude", "codex") or request.permissions != "prompt_only"
+        or request.session != "ephemeral" or request.resume_session_id is not None
+        or request.app_tools is not None or request.native_tools or request.max_turns is not None
+        or request.output_schema is not None or request.reports is not None or request.answer_deltas
+    ):
+        raise RunSettingError("limit_unsupported", "The usage guard is unavailable for this run.", remedy=GUARD_REMEDY)
+
+
 def preflight(request, *, eligible: Eligible = verified, os: str | None = None) -> None:
     """Refuse excluded S/T/D requests before allocating an operation or reading specs."""
     from ._models import RunSettingError
     from ._wire import WireError, _deadline, _provider, _working_directory
 
+    admission_preflight(request)
+    from ._models import Prompt
+    if isinstance(request.prompt, Prompt) and request.prompt.images:
+        # The core checks the complete envelope before refusing a route.
+        return
     if app_tools_config(request) is not None:
         return
 
@@ -542,6 +601,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     facts = dict(dict(getattr(info, "_feature_checks", ())).get(operation, ()))
     hello = getattr(info, "_hello_features", ())
     label = _label("provider", info.provider)
+    admission_names = ("usage_headroom", "image_input")
     retention = "resume" if resume else session
 
     if permissions == "app_tools":
@@ -563,6 +623,57 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             deferred_checks=("host_enrollment", "managed_policy", "account", "mcp_status", "system_init") if not problem else (),
             live_verified=minimum is not None, eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum else (),
         ),)
+
+    def admission_status(name):
+        combination = set(selected) | {name}
+        combined = set(admission_names) <= combination
+        code = "unsupported_input" if name == "image_input" else "limit_unsupported"
+        pending = FeatureStatus(name, False, code, IMAGE_REFUSAL if name == "image_input" else
+                                "The usage guard is unavailable for this run.", live_verified=False)
+        if (operation != "run" or permissions != "prompt_only" or retention != "ephemeral"
+                or native_tools or combination.difference(("text", *admission_names))
+                or name == "image_input" and info.provider != "claude"):
+            return pending
+        if combined and host_os() == "win32":
+            return replace(pending, message="Windows trigger delivery has no verified quota deadline bound.")
+        if name not in hello:
+            return replace(pending, message=f"Upgrade the SDK and bundled core together for {name}.")
+        evidence_names = ("usage_headroom_with_images", *admission_names) if combined else (name,)
+        minimums = [
+            minimum for feature, provider, os, profile, keep, _, minimum, _ in _tables.ADMISSION_ROUTES
+            if feature in evidence_names and (provider, os, profile, keep) == (info.provider, host_os(), permissions, retention)
+            and minimum is not None
+        ]
+        route_key = f"prompt_only/ephemeral/{name}"
+        route_checks = dict(facts.get("route_checks", ()))
+        if not facts or route_key not in route_checks:
+            return replace(pending, message='Request provider inventory with operation="run".')
+        if route_checks[route_key] is not None:
+            return replace(pending, message=route_checks[route_key])
+        version = facts.get("version")
+        match = re.fullmatch(r"(?:codex-cli )?([0-9]+)\.([0-9]+)\.([0-9]+)(?: \(Claude Code\))?", version or "")
+        expected = 4 if combined else 2 if name == "usage_headroom" else 1
+        verified = bool(len(minimums) == expected and match
+                        and all(number == "0" or not number.startswith("0") for number in match.groups())
+                        and tuple(map(int, match.groups())) >= max(minimums))
+        if name == "usage_headroom" and not verified:
+            return replace(
+                pending, code="usage_unavailable",
+                message="Verified quota readings and independent inference routing are pending.",
+                deferred_checks=("account", "clock", "quota_probe", "thresholds"),
+            )
+        if (name == "image_input" or combined) and not verified:
+            return pending
+        deferred = (
+            ("model", "image_validation", "held_acceptance", "cleanup") if name == "image_input"
+            else ("account", "clock", "quota_probe", "thresholds")
+        )
+        return FeatureStatus(
+            name, True,
+            message=None if verified else "Policy is available. Verified subscription readings are pending.",
+            minimum_version=".".join(map(str, max(minimums))) if minimums else None,
+            deferred_checks=deferred, live_verified=verified,
+        )
 
     usage_combination = "Run usage evidence covers default options for the selected profile and retention."
 
@@ -718,6 +829,14 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 
     checks = []
     for name in registry:
+        if name in admission_names:
+            if operation == "run":
+                checks.append(admission_status(name))
+            continue
+        if set(selected) & set(admission_names) and name not in ("text", "timeout"):
+            checks.append(FeatureStatus(name, False, "unsupported_setting",
+                                        "This combination has no verified admission route.", live_verified=False))
+            continue
         if tools and not set((*selected, name)).intersection((*_tables.RUN_USAGE_FEATURES, "max_turns")):
             checks.append(native_status(name, (*selected, name), tools))
             continue
@@ -731,7 +850,12 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                                     facts.get("minimum_version") if operation == "interactive" and retention == "ephemeral" else None,
                                     deferred, remedy=TURN_LIMIT_REMEDY if failed and failed[0] == "limit_unsupported" else None))
     if operation == "run" or tools:
-        checks.extend(native_status(name, selected, tuple(dict.fromkeys((*tools, name)))) for name in _NATIVE_RULES["tools"])
+        for name in _NATIVE_RULES["tools"]:
+            if set(selected) & set(admission_names):
+                checks.append(FeatureStatus(name, False, "unsupported_setting",
+                                            "This combination has no verified admission route.", live_verified=False))
+            else:
+                checks.append(native_status(name, selected, tuple(dict.fromkeys((*tools, name)))))
 
     return tuple(checks)
 

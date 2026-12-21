@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from ._auth import AuthEvent, AuthFrames, AuthOperation
-from ._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
+from ._models import Prompt, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_events import SessionFailure, SessionResult
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
@@ -167,6 +167,12 @@ class RunOperation:
     startup_error: RunError | None = field(default=None, kw_only=True)
 
     @property
+    def configured(self) -> bool:
+        """Only requests that reach the configured driver use its control lane."""
+        return (self.request.permissions == "user_cli" and not self.request.max_used_percent
+                and not (isinstance(self.request.prompt, Prompt) and self.request.prompt.images))
+
+    @property
     def budget(self) -> object:
         return self.request.deadline_seconds
 
@@ -179,7 +185,10 @@ class RunOperation:
         return prepare_run(self.run_id, request, _host_relative(self.executable, host_cwd))
 
     def inbound(self, opt_ins: frozenset[str]) -> InboundFrames:
-        return InboundFrames(self.run_id, self.request.provider, opt_ins, self.request.reports)
+        return InboundFrames(
+            self.run_id, self.request.provider, opt_ins, self.request.reports,
+            thresholds=self.request.max_used_percent, on_unavailable=self.request.on_unavailable,
+        )
 
     def failure(self, error: RunError) -> Finished:
         status = _STATUS_OF_CODE.get(error.code, "failed")
@@ -1779,7 +1788,7 @@ class CoreTransport:
                         return
                     self._request.data[-2:] = extension
                     select()
-        if isinstance(self._operation, RunOperation) and self._operation.request.permissions == "user_cli":
+        if isinstance(self._operation, RunOperation) and self._operation.configured:
             enabled = "interactive_event_credit" in hello.features
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
             if enabled:
@@ -1925,7 +1934,7 @@ class CoreTransport:
                 return
             frame = self._operation.finished(frame)
         if (isinstance(frame, RunEvent) and frame.kind == "answer_delta"
-                and isinstance(self._operation, RunOperation) and self._operation.request.permissions == "user_cli"):
+                and isinstance(self._operation, RunOperation) and self._operation.configured):
             assert self._session_sink is not None
             self._evaluate()
             if not self._settled.done():

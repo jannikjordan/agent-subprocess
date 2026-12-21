@@ -28,6 +28,7 @@
     "McpServer",
     "ToolInventory",
     "Permission",
+    "ImageInput",
     "Prompt",
     "Provider",
     "ProviderInfo",
@@ -873,30 +874,67 @@
         "app_tools"
       ]
     },
+    "ImageInput": {
+      "kind": "class",
+      "doc": "An immutable snapshot of one image for a starting prompt.",
+      "methods": {
+        "from_bytes": {
+          "kind": "classmethod",
+          "signature": "(cls, data: bytes | bytearray | memoryview) -> 'ImageInput'",
+          "doc": "Copy a bounded bytes-like object into the attachment."
+        },
+        "from_path": {
+          "kind": "classmethod",
+          "signature": "(cls, path: str | pathlib.Path) -> 'ImageInput'",
+          "doc": "Read a local regular file once with the application's access."
+        }
+      },
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(data: bytes) -> None",
+        "fields": [
+          {
+            "name": "data",
+            "type": "bytes",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          }
+        ]
+      }
+    },
     "Prompt": {
       "kind": "class",
-      "doc": "A starting prompt to send as UTF-8 text on stdin.",
+      "doc": "Starting UTF-8 text and optional ordered image attachments.",
       "methods": {
         "from_file": {
           "kind": "classmethod",
-          "signature": "(cls, path: str | pathlib.Path) -> 'Prompt'",
+          "signature": "(cls, path: str | pathlib.Path, *, images: collections.abc.Sequence[agent_subprocess.ImageInput] = ()) -> 'Prompt'",
           "doc": "Load a trusted UTF-8 prompt file with the application's access."
         },
         "text": {
           "kind": "classmethod",
-          "signature": "(cls, content: str) -> 'Prompt'",
+          "signature": "(cls, content: str, *, images: collections.abc.Sequence[agent_subprocess.ImageInput] = ()) -> 'Prompt'",
           "doc": "Use inline instructions as the starting prompt."
         }
       },
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(content: str) -> None",
+        "signature": "(content: str, *, images: tuple[agent_subprocess.ImageInput, ...] = ()) -> None",
         "fields": [
           {
             "name": "content",
             "type": "str",
             "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "images",
+            "type": "tuple[agent_subprocess.ImageInput, ...]",
+            "default": "()",
             "default_factory": false,
             "repr": false
           }
@@ -1392,12 +1430,12 @@
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nPass `max_turns` to require native turn enforcement on a qualified route.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nThe app_tools profile takes an AppToolsConfig and requires explicit\nhost_policy_attested=True on a supervisor-enrolled worker.\nAn excluded schema, report, delta or turn limit raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
+      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nPass `max_turns` to require native turn enforcement on a qualified route.\nUse `max_used_percent` to request thresholds for the session or weekly\nsubscription windows. Unavailable readings refuse by default. Choose\n`on_unavailable=\"allow\"` to permit independently verified inference\nwith missing readings.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nThe app_tools profile takes an AppToolsConfig and requires explicit\nhost_policy_attested=True on a supervisor-enrolled worker.\nAn excluded schema, report, delta or turn limit raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | None = None, host_policy_attested: bool = False) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | None = None, host_policy_attested: bool = False, max_used_percent: collections.abc.Mapping[Literal['session', 'weekly'], float] | None = None, on_unavailable: Literal['refuse', 'allow'] = 'refuse') -> None",
         "fields": [
           {
             "name": "provider",
@@ -1545,18 +1583,32 @@
             "default": "False",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "max_used_percent",
+            "type": "collections.abc.Mapping[Literal['session', 'weekly'], float] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "on_unavailable",
+            "type": "Literal['refuse', 'allow']",
+            "default": "'refuse'",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
     },
     "RunResult": {
       "kind": "class",
-      "doc": "The terminal outcome, including partial text on a verified turn cutoff.",
+      "doc": "The terminal outcome and any opt-in quota readings or image cleanup error.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = (), usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None, limits_hit: tuple[Literal['max_turns'], ...] = (), partial_text: str | None = None, tool_inventory: agent_subprocess.ToolInventory | None = None) -> None",
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = (), usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None, limits_hit: tuple[Literal['max_turns'], ...] = (), partial_text: str | None = None, tool_inventory: agent_subprocess.ToolInventory | None = None, usage_readings: tuple[agent_subprocess.RateLimitWindow, ...] = (), image_cleanup_error: agent_subprocess.RunError | None = None) -> None",
         "fields": [
           {
             "name": "run_id",
@@ -1659,6 +1711,20 @@
           {
             "name": "tool_inventory",
             "type": "agent_subprocess.ToolInventory | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "usage_readings",
+            "type": "tuple[agent_subprocess.RateLimitWindow, ...]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "image_cleanup_error",
+            "type": "agent_subprocess.RunError | None",
             "default": "None",
             "default_factory": false,
             "repr": true

@@ -84,7 +84,7 @@ const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// Opt-in request fields, which the harness sends as given.
-const OPT_IN_FIELDS: [&str; 12] = [
+const OPT_IN_FIELDS: [&str; 15] = [
     "output_schema",
     "session",
     "resume_session_id",
@@ -94,6 +94,9 @@ const OPT_IN_FIELDS: [&str; 12] = [
     "artifact_dir",
     "run_usage",
     "max_turns",
+    "max_used_percent",
+    "on_unavailable",
+    "images",
     "tool_inventory",
     "app_tools",
     "host_policy_attested",
@@ -104,16 +107,22 @@ const OPT_IN_FIELDS: [&str; 12] = [
 const OPT_IN_EVENT_KINDS: [(&str, &str); 4] = [
     ("report", "reports"), ("usage", "run_usage"), ("tool_inventory", "tool_inventory"), ("app_tool", "app_tools"),
 ];
-const OPT_IN_RESULT_FIELDS: [(&str, &str); 5] = [
+const OPT_IN_RESULT_FIELDS: [(&str, &str); 7] = [
     ("structured_output", "output_schema"), ("usage_summary", "run_usage"), ("tool_inventory", "tool_inventory"),
     ("limits_hit", "max_turns"), ("partial_text", "max_turns"),
+    ("usage_readings", "max_used_percent"), ("image_cleanup_error", "images"),
 ];
-const OPT_IN_ERROR_CODES: [(&str, &str); 5] = [
+const OPT_IN_ERROR_CODES: [(&str, &str); 10] = [
     ("output_invalid", "output_schema"),
     ("session_not_found", "resume_session_id"),
     ("session_busy", "resume_session_id"),
     ("limit_turns", "max_turns"),
-    ("limit_unsupported", "max_turns"),
+    ("usage_headroom", "max_used_percent"),
+    ("usage_unavailable", "max_used_percent"),
+    ("usage_probe_failed", "max_used_percent"),
+    ("unsupported_input", "images"),
+    ("image_validation_failed", "images"),
+    ("image_cleanup_failed", "images"),
 ];
 /// The pseudo field for an interactive session: its operation frame opts
 /// into every interactive value at once.
@@ -450,6 +459,8 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
     for error in &errors {
         let code = error["code"].as_str().unwrap_or_default();
         if code == "limit_unsupported" {
+            ensure!(opted.contains(&"max_turns") || opted.contains(&"max_used_percent"),
+                "unsolicited limit refusal");
             ensure!(
                 error["remedy"].as_str().is_some_and(|text| !text.is_empty())
                     && error.get("tool").is_none() && error.get("reason").is_none(),

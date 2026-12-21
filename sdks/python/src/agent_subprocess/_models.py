@@ -6,6 +6,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
+from ._image_input import ImageInput, snapshot_images
+
 MAX_PROMPT_BYTES = 1_048_576
 
 Provider = Literal["codex", "claude"]
@@ -35,17 +37,27 @@ def _freeze_native_tools(request: "RunRequest | SessionRequest") -> None:
 
 @dataclass(frozen=True, slots=True)
 class Prompt:
-    """A starting prompt to send as UTF-8 text on stdin."""
+    """Starting UTF-8 text and optional ordered image attachments."""
 
     content: str = field(repr=False)
 
-    @classmethod
-    def text(cls, content: str) -> "Prompt":
-        """Use inline instructions as the starting prompt."""
-        return cls(content)
+    images: tuple[ImageInput, ...] = field(default=(), kw_only=True, repr=False)
+
+    def __post_init__(self) -> None:
+        images = snapshot_images(self.images)
+        if images and (not isinstance(self.content, str) or not self.content.strip() or "\0" in self.content):
+            raise ValueError("Supply nonempty text without NUL characters with images.")
+        object.__setattr__(self, "images", images)
+
+    __setstate__ = _restore_slots
 
     @classmethod
-    def from_file(cls, path: str | Path) -> "Prompt":
+    def text(cls, content: str, *, images: Sequence[ImageInput] = ()) -> "Prompt":
+        """Use inline instructions as the starting prompt."""
+        return cls(content, images=images)
+
+    @classmethod
+    def from_file(cls, path: str | Path, *, images: Sequence[ImageInput] = ()) -> "Prompt":
         """Load a trusted UTF-8 prompt file with the application's access."""
         path = Path(path)
         if not path.is_file():
@@ -54,7 +66,7 @@ class Prompt:
             content = source.read(MAX_PROMPT_BYTES + 1)
         if len(content) > MAX_PROMPT_BYTES:
             raise ValueError("The prompt exceeds the 1 MiB limit.")
-        return cls(content.decode("utf-8"))
+        return cls(content.decode("utf-8"), images=images)
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +187,10 @@ class RunRequest(_ModelSelection, _RunInput):
     supported JSON Schema, or `reports` to receive typed milestone events.
     Use `answer_deltas=True` to require verified native live text.
     Pass `max_turns` to require native turn enforcement on a qualified route.
+    Use `max_used_percent` to request thresholds for the session or weekly
+    subscription windows. Unavailable readings refuse by default. Choose
+    `on_unavailable="allow"` to permit independently verified inference
+    with missing readings.
     Configured ordinary text uses `permissions="user_cli"` with keyword-only
     `workspace_trusted=True`, acknowledging the workspace and native CLI setup.
     Only qualified ephemeral routes can launch. Optional approval policies and
@@ -205,6 +221,9 @@ class RunRequest(_ModelSelection, _RunInput):
 
     app_tools: AppToolsConfig | None = field(default=None, repr=False, kw_only=True)
     host_policy_attested: bool = field(default=False, kw_only=True)
+
+    max_used_percent: Mapping[RateLimitKind, float] | None = field(default=None, kw_only=True)
+    on_unavailable: Literal["refuse", "allow"] = field(default="refuse", kw_only=True)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -431,7 +450,7 @@ class AppToolEvent:
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
-    """The terminal outcome, including partial text on a verified turn cutoff."""
+    """The terminal outcome and any opt-in quota readings or image cleanup error."""
 
     run_id: str
     provider: Provider
@@ -449,6 +468,8 @@ class RunResult:
     partial_text: str | None = field(default=None, repr=False)
 
     tool_inventory: ToolInventory | None = None
+    usage_readings: tuple[RateLimitWindow, ...] = ()
+    image_cleanup_error: RunError | None = None
 
     __setstate__ = _restore_slots
 

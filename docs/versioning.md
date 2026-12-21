@@ -97,26 +97,38 @@ compatibility checks.
 ## Report bugs and request changes
 
 If you are an agent integrating this library and need a feature, want to
-extend its public API or encounter a bug, search the existing issues and
-open an issue in the library repository. Link it from your consuming
-project so both projects can track the work. [Open an issue](https://github.com/jannikjordan/agent-subprocess/issues/new)
-
-Include the package version or commit, provider CLI version, OS, installer,
-expected behavior and a small reproduction using synthetic data. For feature
-requests, describe the API behavior you need and the consuming workflow.
-Share safe error codes. Keep credentials, account identifiers and private
-prompts out of issues.
+extend its public API or encounter a bug, search the existing issues and choose
+the feature or bug template. Link it from your consuming project so both
+projects can track the work. Keep credentials, account identifiers and private
+prompts out of issues. [Open an issue](https://github.com/jannikjordan/agent-subprocess/issues/new/choose)
 
 ## Release notes
 
-- Add public changes to the [changelog](../CHANGELOG.md) with the change.
-  Use `Unreleased` between release preparations.
-- Choose the next version in `sdks/python/pyproject.toml` and the changelog in the
+- Add one fragment per PR, or use the `no-changelog` label if the PR has no
+  release note. Name the fragment
+  `changes/<issue-or-slug>.<group>.md`, using lowercase letters, digits,
+  and hyphens for the issue or slug. Groups are `added`, `fixed`, `changed`,
+  `security`, and `maintenance`. Write one short line of Markdown without
+  a bullet marker. An issue link is optional. Record verification in the
+  relevant docs or PR checks. Run `python scripts/release.py changelog --dry-run`
+  from the repository root to preview the pending notes.
+- Choose the next version in `sdks/python/pyproject.toml` in the
   release PR. During `0.x`, use a minor version for new API behavior or
   breaking changes and a patch for compatible fixes. Call out changes that
   require a consuming project to adapt.
-- Cut a short-lived release branch from tested `dev`. Before opening the
-  release PR into `main`, check `README.md`, the status sections of
+- Cut a short-lived release branch from tested `dev`. After bumping the
+  version, run `python scripts/release.py changelog` from the repository
+  root. Commit the new [changelog](../CHANGELOG.md) section and the consumed
+  fragment deletions with the version bump. Release checks compare the result
+  with the fragments at the release branch's shared ancestor with `dev`.
+  Only `release/*` PRs into `main` can collect fragments. PRs without a
+  version bump may add or edit fragments and must preserve every existing
+  version section byte for byte apart from CRLF conversion. Fragment deletions
+  from a release reach `dev` through the verified sync workflow.
+  If collection is interrupted,
+  restore the changelog and fragments from the pre-collection revision
+  before retrying. Before opening the release PR into `main`, check
+  `README.md`, the status sections of
   `VISION.md`, the docs in `docs/`, the example READMEs and
   `sdks/python/README.md` against the new version's changelog entry. Update
   anything stale. The release reviewer checks the same files against the
@@ -163,11 +175,14 @@ prompts out of issues.
 - **Publish release** pins the current first-parent tip of `main` when it
   starts. It skips a version that equals the highest published release and
   fails if the package version is lower. It builds, tags and publishes
-  an unpublished newer version with its changelog notes. A later run can
-  catch up if Actions replaces a pending run or if a version-neutral merge
-  follows a bump. A tag without a completed release still needs publication.
+  an unpublished newer version. It uses the generated lines from the pinned
+  changelog and links to the full version entry. A later run can catch up if
+  Actions replaces a pending run or if a version-neutral merge follows a
+  bump. A tag without a completed release still needs publication.
 - Run **Publish release** manually on any branch to rehearse a release. It
-  checks the assets and prints what it would publish with a read-only token.
+  checks the assets and prints the notes and asset list with a read-only token.
+  Rehearsals use pending fragments when present, including before collection
+  on a release branch.
 
 ## Branch checks
 

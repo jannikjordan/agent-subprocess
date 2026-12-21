@@ -103,6 +103,9 @@ def opt_in_fields(spec: dict) -> dict:
     fields = {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
     if "reports" in fields:
         fields["reports"] = report_spec(fields["reports"])
+    for field in ("max_used_percent", "on_unavailable"):
+        if field in spec:
+            fields[field] = spec[field]
     if "app_tools" in spec:
         from agent_subprocess import AppToolsConfig
         fields["app_tools"] = AppToolsConfig(**spec["app_tools"])
@@ -833,12 +836,16 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         if "recorded_file" in spec:
             self.assert_recorded_file(name, entries, spec["recorded_file"])
 
-    def prompt(self, spec):
+    def prompt(self, spec, images=()):
+        from base64 import b64decode
+        from agent_subprocess import ImageInput
+
+        attachments = tuple(ImageInput.from_bytes(b64decode(image["data"], validate=True)) for image in images)
         if "file" in spec:
             path = self.root / "task.md"
             path.write_bytes(spec["file"].encode("utf-8"))
-            return Prompt.from_file(path)
-        return Prompt.text(spec["text"])
+            return Prompt.from_file(path, images=attachments)
+        return Prompt.text(spec["text"], images=attachments)
 
     async def drive(self, client, request, control, on_terminal):
         """Consume the run as `control` says; call `on_terminal` once, when the result arrives."""
@@ -888,7 +895,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         request = RunRequest(
             spec["provider"],
             workspace,
-            self.prompt(spec["prompt"]),
+            self.prompt(spec["prompt"], spec.get("images", ())),
             model=spec.get("model"),
             effort=spec.get("effort"),
             permissions=spec.get("permissions", "prompt_only"),

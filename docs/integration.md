@@ -706,3 +706,53 @@ inventory. If streaming, update the display on each `tool_inventory` event.
 Claude `app_tools` runs report MCP inventory before the prompt. Other
 Claude runs use the inventory in `system/init` for reporting only, just
 after the prompt.
+
+## Guard a subscription run
+
+```python
+from agent_subprocess import Client, Prompt, RunRequest
+
+result = await Client().run(RunRequest(
+    "claude",
+    workspace,
+    Prompt.text("Summarize the supplied text."),
+    model="haiku",
+    max_used_percent={"session": 80, "weekly": 90},
+))
+if result.error:
+    print(result.error.code)
+for reading in result.usage_readings:
+    print(reading.kind, reading.used_percent, reading.resets_at)
+```
+
+All reading rows await live evidence. The default policy refuses a run
+when a requested reading is unavailable. On current Codex and Claude
+routes, `on_unavailable="allow"` still refuses with `auth_check_failed`
+until independent inference routing is verified. Run inventory reports
+the pending status through `feature_status(operation="run")` and
+`live_verified=False`.
+[Subscription usage guard](session-contract.md#subscription-usage-guard)
+
+## Attach an image
+
+```python
+from agent_subprocess import Client, ImageInput, Prompt, RunRequest
+
+prompt = Prompt.text(
+    "Describe the large shape near the top.",
+    images=(ImageInput.from_bytes(upload_bytes),),
+)
+result = await Client().run(RunRequest(
+    "claude", workspace, prompt, model="haiku",
+))
+```
+
+The example returns `unsupported_input` while the Claude row is pending.
+On a qualified worker the prompt and validated PNG or JPEG bytes go to
+the selected CLI, which may forward image metadata along with the image.
+The live gate covers any CLI-owned temporary storage or re-encoding and
+checks for private residue after forced termination. Use a fresh,
+ephemeral restricted `prompt_only` request. Image combinations with
+schema, reports, deltas, native tools and turn limits are excluded.
+The combined subscription guard and image route has its own pending gate.
+[Image input contract](session-contract.md#image-input)

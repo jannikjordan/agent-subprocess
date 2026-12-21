@@ -102,6 +102,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
         generator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(generator)
         rows = json.loads((root / 'protocol/run-evidence.json').read_text())
+        rows['usage_routes'] = []
         for row in rows['configured_routes']:
             row.update(status='PROVISIONAL', enabled=False)
         with tempfile.TemporaryDirectory() as directory:

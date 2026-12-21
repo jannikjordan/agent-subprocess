@@ -14,6 +14,7 @@ underlying exception, so no traceback or exception chain carries them.
 from __future__ import annotations
 
 import decimal
+import base64
 import json
 import os
 import re
@@ -84,6 +85,9 @@ _EVENT_KINDS = ("started", "activity", "answer_delta", "answer_snapshot")
 _OPT_IN_FIELDS = {
     "run_usage": "run_usage",
     "max_turns": "max_turns",
+    "max_used_percent": "usage_headroom",
+    "on_unavailable": "usage_headroom",
+    "images": "image_input",
     "app_tools": "app_tools",
     "host_policy_attested": "app_tools",
     "tool_inventory": "tool_inventory",
@@ -123,12 +127,19 @@ _OPT_IN_ERROR_CODES = {
     "session_not_found": "resume_session_id",
     "session_busy": "resume_session_id",
     "limit_turns": "max_turns",
-    "limit_unsupported": "max_turns",
+    "usage_headroom": "max_used_percent",
+    "usage_unavailable": "max_used_percent",
+    "usage_probe_failed": "max_used_percent",
+    "unsupported_input": "images",
+    "image_validation_failed": "images",
+    "image_cleanup_failed": "images",
 }
 _OPT_IN_RESULT_FIELDS = {
     "structured_output": "output_schema", "artifacts": "artifact_dir", "usage_summary": "run_usage",
     "limits_hit": "max_turns", "partial_text": "max_turns",
     "tool_inventory": "tool_inventory",
+    "usage_readings": "max_used_percent",
+    "image_cleanup_error": "images",
 }
 _FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
@@ -228,16 +239,19 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     from ._models import RunSettingError
     from ._run_rules import app_tools_config, native_artifact_dir, native_tool_selection, validate_max_turns
 
+    fields: dict[str, Any] = {}
+    if request.max_used_percent:
+        fields["max_used_percent"] = dict(request.max_used_percent)
+        fields["on_unavailable"] = request.on_unavailable
     try:
         if (app_tools := app_tools_config(request)) is not None:
-            return {"app_tools": app_tools, "host_policy_attested": True}
+            return {**fields, "app_tools": app_tools, "host_policy_attested": True}
         tools = native_tool_selection(request.native_tools)
         artifact_dir = native_artifact_dir(request.artifact_dir, tools)
         if request.max_turns is not None:
             validate_max_turns(request.max_turns)
     except RunSettingError as error:
         raise WireError(error.code, error.message, error.reason, error.tool, error.remedy) from None
-    fields: dict[str, Any] = {}
     if request.max_turns is not None:
         fields["max_turns"] = request.max_turns
     if tools:
@@ -316,6 +330,8 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
         code = "invalid_request" if schema is not None else "unsupported_setting"
         raise WireError(code, "Unknown permission profile.")
     opt_ins = run_opt_ins(request)
+    if prompt.images:
+        opt_ins["images"] = [{"data": base64.b64encode(image.data).decode("ascii")} for image in prompt.images]
     frame: dict[str, Any] = {
         "type": "run",
         "run_id": run_id,
@@ -1173,7 +1189,7 @@ _ERROR = {
 _OPTIONAL_ERROR = Field(_is_optional_object, inner=_ERROR)
 _INVENTORY_ERROR = Field(
     _is_optional_object,
-    inner={**_ERROR, **{key: _FORBIDDEN for key in ("reason", "tool", "remedy")}, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - _OPT_IN_ERROR_CODES.keys())))},
+    inner={**_ERROR, **{key: _FORBIDDEN for key in ("reason", "tool", "remedy")}, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - (_OPT_IN_ERROR_CODES.keys() | {"limit_unsupported"}))))},
 )
 class _ClosedMembers(dict[str, Field]):
     def get(self, key: str, default: Any = None) -> Field:  # type: ignore[override]
@@ -1211,6 +1227,10 @@ _APP_TOOL = Field(_is_object, required=False, inner=_ClosedMembers({
 _RESULT = {
     "tool_inventory": _TOOL_INVENTORY,
     "usage_summary": _USAGE_SUMMARY,
+    "image_cleanup_error": Field(_is_object, required=False, unique=True, inner=_ClosedMembers({
+        "code": Field(_one_of("image_cleanup_failed"), unique=True),
+        "reason": Field(_one_of("process_unsettled", "private_residue"), unique=True),
+    })),
     "limits_hit": Field(lambda value: value == ["max_turns"], required=False, inner=(None,), unique=True),
     "partial_text": Field(
         lambda value: isinstance(value, str) and len(value) <= 4 * 1024 * 1024,
@@ -1241,6 +1261,12 @@ _WINDOW = {
     "resets_at": Field(_is_optional_str),
     "window_minutes": Field(_whole(1)),
 }
+_RESULT["usage_readings"] = Field(
+    lambda value: _is_list(value) and 1 <= len(value) <= 2,
+    required=False, unique=True, inner=(_ClosedMembers({
+        name: Field(field.check, unique=True) for name, field in _WINDOW.items()
+    }),),
+)
 _PROVIDER_INFO = {
     "provider": Field(_one_of(*_PROVIDERS)),
     "executable": Field(_is_optional_str),
@@ -1424,7 +1450,7 @@ def _tool_inventory(raw: dict[str, Any]) -> ToolInventory:
     return ToolInventory(names(raw["native_tools"]), servers)
 
 
-def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResult:
+def _run_result(raw: dict[str, Any], run_id: str, provider: Provider, readings=()) -> RunResult:
     if raw["run_id"] != run_id or raw["provider"] != provider:
         raise _bad_frame("The core answered for a different run.")
     # The schema ties the text to success and the error to every other
@@ -1440,6 +1466,11 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
     if (expected_limit_fields != raw.keys() & {"limits_hit", "partial_text"}
             or cutoff and provider != "claude"):
         raise _bad_frame("The core sent an inconsistent native turn cutoff.")
+    cleanup = raw.get("image_cleanup_error")
+    if (cleanup is not None and error is None) or (
+        error is not None and error["code"] == "image_cleanup_failed" and cleanup is None
+    ):
+        raise _bad_frame("The core sent an inconsistent image cleanup outcome.")
     usage = raw.get("usage")
     summary = _run_usage(raw["usage_summary"]) if "usage_summary" in raw else None
     if summary == RunUsage():
@@ -1468,6 +1499,10 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
         limits_hit=tuple(raw.get("limits_hit", ())),
         partial_text=raw.get("partial_text"),
         tool_inventory=_tool_inventory(raw["tool_inventory"]) if "tool_inventory" in raw else None,
+        usage_readings=readings,
+        image_cleanup_error=None if cleanup is None else RunError(
+            "image_cleanup_failed", "Image processing could not be fully cleaned up.", reason=cleanup["reason"],
+        ),
     )
 
 
@@ -1625,9 +1660,14 @@ class InboundFrames:
         provider: Provider | None = None,
         opt_ins: frozenset[str] = frozenset(),
         reports: ReportSpec | None = None,
+        *,
+        thresholds=None,
+        on_unavailable="refuse",
     ):
         self._run = None if run_id is None or provider is None else (run_id, provider)
         self._opt_ins = opt_ins
+        self._thresholds = thresholds or {}
+        self._on_unavailable = on_unavailable
         self._operation_facts = False
         # The request's frozen types, so every report is checked against them.
         self._reports = {} if reports is None else {
@@ -1639,7 +1679,7 @@ class InboundFrames:
         self._last_sequence = 0
         self._controls = None
         self._tables = _TABLES[self._operation]
-        if "workspace_trusted" in opt_ins:
+        if "workspace_trusted" in opt_ins and not {"images", "max_used_percent"} & opt_ins:
             from ._session_wire import SessionFrames, _TABLES as session_tables
             self._tables = {**self._tables, "session_event": session_tables["session_event"], "commands_done": session_tables["commands_done"]}
             self._controls = SessionFrames(*self._run, ephemeral=True)
@@ -1691,6 +1731,12 @@ class InboundFrames:
 
     def _hello(self, frame: dict[str, Any]) -> Hello:
         hello = _decode_hello(frame)
+        for field, bit, code in (
+            ("max_used_percent", "usage_headroom", "limit_unsupported"),
+            ("images", "image_input", "unsupported_input"),
+        ):
+            if field in self._opt_ins and bit not in hello.features:
+                raise MissingCoreFeature(code, f"The core does not support {bit}. Upgrade the SDK and core together.")
         if "max_turns" in self._opt_ins and "max_turns" not in hello.features:
             from ._run_rules import TURN_LIMIT_UPGRADE
 
@@ -1718,6 +1764,8 @@ class InboundFrames:
             self._solicited(_OPT_IN_ERROR_CODES.get(error["code"]))
             details = error.keys() & {"reason", "tool", "remedy"}
             if error["code"] == "limit_unsupported":
+                if not {"max_turns", "max_used_percent"} & self._opt_ins:
+                    raise _bad_frame("The core sent an unsolicited limit refusal.")
                 if details != {"remedy"}:
                     raise _bad_frame("The core sent an invalid turn-limit remedy.")
                 return
@@ -1801,6 +1849,26 @@ class InboundFrames:
             raise _bad_frame("The core sent a report the request did not declare.")
         return TaskReport(payload["name"], fields)
 
+    def _usage_readings(self, result: dict) -> tuple[RateLimitWindow, ...]:
+        readings = tuple(_rate_limit(item) for item in result.get("usage_readings", ()))
+        kinds = tuple(item.kind for item in readings)
+        durations = {"session": 300, "weekly": 10_080}
+        if kinds != tuple(kind for kind in durations if kind in kinds) or any(
+            item.kind not in self._thresholds or item.window_minutes != durations[item.kind]
+            or item.resets_at is None for item in readings
+        ):
+            raise _bad_frame("The core sent invalid subscription usage readings.")
+        code = (result["error"] or {}).get("code")
+        over = any(item.used_percent > self._thresholds[item.kind] for item in readings)
+        missing = len(readings) != len(self._thresholds)
+        if over != (code == "usage_headroom") or (code == "usage_unavailable" and (
+            not missing or self._on_unavailable != "refuse"
+        )) or (code is None and missing and self._on_unavailable == "refuse") or (
+            readings and code in ("usage_probe_failed", "limit_unsupported", "unsupported_input")
+        ):
+            raise _bad_frame("The core sent a result that contradicts the usage guard.")
+        return readings
+
     def _finish(self, frame: dict[str, Any]) -> Finished:
         if self._run is not None:
             result = frame["result"]
@@ -1820,7 +1888,7 @@ class InboundFrames:
             if expects_artifacts != ("artifacts" in result):
                 raise _bad_frame("The core sent a result with an invalid artifact presence.")
             finished = Finished(
-                _run_result(result, *self._run), frame.get("truncated") is True, self._opt_ins
+                _run_result(result, *self._run, self._usage_readings(result)), frame.get("truncated") is True, self._opt_ins
             )
         else:
             providers = frame["providers"]

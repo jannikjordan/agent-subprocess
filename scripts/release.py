@@ -1,11 +1,13 @@
-"""Prepare and publish a release from the pinned main snapshot."""
+"""Build the changelog and publish a release from the pinned main snapshot."""
 
 import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -18,6 +20,30 @@ SUMMARY = __doc__
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
+UPSTREAM = "jannikjordan/agent-subprocess"
+NOTE_GROUPS = ("Added", "Fixed", "Changed", "Security", "Maintenance")
+FRAGMENT_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.([a-z]+)\.md")
+FRAGMENT_MARKER = "<!-- Generated from changes/ -->"
+CHANGELOG_SECTION = re.compile(r"^## +([^\r\n]+)(?:\r?\n|$)", re.MULTILINE)
+NOTE_SECTIONS = re.compile(r"^### +([^\n]+)\n", re.MULTILINE)
+ATX_HEADING = re.compile(r"#{1,6}(?:[ \t]|$)")
+BULLET = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+LINK_TARGET = r'<[^<>\n]+>|(?:[^()\s<>]|\([^()\s]*\))+'
+LINK_TITLE = r'''"[^"]*"|'[^']*'|\([^()]*\)'''
+LABEL_TEXT = r"(?:\\.|[^\[\]\\\n]|\[(?:\\.|[^\[\]\\\n])*\])+"
+REFERENCE = re.compile(
+    rf"^ {{0,3}}\[({LABEL_TEXT})\]:[ \t]*(?:\n[ \t]*)?"
+    rf"({LINK_TARGET})(?:[ \t]+({LINK_TITLE}))?[ \t]*$",
+    re.MULTILINE,
+)
+# Skip punctuation inside inline Markdown when looking for sentence endings.
+NOTE_TOKENS = re.compile(
+    r"(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)"
+    rf"|(?P<label>\[{LABEL_TEXT}\])(?:\([ \t]*(?P<target>{LINK_TARGET})"
+    rf"(?:[ \t]+(?P<title>{LINK_TITLE}))?[ \t]*\)|\[(?P<ref>[^\]]*)\])?"
+    r"|(?P<end>[.!?](?=\s|$))"
+)
 # The account that creates releases with the workflow token.
 RELEASE_AUTHOR = "github-actions[bot]"
 RECOVERY = "See 'Recover a failed release' in docs/versioning.md."
@@ -25,7 +51,12 @@ RECOVERY = "See 'Recover a failed release' in docs/versioning.md."
 
 def git(*args: str) -> str:
     """Run Git against the workflow checkout."""
-    return subprocess.check_output(["git", *args], encoding="utf-8").strip()
+    return git_raw(*args).strip()
+
+
+def git_raw(*args: str) -> str:
+    """Read Git output without stripping file contents."""
+    return subprocess.check_output(["git", *args]).decode("utf-8")
 
 
 def revision_version(revision: str) -> str:
@@ -48,9 +79,164 @@ def package_version(metadata: str) -> str:
     return version
 
 
-def release_notes(changelog: str, version: str) -> str:
-    """Select one nonempty changelog entry matching the package version."""
-    sections = re.split(r"^## +([^\n]+)(?:\n|$)", changelog, flags=re.MULTILINE)
+def markdown_without_fences(markdown: str) -> str:
+    """Mask fenced blocks while preserving original offsets and newlines."""
+    lines = []
+    fence = ""
+    for line in markdown.splitlines(keepends=True):
+        match = FENCE.fullmatch(line.rstrip("\r\n"))
+        if fence or match:
+            lines.append(re.sub(r"[^\r\n]", " ", line))
+        else:
+            lines.append(line)
+        if fence:
+            if match and match[1].startswith(fence) and not match[2].strip():
+                fence = ""
+        elif match:
+            fence = match[1]
+    return "".join(lines)
+
+
+def note_bullets(body: str) -> list[str]:
+    """Read top-level changelog bullets and their paragraph continuations."""
+    bullets: list[str] = []
+    active = False
+    for line in body.splitlines():
+        marker = BULLET.match(line)
+        if marker and not line.startswith(("  ", "\t")):
+            bullets.append(line[marker.end():].strip())
+            active = bool(bullets[-1])
+        elif (
+            not line.strip() or BULLET.match(line.lstrip())
+            or ATX_HEADING.match(line.lstrip()) or line.lstrip().startswith(">")
+        ):
+            active = False
+        elif active:
+            bullets[-1] += " " + line.strip()
+    return [bullet for bullet in bullets if bullet]
+
+
+def note_summary(
+    bullet: str, tree_url: str, references: dict[str, tuple[str, str]], *, shorten: bool
+) -> str:
+    """Resolve links and shorten entries from older changelogs."""
+    summary = " ".join(line.strip() for line in bullet.splitlines())
+    if shorten:
+        for token in NOTE_TOKENS.finditer(summary):
+            if token.group("end"):
+                summary = summary[:token.end()]
+                break
+
+    def resolve_link(token: re.Match[str]) -> str:
+        label = token.group("label")
+        if label is None:
+            return token[0]
+        target, title = token.group("target"), token.group("title")
+        if target is None:
+            key = " ".join((token.group("ref") or label[1:-1]).casefold().split())
+            if key not in references:
+                return token[0]
+            target, title = references[key]
+        wrapped = target.startswith("<")
+        path = target[1:-1] if wrapped else target
+        if not re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:|/", path):
+            path = f"CHANGELOG.md{path}" if path.startswith("#") else path
+            path = f"{tree_url}/{path}"
+        destination = f"<{path}>" if wrapped else path
+        return f"{label}({destination}{' ' + title if title else ''})"
+
+    return NOTE_TOKENS.sub(resolve_link, summary)
+
+
+def grouped_bullets(groups: dict[str, list[str]]) -> str:
+    """Render populated groups in release order."""
+    return "\n\n".join(
+        f"### {group}\n\n" + "\n".join(f"- {summary}" for summary in groups[group])
+        for group in NOTE_GROUPS
+        if groups[group]
+    )
+
+
+def fragment_body(fragments: dict[str, str]) -> str:
+    """Validate fragment names and contents, then render the pending changes."""
+    groups: dict[str, list[str]] = {group: [] for group in NOTE_GROUPS}
+    for filename, text in sorted(fragments.items()):
+        name = FRAGMENT_NAME.fullmatch(filename)
+        if not name:
+            raise ValueError(f"Invalid changelog fragment: {filename}.")
+        group = name[1].capitalize()
+        if group not in groups:
+            raise ValueError(f"Unknown changelog group in {filename}.")
+        lines = text.splitlines()
+        if len(lines) != 1 or not lines[0].strip():
+            raise ValueError(f"{filename} must contain one nonempty line.")
+        line = lines[0].strip()
+        if BULLET.match(line):
+            raise ValueError(f"{filename} must start with text, without a list marker.")
+        groups[group].append(line)
+    return grouped_bullets(groups)
+
+
+def changelog_lf(changelog: str) -> str:
+    """Canonicalize CRLF without changing any other whitespace."""
+    return changelog.replace("\r\n", "\n")
+
+
+def version_changelog(previous: str, version: str, body: str) -> tuple[str, str]:
+    """Insert a generated version section before the release history."""
+    if not body:
+        raise ValueError("No changelog fragments in changes/.")
+    previous = changelog_lf(previous)
+    sections = list(CHANGELOG_SECTION.finditer(markdown_without_fences(previous)))
+    if any(heading[1].strip() == version for heading in sections):
+        raise ValueError(f"CHANGELOG.md already has a section for {version}.")
+    if any(heading[1].strip() == "Unreleased" for heading in sections):
+        raise ValueError("Move the Unreleased section to fragments before cutting a release.")
+    start = sections[0].start() if sections else len(previous)
+    section = f"## {version}\n\n{FRAGMENT_MARKER}\n\n{body}\n"
+    return f"{previous[:start].rstrip()}\n\n{section}\n{previous[start:]}", section
+
+
+def build_changelog(root: Path, *, dry_run: bool) -> str:
+    """Preview pending fragments or consume them into the next version."""
+    directory = root / "changes"
+    if directory.is_symlink():
+        raise ValueError("changes/ must be a regular directory.")
+    paths = sorted(directory.iterdir()) if directory.exists() else []
+    fragments = {}
+    for path in paths:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Invalid changelog fragment: {path.name}.")
+        fragments[path.name] = path.read_text(encoding="utf-8")
+    body = fragment_body(fragments)
+    if not body:
+        raise ValueError("No changelog fragments in changes/.")
+    if dry_run:
+        return f"## Unreleased\n\n{body}\n"
+
+    version = package_version((root / "sdks/python/pyproject.toml").read_text(encoding="utf-8"))
+    changelog = root / "CHANGELOG.md"
+    updated, section = version_changelog(changelog.read_bytes().decode("utf-8"), version, body)
+    # Replace the changelog before removing any fragment so every summary survives.
+    with tempfile.TemporaryDirectory(dir=root) as scratch:
+        staged = Path(scratch) / changelog.name
+        staged.write_bytes(updated.encode("utf-8"))
+        staged.chmod(stat.S_IMODE(changelog.stat().st_mode))
+        staged.replace(changelog)
+    for path in paths:
+        path.unlink()
+    return section
+
+
+def release_notes(
+    changelog: str, version: str, repository: str, commit: str, *, link_changelog: bool = True
+) -> str:
+    """Generate notes from the matching changelog section at the pinned commit."""
+    changelog = markdown_without_fences(changelog_lf(changelog))
+    references: dict[str, tuple[str, str]] = {}
+    for label, target, title in REFERENCE.findall(changelog):
+        references.setdefault(" ".join(label.casefold().split()), (target, title))
+    sections = CHANGELOG_SECTION.split(REFERENCE.sub("", changelog))
     entries = [
         notes.strip()
         for heading, notes in zip(sections[1::2], sections[2::2], strict=True)
@@ -60,12 +246,100 @@ def release_notes(changelog: str, version: str) -> str:
         raise ValueError(
             f"CHANGELOG.md needs exactly one nonempty '## {version}' entry."
         )
-    return entries[0] + "\n"
+    tree_url = f"https://github.com/{repository}/blob/{commit}"
+    groups: dict[str, list[str]] = {group: [] for group in NOTE_GROUPS}
+    shorten = not entries[0].startswith(FRAGMENT_MARKER + "\n")
+    preamble, *sections = NOTE_SECTIONS.split(entries[0])
+    headings = ["Changed", *sections[::2]]
+    bodies = [preamble, *sections[1::2]]
+    for heading, body in zip(headings, bodies, strict=True):
+        heading = heading.strip()
+        group = heading if heading in groups else "Changed"
+        if heading == "Documentation":
+            group = "Maintenance"
+        if heading == "Verification":
+            continue
+        groups[group].extend(
+            note_summary(bullet, tree_url, references, shorten=shorten)
+            for bullet in note_bullets(body)
+        )
+    body = grouped_bullets(groups)
+    if not body:
+        raise ValueError(f"CHANGELOG.md entry '## {version}' needs a change bullet.")
+    if not link_changelog:
+        return body + "\n"
+    anchor = version.lower().replace(".", "")
+    return f"{body}\n\n[Full changelog]({tree_url}/CHANGELOG.md#{anchor})\n"
 
 
 def version_key(version: str) -> tuple[int, ...]:
     """Compare stable versions by their numeric components."""
     return tuple(map(int, version.split(".")))
+
+
+def fragment_blobs(revision: str) -> dict[str, str]:
+    """Find regular fragment blobs in the given committed tree."""
+    blobs = {}
+    for entry in git("ls-tree", "-r", "-z", revision, "--", "changes").split("\0"):
+        if not entry:
+            continue
+        metadata, path = entry.split("\t", 1)
+        mode, _, object_id = metadata.split()
+        if not path.startswith("changes/") or mode not in {"100644", "100755"}:
+            raise ValueError(f"Invalid changelog fragment: {path}.")
+        blobs[path.removeprefix("changes/")] = object_id
+    return blobs
+
+
+def committed_fragment_body(blobs: dict[str, str]) -> str:
+    """Render fragments from committed bytes, independent of the checkout."""
+    return fragment_body({name: git_raw("cat-file", "blob", oid) for name, oid in blobs.items()})
+
+
+def released_sections(changelog: str) -> list[str]:
+    """Return version sections with their original whitespace apart from CRLF."""
+    changelog = changelog_lf(changelog)
+    headings = list(CHANGELOG_SECTION.finditer(markdown_without_fences(changelog)))
+    boundaries = [*(heading.start() for heading in headings), len(changelog)]
+    return [
+        changelog[heading.start():end]
+        for heading, end in zip(headings, boundaries[1:], strict=True)
+        if VERSION.fullmatch(heading[1].strip())
+    ]
+
+
+def check_changelog(
+    base: str, head: str, release_source: str, *, base_branch: str, head_branch: str
+) -> None:
+    """Reject fragment deletions outside releases and verify release collection."""
+    baseline = git("merge-base", base, head)
+    remaining = fragment_blobs(head)
+    previous, current = revision_version(baseline), revision_version(head)
+    if previous == current:
+        removed = fragment_blobs(baseline).keys() - remaining.keys()
+        if removed:
+            raise ValueError(f"Only a release can remove fragments: {', '.join(sorted(removed))}.")
+        previous_log = git_raw("show", f"{baseline}:CHANGELOG.md")
+        current_log = git_raw("show", f"{head}:CHANGELOG.md")
+        if released_sections(previous_log) != released_sections(current_log):
+            raise ValueError("Keep existing changelog version sections byte-identical apart from CRLF.")
+        committed_fragment_body(remaining)
+        return
+    if base_branch != "main" or not head_branch.startswith("release/") or head_branch == "release/":
+        raise ValueError("Only a release/* branch targeting main can collect changelog fragments.")
+    if version_key(current) <= version_key(revision_version(base)):
+        raise ValueError("A release must increase the package version.")
+
+    source = git("merge-base", release_source, head)
+    if remaining:
+        raise ValueError(f"Release {current} still has changelog fragments in changes/.")
+    expected, _ = version_changelog(
+        git_raw("show", f"{source}:CHANGELOG.md"),
+        current,
+        committed_fragment_body(fragment_blobs(source)),
+    )
+    if changelog_lf(git_raw("show", f"{head}:CHANGELOG.md")) != expected:
+        raise ValueError(f"Release {current} must collect every source fragment into CHANGELOG.md.")
 
 
 def release_metadata(main_sha: str, repository: str) -> dict[str, str] | None:
@@ -86,22 +360,33 @@ def release_metadata(main_sha: str, repository: str) -> dict[str, str] | None:
             return None
         if version_key(current) < version_key(highest):
             raise ValueError(f"Main version {current} is below published version {highest}.")
-    notes = release_notes(git("show", f"{main_sha}:CHANGELOG.md"), current)
+    notes = release_notes(git("show", f"{main_sha}:CHANGELOG.md"), current, repository, main_sha)
     return {"tag": f"v{current}", "commit": main_sha, "notes": notes}
 
 
 def rehearsal_metadata() -> dict[str, str]:
     """Return metadata for a dry run of the checked-out commit.
 
-    Uses the version's changelog entry, or `Unreleased` before one exists.
+    Prefer pending fragments, then the version entry or a legacy Unreleased section.
     """
     version = revision_version("HEAD")
+    commit = git("rev-parse", "HEAD")
+    repository = os.environ.get("GITHUB_REPOSITORY", UPSTREAM)
+    if not REPOSITORY.fullmatch(repository):
+        raise ValueError("The event repository name is invalid.")
+    pending = committed_fragment_body(fragment_blobs(commit))
+    if pending:
+        notes = release_notes(
+            f"## Unreleased\n\n{FRAGMENT_MARKER}\n\n{pending}",
+            "Unreleased", repository, commit, link_changelog=False,
+        )
+        return {"tag": f"v{version}", "commit": commit, "notes": notes}
     changelog = git("show", "HEAD:CHANGELOG.md")
     try:
-        notes = release_notes(changelog, version)
+        notes = release_notes(changelog, version, repository, commit)
     except ValueError:
-        notes = release_notes(changelog, "Unreleased")
-    return {"tag": f"v{version}", "commit": git("rev-parse", "HEAD"), "notes": notes}
+        notes = release_notes(changelog, "Unreleased", repository, commit)
+    return {"tag": f"v{version}", "commit": commit, "notes": notes}
 
 
 def current_metadata(dry_run: bool, main_sha: str | None) -> dict[str, str] | None:
@@ -157,8 +442,8 @@ def prepare(
     """Write the tag and notes for a version that needs publication."""
     metadata = current_metadata(dry_run, main_sha)
     if metadata is not None:
-        plan.write_text(json.dumps(metadata), encoding="utf-8")
-    with output.open("a", encoding="utf-8") as stream:
+        plan.write_text(json.dumps(metadata), encoding="utf-8", newline="\n")
+    with output.open("a", encoding="utf-8", newline="\n") as stream:
         stream.write(f"publish={'true' if metadata is not None else 'false'}\n")
         if metadata is not None:
             stream.write(f"sha={metadata['commit']}\n")
@@ -328,6 +613,7 @@ def publish(
     if dry_run:
         print(f"Would publish {tag} at {commit} with:")
         print("\n".join(f"  {path.name}" for path in files))
+        print(f"\n{notes}", end="")
         return
 
     repository = os.environ["GITHUB_REPOSITORY"]
@@ -393,6 +679,14 @@ def main() -> int:
     """Prepare or publish the source release and return a CLI exit code."""
     parser = ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
+    changelog_parser = commands.add_parser("changelog", help="collect changelog fragments")
+    changelog_parser.add_argument("--dry-run", action="store_true")
+    check_parser = commands.add_parser("check-changelog", help="validate a PR's fragment changes")
+    check_parser.add_argument("--base", required=True)
+    check_parser.add_argument("--head", required=True)
+    check_parser.add_argument("--release-source", required=True)
+    check_parser.add_argument("--base-branch", required=True)
+    check_parser.add_argument("--head-branch", required=True)
     prepare_parser = commands.add_parser("prepare", help="select the version and notes")
     prepare_parser.add_argument("--plan", type=Path, required=True)
     prepare_parser.add_argument("--output", type=Path, required=True)
@@ -407,7 +701,14 @@ def main() -> int:
     publish_parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
-        if args.command == "prepare":
+        if args.command == "changelog":
+            print(build_changelog(Path.cwd(), dry_run=args.dry_run), end="")
+        elif args.command == "check-changelog":
+            check_changelog(
+                args.base, args.head, args.release_source,
+                base_branch=args.base_branch, head_branch=args.head_branch,
+            )
+        elif args.command == "prepare":
             prepare(args.plan, args.output, main_sha=args.main_sha, dry_run=args.dry_run)
         else:
             publish(args.plan, args.assets, main_sha=args.main_sha, dry_run=args.dry_run)
@@ -424,4 +725,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace", newline="\n")
     sys.exit(main())

@@ -3,7 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/common.schema.json",
   "title": "Shared protocol definitions",
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
-  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "max_turns"],
+  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "max_turns", "usage_headroom", "image_input"],
   "x-persistent-session-commands": ["set_mode", "set_title"],
   "x-native-tool-rules": {
     "tools": {
@@ -102,7 +102,7 @@
     "run_error_code": {
       "anyOf": [
         {"$ref": "#/$defs/error_code"},
-        {"enum": ["output_invalid", "limit_turns", "limit_unsupported"]}
+        {"enum": ["output_invalid", "limit_turns", "limit_unsupported", "usage_headroom", "usage_unavailable", "usage_probe_failed", "unsupported_input", "image_validation_failed", "image_cleanup_failed"]}
       ]
     },
     "run_error": {
@@ -341,6 +341,23 @@
         "error"
       ],
       "properties": {
+        "usage_readings": {
+          "description": "Verified readings for requested windows, session then weekly.",
+          "type": "array", "minItems": 1, "maxItems": 2,
+          "items": {"$ref": "#/$defs/guard_reading"},
+          "if": {"minItems": 2},
+          "then": {"prefixItems": [
+            {"properties": {"kind": {"const": "session"}}},
+            {"properties": {"kind": {"const": "weekly"}}}
+          ]}
+        },
+        "image_cleanup_error": {
+          "type": "object", "additionalProperties": false, "required": ["code", "reason"],
+          "properties": {
+            "code": {"const": "image_cleanup_failed"},
+            "reason": {"enum": ["process_unsettled", "private_residue"]}
+          }
+        },
         "tool_inventory": {"$ref": "#/$defs/tool_inventory"},
         "run_id": {
           "$ref": "#/$defs/run_id"
@@ -395,6 +412,18 @@
       },
       "allOf": [
         {
+          "if": {"properties": {"error": {"type": "object", "properties": {"code": {"const": "usage_headroom"}}}}},
+          "then": {"required": ["usage_readings"]}
+        },
+        {
+          "if": {"required": ["image_cleanup_error"]},
+          "then": {"properties": {"status": {"enum": ["failed", "timed_out", "cancelled"]}}}
+        },
+        {
+          "if": {"properties": {"error": {"type": "object", "properties": {"code": {"const": "image_cleanup_failed"}}}}},
+          "then": {"required": ["image_cleanup_error"]}
+        },
+        {
           "if": {"properties": {"error": {"type": "object", "properties": {"code": {"const": "limit_turns"}}}}},
           "then": {"required": ["limits_hit", "partial_text"], "properties": {"status": {"const": "failed"}, "provider": {"const": "claude"}}},
           "else": {"not": {"anyOf": [{"required": ["limits_hit"]}, {"required": ["partial_text"]}]}}
@@ -437,6 +466,14 @@
           }
         }
       ]
+    },
+    "guard_reading": {
+      "$ref": "#/$defs/rate_limit_window",
+      "unevaluatedProperties": false,
+      "properties": {"resets_at": {"type": "string"}},
+      "if": {"properties": {"kind": {"const": "session"}}},
+      "then": {"properties": {"window_minutes": {"const": 300}}},
+      "else": {"properties": {"window_minutes": {"const": 10080}}}
     },
     "rate_limit_window": {
       "type": "object",
