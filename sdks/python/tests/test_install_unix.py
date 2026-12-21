@@ -82,6 +82,8 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         case = self
 
         class Bootstrap(Handler):
+            protocol_version = "HTTP/1.1"
+
             def do_GET(self):
                 case.requests.append((self.headers["Host"], self.path))
                 status, body, headers = case.reply
@@ -90,10 +92,19 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                         status, body, headers = 302, b"", {"Location": f"https://{last}/{provider}.sh"}
                         break
                 self.send_response(status)
-                for name, value in {"Content-Length": str(len(body)), **headers}.items():
+                chunked = headers.get("Transfer-Encoding") == "chunked"
+                framing = {} if chunked else {"Content-Length": str(len(body))}
+                for name, value in {"Connection": "close", **framing, **headers}.items():
                     self.send_header(name, value)
                 self.end_headers()
-                self.wfile.write(body)
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+                    if chunked:
+                        for offset in range(0, len(body), 16384):
+                            chunk = body[offset:offset + 16384]
+                            self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                        self.wfile.write(b"0\r\n\r\n")
+                    else:
+                        self.wfile.write(body)
 
         self.port = self.enterContext(serve(Bootstrap, tls))
         self.enterContext(patch.dict(os.environ, {
@@ -106,7 +117,7 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
             "CODEX_HOME": str(self.home / ".codex"),
             "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
         }))
-        for name in (*_PROXY_NAMES, "HOMEBREW_PREFIX", "NPM_CONFIG_PREFIX"):
+        for name in (*_PROXY_NAMES, "HOMEBREW_PREFIX", "NPM_CONFIG_PREFIX", "PNPM_HOME", "VOLTA_HOME"):
             os.environ.pop(name, None)
         self.client = Client()
 
@@ -253,6 +264,7 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         for reply, count in [
             ((200, body, {"Content-Length": str(len(body) + 10)}), 2),
             ((200, body + b"\n" * 262144, {}), 2),
+            ((200, body + b"\n" * 262144, {"Transfer-Encoding": "chunked"}), 2),
             ((302, b"", {"Location": "https://blocked.invalid/bootstrap.sh"}), 1),
         ]:
             with self.subTest(status=reply[0], count=count):
@@ -343,28 +355,54 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
 
     @skipUnless(sys.platform == "darwin", "macOS destination preflight")
     async def test_macos_refuses_homebrew_and_npm_before_downloading(self):
-        executable = self.root / "Caskroom" / "codex" / "1" / "codex"
-        executable.parent.mkdir(parents=True)
-        executable.write_bytes(b"existing Homebrew CLI")
+        cask = self.root / "Caskroom" / "codex" / "fixture" / "codex"
+        npm = (self.home / ".local/lib/node_modules/@openai/codex/vendor"
+               / "aarch64-apple-darwin/bin/codex")
         launcher = self.path / "codex"
-        launcher.symlink_to(executable)
-        result = await self.install()
-        self.assertEqual(result.error.code, "installer_verification_failed")
-        self.assertIn("Homebrew or npm", result.error.message)
-        self.assertEqual(executable.read_bytes(), b"existing Homebrew CLI")
-        self.assertEqual(launcher.resolve(), executable)
-        launcher.unlink()
-
-        executable = (self.home / ".local/lib/node_modules/@openai/codex/vendor"
-                      / "aarch64-apple-darwin/bin/codex")
-        executable.parent.mkdir(parents=True)
-        executable.write_bytes(b"existing npm CLI")
-        result = await self.install()
-        self.assertEqual(result.error.code, "installer_verification_failed")
-        self.assertIn("Homebrew or npm", result.error.message)
-        self.assertEqual(executable.read_bytes(), b"existing npm CLI")
+        launcher.symlink_to(cask)
+        for executable in (cask, npm):
+            with self.subTest(package=executable):
+                executable.parent.mkdir(parents=True)
+                install_sidecar(self.cli, executable, self.scenario("codex", "codex-cli 0.179.0"), "package.jsonl")
+                codex, _ = await self.client.list_providers(operation="auth")
+                self.assertEqual(codex.executable, executable)
+                self.assertEqual(codex.installer.reason, "package_managed_installation")
+                self.assertEqual(codex.installer.remedy, "manual_install")
+                result = await self.install()
+                self.assertEqual(result.error.code, "installer_unavailable")
+                self.assertEqual(result.error.reason, codex.installer.reason)
+                self.assertEqual(result.remedy, codex.installer.remedy)
+                self.assertEqual(result.setup_url, codex.installer.setup_url)
+                self.assertTrue(executable.exists())
+                if launcher.is_symlink():
+                    self.assertEqual(launcher.resolve(), cask)
+                    launcher.unlink()
         self.assertEqual(self.requests, [])
         self.assertFalse((self.home / ".local/bin/codex").exists())
+
+        native = self.offer("codex", "codex-cli 0.179.0")
+        native.parent.mkdir(parents=True)
+        install_sidecar(self.cli, native, self.scenario("codex", "codex-cli 0.179.0"), "native.jsonl")
+        native_launcher = self.home / ".local/bin/codex"
+        native_launcher.parent.mkdir()
+        native_launcher.symlink_to(native)
+        codex, _ = await self.client.list_providers(operation="auth")
+        self.assertEqual(codex.executable, native)
+        self.assertTrue(codex.installer.available)
+        self.assertEqual((await self.install()).error.code, "installer_no_change")
+        self.assertTrue(npm.exists())
+        self.assertTrue(self.requests)
+
+    @skipUnless(sys.platform == "darwin", "macOS account shell")
+    async def test_macos_bootstrap_receives_account_shell(self):
+        import pwd
+
+        self.reply = (200, b"""printf '%s' "$SHELL" > "$HOME/installer-shell"\n""", {})
+        with patch.dict(os.environ, {"SHELL": "/synthetic/untrusted-shell"}):
+            result = await self.install()
+        self.assertEqual(result.error.code, "installer_no_change")
+        self.assertEqual((self.home / "installer-shell").read_text(),
+                         pwd.getpwuid(os.getuid()).pw_shell)
 
     @skipUnless(sys.platform == "darwin", "macOS destination preflight")
     async def test_macos_refuses_unwritable_destination_before_downloading(self):
@@ -376,6 +414,7 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         finally:
             destination.chmod(0o700)
         self.assertEqual(result.error.code, "installer_verification_failed")
+        self.assertIn("not writable", result.error.message)
         self.assertEqual(self.requests, [])
 
     async def test_invalid_installed_payload_is_refused_and_scratch_removed(self):

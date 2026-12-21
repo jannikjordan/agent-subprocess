@@ -226,7 +226,7 @@ async fn dispatch(
                 // settle probes and deliver completed auth discovery to the SDK.
                 let now = Instant::now();
                 let installer_deadline = now + deadline.saturating_duration_since(now) / 2;
-                Some(host_install::inventory(overrides, &stop, installer_deadline).await)
+                Some(host_install::inventory(overrides, &entries, &stop, installer_deadline).await)
             } else {
                 None
             };

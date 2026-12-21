@@ -379,41 +379,53 @@ fn find_on_host(provider: Provider, platform: Platform) -> Vec<PathBuf> {
     candidates(provider, &platform::environment(), &Host::current(platform))
 }
 
-/// Detect known package manager installations without executing their launchers.
+/// Resolved discovery candidates whose first launcher belongs to a known package manager.
 #[cfg(target_os = "macos")]
-pub(crate) fn macos_package_installation(
+pub(crate) fn macos_package_candidates(
     provider: Provider,
     env: &Environment,
     host: &Host,
-) -> bool {
-    let brew = env
-        .get(OsStr::new("HOMEBREW_PREFIX"))
-        .and_then(|path| absolute_path(Some(path)))
-        .map(|path| path.join("bin"));
+) -> HashSet<PathBuf> {
+    let package_bins: Vec<_> = [
+        ("HOMEBREW_PREFIX", "bin"),
+        ("VOLTA_HOME", "bin"),
+        ("PNPM_HOME", ""),
+    ]
+    .into_iter()
+    .filter_map(|(name, bin)| {
+        absolute_path(env.get(OsStr::new(name)).map(OsString::as_os_str))
+            .map(|prefix| prefix.join(bin))
+    })
+    .collect();
     let package_path = |path: &Path| {
         path.components().any(|component| {
             matches!(
                 component.as_os_str().to_str(),
-                Some("Caskroom" | "Cellar" | "node_modules")
+                Some("Caskroom" | "Cellar" | "node_modules" | ".pnpm" | ".volta")
             )
         })
     };
+    let mut seen = HashSet::new();
     candidate_paths(provider, env, host)
         .into_iter()
-        .any(|path| {
-            platform::resolve(&path).is_ok_and(|binary| {
-                binary.is_file()
-                    && (path.starts_with("/opt/homebrew/bin")
-                        || brew.as_ref().is_some_and(|bin| path.starts_with(bin))
-                        || package_path(&path)
-                        || package_path(&binary))
-            })
+        .filter_map(|path| {
+            let binary = platform::resolve(&path).ok()?;
+            (binary.is_file()
+                && executable(&binary)
+                && seen.insert(binary.clone())
+                && (path.starts_with("/opt/homebrew/bin")
+                    || package_bins.iter().any(|bin| path.starts_with(bin))
+                    || package_path(&path)
+                    || package_path(&binary)))
+            .then_some(binary)
         })
+        .collect()
 }
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn macos_package_installations_are_detected_without_running_them() {
+    use std::os::unix::fs::PermissionsExt;
     let home = platform::TemporaryDirectory::new().unwrap();
     let bin = home.path().join("bin");
     let cask = home.path().join("Caskroom/codex/current/codex");
@@ -431,16 +443,18 @@ fn macos_package_installations_are_detected_without_running_them() {
         mac_applications: home.path().join("Applications"),
     };
     let provider = Provider::Codex;
-    assert!(!macos_package_installation(provider, &env, &host));
+    assert!(macos_package_candidates(provider, &env, &host).is_empty());
     std::fs::create_dir(&bin).unwrap();
     std::fs::create_dir_all(cask.parent().unwrap()).unwrap();
     std::fs::write(&cask, b"cask").unwrap();
+    std::fs::set_permissions(&cask, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::os::unix::fs::symlink(&cask, bin.join("codex")).unwrap();
-    assert!(macos_package_installation(provider, &env, &host));
+    assert!(macos_package_candidates(provider, &env, &host).contains(&cask));
     std::fs::remove_file(bin.join("codex")).unwrap();
     std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
-    std::fs::write(npm, b"npm").unwrap();
-    assert!(macos_package_installation(provider, &env, &host));
+    std::fs::write(&npm, b"npm").unwrap();
+    std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(macos_package_candidates(provider, &env, &host).contains(&npm));
 }
 
 /// Host discovery split by the [`hooks::CONFINE`] guard into the candidates

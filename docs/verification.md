@@ -605,21 +605,23 @@ Regular builds require a passing provider row in
 ```sh
 PYTHONPATH=sdks/python/src:scripts python3 tests/live_install_macos.py fresh \
   --provider claude --core core/target/debug/agent-subprocess-core \
-  --disposable-account "$(id -un)"
+  --disposable-account REPLACE_WITH_DISPOSABLE_ACCOUNT
 ```
 
 Run `fresh` for each provider on a clean account. Use `repeat` for the
 same release and confirm `installer_no_change`. Run `update` with an earlier
 standalone install in the disposable account after a newer release becomes
 available on the default channel. It must change the installed binary,
-select it through ordinary discovery and detect the signed-out state.
+select it through ordinary discovery and detect the signed-out state. The
+Codex row also checks which executable a new login shell selects from a
+system-only starting PATH.
 Record the candidate revision and version pairs as evidence. Dispose of the
 test account after recording the results.
 
-| Provider | Fresh install | No change | Update | Sign-in detection |
-| --- | --- | --- | --- | --- |
-| Claude Code | Pending | Pending | Pending | Pending signed-out inventory |
-| Codex | Pending | Pending | Pending | Pending signed-out inventory |
+| Provider | Fresh install | No change | Update | Sign-in detection | New login shell |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code | Pending | Pending | Pending | |
+| Codex | Pending | Pending | Pending | Pending signed-out inventory | Pending |
 
 The fake installer tests cover download failures, invalid payloads, refused
 destinations, deadlines, cancellation and cleanup.

@@ -14,7 +14,7 @@
   },
   "$defs": {
     "reason": {
-      "enum": ["custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed"]
+      "enum": ["custom_executable", "unqualified_platform", "elevated_context", "missing_prerequisite", "unsafe_home", "prerequisite_check_failed", "package_managed_installation"]
     },
     "setup_url": {
       "enum": ["https://code.claude.com/docs/en/setup", "https://developers.openai.com/codex/cli/"]

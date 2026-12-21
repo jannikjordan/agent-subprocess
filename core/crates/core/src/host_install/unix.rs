@@ -107,6 +107,14 @@ fn destination_failure() -> Failure {
     failure("installer_verification_failed")
 }
 
+#[cfg(target_os = "macos")]
+fn unwritable_destination() -> Failure {
+    Failure::new(
+        "installer_verification_failed",
+        "The official install destination is not writable.",
+    )
+}
+
 fn safe_error(error: Error, fallback: Failure) -> Failure {
     match error.code() {
         Some("cancelled" | "timeout") => error.into_failure(),
@@ -206,6 +214,10 @@ impl Context<'_> {
     }
 
     async fn execute(&self, recipe: &Recipe, script: &Path) -> Result<(), Failure> {
+        #[cfg(target_os = "macos")]
+        let progress = process::AuthProgress::QuietObserved;
+        #[cfg(target_os = "linux")]
+        let progress = process::AuthProgress::Quiet;
         process::run_auth_command(
             Spec {
                 argv: vec![
@@ -218,10 +230,16 @@ impl Context<'_> {
             },
             self.stop,
             self.deadline,
-            process::AuthProgress::Quiet,
+            progress,
         )
         .await
-        .map_err(|error| safe_error(error, failure("installer_execution_failed")))
+        .map_err(|error| {
+            if error.code() == Some("auth_cleanup_unsafe") {
+                error.into_failure()
+            } else {
+                safe_error(error, failure("installer_execution_failed"))
+            }
+        })
     }
 }
 
@@ -292,6 +310,26 @@ impl Destination {
         stop: &Stop,
         deadline: Instant,
     ) -> Result<(), Failure> {
+        let packages = macos_packages(provider, home, stop, deadline).await?;
+        if !packages.is_empty() {
+            let info = crate::operation::provider_info_for(
+                provider,
+                None,
+                false,
+                Some("auth"),
+                stop,
+                deadline,
+            )
+            .await;
+            process::settle_orphans(deadline).await?;
+            process::check_deadline(deadline)?;
+            if stop.is_set() {
+                return Err(crate::host_auth::interruption(stop));
+            }
+            if let Some(selected) = info.executable {
+                refuse_selected_package(&packages, &selected)?;
+            }
+        }
         let destination = self.clone();
         let home = home.to_path_buf();
         process::before_stop(
@@ -300,18 +338,7 @@ impl Destination {
                 deadline,
                 "The installer destination check did not finish.",
                 move || {
-                    use crate::discovery::{Host, macos_package_installation};
-                    use platform::Platform;
-
                     destination.check_roots(&home)?;
-                    let mut env = platform::environment();
-                    env.insert("HOME".into(), home.into_os_string());
-                    if macos_package_installation(provider, &env, &Host::current(Platform::Darwin)) {
-                        return Err(Failure::new(
-                            "installer_verification_failed",
-                            "An existing Homebrew or npm installation was found. Update it with its package manager.",
-                        ));
-                    }
                     destination.check_writable()
                 },
             ),
@@ -335,7 +362,7 @@ impl Destination {
                 .map_err(|_| destination_failure())?;
             // SAFETY: name points to a NUL-terminated path.
             if unsafe { libc::access(name.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
-                return Err(destination_failure());
+                return Err(unwritable_destination());
             }
         }
         Ok(())
@@ -532,14 +559,95 @@ fn home() -> Result<PathBuf, Failure> {
     Ok(resolved)
 }
 
-pub(super) async fn prerequisites(stop: &Stop, deadline: Instant) -> Result<PathBuf, Failure> {
+pub(super) struct Account {
+    pub(super) home: PathBuf,
+    #[cfg(target_os = "macos")]
+    shell: OsString,
+}
+
+fn account() -> Result<Account, Failure> {
+    Ok(Account {
+        home: home()?,
+        #[cfg(target_os = "macos")]
+        shell: platform::account_shell()
+            .filter(|shell| Path::new(shell).is_absolute())
+            .ok_or_else(|| {
+                prerequisite(
+                    "missing_prerequisite",
+                    "The account needs an absolute login shell.",
+                )
+            })?,
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn macos_packages(
+    provider: Provider,
+    home: &Path,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<std::collections::HashSet<PathBuf>, Failure> {
+    use crate::discovery::{Host, macos_package_candidates};
+    use platform::Platform;
+
+    let mut env = platform::environment();
+    env.insert("HOME".into(), home.as_os_str().into());
+    process::before_stop(
+        process::bounded_fs(
+            "installer-packages",
+            deadline,
+            "The installer package discovery did not finish.",
+            move || {
+                Ok(macos_package_candidates(
+                    provider,
+                    &env,
+                    &Host::current(Platform::Darwin),
+                ))
+            },
+        ),
+        stop,
+        deadline,
+    )
+    .await?
+    .map_err(|error| error.into_failure())
+}
+
+#[cfg(target_os = "macos")]
+fn refuse_selected_package(
+    packages: &std::collections::HashSet<PathBuf>,
+    selected: &str,
+) -> Result<(), Failure> {
+    if packages.contains(Path::new(selected)) {
+        return Err(prerequisite(
+            "package_managed_installation",
+            "The selected CLI is managed by a package manager. Update it with that package manager.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn check_selected_package(
+    provider: Provider,
+    home: &Path,
+    selected: &str,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<(), Failure> {
+    refuse_selected_package(
+        &macos_packages(provider, home, stop, deadline).await?,
+        selected,
+    )
+}
+
+pub(super) async fn prerequisites(stop: &Stop, deadline: Instant) -> Result<Account, Failure> {
     let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
-    let home = process::before_stop(
+    let account = process::before_stop(
         process::bounded_fs(
             "installer-home",
             deadline,
             "The account home lookup did not finish.",
-            home,
+            account,
         ),
         stop,
         deadline,
@@ -550,7 +658,7 @@ pub(super) async fn prerequisites(stop: &Stop, deadline: Instant) -> Result<Path
     {
         let ctx = Context {
             cwd: Path::new("/"),
-            env: environment(&home),
+            env: environment(&account.home),
             stop,
             deadline,
         };
@@ -562,17 +670,18 @@ pub(super) async fn prerequisites(stop: &Stop, deadline: Instant) -> Result<Path
             return Err(refusal());
         }
     }
-    Ok(home)
+    Ok(account)
 }
 
 pub(super) async fn install(
     provider: Provider,
-    home: &Path,
+    account: &Account,
     result: &mut Value,
     stop: &Stop,
     deadline: Instant,
 ) -> Result<(), Failure> {
     let recipe = super::recipe(provider);
+    let home = &account.home;
     // Lock the account directory itself so aliases and separate core processes
     // share one claim, without creating a mutable lock file.
     let file = File::open(home).map_err(|_| destination_failure())?;
@@ -585,17 +694,29 @@ pub(super) async fn install(
     destination
         .check_macos_preflight(provider, home, stop, deadline)
         .await?;
-    let scratch = TemporaryDirectory::under_trusted_parent(home).map_err(|_| {
-        if cfg!(target_os = "macos") {
-            destination_failure()
-        } else {
-            transport::failed()
-        }
+    let scratch = TemporaryDirectory::under_trusted_parent(home).map_err(|_error| {
+        #[cfg(target_os = "macos")]
+        return match _error.kind() {
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+                unwritable_destination()
+            }
+            _ => destination_failure(),
+        };
+        #[cfg(target_os = "linux")]
+        transport::failed()
     })?;
     let script = Script::new(scratch.path().join("install.sh"))?;
     let ctx = Context {
         cwd: scratch.path(),
-        env: environment(home),
+        env: {
+            let env = environment(home);
+            #[cfg(target_os = "macos")]
+            let env = env
+                .into_iter()
+                .chain([("SHELL".into(), account.shell.clone())])
+                .collect();
+            env
+        },
         stop,
         deadline,
     };
@@ -802,15 +923,33 @@ mod tests {
         process::start_test_spawner();
         let home = TemporaryDirectory::new().unwrap();
         let recipe = super::super::recipe(Provider::Codex);
-        for cancel in [true, false] {
+        let scripts = [b"sleep 30 &\nprintf '%s\\n' \"$!\" > child\nwait\n".as_slice()];
+        #[cfg(target_os = "macos")]
+        let scripts = scripts.into_iter().chain([br#"
+/usr/bin/perl -MPOSIX -e '
+    my $parent = getppid();
+    POSIX::setsid() >= 0 or die $!;
+    open my $pid, ">", "child" or die $!;
+    print {$pid} "$$\n";
+    close $pid;
+    for (1..500) {
+        last if getppid() != $parent;
+        select undef, undef, undef, 0.01;
+    }
+    select undef, undef, undef, 0.10;
+    open my $settled, ">", "escaped-finished" or die $!;
+' &
+wait
+"#
+        .as_slice()]);
+        for (contents, cancel) in scripts
+            .into_iter()
+            .flat_map(|script| [(script, true), (script, false)])
+        {
             let scratch = TemporaryDirectory::under_trusted_parent(home.path()).unwrap();
             let script = scratch.path().join("install.sh");
             let marker = scratch.path().join("child");
-            fs::write(
-                &script,
-                b"sleep 30 &\nprintf '%s\\n' \"$!\" > child\nwait\n",
-            )
-            .unwrap();
+            fs::write(&script, contents).unwrap();
             let (handle, stop) = process::stop_channel();
             let ctx = Context {
                 cwd: scratch.path(),
@@ -834,6 +973,14 @@ mod tests {
                 outcome.unwrap_err().code,
                 if cancel { "cancelled" } else { "timeout" }
             );
+            if contents.starts_with(b"\n/usr/bin/perl") {
+                assert!(scratch.path().join("escaped-finished").exists());
+                // Darwin can report a settled process before launchd reaps its zombie.
+                let reap = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < reap && unsafe { libc::kill(child, 0) } == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
             // SAFETY: Signal zero checks whether the recorded child still exists.
             assert_eq!(unsafe { libc::kill(child, 0) }, -1);
             assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));

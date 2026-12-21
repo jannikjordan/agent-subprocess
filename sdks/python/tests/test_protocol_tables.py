@@ -26,6 +26,22 @@ class ProtocolTablesTest(unittest.TestCase):
     def test_the_packaged_tables_equal_the_schemas(self):
         self.assertEqual(generator.main(["check"]), 0)
 
+    def test_macos_installer_routes_require_unique_providers_with_receipts(self):
+        row = {"provider": "codex", "receipt": "fixture receipt"}
+        evidence = json.loads(generator.RUN_EVIDENCE.read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            with patch.object(generator, "RUN_EVIDENCE", path):
+                evidence["macos_installer_routes"] = [row]
+                path.write_text(json.dumps(evidence))
+                self.assertEqual(generator.macos_installer_routes(), ("codex",))
+                for rows in (None, [{}], [row, row], [{**row, "provider": "other"}],
+                             [{**row, "receipt": None}], [{**row, "receipt": " "}]):
+                    with self.subTest(rows=rows), self.assertRaises(ValueError):
+                        evidence["macos_installer_routes"] = rows
+                        path.write_text(json.dumps(evidence))
+                        generator.macos_installer_routes()
+
     def test_disabled_policy_reasons_are_closed_and_generated_for_both_languages(self):
         rows = generator.policy_tables()[1]
         namespace = {}
