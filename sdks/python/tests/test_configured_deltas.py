@@ -211,6 +211,7 @@ class GeneratorTest(unittest.TestCase):
         for provider, system in itertools.product(PROVIDERS, SYSTEMS):
             with self.subTest(provider=provider, system=system), tempfile.TemporaryDirectory() as directory:
                 rows = json.loads(json.dumps(original))
+                rows['usage_routes'] = []
                 for row in rows['configured_routes']:
                     row.update(status='PROVISIONAL', enabled=False)
                 selected = [r for r in rows['configured_routes'] if r['provider'] == provider and r['os'] == system]
