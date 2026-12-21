@@ -774,7 +774,7 @@ async fn execute(
         run_launch(&settings, &cwd, selection)?
     };
     if let Some(max_turns) = request.max_turns {
-        run.args.extend([crate::turn_limit::FLAG.to_owned(), max_turns.to_string()]);
+        crate::turn_limit::add_to_launch(&mut run, max_turns);
     }
     if request.native_web_search {
         run.enable_claude_web_search(selection.0);
@@ -1577,7 +1577,7 @@ async fn probe_provider(
                         let route = RunRoute::new(provider, platform, permission, session);
                         if evidence::supports_turn_limit(route, executable) {
                             let mut capped = base_run(permission, session)?;
-                            capped.args.extend([crate::turn_limit::FLAG.to_owned(), "1".to_owned()]);
+                            crate::turn_limit::add_to_launch(&mut capped, 1);
                             route_checks.insert(
                                 format!("{}/{retention}/max_turns", permission.name()),
                                 json!(installation.missing(&[&account, &capped]).await?),
@@ -2006,30 +2006,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_turns_discovery_skips_candidates_that_declare_a_switch() {
+    async fn max_turns_discovery_and_inventory_check_the_same_candidates() {
         crate::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();
-        let mut candidates = Vec::new();
-        for (slot, declaration) in [("switch", "--max-turns"), ("operand", "--max-turns <count>")] {
-            let path = inventory_candidate(root.path(), slot, "2.1.351 (Claude Code)", &[]);
-            let help = include_str!("../../../../protocol/conformance/help/claude.txt")
-                .replacen("Options:\n", &format!("Options:\n  {declaration}\n"), 1);
-            std::fs::write(
-                path.with_file_name("claude.exe.scenario.json"),
-                json!({"help":{"raw":help}}).to_string(),
-            ).unwrap();
-            candidates.push(path);
-        }
-        let expected = candidates[1].clone();
+        // The default fake help has no --max-turns.
+        let old = inventory_candidate(root.path(), "old", "2.1.352 (Claude Code)", &[]);
+        let missing_print = inventory_candidate(root.path(), "missing-print", "2.2.0 (Claude Code)", &["--print"]);
+        let newer = inventory_candidate(root.path(), "newer", "2.2.0 (Claude Code)", &[]);
         let mut launch = claude_launch(Permission::WorkspaceRead, None, None, "text", Session::Ephemeral);
-        launch.args.extend([crate::turn_limit::FLAG.to_owned(), "1".to_owned()]);
+        crate::turn_limit::add_to_launch(&mut launch, 1);
         let (_handle, stop) = crate::process::stop_channel();
-        let installation = TEST_DISCOVERY_CANDIDATES.scope(candidates, find_installation(
-            Provider::Claude, platform::current().unwrap(), None, &[&launch], root.path(),
-            &stop, Instant::now() + Duration::from_secs(8),
-        )).await.unwrap();
-        assert!(installation.compatible(), "{:?}", installation.problem);
-        assert_eq!(installation.argv[0], expected.as_os_str());
+        let platform = platform::current().unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(8);
+        let route = RunRoute::new(Provider::Claude, platform, Permission::WorkspaceRead, Session::Ephemeral);
+        let candidates = vec![old.clone(), missing_print, newer.clone()];
+        TEST_DISCOVERY_CANDIDATES.scope(candidates, evidence::TEST_RUN_ROUTES.scope(vec![route], async {
+            let installation = find_installation(
+                Provider::Claude, platform, None, &[&launch], root.path(), &stop, deadline(),
+            ).await.unwrap();
+            assert!(installation.compatible(), "{:?}", installation.problem);
+            assert_eq!(installation.argv[0], newer.as_os_str());
+
+            for (path, accepted) in [(old, false), (newer, true)] {
+                let executable = [path.to_str().unwrap().to_owned()];
+                let info = provider_info(Provider::Claude, Some(&executable), false, &stop, deadline()).await;
+                assert!(info.compatible, "{}", info.to_json());
+                let json = info.to_json();
+                let checks = &json["feature_checks"]["run"]["route_checks"];
+                let problem = checks.get("workspace_read/ephemeral/max_turns").unwrap();
+                if accepted {
+                    assert!(problem.is_null(), "{json}");
+                } else {
+                    assert!(problem.as_str().unwrap().contains("2.1.353"), "{json}");
+                }
+            }
+        })).await;
     }
 
     #[tokio::test]
@@ -2621,7 +2632,7 @@ mod schema_tests {
         /// The report specification a wire test sends in its run frame.
         pub(super) static WIRE_REPORTS: Box<RawValue>;
         static WIRE_NATIVE_SEARCH: ();
-        static WIRE_MAX_TURNS: &'static str;
+        static WIRE_TURN_VERSION: &'static str;
         static WIRE_TURN_VALUE: i32;
         pub(super) static WIRE_SESSION: Session<'static>;
         static WIRE_RUN_EXPECT: Value;
@@ -2667,14 +2678,11 @@ mod schema_tests {
             ),
         };
         let session = WIRE_SESSION.try_with(|session| *session).unwrap_or(Session::Ephemeral);
-        let max_turns = WIRE_MAX_TURNS.try_with(|_| WIRE_TURN_VALUE.try_with(|value| *value).unwrap_or(1)).ok();
-        let help = WIRE_MAX_TURNS.try_with(|declaration| {
-            help.replacen("Options:\n", &format!("Options:\n{declaration}"), 1)
-        }).unwrap_or_else(|_| help.to_owned());
+        let max_turns = WIRE_TURN_VERSION.try_with(|_| WIRE_TURN_VALUE.try_with(|value| *value).unwrap_or(1)).ok();
         let help = if provider == Provider::Codex && matches!(session, Session::Resume(_)) {
             format!("{}\n{help}", include_str!("../../../../protocol/conformance/help/codex-exec-resume.txt"))
         } else {
-            help
+            help.to_owned()
         };
         let mut scenario = json!({
             "help": {"raw": help},
@@ -2682,6 +2690,7 @@ mod schema_tests {
             "run": {"steps": steps},
         });
         if let Some(value) = max_turns {
+            scenario["version"] = json!(WIRE_TURN_VERSION.with(|version| *version));
             scenario["run"]["expect_argv"] = json!({"options":{"--max-turns":value.to_string()}});
             scenario["observe"] = json!("observed.jsonl");
         }
@@ -2834,25 +2843,27 @@ mod schema_tests {
             "type":"content_block_delta","delta":{"type":"text_delta","text":"Partial."}
         }}));
         for (subtype, session_id, turns, exit, show_text, expected) in [
-            ("error_max_turns", "fixture", 1, 1, true, "limit_turns"),
-            ("error_max_turns", "fixture", 1, 1, false, "limit_turns"),
-            ("error_max_turns", "fixture", 1, 0, true, "protocol_error"),
-            ("error_max_turns", "fixture", 2, 1, false, "protocol_error"),
-            ("error_max_turns", "other", 1, 1, false, "protocol_error"),
-            ("error_during_execution", "fixture", 1, 1, true, "provider_error"),
-            ("error_during_execution", "fixture", 2, 1, true, "protocol_error"),
-            ("success", "fixture", 2, 0, true, "protocol_error"),
+            ("error_max_turns", "fixture", Some(1), 1, true, "limit_turns"),
+            ("error_max_turns", "fixture", Some(1), 1, false, "limit_turns"),
+            ("error_max_turns", "fixture", Some(1), 0, true, "protocol_error"),
+            ("error_max_turns", "fixture", None, 1, false, "protocol_error"),
+            ("error_max_turns", "fixture", Some(2), 1, false, "protocol_error"),
+            ("error_max_turns", "other", Some(1), 1, false, "protocol_error"),
+            ("error_during_execution", "fixture", Some(1), 1, true, "provider_error"),
+            ("error_during_execution", "fixture", Some(2), 1, true, "protocol_error"),
+            ("success", "fixture", Some(2), 0, true, "protocol_error"),
         ] {
             let mut steps = vec![init.clone(), json!({"hold_lock":"running"})];
             if show_text {
                 steps.extend(std::iter::repeat_n(delta.clone(), 300));
             }
-            steps.extend([
-                emit(json!({"type":"result","subtype":subtype,"is_error":subtype!="success",
-                            "session_id":session_id,"num_turns":turns,"result":"Synthetic."})),
-                json!({"exit":exit}),
-            ]);
-            let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+            let mut result = json!({"type":"result","subtype":subtype,"is_error":subtype!="success",
+                                    "session_id":session_id,"result":"Synthetic."});
+            if let Some(turns) = turns {
+                result["num_turns"] = json!(turns);
+            }
+            steps.extend([emit(result), json!({"exit":exit})]);
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
                 run_wire_with(Provider::Claude, None, steps, Duration::from_secs(8), |sink| sink,
                     |_, root, mut output| async move {
                         tokio::task::spawn_blocking(move || {
@@ -2916,7 +2927,7 @@ mod schema_tests {
                 snapshot("fixture", false, "claude-test", "Late"),
                 json!({"exit":1}),
             ]);
-            let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
                 run_wire(Provider::Claude, None, steps, Duration::from_secs(8), |_, _| ready(()))
             ).await;
             let result = terminal(&bytes);
@@ -2976,7 +2987,7 @@ mod schema_tests {
                             "session_id":"fixture","num_turns":1})),
                 json!({"exit":1}),
             ]);
-            let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
                 run_wire(Provider::Claude, None, steps, Duration::from_secs(8), |_, _| ready(()))
             ).await;
             let result = terminal(&bytes);
@@ -2991,12 +3002,12 @@ mod schema_tests {
     }
 
     #[tokio::test]
-    async fn claude_max_turns_refuses_help_without_a_value_before_inference() {
+    async fn claude_max_turns_refuses_unqualified_versions_before_inference() {
         if platform::current() != Some(Platform::Darwin) {
             return;
         }
-        for help in ["", "  --max-turns  Synthetic switch without an operand.\n"] {
-            let bytes = WIRE_MAX_TURNS.scope(help, run_wire_with(
+        for version in ["2.1.352 (Claude Code)", ""] {
+            let bytes = WIRE_TURN_VERSION.scope(version, run_wire_with(
                 Provider::Claude, None, vec![], Duration::from_secs(8), |sink| sink,
                 |_, root, mut output| async move {
                     tokio::task::spawn_blocking(move || {
@@ -3059,7 +3070,7 @@ mod schema_tests {
                             "session_id":"fixture","num_turns":1})),
                 json!({"exit":1}),
             ]);
-            let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
                 wire(Provider::Claude, None, steps)).await;
             let result = terminal(&bytes);
             if conflict.is_some() {
@@ -3106,7 +3117,7 @@ mod schema_tests {
                     "session_id":"fixture","num_turns":1})),
                 json!({"exit":1}),
             ]);
-            let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
                 wire(Provider::Claude, None, steps)).await;
             let result = terminal(&bytes);
             assert_error(&result, "limit_turns");
@@ -3127,7 +3138,7 @@ mod schema_tests {
                 json!({"exit":1}),
             ];
             let bytes = crate::turn_limit::TEST_NATIVE_BOUNDS.scope((2, 3),
-                WIRE_TURN_VALUE.scope(value, WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+                WIRE_TURN_VALUE.scope(value, WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
                     run_wire_with(Provider::Claude, None, steps, Duration::from_secs(8), |sink| sink,
                         |_, root, mut output| async move {
                             tokio::task::spawn_blocking(move || {

@@ -1,8 +1,8 @@
 //! Decide whether an installed CLI accepts the invocations an operation
 //! launches.
 //!
-//! The binary's help must declare the options of every launch. Ephemeral
-//! interactive sessions also require a minimum stable version.
+//! The binary's help must declare the options of every launch, except for
+//! hidden options with separate qualification.
 
 use crate::failure::{Error, Failure, Result};
 use crate::process::{Exit, Invocation, Reply, Stop, command, run_child};
@@ -62,7 +62,6 @@ fn declared_columns(provider: Provider, text: &str) -> impl Iterator<Item = &str
 /// What a help text declares.
 struct Help {
     options: BTreeSet<String>,
-    max_turns_operand: bool,
     has_usage: bool,
     /// The words of the first `Usage:` line after the program name.
     usage: Vec<String>,
@@ -77,14 +76,6 @@ impl Help {
         Self {
             options: declared_options(provider, text),
             has_usage: usage.is_some(),
-            max_turns_operand: declared_columns(provider, text).any(|column| {
-                let mut words = column.split_whitespace();
-                words.next() == Some(crate::turn_limit::FLAG)
-                    && words.next().is_some_and(|operand| {
-                        operand.strip_prefix('<').and_then(|operand| operand.strip_suffix('>'))
-                            .is_some_and(|name| !name.is_empty())
-                    })
-            }),
             usage: usage.into_iter().flat_map(|rest| {
                 rest.split_whitespace().skip(1).map(str::to_owned)
             }).collect(),
@@ -390,6 +381,7 @@ impl<'a> Installation<'a> {
     /// Describe why a launch is unsupported, or return None.
     pub async fn missing(&mut self, launches: &[&Launch]) -> Result<Option<String>> {
         let mut absent = BTreeSet::new();
+        let mut native_turn_limit = false;
         let feature = launches
             .iter()
             .find_map(|launch| launch.run_feature)
@@ -407,22 +399,35 @@ impl<'a> Installation<'a> {
             {
                 return Ok(Some("The CLI lacks a required subcommand.".to_owned()));
             }
-            if required.options.contains(&crate::turn_limit::FLAG)
-                && !(help.has_usage && help.options.contains("--print")
-                    && help.max_turns_operand && help.names(scope, &[]))
+            let hidden_turn_limit = self.provider == Provider::Claude
+                && required.options.contains(&crate::turn_limit::FLAG);
+            if hidden_turn_limit
+                && !(help.has_usage && help.options.contains("--print") && help.names(scope, &[]))
             {
-                return Ok(Some(
-                    "The Claude CLI does not declare a value for --max-turns on its print launch."
-                        .to_owned(),
-                ));
+                return Ok(Some("The Claude CLI did not report scoped print help.".to_owned()));
             }
+            native_turn_limit |= hidden_turn_limit;
             absent.extend(
                 required
                     .options
                     .into_iter()
-                    .filter(|&option| !help.options.contains(option))
+                    .filter(|&option| {
+                        !(help.options.contains(option)
+                            || hidden_turn_limit && option == crate::turn_limit::FLAG)
+                    })
                     .map(|option| (option.to_owned(), scope.join(" "), feature)),
             );
+        }
+        if absent.is_empty() && native_turn_limit {
+            // Claude accepts this option even when print help omits it.
+            let version = self.probe_version(VersionPolicy::Optional).await?;
+            return Ok(version_failure(
+                self.provider,
+                &version,
+                crate::turn_limit::MINIMUM,
+                crate::turn_limit::FEATURE,
+            )
+            .map(|failure| failure.message));
         }
         Ok((!absent.is_empty()).then(|| {
             let provider = match self.provider { Provider::Claude => "Claude", Provider::Codex => "Codex" };

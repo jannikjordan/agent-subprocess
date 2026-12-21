@@ -1,15 +1,21 @@
 use crate::evidence::{Retention, RunRoute};
 use crate::platform::Platform;
 use crate::protocol::RunFrame;
-use crate::providers::{Permission, Provider};
+use crate::providers::{Launch, Permission, Provider};
 use crate::failure::Failure;
 
 pub(crate) const FEATURE: &str = "max_turns";
 pub(crate) const FLAG: &str = "--max-turns";
+pub(crate) const MINIMUM: [u32; 3] = [2, 1, 353];
 pub(crate) const REMEDY: &str = "Omit max_turns or use a worker and Claude CLI with verified native turn limits for fresh ephemeral workspace_read runs on macOS.";
 
 pub(crate) fn unsupported(message: impl Into<String>) -> Failure {
     Failure::new("limit_unsupported", message).with_remedy(REMEDY)
+}
+
+/// Add the native cap to a Claude print launch.
+pub(crate) fn add_to_launch(launch: &mut Launch, max_turns: i32) {
+    launch.args.extend([FLAG.to_owned(), max_turns.to_string()]);
 }
 
 #[cfg(test)]
