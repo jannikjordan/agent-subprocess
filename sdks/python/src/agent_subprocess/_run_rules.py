@@ -390,15 +390,9 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
                 or features or tools or request.artifact_dir is not None
                 or request.workspace_trusted or request.answer_deltas is not False
                 or request.approval_policy is not None or request.approval_timeout_seconds is not None
-                or not eligible("max_turns", mode) or _tables.NATIVE_TURN_BOUNDS is None):
+                or not eligible("max_turns", mode)):
             raise RunSettingError(
                 "limit_unsupported", "Native turn limits (max_turns) are unverified for this run.",
-                remedy=TURN_LIMIT_REMEDY,
-            )
-        low, high = _tables.NATIVE_TURN_BOUNDS
-        if not low <= request.max_turns <= high:
-            raise RunSettingError(
-                "limit_unsupported", f"This route supports max_turns from {low} to {high}.",
                 remedy=TURN_LIMIT_REMEDY,
             )
     if tools or request.artifact_dir is not None:

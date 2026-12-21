@@ -2767,11 +2767,9 @@ mod schema_tests {
             let bytes = control(input.clone(), root.path().to_path_buf(), output).await;
             (input, bytes)
         };
-        // The slow probe and filesystem bounds on Windows run under CI too.
-        let bounds = crate::turn_limit::TEST_NATIVE_BOUNDS.try_with(|bounds| *bounds).unwrap_or((1, 1));
         let serve = Box::pin(crate::process::CHILD_ENVIRONMENT.scope(environment,
             crate::claims::TEST_NAMESPACE.scope(claims,
-                crate::turn_limit::TEST_NATIVE_BOUNDS.scope(bounds, evidence::TEST_RUN_ROUTES.scope(routes, Box::pin(serve))))));
+                evidence::TEST_RUN_ROUTES.scope(routes, Box::pin(serve)))));
         let (code, (_input, bytes)) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(serve, control)
         })
@@ -3128,32 +3126,34 @@ mod schema_tests {
     }
 
     #[tokio::test]
-    async fn capped_claude_checks_native_bounds_before_any_cli_launch() {
+    async fn claude_max_turns_allows_one_extra_turn_only_with_cutoff_reason() {
         if platform::current() != Some(Platform::Darwin) {
             return;
         }
-        for (value, allowed) in [(1, false), (2, true), (3, true), (4, false)] {
-            let steps = vec![
-                emit(json!({"type":"system","subtype":"init","session_id":"fixture","tools":["Read"],"mcp_servers":[]})),
-                emit(json!({"type":"result","subtype":"error_max_turns","is_error":true,
-                            "session_id":"fixture","num_turns":value})),
-                json!({"exit":1}),
-            ];
-            let bytes = crate::turn_limit::TEST_NATIVE_BOUNDS.scope((2, 3),
-                WIRE_TURN_VALUE.scope(value, WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
-                    run_wire_with(Provider::Claude, None, steps, Duration::from_secs(8), |sink| sink,
-                        |_, root, mut output| async move {
-                            tokio::task::spawn_blocking(move || {
-                                let mut bytes = vec![];
-                                output.read_to_end(&mut bytes).unwrap();
-                                assert_eq!(root.join("observed.jsonl").exists(), allowed);
-                                bytes
-                            }).await.unwrap()
-                        },
-                    ),
-                )),
-            ).await;
-            assert_error(&terminal(&bytes), if allowed { "limit_turns" } else { "limit_unsupported" });
+        for cap in [1, 2, 3, i32::MAX] {
+            for (extra, reason, expected) in [
+                (0, Some("max_turns"), "limit_turns"),
+                (1, Some("max_turns"), "limit_turns"),
+                (2, Some("max_turns"), "protocol_error"),
+                (1, None, "protocol_error"),
+                (1, Some("aborted_tools"), "protocol_error"),
+            ] {
+                let mut result = json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                    "session_id":"fixture","num_turns":i64::from(cap) + extra});
+                if let Some(reason) = reason {
+                    result["terminal_reason"] = json!(reason);
+                }
+                let steps = vec![
+                    emit(json!({"type":"system","subtype":"init","session_id":"fixture","tools":["Read"],"mcp_servers":[]})),
+                    emit(result),
+                    json!({"exit":1}),
+                ];
+                let bytes = WIRE_TURN_VALUE.scope(cap, WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
+                    wire(Provider::Claude, None, steps))).await;
+                let result = terminal(&bytes);
+                assert_eq!(result["error"]["code"], expected, "cap={cap}, extra={extra}, reason={reason:?}: {result}");
+                assert_error(&result, expected);
+            }
         }
     }
 

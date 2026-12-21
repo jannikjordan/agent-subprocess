@@ -1251,26 +1251,27 @@ synthetic file and a prompt that invokes an allowed read tool. Record the
 CLI version, whether print help lists `--max-turns`, native result, exit
 status, usage and process cleanup before adding a receipt to
 `protocol/run-evidence.json`.
-Check the accepted native range and record `native_min` and `native_max`
-in the route receipt. The core and SDK refuse out-of-range values before
-launch after the route is qualified.
-The protocol's positive signed 32-bit range is a wire limit. Both cutoff
-rows and the bounds check are pending, so every production route refuses
-the option.
+Record which cap values the CLI accepted and what each run did. The
+library accepts positive signed 32-bit values. Claude Code 2.1.353 on
+macOS arm64 accepted `--max-turns 0` and `--max-turns 2147483648` in
+direct Haiku runs, each of which succeeded after one reported turn.
+Qualification is pending, so every production route refuses the option.
 
 Discovery and inventory require Claude Code 2.1.353 or later and validate
 the other scoped options in help before inference. Verify that Claude honors
-the cap even when help omits it. Check result attribution, the exact cutoff
-count, complete output drain and exit status. The core returns
-`protocol_error` when the result reports an overrun, after the extra turns
-may already have run.
+the cap even when help omits it. Check result attribution, complete output
+drain and exit status. At cutoff, verify `is_error: true`, subtype
+`error_max_turns` and a count equal to the cap. A count one above the cap
+also qualifies when the terminal reason is `max_turns`. The core returns
+`protocol_error` for larger counts, after the extra turns may already have
+run.
 
 | Provider and route | Case | Status |
 | --- | --- | --- |
-| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and answer text before cutoff. Verify `limit_turns` and the partial answer. | Fail: `limit_unsupported`, the CLI help does not declare `--max-turns` |
-| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and no answer text before cutoff. Verify `limit_turns` and empty partial text. | Fail: same gate |
-| Claude Haiku, macOS fresh ephemeral `workspace_read` | Verify the native accepted range and use a supported value above one on a controlled run. | Not run: the gate refuses every value |
-| Claude Haiku, Linux and Windows | Tool-using cutoff awaits an eligible restricted tool route. On the lab Linux host (December 21, 2026), a `max_turns=2` request on Claude and Codex `prompt_only` returned `limit_unsupported` before launch, so no cutoff row could run and no native bounds were observed. | Unqualified |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and answer text before cutoff. Verify `limit_turns` and the partial answer. | Direct CLI 2.1.353 reported `error_max_turns`, `is_error: true`, terminal reason `max_turns` and `num_turns: 2` after text and tool-use records. The SDK check needs a rerun with the count fix. |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and no answer text before cutoff. Verify `limit_turns` and empty partial text. | Not yet run |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | Verify `limit_turns` on controlled cutoff runs with caps of 2 and 3. Record the reported counts. | Not yet run |
+| Claude Haiku, Linux and Windows | Tool-using cutoff awaits an eligible restricted tool route. On the lab Linux host (December 21, 2026), a `max_turns=2` request on Claude and Codex `prompt_only` returned `limit_unsupported` before launch, so no cutoff row could run. | Unqualified |
 | Codex, all platforms | Native enforcement awaits a verified control. | Unqualified |
 
 ## Persistent and resumed structured output

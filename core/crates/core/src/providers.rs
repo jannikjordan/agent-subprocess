@@ -956,6 +956,9 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
     ],
 );
 
+const CAPPED_CLAUDE_EVENT: Shape =
+    Shape::Extended(&REPORT_CLAUDE_EVENT, &[("terminal_reason", Shape::Leaf)]);
+
 const NATIVE_CLAUDE_EVENT: Shape = Shape::Extended(
     &CLAUDE_EVENT,
     &[
@@ -2427,7 +2430,7 @@ impl Decoder {
         let shape = if native_tools {
             &NATIVE_CLAUDE_EVENT
         } else if self.capped_answer.is_some() {
-            &REPORT_CLAUDE_EVENT
+            &CAPPED_CLAUDE_EVENT
         } else {
             shape
         };
@@ -3041,13 +3044,18 @@ impl Decoder {
         if let Some(max_turns) = self.max_turns {
             let turns = event.get("num_turns").and_then(Value::as_u64);
             let bound = max_turns as u64;
-            if turns.is_some_and(|turns| turns > bound) {
+            let subtype = subtype.and_then(Value::as_str);
+            // Claude can count one extra turn in the terminal cutoff record.
+            let cutoff_count = subtype == Some("error_max_turns")
+                && event.get("terminal_reason").and_then(Value::as_str) == Some("max_turns")
+                && turns == Some(bound + 1);
+            if turns.is_some_and(|turns| turns > bound) && !cutoff_count {
                 return Err(Failure::protocol("Claude reported more turns than the requested limit."));
             }
-            match subtype.and_then(Value::as_str) {
+            match subtype {
                 Some("error_max_turns") => {
                     if !attributable || is_error != Some(&Value::Bool(true))
-                        || turns != Some(bound)
+                        || (turns != Some(bound) && !cutoff_count)
                     {
                         return Err(Failure::protocol("Claude emitted an invalid native turn cutoff."));
                     }
