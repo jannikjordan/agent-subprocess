@@ -792,6 +792,26 @@ class RevisionVersionTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("Only a release/* branch targeting main", result.stderr)
 
+    def test_collection_and_guard_accept_crlf_changelogs(self):
+        self.git("config", "core.autocrlf", "false")
+        self.commit("CHANGELOG.md", CHANGELOG.replace("\n", "\r\n"))
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        main = self.git("rev-parse", "HEAD")
+        self.commit("changes/412.fixed.md", "Fix the issue.\r\n")
+        dev = self.git("rev-parse", "HEAD")
+        self.commit(NEW_METADATA, '[project]\nversion="0.3.0"\n')
+
+        collected = self.release_cli("changelog")
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        generated = (self.root / "CHANGELOG.md").read_bytes()
+        self.assertNotIn(b"\r\n", generated)
+        self.assertTrue(generated.endswith(CHANGELOG.split("\n\n", 1)[1].encode("utf-8")))
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline):
+                self.commit("CHANGELOG.md", generated.decode("utf-8").replace("\n", newline))
+                result = self.changelog_check(main, "HEAD", dev)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_ci_preserves_all_existing_version_sections_byte_for_byte(self):
         preface = "# Changelog\n\n"
         legacy = "## Unreleased\n\n- Pending legacy change.\n\n"
@@ -802,12 +822,14 @@ class RevisionVersionTest(unittest.TestCase):
         self.commit("CHANGELOG.md", CHANGELOG)
         result = self.changelog_check(base, "HEAD", base, target="dev", branch="chore/migrate")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.commit("CHANGELOG.md", CHANGELOG.replace("\n", "\r\n"))
+        result = self.changelog_check(base, "HEAD", base, target="dev", branch="chore/migrate")
+        self.assertEqual(result.returncode, 0, result.stderr)
         current_start = CHANGELOG.index("## 0.2.1\n")
         older_start = CHANGELOG.index("## 0.2.0\n")
         for invalid in (
             CHANGELOG[:current_start] + CHANGELOG[older_start:],
             CHANGELOG.replace("Older notes", "Older notes "),
-            CHANGELOG.replace("Other notes\n", "Other notes\r\n"),
             CHANGELOG.replace("Older notes\n", "Older notes"),
         ):
             with self.subTest(invalid=invalid):

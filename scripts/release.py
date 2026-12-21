@@ -176,10 +176,17 @@ def fragment_body(fragments: dict[str, str]) -> str:
         groups[group].append(line)
     return grouped_bullets(groups)
 
+
+def changelog_lf(changelog: str) -> str:
+    """Canonicalize CRLF without changing any other whitespace."""
+    return changelog.replace("\r\n", "\n")
+
+
 def version_changelog(previous: str, version: str, body: str) -> tuple[str, str]:
     """Insert a generated version section before the release history."""
     if not body:
         raise ValueError("No changelog fragments in changes/.")
+    previous = changelog_lf(previous)
     sections = list(CHANGELOG_SECTION.finditer(markdown_without_fences(previous)))
     if any(heading[1].strip() == version for heading in sections):
         raise ValueError(f"CHANGELOG.md already has a section for {version}.")
@@ -225,7 +232,7 @@ def release_notes(
     changelog: str, version: str, repository: str, commit: str, *, link_changelog: bool = True
 ) -> str:
     """Generate notes from the matching changelog section at the pinned commit."""
-    changelog = markdown_without_fences(changelog.replace("\r\n", "\n"))
+    changelog = markdown_without_fences(changelog_lf(changelog))
     references: dict[str, tuple[str, str]] = {}
     for label, target, title in REFERENCE.findall(changelog):
         references.setdefault(" ".join(label.casefold().split()), (target, title))
@@ -290,7 +297,8 @@ def committed_fragment_body(blobs: dict[str, str]) -> str:
 
 
 def released_sections(changelog: str) -> list[str]:
-    """Return original version sections, including their whitespace and line endings."""
+    """Return version sections with their original whitespace apart from CRLF."""
+    changelog = changelog_lf(changelog)
     headings = list(CHANGELOG_SECTION.finditer(markdown_without_fences(changelog)))
     boundaries = [*(heading.start() for heading in headings), len(changelog)]
     return [
@@ -314,7 +322,7 @@ def check_changelog(
         previous_log = git_raw("show", f"{baseline}:CHANGELOG.md")
         current_log = git_raw("show", f"{head}:CHANGELOG.md")
         if released_sections(previous_log) != released_sections(current_log):
-            raise ValueError("Keep existing changelog version sections byte-identical outside a release.")
+            raise ValueError("Keep existing changelog version sections byte-identical apart from CRLF.")
         committed_fragment_body(remaining)
         return
     if base_branch != "main" or not head_branch.startswith("release/") or head_branch == "release/":
@@ -330,7 +338,7 @@ def check_changelog(
         current,
         committed_fragment_body(fragment_blobs(source)),
     )
-    if git_raw("show", f"{head}:CHANGELOG.md") != expected:
+    if changelog_lf(git_raw("show", f"{head}:CHANGELOG.md")) != expected:
         raise ValueError(f"Release {current} must collect every source fragment into CHANGELOG.md.")
 
 
