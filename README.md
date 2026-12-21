@@ -18,8 +18,8 @@ requested permissions.
 
 - Use one API for Claude Code and Codex, with provider and model per request.
 - Consume typed events and handle stable error codes.
-- Get JSON output validated against your schema, and structured task reports
-  from Codex, on the [verified routes](docs/providers.md#feature-support).
+- Get JSON output validated against your schema, and structured task
+  reports, on the [verified routes](docs/providers.md#feature-support).
 - Continue a saved session in the native CLI and back.
 - Check CLI compatibility before sending a prompt and run
   [official installers on qualified Linux systems](docs/integration.md#install-the-provider-cli).
