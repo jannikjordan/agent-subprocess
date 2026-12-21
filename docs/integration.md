@@ -78,8 +78,9 @@ available installer. An older core may omit installer availability.
 
 Show the provider and `installer.source` before asking the user to confirm.
 After confirmation, call `await client.install_cli(provider)`. The helper
-runs the official installer as the worker's OS user. On macOS and Windows,
-show `installer.setup_url` for manual setup. Update custom executable
+runs the official installer as the worker's OS user on Linux x86-64.
+SDK installation on macOS is unavailable in this release. On macOS and
+Windows, show `installer.setup_url` for manual setup. Update custom executable
 overrides externally or change the path in the client.
 
 On `installer_no_change`, the destination was absent or its binary content
@@ -251,8 +252,8 @@ validation and authorization before acting on that object. Use
 `RunRequest.reports` for model-reported milestones, which remain unverified
 claims. Codex reports are verified on fresh ephemeral `prompt_only`.
 Both providers support schemas for fresh ephemeral `prompt_only` runs on
-macOS, Linux and Windows. On macOS, they also support schemas for fresh
-persistent and resumed `prompt_only` runs. Claude reports are supported on
+macOS, Linux and Windows. On macOS and Linux x64, they also support schemas
+for fresh persistent and resumed `prompt_only` runs. Claude reports are supported on
 all three `prompt_only` routes on macOS and await live qualification on
 Linux and Windows.
 On a supported route, supply the schema on each invocation that needs validation.
@@ -653,7 +654,7 @@ record the tested CLI versions and results for each operating system.
 Check the selected worker before opening a run or granting app authority.
 Await `Client.list_providers(operation="run")` and inspect the Claude
 entry's `feature_status(operation="run", permissions="app_tools")`. The
-profile is pending live qualification. The transport support in the
+profile is unavailable in this release. The transport support in the
 core handshake is independent of route availability.
 
 After qualification, enroll a dedicated Linux worker with a supervisor that
@@ -743,6 +744,8 @@ after the prompt.
 
 ## Guard a subscription run
 
+The subscription usage guard is unavailable in this release.
+
 ```python
 from agent_subprocess import Client, Prompt, RunRequest
 
@@ -763,7 +766,7 @@ All reading rows await live evidence. The default policy refuses a run
 when a requested reading is unavailable. On current Codex and Claude
 routes, `on_unavailable="allow"` still refuses with `auth_check_failed`
 until independent inference routing is verified. Run inventory reports
-the pending status through `feature_status(operation="run")` and
+route availability through `feature_status(operation="run")` and
 `live_verified=False`.
 [Subscription usage guard](session-contract.md#subscription-usage-guard)
 
@@ -781,12 +784,13 @@ result = await Client().run(RunRequest(
 ))
 ```
 
-The example returns `unsupported_input` while the Claude row is pending.
+Image input is unavailable in this release. The example returns
+`unsupported_input`.
 On a qualified worker the prompt and validated PNG or JPEG bytes go to
 the selected CLI, which may forward image metadata along with the image.
 The live gate covers any CLI-owned temporary storage or re-encoding and
 checks for private residue after forced termination. Use a fresh,
 ephemeral restricted `prompt_only` request. Image combinations with
 schema, reports, deltas, native tools and turn limits are excluded.
-The combined subscription guard and image route has its own pending gate.
+Combining the subscription guard with images requires separate qualification.
 [Image input contract](session-contract.md#image-input)

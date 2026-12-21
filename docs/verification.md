@@ -571,8 +571,8 @@ removed.
 On December 21, 2026, a repeat as the same account with a system-only PATH
 confirmed that `list_providers` reports `unqualified_platform` for both
 providers and `install_cli` returns `installer_unavailable`. The core
-compiles the install recipes for Linux only, so the macOS SDK install stays
-unavailable. Nothing was installed.
+compiles the install recipes for Linux only. macOS SDK installation is
+unavailable in this release. Nothing was installed.
 
 ## Host authentication qualification
 
@@ -1187,6 +1187,24 @@ no successful run result.
 Qualification requires a conclusive observation for the route. Raise the
 production budget only for a stage that the timing identifies as slow.
 
+On the lab Linux host (December 21, 2026, codex-cli 0.179.0), the debug core
+ran directly with `--observe-codex-close=native` through the SDK and a
+wrapper that kept only `codex-close` stderr records. Both configured cases
+used a granted scratch workspace and a direct launch (`wrapped` false).
+Times below are milliseconds after close started. Status zero came from
+`native_exit` and `close_verdict`.
+
+| Case | stdin EOF | stdout EOF | native exit (status) | tree settled | verdict |
+| --- | --- | --- | --- | --- | --- |
+| Text | 0 | 24 | 24 (0) | 39 | 0 |
+| Controlled tool turn | 0 | 23 | 23 (0) | 38 | 0 |
+
+Production-budget runs of the same requests closed without a timeout. A
+first diagnostic attempt hung until the 60 second window because the
+capture wrapper filtered stderr through a process substitution that held the
+pipe open. That attempt measured the wrapper and is excluded. No stage was
+slow, so the close budget needs no change.
+
 ### Lab Linux host x86-64, 2026-12-21
 
 The Python SDK and debug core at `bbe14d9` used synthetic workspaces.
@@ -1211,8 +1229,9 @@ with `turn.completed`. In both cases the SDK usage event preceded
 | Claude restricted ephemeral with `web_search` | Usage observed | Init listed only `WebSearch`. The two-turn public-query run succeeded with `4 / 4803 / 3103 / 244`. The response did not match the exact requested text and the tool count stayed unknown. This supplies no native-tool receipt. |
 | Restricted workspace tool turns | Ineligible | The `workspace_read` profile is unavailable on Linux. |
 | Claude configured ephemeral text and tool | Incomplete | The text run reported `2 / 10990 / 14881 / 4` and one turn. Two tool runs reported `4 / 38836 / 16777 / 199` and `4 / 40641 / 16812 / 187`, each with two turns. The project fixture run returned the marker. Tool counts stayed unknown. An attributable native failure result was untested. |
-| Codex configured ephemeral text and tool | Blocked before inference | Both returned `workspace_untrusted`. The lab account reported no trusted workspace entries. There was no usage, completion or turn-close timing to measure. |
-| Codex configured successive late updates | Unqualified | The configured workspace trust gate blocked the turn. |
+| Codex configured ephemeral text and tool | Pass for pre-terminal usage | A scratch workspace under the temporary folder received a verified native trust grant through `grant_workspace_trust`, and the revoke restored the profile (same file hash before and after). Both runs succeeded with the production close budget. Each emitted correlated pre-completion samples before `finished`. The text run read input, cached input and output of `16161 / 9856 / 5`. The tool run (a shell `cat` under `auto_deny`) read `16174 / 9856 / 45` then `32417 / 26027 / 50`. Cache writes and reasoning were zero. A turn-only usage event followed at completion, so terminal token counts stay unknown. |
+| Codex configured successive late updates | Unqualified | No successive late updates were observed in either run. |
+| Claude configured failure accounting | Not run | No safe lever produced an attributable native failure result with counts. The core refuses project settings that cap output (`env.CLAUDE_CODE_MAX_OUTPUT_TOKENS`) with `unsupported_setting`. |
 | Codex direct App Server fresh and resumed | Pre-completion evidence only | An empty fresh thread reported cumulative input, cached input and output of `14534 / 9856 / 5` before completion. A new process resumed the same thread, reported the prior completed turn in its reply, and replayed those counts before the next turn. The new cumulative sample `29090 / 24387 / 10` preceded completion and its increment matched native last-turn counts `14556 / 14531 / 5`. No post-completion update arrived in either two-second observation window. Both processes exited zero and the thread was archived. |
 
 The tested Codex exec JSON mapper starts its baseline at zero and
@@ -1248,7 +1267,7 @@ the extra turns may already have run.
 | Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and answer text before cutoff. Verify `limit_turns` and the partial answer. | Fail: `limit_unsupported`, the CLI help does not declare `--max-turns` |
 | Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and no answer text before cutoff. Verify `limit_turns` and empty partial text. | Fail: same gate |
 | Claude Haiku, macOS fresh ephemeral `workspace_read` | Verify the native accepted range and use a supported value above one on a controlled run. | Not run: the gate refuses every value |
-| Claude Haiku, Linux and Windows | Tool-using cutoff awaits an eligible restricted tool route. | Unqualified |
+| Claude Haiku, Linux and Windows | Tool-using cutoff awaits an eligible restricted tool route. On the lab Linux host (December 21, 2026), a `max_turns=2` request on Claude and Codex `prompt_only` returned `limit_unsupported` before launch, so no cutoff row could run and no native bounds were observed. | Unqualified |
 | Codex, all platforms | Native enforcement awaits a verified control. | Unqualified |
 
 ## Persistent and resumed structured output
@@ -1264,14 +1283,13 @@ unknown resume ID returned `session_not_found` before any inference for both
 providers with the schema option installed. No private schema file remained
 in the temp root afterward. The Claude runs reported two turns each.
 
-
 On macOS, Linux x86-64 and Windows, run a fresh persistent `prompt_only`
 request and resume the returned ID. Supply different schemas on the two
 turns and choose distinct synthetic marker values, so prior output cannot
 satisfy the resumed schema. Capture the selected CLI's help, flag scope,
 native event order, session continuity, validated result and cleanup. For
-Codex, also verify plain persistent/resume on Linux x86-64 and confirm the
-macOS receipt. Check private schema-file cleanup after success and failure.
+Codex, also verify plain persistent runs and resume on each host. Check
+private schema-file cleanup after success and failure.
 
 For Claude, select Haiku and capture primary init and result session IDs,
 the absence or position of replay/nested records, and the terminal object's
@@ -1289,6 +1307,20 @@ current-turn completions.
 Leave the route unqualified if its ordered records cannot account for
 which invocation produced the final item.
 [Codex exec event reference](https://learn.chatgpt.com/docs/non-interactive-mode#make-output-machine-readable)
+
+### Lab Linux host x86-64, 2026-12-21
+
+Claude Code 2.1.353 (`haiku`, reported `claude-haiku-5-5`) and codex-cli
+0.179.0 (`gpt-6-luna`, low effort) ran fresh persistent `prompt_only`
+requests with schema `alpha`, then resumed the returned ID with a different
+schema `beta` and a different marker. Both providers returned the validated
+object for each turn, the resumed run kept the session ID, and each run
+emitted one usage event before `finished`. The Codex resumed run reported
+cumulative usage, as in the usage rows. An unknown resume ID with the schema
+option returned `session_not_found` on both providers. An invalid Claude
+object (wrong type for the schema) returned `output_invalid`. No schema
+residue remained in the temporary folder after the runs. The Codex
+event-order and replay capture was not repeated beyond the core's own checks.
 
 ## Claude task-report qualification
 
@@ -1312,8 +1344,8 @@ Enable all three routes together only after the full sequence passes.
 
 ## Claude app tools
 
-Full qualification is pending. Run each row on every proposed OS and
-architecture with explicit Haiku. Record the Claude version, exact argv,
+Claude app tools on Linux are unavailable in this release. Run each row on
+every proposed OS and architecture with explicit Haiku. Record the Claude version, exact argv,
 frame order, signal fields and independent effect markers. Keep credentials
 and transcripts out of Git. The Claude Code 2.1.353 Haiku spike observed
 the connected app MCP inventory before the prompt and `system/init`
@@ -1344,6 +1376,10 @@ configured test with a project MCP fixture returned the synthetic file
 marker but emitted no inventory event, leaving the required connected
 `fixture` tool witness unverified. The full inventory row remains pending.
 
+A later attempt (December 21, 2026) did not run these rows. The host has no
+supervisor, broker grants or independent witness counters, which the manifest
+requires, so every row stays not run.
+
 The opt-in SDK checks in `tests/test_live_app_tools.py` take a
 supervisor-prepared manifest from `AGENT_SUBPROCESS_LIVE_APP_TOOLS`.
 Use a qualification build on an enrolled worker. The manifest supplies
@@ -1366,7 +1402,7 @@ skips the live suite when the manifest is absent.
 
 ## Subscription usage guard
 
-All rows are pending. Claude witnesses use explicit `model="haiku"`.
+The guard is unavailable in this release. Claude witnesses use explicit `model="haiku"`.
 Each platform and provider needs a settled quota-only read and allowed
 and refused guarded runs. Record session and weekly readings separately.
 A quota-only probe and each refusal must send no user input and start no
@@ -1376,8 +1412,8 @@ inference. An all-zero snapshot leaves the over-threshold witness pending.
 | --- | --- | --- | --- | --- | --- | --- |
 | macOS | Claude Haiku | Unavailable | Fail | Not run | Not run | Not run |
 | macOS | Codex | Weekly only | Fail | Fail | Not run | Read only |
-| Linux | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
-| Linux | Codex | Pending | Pending | Pending | Pending | Pending |
+| Linux | Claude Haiku | Unavailable | Fail | Not run | Not run | Not run |
+| Linux | Codex | Unavailable | Fail | Not run | Not run | Not run |
 | Windows | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
 | Windows | Codex | Pending | Pending | Pending | Pending | Pending |
 
@@ -1388,6 +1424,13 @@ window only. Every guarded run on both providers returned
 with and without `on_unavailable="allow"` and with provisional route
 receipts present. The failing probe step was not isolated. The guard stays
 unqualified on macOS.
+
+On the lab Linux host (December 21, 2026), a guarded request with
+`max_used_percent` on Claude Haiku and Codex returned `usage_probe_failed`
+with and without `on_unavailable="allow"`, about 0.3 to 0.5 seconds after
+the call and before any inference. `list_providers(include_usage=True)`
+returned no usage. The probe failed before the allowed and refused
+threshold witnesses could run.
 
 Record sanitized account binding across the probe and inference CLI,
 effective backend and credential store, a runtime fresh-fetch signal,
@@ -1404,17 +1447,23 @@ during qualification.
 
 ## Image input qualification
 
+Image input is unavailable in this release.
+
 | OS | Restricted ephemeral Claude Haiku | Held-turn release | Guard with images |
 | --- | --- | --- | --- |
 | macOS | Fail | Not run | Not run |
-| Linux | Pending | Pending | Pending |
+| Linux | Fail | Not run | Not run |
 | Windows | Pending | Pending | Closed pending delivery proof |
 
 On macOS arm64 on December 21, 2026, a Claude Code 2.1.353 Haiku request
 with a PNG attachment returned `unsupported_input` ("no live-qualified
 route") with and without provisional admission receipts. Production has no
 live-qualified native acceptance adapter, so the held-turn witnesses could
-not run. The row stays pending.
+not run.
+
+On the lab Linux host (December 21, 2026), a Claude Haiku request with one
+synthetic PNG returned `unsupported_input` before launch, because no route
+is live-qualified.
 
 Use synthetic files to witness one PNG, one JPEG, repeated attachments,
 and a portrait 1080x1920 still. Confirm the effective canonical Haiku ID

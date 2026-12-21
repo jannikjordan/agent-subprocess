@@ -37,12 +37,12 @@ coverage and limits.
 | [Typed run usage](#run-usage) | S | S | S | S | N | N |
 | [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
 | [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
-| [Pre-terminal run usage](#run-usage) | N | S | N | N | N | N |
+| [Pre-terminal run usage](#run-usage) | N | S | N | S | N | N |
 | [Subscription usage guard](#subscription-usage-guard) [11] | P | P | P | P | P | P |
 | [Image input](#image-input) [12] | P | R | P | R | P | R |
 | [Native run turn limit](#native-turn-limit) | P | R | R | R | R | R |
 | [Structured output in fresh ephemeral runs](#structured-output) [6] | S | S | S | S | S | S |
-| [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | P | P | P | P |
+| [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | S | S | P | P |
 | [Task reports](#task-reports) [6] | S | S | R | S | R | S |
 | [SDK to native CLI and back](#interactive-compatibility) [7] | S | S | S | S | S | S |
 | [Interactive `ask`, `accept_edits`, `plan`](#interactive-compatibility) | S | S | S | S | S | S |
@@ -71,10 +71,10 @@ provider inventory source is unavailable.
    provide snapshots and refuse this selector. Interactive Codex chat has
    its own delta events; the run selector does not govern chat.
 6. Verified schemas and Codex reports cover fresh ephemeral `prompt_only`.
-   On macOS, both providers also support schemas on fresh persistent and
-   resumed `prompt_only` runs. Claude reports are supported on all three
-   `prompt_only` routes on macOS. These additional routes await live evidence
-   on Linux and Windows.
+   Both providers also support schemas on fresh persistent and resumed
+   `prompt_only` runs on macOS and Linux x64. These schema routes await live
+   evidence on Windows. Claude reports are supported on all three
+   `prompt_only` routes on macOS and await evidence on Linux and Windows.
    Schema, report and explicit delta selectors cannot be combined.
    Check mode eligibility with [feature_status](#static-run-feature-checks).
 7. On macOS, Claude TUI handoff passed with a pre-trusted workspace.
@@ -465,12 +465,11 @@ Apple Silicon macOS with Claude Code 2.1.347 (`haiku`) and codex-cli
 0.177.4 (`gpt-6-luna`, low effort), and on Linux x64 (Debian 13) with
 Claude Code 2.1.348 (`haiku`) and codex-cli 0.177.4. On December 16,
 2026, the same routes passed on Windows 11 with Claude Code 2.1.348 and
-codex-cli 0.177.4. On macOS, fresh persistent and explicit resume runs use the
-same `prompt_only` restrictions and validate the schema supplied for that
-invocation. On December 21, 2026, both persistent routes passed on macOS
-arm64 with Claude Code 2.1.353 (`haiku`) and codex-cli 0.179.0
-(`gpt-6-luna`, low effort). Requests for `output_schema` outside these
-verified routes return `unsupported_setting`.
+codex-cli 0.177.4. On December 21, 2026, fresh persistent and explicit
+resume `prompt_only` runs passed on macOS arm64 and Linux x64 with Claude Code
+2.1.353 (`haiku`) and Codex CLI 0.179.0 (`gpt-6-luna`, low effort). These
+runs validate the schema supplied for that invocation. Requests for
+`output_schema` outside verified routes return `unsupported_setting`.
 [Qualification](verification.md#persistent-and-resumed-structured-output)
 
 Claude Code print mode accepts an inline `--json-schema` argument. The
@@ -661,8 +660,9 @@ preserving Internet origin metadata and honoring the tested execution
 policies blocked unattended execution. The PowerShell bootstrap steps also
 failed to use the configured proxy. Both official bootstraps passed fresh
 install, no-change and process-group cancellation checks on macOS arm64.
-The SDK reports `manual_install` because its recipes are implemented only
-for Linux x86-64. [Installer verification](verification.md#official-installer-qualification)
+SDK installation on macOS is unavailable in this release. The SDK reports
+`manual_install` on macOS and Windows. Its install recipes are available on
+Linux x86-64. [Installer verification](verification.md#official-installer-qualification)
 [Claude Code setup](https://code.claude.com/docs/en/setup) ·
 [Codex CLI setup](https://developers.openai.com/codex/cli/)
 
@@ -674,14 +674,12 @@ usage is qualified for default `prompt_only` options on fresh ephemeral,
 fresh persistent and resumed runs on macOS and Linux, and for fresh
 ephemeral `workspace_read` runs on macOS. Codex terminal usage is qualified
 for default `prompt_only` options on fresh ephemeral and fresh persistent
-runs on macOS and Linux. Configured ephemeral Codex runs on macOS are
-qualified for pre-terminal usage. Codex restricted resume reported
-cumulative output on macOS and Linux, so it has no usage receipt, and
-configured runs still need a post-completion update for terminal token
-accounting. Configured Claude ephemeral runs on macOS have recorded
-evidence, including a native failure result with zero counts, but no
-registry route. The Windows usage routes and configured Claude on Linux
-still require qualification.
+runs on macOS and Linux. Configured ephemeral Codex runs on both platforms
+support pre-terminal usage. Codex restricted resume reported cumulative
+output on both platforms, so it has no usage receipt. Configured runs
+still need a post-completion update for terminal token accounting. Windows
+usage and configured Claude usage remain unqualified. The macOS configured
+Claude checks recorded a native failure result with zero counts.
 
 | Provider and route | Native counts and scope | Timing |
 | --- | --- | --- |
@@ -1172,8 +1170,8 @@ and [exec image-event mapping](https://github.com/openai/codex/blob/rust-v0.178.
 Claude's `app_tools` route uses fresh ephemeral print mode with stream JSON
 on stdin and stdout. It loads one dynamic stdio MCP server named `app`.
 The app supplies its exact tool allowlist. The optional native allowlist
-accepts `Read`, `Grep` and `Glob` and defaults to empty. Production cells
-remain disabled pending [live qualification](verification.md#claude-app-tools).
+accepts `Read`, `Grep` and `Glob` and defaults to empty. The Linux route
+is unavailable in this release. [Live qualification](verification.md#claude-app-tools)
 Codex, Windows and macOS workers return `unsupported_setting` before
 launch. macOS enrollment requires attestation of the active Keychain login.
 
@@ -1200,8 +1198,9 @@ metadata. An observed empty inventory is represented by empty lists.
 
 ## Subscription usage guard
 
-[11] Neither provider currently returns verified quota readings. On both
-Codex and Claude, a settled probe with unverified readings returns
+[11] The subscription usage guard is unavailable in this release. Neither
+provider currently returns verified quota readings. On both Codex and
+Claude, a settled probe with unverified readings returns
 `usage_unavailable` under the default policy. Explicit
 `on_unavailable="allow"` returns `auth_check_failed` when the core cannot
 independently bind the inference account, credential backend and endpoint.
@@ -1213,8 +1212,9 @@ app-tools, persistent, resume and workspace-read routes are excluded.
 
 ## Image input
 
-[12] Claude candidates use fresh ephemeral restricted `prompt_only`
-with explicit `haiku`. The resolved canonical model, positive held-turn
+[12] Image input is unavailable in this release. Claude candidates use fresh
+ephemeral restricted `prompt_only` with explicit `haiku`. The resolved
+canonical model, positive held-turn
 acceptance, exact once-only release, and cleanup each require live
 evidence. Codex image input is excluded before CLI discovery, including
 exec, resume and App Server. The `image_generation` native tool has

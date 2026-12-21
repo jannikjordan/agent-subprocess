@@ -175,11 +175,15 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("output_schema", "claude", "darwin", "prompt_only", "persistent"),
     ("output_schema", "claude", "darwin", "prompt_only", "resume"),
     ("output_schema", "claude", "linux", "prompt_only", "ephemeral"),
+    ("output_schema", "claude", "linux", "prompt_only", "persistent"),
+    ("output_schema", "claude", "linux", "prompt_only", "resume"),
     ("output_schema", "claude", "win32", "prompt_only", "ephemeral"),
     ("output_schema", "codex", "darwin", "prompt_only", "ephemeral"),
     ("output_schema", "codex", "darwin", "prompt_only", "persistent"),
     ("output_schema", "codex", "darwin", "prompt_only", "resume"),
     ("output_schema", "codex", "linux", "prompt_only", "ephemeral"),
+    ("output_schema", "codex", "linux", "prompt_only", "persistent"),
+    ("output_schema", "codex", "linux", "prompt_only", "resume"),
     ("output_schema", "codex", "win32", "prompt_only", "ephemeral"),
     ("reports", "claude", "darwin", "prompt_only", "ephemeral"),
     ("reports", "claude", "darwin", "prompt_only", "persistent"),
@@ -223,5 +227,6 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("run_usage", "codex", "linux", "prompt_only", "ephemeral"),
     ("run_usage", "codex", "linux", "prompt_only", "persistent"),
     ("live_usage", "codex", "darwin", "user_cli", "ephemeral"),
+    ("live_usage", "codex", "linux", "user_cli", "ephemeral"),
 ];
 pub(crate) const NATIVE_TURN_BOUNDS: Option<(i32, i32)> = None;
