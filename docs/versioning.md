@@ -122,10 +122,9 @@ prompts out of issues. [Open an issue](https://github.com/jannikjordan/agent-sub
   fragment deletions with the version bump. Release checks compare the result
   with the fragments at the release branch's shared ancestor with `dev`.
   Only `release/*` PRs into `main` can collect fragments. PRs without a
-  version bump may add or edit fragments and must preserve every existing
-  version section and the reference definitions it uses byte for byte apart
-  from CRLF conversion. Fragment deletions from a release reach `dev`
-  through the verified sync workflow.
+  version bump must leave `CHANGELOG.md` byte-identical apart from CRLF
+  normalization. Add or edit release notes in `changes/`. Fragment deletions
+  from a release reach `dev` through the verified sync workflow.
   If collection is interrupted,
   restore the changelog and fragments from the pre-collection revision
   before retrying. Before opening the release PR into `main`, check
