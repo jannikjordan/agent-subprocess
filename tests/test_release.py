@@ -44,6 +44,38 @@ Older notes
 
 
 class ReleaseNotesTest(unittest.TestCase):
+    def test_links_code_continuations_and_fenced_examples(self):
+        source = """## 0.3.0
+
+~~~markdown
+## 0.2.1
+### Fixed
+- Example.
+~~~
+
+## 0.2.1
+
+### Added
+
+- See [guide](docs/read.md "A title. With punctuation") before
+running ``run(`a. b`)`` and reading [the reference][SDK]. Details follow.
+
+- Use [shortcut] and [SDK][].
+
+[sdk]: docs/sdk.md 'SDK. Guide'
+[shortcut]: <docs/the guide.md>
+"""
+        self.assertEqual(
+            release.release_notes(source, "0.2.1", REPO, AFTER),
+            f"""### Added
+
+- See [guide]({TREE}/{AFTER}/docs/read.md "A title. With punctuation") before running ``run(`a. b`)`` and reading [the reference]({TREE}/{AFTER}/docs/sdk.md 'SDK. Guide').
+- Use [shortcut](<{TREE}/{AFTER}/docs/the guide.md>) and [SDK]({TREE}/{AFTER}/docs/sdk.md 'SDK. Guide').
+
+[Full changelog]({TREE}/{AFTER}/CHANGELOG.md#021)
+""",
+        )
+
     def test_summarizes_wrapped_bullets_under_the_four_release_headings(self):
         changelog = """## 0.2.1
 
@@ -152,6 +184,8 @@ class ChangelogTest(unittest.TestCase):
             ("multiline.added.md", "First.\nSecond.\n", "one nonempty line"),
             ("blank-line.added.md", "First.\n\n", "one nonempty line"),
             ("missing-group.md", "Missing group.", "Invalid changelog fragment"),
+            ("nested.fixed.md", "- A list item.", "without a list marker"),
+            ("numbered.fixed.md", "1. A list item.", "without a list marker"),
         ):
             with self.subTest(name=name):
                 invalid = self.fragments / name
@@ -198,6 +232,7 @@ class ReleaseTest(unittest.TestCase):
         self.git_output = {
             ("rev-parse", "HEAD"): AFTER,
             ("show", f"{AFTER}:CHANGELOG.md"): CHANGELOG,
+            ("ls-tree", "-r", "-z", AFTER, "--", "changes"): "",
         }
         self.set_version(AFTER, "0.2.1")
         self.published_tags = ["v0.2.0"]
@@ -672,6 +707,53 @@ class RevisionVersionTest(unittest.TestCase):
         (self.root / path).write_text(text, "utf-8")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", path)
+
+    def release_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args], cwd=self.root, capture_output=True,
+            encoding="utf-8",
+        )
+
+    def test_rehearsal_prefers_pending_fragments_before_and_after_a_bump(self):
+        self.commit("CHANGELOG.md", CHANGELOG)
+        self.commit("changes/412.fixed.md", 'Fixed [start](docs/start.md "Start. Here").\n')
+        for version in ("0.2.1", "0.3.0"):
+            self.commit(NEW_METADATA, f'[project]\nversion="{version}"\n')
+            result = self.release_cli("prepare", "--dry-run", "--plan", "plan", "--output", "output")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = json.loads((self.root / "plan").read_text())
+            self.assertEqual(plan["tag"], f"v{version}")
+            self.assertIn(f'/blob/{plan["commit"]}/docs/start.md "Start. Here"', plan["notes"])
+            self.assertNotIn("Full changelog", plan["notes"])
+
+    def test_ci_requires_exact_release_collection_and_prevents_regular_deletions(self):
+        self.commit("CHANGELOG.md", CHANGELOG)
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        main = self.git("rev-parse", "HEAD")
+        path = "changes/412.fixed.md"
+        self.commit(path, "Fix the issue.\n")
+        dev = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.release_cli(
+            "check-changelog", "--base", main, "--head", dev, "--release-source", dev,
+        ).returncode, 0)
+        self.git("rm", path)
+        self.git("commit", "-qm", "regular deletion")
+        result = self.release_cli(
+            "check-changelog", "--base", dev, "--head", "HEAD", "--release-source", dev,
+        )
+        self.assertIn("Only a release can remove fragments", result.stderr)
+        self.git("checkout", "--detach", dev)
+        self.commit(NEW_METADATA, '[project]\nversion="0.3.0"\n')
+        args = ("check-changelog", "--base", main, "--head", "HEAD", "--release-source", dev)
+        self.assertIn("still has changelog fragments", self.release_cli(*args).stderr)
+        collected = self.release_cli("changelog")
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        generated = (self.root / "CHANGELOG.md").read_text()
+        self.commit("CHANGELOG.md", generated.replace("Fix the issue.", "Handwritten."))
+        self.assertIn("must collect every source fragment", self.release_cli(*args).stderr)
+        self.commit("CHANGELOG.md", generated)
+        result = self.release_cli(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_reads_both_layouts_from_a_subdirectory(self):
         self.commit(OLD_METADATA, '[project]\nversion="0.2.0"\n')

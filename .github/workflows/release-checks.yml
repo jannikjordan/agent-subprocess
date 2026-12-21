@@ -268,10 +268,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      - name: Check changelog fragments
+        if: needs.candidate.result == 'success' && !inputs.sync_head
+        env:
+          BASE: ${{ needs.candidate.outputs.base }}
+          BASE_SHA: ${{ needs.candidate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
+        run: |
+          source="$BASE_SHA"
+          if [[ "$BASE" == main ]]; then
+            source=refs/remotes/origin/dev
+          fi
+          python scripts/release.py check-changelog --base "$BASE_SHA" --head "$HEAD_SHA" --release-source "$source"
       - name: Verify the live PR and required jobs
         env:
           GH_TOKEN: ${{ github.token }}

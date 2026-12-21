@@ -119,7 +119,11 @@ prompts out of issues. [Open an issue](https://github.com/jannikjordan/agent-sub
 - Cut a short-lived release branch from tested `dev`. After bumping the
   version, run `python scripts/release.py changelog` from the repository
   root. Commit the new [changelog](../CHANGELOG.md) section and the consumed
-  fragment deletions with the version bump. If collection is interrupted,
+  fragment deletions with the version bump. Release checks compare the result
+  with the fragments at the release branch's shared ancestor with `dev`.
+  PRs without a version bump may add or edit fragments. Fragment deletions
+  from a release reach `dev` through the verified sync workflow.
+  If collection is interrupted,
   restore the changelog and fragments from the pre-collection revision
   before retrying. Before opening the release PR into `main`, check
   `README.md`, the status sections of
@@ -175,6 +179,8 @@ prompts out of issues. [Open an issue](https://github.com/jannikjordan/agent-sub
   bump. A tag without a completed release still needs publication.
 - Run **Publish release** manually on any branch to rehearse a release. It
   checks the assets and prints the notes and asset list with a read-only token.
+  Rehearsals use pending fragments when present, including before collection
+  on a release branch.
 
 ## Branch checks
 
