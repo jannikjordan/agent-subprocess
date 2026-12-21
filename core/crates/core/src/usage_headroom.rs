@@ -35,7 +35,7 @@ fn percent<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<f64>, D:
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Thresholds {
     #[serde(default, deserialize_with = "percent")]
@@ -44,7 +44,7 @@ struct Thresholds {
     weekly: Option<f64>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Guard {
     thresholds: Thresholds,
     allow: bool,
@@ -167,6 +167,19 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(test)]
+    pub(crate) fn test_proven(readings: Vec<Window>, lifetime: Duration) -> Self {
+        let sent = Clock::now();
+        Self {
+            sent,
+            skew: MAX_SKEW,
+            readings: readings
+                .into_iter()
+                .map(|reading| (reading, sent.instant + lifetime))
+                .collect(),
+        }
+    }
+
     pub(crate) fn new(
         sent: Clock,
         received: Clock,

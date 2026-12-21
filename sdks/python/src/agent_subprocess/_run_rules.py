@@ -640,6 +640,12 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         verified = bool(len(minimums) == expected and match
                         and all(number == "0" or not number.startswith("0") for number in match.groups())
                         and tuple(map(int, match.groups())) >= max(minimums))
+        if name == "usage_headroom" and not verified:
+            return replace(
+                pending, code="usage_unavailable",
+                message="Verified quota readings and independent inference routing are pending.",
+                deferred_checks=("account", "clock", "quota_probe", "thresholds"),
+            )
         if (name == "image_input" or combined) and not verified:
             return pending
         deferred = (

@@ -6,6 +6,10 @@ use crate::failure::Failure;
 use crate::image_input::{Image, unsupported, validator::Media};
 use crate::process::{Reply, Stop, check_deadline};
 use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::time::Instant;
 
 const MAX_RECEIPT_BYTES: usize = 65_536;
@@ -13,6 +17,17 @@ const MAX_RECEIPT_BYTES: usize = 65_536;
 const HELD_ID: &str = "00000000-0000-4000-8000-000000000001";
 #[cfg(test)]
 const TRIGGER_ID: &str = "00000000-0000-4000-8000-000000000002";
+
+/// Native proof must come from the qualified CLI, after conversion.
+pub(crate) trait ImageProof: Sync {
+    fn ready(&self, frame: &Value, model: &str) -> bool;
+    fn accepted(&self, frame: &Value, held_id: &str, model: &str, blocks: &Value) -> bool;
+}
+
+/// No native proof adapter has passed the live qualification.
+pub(crate) fn native_proof() -> Option<&'static dyn ImageProof> {
+    None
+}
 
 enum Stage {
     Initialize,
@@ -23,12 +38,15 @@ enum Stage {
 
 pub(crate) struct HeldTurn<'a> {
     expected_model: &'static str,
+    proof: &'static dyn ImageProof,
+    accepted_blocks: Value,
     held_id: String,
     trigger_id: String,
     prompt: &'a str,
     images: &'a [Image],
     media: &'a [Media],
     stage: Stage,
+    delivered: Arc<AtomicBool>,
 }
 
 fn line(value: Value) -> Vec<u8> {
@@ -47,20 +65,35 @@ fn user(id: &str, query: bool, content: Value) -> Value {
 impl<'a> HeldTurn<'a> {
     pub(crate) fn new(
         expected_model: &'static str,
+        proof: &'static dyn ImageProof,
         prompt: &'a str,
         images: &'a [Image],
         media: &'a [Media],
-    ) -> Self {
+    ) -> Result<Self, Failure> {
+        let accepted_blocks: Option<Vec<_>> = images
+            .iter()
+            .zip(media)
+            .enumerate()
+            .map(|(index, (image, media))| {
+                Some(json!({
+                    "index": index, "type": "image", "media_type": media.mime(),
+                    "sha256": image.digest()?, "accepted": true,
+                }))
+            })
+            .collect();
         let mut ids = super::codec::PromptIds::default();
-        Self {
+        Ok(Self {
             expected_model,
+            proof,
+            accepted_blocks: json!(accepted_blocks.ok_or_else(unsupported)?),
             held_id: ids.next(),
             trigger_id: ids.next(),
             prompt,
             images,
             media,
             stage: Stage::Initialize,
-        }
+            delivered: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     pub(crate) fn start() -> Vec<u8> {
@@ -76,7 +109,7 @@ impl<'a> HeldTurn<'a> {
         record: &[u8],
         stop: &Stop,
         deadline: Instant,
-        mut admit: impl FnMut() -> Result<(), Failure>,
+        mut admit: impl FnMut() -> Result<(), Failure> + Send + 'static,
         mut provider_record: impl FnMut(&[u8]) -> Result<Reply, Failure>,
     ) -> Result<Reply, Failure> {
         if stop.is_set() {
@@ -84,7 +117,7 @@ impl<'a> HeldTurn<'a> {
         }
         check_deadline(deadline)?;
         if self.released() {
-            if matches!(self.stage, Stage::Finished) {
+            if matches!(self.stage, Stage::Finished) || !self.delivered.load(Ordering::Acquire) {
                 return Err(unsupported());
             }
             // The result is terminal for this isolated, one-turn process.
@@ -102,17 +135,7 @@ impl<'a> HeldTurn<'a> {
         let value = strict_record(record, MAX_RECEIPT_BYTES).map_err(|_| unsupported())?;
         match self.stage {
             Stage::Initialize => {
-                let response = &value["response"];
-                let proof = &response["response"]["image_input"];
-                if value["type"] != "control_response"
-                    || response["request_id"] != "image-initialize"
-                    || response["subtype"] != "success"
-                    || proof["hold_before_inference"] != true
-                    || proof["effective_model"] != self.expected_model
-                    || proof["effective_tools"] != json!([])
-                    || proof["mcp_servers"] != json!([])
-                    || proof["persistent"] != false
-                {
+                if !self.proof.ready(&value, self.expected_model) {
                     return Err(unsupported());
                 }
                 let blocks: Vec<_> = self.images.iter().zip(self.media).map(|(image, media)| json!({
@@ -122,30 +145,56 @@ impl<'a> HeldTurn<'a> {
                 Ok(Reply::Send(line(user(&self.held_id, false, json!(blocks)))))
             }
             Stage::AwaitAcceptance => {
-                let expected: Vec<_> = self.media.iter().enumerate().map(|(index, media)| json!({
-                    "index":index, "type":"image", "media_type":media.mime(), "accepted":true,
-                })).collect();
-                if value["type"] != "image_acceptance"
-                    || value["held_id"] != self.held_id
-                    || value["inference_started"] != false
-                    || value["effective_model"] != self.expected_model
-                    || value["blocks"] != json!(expected)
-                {
+                if !self.proof.accepted(
+                    &value,
+                    &self.held_id,
+                    self.expected_model,
+                    &self.accepted_blocks,
+                ) {
                     return Err(unsupported());
                 }
                 admit()?;
                 check_deadline(deadline)?;
                 self.stage = Stage::Released;
-                Ok(Reply::Send(line(user(
-                    &self.trigger_id,
-                    true,
-                    json!([
-                        {"type":"text","text":self.prompt}
-                    ]),
-                ))))
+                Ok(Reply::SendGuarded(
+                    line(user(
+                        &self.trigger_id,
+                        true,
+                        json!([{"type":"text","text":self.prompt}]),
+                    )),
+                    Box::new(admit),
+                    Arc::clone(&self.delivered),
+                ))
             }
             Stage::Released | Stage::Finished => unreachable!("checked above"),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestProof;
+
+#[cfg(test)]
+impl ImageProof for TestProof {
+    fn ready(&self, value: &Value, model: &str) -> bool {
+        let response = &value["response"];
+        let proof = &response["response"]["image_input"];
+        value["type"] == "control_response"
+            && response["request_id"] == "image-initialize"
+            && response["subtype"] == "success"
+            && proof["hold_before_inference"] == true
+            && proof["effective_model"] == model
+            && proof["effective_tools"] == json!([])
+            && proof["mcp_servers"] == json!([])
+            && proof["persistent"] == false
+    }
+
+    fn accepted(&self, value: &Value, held_id: &str, model: &str, blocks: &Value) -> bool {
+        value["type"] == "image_acceptance"
+            && value["held_id"] == held_id
+            && value["inference_started"] == false
+            && value["effective_model"] == model
+            && value["blocks"] == *blocks
     }
 }
 
@@ -165,22 +214,30 @@ mod tests {
                 "effective_tools":[],"mcp_servers":[],"persistent":false}}}})
     }
 
+    fn digest(data: &str) -> String {
+        Image {
+            data: data.to_owned(),
+        }
+        .digest()
+        .unwrap()
+    }
+
     fn accepts() -> Value {
         json!({"type":"image_acceptance","held_id":HELD_ID,"inference_started":false,"effective_model":MODEL,"blocks":[
-            {"index":0,"type":"image","media_type":"image/png","accepted":true},
-            {"index":1,"type":"image","media_type":"image/jpeg","accepted":true},
-            {"index":2,"type":"image","media_type":"image/png","accepted":true},
+            {"index":0,"type":"image","media_type":"image/png","sha256":digest(DATA[0]),"accepted":true},
+            {"index":1,"type":"image","media_type":"image/jpeg","sha256":digest(DATA[1]),"accepted":true},
+            {"index":2,"type":"image","media_type":"image/png","sha256":digest(DATA[2]),"accepted":true},
         ]})
     }
 
-    const DATA: [&str; 3] = ["AAAA", "AAAB", "AAAA"];
+    const DATA: [&str; 3] = ["AAAA", "AAAB", "AAAC"];
     const MEDIA: [Media; 3] = [Media::Png, Media::Jpeg, Media::Png];
 
     fn blocks() -> Vec<Value> {
         vec![
             json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}),
             json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"AAAB"}}),
-            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}),
+            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAC"}}),
         ]
     }
 
@@ -202,17 +259,18 @@ mod tests {
         let mut held = HeldTurn {
             held_id: HELD_ID.to_owned(),
             trigger_id: TRIGGER_ID.to_owned(),
-            ..HeldTurn::new(MODEL, PROMPT, &images, &MEDIA)
+            ..HeldTurn::new(MODEL, &TestProof, PROMPT, &images, &MEDIA).unwrap()
         };
         let (_handle, stop) = stop_channel();
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut answer_count = 0;
         let mut on_record = |record: &[u8]| {
+            let admission = admission.clone();
             held.record(
                 record,
                 &stop,
                 deadline,
-                || admission.clone().map_or(Ok(()), Err),
+                move || admission.clone().map_or(Ok(()), Err),
                 |_| {
                     answer_count += 1;
                     Ok(Reply::Nothing)
@@ -283,11 +341,14 @@ mod tests {
         .await;
         let mut substitution = accepts();
         substitution["blocks"][1]["type"] = json!("text");
+        let mut wrong_digest = accepts();
+        wrong_digest["blocks"][0]["sha256"] = json!(digest(DATA[2]));
         let mut wrong_order = accepts();
         wrong_order["blocks"].as_array_mut().unwrap().swap(0, 1);
         for bad in [
             substitution,
             wrong_order,
+            wrong_digest,
             json!({"type":"result","result":"Text produced without images."}),
         ] {
             witness(

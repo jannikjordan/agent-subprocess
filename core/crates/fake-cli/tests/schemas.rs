@@ -2092,3 +2092,19 @@ fn invalid_utf8_cases_fail_only_strict_decoding() {
         );
     }
 }
+
+#[test]
+fn image_schema_accepts_only_the_decoded_cap_at_the_final_encoded_length() {
+    let registry = registry();
+    let validator = validator(&registry, "message.schema.json");
+    let prefix = "A".repeat(1_398_100);
+    let mut frame = json!({
+        "type":"run", "run_id":"image", "provider":"claude", "cwd":"/workspace",
+        "prompt":"Synthetic.", "permissions":"prompt_only", "deadline_seconds":2,
+        "images":[{"data":""}],
+    });
+    for (ending, valid) in [("AA==", true), ("AAA=", false), ("AAAA", false), ("AQ==\n", false)] {
+        frame["images"][0]["data"] = json!(format!("{prefix}{ending}"));
+        assert_eq!(validator.is_valid(&frame), valid, "final quartet {ending:?}");
+    }
+}

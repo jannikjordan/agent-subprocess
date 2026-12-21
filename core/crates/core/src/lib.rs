@@ -187,10 +187,9 @@ async fn dispatch(
     match first {
         Inbound::Run(request) => {
             let deadline = operation::deadline_after(request.deadline_seconds, start);
-            let outcome = operation::run(request, writer, &stop, deadline).await;
-            // The run still owns resources the provider may be reading.
-            let cleanup = process::settle_orphans(deadline).await;
-            outcome.finish(writer, &stop, cleanup.err(), deadline).await;
+            let mut outcome = operation::run(request, writer, &stop, deadline).await;
+            let cleanup = outcome.settle(writer, &stop, deadline).await;
+            outcome.finish(writer, &stop, cleanup, deadline).await;
         }
         Inbound::Auth(id, request) => host_auth::run(id, request, writer, &stop, start).await,
         Inbound::WorkspaceTrust(id, request) => {

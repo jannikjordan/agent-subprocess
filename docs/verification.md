@@ -1133,14 +1133,13 @@ Record sanitized account binding across the probe and inference CLI,
 effective backend and credential store, a runtime fresh-fetch signal,
 clock skew, the settled exit, and the window resets. Codex requires a
 matching quota `accountId` and an independent pre-prompt binding to exec.
-Confirm the exact readiness notification wire value for the installed CLI.
-The round-three fixture uses `workspace_routing_ready`. The current
-tagged generated schema lists a different spelling. Record observed
-values before enabling readiness on a live route.
-[Account routing](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L664)
+The guard recognizes `workspaceRoutingReady`, the value in the tagged
+Serde declaration and generated schema. Confirm it for the installed CLI
+during qualification.
+[Account routing](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L672)
 [Quota response](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L392)
 [Quota reader](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/account_processor.rs#L1215)
-[Notification declaration](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L693)
+[Notification declaration](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L703)
 [Generated notification schema](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/schema/json/v2/AccountUpdatedNotification.json)
 
 ## Image input qualification
@@ -1154,14 +1153,26 @@ values before enabling readiness on a live route.
 Use synthetic files to witness one PNG, one JPEG, repeated attachments,
 and a portrait 1080x1920 still. Confirm the effective canonical Haiku ID
 before sending content. Capture a sanitized request-level receipt
-showing the held submission, positive post-conversion acceptance and
-one trigger that delivers exactly the accepted images in order with the
+showing the held submission, positive post-conversion acceptance with
+each source SHA-256 digest in attachment order, and one trigger that
+delivers exactly the accepted images with the
 original prompt text. A matched answer must describe a detail available
 only in the still. Also prove zero inference for a held or refused turn,
 and verify process settlement, retention, private residue, disabled
 tools and hooks, and restricted subscription routing. The combined
 witness repeats both qualifications and covers expiry during the hold.
-The fake-CLI messages specify the evidence the driver expects. Live
-qualification must establish the actual native message mapping and
-release behavior before a receipt enables the route.
+The synthetic receipt parser is compiled only into unit tests.
+Production requires a live-qualified native acceptance adapter and a
+matching route receipt. The combined witness must also verify that expiry
+prevents delivery while the inference trigger is blocked on stdin.
+
+The contained JPEG validator uses `zune-jpeg` 0.5.17 with strict mode and
+platform SIMD disabled. It adds `zune-core` 0.5.5. The previous
+`jpeg-decoder` 0.3.2 is in maintenance mode. The crate registry records
+new stable zune JPEG and core releases in December 2026. RustSec showed
+no applicable advisory for the selected versions.
+[zune-jpeg registry](https://index.crates.io/zu/ne/zune-jpeg)
+[zune-core registry](https://index.crates.io/zu/ne/zune-core)
+[jpeg-decoder maintenance notice](https://github.com/image-rs/jpeg-decoder)
+[RustSec](https://github.com/RustSec/advisory-db)
 [Claude message contract](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage)

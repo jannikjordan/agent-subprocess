@@ -155,7 +155,7 @@ class OperationDiscoveryTest(unittest.TestCase):
         facts["run"] = tuple(run.items())
         object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
         options = statuses(candidate)
-        self.assertTrue(options["usage_headroom"].available)
+        self.assertFalse(options["usage_headroom"].available)
         self.assertFalse(options["usage_headroom"].live_verified)
         self.assertIn("account", options["usage_headroom"].deferred_checks)
         self.assertEqual(options["image_input"].code, "unsupported_input")

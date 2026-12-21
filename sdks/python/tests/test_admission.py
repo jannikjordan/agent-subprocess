@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pickle
 import struct
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -21,13 +22,13 @@ from _binaries import real_core
 from _scenarios import install_fake, launches
 
 
-def png(width=1, height=1, *, depth=8, extra=(), zlib_suffix=b""):
-    """Build a bounded synthetic grayscale PNG."""
+def png(width=1, height=1, *, depth=8, color=0, extra=(), zlib_suffix=b"", pixels=None):
+    """Build a synthetic PNG with a grayscale or indexed raster."""
     def chunk(name, data):
         return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
 
-    header = struct.pack(">IIBBBBB", width, height, depth, 0, 0, 0, 0)
-    raster = zlib.compress(bytes(1 + width * (depth // 8)) * height)
+    header = struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, 0)
+    raster = zlib.compress(pixels if pixels is not None else bytes(1 + (width * depth + 7) // 8) * height)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
             + b"".join(chunk(*entry) for entry in extra) + chunk(b"IDAT", raster + zlib_suffix) + chunk(b"IEND", b""))
 
@@ -84,13 +85,13 @@ class ImageConstructors(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
             path = Path(temp, "source")
             path.write_bytes(b"synthetic path")
-            if os.name == "posix":
+            if sys.platform == "linux":
                 from agent_subprocess._image_input import _local
 
                 with path.open("rb") as source:
                     qualified = _local(source.fileno())
             else:
-                qualified = True
+                qualified = sys.platform == "win32"
             if qualified:
                 self.assertEqual(ImageInput.from_path(path).data, b"synthetic path")
             else:
@@ -113,7 +114,7 @@ class ImageConstructors(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         ImageInput.from_path(unsafe)
 
-    @unittest.skipUnless(os.name == "posix", "POSIX descriptor traversal")
+    @unittest.skipUnless(sys.platform == "linux", "Linux metadata-only traversal")
     def test_strict_path_rejects_replaced_or_growing_leaf(self):
         from agent_subprocess import _image_input
 
@@ -210,6 +211,36 @@ class ProtocolAdmission(unittest.TestCase):
 
 
 class PublicAdmission(unittest.IsolatedAsyncioTestCase):
+    async def test_entry_bounds_a_forged_prompt_before_encoding(self):
+        image = ImageInput.from_bytes(b"synthetic")
+        reads = []
+
+        class FakeSequence:
+            def __len__(self):
+                return 0
+
+            def __iter__(self):
+                for _ in range(5):
+                    reads.append(None)
+                    yield image
+                raise AssertionError("A sixth image was read.")
+
+        class DerivedPrompt(Prompt):
+            pass
+
+        prompt = DerivedPrompt.text("Synthetic.")
+        object.__setattr__(prompt, "images", FakeSequence())
+        request = RunRequest("claude", Path.cwd(), prompt, model="haiku")
+        with self.assertRaises(RunSettingError) as direct:
+            Session(request, None)
+        with self.assertRaises(RunSettingError) as run:
+            await Client().run(request)
+        with self.assertRaises(RunSettingError) as start:
+            async with Client().start(request):
+                self.fail("An invalid image sequence opened a session.")
+        self.assertEqual([error.exception.code for error in (direct, run, start)], ["invalid_request"] * 3)
+        self.assertEqual(len(reads), 15)
+
     async def test_thresholds_snapshot_and_argument_precedence(self):
         thresholds = {"session": 80}
         request = RunRequest("claude", Path.cwd(), Prompt.text("x"), max_used_percent=thresholds)
@@ -228,7 +259,7 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
                 self.fail("An excluded request opened a handle.")
         self.assertEqual(raised.exception.code, "limit_unsupported")
 
-    async def test_pending_claude_guard_blocks_by_default_and_allows_only_verified_auth(self):
+    async def test_pending_claude_guard_blocks_both_policies_without_inference_proof(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
             path = Path(temp)
             store = path / ".claude"
@@ -258,10 +289,10 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(refused.error.code, "usage_unavailable")
                 self.assertEqual(refused.usage_readings, ())
                 self.assertNotIn("run", [entry["kind"] for entry in launches(path, "claude")])
-                admitted = await client.run(replace(request, on_unavailable="allow"))
-                self.assertEqual(admitted.text, "OK", admitted.error)
-                self.assertEqual(admitted.usage_readings, ())
-                self.assertEqual([entry["kind"] for entry in launches(path, "claude")].count("run"), 1)
+                unbound = await client.run(replace(request, on_unavailable="allow"))
+                self.assertEqual(unbound.error.code, "auth_check_failed")
+                self.assertEqual(unbound.usage_readings, ())
+                self.assertNotIn("run", [entry["kind"] for entry in launches(path, "claude")])
                 scenario["usage"]["exit_code"] = 1
                 client = Client(executables={"claude": install_fake(path, "claude", scenario)})
                 failed = await client.run(replace(request, on_unavailable="allow"))
@@ -270,7 +301,7 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
                 client = Client(executables={"claude": install_fake(path, "claude", scenario)})
                 signed_out = await client.run(replace(request, on_unavailable="allow"))
                 self.assertEqual(signed_out.error.code, "auth_required")
-                self.assertEqual([entry["kind"] for entry in launches(path, "claude")].count("run"), 1)
+                self.assertNotIn("run", [entry["kind"] for entry in launches(path, "claude")])
 
     async def test_codex_probe_needs_independent_exec_binding(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
@@ -398,8 +429,12 @@ class CoreAdmission(unittest.TestCase):
         outcome = validate(portrait, tiny_jpeg, high_depth, portrait)
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         self.assertEqual(json.loads(outcome.stdout), ["image/png", "image/jpeg", "image/png", "image/png"])
+        palette = ((b"PLTE", b"\x00\x00\x00"),)
+        self.assertEqual(validate(png(color=3, depth=1, extra=palette)).returncode, 0)
         for bad in (portrait[:-1], portrait + portrait, tiny_jpeg[:-1], tiny_jpeg * 2, png(4097, 1),
-                    png(4096, 1025), png(zlib_suffix=zlib.compress(b"another raster")), png(extra=((b"acTL", b"\0" * 8),)),
+                    png(4096, 1025), png(zlib_suffix=zlib.compress(b"another raster")), png(extra=((b"acTL", b"\0" * 8),)), png(extra=((b"tRNS", b"\0"),)),
+                    png(extra=palette), png(color=3, depth=1, extra=((b"PLTE", b"\0" * 4),)),
+                    png(color=3, depth=1, extra=palette, pixels=b"\0\x80"),
                     png(extra=((b"zTXt", b"secret"),)), png(extra=((b"tEXt", b"name\0v"),))[:-1] + b"\0"):
             with self.subTest(size=len(bad)):
                 self.assertEqual(validate(bad).returncode, 3)

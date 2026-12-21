@@ -91,13 +91,15 @@
     },
     "on_unavailable": {"enum": ["refuse", "allow"], "default": "refuse"},
     "images": {
-      "description": "Ordered image_input opt-in. Canonical padded base64, at most 1 MiB decoded per image and 1.5 MiB encoded in total.",
+      "description": "Ordered image_input opt-in. Canonical padded base64, at most 1 MiB decoded per image. The runtime checks the 1.5 MiB aggregate encoded limit.",
       "type": "array", "minItems": 1, "maxItems": 4,
       "items": {
         "type": "object", "required": ["data"], "additionalProperties": false,
         "properties": {
           "data": {"type": "string", "minLength": 4, "maxLength": 1398104,
-            "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=|[A-Za-z0-9+/][AQgw]==)?$"}
+            "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=|[A-Za-z0-9+/][AQgw]==)?$",
+            "not": {"pattern": "\\s"},
+            "if": {"minLength": 1398104}, "then": {"pattern": "==$"}}
         }
       }
     },

@@ -1131,14 +1131,15 @@ metadata. An observed empty inventory is represented by empty lists.
 
 ## Subscription usage guard
 
-[11] The table tracks verified subscription readings for fresh ephemeral
-restricted `prompt_only` runs. Every reading row is pending. On an
-eligible pending route the default policy refuses unavailable readings.
-Explicit `on_unavailable="allow"` still requires independently verified
-subscription authentication and safe inference routing. Configured,
-app-tools, persistent, resume and workspace-read routes are excluded
-from this initial qualification. Token accounting has a separate
-[run usage contract](#run-usage).
+[11] Neither provider currently returns verified quota readings. On both
+Codex and Claude, a settled probe with unverified readings returns
+`usage_unavailable` under the default policy. Explicit
+`on_unavailable="allow"` returns `auth_check_failed` when the core cannot
+independently bind the inference account, credential backend and endpoint.
+Codex still needs an exec account binding. Claude still needs effective
+inference routing proof beyond status and directory checks. Configured,
+app-tools, persistent, resume and workspace-read routes are excluded.
+[Run usage](#run-usage) covers token accounting.
 [Live witnesses](verification.md#subscription-usage-guard)
 
 ## Image input

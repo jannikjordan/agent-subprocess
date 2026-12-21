@@ -26,6 +26,13 @@ pub(crate) struct Image {
     pub(crate) data: String,
 }
 
+impl Image {
+    /// Digest the source bytes before handing them to the provider.
+    pub(crate) fn digest(&self) -> Option<String> {
+        validator::base64(&self.data).map(crate::claims::sha256::hex)
+    }
+}
+
 impl std::fmt::Debug for Image {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.debug_struct("Image").finish_non_exhaustive()
@@ -85,6 +92,64 @@ pub(crate) fn parse(raw: Option<&Value>) -> Result<Vec<Image>, ()> {
         }
     }
     Ok(images)
+}
+
+pub(crate) struct CleanupReport<'a> {
+    pub(crate) writer: &'a crate::protocol::Writer,
+    pub(crate) run_id: &'a str,
+    pub(crate) provider: crate::providers::Provider,
+    pub(crate) stop: &'a crate::process::Stop,
+    reported: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> CleanupReport<'a> {
+    pub(crate) fn new(
+        writer: &'a crate::protocol::Writer,
+        run_id: &'a str,
+        provider: crate::providers::Provider,
+        stop: &'a crate::process::Stop,
+    ) -> Self {
+        Self {
+            writer,
+            run_id,
+            provider,
+            stop,
+            reported: false.into(),
+        }
+    }
+
+    pub(crate) fn reported(&self) -> bool {
+        self.reported.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn process_unsettled(&self, primary: Option<&Failure>) {
+        if self
+            .reported
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let failure = if self.stop.reason() == Some(crate::process::StopReason::Invalid) {
+            Failure::invalid_frame()
+        } else {
+            primary.cloned().unwrap_or_else(cleanup_failed)
+        };
+        let mut result = crate::protocol::failed_result(self.run_id, self.provider, &failure);
+        result.status = match failure.code {
+            "cancelled" => "cancelled",
+            "timeout" => "timed_out",
+            _ => "failed",
+        };
+        result.image_cleanup_error = Some("process_unsettled");
+        self.writer.finish_run(result);
+    }
+}
+
+pub(crate) fn cleanup_failed() -> Failure {
+    Failure::new(
+        "image_cleanup_failed",
+        "Image processing could not be fully cleaned up.",
+    )
 }
 
 pub(crate) fn unsupported() -> Failure {

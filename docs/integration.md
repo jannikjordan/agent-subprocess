@@ -725,11 +725,11 @@ for reading in result.usage_readings:
 ```
 
 All reading rows await live evidence. The default policy refuses a run
-when a requested reading is unavailable. Use `on_unavailable="allow"`
-only when the application can continue without an actual quota reading.
-Independent account and routing checks still apply. Use run inventory
-and `feature_status(operation="run")` to distinguish policy eligibility
-from `live_verified` reading support.
+when a requested reading is unavailable. On current Codex and Claude
+routes, `on_unavailable="allow"` still refuses with `auth_check_failed`
+until independent inference routing is verified. Run inventory reports
+the pending status through `feature_status(operation="run")` and
+`live_verified=False`.
 [Subscription usage guard](session-contract.md#subscription-usage-guard)
 
 ## Attach an image

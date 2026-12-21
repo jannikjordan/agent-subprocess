@@ -644,16 +644,23 @@ async fn claude_account_with(
         cwd,
         input: Vec::new(),
         interactive: false,
-        records: crate::process::RecordMode::Json,
+        records: if usage_guard { crate::process::RecordMode::BoundedJson(MAX_STATUS_BYTES) } else { crate::process::RecordMode::Json },
         label: hook_label!("account"),
     };
     let exit_code = if usage_guard {
-        let (exit, unconfirmed) = crate::process::run_child_with_settlement(invocation, &mut collect, stop, deadline, None).await;
-        let exit = exit?.complete()?;
-        if unconfirmed || crate::process::settle_orphans(deadline).await.is_err() {
+        let (exit, unconfirmed) = crate::process::run_child_with_settlement(invocation, &mut collect, stop, deadline, None, None).await;
+        let exit = exit.and_then(|exit| exit.complete());
+        let settled = crate::process::settle_orphans(deadline.min(Instant::now() + std::time::Duration::from_secs(1))).await;
+        if stop.is_set() {
+            return Err(Failure::cancelled().into());
+        }
+        crate::process::check_deadline(deadline)?;
+        if unconfirmed || settled.is_err() {
             return Err(guard::probe_failed().into());
         }
-        exit.code
+        exit.map_err(|error| {
+            if matches!(error.code(), Some("timeout" | "cancelled")) { error } else { guard::probe_failed().into() }
+        })?.code
     } else {
         run_child(invocation, &mut collect, stop, deadline, None).await?.complete()?.code
     };

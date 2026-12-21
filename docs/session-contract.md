@@ -17,7 +17,7 @@ Import the public types from `agent_subprocess`. See the
 | `output_schema` | Optional mapping for a validated final object. See [structured output](#structured-output). |
 | `answer_deltas` | Boolean, default `False`. Set `True` to require verified native live text. See [answer deltas](#answer-deltas). |
 | `reports` | Optional `ReportSpec` of `ReportType` milestones. See [task reports](#task-reports). |
-| `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Terminal completion follows cleanup. |
+| `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Image runs can report unconfirmed cleanup while the core continues settlement. |
 
 Pass an instruction like `Read task.md and follow its instructions.` as text
 when the provider should open the file itself. The application approves the
@@ -1036,11 +1036,12 @@ snapshots measure quota utilization. Token and tool counts remain in
 
 The default `on_unavailable="refuse"` returns `usage_unavailable` if a
 requested window is unavailable and no verified reading exceeds its
-threshold. Explicit `"allow"` can admit a run with missing readings after
-independent subscription and routing checks. A failed or unsettled
-probe returns `usage_probe_failed`. Login failure, invalid routing,
-timeout, and cancellation still stop the run. A guard on an excluded
-route raises `RunSettingError` with `limit_unsupported` at entry. An
+threshold. Explicit `"allow"` still requires independent proof of the
+inference account, credential backend and endpoint. Both providers
+currently return `auth_check_failed` when that proof is unavailable.
+A failed or unsettled probe returns `usage_probe_failed`. Login failure,
+invalid routing, timeout, and cancellation still stop the run. A guard on
+an excluded route raises `RunSettingError` with `limit_unsupported` at entry. An
 older core without the hello bit returns the same code as a terminal
 result before receiving request data.
 
@@ -1056,14 +1057,16 @@ Attach an ordered sequence of `ImageInput` objects to a nonempty
 the bytes at construction. `ImageInput.from_path` reads a regular file
 once with the application's access, refuses links, special files and
 unqualified filesystems, and retains only bytes. The SDK keeps source
-paths and image data out of representations. Use `from_bytes` with
-application-owned input when safe path opens are unavailable.
+paths and image data out of representations. Linux requires metadata-only
+file handles and a trusted procfs reopen. Use `from_bytes` on macOS and
+where safe path opens are unavailable.
 
 Each run accepts up to four attachments, at most 1 MiB decoded per image
 and 1.5 MiB total base64. The validator accepts single PNG and supported
 JPEG rasters within 4,096 pixels on either axis and 4,194,304 pixels
-overall. A malformed envelope fails with `invalid_request`. Closed
-routes and cores without `image_input` return `unsupported_input`
+overall. The PNG validator accepts only critical raster chunks. A malformed
+envelope fails with `invalid_request`. Closed routes and cores without
+`image_input` return `unsupported_input`
 before provider launch. A qualified route rejects malformed media as
 `invalid_request` and validator failures as `image_validation_failed`.
 
@@ -1076,5 +1079,7 @@ Image input has separate qualification from native image generation.
 An unsettled image process or verified private residue produces
 `image_cleanup_error`. If cleanup is the only failure,
 `RunResult.error.code` is also `image_cleanup_failed`. Existing primary
-errors such as timeout or cancellation are preserved. A forced core
-exit can prevent the cleanup field from reaching the SDK.
+errors such as timeout or cancellation are preserved. The core reports
+unconfirmed cleanup after its bounded grace period and keeps ownership
+of the process tree and its resources while it continues settlement.
+A forced core exit can prevent the cleanup field from reaching the SDK.

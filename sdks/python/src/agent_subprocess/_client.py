@@ -23,7 +23,7 @@ from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOpera
 from ._models import (
     AppToolEvent,
     ToolInventory,
-    EventKind, Provider, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, RunUsage,
+    EventKind, Prompt, Provider, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, RunSettingError, RunUsage,
     SessionRequest, TaskReport,
 )
 from ._session_api import AssistantSession, _ReceiptDispatcher, offer_session_event
@@ -116,6 +116,13 @@ class Session:
         _core: CoreLocation | None = None,
     ):
         request = snapshot_usage_guard(request)
+        prompt = request.prompt
+        if isinstance(prompt, Prompt):
+            try:
+                prompt = Prompt(prompt.content, images=prompt.images)
+            except (TypeError, ValueError, AttributeError):
+                raise RunSettingError("invalid_request", "The prompt or image attachments are invalid.") from None
+            request = replace(request, prompt=prompt)
         startup_error = None
         try:
             self._tags = _snapshot_tags(request.tags)

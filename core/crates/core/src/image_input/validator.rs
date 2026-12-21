@@ -50,15 +50,20 @@ fn invalid_media() -> Failure {
     )
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_VALIDATOR_ARGV: Vec<std::ffi::OsString>; }
+
 pub(crate) async fn validate(
     images: &[Image],
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
-    cleanup_error: &mut Option<&'static str>,
+    cleanup: &super::CleanupReport<'_>,
 ) -> Result<Vec<Media>> {
     let executable = std::env::current_exe().map_err(|_| failed())?;
-    let argv = [executable.into_os_string(), FLAG.into()];
+    let argv = vec![executable.into_os_string(), FLAG.into()];
+    #[cfg(test)]
+    let argv = TEST_VALIDATOR_ARGV.try_with(Clone::clone).unwrap_or(argv);
     let mut reply = None;
     let mut collect = |record: &[u8]| {
         if record.len() > 100 || reply.is_some() {
@@ -78,19 +83,29 @@ pub(crate) async fn validate(
             cwd,
             input: serde_json::to_vec(images).map_err(|_| failed())?,
             interactive: false,
-            records: RecordMode::StrictJson,
+            records: RecordMode::BoundedJson(1024),
             label: hook_label!("image-validator"),
         },
         &mut collect,
         stop,
         batch,
         None,
+        Some(&|primary, code| {
+            let failure = match (primary, code) {
+                (Some(error), _)
+                    if error.code == "cancelled"
+                        || (error.code == "timeout" && batch == deadline) =>
+                {
+                    Some(error.clone())
+                }
+                (_, Some(INVALID_MEDIA)) => Some(invalid_media()),
+                (None, Some(0) | None) => None,
+                _ => Some(failed()),
+            };
+            cleanup.process_unsettled(failure.as_ref());
+        }),
     )
     .await;
-    let unsettled = unconfirmed || settle_orphans(batch).await.is_err();
-    if unsettled {
-        *cleanup_error = Some("process_unsettled");
-    }
     let exit = exit.and_then(|exit| exit.complete()).map_err(|error| {
         if error.code() == Some("cancelled")
             || (error.code() == Some("timeout") && batch == deadline)
@@ -100,16 +115,18 @@ pub(crate) async fn validate(
             Error::from(failed())
         }
     })?;
-    match (exit.code, reply) {
-        (0, Some(_)) if unsettled => Err(Failure::new(
-            "image_cleanup_failed",
-            "Image processing could not be fully cleaned up.",
-        )
-        .into()),
+    let validated = match (exit.code, reply) {
         (0, Some(media)) => Ok(media),
-        (INVALID_MEDIA, None) => Err(invalid_media().into()),
-        _ => Err(failed().into()),
+        (INVALID_MEDIA, None) => Err(invalid_media()),
+        _ => Err(failed()),
+    };
+    while settle_orphans(batch.min(Instant::now())).await.is_err() {
+        cleanup.process_unsettled(validated.as_ref().err());
     }
+    if unconfirmed || cleanup.reported() {
+        return Err(validated.err().unwrap_or_else(super::cleanup_failed).into());
+    }
+    validated.map_err(Into::into)
 }
 
 /// Read the private validator request. Only the MIME types leave this process.
@@ -152,7 +169,7 @@ pub(super) fn helper(with_budget: fn(fn(&Image) -> Option<Media>, &Image) -> Opt
     }
 }
 
-fn base64(encoded: &str) -> Option<Vec<u8>> {
+pub(super) fn base64(encoded: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(super::decoded_size(encoded.as_bytes())?);
     for chunk in encoded.as_bytes().chunks_exact(4) {
         let a = digit(chunk[0])?;
@@ -198,7 +215,7 @@ fn png_result<T>(result: std::result::Result<T, png::DecodingError>) -> Option<T
 fn png(data: &[u8]) -> Option<()> {
     let mut compressed = Vec::with_capacity(data.len());
     let mut chunks = data.get(8..)?;
-    let ihdr = chunks.get(..16)?;
+    let ihdr = chunks.get(..21)?;
     if ihdr.get(..8)? != b"\0\0\0\x0dIHDR" {
         return None;
     }
@@ -206,29 +223,35 @@ fn png(data: &[u8]) -> Option<()> {
         u32::from_be_bytes(ihdr[8..12].try_into().ok()?),
         u32::from_be_bytes(ihdr[12..16].try_into().ok()?),
     )?;
+    let depth = ihdr[16];
+    let color = ihdr[17];
+    chunks = chunks.get(25..)?; // IHDR length, name, 13-byte payload, and CRC.
     let mut saw_idat = false;
-    let mut idat_closed = false;
+    let mut palette = false;
     loop {
         let length = usize::try_from(u32::from_be_bytes(chunks.get(..4)?.try_into().ok()?)).ok()?;
         let name = chunks.get(4..8)?;
         let payload = chunks.get(8..length.checked_add(8)?)?;
         chunks = chunks.get(length.checked_add(12)?..)?;
-        idat_closed |= saw_idat && name != b"IDAT";
         match name {
-            b"IDAT" if !idat_closed => {
+            b"IDAT" => {
                 saw_idat = true;
                 compressed.extend_from_slice(payload);
             }
-            b"IDAT" | b"acTL" | b"fcTL" | b"fdAT" | b"zTXt" | b"iCCP" => return None,
-            b"iTXt" => {
-                let keyword_end = payload.iter().position(|&byte| byte == 0)?;
-                if payload.get(keyword_end + 1) != Some(&0) {
+            b"PLTE" if !palette && !saw_idat => {
+                if !matches!(color, 2 | 3 | 6)
+                    || !(3..=768).contains(&length)
+                    || length % 3 != 0
+                    || (color == 3 && length / 3 > 1usize.checked_shl(u32::from(depth))?)
+                {
                     return None;
                 }
+                palette = true;
             }
             b"IEND" if chunks.is_empty() && length == 0 => break,
-            b"IEND" => return None,
-            _ => (),
+            // The decoder may tolerate bad ancillary chunks. Keep the
+            // qualified subset to raster data and critical PNG chunks.
+            _ => return None,
         }
     }
     let mut options = png::DecodeOptions::default();
@@ -241,7 +264,21 @@ fn png(data: &[u8]) -> Option<()> {
     let mut reader = png_result(decoder.read_info())?;
     check_png_stream(&compressed, png_raster_size(reader.info()))?;
     let mut output = vec![0; reader.output_buffer_size()?];
-    png_result(reader.next_frame(&mut output))?;
+    let frame = png_result(reader.next_frame(&mut output))?;
+    if frame.color_type == png::ColorType::Indexed {
+        let entries = reader.info().palette.as_ref()?.len() / 3;
+        let depth = usize::from(depth);
+        let mask = (1 << depth) - 1;
+        for row in output.chunks_exact(frame.line_size) {
+            for x in 0..frame.width as usize {
+                let bit = x * depth;
+                let index = usize::from(row[bit / 8] >> (8 - depth - bit % 8)) & mask;
+                if index >= entries {
+                    return None;
+                }
+            }
+        }
+    }
     png_result(reader.finish())
 }
 
@@ -352,11 +389,15 @@ fn jpeg(data: &[u8]) -> Option<()> {
             _ => return None,
         }
     }
-    let mut cursor = Cursor::new(data);
-    let mut decoder = jpeg_decoder::Decoder::new(&mut cursor);
-    decoder.set_max_decoding_buffer_size(4 * MAX_PIXELS as usize);
+    let options = zune_jpeg::zune_core::options::DecoderOptions::new_safe()
+        .set_strict_mode(true)
+        .set_max_width(MAX_AXIS as usize)
+        .set_max_height(MAX_AXIS as usize);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(data), options);
     decoder.decode().ok()?;
-    (cursor.position() as usize == data.len()).then_some(())
+    let read = decoder.into_inner().position() as usize;
+    // The marker scan already required the final two bytes to be EOI.
+    (read == data.len() || read + 2 == data.len()).then_some(())
 }
 
 #[cfg(test)]

@@ -7,9 +7,7 @@ use crate::process::{
     RecordMode, restricted_environment, run_child_with_settlement, settle_orphans,
 };
 use crate::usage_headroom::{Clock, Guard, Snapshot};
-use crate::user_cli::filesystem;
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 pub(crate) fn probe_failed() -> Failure {
     Failure::new(
@@ -34,29 +32,35 @@ async fn settle_probe(
     deadline: Instant,
 ) -> Result<()> {
     let initial = probe.initial();
-    let mut size = 0;
-    let mut reply = |record: &[u8]| {
-        size += record.len();
-        if size > MAX_STATUS_BYTES {
-            return Err(probe_failed());
-        }
-        probe.handle(record)
-    };
+    let mut reply = |record: &[u8]| probe.handle(record);
     let invocation = Invocation {
         argv,
         cwd,
         input: initial,
         interactive: true,
-        records: RecordMode::StrictJson,
+        records: RecordMode::BoundedJson(MAX_STATUS_BYTES),
         label: hook_label!("usage-guard"),
     };
     let (outcome, unconfirmed) =
-        run_child_with_settlement(invocation, &mut reply, stop, deadline, None).await;
+        run_child_with_settlement(invocation, &mut reply, stop, deadline, None, None).await;
     let outcome = outcome.and_then(|exit| exit.complete());
     let settled = settle_orphans(deadline.min(Instant::now() + Duration::from_secs(1))).await;
+    settled_probe_result(outcome, unconfirmed || settled.is_err(), stop, deadline)
+}
+
+pub(super) fn settled_probe_result(
+    outcome: Result<crate::process::Exit>,
+    unconfirmed: bool,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<()> {
+    if stop.is_set() {
+        return Err(Failure::cancelled().into());
+    }
+    crate::process::check_deadline(deadline)?;
     match outcome {
         Err(error) if matches!(error.code(), Some("timeout" | "cancelled")) => Err(error),
-        _ if unconfirmed || settled.is_err() => Err(probe_failed().into()),
+        _ if unconfirmed => Err(probe_failed().into()),
         Ok(exit) if exit.code == 0 => Ok(()),
         Err(error)
             if matches!(
@@ -253,7 +257,7 @@ impl ControlProbe for ClaudeProbe {
     }
 }
 
-const WORKSPACE_READY: &str = "workspace_routing_ready";
+const WORKSPACE_READY: &str = "workspaceRoutingReady";
 
 fn readiness(message: &Value, plan: &str) -> bool {
     message["method"] == "account/updated"
@@ -473,79 +477,8 @@ impl ControlProbe for CodexProbe {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct Executable {
-    path: PathBuf,
-    identity: filesystem::Identity,
-    size: u64,
-    modified: SystemTime,
-}
-
-impl Executable {
-    fn open(path: PathBuf) -> std::io::Result<Self> {
-        let file = filesystem::open(&path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || filesystem::alias(&metadata) {
-            return Err(std::io::Error::other("expected a regular executable"));
-        }
-        Ok(Self {
-            path,
-            identity: filesystem::identity(&file)?,
-            size: metadata.len(),
-            modified: metadata.modified()?,
-        })
-    }
-
-    async fn read(path: PathBuf, stop: &Stop, deadline: Instant) -> Result<Self> {
-        crate::process::before_stop(
-            crate::process::bounded_fs(
-                "usage-executable",
-                deadline,
-                "The provider executable could not be verified.",
-                move || Self::open(path).map_err(|_| unverified()),
-            ),
-            stop,
-            deadline,
-        )
-        .await?
-        .map_err(Into::into)
-    }
-}
-
-pub(crate) struct Admission {
-    snapshot: Snapshot,
-    executable: Executable,
-    store: Option<Store>,
-}
-
-impl Admission {
-    /// Recheck the bound executable and store immediately before launch.
-    pub(crate) async fn recheck(&self, stop: &Stop, deadline: Instant) -> Result<()> {
-        if Executable::read(self.executable.path.clone(), stop, deadline).await? != self.executable
-        {
-            return Err(unverified().into());
-        }
-        if let Some(store) = &self.store {
-            let store = store.clone();
-            crate::process::before_stop(
-                crate::process::bounded_fs(
-                    "usage-store",
-                    deadline,
-                    "The provider credential store could not be verified.",
-                    move || store.verify_launch_path().map_err(|_| unverified()),
-                ),
-                stop,
-                deadline,
-            )
-            .await??;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn readings(&self, guard: &Guard) -> Vec<Window> {
-        self.snapshot.readings(guard, Clock::now())
-    }
-}
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_PROVEN_USAGE: (Vec<Window>, Duration); }
 
 /// A guarded run reads fresh status under the restricted environment. Codex
 /// exec and Claude quota responses currently lack the required native binding.
@@ -557,8 +490,11 @@ pub(crate) async fn preflight(
     guard: &Guard,
     stop: &Stop,
     deadline: Instant,
-) -> Result<Admission> {
-    let executable = Executable::read(PathBuf::from(&argv[0]), stop, deadline).await?;
+) -> Result<Snapshot> {
+    #[cfg(test)]
+    if let Ok((readings, lifetime)) = TEST_PROVEN_USAGE.try_with(Clone::clone) {
+        return Ok(Snapshot::test_proven(readings, lifetime));
+    }
     match provider {
         Provider::Codex => {
             let mut probe = CodexProbe {
@@ -582,7 +518,7 @@ pub(crate) async fn preflight(
             );
             let original =
                 claude_account_with(argv, task_cwd, stop, deadline, Some(&store), true).await?;
-            let plan = claude_subscription_plan(original)?;
+            claude_subscription_plan(original)?;
             if store.bound_path().is_none() {
                 return Err(unverified().into());
             }
@@ -594,26 +530,10 @@ pub(crate) async fn preflight(
             // get_usage currently supplies neither generation binding nor
             // runtime freshness. Discard its percentages even on new CLIs.
             let snapshot = Snapshot::new(sent, received, None, windows);
-            let admission = Admission {
-                snapshot,
-                executable,
-                store: Some(store),
-            };
-            if guard.admit(&admission.readings(guard)).is_ok() {
-                let current = claude_account_with(
-                    argv,
-                    task_cwd,
-                    stop,
-                    deadline,
-                    admission.store.as_ref(),
-                    true,
-                )
-                .await?;
-                if claude_subscription_plan(current)? != plan {
-                    return Err(unverified().into());
-                }
-            }
-            Ok(admission)
+            guard.admit(&snapshot.readings(guard, Clock::now()))?;
+            // Auth status does not attest the inference account, credential
+            // backend, or endpoint. Opting into missing readings cannot waive this.
+            Err(unverified().into())
         }
     }
 }
@@ -729,7 +649,7 @@ mod tests {
         );
 
         let mut probe = codex(account());
-        let update = br#"{"method":"account/updated","params":{"reason":"workspaceRoutingReady","authMode":"chatgpt","planType":"plus"}}"#;
+        let update = br#"{"method":"account/updated","params":{"reason":"workspace_routing_ready","authMode":"chatgpt","planType":"plus"}}"#;
         assert_eq!(
             probe.handle(update).err().unwrap().code,
             "auth_check_failed"
@@ -779,5 +699,34 @@ mod tests {
         result["rate_limits"]["limits"][0]["percent"] = json!(85.4);
         assert!(claude_readings(&result).is_err());
         assert!(strict_record(br#"{"field":1,"field":2}"#, 100).is_err());
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::*;
+    use crate::process::{Exit, Output, StopReason, stop_channel};
+
+    #[test]
+    fn cancellation_and_deadline_win_after_an_earlier_successful_exit() {
+        let exit = || {
+            Ok(Exit {
+                code: 0,
+                stderr: String::new(),
+                output: Output::Complete,
+            })
+        };
+        let (sender, stop) = stop_channel();
+        let error = settled_probe_result(exit(), false, &stop, Instant::now()).unwrap_err();
+        assert_eq!(error.code(), Some("timeout"));
+        sender.request(StopReason::Cancel);
+        let error = settled_probe_result(
+            exit(),
+            false,
+            &stop,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), Some("cancelled"));
     }
 }
