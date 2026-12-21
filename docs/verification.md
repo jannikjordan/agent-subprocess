@@ -1040,7 +1040,9 @@ versions, field presence, known zeros, final totals and delivery order.
 
 Compare Claude's cache reads and writes with regular input. For Codex,
 verify which cached and reasoning counts are already included in the input
-and output counts. Mark fields or cells unqualified when attribution,
+and output counts. Record the order of native completion, the last cumulative
+update and the resume response. A pre-completion reading alone leaves final
+token counts unknown. Mark fields or cells unqualified when attribution,
 baseline or completion order cannot be proved. Record `live_usage` only
 when a correlated native sample arrives before native completion. Add default
 route receipts to `protocol/run-evidence.json` and regenerate the tables.

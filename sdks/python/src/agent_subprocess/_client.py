@@ -33,6 +33,7 @@ from ._trust import TrustOperation, WorkspaceTrustError, WorkspaceTrustResult
 from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
+_BUFFERED_USAGE_EVENTS = 128
 _Executable = str | Path | tuple[str | Path, ...]
 
 
@@ -48,6 +49,8 @@ class _RunTags(Mapping[str, str]):
     __slots__ = ("_entries",)
 
     def __init__(self, entries: tuple[tuple[str, str], ...]):
+        if hasattr(self, "_entries"):
+            raise AttributeError("Run tags are immutable.")
         object.__setattr__(self, "_entries", entries)
 
     def __setattr__(self, name, value):
@@ -121,7 +124,10 @@ class Session:
         core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
-        self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2)
+        self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(
+            maxsize=_BUFFERED_EVENTS + _BUFFERED_USAGE_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES
+            + _protocol_tables.RECEIPT_FRAMES + 2
+        )
         self._available = asyncio.Event()
         self._control_bytes = 0
         self._control_sizes: dict[int, int] = {}
@@ -134,6 +140,7 @@ class Session:
         self._consumer = False
         self._overflow = False
         self._ordinary = 0
+        self._buffered_usage = 0
         self._usage_summary: RunUsage | None = None
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
@@ -247,7 +254,9 @@ class Session:
             elif ordinary is not None:
                 event = self._queue.get_nowait()
                 size = self._control_sizes.pop(id(event), None)
-                if size is None:
+                if isinstance(event, RunEvent) and event.kind == "usage":
+                    self._buffered_usage -= 1
+                elif size is None:
                     self._ordinary -= 1
                 else:
                     self._control_bytes -= size
@@ -296,13 +305,18 @@ class Session:
         usage_summary: RunUsage | None = None,
         required: bool = False,
     ) -> None:
-        """Queue an event under the public sequence; past the bound only required ones."""
-        if not required and (self._overflow or self._ordinary >= _BUFFERED_EVENTS):
-            self._overflow = True
-            return
+        """Queue usage independently of presentation overflow in the same order."""
+        if kind == "usage":
+            if self._buffered_usage >= _BUFFERED_USAGE_EVENTS:
+                raise WireError("consumer_stalled", "The run usage event reserve is exhausted.")
+            self._buffered_usage += 1
+        else:
+            if not required and (self._overflow or self._ordinary >= _BUFFERED_EVENTS):
+                self._overflow = True
+                return
+            self._ordinary += 1
         self._available.set()
         self._sequence += 1
-        self._ordinary += 1
         self._queue.put_nowait(
             RunEvent(
                 self.run_id, self._provider, self._sequence, kind, text, activity, result,

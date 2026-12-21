@@ -126,10 +126,12 @@ support. [Negotiation](protocol.md#versioning)
 A zero is a reading and `None` is unknown. Follow the
 [provider accounting rules](providers.md#run-usage) before combining fields.
 A `usage` event carries a replacement reading in `event.usage_summary`.
-Use `result.usage_summary` for the terminal reading. Live events can be
-dropped under the run's ordinary queue limits. Counts on failed, cancelled
-or timed-out runs may be partial. Older cores return `None` for the summary.
-The legacy `RunResult.usage` dictionary remains available.
+Use `result.usage_summary` for the terminal reading. The SDK keeps received
+usage events in delivery order even if the ordinary event queue overflows.
+If the dedicated usage reserve fills, the SDK settles with
+`consumer_stalled` and delivers the events it queued. Counts on failed,
+cancelled or timed-out runs may be partial. Older cores return `None` for
+the summary. The legacy `RunResult.usage` dictionary remains available.
 
 Pass `tags={"job": job_id}` to `RunRequest` to carry caller metadata through
 a run. The SDK snapshots the mapping when the session starts and exposes it

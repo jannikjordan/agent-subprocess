@@ -131,9 +131,10 @@ A usage event replaces the previous reading. An all-null observation clears
 it. The core retains accepted accounting before trying to enqueue the event
 and omits the terminal summary if every count is unknown. A terminal result
 from the core is authoritative, including when it omits the summary. If the
-SDK must synthesize a terminal result, it uses the latest validated reading,
-including one dropped by the SDK event queue. Discovery rows for
-`run_usage` and `live_usage` use the existing
+SDK must synthesize a terminal result, it uses the latest validated reading.
+The SDK keeps received usage events through ordinary queue overflow.
+Exhausting their dedicated reserve settles the run with `consumer_stalled`.
+Discovery rows for `run_usage` and `live_usage` use the existing
 `[feature, profile, retention]` shape and qualify default options.
 Request tags are local to the SDK and have no wire representation.
 

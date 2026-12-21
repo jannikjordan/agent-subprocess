@@ -819,6 +819,9 @@ impl<'a> Connection<'a> {
                         &mut self.configured_turn,
                         self.native_id.as_deref(),
                         self.model.as_deref(),
+                        configured::UsageAuthority::new(
+                            self.attested, self.native_id.as_deref(), self.events, &self.result_ids,
+                        ),
                         self.events
                             .graceful_close_deadline()
                             .unwrap_or_else(|| Instant::now() + CONTROL_TIMEOUT),
@@ -1106,14 +1109,17 @@ impl<'a> Connection<'a> {
             self.deferred.push(frame);
             return Ok(());
         }
-        if self.settings.configured.is_some()
-            && self.configured_turn.observe(
-                &frame,
-                self.native_id.as_deref(),
-                self.model.as_deref(),
-            )?
-        {
-            return Ok(());
+        if self.settings.configured.is_some() {
+            if let Some(usage) = configured::UsageAuthority::new(
+                self.attested, self.native_id.as_deref(), self.events, &self.result_ids,
+            ) {
+                usage.observe(&mut self.configured_turn, &frame).await?;
+            }
+            if self.configured_turn.observe(
+                &frame, self.native_id.as_deref(), self.model.as_deref(),
+            )? {
+                return Ok(());
+            }
         }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "commands_changed" => {
@@ -1179,18 +1185,6 @@ impl<'a> Connection<'a> {
                     .is_some_and(|id| frame["session_id"] != id)
                 {
                     return Err(codec::invalid().into());
-                }
-                if self.events.collect_usage
-                    && self.settings.configured.is_some()
-                    && self.attested
-                    && self.native_id.is_some()
-                    && codec::id(&frame["uuid"]).is_ok()
-                    && codec::prompt_match(&frame, &self.turn.as_ref().unwrap().prompt_id) == Some(true)
-                    && let Some(result) = frame.as_object().filter(|result| crate::run_usage::claude_invocation(result))
-                    && result.get("subtype").and_then(Value::as_str).is_some()
-                    && result.get("is_error").and_then(Value::as_bool).is_some()
-                {
-                    self.events.send(ProviderEvent::RunUsage(crate::run_usage::RunUsage::claude(result))).await?;
                 }
                 if let Ok(id) = codec::id(&frame["uuid"]) {
                     self.result_ids.insert(id.to_owned());

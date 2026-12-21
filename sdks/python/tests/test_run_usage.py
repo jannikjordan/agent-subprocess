@@ -130,6 +130,9 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             self.assertIs(events[-1].result, result)
             with self.assertRaises(TypeError):
                 result.tags["opaque"] = "changed"
+            with self.assertRaises(AttributeError):
+                result.tags.__init__((("opaque", "reinitialized"),))
+            self.assertEqual(events[-1].tags["opaque"], "tag-secret")
             copied = asdict(result)
             self.assertEqual(copied["tags"], {"opaque": "tag-secret"})
             copied["tags"]["opaque"] = "detached"
@@ -145,16 +148,32 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             root = Path(directory).resolve()
             activity = [dict(type="event", run_id=RUN, provider="codex", sequence=i,
                              kind="activity", activity="working") for i in range(2, 133)]
-            client = await self.simulate(root, [usage(1, turns=1), *activity, usage(133, output_tokens=0)])
+            client = await self.simulate(root, [usage(1, turns=1), *activity,
+                                                usage(133, input_tokens=2), usage(134, output_tokens=0)])
             async with client.start(RunRequest("codex", root, Prompt.text("Synthetic."), tags={"job": "1"})) as run:
                 result = await run.wait()
                 events = [event async for event in run.events()]
             self.assertEqual(result.error.code, "core_error")
             self.assertEqual(result.usage_summary, RunUsage(output_tokens=0))
-            self.assertEqual(events[0].usage_summary, RunUsage(turns=1))
+            self.assertEqual([event.usage_summary for event in events if event.kind == "usage"],
+                             [RunUsage(turns=1), RunUsage(input_tokens=2), RunUsage(output_tokens=0)])
+            self.assertEqual([event.sequence for event in events], list(range(1, len(events) + 1)))
             self.assertEqual(events[-2].activity, "stream_truncated")
             self.assertTrue(all(event.tags is result.tags for event in events))
             self.assertIs(json.loads(request_read(root))["run_usage"], True)
+
+    async def test_usage_reserve_exhaustion_fails_with_admitted_events_intact(self):
+        async with self.case_directory() as directory:
+            root = Path(directory).resolve()
+            frames = [usage(i, input_tokens=i) for i in range(1, 5)]
+            client = await self.simulate(root, [*frames, finished()])
+            with patch.object(_client, "_BUFFERED_USAGE_EVENTS", 3):
+                async with client.start(RunRequest("codex", root, Prompt.text("Synthetic."))) as run:
+                    result = await run.wait()
+                    events = [event async for event in run.events()]
+            self.assertEqual(result.error.code, "consumer_stalled")
+            self.assertEqual([event.usage_summary.input_tokens for event in events[:-1]], [1, 2, 3])
+            self.assertIs(events[-1].result, result)
 
     async def test_core_result_remains_authoritative_and_null_sample_clears(self):
         for frames, expected in (

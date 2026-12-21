@@ -179,9 +179,10 @@ Configured runs can deliver optional `RunUsage` readings alongside answer
 and approval events. Claude attributes counts using the attested session,
 a unique result ID and the prompt UUID. Codex subtracts an observed baseline
 from each cumulative field. A proved fresh empty thread starts at zero.
-Only notifications for the confirmed thread and turn contribute, including
-a final update received during close. An unknown baseline leaves that field
-unknown. [Provider routes](providers.md#run-usage)
+Only notifications for the confirmed thread and turn contribute. A successful
+completion clears unverified live token counts. A distinct correlated update
+after completion can supply terminal counts through the bounded close drain.
+An unknown baseline leaves that field unknown. [Provider routes](providers.md#run-usage)
 
 The SDK attaches request tags to approval cards, approval resolutions and
 command receipts, including the value returned by `Session.reply()`.

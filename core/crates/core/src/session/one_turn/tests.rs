@@ -1148,7 +1148,7 @@ mod claude_configured {
     #[tokio::test]
     async fn configured_claude_usage_requires_exact_attribution_and_keeps_failures() {
         for case_name in ["exact", "failure", "unattributed", "wrong_prompt", "wrong_session",
-                          "missing_result_id", "nested", "replay"] {
+                          "missing_result_id", "nested", "unattributed_first", "replay"] {
             let (case, mut request, fixture) = setup(None, None);
             request.run_usage = true;
             edit(&case, |value| {
@@ -1169,23 +1169,30 @@ mod claude_configured {
                     "missing_result_id" => { frame.as_object_mut().unwrap().remove("uuid"); }
                     "wrong_prompt" => frame["user_message_uuid"] = json!("other"),
                     "wrong_session" => frame["session_id"] = json!("other"),
-                    "nested" => frame["parent_tool_use_id"] = json!("parent"),
+                    "nested" => {
+                        let top = steps[5].clone();
+                        steps[5]["send"]["parent_tool_use_id"] = json!("parent");
+                        steps[5]["send"]["is_error"] = json!(true);
+                        steps[5]["send"]["subtype"] = json!("error_during_execution");
+                        steps[5]["send"]["errors"] = json!(["rate limit"]);
+                        steps[5]["send"]["usage"]["input_tokens"] = json!(99);
+                        steps.push(top);
+                    }
+                    "unattributed_first" => {
+                        let top = steps[5].clone();
+                        let first = steps[5]["send"].as_object_mut().unwrap();
+                        first.remove("user_message_uuid");
+                        first.insert("uuid".into(), json!("earlier"));
+                        steps.push(json!({"expect_eof":true}));
+                        steps.push(top);
+                    }
                     "replay" => frame["isReplay"] = json!(true),
                     _ => {}
-                }
-                if case_name == "nested" {
-                    let mut valid = steps[5].clone();
-                    let valid = valid["send"].as_object_mut().unwrap();
-                    valid.remove("parent_tool_use_id");
-                    valid.remove("usage");
-                    valid.remove("num_turns");
-                    valid.remove("user_message_uuid");
-                    steps.push(json!({"send":valid}));
                 }
             });
             let (result, frames) = case.run(request, fixture).await;
             let summary = &result["result"]["usage_summary"];
-            if matches!(case_name, "exact" | "failure") {
+            if matches!(case_name, "exact" | "failure" | "nested" | "unattributed_first") {
                 assert_eq!(summary["input_tokens"], 8, "{case_name}: {result}");
                 assert_eq!(summary["cached_input_tokens"], 0);
                 assert!(summary["cache_write_input_tokens"].is_null());
@@ -1197,6 +1204,11 @@ mod claude_configured {
             }
             if case_name == "failure" {
                 assert_eq!(result["result"]["error"]["code"], "quota_exceeded");
+            } else if case_name == "unattributed_first" {
+                assert_eq!(result["result"]["error"]["code"], "protocol_error");
+            } else if case_name == "nested" {
+                assert_eq!(result["result"]["status"], "succeeded", "{result}");
+                assert_eq!(frames.iter().filter(|frame| frame["kind"] == "usage").count(), 1);
             }
         }
     }

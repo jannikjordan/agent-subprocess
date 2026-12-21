@@ -819,6 +819,8 @@ pub enum Shape {
     /// Keep a payload as raw JSON text and reject repeated occurrences.
     Raw,
     Identity,
+    /// A string identity whose malformed value can only affect accounting.
+    AccountingId,
     Array(&'static Shape),
     Object(&'static [(&'static str, Shape)]),
     Extended(&'static Shape, &'static [(&'static str, Shape)]),
@@ -834,9 +836,13 @@ const USAGE_SHAPE: Shape = Shape::Object(&[
     ("reasoning_output_tokens", Shape::Count),
 ]);
 
-const CODEX_ITEM: Shape = Shape::Object(&[
-    ("type", Shape::Leaf), ("text", Shape::Leaf), ("id", Shape::Identity),
-    ("thread_id", Shape::Identity), ("turn_id", Shape::Identity),
+const CODEX_ITEM: Shape = Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]);
+const ACCOUNTED_CODEX_ITEM: Shape = Shape::Object(&[
+    ("type", Shape::Leaf),
+    ("text", Shape::Leaf),
+    ("id", Shape::AccountingId),
+    ("thread_id", Shape::AccountingId),
+    ("turn_id", Shape::AccountingId),
 ]);
 const CODEX_EVENT: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
@@ -1013,6 +1019,9 @@ impl<'de> DeserializeSeed<'de> for Projection {
         match self.shape {
             Shape::Count => Box::<RawValue>::deserialize(deserializer).map(|raw| count(raw.get())),
             Shape::Raw => <&RawValue>::deserialize(deserializer).map(crate::exact_json::raw_text),
+            Shape::AccountingId => <&RawValue>::deserialize(deserializer).map(|raw| {
+                serde_json::from_str::<String>(raw.get()).map_or(Value::Null, Value::String)
+            }),
             _ => deserializer.deserialize_any(self),
         }
     }
@@ -1076,7 +1085,7 @@ impl<'de> Visitor<'de> for Projection {
             let observed = self.accounting.iter()
                 .find(|(member, _)| *member == name)
                 .map(|(_, shape)| shape);
-            match self.shape.member(&name).or(observed) {
+            match observed.or_else(|| self.shape.member(&name)) {
                 Some(shape) => {
                     if kept.contains_key(&name) {
                         if observed.is_some() && self.shape.member(&name).is_none() {
@@ -1086,13 +1095,13 @@ impl<'de> Visitor<'de> for Projection {
                             continue;
                         }
                         if self.strict
-                            || (!matches!(shape, Shape::Identity)
+                            || (!matches!(shape, Shape::Identity | Shape::AccountingId)
                                 && (matches!(self.shape, Shape::Unique | Shape::Extended(..))
                                     || matches!(shape, Shape::Raw)))
                         {
                             return Err(serde::de::Error::custom("duplicate JSON field"));
                         }
-                        if matches!(shape, Shape::Identity) {
+                        if matches!(shape, Shape::Identity | Shape::AccountingId) {
                             members.next_value::<IgnoredAny>()?;
                             kept.insert(name, Value::Null);
                             continue;
@@ -2285,7 +2294,9 @@ impl Decoder {
         let shape = if strict { &NATIVE_CLAUDE_EVENT } else { shape };
         let accounting: &[(_, _)] = match (self.collect_usage, self.provider) {
             (false, _) => &[],
-            (true, Provider::Codex) => &[("turn_id", Shape::Leaf)],
+            (true, Provider::Codex) if self.codex_authority.is_none() =>
+                &[("turn_id", Shape::AccountingId), ("item", ACCOUNTED_CODEX_ITEM)],
+            (true, Provider::Codex) => &[],
             (true, Provider::Claude) => &[
                 ("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf), ("num_turns", Shape::Count),
             ],
@@ -2452,7 +2463,9 @@ impl Decoder {
         {
             return Ok(None);
         }
-        if self.collect_usage && !self.terminal && matches!(kind, "item.started" | "item.completed") {
+        if self.collect_usage && !self.terminal
+            && matches!(kind, "item.started" | "item.updated" | "item.completed")
+        {
             self.exec_scope.item(kind, event);
         }
         match kind {
@@ -2988,6 +3001,40 @@ mod tests {
         assert_eq!(claude.slot(None), Ok((0, 0)));
         assert_eq!(claude.slot(None).unwrap_err().code, "protocol_error");
         assert_eq!(claude.blocks.len(), 1);
+    }
+
+    #[test]
+    fn plain_codex_usage_identity_does_not_change_legacy_decoding() {
+        for collect_usage in [false, true] {
+            let mut decoder = Decoder::new(Provider::Codex, Permission::PromptOnly)
+                .collect_usage(collect_usage);
+            decoder.decode(br#"{"type":"thread.started","thread_id":"thread"}"#).unwrap();
+            decoder.decode(br#"{"type":"turn.started"}"#).unwrap();
+            decoder.decode(br#"{"type":"item.completed","item":{"type":"agent_message","text":"Ready.","id":1e1000,"thread_id":1e1000,"turn_id":1e1000}}"#).unwrap();
+            decoder.decode(br#"{"type":"turn.completed","usage":{"input_tokens":2}}"#).unwrap();
+            assert!(decoder.terminal);
+            assert_eq!(decoder.text.as_deref(), Some("Ready."));
+            assert_eq!(decoder.usage.unwrap()["input_tokens"], 2);
+            assert_eq!(decoder.usage_summary.is_some(), collect_usage);
+        }
+    }
+
+    #[test]
+    fn codex_tool_update_without_completion_leaves_tool_count_unknown() {
+        for complete in [false, true] {
+            let mut decoder = Decoder::new(Provider::Codex, Permission::WorkspaceRead)
+                .collect_usage(true);
+            decoder.decode(br#"{"type":"thread.started","thread_id":"thread"}"#).unwrap();
+            decoder.decode(br#"{"type":"turn.started","turn_id":"turn"}"#).unwrap();
+            decoder.decode(br#"{"type":"item.updated","thread_id":"thread","turn_id":"turn","item":{"type":"command_execution","id":"read"}}"#).unwrap();
+            if complete {
+                decoder.decode(br#"{"type":"item.completed","thread_id":"thread","turn_id":"turn","item":{"type":"command_execution","id":"read"}}"#).unwrap();
+            }
+            decoder.decode(br#"{"type":"turn.completed","thread_id":"thread","turn_id":"turn","usage":{"input_tokens":2}}"#).unwrap();
+            let summary = decoder.usage_summary.unwrap();
+            assert_eq!(summary.input_tokens, Some(2));
+            assert_eq!(summary.tool_calls, complete.then_some(1));
+        }
     }
 
     #[test]

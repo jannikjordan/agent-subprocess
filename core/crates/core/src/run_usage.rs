@@ -49,12 +49,15 @@ impl RunUsage {
     }
 }
 
-/// A top-level result without the native replay markers.
-pub(crate) fn claude_invocation(result: &Map<String, Value>) -> bool {
+pub(crate) fn claude_top_level(result: &Map<String, Value>) -> bool {
     ["parent_tool_use_id", "agent_id"]
         .into_iter()
         .all(|key| result.get(key).is_none_or(Value::is_null))
-        && result.get("isReplay").is_none_or(|value| *value == false)
+}
+
+/// A top-level result without the native replay markers.
+pub(crate) fn claude_invocation(result: &Map<String, Value>) -> bool {
+    claude_top_level(result) && result.get("isReplay").is_none_or(|value| *value == false)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,36 +93,26 @@ impl Totals {
     }
 }
 
+/// Track cumulative snapshots separately from their per-turn projection.
 #[derive(Default)]
-pub(crate) struct ThreadUsage {
-    baseline: Totals,
+pub(crate) struct CumulativeUsage {
     high_water: Totals,
-    latest: RunUsage,
+    latest: Totals,
     recent: VecDeque<Totals>,
+    completed: bool,
 }
 
-impl ThreadUsage {
-    pub(crate) fn new(baseline: Totals) -> Self {
-        Self {
-            baseline,
-            high_water: baseline,
-            ..Self::default()
-        }
-    }
-
-    /// Missing and regressing fields clear the reading while preserving their
-    /// last verified total for recovery. Repeated readings need no new event.
-    pub(crate) fn observe(&mut self, total: Totals) -> Option<RunUsage> {
-        // The native notification carries no sequence number. Ignore a
-        // repeated older snapshot when its counters prove it is stale.
+impl CumulativeUsage {
+    pub(crate) fn observe(&mut self, total: Totals) -> bool {
+        // A replay of an earlier sample cannot establish final accounting.
         const REPLAY_WINDOW: usize = 32;
         let old = total
             .0
             .iter()
             .zip(self.high_water.0)
             .any(|(next, last)| next.zip(last).is_some_and(|(next, last)| next < last));
-        if old && self.recent.contains(&total) {
-            return None;
+        if (old || self.completed) && self.recent.contains(&total) {
+            return false;
         }
         if self.recent.back() != Some(&total) {
             if self.recent.len() == REPLAY_WINDOW {
@@ -127,35 +120,80 @@ impl ThreadUsage {
             }
             self.recent.push_back(total);
         }
-        let verified = self.high_water.verify(total);
-        let deltas =
-            std::array::from_fn(|index| verified.0[index]?.checked_sub(self.baseline.0[index]?));
+        self.latest = self.high_water.verify(total);
+        true
+    }
+
+    pub(crate) fn complete(&mut self) {
+        if !self.completed {
+            self.completed = true;
+            self.latest = Totals::default();
+        }
+    }
+
+    pub(crate) fn final_totals(&self) -> Totals {
+        if self.completed {
+            self.latest
+        } else {
+            Totals::default()
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ThreadUsage {
+    baseline: Totals,
+    cumulative: CumulativeUsage,
+    published: RunUsage,
+}
+
+impl ThreadUsage {
+    pub(crate) fn new(baseline: Totals) -> Self {
+        Self {
+            baseline,
+            cumulative: CumulativeUsage {
+                high_water: baseline,
+                ..CumulativeUsage::default()
+            },
+            published: RunUsage::default(),
+        }
+    }
+
+    /// Missing and regressing fields clear the reading while preserving their
+    /// last verified total for recovery. Repeated readings need no new event.
+    pub(crate) fn observe(&mut self, total: Totals) -> Option<RunUsage> {
+        if self.cumulative.observe(total) {
+            self.publish()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn complete(&mut self) -> Option<RunUsage> {
+        self.cumulative.complete();
+        self.publish()
+    }
+
+    fn publish(&mut self) -> Option<RunUsage> {
         let [
             input_tokens,
             cached_input_tokens,
             cache_write_input_tokens,
             output_tokens,
             reasoning_tokens,
-        ] = deltas;
-        self.replace(RunUsage {
+        ] = std::array::from_fn(|index| {
+            self.cumulative.latest.0[index]?.checked_sub(self.baseline.0[index]?)
+        });
+        let reading = RunUsage {
             input_tokens,
             cached_input_tokens,
             cache_write_input_tokens,
             output_tokens,
             reasoning_tokens,
-            ..self.latest
-        })
-    }
-
-    pub(crate) fn complete(&mut self) -> Option<RunUsage> {
-        self.replace(RunUsage {
-            turns: Some(1),
-            ..self.latest
-        })
-    }
-
-    fn replace(&mut self, reading: RunUsage) -> Option<RunUsage> {
-        (std::mem::replace(&mut self.latest, reading) != reading).then_some(reading)
+            turns: self.cumulative.completed.then_some(1),
+            ..RunUsage::default()
+        };
+        (std::mem::replace(&mut self.published, reading) != reading).then_some(reading)
     }
 }
 
