@@ -25,6 +25,9 @@ SYNC_POLL = 30
 STATUS_ATTEMPTS = 3
 STATUS_RETRY_DELAY = 5
 MISSING_STATUS = "missing the commit status of its dispatched run"
+UNCOUNTED_VERDICT = (
+    "from a dispatched run alone, which GitHub does not count (close and reopen the PR for a PR run)"
+)
 FIXTURE_RUNNERS = ("ubuntu-24.04", "windows-2025", "macos-26")
 RELEASE_TARGETS = (
     "aarch64-apple-darwin",
@@ -208,7 +211,7 @@ def attempt_path(run: dict) -> str:
 def attempt_verdict(repo: str, run: dict, sha: str) -> str | None:
     """Read the verdict check for this attempt alone."""
     jobs = paged(repo, f"{attempt_path(run)}/jobs", "jobs")
-    verdicts = [job for job in jobs if job["name"] == "ci-ok (main)"]
+    verdicts = [job for job in jobs if job["name"] == status_context("main")]
     if not verdicts:
         return None
     if len(verdicts) != 1:
@@ -219,7 +222,7 @@ def attempt_verdict(repo: str, run: dict, sha: str) -> str | None:
     check = api(repo, f"check-runs/{check_id}")
     if (
         (check["app"] or {}).get("id") != ACTIONS_APP or check["head_sha"] != sha
-        or check["check_suite"]["id"] != run["check_suite_id"] or check["name"] != "ci-ok (main)"
+        or check["check_suite"]["id"] != run["check_suite_id"] or check["name"] != status_context("main")
     ):
         return "invalid"
     return check["conclusion"] or "pending"
@@ -310,6 +313,9 @@ def approval_state(repo: str, number: int, sha: str, review_id: int) -> str:
         return state
     if (pr.get("user") or {}).get("login") == BOT:
         state = required_status_state(repo, sha, run)
+    elif not any(item["event"] == "pull_request" for item in runs):
+        # Only bot release PRs get a status: a retargeted Dependabot PR has nothing GitHub counts.
+        state = UNCOUNTED_VERDICT
     return state if relevant_runs(repo, pr) == runs else "pending"
 
 
@@ -343,7 +349,7 @@ def merge_approved(repo: str, number: int, sha: str, review_id: int) -> None:
     ) or not any(
         item["strict_required_status_checks_policy"]
         and any(
-            check["context"] == "ci-ok (main)" and check["integration_id"] == ACTIONS_APP
+            check["context"] == status_context("main") and check["integration_id"] == ACTIONS_APP
             for check in item["required_status_checks"]
         )
         for item in checks

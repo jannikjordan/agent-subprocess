@@ -487,6 +487,23 @@ class RequiredStatusTest(unittest.TestCase):
         self.assertEqual(self.approval([dispatch, suite(2, 2)], []), "success")
         self.assertEqual(self.approval([dispatch], [], [dispatch, suite(2, 2)]), "pending")
 
+    def test_dependabot_pr_with_only_dispatched_runs_stops_with_the_reason(self):
+        approval = {"id": 8, "state": "APPROVED", "author_association": "OWNER",
+                    "commit_id": MAIN, "user": {"login": ci.OWNER}}
+        pr = {**release_pr(), "user": {"login": "dependabot[bot]"}}
+        for runs, expected in (
+            ([dispatched_suite(1, 1)], ci.UNCOUNTED_VERDICT),
+            ([suite(2, 1), dispatched_suite(1, 2)], "success"),
+        ):
+            with (
+                self.subTest(expected=expected),
+                patch.object(ci, "release_pr", return_value=pr),
+                patch.object(ci, "paged", return_value=[approval]),
+                patch.object(ci, "relevant_runs", return_value=runs),
+                patch.object(ci, "attempt_verdict", return_value="success"),
+            ):
+                self.assertEqual(ci.approval_state(REPO, 17, MAIN, 8), expected)
+
     def test_missing_status_waits_until_the_timeout_names_it(self):
         with (
             patch.object(ci, "approval_state", return_value=ci.MISSING_STATUS),
@@ -593,8 +610,25 @@ class StatusWorkflowTest(unittest.TestCase):
             [{**step, "env": {**step.get("env", {}), "STATE": None}} for step in pending["steps"]],
             [{**step, "env": {**step.get("env", {}), "STATE": None}} for step in publish["steps"]],
         )
-        self.assertIn("!cancelled()", publish["if"])
-        self.assertIn("needs.verdict.result == 'success'", publish["if"])
+
+    def test_status_jobs_run_on_exactly_these_conditions_with_these_states(self):
+        pending, publish = self.checks["mark-status-pending"], self.checks["publish-status"]
+        self.assertEqual(pending["steps"][-1]["env"]["STATE"], "pending")
+        self.assertEqual(publish["steps"][-1]["env"]["STATE"],
+                         "${{ needs.verdict.result == 'success' && 'success' || 'failure' }}")
+        self.assertEqual(" ".join(pending["if"].split()), (
+            "github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/') && "
+            "needs.candidate.outputs.base == 'main' && !inputs.sync_head"
+        ))
+        # A release run whose candidate job failed still replaces an older success.
+        self.assertEqual(" ".join(publish["if"].split()), (
+            "!cancelled() && github.event_name == 'workflow_dispatch' && "
+            "((startsWith(github.ref, 'refs/heads/release/') && !inputs.sync_head && "
+            "(needs.candidate.outputs.base || inputs.base) == 'main') || "
+            "(github.ref == 'refs/heads/sync/main' && inputs.sync_head == github.sha && "
+            "needs.candidate.result == 'success' && needs.candidate.outputs.base == 'dev' && "
+            "needs.verdict.result == 'success'))"
+        ))
         self.assertIn("mark-status-pending", publish["needs"])
         writers = {name for name, job in self.checks.items() if "write" in job.get("permissions", {}).values()}
         self.assertEqual(writers, {"mark-status-pending", "publish-status"})

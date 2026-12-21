@@ -324,8 +324,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
-          BASE: ${{ needs.candidate.outputs.base }}
-          HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
+          BASE: ${{ needs.candidate.outputs.base || inputs.base }}
+          HEAD_SHA: ${{ needs.candidate.outputs.head_sha || github.sha }}
           SYNC_HEAD: ${{ inputs.sync_head }}
           STATE: pending
         run: >-
@@ -336,11 +336,12 @@ jobs:
     name: Publish the required status
     needs: [candidate, mark-status-pending, verdict]
     if: >-
-      !cancelled() && github.event_name == 'workflow_dispatch' && needs.candidate.result == 'success' &&
-      ((startsWith(github.ref, 'refs/heads/release/') && needs.candidate.outputs.base == 'main' &&
-        !inputs.sync_head) ||
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      ((startsWith(github.ref, 'refs/heads/release/') && !inputs.sync_head &&
+        (needs.candidate.outputs.base || inputs.base) == 'main') ||
        (github.ref == 'refs/heads/sync/main' && inputs.sync_head == github.sha &&
-        needs.candidate.outputs.base == 'dev' && needs.verdict.result == 'success'))
+        needs.candidate.result == 'success' && needs.candidate.outputs.base == 'dev' &&
+        needs.verdict.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -355,8 +356,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
-          BASE: ${{ needs.candidate.outputs.base }}
-          HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
+          BASE: ${{ needs.candidate.outputs.base || inputs.base }}
+          HEAD_SHA: ${{ needs.candidate.outputs.head_sha || github.sha }}
           SYNC_HEAD: ${{ inputs.sync_head }}
           STATE: ${{ needs.verdict.result == 'success' && 'success' || 'failure' }}
         run: >-

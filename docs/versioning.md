@@ -214,17 +214,22 @@ them before marking them ready. The bot dispatches checks on the final
 head. A maintainer push to an open release PR triggers normal PR checks.
 The release approval workflow ignores legacy PR runs started by
 `github-actions[bot]`.
+[GitHub token rules](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs),
+[Branch filters](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#using-filters-to-target-specific-branches-for-pull-request-events)
 
 A dispatched run for the bot's release PR into main posts the `ci-ok (main)`
 commit status on the head: `pending` at the start, then `success` or
-`failure`. A cancelled run leaves it pending. A sync dispatch posts only a
-verified `ci-ok (dev)` success. When the newest verdict comes from a
+`failure`, also when the run cannot resolve its candidate. A cancelled run
+leaves it pending. A sync dispatch posts only a verified `ci-ok (dev)`
+success. When the newest verdict comes from a
 dispatched run, **Release** also requires the successful status of that run
 and fails after its wait without it. A verdict from a maintainer's PR event
 needs no status, but a pending or failed status left on the same head still
 blocks the merge. Run **Open release PR** again for a fresh dispatch.
-[GitHub token rules](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs),
-[Branch filters](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#using-filters-to-target-specific-branches-for-pull-request-events)
+
+A Dependabot PR gets no status. If only dispatched runs verified its head,
+for example after a retarget to main, **Release** stops. Close and reopen
+the PR for a PR run, then approve again if needed.
 
 Only maintainers start reruns. Release waits for active checks for the
 approved PR into main and reads the verdict from its latest eligible suite.
@@ -235,7 +240,8 @@ fresh CI, then approve the new head.
 
 A cancelled first attempt without a verdict blocks approval. A cancelled
 rerun without a replacement verdict can use an earlier verdict from the
-same run on the same SHA.
+same run on the same SHA. Not so for a dispatched bot release run once the
+rerun has posted `pending`: that status keeps blocking. Run **Open release PR** again.
 
 If the bot PR is open and its head has no check, dispatch **Release checks**
 from that release branch with the PR number and target branch.
