@@ -457,7 +457,7 @@ Each phase is one or more PRs into `dev` with independent review.
    [Protocol](protocol.md#host-authentication)
    macOS now supports Claude reports on fresh ephemeral, fresh persistent
    and resumed `prompt_only` runs. Schemas are supported on those routes
-   with either provider on macOS and with Claude on Linux x64.
+   with either provider on macOS, Linux x64 and Windows 11.
    [Provider guide](providers.md#structured-output)
 10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a
     session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
