@@ -51,8 +51,9 @@ def packaged_cases():
     schema = expected_alternative("output_schema", "claude", os, SCHEMA_FRESH)
     reports = expected_alternative("reports", "codex", os, REPORTS_FRESH)
     profile = "workspace_read" if os == "darwin" else "prompt_only"
-    # On Linux, reject workspace_read below because persistent prompt_only schemas are qualified.
-    if os != "linux":
+    # Persistent prompt_only schemas are qualified on every OS, so only an unverified profile refuses.
+    # Off macOS workspace_read itself is refused; the cases below cover that.
+    if os == "darwin":
         yield {"output_schema": {"type": "string"}, "session": "persistent", "permissions": profile}, (
             f'Claude structured output (output_schema) is unverified for permissions="{profile}" '
             f"with fresh persistent on {label} in this build. " + schema)
@@ -68,8 +69,7 @@ def packaged_cases():
             f'Claude structured output (output_schema) cannot use permissions="workspace_read" on {label}. '
             "Workspace reads require macOS. " + schema)
         yield {"permissions": "workspace_read", "output_schema": None}, message
-        if os == "linux":
-            yield {"permissions": "workspace_read", "session": "persistent", "output_schema": {"type": "string"}}, message
+        yield {"permissions": "workspace_read", "session": "persistent", "output_schema": {"type": "string"}}, message
     codex_schema = expected_alternative("output_schema", "codex", os, SCHEMA_FRESH)
     overlap = ("Codex cannot combine structured output (output_schema), task reports (reports) in one run. "
                "Codex task reports (reports) require fresh ephemeral exec instructions. ")

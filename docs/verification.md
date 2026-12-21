@@ -1244,6 +1244,63 @@ nonzero cached input, confirming cached input is included. Reasoning and
 cache writes were zero in both direct turns. Nonzero reasoning inclusion
 remains unverified.
 
+### Lab Windows host x64, 2026-12-21
+
+The Python SDK and a debug core at `60c4e1a` used synthetic workspaces on
+Windows 11 x64. The `scripts/live-run` harness needs POSIX locks, so a
+scratch driver launched the SDK directly and compared the hashes of the
+Claude and Codex configuration files before and after. They were unchanged.
+Claude Code 2.1.353 selected Haiku explicitly and reported
+`claude-haiku-5-5`. Codex CLI 0.178.0 used `gpt-6-luna` with low effort.
+These versions identify the runs.
+
+Claude counts list regular input, cache reads, cache writes and output.
+Codex counts list input, cached input, cache writes, output and reasoning.
+
+| Route | Result | Witness |
+| --- | --- | --- |
+| Claude restricted ephemeral prompt | Pass | `2 / 649 / 2305 / 4`, one turn, zero tool calls. One usage event preceded `finished` and matched the summary. |
+| Claude restricted persistent prompt | Pass | `2 / 2954 / 0 / 4`, one turn, zero tool calls. |
+| Claude restricted resume | Pass | Same session. A resumed `OK` reply reported `2 / 2953 / 43 / 4`, equal to the prior invocation's output of four. A resumed `AGAIN` reply reported seven output tokens, so the counts were per invocation. |
+| Codex restricted ephemeral and persistent prompt | Pass | `11582 / 6656 / 0 / 5 / 0`, one turn, zero tool calls, with one usage event before `finished`. |
+| Codex restricted resume | Fail for usage attribution | Same thread, `23182 / 18235 / 0 / 11 / 0`. The output total included the previous turn's five tokens. Usage discovery stays unavailable for resume. |
+| Claude configured ephemeral text and file read | Incomplete | Both succeeded with matching usage events and summaries. The file read returned the fixture marker and reported `4 / 45506 / 16630 / 154` and two turns. Tool counts stayed unknown. |
+| Claude configured failure | Partial | An unknown model produced an attributable native failure result with `provider_error`, zero token counts and one turn. A failure with nonzero counts was not obtained. |
+| Codex configured ephemeral text | Pass for pre-terminal usage | The default launch needed a native trust grant, applied and revoked through the SDK. A native sample `16383 / 10112 / 0 / 5 / 0` arrived 3 ms before a turn-only usage event. The run succeeded with one turn and unknown terminal token counts. |
+| Codex configured tool turn | Fail | Two attempts completed without a file read. Codex reported that its command runner timed out inside the ssh session, after 20 to 24 s. Live samples arrived but the controlled tool witness is missing. |
+| Codex configured successive late updates | Unqualified | No successive late updates were observed. |
+
+The debug core overflowed its 1 MiB main thread stack on every configured
+Claude run (`thread 'main' has overflowed its stack`), which the SDK
+reported as `core_error`. A copy of the debug core with a 64 MiB stack
+reserve in its PE header passed the same runs, and the release core with
+the default stack passed a configured Claude text run. The restricted runs
+and the configured Codex runs were unaffected.
+
+Configured Codex close diagnostic: the Windows core refuses diagnostic
+arguments, as the previous section states. Running it with
+`--observe-codex-close=native` printed its refusal and exited with status 2.
+The stdin, stdout, native exit and settlement timings were not recorded.
+
+CLI installation: `install_cli()` returned `installer_unavailable` with
+reason `unqualified_platform`, remedy `manual_install` and the setup URL,
+and started no installer.
+
+Usage guard: a settled quota-only read returned a weekly Codex window and no
+session window, and no Claude windows. Every guarded Claude and Codex run
+returned `usage_probe_failed` within one second, before inference, with
+the route receipts enabled in a local build. The core also ends its
+preflight in `auth_check_failed` after a successful read, so no allowed
+run can pass on any system with this code. The guard stays unavailable.
+
+Image input: with a local route receipt for Claude Haiku on Windows, the
+core still returned `unsupported_input` before launch, because no native
+acceptance adapter exists in production code. No image reached the
+provider and the route stays closed.
+
+Native turn limit: skipped. `workspace_read` is refused on Windows, so the
+route has no eligible restricted tool turn.
+
 ## Native turn limit qualification
 
 Use the installed Claude Code with Haiku selected explicitly. Use a
@@ -1294,6 +1351,16 @@ satisfy the resumed schema. Capture the selected CLI's help, flag scope,
 native event order, session continuity, validated result and cleanup. For
 Codex, also verify plain persistent runs and resume on each host. Check
 private schema-file cleanup after success and failure.
+
+On December 21, 2026, a lab Windows host passed all four routes with a local
+build that enabled them (Claude Code 2.1.353 with Haiku, codex-cli 0.178.0
+with `gpt-6-luna`). Each fresh persistent run returned an object matching
+its own schema. Each resume used a different schema and a distinct marker
+and returned an object matching only the new schema in the same session.
+An unknown resume ID returned `session_not_found` with the schema option
+installed, for both providers. The temporary directory had no new entries
+after the runs. The SDK does not expose the native event order, so the
+Codex thread and turn record checks rest on the core's validation.
 
 For Claude, select Haiku and capture primary init and result session IDs,
 the absence or position of replay/nested records, and the terminal object's
