@@ -893,7 +893,8 @@ correlated initialize response before sending the prompt. Claude emits
 `system/init` after the first user frame. The core withholds answer deltas,
 snapshots, tool cards and results until init and writer verification pass.
 A mismatch interrupts the native turn and fails before publishing its answers.
-The existing control deadline bounds this wait; early init remains supported.
+The existing control deadline bounds this wait. The session contract describes
+the [early-init prompt gate and its timing limits](session-contract.md#workspace-and-modes).
 The init must report the expected model, workspace, manual mode, session ID,
 tool and MCP arrays, and `apiKeySource="none"`. Missing or contradictory startup
 data refuses the run. The same checks apply to later init and mode reports.
