@@ -31,6 +31,7 @@
     "ImageInput",
     "Prompt",
     "Provider",
+    "ModelInfo",
     "ProviderInfo",
     "FeatureStatus",
     "RateLimitKind",
@@ -665,7 +666,7 @@
         },
         "list_providers": {
           "kind": "coroutine",
-          "signature": "(self, *, include_usage: bool = False, deadline_seconds: float = 15, operation: Literal['run', 'interactive', 'auth'] | None = None) -> tuple[agent_subprocess.ProviderInfo, agent_subprocess.ProviderInfo]",
+          "signature": "(self, *, include_usage: bool = False, deadline_seconds: float = 15, operation: Literal['run', 'interactive', 'auth'] | None = None, include_models: bool = False) -> tuple[agent_subprocess.ProviderInfo, agent_subprocess.ProviderInfo]",
           "doc": "Read provider snapshots without inference; operation opts into extra capability probes."
         },
         "open_session": {
@@ -948,6 +949,60 @@
         "claude"
       ]
     },
+    "ModelInfo": {
+      "kind": "class",
+      "doc": "A CLI catalog entry with its model ID and native launch selector.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(id: str, model: str, display_name: str, effort_levels: tuple[str, ...] = (), context_window: int | None = None, aliases: tuple[str, ...] = ()) -> None",
+        "fields": [
+          {
+            "name": "id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "model",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "display_name",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "effort_levels",
+            "type": "tuple[str, ...]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "context_window",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "aliases",
+            "type": "tuple[str, ...]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
     "ProviderInfo": {
       "kind": "class",
       "doc": "The installed CLI and a privacy-safe snapshot of its account status.",
@@ -961,7 +1016,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], executable: pathlib.Path | None = None, version: str | None = None, compatible: bool = False, auth_status: Literal['signed_in', 'signed_out', 'subscription_required', 'unknown'] = 'unknown', plan: str | None = None, limits: tuple[agent_subprocess.RateLimitWindow, ...] = (), usage_status: Literal['not_requested', 'available', 'unavailable'] = 'not_requested', error: agent_subprocess.RunError | None = None, features: tuple[str, ...] = ()) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], executable: pathlib.Path | None = None, version: str | None = None, compatible: bool = False, auth_status: Literal['signed_in', 'signed_out', 'subscription_required', 'unknown'] = 'unknown', plan: str | None = None, limits: tuple[agent_subprocess.RateLimitWindow, ...] = (), usage_status: Literal['not_requested', 'available', 'unavailable'] = 'not_requested', error: agent_subprocess.RunError | None = None, features: tuple[str, ...] = (), models: tuple[agent_subprocess.ModelInfo, ...] | None = None, model_catalog_error: agent_subprocess.RunError | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -1074,6 +1129,20 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "models",
+            "type": "tuple[agent_subprocess.ModelInfo, ...] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "model_catalog_error",
+            "type": "agent_subprocess.RunError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -1430,12 +1499,12 @@
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nPass `max_turns` to require native turn enforcement on a qualified route.\nUse `max_used_percent` to request thresholds for the session or weekly\nsubscription windows. Unavailable readings refuse by default. Choose\n`on_unavailable=\"allow\"` to permit independently verified inference\nwith missing readings.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nThe app_tools profile takes an AppToolsConfig and requires explicit\nhost_policy_attested=True on a supervisor-enrolled worker.\nAn excluded schema, report, delta or turn limit raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
+      "doc": "Instructions and launch settings for one provider run.\n\nUse `model_literal=True` to send a bare Codex model ID without family selection.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nPass `max_turns` to require native turn enforcement on a qualified route.\nUse `max_used_percent` to request thresholds for the session or weekly\nsubscription windows. Unavailable readings refuse by default. Choose\n`on_unavailable=\"allow\"` to permit independently verified inference\nwith missing readings.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nThe app_tools profile takes an AppToolsConfig and requires explicit\nhost_policy_attested=True on a supervisor-enrolled worker.\nAn excluded schema, report, delta or turn limit raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | None = None, host_policy_attested: bool = False, max_used_percent: collections.abc.Mapping[Literal['session', 'weekly'], float] | None = None, on_unavailable: Literal['refuse', 'allow'] = 'refuse') -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | None = None, host_policy_attested: bool = False, max_used_percent: collections.abc.Mapping[Literal['session', 'weekly'], float] | None = None, on_unavailable: Literal['refuse', 'allow'] = 'refuse', model_literal: bool = False) -> None",
         "fields": [
           {
             "name": "provider",
@@ -1597,6 +1666,13 @@
             "default": "'refuse'",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "model_literal",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -1608,7 +1684,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = (), usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None, limits_hit: tuple[Literal['max_turns'], ...] = (), partial_text: str | None = None, tool_inventory: agent_subprocess.ToolInventory | None = None, usage_readings: tuple[agent_subprocess.RateLimitWindow, ...] = (), image_cleanup_error: agent_subprocess.RunError | None = None) -> None",
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = (), usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None, limits_hit: tuple[Literal['max_turns'], ...] = (), partial_text: str | None = None, tool_inventory: agent_subprocess.ToolInventory | None = None, usage_readings: tuple[agent_subprocess.RateLimitWindow, ...] = (), image_cleanup_error: agent_subprocess.RunError | None = None, resolved_model: str | None = None) -> None",
         "fields": [
           {
             "name": "run_id",
@@ -1725,6 +1801,13 @@
           {
             "name": "image_cleanup_error",
             "type": "agent_subprocess.RunError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "resolved_model",
+            "type": "str | None",
             "default": "None",
             "default_factory": false,
             "repr": true
