@@ -9,6 +9,8 @@ use crate::evidence::Retention;
 use crate::evidence::{self, RunOptIn, RunRoute};
 use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
+use crate::image_input::{self, validator};
+use crate::usage_headroom::{self, Guard};
 use crate::platform::schema_file::{SchemaFile, profile_directory::ProfileDirectory};
 use crate::platform::{self, Platform};
 use crate::process::{
@@ -259,6 +261,12 @@ fn run_mode_refusal(
 
 /// Refuse configured feature selections before decoding their payloads.
 pub(crate) fn configured_feature_refusal(request: &RunFrame) -> Option<Failure> {
+    if !request.images.is_empty() {
+        return Some(image_input::unsupported());
+    }
+    if request.usage_guard.is_some() {
+        return Some(usage_headroom::unsupported());
+    }
     let features: Vec<_> = [
         (request.output_schema.is_some(), "output_schema"),
         (request.reports.is_some(), "reports"),
@@ -361,6 +369,8 @@ struct RunState<'a> {
     schema: Option<SchemaRun>,
     schema_file: Option<SchemaFile>,
     structured_output: Option<Box<RawValue>>,
+    image_cleanup_error: Option<&'static str>,
+    usage_readings: Vec<Window>,
 }
 
 struct SchemaRun {
@@ -659,6 +669,7 @@ async fn execute(
     state: &mut RunState<'_>,
     stop: &Stop,
     deadline: Instant,
+    image_route: Option<([u32; 3], &'static str)>,
 ) -> Result<()> {
     // A late frame times out before anything else is checked, so it never
     // reports a settings or path error.
@@ -746,7 +757,16 @@ async fn execute(
         },
     };
     let (_, session) = selection;
-    let mut run = run_launch(&settings, &cwd, selection)?;
+    let media = if image_route.is_some() {
+        Some(validator::validate(&request.images, &cwd, stop, deadline, &mut state.image_cleanup_error).await?)
+    } else {
+        None
+    };
+    let mut run = if image_route.is_some() {
+        claude_launch(selection.0, settings.model, settings.effort, "stream-json", selection.1)
+    } else {
+        run_launch(&settings, &cwd, selection)?
+    };
     if let Some(max_turns) = request.max_turns {
         run.args.extend([crate::turn_limit::FLAG.to_owned(), max_turns.to_string()]);
     }
@@ -774,11 +794,13 @@ async fn execute(
     let argv = {
         let check = probe_directory(request.provider)?;
         let account = account_launch(request.provider, check.path())?;
+        let usage = if request.usage_guard.is_some() { usage_launches(request.provider) } else { Vec::new() };
+        let launches: Vec<_> = [&account, &run].into_iter().chain(&usage).collect();
         let installation = find_installation(
             request.provider,
             platform,
             request.executable.as_deref(),
-            &[&account, &run],
+            &launches,
             check.path(),
             stop,
             deadline,
@@ -808,17 +830,23 @@ async fn execute(
             }
             .into());
         }
-        check_subscription(
-            request.provider,
-            &installation.argv,
-            check.path(),
-            stop,
-            deadline,
-            false,
-        )
-        .await?;
-        installation.argv
+        if let Some((minimum, _)) = image_route {
+            installation.require_image_version(minimum).await?;
+        }
+        if request.usage_guard.is_none() {
+            check_subscription(
+                request.provider,
+                &installation.argv,
+                check.path(),
+                stop,
+                deadline,
+                false,
+            )
+            .await?;
+        }
+        (installation.argv, check)
     };
+    let (argv, probe_directory) = argv;
     if let Session::Resume(id) = session {
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
@@ -841,6 +869,18 @@ async fn execute(
         }
         command
     };
+    let guard = if let Some(guard) = &request.usage_guard {
+        let admission = crate::auth::guard::preflight(
+            request.provider, &argv, probe_directory.path(), &cwd, guard, stop, deadline,
+        ).await?;
+        admission.recheck(stop, deadline).await?;
+        state.usage_readings = admission.readings(guard);
+        guard.admit(&state.usage_readings)?;
+        Some((guard, admission))
+    } else {
+        None
+    };
+    let mut admitted_readings = std::mem::take(&mut state.usage_readings);
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
     let mut on_record = |record: &[u8]| {
@@ -849,26 +889,47 @@ async fn execute(
         }
         state.record(record)
     };
+    let mut held = image_route.zip(media.as_deref()).map(|((_, model), media)| {
+        claude_session::images::HeldTurn::new(model, prompt, &request.images, media)
+    });
     let invocation = Invocation {
         argv: &run_command,
         cwd: &cwd,
-        input: prompt.as_bytes().to_vec(),
-        interactive: false,
-        records: if request.native_web_search {
+        input: if held.is_some() { claude_session::images::HeldTurn::start() } else { prompt.as_bytes().to_vec() },
+        interactive: held.is_some(),
+        records: if request.native_web_search || held.is_some() {
             crate::process::RecordMode::StrictJson
         } else {
             crate::process::RecordMode::Json
         },
         label: hook_label!("run"),
     };
-    let exit = run_child(
-        invocation,
-        &mut on_record,
-        stop,
-        deadline,
-        Some(&mut started),
-    )
-    .await?;
+    let mut guarded_record = |record: &[u8]| match held.as_mut() {
+        Some(held) => held.record(record, stop, deadline, || {
+            if let Some((guard, admission)) = &guard {
+                admitted_readings = admission.readings(guard);
+                guard.admit(&admitted_readings)?;
+            }
+            Ok(())
+        }, &mut on_record),
+        None => on_record(record),
+    };
+    let exit = if image_route.is_some() {
+        let (exit, unconfirmed) = crate::process::run_child_with_settlement(
+            invocation, &mut guarded_record, stop, deadline, Some(&mut started),
+        ).await;
+        if unconfirmed {
+            state.image_cleanup_error = Some("process_unsettled");
+        }
+        exit
+    } else {
+        run_child(invocation, &mut guarded_record, stop, deadline, Some(&mut started)).await
+    };
+    state.usage_readings = admitted_readings;
+    let exit = exit?;
+    if held.as_ref().is_some_and(|held| !held.released()) {
+        return Err(image_input::unsupported().into());
+    }
     let decoder = &state.decoder;
     if let Some(schema) = &mut state.schema {
         state.structured_output = Some(
@@ -882,7 +943,7 @@ async fn execute(
     // drain ended on legacy routes. A monitored run needs complete output
     // because a later record can still report a forbidden tool.
     if let Some(failure) = exit.incomplete()
-        && (request.native_web_search || request.max_turns.is_some() || !decoder.terminal)
+        && (request.native_web_search || request.max_turns.is_some() || image_route.is_some() || !decoder.terminal)
     {
         return Err(failure.into());
     }
@@ -982,6 +1043,9 @@ pub struct RunOutcome {
     inventory_events: bool,
     structured_output: Option<Box<RawValue>>,
     partial_text: Option<String>,
+    image_run: bool,
+    image_cleanup_error: Option<&'static str>,
+    usage_readings: Vec<Window>,
 }
 
 impl RunOutcome {
@@ -999,7 +1063,12 @@ impl RunOutcome {
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
         let release_error = Claim::release(self.claim).err();
-        let mut error = self.error.or(cleanup).or(profile_cleanup).or(release_error);
+        let image_cleanup_error = self.image_cleanup_error
+            .or_else(|| (self.image_run && cleanup.is_some()).then_some("process_unsettled"))
+            .or_else(|| (self.image_run && profile_cleanup.is_some()).then_some("private_residue"));
+        let mut error = self.error
+            .or_else(|| image_cleanup_error.map(|_| Failure::new("image_cleanup_failed", "Image processing could not be fully cleaned up.")))
+            .or(cleanup).or(profile_cleanup).or(release_error);
         let _permit = if error.is_none() && let Some(policy) = &self.app_policy {
             let permit = match policy.admit(stop, deadline).await {
                 Ok(permit) => Some(permit),
@@ -1044,6 +1113,12 @@ impl RunOutcome {
             }),
             tool_inventory: decoder.tool_inventory.filter(|_| self.inventory_events),
             structured_output: self.structured_output.filter(|_| error.is_none()),
+            usage_readings: if stop.reason() == Some(StopReason::Invalid) {
+                Vec::new()
+            } else {
+                self.usage_readings
+            },
+            image_cleanup_error,
         });
     }
 }
@@ -1056,6 +1131,46 @@ pub(crate) fn isolated_claude_environment(profiles: &ProfileDirectory) -> Vec<(s
     });
     env.push(("ANTHROPIC_CONFIG_DIR".into(), profiles.path().as_os_str().into()));
     env
+}
+
+fn new_admission(request: &RunFrame) -> Result<Option<([u32; 3], &'static str)>> {
+    if request.images.is_empty() {
+        if request.usage_guard.is_some() && !Guard::eligible(request) {
+            return Err(usage_headroom::unsupported().into());
+        }
+        return Ok(None);
+    }
+    if request.prompt.len() > MAX_PROMPT_BYTES || request.prompt.contains('\0')
+        || request.prompt.chars().all(is_python_space)
+    {
+        return Err(Failure::invalid_frame().into());
+    }
+    if request.selector_failure.as_ref().is_some_and(|failure| failure.code == "invalid_request") {
+        return Err(Failure::invalid_frame().into());
+    }
+    if request.provider != Provider::Claude || !Guard::eligible(request)
+        || request.selection.model.as_deref() != Some("haiku")
+    {
+        return Err(image_input::unsupported().into());
+    }
+    let platform = platform::current().ok_or_else(image_input::unsupported)?;
+    let floor = crate::run_rules::admission_evidence(image_input::FEATURE, "claude", platform.name(), "")
+        .and_then(|(minimum, model)| Some((minimum, model?)))
+        .ok_or_else(image_input::unsupported)?;
+    if let Some(guard) = &request.usage_guard {
+        let combined = crate::run_rules::admission_evidence("usage_headroom_with_images", "claude", platform.name(), "")
+            .filter(|(_, model)| *model == Some(floor.1))
+            .ok_or_else(image_input::unsupported)?;
+        let mut minimum = floor.0.max(combined.0);
+        for kind in crate::auth::LimitKind::ALL.into_iter().filter(|kind| guard.threshold(*kind).is_some()) {
+            let (window_floor, _) = crate::run_rules::admission_evidence(
+                usage_headroom::FEATURE, "claude", platform.name(), kind.name(),
+            ).ok_or_else(image_input::unsupported)?;
+            minimum = minimum.max(window_floor);
+        }
+        return Ok(Some((minimum, floor.1)));
+    }
+    Ok(Some(floor))
 }
 
 /// Run one provider session and return its outcome.
@@ -1079,15 +1194,20 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         schema: None,
         schema_file: None,
         structured_output: None,
+        image_cleanup_error: None,
+        usage_readings: Vec::new(),
     };
     let guarded =
         request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas
             || request.max_turns.is_some()
-            || request.app_tools.is_some();
+            || request.app_tools.is_some()
+            || request.usage_guard.is_some() || !request.images.is_empty();
     let mut claude_profile_directory = None;
     let execution = async {
+        check_deadline(deadline)?;
+        let image_route = new_admission(&request)?;
         if request.provider != Provider::Claude {
-            return execute(&request, &mut state, stop, deadline).await;
+            return execute(&request, &mut state, stop, deadline, image_route).await;
         }
         check_deadline(deadline)?;
         // Claude can load Anthropic profiles even with --safe-mode --restricted.
@@ -1095,7 +1215,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
         let env = isolated_claude_environment(profiles);
         crate::process::CHILD_ENVIRONMENT
-            .scope(env, execute(&request, &mut state, stop, deadline))
+            .scope(env, execute(&request, &mut state, stop, deadline, image_route))
             .await
     };
     let outcome = if guarded {
@@ -1121,6 +1241,9 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         inventory_events: state.inventory_events,
         structured_output: state.structured_output,
         partial_text: state.partial_text,
+        image_run: !request.images.is_empty(),
+        image_cleanup_error: state.image_cleanup_error,
+        usage_readings: state.usage_readings,
     }
 }
 
@@ -1278,6 +1401,16 @@ async fn probe_provider(
             installation.limit_discovery_budget();
             let optional = async {
                 let mut route_checks = serde_json::Map::new();
+                let usage = usage_launches(provider);
+                let usage_check: Vec<_> = [&account, &run].into_iter().chain(&usage).collect();
+                route_checks.insert("prompt_only/ephemeral/usage_headroom".to_owned(),
+                    json!(installation.missing(&usage_check).await?));
+                if provider == Provider::Claude {
+                    let image = claude_launch(Permission::PromptOnly, Some("haiku"), None, "stream-json", Session::Ephemeral);
+                    route_checks.insert("prompt_only/ephemeral/image_input".to_owned(),
+                        json!(installation.missing(&[&account, &image]).await?));
+                }
+
                 for permission in [Permission::PromptOnly, Permission::WorkspaceRead] {
                     for (retention, session) in [
                         ("ephemeral", Session::Ephemeral),
@@ -2384,6 +2517,8 @@ mod schema_tests {
             reports: WIRE_REPORTS.try_with(Clone::clone).ok(),
             answer_deltas: false,
             run_usage: false,
+            usage_guard: None,
+            images: Vec::new(),
             max_turns,
             inventory_events: false,
             app_tools: None,
@@ -2681,6 +2816,8 @@ mod schema_tests {
             schema: None,
             schema_file: None,
             structured_output: None,
+            image_cleanup_error: None,
+            usage_readings: Vec::new(),
         };
         for _ in 0..crate::protocol::WRITER_QUEUE {
             state.publish(Some((EventKind::AnswerDelta, "x".to_owned())), true).unwrap();

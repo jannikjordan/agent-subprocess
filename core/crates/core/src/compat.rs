@@ -540,6 +540,18 @@ impl<'a> Installation<'a> {
         Ok(())
     }
 
+    /// Enforce the selected image route's floor without leaking an ordinary
+    /// compatibility error in place of its input refusal.
+    pub(crate) async fn require_image_version(&self, minimum: [u32; 3]) -> Result<()> {
+        self.require_version(minimum, crate::image_input::FEATURE).await.map_err(|error| {
+            if matches!(error.code(), Some("timeout" | "cancelled")) {
+                error
+            } else {
+                crate::image_input::unsupported().into()
+            }
+        })
+    }
+
     /// Read commands declared in the named parent's Commands section.
     pub(crate) async fn declared_commands(&self, parent: &str) -> Result<BTreeSet<String>> {
         let args = [parent.to_owned(), "--help".to_owned()];

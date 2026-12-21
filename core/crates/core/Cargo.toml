@@ -22,6 +22,9 @@ schema-fixtures = []
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "io-util"] }
+flate2 = "1.1.11"
+png = "0.18.1"
+jpeg-decoder = { version = "0.3.2", default-features = false }
 toml = { workspace = true, features = ["std", "parse", "serde", "display"] }
 
 [target.'cfg(unix)'.dependencies]

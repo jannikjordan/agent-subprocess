@@ -1,0 +1,8 @@
+{
+  "method": "account/updated",
+  "params": {
+    "reason": "workspace_routing_ready",
+    "authMode": "chatgpt",
+    "planType": "plus"
+  }
+}

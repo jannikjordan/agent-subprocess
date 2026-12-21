@@ -496,6 +496,28 @@ pub async fn run_child(
     .await
 }
 
+tokio::task_local! {
+    static CLEANUP_UNCONFIRMED: std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Note cleanup that outlives the grace period while retaining ownership of
+/// the process until the normal runner confirms settlement.
+pub(crate) async fn run_child_with_settlement(
+    invocation: Invocation<'_>,
+    on_record: &mut RecordHandler<'_>,
+    stop: &Stop,
+    deadline: Instant,
+    on_started: Option<&mut dyn FnMut()>,
+) -> (Result<Exit>, bool) {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let unconfirmed = Arc::new(AtomicBool::new(false));
+    let outcome = CLEANUP_UNCONFIRMED.scope(
+        Arc::clone(&unconfirmed),
+        run_child(invocation, on_record, stop, deadline, on_started),
+    ).await;
+    (outcome, unconfirmed.load(Ordering::Acquire))
+}
+
 /// Snapshot used by both the restricted process and its native store lookup.
 pub(crate) fn restricted_environment() -> Vec<(OsString, OsString)> {
     if let Ok(env) = CHILD_ENVIRONMENT.try_with(Clone::clone) {
@@ -544,7 +566,13 @@ pub(crate) async fn run_child_in<T>(
     if hooks::enabled(hooks::EXIT_GATE) {
         hooks::pause_at(&format!("{label}-cleanup")).await;
     }
-    cleanup(&mut child).await;
+    if let Ok(unconfirmed) = CLEANUP_UNCONFIRMED.try_with(std::sync::Arc::clone) {
+        cleanup_with_notice(&mut child, Some(&|| {
+            unconfirmed.store(true, std::sync::atomic::Ordering::Release);
+        })).await;
+    } else {
+        cleanup(&mut child).await;
+    }
     outcome
 }
 

@@ -106,6 +106,20 @@ impl Decimal {
         })
     }
 
+    /// Test a nonnegative decimal against an integer without rounding.
+    pub(crate) fn at_most(self, limit: u128) -> bool {
+        if self.negative {
+            return false;
+        }
+        if self.exponent >= 0 {
+            self.coefficient * 10u128.pow(self.exponent as u32) <= limit
+        } else {
+            10u128.checked_pow((-self.exponent) as u32)
+                .and_then(|scale| limit.checked_mul(scale))
+                .is_none_or(|scaled| self.coefficient <= scaled)
+        }
+    }
+
     /// Return the exact signed integer when the value has no fractional part.
     pub(crate) fn as_i64(self) -> Option<i64> {
         if self.exponent < 0 {

@@ -18,7 +18,7 @@ from typing import Literal
 
 from . import _protocol_tables
 from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
-from ._run_rules import preflight
+from ._run_rules import preflight, snapshot_usage_guard
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
     AppToolEvent,
@@ -115,6 +115,7 @@ class Session:
         *,
         _core: CoreLocation | None = None,
     ):
+        request = snapshot_usage_guard(request)
         startup_error = None
         try:
             self._tags = _snapshot_tags(request.tags)
@@ -134,7 +135,8 @@ class Session:
         self._available = asyncio.Event()
         self._control_bytes = 0
         self._control_sizes: dict[int, int] = {}
-        self._configured = request.permissions == "user_cli"
+        operation = RunOperation(self.run_id, replace(request, tags=None), executable, startup_error=startup_error)
+        self._configured = operation.configured
         self._policy = request.approval_policy
         self._policy_tasks: set[asyncio.Task] = set()
         self._approvals: set[str] = set()
@@ -151,7 +153,7 @@ class Session:
         self._receipts = None
         self._transport = CoreTransport(
             core,
-            RunOperation(self.run_id, replace(request, tags=None), executable, startup_error=startup_error),
+            operation,
             self._on_frame,
             on_settled=self._publish,
             **({"session_sink": self._on_control, "session_negotiate": self._negotiate} if self._configured else {}),

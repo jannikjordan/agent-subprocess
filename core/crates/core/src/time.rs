@@ -207,6 +207,14 @@ fn parse_date(text: &str) -> Option<(i64, &str)> {
 /// An ISO 8601 date and time with an offset, converted to UTC.
 /// A value without an offset is rejected, as the reference package does.
 pub fn from_iso(value: &Value) -> Option<String> {
+    let utc = from_iso_micros(value)?;
+    format(
+        utc.div_euclid(MICROS),
+        u32::try_from(utc.rem_euclid(MICROS)).ok()?,
+    )
+}
+
+pub(crate) fn from_iso_micros(value: &Value) -> Option<i64> {
     let text = value.as_str()?;
     if !text.is_ascii() {
         return None;
@@ -221,11 +229,8 @@ pub fn from_iso(value: &Value) -> Option<String> {
     let (clock, offset) = time.split_at(split);
     let (seconds, micros) = parse_clock(clock)?;
     let local = (days * 86_400 + seconds) * MICROS + i64::from(micros);
-    let utc = local - parse_offset(offset)?;
-    format(
-        utc.div_euclid(MICROS),
-        u32::try_from(utc.rem_euclid(MICROS)).ok()?,
-    )
+    let utc = local.checked_sub(parse_offset(offset)?)?;
+    (MIN_SECONDS..=MAX_SECONDS).contains(&utc.div_euclid(MICROS)).then_some(utc)
 }
 
 #[cfg(test)]

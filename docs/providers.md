@@ -35,6 +35,8 @@ coverage and limits.
 | [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
 | [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | N | N | N | N | N |
+| [Subscription usage guard](#subscription-usage-guard) [11] | P | P | P | P | P | P |
+| [Image input](#image-input) [12] | P | R | P | R | P | R |
 | [Native run turn limit](#native-turn-limit) | R | R | R | R | R | R |
 | [Structured output](#structured-output) [6] | S | S | S | S | S | S |
 | [Task reports](#task-reports) [6] | R | S | R | S | R | S |
@@ -1126,3 +1128,25 @@ known tool lists.
 Codex run adapters currently have no MCP inventory RPC. The SDK reports
 inventory as unavailable for Codex and for Claude runs without usable
 metadata. An observed empty inventory is represented by empty lists.
+
+## Subscription usage guard
+
+[11] The table tracks verified subscription readings for fresh ephemeral
+restricted `prompt_only` runs. Every reading row is pending. On an
+eligible pending route the default policy refuses unavailable readings.
+Explicit `on_unavailable="allow"` still requires independently verified
+subscription authentication and safe inference routing. Configured,
+app-tools, persistent, resume and workspace-read routes are excluded
+from this initial qualification. Token accounting has a separate
+[run usage contract](#run-usage).
+[Live witnesses](verification.md#subscription-usage-guard)
+
+## Image input
+
+[12] Claude candidates use fresh ephemeral restricted `prompt_only`
+with explicit `haiku`. The resolved canonical model, positive held-turn
+acceptance, exact once-only release, and cleanup each require live
+evidence. Codex image input is excluded before CLI discovery, including
+exec, resume and App Server. The `image_generation` native tool has
+independent qualification.
+[Live witnesses](verification.md#image-input-qualification)

@@ -32,6 +32,8 @@ pub const FEATURES: &[&str] = &[
     "run_user_cli",
     RUN_USAGE,
     crate::turn_limit::FEATURE,
+    crate::usage_headroom::FEATURE,
+    crate::image_input::FEATURE,
     "session",
     "interactive",
     "interactive_event_credit",
@@ -84,6 +86,8 @@ pub struct RunFrame {
     pub(crate) answer_deltas: bool,
     pub(crate) run_usage: bool,
     pub(crate) max_turns: Option<i32>,
+    pub(crate) usage_guard: Option<crate::usage_headroom::Guard>,
+    pub(crate) images: Vec<crate::image_input::Image>,
     pub(crate) inventory_events: bool,
     pub(crate) app_tools: Option<crate::providers::claude_session::app_tools::Config>,
     pub(crate) native_web_search: bool,
@@ -428,6 +432,8 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                     .and_then(|turns| i32::try_from(turns).ok())
                     .filter(|&turns| turns > 0).ok_or(())
             }).transpose()?,
+            usage_guard: crate::usage_headroom::Guard::parse(frame.get("max_used_percent"), frame.get("on_unavailable"))?,
+            images: crate::image_input::parse(frame.get("images"))?,
             native_web_search: frame
                 .get("native_tools")
                 .and_then(Value::as_array)
@@ -822,6 +828,9 @@ const RUN: &[Field] = &[
     payload("answer_deltas"),
     payload(RUN_USAGE),
     raw_payload(crate::turn_limit::FEATURE),
+    raw_payload("max_used_percent"),
+    consent("on_unavailable"),
+    raw_payload("images"),
     payload("native_tools"),
     payload("tool_inventory"),
     raw_payload("app_tools"),
@@ -1249,6 +1258,8 @@ pub(crate) struct RunResult {
     pub(crate) usage: Option<Map<String, Value>>,
     pub(crate) usage_summary: Option<RunUsage>,
     pub(crate) partial_text: Option<String>,
+    pub(crate) usage_readings: Vec<crate::auth::Window>,
+    pub(crate) image_cleanup_error: Option<&'static str>,
     pub(crate) tool_inventory: Option<ToolInventory>,
     // Keep exact decimals out of serde_json::Value through the final write.
     pub(crate) structured_output: Option<Box<RawValue>>,
@@ -1274,6 +1285,16 @@ impl Serialize for RunResult {
         if let Some(partial_text) = &self.partial_text {
             result.serialize_entry("limits_hit", &[crate::turn_limit::FEATURE])?;
             result.serialize_entry("partial_text", partial_text)?;
+        }
+        if !self.usage_readings.is_empty() {
+            let readings: Vec<_> = self.usage_readings.iter().map(crate::auth::Window::to_json).collect();
+            result.serialize_entry("usage_readings", &readings)?;
+        }
+        if let Some(reason) = self.image_cleanup_error {
+            result.serialize_entry("image_cleanup_error", &json!({
+                "code": "image_cleanup_failed",
+                "reason": reason,
+            }))?;
         }
         if let Some(inventory) = &self.tool_inventory {
             result.serialize_entry("tool_inventory", inventory)?;
@@ -2122,6 +2143,8 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         partial_text: None,
         tool_inventory: None,
         structured_output: None,
+        usage_readings: Vec::new(),
+        image_cleanup_error: None,
     }
 }
 
@@ -2822,6 +2845,8 @@ mod tests {
             partial_text: None,
             tool_inventory: None,
             structured_output: None,
+            usage_readings: Vec::new(),
+            image_cleanup_error: None,
         });
         tokio::time::advance(std::time::Duration::from_secs(6)).await;
         let mut queue = writer.shared.0.lock().unwrap();

@@ -14,6 +14,8 @@ use std::ffi::OsString;
 use std::path::Path;
 use tokio::time::Instant;
 
+pub(crate) mod guard;
+
 const MAX_STATUS_BYTES: usize = 65_536;
 const CODEX_PLANS: [&str; 15] = [
     "go",
@@ -41,7 +43,7 @@ pub enum LimitKind {
 }
 
 impl LimitKind {
-    const ALL: [Self; 2] = [Self::Session, Self::Weekly];
+    pub(crate) const ALL: [Self; 2] = [Self::Session, Self::Weekly];
 
     fn minutes(self) -> u32 {
         match self {
@@ -50,7 +52,7 @@ impl LimitKind {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Session => "session",
             Self::Weekly => "weekly",
@@ -605,6 +607,17 @@ pub(crate) async fn claude_account(
     deadline: Instant,
     bound_store: Option<&crate::claims::Store>,
 ) -> Result<ClaudeAccount> {
+    claude_account_with(argv, cwd, stop, deadline, bound_store, false).await
+}
+
+async fn claude_account_with(
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+    bound_store: Option<&crate::claims::Store>,
+    usage_guard: bool,
+) -> Result<ClaudeAccount> {
     let mut status = Vec::new();
     let mut collect = |record: &[u8]| {
         if status.len() + record.len() > MAX_STATUS_BYTES {
@@ -634,11 +647,27 @@ pub(crate) async fn claude_account(
         records: crate::process::RecordMode::Json,
         label: hook_label!("account"),
     };
-    let exit_code = run_child(invocation, &mut collect, stop, deadline, None)
-        .await?
-        .complete()?
-        .code;
-    let data = object(&status, &CLAUDE_STATUS)?;
+    let exit_code = if usage_guard {
+        let (exit, unconfirmed) = crate::process::run_child_with_settlement(invocation, &mut collect, stop, deadline, None).await;
+        let exit = exit?.complete()?;
+        if unconfirmed || crate::process::settle_orphans(deadline).await.is_err() {
+            return Err(guard::probe_failed().into());
+        }
+        exit.code
+    } else {
+        run_child(invocation, &mut collect, stop, deadline, None).await?.complete()?.code
+    };
+    let data = if usage_guard {
+        guard::strict_record(&status, MAX_STATUS_BYTES)?.as_object().cloned().ok_or_else(guard::probe_failed)?
+    } else {
+        object(&status, &CLAUDE_STATUS)?
+    };
+    if usage_guard {
+        let account = decode_claude_account(&data, exit_code, true)?;
+        if !matches!(account, ClaudeAccount::Eligible(_)) {
+            return Ok(account);
+        }
+    }
     if let Some(store) = bound_store {
         let path = data
             .get("configDirectory")

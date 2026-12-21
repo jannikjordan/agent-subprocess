@@ -4,6 +4,14 @@
 
 ### Added
 
+- Added the opt-in subscription usage guard and typed quota readings.
+  Reading support awaits provider and platform qualification. (#251)
+  [Subscription usage guard](docs/session-contract.md#subscription-usage-guard)
+- Added immutable PNG and JPEG attachments to the Python prompt API and
+  image input negotiation. Claude routes await live qualification. Codex
+  returns `unsupported_input` before CLI discovery. (#252)
+  [Image input](docs/session-contract.md#image-input)
+
 - One-shot runs expose typed `RunUsage` readings and terminal summaries
   when their core supports the extension. SDK-local request tags follow
   events, approval receipts and the result. (#250)

@@ -170,6 +170,8 @@ impl Fake {
             answer_deltas: false,
             run_usage: false,
             max_turns: None,
+            usage_guard: None,
+            images: Vec::new(),
         }
     }
 
