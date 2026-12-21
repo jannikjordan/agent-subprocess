@@ -714,14 +714,31 @@ def fast_forward_dev(repo: str, main: str) -> bool:
     return True
 
 
+def retract_dev_status(repo: str, main: str) -> None:
+    """Turn a ci-ok (dev) success red on a main commit dev did not take.
+
+    It would otherwise vouch for that commit after dev has diverged.
+    """
+    latest = next((item for item in paged(repo, f"commits/{main}/statuses")
+                   if item["context"] == status_context("dev")), None)
+    if latest and latest["state"] == "success" and (latest.get("creator") or {}).get("login") == BOT:
+        post_status(repo, main, "dev", "failure", "Dev was not fast-forwarded to this commit",
+                    latest["target_url"])
+
+
 def close_obsolete_sync_prs(repo: str) -> None:
-    """Close a sync PR left open after dev was fast-forwarded. Never fails."""
+    """Close an open sync PR whose main snapshot dev already contains. Never fails."""
     try:
         head = f"{repo.split('/')[0]}:{SYNC_BRANCH}"
         for pr in paged(repo, "pulls", state="open", head=head):
-            if is_sync_pr(pr, repo, base=None):
+            if not is_sync_pr(pr, repo, base=None):
+                continue
+            # A generated sync head is the child of its main snapshot.
+            sha = pr["head"]["sha"]
+            parents = api(repo, f"git/commits/{sha}")["parents"]
+            if dev_contains(parents[0]["sha"] if len(parents) == 1 else sha):
                 github("pr", "close", str(pr["number"]), "--repo", repo,
-                       "--comment", "Dev was fast-forwarded to main. This sync is not needed.")
+                       "--comment", "Dev already contains this main commit. This sync is not needed.")
     except (ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"Could not close an obsolete sync PR. {error}", flush=True)
 
@@ -730,14 +747,15 @@ def sync_dev(repo: str) -> tuple[str, int, str] | None:
     """Sync dev under the shared lock: fast-forward it, or hand off the exact commits of a sync PR."""
     main = git("rev-parse", "HEAD")
     if dev_contains(main):
-        return
-    git("merge-base", main, "FETCH_HEAD")
-    if fast_forward_dev(repo, main):
         close_obsolete_sync_prs(repo)
         return
+    git("merge-base", main, "FETCH_HEAD")
     # A push can succeed although its response was lost.
-    if dev_contains(main):
+    if fast_forward_dev(repo, main) or dev_contains(main):
+        close_obsolete_sync_prs(repo)
         return
+    # Also covers a run that stopped between the status and the push.
+    retract_dev_status(repo, main)
     for _ in range(2):
         number, head, previous = update_sync_pr(repo, main)
         pr, state = sync_mergeability(repo, number, main, head, previous)

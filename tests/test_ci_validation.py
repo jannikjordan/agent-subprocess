@@ -600,12 +600,13 @@ class FastForwardTest(unittest.TestCase):
 
     def sync(self, *, parents=None, trees=("tree", "tree"), prs=None, verdict="success", up_to_date=True,
              dev_ancestor=True, pushes=(), post_fails=False, contains=(False, False), leftover=(),
-             close_fails=False):
+             close_fails=False, statuses=(), retract_fails=False, parents_in_dev=True):
         """Run sync_dev with the real posting helper. Return its result and the steps.
 
-        A False in `pushes` rejects that push attempt.
+        A False in `pushes` rejects that push attempt. `statuses` are on main before
+        the run. `contains` answers each check of main against dev.
         """
-        events, pushes = [], list(pushes)
+        events, pushes, posted, contains = [], list(pushes), list(statuses), list(contains)
 
         def git(*args):
             if args[:2] == ("rev-parse", "HEAD"):
@@ -632,18 +633,24 @@ class FastForwardTest(unittest.TestCase):
             return verdict, dispatched_suite(9, 1) if verdict == "success" else None
 
         def api(repo, path, *args):
-            self.assertEqual((path, list(args[3::2])), (f"statuses/{MAIN}", [
-                "context=ci-ok (dev)", "state=success", "description=Release PR #17",
-                f"target_url=https://github.com/{REPO}/actions/runs/9/attempts/1",
-            ]))
-            events.append("status")
-            if post_fails:
+            if path == f"git/commits/{CHILD}":
+                return {"parents": [{"sha": OLDER}]}
+            fields = dict(item.split("=", 1) for item in args[3::2])
+            self.assertEqual((path, fields["context"], fields["target_url"]), (
+                f"statuses/{MAIN}", "ci-ok (dev)", f"https://github.com/{REPO}/actions/runs/9/attempts/1",
+            ))
+            state = fields["state"]
+            events.append("status" if state == "success" else state)
+            if post_fails if state == "success" else retract_fails:
                 raise subprocess.CalledProcessError(1, "gh")
+            posted.insert(0, commit_status(state, run_id=9, context="ci-ok (dev)"))
             return {}
 
         def paged(repo, path, **query):
             if path == "pulls":
                 return list(leftover)
+            if path == f"commits/{MAIN}/statuses":
+                return list(posted)
             return [self.released_pr()] if prs is None else prs
 
         def github(*args):
@@ -658,7 +665,8 @@ class FastForwardTest(unittest.TestCase):
             patch.object(ci, "github", side_effect=github),
             patch.object(ci, "head_verdict", side_effect=head_verdict),
             patch.object(ci, "is_ancestor", side_effect=is_ancestor),
-            patch.object(ci, "dev_contains", side_effect=list(contains)),
+            patch.object(ci, "dev_contains",
+                         side_effect=lambda sha: parents_in_dev if sha == OLDER else contains.pop(0)),
             patch.object(ci.time, "sleep"),
             patch.object(ci, "update_sync_pr", return_value=(7, CHILD, MAIN)) as update,
             patch.object(ci, "sync_mergeability", return_value=(sync_pr(CHILD), "open")),
@@ -697,9 +705,28 @@ class FastForwardTest(unittest.TestCase):
         self.assertEqual(self.sync(post_fails=True), (self.PULL_REQUEST, ["status"] * ci.STATUS_ATTEMPTS))
         self.assertEqual(self.sync(pushes=[False]), (None, ["status", "push", "push"]))
         # Dev moved or GitHub refuses the push: both attempts are rejected.
-        self.assertEqual(self.sync(pushes=[False, False]), (self.PULL_REQUEST, ["status", "push", "push"]))
+        self.assertEqual(self.sync(pushes=[False, False]),
+                         (self.PULL_REQUEST, ["status", "push", "push", "failure"]))
         self.assertEqual(self.sync(pushes=[False, False], contains=(False, True)),
                          (None, ["status", "push", "push"]))
+
+    def test_a_failing_retraction_stops_the_sync(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.sync(pushes=[False, False], retract_fails=True)
+
+    def test_a_later_run_retracts_the_status_an_interrupted_one_left(self):
+        left = [commit_status(run_id=9, context="ci-ok (dev)")]
+        self.assertEqual(self.sync(dev_ancestor=False, statuses=left), (self.PULL_REQUEST, ["failure"]))
+        for statuses in (
+            [commit_status("failure", run_id=9, context="ci-ok (dev)"), *left],
+            [commit_status(run_id=9, context="ci-ok (dev)", creator="human")],
+        ):
+            with self.subTest(statuses=statuses):
+                self.assertEqual(self.sync(dev_ancestor=False, statuses=statuses), (self.PULL_REQUEST, []))
+
+    def test_a_rerun_on_a_synced_dev_closes_the_leftover_pr(self):
+        self.assertEqual(self.sync(contains=(True,), leftover=[sync_pr(CHILD)]), (None, [("pr", "close", "7")]))
+        self.assertEqual(self.sync(contains=(True,), leftover=[sync_pr(CHILD)], parents_in_dev=False), (None, []))
 
     def test_closes_a_leftover_sync_pr_and_never_fails_on_it(self):
         foreign = {**sync_pr(CHILD), "number": 8, "user": {"login": "human"}}
@@ -837,6 +864,7 @@ class SyncTest(unittest.TestCase):
                 patch.object(ci, "git", side_effect=[MAIN, OLDER, f"{CHILD}\t{ci.SYNC_REF}", "",
                                                      f"{OLDER}\nSync main into dev (#7)", OLDER, "", ""]) as git,
                 patch.object(ci, "fast_forward_dev", return_value=False),
+            patch.object(ci, "retract_dev_status"),
                 patch.object(ci, "dev_contains", return_value=False),
                 patch.object(ci, "paged", return_value=[]),
                 patch.object(ci, "is_ancestor", side_effect=[False, True]),
@@ -1002,6 +1030,7 @@ class SyncTest(unittest.TestCase):
             patch.object(ci, "git", return_value=MAIN),
             patch.object(ci, "dev_contains", side_effect=[False, False, False]),
             patch.object(ci, "fast_forward_dev", return_value=False),
+            patch.object(ci, "retract_dev_status"),
             patch.object(ci, "update_sync_pr", side_effect=[(6, "d" * 40, OLDER), (7, CHILD, MAIN)]) as update,
             patch.object(ci, "api", side_effect=[sync_pr(OLDER, merged=True), sync_pr(CHILD)]),
             patch.object(ci, "github") as gh,
@@ -1045,6 +1074,7 @@ class SyncTest(unittest.TestCase):
                 patch.object(ci, "sync_ref_is_owned", return_value=True),
                 patch.object(ci, "sync_commit", return_value=CHILD),
                 patch.object(ci, "fast_forward_dev", return_value=False),
+            patch.object(ci, "retract_dev_status"),
                 patch.object(ci, "dev_contains", return_value=False) as contains,
                 patch.object(ci, "api", side_effect=replies) as api,
                 patch.object(ci, "github") as gh,
@@ -1061,10 +1091,12 @@ class SyncTest(unittest.TestCase):
         with (
             patch.object(ci, "git", return_value=MAIN),
             patch.object(ci, "dev_contains", return_value=True) as contains,
+            patch.object(ci, "close_obsolete_sync_prs") as close,
             patch.object(ci, "update_sync_pr") as update,
         ):
             self.assertIsNone(ci.sync_dev(REPO))
             contains.assert_called_once_with(MAIN)
+            close.assert_called_once_with(REPO)
             update.assert_not_called()
 
     def test_finish_requires_the_exact_generated_child_of_a_main_snapshot(self):

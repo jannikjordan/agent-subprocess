@@ -399,10 +399,13 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   commit merged a release head that contained the previous main tip, both
   have the same tree, and the release PR's `ci-ok (main)` verdict verifies as
   for an approval. The job then posts `ci-ok (dev)` on the main commit and
-  pushes it to dev without force, so GitHub rejects the push if dev moved. A
-  sync PR left open is closed. The job log names the path and the reason.
+  pushes it to dev without force, so GitHub rejects the push if dev diverged.
+  If dev does not take the commit, the job turns that status to `failure`,
+  also on a later run. An open sync PR whose main commit is already in dev is
+  closed. The job log names the path and the reason.
 - Otherwise, or if GitHub refuses the push (the workflow token may lack the
   right to push workflow file changes), the sync goes through a PR.
+  That PR can still show approval prompts.
   **Release** opens or updates the bot's draft sync PR against
   `ci/bot-pr-base`, sets the base to dev and marks it ready. The PR head
   is a child of the selected main commit with the same tree. Release
