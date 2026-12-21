@@ -40,7 +40,7 @@ coverage and limits.
 | [Pre-terminal run usage](#run-usage) | N | S | N | S | N | S |
 | [Subscription usage guard](#subscription-usage-guard) [11] | P | P | P | P | P | P |
 | [Image input](#image-input) [12] | P | R | P | R | P | R |
-| [Native run turn limit](#native-turn-limit) | P | R | R | R | R | R |
+| [Native run turn limit](#native-turn-limit) | S | R | R | R | R | R |
 | [Structured output in fresh ephemeral runs](#structured-output) [6] | S | S | S | S | S | S |
 | [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | S | S | S | S |
 | [Task reports](#task-reports) [6] | S | S | R | S | R | S |
@@ -709,9 +709,9 @@ is limited to macOS. [Live verification matrix](verification.md#run-usage-qualif
 
 ## Native turn limit
 
-All routes currently return `limit_unsupported`. The first candidate is a
-fresh ephemeral Claude print run with `permissions="workspace_read"` on
-macOS and default options. It requires a passing live Haiku receipt.
+The qualified route is a fresh ephemeral Claude print run with
+`permissions="workspace_read"` on macOS and default options. Every other
+route returns `limit_unsupported`.
 Installation discovery and run inventory require Claude Code 2.1.353 or
 later and check the other flags in scoped help. Claude can accept
 `--max-turns` even when help omits it.
@@ -721,8 +721,8 @@ It can also report one more if its terminal reason is `max_turns`.
 Other counts above the cap return `protocol_error`. Extra turns may
 already have run by then.
 Claude `app_tools` with `max_turns` returns `limit_unsupported` before launch.
-On December 21, 2026, Claude Code 2.1.353 print help did not declare
-`--max-turns`, so the macOS candidate stayed unqualified.
+The route passed live with Haiku on December 21, 2026 on Claude Code
+2.1.353, whose print help does not declare `--max-turns`.
 [Verification](verification.md#native-turn-limit-qualification)
 
 ## List providers and usage

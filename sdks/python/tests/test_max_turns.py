@@ -104,10 +104,17 @@ class TurnLimitWireTest(unittest.TestCase):
 
     def test_unqualified_requests_and_invalid_counts_are_refused_statically(self):
         candidate = RunRequest("claude", Path.cwd(), Prompt.text("Synthetic."), permissions="workspace_read", max_turns=1)
-        with self.assertRaises(RunSettingError) as refused:
-            _run_rules.preflight(candidate, os="darwin")
-        self.assertEqual(refused.exception.code, "limit_unsupported")
-        self.assertTrue(refused.exception.remedy)
+        _run_rules.preflight(candidate, os="darwin")
+        evidence = _run_rules._tables.RUN_EVIDENCE - {
+            ("max_turns", "claude", "darwin", "workspace_read", "ephemeral")
+        }
+        for os_name, rows in (("linux", _run_rules._tables.RUN_EVIDENCE), ("win32", _run_rules._tables.RUN_EVIDENCE),
+                              ("darwin", evidence)):
+            with (self.subTest(os=os_name), patch.object(_run_rules._tables, "RUN_EVIDENCE", rows),
+                  self.assertRaises(RunSettingError) as refused):
+                _run_rules.preflight(candidate, os=os_name)
+            self.assertEqual(refused.exception.code, "limit_unsupported")
+            self.assertTrue(refused.exception.remedy)
         for options in ({"provider": "codex"}, {"permissions": "prompt_only"},
                         {"permissions": "user_cli", "workspace_trusted": True}, {"answer_deltas": True},
                         {"output_schema": {}}, {"session": "persistent"}):

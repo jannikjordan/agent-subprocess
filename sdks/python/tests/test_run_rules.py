@@ -70,8 +70,8 @@ class EvaluatorTest(unittest.TestCase):
         evidence = _protocol_tables.RUN_EVIDENCE
         for row in evidence:
             feature, provider, os_name, permissions, retention = row
-            if feature == "run_user_cli":
-                continue  # Manual route gating is checked by configured preflight tests.
+            if feature in ("run_user_cli", "max_turns"):
+                continue  # Their own preflight tests check the route gating.
             mode = RunMode(provider, os_name, permissions, retention, (feature,))
             with self.subTest(mode=mode), patch.object(_protocol_tables, "RUN_EVIDENCE", evidence - {row}):
                 code, message = refusal(mode)
@@ -302,8 +302,17 @@ class GeneratorTest(unittest.TestCase):
     def test_max_turns_receipt_enables_the_qualified_route(self):
         row = {"feature": "max_turns", "provider": "claude", "os": "darwin", "permissions": "workspace_read",
                "retention": "ephemeral", "receipt": "synthetic receipt"}
-        tables = self.generate(edit_routes=lambda rows: rows.append(row))
-        self.assertIn(("max_turns", "claude", "darwin", "workspace_read", "ephemeral"), tables["evidence"])
+        key = ("max_turns", "claude", "darwin", "workspace_read", "ephemeral")
+
+        def drop(rows):
+            rows[:] = [entry for entry in rows if entry["feature"] != "max_turns"]
+
+        def replace_row(rows):
+            drop(rows)
+            rows.append(row)
+
+        self.assertNotIn(key, self.generate(edit_routes=drop)["evidence"])
+        self.assertIn(key, self.generate(edit_routes=replace_row)["evidence"])
 
     def test_validation_templates_are_generated_and_consumed(self):
         from agent_subprocess import _wire
