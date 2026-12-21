@@ -217,7 +217,6 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     }
     if frame.get("permissions").and_then(Value::as_str) == Some("app_tools")
         || frame.contains_key("app_tools")
-        || frame.contains_key("host_policy_attested")
     {
         return crate::providers::claude_session::app_tools::config(frame).err();
     }
@@ -359,7 +358,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
         return Inbound::Invalid;
     };
     let scoped = matches!(frame.get("permissions").and_then(Value::as_str), Some("user_cli" | "app_tools"))
-        || frame.contains_key("app_tools") || frame.contains_key("host_policy_attested")
+        || frame.contains_key("app_tools")
         || frame.contains_key(crate::turn_limit::FEATURE)
         || frame
             .get("native_tools")
@@ -743,7 +742,6 @@ const OPEN_SESSION: &[Field] = &[
     consent("approval_policy"),
     payload("native_tools"),
     payload("app_tools"),
-    payload("host_policy_attested"),
     plain("executable"),
     plain("env_passthrough"),
     consent("trust_workspace"),
@@ -863,7 +861,6 @@ const RUN: &[Field] = &[
     payload("native_tools"),
     payload("tool_inventory"),
     raw_payload("app_tools"),
-    consent("host_policy_attested"),
     payload("approval_mode"),
     payload("acknowledge_unrestricted"),
     payload("env_passthrough"),
@@ -893,7 +890,6 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
         run_id,
         provider,
         scoped: presence.contains_key("app_tools")
-            || presence.contains_key("host_policy_attested")
             || presence.contains_key("workspace_trusted")
             || presence.contains_key(crate::turn_limit::FEATURE)
             || presence.contains_key("native_tools")

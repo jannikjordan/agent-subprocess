@@ -363,7 +363,6 @@ struct RunState<'a> {
     answer_bytes: usize,
     partial_text: Option<String>,
     inventory_events: bool,
-    app_policy: Option<Arc<claude_session::app_tools::Policy>>,
     writer: &'a Writer,
     claim: Option<Claim>,
     schema: Option<SchemaRun>,
@@ -750,10 +749,9 @@ async fn execute(
     check_executable(request.executable.as_deref())?;
     if let Some(config) = &request.app_tools {
         // Keep the control-stream driver off the legacy run futures' stack.
-        state.app_policy = Some(Box::pin(claude_session::app_tools::run(
+        return Box::pin(claude_session::app_tools::run(
             request, config, &cwd, &mut state.decoder, state.writer, stop, deadline,
-        )).await?);
-        return Ok(());
+        )).await;
     }
     let selection = match &opt_in {
         Some((selection, _)) => *selection,
@@ -1125,7 +1123,6 @@ pub struct RunOutcome {
     claim: Option<Claim>,
     schema_file: Option<SchemaFile>,
     claude_profile_directory: Option<ProfileDirectory>,
-    app_policy: Option<Arc<claude_session::app_tools::Policy>>,
     inventory_events: bool,
     structured_output: Option<Box<RawValue>>,
     partial_text: Option<String>,
@@ -1151,13 +1148,7 @@ impl RunOutcome {
 
     /// Publish the `finished` result after cleanup settles or reaches its bound.
     /// An invalid frame received during cleanup still wins.
-    pub async fn finish(
-        self,
-        writer: &Writer,
-        stop: &Stop,
-        cleanup: Option<Failure>,
-        deadline: Instant,
-    ) {
+    pub fn finish(self, writer: &Writer, stop: &Stop, cleanup: Option<Failure>) {
         drop(self.schema_file);
         let profile_cleanup = self
             .claude_profile_directory
@@ -1174,25 +1165,6 @@ impl RunOutcome {
         let mut error = self.error
             .or_else(|| image_cleanup_error.map(|_| image_input::cleanup_failed()))
             .or(cleanup).or(profile_cleanup).or(release_error);
-        let _permit = if error.is_none() && let Some(policy) = &self.app_policy {
-            let permit = match policy.admit(stop, deadline).await {
-                Ok(permit) => Some(permit),
-                Err(failure) => {
-                    error = Some(failure.into_failure());
-                    None
-                }
-            };
-            if error.is_none() {
-                error = if stop.is_set() {
-                    Some(Failure::cancelled())
-                } else {
-                    check_deadline(deadline).err()
-                };
-            }
-            permit
-        } else {
-            None
-        };
         if stop.reason() == Some(StopReason::Invalid) {
             error = Some(Failure::invalid_frame());
         }
@@ -1314,7 +1286,6 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         answer_bytes: 0,
         partial_text: request.max_turns.map(|_| String::new()),
         inventory_events: request.inventory_events,
-        app_policy: None,
         writer,
         claim: None,
         schema: None,
@@ -1365,7 +1336,6 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         claim: state.claim,
         schema_file: state.schema_file,
         claude_profile_directory,
-        app_policy: state.app_policy,
         inventory_events: state.inventory_events,
         structured_output: state.structured_output,
         partial_text: state.partial_text,
@@ -1853,7 +1823,7 @@ async fn provider_info_with_models(
     if operation == Some("run") && let Some(checks) = &mut info.feature_checks {
         if let Some(platform) = platform::current() {
             checks["run"]["app_tools"] = Box::pin(claude_session::app_tools::discovery(
-                provider, platform, executable, info.executable.as_deref(), stop, deadline,
+                provider, platform, executable, stop, deadline,
             )).await;
         }
     }
@@ -3173,7 +3143,6 @@ mod schema_tests {
             answer_bytes: 0,
             partial_text: Some(String::new()),
             inventory_events: false,
-            app_policy: None,
             writer: &Writer::new(),
             claim: None,
             schema: None,

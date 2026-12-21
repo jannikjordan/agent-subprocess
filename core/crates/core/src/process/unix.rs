@@ -1643,13 +1643,6 @@ impl Tree {
     /// the cleanup ends: by PID before the gate opened, as a confirmed group
     /// after.
     pub async fn start(&mut self) -> crate::failure::Result<()> {
-        self.start_with(None).await
-    }
-
-    pub(super) async fn start_with(
-        &mut self,
-        before_exec: Option<std::pin::Pin<Box<dyn std::future::Future<Output = crate::failure::Result<()>> + Send + '_>>>,
-    ) -> crate::failure::Result<()> {
         let Some(status) = self.status.as_mut() else {
             return Ok(());
         };
@@ -1674,9 +1667,6 @@ impl Tree {
             }
             if let Some(delay) = self.gate_delay {
                 tokio::time::sleep(delay).await;
-            }
-            if let Some(check) = before_exec {
-                check.await?;
             }
             if PANICKING.load(Ordering::SeqCst) {
                 return Err(io::Error::other("the core is stopping").into());

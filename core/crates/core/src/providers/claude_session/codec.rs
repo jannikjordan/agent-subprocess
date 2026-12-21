@@ -99,7 +99,7 @@ pub(super) fn prompt_match(frame: &Value, id: &str) -> Option<bool> {
     })
 }
 
-fn response(id: &str, payload: Value) -> Value {
+pub(super) fn response(id: &str, payload: Value) -> Value {
     json!({
         "type":"control_response",
         "response":{"subtype":"success", "request_id":id, "response":payload},

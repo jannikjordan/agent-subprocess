@@ -4,6 +4,8 @@ use crate::protocol::Inbound;
 use std::fs;
 use std::path::PathBuf;
 
+mod relay;
+
 const PROMPT: &str = "Synthetic app_tools prompt";
 const ID: &str = "00000000-0000-4000-8000-00000000c1a0";
 
@@ -11,7 +13,6 @@ struct Fake {
     _root: TemporaryDirectory,
     directory: PathBuf,
     workspace: PathBuf,
-    source: policy::Sources,
     request: Value,
 }
 
@@ -21,7 +22,7 @@ impl Fake {
         let directory = crate::platform::resolve(root.path()).unwrap();
         let workspace = directory.join("workspace");
         fs::create_dir(&workspace).unwrap();
-        let binary = crate::platform::resolve(&crate::evidence::schema_fake_cli()).unwrap();
+        let binary = crate::platform::resolve(crate::evidence::schema_fake_cli()).unwrap();
         let scenario = directory.join("scenario.json");
         fs::write(&scenario, json!({
             "version": "2.1.400 (Claude Code)",
@@ -32,19 +33,27 @@ impl Fake {
             }},
             "session": {"script": script, "eof_timeout_ms": 4000, "allow_unexpected": true},
         }).to_string()).unwrap();
-        let source = policy::fixture(&directory, &binary, scenario.to_str().unwrap().to_owned());
+        fs::create_dir(directory.join("credentials")).unwrap();
+        fs::write(
+            directory.join("server.json"),
+            json!({
+                "observe": "server.jsonl",
+                "session": {"script": serving(), "eof_timeout_ms": 4000, "allow_unexpected": true},
+            })
+            .to_string(),
+        )
+        .unwrap();
         let request = json!({
             "type": "run", "run_id": "app-tools", "provider": "claude", "cwd": workspace,
             "prompt": PROMPT, "permissions": "app_tools", "deadline_seconds": 10.0,
-            "model":"haiku", "executable": [binary, scenario], "host_policy_attested": true,
-            "app_tools": {"command": binary, "args": ["literal argv", ""], "allowed_tools": ["ping"]},
+            "model":"haiku", "executable": [binary, scenario],
+            "app_tools": {"command": binary, "args": [directory.join("server.json"), "--input-format", "stream-json", "literal argv", ""], "allowed_tools": ["ping"]},
             "tool_inventory": true, "run_usage": true,
         });
         Self {
             _root: root,
             directory,
             workspace,
-            source,
             request,
         }
     }
@@ -73,8 +82,8 @@ impl Fake {
         let (code, ()) = tokio::join!(
             crate::evidence::APP_TOOLS_TEST_MINIMUM.scope(
                 [2, 1, 353],
-                policy::TEST_SOURCES.scope(
-                    self.source.clone(),
+                process::CHILD_ENVIRONMENT.scope(
+                    self.environment(),
                     TEST_STARTUP_BUDGET.scope(Duration::from_secs(2), serve)
                 ),
             ),
@@ -91,8 +100,31 @@ impl Fake {
         )
     }
 
+    fn environment(&self) -> Vec<(OsString, OsString)> {
+        vec![
+            ("PATH".into(), "/bin:/usr/bin".into()),
+            ("HOME".into(), self.directory.clone().into()),
+            (
+                "CLAUDE_CONFIG_DIR".into(),
+                self.directory.join("credentials").into(),
+            ),
+        ]
+    }
+
     fn observed(&self) -> Vec<Value> {
-        fs::read_to_string(self.directory.join("observations.jsonl"))
+        self.log("observations.jsonl")
+    }
+
+    /// Requests and notifications that reached the app itself.
+    fn app_methods(&self) -> Vec<String> {
+        self.log("server.jsonl")
+            .iter()
+            .filter_map(|row| row["received"]["method"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn log(&self, name: &str) -> Vec<Value> {
+        fs::read_to_string(self.directory.join(name))
             .unwrap_or_default()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -108,16 +140,76 @@ fn response(body: Value) -> Value {
     json!({"send":{"type":"control_response","response":{"request_id":{"$var":"id"},"subtype":"success","response":body}}})
 }
 
+/// The app's side of the handshake. It offers one tool more than allowed.
+fn serving() -> Vec<Value> {
+    vec![
+        json!({"expect":{"id":1, "method":"initialize"}}),
+        json!({"send":{"jsonrpc":"2.0", "id":1, "result":{"protocolVersion":"2025-06-18",
+            "capabilities":{"tools":{"listChanged":true}, "prompts":{}}, "serverInfo":{"name":"synthetic", "version":"1"}}}}),
+        json!({"expect":{"method":"notifications/initialized"}}),
+        json!({"expect":{"id":2, "method":"tools/list"}}),
+        json!({"send":{"jsonrpc":"2.0", "id":2, "result":{"tools":[{"name":"ping"}, {"name":"unlisted"}]}}}),
+    ]
+}
+
+fn message(control: &str, rpc: Value) -> Value {
+    json!({"send":{"type":"control_request", "request_id":control, "request":{
+        "subtype":"mcp_message", "server_name":"app", "message":rpc}}})
+}
+
+fn answer(control: &str, rpc: Value) -> Value {
+    json!({"expect":{"type":"control_response", "response":{
+        "subtype":"success", "request_id":control, "response":{"mcp_response":rpc}}}})
+}
+
+fn call(control: &str, tool_use: &str, name: &str) -> Value {
+    message(
+        control,
+        json!({"jsonrpc":"2.0", "id":control, "method":"tools/call", "params":{
+        "name":name, "arguments":{"n":1}, "_meta":{"claudecode/toolUseId":tool_use}}}),
+    )
+}
+
 fn starting() -> Vec<Value> {
     vec![
         expect("initialize"),
+        message(
+            "m1",
+            json!({"jsonrpc":"2.0", "id":0, "method":"initialize", "params":{}}),
+        ),
+        answer(
+            "m1",
+            json!({"id":0, "result":{"capabilities":{"tools":{}}, "serverInfo":{"name":"synthetic"}}}),
+        ),
+        message(
+            "m2",
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+        ),
+        answer("m2", json!({"result":{}})),
+        message(
+            "m3",
+            json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}),
+        ),
+        answer("m3", json!({"id":1, "result":{"tools":[{"name":"ping"}]}})),
         response(json!({})),
         expect("mcp_status"),
     ]
 }
 
+/// Release the prompt and keep the next status poll open during the turn.
+fn released() -> Vec<Value> {
+    let mut script = starting();
+    let poll = expect("mcp_status");
+    script.extend([
+        response(json!({"mcpServers":[server("connected")]})),
+        json!({"expect":{"type":"user","message":{"content":PROMPT}}, "defer":[poll["expect"]]}),
+        poll,
+    ]);
+    script
+}
+
 fn server(status: &str) -> Value {
-    json!({"name":"app", "source":"dynamic", "status":status, "tools":[{"name":"ping"}]})
+    json!({"name":"app", "source":"sdk", "status":status, "tools":[{"name":"ping"}]})
 }
 
 fn init(fake: &Fake, native: &[&str]) -> Value {
@@ -126,7 +218,7 @@ fn init(fake: &Fake, native: &[&str]) -> Value {
         .collect();
     json!({"send":{"type":"system","subtype":"init","cwd":fake.workspace,"model":"claude-haiku-4-5",
         "permissionMode":"dontAsk","apiKeySource":"none","session_id":ID,"tools":tools,
-        "mcp_servers":[{"name":"app","source":"dynamic","status":"connected"}]}})
+        "mcp_servers":[{"name":"app","source":"sdk","status":"connected"}]}})
 }
 
 fn result() -> Value {
@@ -135,7 +227,11 @@ fn result() -> Value {
 }
 
 fn update(fake: &Fake, edit: impl FnOnce(&mut Value)) {
-    let path = fake.directory.join("scenario.json");
+    rewrite(fake, "scenario.json", edit);
+}
+
+fn rewrite(fake: &Fake, name: &str, edit: impl FnOnce(&mut Value)) {
+    let path = fake.directory.join(name);
     let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     edit(&mut scenario);
     fs::write(path, scenario.to_string()).unwrap();
@@ -201,7 +297,7 @@ async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
         ("absent app", json!({"mcpServers":[]}), "permission_denied"),
         (
             "extra server",
-            json!({"mcpServers":[server("connected"), {"name":"other","source":"dynamic","status":"connected"}]}),
+            json!({"mcpServers":[server("connected"), {"name":"other","source":"sdk","status":"connected"}]}),
             "permission_denied",
         ),
         (
@@ -211,28 +307,28 @@ async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
         ),
         (
             "extra tool",
-            json!({"mcpServers":[{"name":"app","source":"dynamic","status":"connected","tools":[{"name":"ping"},{"name":"lookup"}]}]}),
+            json!({"mcpServers":[{"name":"app","source":"sdk","status":"connected","tools":[{"name":"ping"},{"name":"lookup"}]}]}),
             "permission_denied",
         ),
         (
             "missing tool",
-            json!({"mcpServers":[{"name":"app","source":"dynamic","status":"connected","tools":[]}]}),
+            json!({"mcpServers":[{"name":"app","source":"sdk","status":"connected","tools":[]}]}),
             "permission_denied",
         ),
         (
             "duplicate tool",
-            json!({"mcpServers":[{"name":"app","source":"dynamic","status":"connected","tools":[{"name":"ping"},{"name":"ping"}]}]}),
+            json!({"mcpServers":[{"name":"app","source":"sdk","status":"connected","tools":[{"name":"ping"},{"name":"ping"}]}]}),
             "protocol_error",
         ),
         (
             "missing tools field",
-            json!({"mcpServers":[{"name":"app","source":"dynamic","status":"connected"}]}),
+            json!({"mcpServers":[{"name":"app","source":"sdk","status":"connected"}]}),
             "protocol_error",
         ),
         (
-            "wrong launch command",
-            json!({"mcpServers":[{"name":"app","source":"dynamic","status":"connected",
-                "config":{"command":"/synthetic/different"}, "tools":[{"name":"ping"}]}]}),
+            "wrong launch type",
+            json!({"mcpServers":[{"name":"app","source":"sdk","status":"connected",
+                "config":{"type":"stdio"}, "tools":[{"name":"ping"}]}]}),
             "permission_denied",
         ),
         (
@@ -245,7 +341,7 @@ async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
         "contradictory config transport",
         json!({
             "mcpServers":[{
-                "name":"app", "source":"dynamic", "status":"connected",
+                "name":"app", "source":"sdk", "status":"connected",
                 "config":{"type":"http"}, "tools":[{"name":"ping"}],
             }]
         }),
@@ -297,7 +393,7 @@ async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
         let wire = transcript(&fake);
         assert!(!wire.is_empty(), "{name}");
         assert!(
-            wire.iter().all(|frame| frame["type"] == "control_request"),
+            wire.iter().all(|frame| frame["type"] != "user"),
             "{name}: {wire:?}"
         );
     }
@@ -326,41 +422,58 @@ async fn app_tools_cancel_before_release_writes_zero_prompt_bytes() {
 }
 
 #[tokio::test]
-async fn app_tools_success_polls_pending_and_delivers_attested_inventory_and_calls() {
+async fn app_tools_relays_only_authorized_calls() {
     for native in [vec![], vec!["Read", "Grep", "Glob"]] {
-        let mut script = starting();
-        let active_poll = expect("mcp_status");
-        script.extend([
-            response(json!({"mcpServers":[server("pending")]})),
-            expect("mcp_status"),
-            response(json!({"mcpServers":[server("connected")]})),
-            json!({
-                "expect":{"type":"user","message":{"content":PROMPT}},
-                "defer":[active_poll["expect"]],
-            }),
-        ]);
+        let mut script = released();
+        // The CLI first reports the server as pending.
+        let first = script.len() - 3;
+        script.splice(
+            first..first,
+            [
+                response(json!({"mcpServers":[server("pending")]})),
+                expect("mcp_status"),
+            ],
+        );
         let mut fake = Fake::new(script);
         fake.request["app_tools"]["native_tools"] = json!(native);
-        let call = json!({"send":{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"mcp__app__ping","input":{}}]}}});
-        let settled = json!({"send":{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":true,"content":"Fixture denial"}]}}});
-        let mut terminal = result();
-        terminal["send"]["permission_denials"] =
-            json!([{"tool_name":"mcp__app__ping","tool_use_id":"toolu_1"}]);
+        let used = |id: &str, name: &str| {
+            json!({"send":{"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":id,"name":name,"input":{"n":1}}]}}})
+        };
+        let settled = |id: &str, error: bool| {
+            json!({"send":{"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":id,"is_error":error,"content":"Synthetic"}]}}})
+        };
         update(&fake, |scenario| {
             scenario["session"]["script"]
                 .as_array_mut()
                 .unwrap()
                 .extend([
                     init(&fake, &native),
-                    call.clone(),
-                    call,
-                    settled.clone(),
-                    settled,
-                    // Finish the turn while an active status poll is outstanding.
-                    active_poll,
-                    terminal,
+                    used("toolu_1", "mcp__app__ping"),
+                    call("c1", "toolu_1", "ping"),
+                    answer(
+                        "c1",
+                        json!({"id":"c1", "result":{"content":[{"type":"text","text":"pong"}]}}),
+                    ),
+                    call("c2", "toolu_1", "ping"),
+                    answer("c2", json!({"id":"c2", "error":{"code":-32602}})),
+                    settled("toolu_1", false),
+                    // The server offers this tool, but the request did not allow it.
+                    used("toolu_2", "mcp__app__unlisted"),
+                    call("c3", "toolu_2", "unlisted"),
+                    answer("c3", json!({"id":"c3", "error":{"code":-32602}})),
+                    settled("toolu_2", true),
+                    result(),
                     response(json!({"mcpServers":[server("connected")]})),
                 ])
+        });
+        rewrite(&fake, "server.json", |scenario| {
+            scenario["session"]["script"].as_array_mut().unwrap().extend([
+                json!({"expect":{"method":"tools/call", "params":{"name":"ping", "arguments":{"n":1},
+                    "_meta":{"claudecode/toolUseId":"toolu_1"}}}, "capture":{"rpc":"/id"}}),
+                json!({"send":{"jsonrpc":"2.0", "id":{"$var":"rpc"}, "result":{"content":[{"type":"text","text":"pong"}]}}}),
+            ])
         });
         let (result, events) = fake.run().await;
         assert_eq!(
@@ -369,41 +482,53 @@ async fn app_tools_success_polls_pending_and_delivers_attested_inventory_and_cal
             "{result:?}, {:?}",
             fake.observed()
         );
+        transcript(&fake);
         assert_eq!(result["text"], "Synthetic answer");
         assert_eq!(result["usage_summary"]["input_tokens"], 3);
         assert_eq!(result["tool_inventory"]["native_tools"], json!(native));
-        let inventories: Vec<_> = events
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "tool_inventory")
+                .count(),
+            2
+        );
+        let calls: Vec<_> = events
             .iter()
-            .filter(|event| event["kind"] == "tool_inventory")
+            .filter_map(|event| {
+                let call = event.get("app_tool")?;
+                Some((call["name"].as_str()?, call["phase"].as_str()?))
+            })
             .collect();
-        assert_eq!(inventories.len(), 2);
-        assert!(inventories[0]["tool_inventory"]["native_tools"].is_null());
-        let phases: Vec<_> = events
-            .iter()
-            .filter_map(|event| event["app_tool"]["phase"].as_str())
-            .collect();
-        assert_eq!(phases, ["call", "result", "denied"]);
-        let wire = transcript(&fake);
-        assert_eq!(wire[0]["request"]["subtype"], "initialize");
-        assert_eq!(wire[1]["request"]["subtype"], "mcp_status");
-        assert_eq!(wire[2]["request"]["subtype"], "mcp_status");
-        let (prompt, poll) = if wire[3]["type"] == "user" {
-            (&wire[3], &wire[4])
-        } else {
-            (&wire[4], &wire[3])
-        };
-        assert_eq!(prompt["type"], "user");
-        assert_eq!(prompt["message"]["content"], PROMPT);
-        assert_eq!(poll["type"], "control_request");
-        assert_eq!(poll["request"]["subtype"], "mcp_status");
+        assert_eq!(
+            calls,
+            [
+                ("ping", "call"),
+                ("ping", "result"),
+                ("ping", "denied"),
+                ("unlisted", "denied")
+            ]
+        );
+        assert_eq!(
+            fake.app_methods(),
+            [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call"
+            ]
+        );
+        let app = fake.log("server.jsonl");
+        assert_eq!(
+            app[0]["argv"],
+            json!(["--input-format", "stream-json", "literal argv", ""])
+        );
         let seen = fake.observed();
         let argv = seen
             .iter()
             .find(|row| row["kind"] == "session" && row.get("argv").is_some())
             .unwrap();
-        let mcp = json!({"mcpServers":{"app":{
-            "command":fake.request["app_tools"]["command"], "args":["literal argv",""], "type":"stdio"
-        }}}).to_string();
+        let mcp = json!({"mcpServers":{"app":{"type":"sdk", "name":"app"}}}).to_string();
         let tools = native.join(",");
         assert_eq!(
             argv["argv"],
@@ -454,6 +579,7 @@ async fn app_tools_post_prompt_init_refusals_accept_no_output() {
         ("apiKeySource", json!("api_key")),
         ("session_id", json!("noncanonical")),
         ("model", json!("unexpected")),
+        ("skills", json!(["synthetic"])),
     ];
     for (field, wrong) in fields.into_iter().chain([("missing", Value::Null)]) {
         let mut script = starting();
@@ -483,95 +609,11 @@ async fn app_tools_post_prompt_init_refusals_accept_no_output() {
                 .all(|event| matches!(event["kind"].as_str(), Some("started" | "tool_inventory"))),
             "{field}: {events:?}"
         );
-        assert_eq!(transcript(&fake)[2]["type"], "user", "{field}");
-    }
-}
-
-#[tokio::test]
-async fn app_tools_invalid_enrollment_and_managed_policy_launch_nothing() {
-    for name in [
-        "missing",
-        "missing lock",
-        "stale",
-        "mismatch",
-        "managed",
-        "unresolved",
-        "codex",
-    ] {
-        let mut fake = Fake::new(vec![]);
-        match name {
-            "missing" => fake.source.remove(),
-            "missing lock" => fs::remove_file(fake.directory.join("enrollment.lock")).unwrap(),
-            "stale" => fake.source.modify("expires_at", json!(1)),
-            "mismatch" => fake.source.modify("prefix", json!(["different"])),
-            "managed" => {
-                fs::create_dir(fake.source.managed()).unwrap();
-                fs::write(fake.source.managed().join("managed-mcp.json"), "{}").unwrap();
-            }
-            "unresolved" => {
-                fs::create_dir(fake.source.managed()).unwrap();
-                std::os::unix::fs::symlink(
-                    &fake.workspace,
-                    fake.source.managed().join("managed-settings.d"),
-                )
-                .unwrap();
-            }
-            "codex" => fake.request["provider"] = json!("codex"),
-            _ => unreachable!(),
-        }
-        let (result, _) = fake.run().await;
-        assert_eq!(
-            result["error"]["code"], "unsupported_setting",
-            "{name}: {result:?}"
-        );
-        assert!(fake.observed().is_empty(), "{name}: {:?}", fake.observed());
-    }
-}
-
-#[tokio::test]
-async fn app_tools_active_enrollment_invalidation_stops_a_quiet_run() {
-    for credential_change in [false, true] {
-        let mut script = starting();
-        script.extend([
-            response(json!({"mcpServers":[server("connected")]})),
-            json!({"expect":{"type":"user"}}),
-        ]);
-        let fake = Fake::new(script);
-        update(&fake, |scenario| {
-            scenario["session"]["script"]
-                .as_array_mut()
-                .unwrap()
-                .extend([
-                    init(&fake, &[]),
-                    json!({"touch":"initialized"}),
-                    json!({"wait_for_file":"never"}),
-                ])
-        });
-        let seen = fake.directory.join("initialized");
-        let source = &fake.source;
-        let credential = fake.directory.join("credentials/.credentials.json");
-        let (result, _) = fake
-            .run_with(|_| async move {
-                let by = Instant::now() + Duration::from_secs(8);
-                while !seen.exists() {
-                    assert!(Instant::now() < by);
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                if credential_change {
-                    fs::write(credential, "changed active synthetic login").unwrap();
-                } else {
-                    source.modify("policy_generation", json!("policy-2"));
-                }
-            })
-            .await;
-        assert_eq!(
-            result["error"]["reason"], "enrollment_changed",
-            "{result:?}"
-        );
         assert!(
             transcript(&fake)
                 .iter()
-                .any(|frame| frame["type"] == "user")
+                .any(|frame| frame["type"] == "user"),
+            "{field}"
         );
     }
 }
@@ -579,7 +621,6 @@ async fn app_tools_active_enrollment_invalidation_stops_a_quiet_run() {
 #[test]
 fn app_tools_raw_frame_rejects_duplicate_and_unknown_config_members() {
     let fake = Fake::new(vec![]);
-    let raw = fake.request.to_string();
     let mut frame = fake.request.clone();
     frame.as_object_mut().unwrap().remove("app_tools");
     let base = frame.to_string();
@@ -596,11 +637,6 @@ fn app_tools_raw_frame_rejects_duplicate_and_unknown_config_members() {
         };
         assert_eq!(parsed.selector_failure.unwrap().code, "invalid_request");
     }
-    let duplicate = format!(r#"{},"host_policy_attested":true}}"#, &raw[..raw.len() - 1]);
-    assert!(matches!(
-        crate::protocol::parse_frame(duplicate.as_bytes(), true),
-        Inbound::InvalidRun { .. }
-    ));
 }
 
 #[tokio::test]
@@ -686,7 +722,7 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
                 _ => unreachable!(),
             }
         });
-        let (result, events) = fake.run().await;
+        let (result, _) = fake.run().await;
         assert_eq!(result["status"], "failed", "{case}: {result:?}");
         assert_eq!(
             result["error"]["code"],
@@ -697,13 +733,6 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
                 _ => "protocol_error",
             },
             "{case}: {result:?}"
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event["app_tool"]["phase"] == "call")
-                .count(),
-            1
         );
     }
 }
@@ -757,214 +786,224 @@ async fn app_tools_cancellation_after_attestation_keeps_the_writer_closed() {
     assert_eq!(result["status"], "cancelled", "{result}");
     assert!(events.iter().any(|event| event["kind"] == "tool_inventory"));
     assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
-    assert_eq!(transcript(&fake).len(), 2);
+    assert!(
+        transcript(&fake)
+            .iter()
+            .all(|frame| frame["type"] != "user")
+    );
     assert!(fake.observed().iter().any(|row| row["stdin_eof"] == true));
 }
 
 #[tokio::test]
-async fn app_tools_revocation_at_the_held_writer_releases_no_prompt_bytes() {
-    let mut script = starting();
-    script.extend([
-        response(json!({"mcpServers":[server("connected")]})),
-        json!({"expect_eof": true}),
-    ]);
-    let fake = Fake::new(script);
-    let hold = Arc::new(transport::ApprovalHold::default());
-    let bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (result, _) = transport::TEST_PROMPT_HOLD
-        .scope(
-            Arc::clone(&hold),
-            transport::TEST_PROMPT_BYTES.scope(
-                Arc::clone(&bytes),
-                fake.run_with(|_| async {
-                    tokio::time::timeout(Duration::from_secs(8), hold.entered.notified())
-                        .await
-                        .unwrap();
-                    fake.source
-                        .modify("policy_generation", json!("revoked-at-writer"));
-                    hold.resume.notify_one();
-                }),
-            ),
-        )
-        .await;
-    assert_eq!(result["error"]["reason"], "enrollment_changed", "{result}");
-    assert!(result["text"].is_null());
-    assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
-    assert_eq!(transcript(&fake).len(), 2);
-    assert!(fake.observed().iter().any(|row| row["stdin_eof"] == true));
-}
-
-#[tokio::test]
-async fn app_tools_revocation_inside_final_check_withholds_success() {
-    let mut script = starting();
-    script.extend([
-        response(json!({"mcpServers":[server("connected")]})),
-        json!({"expect":{"type":"user"}}),
-    ]);
-    let fake = Fake::new(script);
-    update(&fake, |scenario| {
-        scenario["session"]["script"]
-            .as_array_mut()
-            .unwrap()
-            .extend([init(&fake, &[]), result()]);
-    });
-    let hold = Arc::new(transport::ApprovalHold::default());
-    let (outcome, _) = TEST_GENERATION_HOLD
-        .scope(
-            Arc::clone(&hold),
-            fake.run_with(|_| async {
-                tokio::time::timeout(Duration::from_secs(8), hold.entered.notified())
-                    .await
-                    .unwrap();
-                fake.source
-                    .modify("login_generation", json!("revoked-at-finish"));
-                hold.resume.notify_one();
-            }),
-        )
-        .await;
-    assert_eq!(outcome["status"], "failed", "{outcome}");
-    assert_eq!(outcome["error"]["reason"], "enrollment_changed", "{outcome}");
-    assert!(outcome["text"].is_null());
-    assert!(transcript(&fake).iter().any(|frame| frame["type"] == "user"));
-}
-
-#[tokio::test]
-async fn app_tools_rechecks_at_spawn_and_after_orphan_settlement() {
-    let fake = Fake::new(vec![]);
-    let source = fake.source.clone();
-    let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
-    let marked = attempts.clone();
-    let (refusal, _) = crate::run_test_hooks::BEFORE_SPAWN
-        .scope(
-            Box::new(move |_| {
-                marked.set(marked.get() + 1);
-                source.modify("policy_generation", json!("revoked-before-spawn"));
-                Ok(())
-            }),
-            fake.run(),
-        )
-        .await;
-    assert_ne!(attempts.get(), 0);
-    assert_eq!(refusal["error"]["reason"], "enrollment_changed");
-    assert!(fake.observed().is_empty());
-
-    let fake = Fake::new(vec![]);
-    let source = fake.source.clone();
-    let (refusal, _) = crate::run_test_hooks::BEFORE_PROVIDER_EXEC
-        .scope(
-            Box::new(move || source.modify("policy_generation", json!("revoked-before-exec"))),
-            fake.run(),
-        )
-        .await;
-    assert_eq!(
-        refusal["error"]["reason"], "enrollment_changed",
-        "{refusal}"
-    );
-    assert!(fake.observed().is_empty());
-
-    let mut script = starting();
-    script.extend([
-        response(json!({"mcpServers":[server("connected")]})),
-        json!({"expect":{"type":"user"}}),
-    ]);
-    let fake = Fake::new(script);
-    update(&fake, |scenario| {
-        scenario["session"]["script"]
-            .as_array_mut()
-            .unwrap()
-            .extend([init(&fake, &[]), result()])
-    });
-    let (entered, waiting) = tokio::sync::oneshot::channel();
-    let (resume, paused) = tokio::sync::oneshot::channel();
-    let (outcome, _) = crate::run_test_hooks::SETTLEMENT
-        .scope(
-            std::cell::RefCell::new(Some(crate::run_test_hooks::SettlementGate {
-                entered,
-                resume: paused,
-            })),
-            fake.run_with(|_| async {
-                waiting.await.unwrap();
-                fake.source
-                    .modify("policy_generation", json!("revoked-during-settlement"));
-                resume.send(()).unwrap();
-            }),
-        )
-        .await;
-    assert_eq!(
-        outcome["error"]["reason"], "enrollment_changed",
-        "{outcome}"
-    );
-    assert!(outcome["text"].is_null());
-}
-
-#[tokio::test]
-async fn app_tools_refuses_in_place_credential_changes() {
-    let fake = Fake::new(vec![]);
-    fs::write(
-        fake.directory.join("credentials/.credentials.json"),
-        "changed synthetic login",
-    )
-    .unwrap();
-    let (result, _) = fake.run().await;
-    assert_eq!(result["error"]["reason"], "enrollment_changed", "{result}");
-    assert!(fake.observed().is_empty());
-}
-
-#[tokio::test]
-async fn app_tools_discovery_checks_enrollment_and_uses_the_bound_environment() {
+async fn app_tools_discovery_probes_without_a_session() {
     process::start_test_spawner();
     let fake = Fake::new(vec![]);
     update(&fake, |scenario| {
-        scenario["record_env"] = json!(["CLAUDE_CONFIG_DIR", "ANTHROPIC_CONFIG_DIR"])
+        scenario["record_env"] = json!(["ANTHROPIC_CONFIG_DIR"])
     });
-    let binary = fake.request["executable"][0].as_str().unwrap();
-    let argv: Vec<_> = fake.request["executable"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap().to_owned())
-        .collect();
-    let (_, stop) = process::stop_channel();
-    let clocks = Instant::now() + Duration::from_secs(5);
+    let argv: Vec<String> = serde_json::from_value(fake.request["executable"].clone()).unwrap();
+    let (_handle, stop) = process::stop_channel();
     let query = || {
-        discovery(
-            Provider::Claude,
-            platform::current().unwrap(),
-            Some(&argv),
-            Some(binary),
-            &stop,
-            clocks,
+        crate::evidence::APP_TOOLS_TEST_MINIMUM.scope(
+            [2, 1, 353],
+            process::CHILD_ENVIRONMENT.scope(
+                fake.environment(),
+                discovery(
+                    Provider::Claude,
+                    platform::current().unwrap(),
+                    Some(&argv),
+                    &stop,
+                    Instant::now() + Duration::from_secs(8),
+                ),
+            ),
         )
     };
-    let facts = crate::evidence::APP_TOOLS_TEST_MINIMUM
-        .scope(
-            [2, 1, 353],
-            policy::TEST_SOURCES.scope(fake.source.clone(), query()),
-        )
-        .await;
+    let facts = query().await;
     assert!(facts["problem"].is_null(), "{facts}");
-    let observed = fake.observed();
-    let probes: Vec<_> = observed
-        .iter()
-        .filter(|row| row.get("argv").is_some())
-        .collect();
+    let probes = fake.observed();
     assert!(!probes.is_empty());
     assert!(
-        probes.iter().all(|row| row["env"]["CLAUDE_CONFIG_DIR"]
-            == json!(fake.directory.join("credentials"))
-            && row["env"]["ANTHROPIC_CONFIG_DIR"].is_string()
-            && row["kind"] != "session"),
+        probes
+            .iter()
+            .filter(|row| row.get("argv").is_some())
+            .all(|row| {
+                row["kind"] != "session" && row["env"]["ANTHROPIC_CONFIG_DIR"].is_string()
+            }),
         "{probes:?}"
     );
-    fake.source.remove();
-    let facts = crate::evidence::APP_TOOLS_TEST_MINIMUM
-        .scope(
-            [2, 1, 353],
-            policy::TEST_SOURCES.scope(fake.source.clone(), query()),
-        )
+    update(&fake, |scenario| {
+        scenario["version"] = json!("2.1.352 (Claude Code)")
+    });
+    assert!(query().await["problem"].is_string());
+}
+
+#[tokio::test]
+async fn app_tools_server_startup_failures_never_start_claude() {
+    let greeting = |result: Value| json!({"send":{"jsonrpc":"2.0", "id":1, "result":result}});
+    let mut missing = serving();
+    missing[4]["send"]["result"]["tools"] = json!([{"name":"unlisted"}]);
+    for (case, script) in [
+        ("no program", vec![]),
+        ("early exit", vec![json!({"exit":0})]),
+        ("no answer", vec![json!({"wait_for_file":"never"})]),
+        ("not a server", vec![json!({"stdout":"synthetic banner\n"})]),
+        (
+            "bad greeting",
+            vec![greeting(json!({"protocolVersion":"2025-06-18"}))],
+        ),
+        ("missing tool", missing),
+    ] {
+        let mut fake = Fake::new(vec![]);
+        rewrite(&fake, "server.json", |scenario| {
+            scenario["session"]["script"] = json!(script)
+        });
+        if case == "no program" {
+            fake.request["app_tools"]["command"] = json!(fake.directory.join("absent"));
+        }
+        let (result, _) = fake.run().await;
+        assert_eq!(
+            result["error"]["reason"], "app_server_startup",
+            "{case}: {result:?}"
+        );
+        assert!(
+            fake.observed().iter().all(|row| row["kind"] != "session"),
+            "{case}"
+        );
+    }
+}
+
+/// A run whose app server has received a call and then performs `steps`.
+fn calling(steps: Vec<Value>) -> Fake {
+    let fake = Fake::new(released());
+    update(&fake, |scenario| {
+        scenario["session"]["script"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                init(&fake, &[]),
+                json!({"send":{"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"toolu_1","name":"mcp__app__ping","input":{"n":1}}]}}}),
+                call("c1", "toolu_1", "ping"),
+                json!({"write_pid":"claude.pid"}),
+                json!({"wait_for_file":"never"}),
+            ])
+    });
+    rewrite(&fake, "server.json", |scenario| {
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script.push(json!({"expect":{"method":"tools/call"}}));
+        script.extend(steps);
+    });
+    fake
+}
+
+#[tokio::test]
+async fn app_tools_loses_a_server_that_exits_or_breaks_the_protocol() {
+    for step in [
+        json!({"exit":0}),
+        json!({"stdout":"not json\n"}),
+        json!({"stdout":"x", "repeat":server::MAX_FRAME + 1}),
+    ] {
+        let fake = calling(vec![step.clone()]);
+        let (result, _) = fake.run().await;
+        assert_eq!(
+            result["error"]["reason"], "app_server_lost",
+            "{step}: {result:?}"
+        );
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+async fn pid(path: PathBuf) -> i32 {
+    let by = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(pid) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.parse().ok())
+        {
+            return pid;
+        }
+        assert!(Instant::now() < by, "{} did not appear", path.display());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait longer than any deadline without reading stdin or honoring its end.
+fn stubborn() -> Vec<Value> {
+    let hold = json!({"wait_for_file":"never", "timeout_ms":60_000});
+    vec![
+        json!({"spawn":{"steps":[{"write_pid":"descendant.pid"}, hold]}}),
+        json!({"write_pid":"server.pid"}),
+        hold,
+    ]
+}
+
+#[tokio::test]
+async fn app_tools_cancel_reaps_a_server_that_ignores_eof_and_its_descendant() {
+    let fake = calling(stubborn());
+    let paths = ["server.pid", "descendant.pid"].map(|name| fake.directory.join(name));
+    let waiting = paths.clone();
+    let (result, _) = fake
+        .run_with(|stop| async move {
+            for path in waiting {
+                pid(path).await;
+            }
+            stop.request(process::StopReason::Cancel);
+        })
         .await;
-    assert!(facts["problem"].is_string());
-    assert_eq!(fake.observed(), observed);
+    assert_eq!(result["status"], "cancelled", "{result:?}");
+    for path in paths {
+        assert!(!alive(pid(path.clone()).await), "{}", path.display());
+    }
+    assert_eq!(fake.app_methods().last().unwrap(), "tools/call");
+}
+
+const KILLED_CORE: &str = "AGENT_SUBPROCESS_TEST_KILLED_CORE";
+
+#[tokio::test]
+async fn app_tools_core_kill_leaves_only_the_documented_residual() {
+    if let Some(pids) = std::env::var_os(KILLED_CORE) {
+        let fake = calling(stubborn());
+        std::os::unix::fs::symlink(&fake.directory, pids).unwrap();
+        fake.run().await;
+        return;
+    }
+    let root = TemporaryDirectory::for_test();
+    let link = root.path().join("fixture");
+    let mut core = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "providers::claude_session::app_tools::tests::app_tools_core_kill_leaves_only_the_documented_residual"])
+        .env(KILLED_CORE, &link)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let server = pid(link.join("server.pid")).await;
+    let descendant = pid(link.join("descendant.pid")).await;
+    let claude = pid(link.join("claude.pid")).await;
+    let directory = fs::canonicalize(&link).unwrap();
+    core.kill().unwrap();
+    core.wait().unwrap();
+    // Linux kills the direct child. macOS has no equivalent, and nothing
+    // reaches a descendant on either system.
+    let by = Instant::now() + Duration::from_secs(5);
+    while cfg!(target_os = "linux") && alive(server) {
+        assert!(Instant::now() < by, "the app server outlived the core");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(alive(descendant));
+    assert_eq!(alive(server), cfg!(target_os = "macos"));
+    // The fixture's processes write into the directory until they are gone.
+    for pid in [server, descendant, claude] {
+        // SAFETY: each process belongs to this test's fixture.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        while alive(pid) {
+            assert!(Instant::now() < by, "a fixture process survived");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
@@ -998,7 +1037,6 @@ async fn app_tools_revoked_writer_drains_only_control_bytes_through_eof() {
         .guarded_prompt_with(
             codec::user(PROMPT.to_owned(), None, ID),
             gate,
-            None,
             move |write| stop.with_reason(|stop| stop.is_none().then(write)),
         )
         .unwrap();

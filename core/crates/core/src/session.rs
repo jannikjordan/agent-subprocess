@@ -141,7 +141,7 @@ fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
 
 impl OpenSession {
     fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
-        if frame.contains_key("app_tools") || frame.contains_key("host_policy_attested") {
+        if frame.contains_key("app_tools") {
             return Err(invalid());
         }
         if let Some(failure) = crate::run_rules::native_tool_failure(
