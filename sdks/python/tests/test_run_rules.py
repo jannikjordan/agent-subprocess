@@ -78,6 +78,13 @@ class EvaluatorTest(unittest.TestCase):
                 self.assertEqual(code, "unsupported_setting")
                 self.assertIn("is unverified", message)
 
+    def test_missing_usage_receipts_have_one_reason_per_feature(self):
+        mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("run_usage", "live_usage"))
+        code, message = refusal(mode, lambda *_: False)
+        self.assertEqual(code, "unsupported_setting")
+        self.assertIn("Claude run_usage is unverified", message)
+        self.assertIn("Claude live_usage is unverified", message)
+
     def test_a_combination_names_every_feature_and_one_alternative_each(self):
         mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("reports", "output_schema"))
         self.assertEqual(refusal(mode), (
