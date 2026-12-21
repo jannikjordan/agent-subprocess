@@ -78,6 +78,13 @@ class EvaluatorTest(unittest.TestCase):
                 self.assertEqual(code, "unsupported_setting")
                 self.assertIn("is unverified", message)
 
+    def test_missing_usage_receipts_have_one_reason_per_feature(self):
+        mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("run_usage", "live_usage"))
+        code, message = refusal(mode, lambda *_: False)
+        self.assertEqual(code, "unsupported_setting")
+        self.assertIn("Claude run_usage is unverified", message)
+        self.assertIn("Claude live_usage is unverified", message)
+
     def test_a_combination_names_every_feature_and_one_alternative_each(self):
         mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("reports", "output_schema"))
         self.assertEqual(refusal(mode), (
@@ -192,7 +199,9 @@ class EvaluatorTest(unittest.TestCase):
         self.assertEqual(FEATURES, ("output_schema", "reports", "answer_deltas"))
         self.assertEqual({key: tuple(labels) for key, labels in _protocol_tables.RUN_LABELS.items()}, DOMAINS)
         data = json.loads(generator.RUN_EVIDENCE.read_text(encoding="utf-8"))
-        routes = data["routes"] + [row for row in data["configured_routes"] if row["enabled"]]
+        routes = data["routes"] + data["usage_routes"] + [
+            row for row in data["configured_routes"] if row["enabled"]
+        ]
         self.assertEqual(_protocol_tables.RUN_EVIDENCE, {
             tuple(row[key] for key in ("feature", *DOMAINS)) for row in routes
         })

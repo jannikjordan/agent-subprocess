@@ -106,8 +106,8 @@ before adding them.
 - Use the identity of the agent that did the work, set per commit. Claude
   uses `Claude <noreply@anthropic.com>` and Codex uses
   `Codex <codex@openai.com>`.
-- Open a draft PR into `dev` when a remote exists. Include the scope, checks,
-  remaining gaps and issue link where applicable. The Orchestrator can mark
+- Open a draft PR into `dev` when a remote exists. Use the
+  [PR template](.github/pull_request_template.md). The Orchestrator can mark
   it ready and integrate it after independent review and green required
   checks. The owner's approval on the final release head starts **Release**.
   GitHub enforces main's approval and check requirements at merge. **Release**
@@ -117,8 +117,7 @@ before adding them.
 - After integration, remove the merged work branch locally and on the remote.
   Confirm its head is reachable from the target and check active worktrees
   before deleting it. Preserve `dev`, `main` and branches with unmerged work.
-- Update [CHANGELOG.md](CHANGELOG.md) for public changes. Follow
-  [versioning and releases](docs/versioning.md) when preparing a release PR.
+- Follow the [changelog fragment and release guide](docs/versioning.md#release-notes).
 - The GitHub repository is public. Keep credentials, personal data and
   transcripts out of it. Use English in repository text. Keep rules in one place and update the affected docs
   when behavior changes.

@@ -22,8 +22,233 @@ NEW_METADATA = "sdks/python/pyproject.toml"
 OLD_METADATA = "pyproject.toml"
 TAG = "v0.2.1"
 REPO = "example/agent-subprocess"
-NOTES = "### Added\n\n- Café release notes.\n"
-CHANGELOG = f"# Changelog\n\n## 0.2.10\n\nOther notes\n\n## 0.2.1\n\n{NOTES}\n## 0.2.0\n\nOlder notes"
+TREE = f"https://github.com/{REPO}/blob"
+SHORT_NOTES = "### Added\n\n- Café release notes.\n"
+NOTES = f"{SHORT_NOTES}\n[Full changelog]({TREE}/{AFTER}/CHANGELOG.md#021)\n"
+CHANGELOG = f"""# Changelog
+
+## 0.2.10
+
+Other notes
+
+## 0.2.1
+
+### Added
+
+- Café release notes. Detail stays in the changelog.
+
+## 0.2.0
+
+Older notes
+"""
+
+
+class ReleaseNotesTest(unittest.TestCase):
+    def test_bracketed_labels_split_references_and_hashtag_continuations(self):
+        source = """## 0.2.1
+
+### Added
+
+- See [the [API] guide](docs/guide.md) and [the reference][SDK] for
+#usage examples. Details follow.
+
+[sdk]:
+  docs/sdk.md "SDK guide"
+"""
+        self.assertIn(
+            f"- See [the [API] guide]({TREE}/{AFTER}/docs/guide.md) and "
+            f'[the reference]({TREE}/{AFTER}/docs/sdk.md "SDK guide") for #usage examples.',
+            release.release_notes(source, "0.2.1", REPO, AFTER),
+        )
+
+    def test_migrated_usage_fragments_preserve_source_and_consumer_scope(self):
+        root = SCRIPT.parents[1]
+        body = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+        for name in ("250.added.md", "265.fixed.md"):
+            path = root / "changes" / name
+            if path.exists():
+                body += path.read_text(encoding="utf-8")
+        self.assertIn("One-shot runs expose typed `RunUsage` and terminal summaries", body)
+        self.assertIn("SDK request tags follow events, approval receipts, and results", body)
+        self.assertIn(
+            "Late Codex App Server usage updates clear omitted token counts in usage events "
+            "and terminal summaries", body,
+        )
+
+    def test_links_code_continuations_and_fenced_examples(self):
+        source = """## 0.3.0
+
+~~~markdown
+## 0.2.1
+### Fixed
+- Example.
+~~~
+
+## 0.2.1
+
+### Added
+
+- See [guide](docs/read.md "A title. With punctuation") before
+running ``run(`a. b`)`` and reading [the reference][SDK]. Details follow.
+
+- Use [shortcut] and [SDK][].
+
+[sdk]: docs/sdk.md 'SDK. Guide'
+[shortcut]: <docs/the guide.md>
+"""
+        self.assertEqual(
+            release.release_notes(source, "0.2.1", REPO, AFTER),
+            f"""### Added
+
+- See [guide]({TREE}/{AFTER}/docs/read.md "A title. With punctuation") before running ``run(`a. b`)`` and reading [the reference]({TREE}/{AFTER}/docs/sdk.md 'SDK. Guide').
+- Use [shortcut](<{TREE}/{AFTER}/docs/the guide.md>) and [SDK]({TREE}/{AFTER}/docs/sdk.md 'SDK. Guide').
+
+[Full changelog]({TREE}/{AFTER}/CHANGELOG.md#021)
+""",
+        )
+
+    def test_summarizes_wrapped_bullets_under_the_four_release_headings(self):
+        changelog = """## 0.2.1
+
+Released 2026-12-20.
+
+- Also changed outside a heading.
+
+### Verification
+
+- Verified on Linux! More evidence.
+
+### Added
+
+- Added `call("Ready? Yes.")` in 0.2.1
+  for [SDK v2. Stable](docs/sdk_(stable).md). (#12)
+  More details here.
+  - Nested evidence stays in the changelog.
+
+### Changes for consumers
+
+Use the upgrade guide.
+
+- Rebuild the SDK.
+
+### Fixed
+
+- Fixed startup
+"""
+        self.assertEqual(
+            release.release_notes(changelog, "0.2.1", REPO, AFTER),
+            f"""### Added
+
+- Added `call("Ready? Yes.")` in 0.2.1 for [SDK v2. Stable]({TREE}/{AFTER}/docs/sdk_(stable).md).
+
+### Fixed
+
+- Fixed startup
+
+### Changed
+
+- Also changed outside a heading.
+- Rebuild the SDK.
+
+[Full changelog]({TREE}/{AFTER}/CHANGELOG.md#021)
+""",
+        )
+
+    def test_rejects_a_section_without_change_bullets(self):
+        with self.assertRaisesRegex(ValueError, "needs a change bullet"):
+            release.release_notes("## 0.2.1\n\nReleased today.", "0.2.1", REPO, AFTER)
+
+
+class ChangelogTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.changelog = self.root / "CHANGELOG.md"
+        self.changelog.write_text(CHANGELOG, encoding="utf-8", newline="\n")
+        self.fragments = self.root / "changes"
+        self.fragments.mkdir()
+        metadata = self.root / NEW_METADATA
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text('[project]\nversion = "0.3.0"\n', encoding="utf-8", newline="\n")
+
+    def run_changelog(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "changelog", *args],
+            cwd=self.root, capture_output=True, encoding="utf-8",
+        )
+
+    def test_collection_writes_utf8_even_with_a_cp1252_console(self):
+        fragment = self.fragments / "encoding.fixed.md"
+        summary = "Preserve the UTF-8 text 東京."
+        fragment.write_bytes(f"{summary}\n".encode("utf-8"))
+        with patch.dict(os.environ, PYTHONIOENCODING="cp1252"):
+            collected = self.run_changelog()
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        self.assertIn(summary, collected.stdout)
+        self.assertIn(summary.encode("utf-8"), self.changelog.read_bytes())
+        self.assertFalse(fragment.exists())
+
+    def test_preview_and_release_use_the_same_sorted_fragments(self):
+        for name, line in (
+            ("tool.added.md", "Add tools."),
+            ("247.added.md", "Add sign-in. [#247](https://example.com/issues/247)"),
+            ("auth.security.md", "Redact credentials."),
+        ):
+            (self.fragments / name).write_text(line + "\n", encoding="utf-8", newline="\n")
+        added = "Add sign-in. [#247](https://example.com/issues/247)"
+        body = f"### Added\n\n- {added}\n- Add tools.\n\n### Security\n\n- Redact credentials.\n"
+        preview = self.run_changelog("--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(preview.stdout, f"## Unreleased\n\n{body}")
+        self.assertEqual(self.changelog.read_text(encoding="utf-8"), CHANGELOG)
+        self.assertEqual(len(list(self.fragments.iterdir())), 3)
+
+        collected = self.run_changelog()
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        self.assertEqual(list(self.fragments.iterdir()), [])
+        updated = self.changelog.read_text(encoding="utf-8")
+        self.assertEqual(
+            updated,
+            CHANGELOG.replace("## 0.2.10", collected.stdout + "\n## 0.2.10", 1),
+        )
+        self.assertEqual(
+            release.release_notes(updated, "0.3.0", REPO, AFTER),
+            f"{body}\n[Full changelog]({TREE}/{AFTER}/CHANGELOG.md#030)\n",
+        )
+
+    def test_invalid_fragments_leave_changelog_and_other_fragments_in_place(self):
+        good = self.fragments / "247.fixed.md"
+        good.write_text("Fix sign-in.\n", encoding="utf-8", newline="\n")
+        for name, text, error in (
+            ("unknown.other.md", "Unexpected.", "Unknown changelog group"),
+            ("empty.added.md", " \n", "one nonempty line"),
+            ("multiline.added.md", "First.\nSecond.\n", "one nonempty line"),
+            ("blank-line.added.md", "First.\n\n", "one nonempty line"),
+            ("missing-group.md", "Missing group.", "Invalid changelog fragment"),
+            ("nested.fixed.md", "- A list item.", "without a list marker"),
+            ("numbered.fixed.md", "1. A list item.", "without a list marker"),
+        ):
+            with self.subTest(name=name):
+                invalid = self.fragments / name
+                invalid.write_text(text, encoding="utf-8", newline="\n")
+                collected = self.run_changelog()
+                self.assertEqual(collected.returncode, 1)
+                self.assertIn(error, collected.stderr)
+                self.assertEqual(self.changelog.read_text(encoding="utf-8"), CHANGELOG)
+                self.assertTrue(good.is_file())
+                self.assertTrue(invalid.is_file())
+                invalid.unlink()
+
+    def test_refuses_to_overwrite_a_version_or_cut_an_empty_release(self):
+        self.assertIn("No changelog fragments", self.run_changelog().stderr)
+        previous = CHANGELOG.replace("## 0.2.10", "## 0.3.0")
+        self.changelog.write_text(previous, encoding="utf-8", newline="\n")
+        fragment = self.fragments / "auth.fixed.md"
+        fragment.write_text("Fix sign-in.", encoding="utf-8", newline="\n")
+        self.assertIn("already has a section", self.run_changelog().stderr)
+        self.assertEqual(self.changelog.read_text(encoding="utf-8"), previous)
+        self.assertTrue(fragment.is_file())
 
 
 class ReleaseTest(unittest.TestCase):
@@ -49,6 +274,7 @@ class ReleaseTest(unittest.TestCase):
         self.git_output = {
             ("rev-parse", "HEAD"): AFTER,
             ("show", f"{AFTER}:CHANGELOG.md"): CHANGELOG,
+            ("ls-tree", "-r", "-z", AFTER, "--", "changes"): "",
         }
         self.set_version(AFTER, "0.2.1")
         self.published_tags = ["v0.2.0"]
@@ -67,7 +293,7 @@ class ReleaseTest(unittest.TestCase):
             f"{hashlib.sha256((self.assets / name).read_bytes()).hexdigest()}  {name}\n"
             for name in names
         )
-        (self.assets / "SHA256SUMS").write_text(sums, encoding="utf-8")
+        (self.assets / "SHA256SUMS").write_text(sums, encoding="utf-8", newline="\n")
 
     def attach(self, name, data=None, state="uploaded"):
         """Put an asset on the fake release, by default the local bytes."""
@@ -405,6 +631,7 @@ class ReleaseTest(unittest.TestCase):
         self.plan.write_text(
             json.dumps({"tag": TAG, "commit": AFTER, "notes": "Other notes"}),
             encoding="utf-8",
+            newline="\n",
         )
         with self.assertRaisesRegex(ValueError, "pinned metadata"):
             release.publish(self.plan, self.assets, main_sha=AFTER)
@@ -452,6 +679,7 @@ class ReleaseTest(unittest.TestCase):
         with redirect_stdout(output):
             release.publish(self.plan, self.assets, dry_run=True)
         self.assertIn("SHA256SUMS", output.getvalue())
+        self.assertTrue(output.getvalue().endswith(NOTES))
         with self.assertRaisesRegex(ValueError, "dry runs"):
             release.publish(self.plan, self.assets, main_sha=AFTER)
         self.github.assert_not_called()
@@ -477,7 +705,11 @@ class ReleaseTest(unittest.TestCase):
         )
         release.prepare(self.plan, self.output, dry_run=True)
         plan = json.loads(self.plan.read_text(encoding="utf-8"))
-        self.assertEqual((plan["tag"], plan["notes"]), ("v0.2.2", "- Next.\n"))
+        self.assertEqual(plan["tag"], "v0.2.2")
+        self.assertEqual(
+            plan["notes"],
+            f"### Changed\n\n- Next.\n\n[Full changelog]({TREE}/{AFTER}/CHANGELOG.md#unreleased)\n",
+        )
 
     def test_a_version_neutral_main_tip_publishes_once_after_a_dropped_bump(self):
         # The workflow selects the latest main tip after the bump event was
@@ -515,9 +747,110 @@ class RevisionVersionTest(unittest.TestCase):
 
     def commit(self, path, text):
         (self.root / path).parent.mkdir(parents=True, exist_ok=True)
-        (self.root / path).write_text(text, "utf-8")
+        (self.root / path).write_text(text, "utf-8", newline="\n")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", path)
+
+    def release_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args], cwd=self.root, capture_output=True,
+            encoding="utf-8",
+        )
+
+    def changelog_check(self, base, head, source, *, target="main", branch="release/0.3.0"):
+        return self.release_cli(
+            "check-changelog", "--base", base, "--head", head, "--release-source", source,
+            "--base-branch", target, "--head-branch", branch,
+        )
+
+    def test_rehearsal_prefers_pending_fragments_before_and_after_a_bump(self):
+        self.commit("CHANGELOG.md", CHANGELOG)
+        self.commit("changes/412.fixed.md", 'Fixed [start](docs/start.md "Start. Here").\n')
+        for version in ("0.2.1", "0.3.0"):
+            self.commit(NEW_METADATA, f'[project]\nversion="{version}"\n')
+            result = self.release_cli("prepare", "--dry-run", "--plan", "plan", "--output", "output")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = json.loads((self.root / "plan").read_text(encoding="utf-8"))
+            self.assertEqual(plan["tag"], f"v{version}")
+            self.assertIn(f'/blob/{plan["commit"]}/docs/start.md "Start. Here"', plan["notes"])
+            self.assertNotIn("Full changelog", plan["notes"])
+
+    def test_ci_requires_exact_release_collection_and_prevents_regular_deletions(self):
+        self.commit("CHANGELOG.md", CHANGELOG)
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        main = self.git("rev-parse", "HEAD")
+        path = "changes/412.fixed.md"
+        self.commit(path, "Fix the issue.\n")
+        dev = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.changelog_check(main, dev, dev, target="dev", branch="fix/sign-in").returncode, 0)
+        self.git("rm", path)
+        self.git("commit", "-qm", "regular deletion")
+        result = self.changelog_check(dev, "HEAD", dev, target="dev", branch="fix/sign-in")
+        self.assertIn("Only a release can remove fragments", result.stderr)
+        self.git("checkout", "--detach", dev)
+        self.commit(NEW_METADATA, '[project]\nversion="0.3.0"\n')
+        self.assertIn("still has changelog fragments", self.changelog_check(main, "HEAD", dev).stderr)
+        collected = self.release_cli("changelog")
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        # A locale-dependent read would corrupt the "Café" in release history.
+        with patch("io.text_encoding", side_effect=lambda encoding, *_: encoding or "cp1252"):
+            generated = (self.root / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.commit("CHANGELOG.md", generated.replace("Fix the issue.", "Handwritten."))
+        self.assertIn("must collect every source fragment", self.changelog_check(main, "HEAD", dev).stderr)
+        self.commit("CHANGELOG.md", generated)
+        result = self.changelog_check(main, "HEAD", dev)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for target, branch in (("dev", "release/0.3.0"), ("main", "fix/sign-in")):
+            with self.subTest(target=target, branch=branch):
+                result = self.changelog_check(main, "HEAD", dev, target=target, branch=branch)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Only a release/* branch targeting main", result.stderr)
+
+    def test_collection_and_guard_accept_crlf_changelogs(self):
+        self.git("config", "core.autocrlf", "false")
+        self.commit("CHANGELOG.md", CHANGELOG.replace("\n", "\r\n"))
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        main = self.git("rev-parse", "HEAD")
+        self.commit("changes/412.fixed.md", "Fix the issue.\r\n")
+        dev = self.git("rev-parse", "HEAD")
+        self.commit(NEW_METADATA, '[project]\nversion="0.3.0"\n')
+
+        collected = self.release_cli("changelog")
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        generated = (self.root / "CHANGELOG.md").read_bytes()
+        self.assertNotIn(b"\r\n", generated)
+        self.assertTrue(generated.endswith(CHANGELOG.split("\n\n", 1)[1].encode("utf-8")))
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline):
+                self.commit("CHANGELOG.md", generated.decode("utf-8").replace("\n", newline))
+                result = self.changelog_check(main, "HEAD", dev)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_ci_preserves_all_existing_version_sections_byte_for_byte(self):
+        preface = "# Changelog\n\n"
+        legacy = "## Unreleased\n\n- Pending legacy change.\n\n"
+        history = CHANGELOG.removeprefix(preface)
+        self.commit("CHANGELOG.md", preface + legacy + history)
+        self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
+        base = self.git("rev-parse", "HEAD")
+        self.commit("CHANGELOG.md", CHANGELOG)
+        result = self.changelog_check(base, "HEAD", base, target="dev", branch="chore/migrate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.commit("CHANGELOG.md", CHANGELOG.replace("\n", "\r\n"))
+        result = self.changelog_check(base, "HEAD", base, target="dev", branch="chore/migrate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        current_start = CHANGELOG.index("## 0.2.1\n")
+        older_start = CHANGELOG.index("## 0.2.0\n")
+        for invalid in (
+            CHANGELOG[:current_start] + CHANGELOG[older_start:],
+            CHANGELOG.replace("Older notes", "Older notes "),
+            CHANGELOG.replace("Older notes\n", "Older notes"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.commit("CHANGELOG.md", invalid)
+                result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("version sections byte-identical", result.stderr)
 
     def test_reads_both_layouts_from_a_subdirectory(self):
         self.commit(OLD_METADATA, '[project]\nversion="0.2.0"\n')
@@ -533,7 +866,7 @@ class RevisionVersionTest(unittest.TestCase):
             os.chdir(previous)
 
     def test_catch_up_uses_the_first_parent_tip_after_a_version_neutral_commit(self):
-        (self.root / "CHANGELOG.md").write_text(CHANGELOG, "utf-8")
+        (self.root / "CHANGELOG.md").write_text(CHANGELOG, encoding="utf-8", newline="\n")
         self.commit(NEW_METADATA, '[project]\nversion="0.2.0"\n')
         self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
         bump = self.git("rev-parse", "HEAD")
@@ -545,6 +878,10 @@ class RevisionVersionTest(unittest.TestCase):
         ):
             self.assertEqual(
                 release.release_metadata(tip, REPO),
-                {"tag": TAG, "commit": tip, "notes": NOTES},
+                {
+                    "tag": TAG,
+                    "commit": tip,
+                    "notes": f"{SHORT_NOTES}\n[Full changelog]({TREE}/{tip}/CHANGELOG.md#021)\n",
+                },
             )
             self.assertIsNone(release.release_metadata(tip, REPO))

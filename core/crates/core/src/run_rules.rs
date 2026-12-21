@@ -263,9 +263,17 @@ fn reasons(mode: RunMode<'_>, eligible: Eligible<'_>) -> Vec<(&'static str, Stri
             if !found.is_empty() {
                 break;
             }
-            mode.requested()
-                .filter(|feature| !eligible(feature, mode))
-                .collect()
+            let missing = mode.requested()
+                // Usage receipts qualify discovery without adding a run option or remedy.
+                .chain(
+                    table::RUN_USAGE_FEATURES
+                        .iter()
+                        .copied()
+                        .filter(|name| mode.features.contains(name)),
+                )
+                .filter(|feature| !eligible(feature, mode));
+            found.extend(missing.map(|feature| (rule.code, render(rule.reason, mode, &[feature]))));
+            break;
         } else if mode.requested().count() >= rule.min_features
             && selects(rule.provider, mode.provider)
             && selects(rule.os, mode.os)
@@ -361,7 +369,16 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
 
 fn render(template: &str, mode: RunMode<'_>, features: &[&str]) -> String {
     let join = |part: fn(&Feature) -> &'static str| -> String {
-        let parts: Vec<&str> = features.iter().map(|name| part(wording(name))).collect();
+        let parts: Vec<&str> = features
+            .iter()
+            .map(|name| {
+                if table::RUN_USAGE_FEATURES.contains(name) {
+                    *name
+                } else {
+                    part(wording(name))
+                }
+            })
+            .collect();
         parts.join(", ")
     };
     template
@@ -481,6 +498,21 @@ mod tests {
             let plain = mode(provider, "linux", "workspace_read", "resume", &[]);
             assert!(check(plain, &packaged).is_none());
         }
+    }
+
+    #[test]
+    fn missing_usage_receipts_have_one_reason_per_feature() {
+        let selection = mode(
+            "claude",
+            "darwin",
+            "prompt_only",
+            "ephemeral",
+            &["run_usage", "live_usage"],
+        );
+        let (code, message) = check(selection, &|_, _| false).unwrap();
+        assert_eq!(code, "unsupported_setting");
+        assert!(message.contains("Claude run_usage is unverified"));
+        assert!(message.contains("Claude live_usage is unverified"));
     }
 
     #[test]

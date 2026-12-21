@@ -657,6 +657,7 @@ def render_rust(data: dict) -> str:
             lines.append(f"pub(super) const {name.upper()}: &[&str] = {rust_strs(value)};")
         else:
             lines.append(f"pub(super) const {name.upper()}: &str = {rust_str(value)};")
+    lines.append(f"pub(super) const RUN_USAGE_FEATURES: &[&str] = {rust_strs(run['usage_features'])};")
     lines.append("pub(crate) const EVIDENCE: &[Route] = &[")
     lines.extend(f"    ({', '.join(rust_str(item) for item in key)})," for key in run["evidence"])
     lines.append("];")

@@ -1,5 +1,10 @@
 # Verification
 
+Use the checkout's `core/target` directory for local Cargo builds and tests.
+Build scripts that set `CARGO_TARGET_DIR` must reuse a stable directory
+outside temporary storage across runs. The dev and test profiles keep
+debug line tables and disable incremental compilation to save disk space.
+
 Install the package in an isolated environment using the
 [README](../README.md#quick-start). In a checkout, build the debug core and
 set `AGENT_SUBPROCESS_CORE_PATH` to it, otherwise the example tests that
@@ -1047,6 +1052,31 @@ token counts unknown. Mark fields or cells unqualified when attribution,
 baseline or completion order cannot be proved. Record `live_usage` only
 when a correlated native sample arrives before native completion. Add default
 route receipts to `protocol/run-evidence.json` and regenerate the tables.
+
+### macOS arm64, 2026-12-21
+
+Claude Code 2.1.353 used `--model haiku` (reported model
+`claude-haiku-5-5`). Codex CLI 0.179.0 used `gpt-6-luna` with low
+effort. These versions identify the runs. All 13 harness launches left
+the guarded settings unchanged. The harness archived one persistent
+Codex thread and removed the scratch run.
+
+Claude counts below list regular input, cache reads, cache writes and
+output in that order. Each restricted run emitted one usage event before
+`finished` with the same counts as its terminal summary. The cache
+counters were separate from regular input.
+
+| Route | Result | Witness |
+| --- | --- | --- |
+| Claude restricted ephemeral prompt | Pass | `2 / 649 / 2373 / 3`, one turn, zero tool calls. |
+| Claude restricted persistent prompt | Pass | `2 / 3022 / 0 / 3`, one turn, zero tool calls. |
+| Claude restricted resume | Pass | Same session, `2 / 3021 / 51 / 3`, one turn, zero tool calls. The prior invocation also used three output tokens and the resumed total was three. |
+| Claude restricted ephemeral workspace read | Pass for token and turn accounting | Returned the synthetic file marker. `4 / 9036 / 2585 / 140`, two turns. Complete tool-instance coverage was unverified, so the public tool count stayed unknown. |
+| Claude configured ephemeral text and tool | Incomplete | Both succeeded with matching usage events and summaries. Text reported `2 / 13573 / 20641 / 3` and one turn. The tool case returned the fixture marker and reported `4 / 46892 / 19573 / 365` and two turns. Tool totals stayed unknown. The attributable failure case was untested. |
+| Codex restricted ephemeral, persistent and workspace read | Blocked before launch | The core returned `permission_denied`. The prescribed workspace had a project `.codex` marker on its ancestor chain, which the restricted workspace gate rejects. Resume was skipped because the persistent run produced no session. |
+| Codex configured ephemeral text and tool | Fail | Both emitted correlated pre-completion samples, then a turn-only usage event at completion. The last live samples had input, cached input and output of `21919 / 11520 / 5` for text and `43924 / 33414 / 45` for the tool case. Cache writes and reasoning were zero. Both ended with `protocol_error` and retained the last live counts as partial usage. A text repeat confirmed the CLI missed the two-second exit and settlement budget. |
+| Codex configured successive late updates | Unqualified | No successive late updates were observed. |
+| Codex direct App Server fresh and resumed | Pre-completion evidence only | An empty fresh thread emitted cumulative input, cached input and output of `20182 / 11520 / 6` before completion. The resume response contained the prior completed turn. The prior usage sample replayed after that response and before the resumed turn started. The resumed sample had cumulative `41545 / 31666 / 12` and native last-turn counts of `21363 / 20146 / 6`, before completion. The cumulative difference matched the last-turn counts. `totalTokens` equaled input plus output with nonzero cached input, confirming cached input is included. Reasoning and cache writes were zero, leaving nonzero reasoning inclusion unverified. Neither turn delivered a distinct post-completion update during the observation window. |
 
 ## Native turn limit qualification
 

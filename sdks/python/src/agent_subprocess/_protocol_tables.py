@@ -182,4 +182,8 @@ RUN_EVIDENCE = frozenset({
     ('run_user_cli', 'codex', 'darwin', 'user_cli', 'ephemeral'),
     ('run_user_cli', 'codex', 'linux', 'user_cli', 'ephemeral'),
     ('run_user_cli', 'codex', 'win32', 'user_cli', 'ephemeral'),
+    ('run_usage', 'claude', 'darwin', 'prompt_only', 'ephemeral'),
+    ('run_usage', 'claude', 'darwin', 'prompt_only', 'persistent'),
+    ('run_usage', 'claude', 'darwin', 'prompt_only', 'resume'),
+    ('run_usage', 'claude', 'darwin', 'workspace_read', 'ephemeral'),
 })
