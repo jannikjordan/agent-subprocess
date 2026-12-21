@@ -1781,4 +1781,7 @@ object carries `native_tools` and `mcp_servers`. Each server has
 tool list or unknown source is `null`. The latest usable observation is
 available on the result when known and requested. An absent result member means
 unavailable. The SDK can use an older core with the inventory unavailable.
+Claude `app_tools` runs report MCP inventory from `mcp_status` before the
+prompt. Other Claude runs use the inventory in `system/init` for
+reporting only, just after the prompt.
 Both event kinds use the ordinary run event sequence and truncation rules.

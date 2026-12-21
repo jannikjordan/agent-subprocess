@@ -476,6 +476,7 @@ async fn app_tools_post_prompt_init_refusals_accept_no_output() {
 async fn app_tools_invalid_enrollment_and_managed_policy_launch_nothing() {
     for name in [
         "missing",
+        "missing lock",
         "stale",
         "mismatch",
         "managed",
@@ -485,6 +486,7 @@ async fn app_tools_invalid_enrollment_and_managed_policy_launch_nothing() {
         let mut fake = Fake::new(vec![]);
         match name {
             "missing" => fake.source.remove(),
+            "missing lock" => fs::remove_file(fake.directory.join("enrollment.lock")).unwrap(),
             "stale" => fake.source.modify("expires_at", json!(1)),
             "mismatch" => fake.source.modify("prefix", json!(["different"])),
             "managed" => {
@@ -745,6 +747,73 @@ async fn app_tools_cancellation_after_attestation_keeps_the_writer_closed() {
 }
 
 #[tokio::test]
+async fn app_tools_revocation_at_the_held_writer_releases_no_prompt_bytes() {
+    let mut script = starting();
+    script.extend([
+        response(json!({"mcpServers":[server("connected")]})),
+        json!({"expect_eof": true}),
+    ]);
+    let fake = Fake::new(script);
+    let hold = Arc::new(transport::ApprovalHold::default());
+    let bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (result, _) = transport::TEST_PROMPT_HOLD
+        .scope(
+            Arc::clone(&hold),
+            transport::TEST_PROMPT_BYTES.scope(
+                Arc::clone(&bytes),
+                fake.run_with(|_| async {
+                    tokio::time::timeout(Duration::from_secs(8), hold.entered.notified())
+                        .await
+                        .unwrap();
+                    fake.source
+                        .modify("policy_generation", json!("revoked-at-writer"));
+                    hold.resume.notify_one();
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(result["error"]["reason"], "enrollment_changed", "{result}");
+    assert!(result["text"].is_null());
+    assert_eq!(bytes.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(transcript(&fake).len(), 2);
+    assert!(fake.observed().iter().any(|row| row["stdin_eof"] == true));
+}
+
+#[tokio::test]
+async fn app_tools_revocation_inside_final_check_withholds_success() {
+    let mut script = starting();
+    script.extend([
+        response(json!({"mcpServers":[server("connected")]})),
+        json!({"expect":{"type":"user"}}),
+    ]);
+    let fake = Fake::new(script);
+    update(&fake, |scenario| {
+        scenario["session"]["script"]
+            .as_array_mut()
+            .unwrap()
+            .extend([init(&fake, &[]), result()]);
+    });
+    let hold = Arc::new(transport::ApprovalHold::default());
+    let (outcome, _) = TEST_GENERATION_HOLD
+        .scope(
+            Arc::clone(&hold),
+            fake.run_with(|_| async {
+                tokio::time::timeout(Duration::from_secs(8), hold.entered.notified())
+                    .await
+                    .unwrap();
+                fake.source
+                    .modify("login_generation", json!("revoked-at-finish"));
+                hold.resume.notify_one();
+            }),
+        )
+        .await;
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert_eq!(outcome["error"]["reason"], "enrollment_changed", "{outcome}");
+    assert!(outcome["text"].is_null());
+    assert!(transcript(&fake).iter().any(|frame| frame["type"] == "user"));
+}
+
+#[tokio::test]
 async fn app_tools_rechecks_at_spawn_and_after_orphan_settlement() {
     let fake = Fake::new(vec![]);
     let source = fake.source.clone();
@@ -903,7 +972,7 @@ async fn app_tools_revoked_writer_drains_only_control_bytes_through_eof() {
     writer.send(frame).unwrap();
     witness.read_exact(&mut transcript).await.unwrap();
     gate.attest(transport::Attestation::Verified, None);
-    gate.checked_until(Instant::now() + Duration::from_secs(2));
+    gate.set_deadline(Instant::now() + Duration::from_secs(2));
     poll_fn(|cx| {
         assert!(gate.poll_stdout(&mut stdout, cx).is_pending());
         std::task::Poll::Ready(())
@@ -914,6 +983,7 @@ async fn app_tools_revoked_writer_drains_only_control_bytes_through_eof() {
         .guarded_prompt_with(
             codec::user(PROMPT.to_owned(), None, ID),
             gate,
+            None,
             move |write| stop.with_reason(|stop| stop.is_none().then(write)),
         )
         .unwrap();

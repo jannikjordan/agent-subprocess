@@ -38,6 +38,21 @@ pub(super) struct Sources {
     fixture: bool,
 }
 
+/// Keeps the enrolled generation current through a single publication.
+pub(crate) struct Permit {
+    _lock: fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for Permit {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // A concurrent provider spawn can inherit the descriptor until exec.
+        // SAFETY: the live descriptor belongs to this permit.
+        unsafe { libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 #[cfg(test)]
 tokio::task_local! { pub(super) static TEST_SOURCES: Sources; }
 
@@ -106,12 +121,6 @@ impl Sources {
     }
 
     fn read(&self, deadline: Instant) -> Result<Enrollment, Failure> {
-        let unverified = || {
-            policy_failure(
-                "enrollment_unverified",
-                "Claude app_tools requires a current supervisor enrollment for this worker.",
-            )
-        };
         if !self.fixture && !trusted_record(&self.record) {
             return Err(unverified());
         }
@@ -129,11 +138,51 @@ impl Sources {
         }
         Ok(record)
     }
+
+    #[cfg(unix)]
+    fn lock(&self, mode: libc::c_int) -> Result<(Permit, (u64, u64)), Failure> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let path = self.record.with_extension("lock");
+        if !self.fixture && !trusted_record(&path) {
+            return Err(unverified());
+        }
+        let file = crate::user_cli::filesystem::open(&path).map_err(|_| unverified())?;
+        let meta = file.metadata().map_err(|_| unverified())?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || (!self.fixture && (meta.uid() != 0 || meta.mode() & 0o022 != 0))
+        {
+            return Err(unverified());
+        }
+        // SAFETY: the live descriptor belongs to file and mode is a flock operation.
+        if unsafe { libc::flock(file.as_raw_fd(), mode) } != 0 {
+            return Err(unverified());
+        }
+        let permit = Permit { _lock: file };
+        let current = fs::symlink_metadata(path).map_err(|_| unverified())?;
+        let id = (meta.dev(), meta.ino());
+        if (current.dev(), current.ino()) != id {
+            return Err(unverified());
+        }
+        Ok((permit, id))
+    }
+
+    #[cfg(unix)]
+    fn lock_current(&self) -> Result<(Permit, (u64, u64)), Failure> {
+        self.lock(libc::LOCK_SH | libc::LOCK_NB)
+    }
+
+    #[cfg(not(unix))]
+    fn lock_current(&self) -> Result<(Permit, (u64, u64)), Failure> {
+        Err(unverified())
+    }
 }
 
 pub(crate) struct Policy {
     source: Sources,
     record: Enrollment,
+    lock_id: (u64, u64),
     deadline: Instant,
 }
 
@@ -171,10 +220,13 @@ impl Policy {
         cwd: Option<&Path>,
         deadline: Instant,
     ) -> Result<Self, Failure> {
+        let (permit, lock_id) = source.lock_current()?;
         let record = source.read(deadline)?;
+        drop(permit);
         let policy = Self {
             source,
             record,
+            lock_id,
             deadline,
         };
         let record = &policy.record;
@@ -223,6 +275,12 @@ impl Policy {
     }
 
     pub(super) fn check(&self) -> Result<(), Failure> {
+        self.check_host()?;
+        let _permit = self.current_generation()?;
+        Ok(())
+    }
+
+    fn check_host(&self) -> Result<(), Failure> {
         process::check_deadline(self.deadline)?;
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok();
         let remaining = self.deadline.saturating_duration_since(Instant::now());
@@ -236,9 +294,9 @@ impl Policy {
                 "Claude app_tools enrollment must cover the run deadline.",
             ));
         }
-        if self.source.read(self.deadline)? != self.record
-            || identity(&self.record.executable, false).as_ref()
-                != Some(&self.record.executable_identity)
+        self.source
+            .local_policy(&self.record.credential_store, self.deadline)?;
+        if identity(&self.record.executable, false).as_ref() != Some(&self.record.executable_identity)
             || identity(&self.record.credential_store, true).as_ref()
                 != Some(&self.record.credential_store_identity)
             || identity(
@@ -248,13 +306,18 @@ impl Policy {
             .as_ref()
                 != Some(&self.record.credential_identity)
         {
-            return Err(policy_failure(
-                "enrollment_changed",
-                "Claude app_tools enrollment or its bound login or executable changed.",
-            ));
+            return Err(changed());
         }
-        self.source
-            .local_policy(&self.record.credential_store, self.deadline)
+        Ok(())
+    }
+
+    fn current_generation(&self) -> Result<Permit, Failure> {
+        let (permit, lock_id) = self.source.lock_current()?;
+        if lock_id != self.lock_id || self.source.read(self.deadline)? != self.record {
+            return Err(changed());
+        }
+        process::check_deadline(self.deadline)?;
+        Ok(permit)
     }
 
     pub(crate) async fn validate(
@@ -264,6 +327,19 @@ impl Policy {
     ) -> CoreResult<()> {
         let policy = Arc::clone(self);
         bounded(stop, deadline.min(self.deadline), move || policy.check()).await
+    }
+
+    pub(crate) async fn admit(self: &Arc<Self>, stop: &Stop, deadline: Instant) -> CoreResult<Permit> {
+        let policy = Arc::clone(self);
+        let deadline = deadline.min(self.deadline);
+        bounded(stop, deadline, move || policy.check_host()).await?;
+        #[cfg(test)]
+        if let Ok(hold) = super::TEST_GENERATION_HOLD.try_with(Arc::clone) {
+            hold.entered.notify_one();
+            process::before_stop(hold.resume.notified(), stop, deadline).await?;
+        }
+        let policy = Arc::clone(self);
+        bounded(stop, deadline, move || policy.current_generation()).await
     }
 
     pub(crate) fn check_spec(
@@ -280,6 +356,20 @@ impl Policy {
         }
         self.check()
     }
+}
+
+fn unverified() -> Failure {
+    policy_failure(
+        "enrollment_unverified",
+        "Claude app_tools requires a current supervisor enrollment and generation lock for this worker.",
+    )
+}
+
+fn changed() -> Failure {
+    policy_failure(
+        "enrollment_changed",
+        "Claude app_tools enrollment or its bound login or executable changed.",
+    )
 }
 
 async fn bounded<T: Send + 'static>(
@@ -409,12 +499,14 @@ pub(super) fn fixture(directory: &Path, binary: &Path, prefix: String) -> Source
         "expires_at": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 600,
     });
     fs::write(&source.record, record.to_string()).unwrap();
+    fs::write(source.record.with_extension("lock"), []).unwrap();
     source
 }
 
 #[cfg(all(test, unix))]
 impl Sources {
     pub(super) fn modify(&self, field: &str, value: serde_json::Value) {
+        let _permit = self.lock(libc::LOCK_EX).unwrap();
         let mut record: serde_json::Value =
             serde_json::from_slice(&fs::read(&self.record).unwrap()).unwrap();
         record[field] = value;
@@ -422,6 +514,7 @@ impl Sources {
     }
 
     pub(super) fn remove(&self) {
+        let _permit = self.lock(libc::LOCK_EX).unwrap();
         fs::remove_file(&self.record).unwrap();
     }
 
@@ -433,6 +526,37 @@ impl Sources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_permit_serializes_updates_on_the_bound_lock() {
+        let root = platform::TemporaryDirectory::for_test();
+        let directory = platform::resolve(root.path()).unwrap();
+        let binary = platform::resolve(&crate::evidence::schema_fake_cli()).unwrap();
+        let source = fixture(&directory, &binary, "fixture".into());
+        let argv = [binary.to_str().unwrap().to_owned(), "fixture".to_owned()];
+        let policy = Policy::load(
+            source.clone(),
+            Platform::Linux,
+            Some(&argv),
+            None,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        let permit = policy.current_generation().unwrap();
+        assert!(source.lock(libc::LOCK_EX | libc::LOCK_NB).is_err());
+        drop(permit);
+
+        let (exclusive, _) = source.lock(libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        assert!(policy.current_generation().is_err());
+        drop(exclusive);
+
+        let lock = source.record.with_extension("lock");
+        fs::rename(&lock, directory.join("former.lock")).unwrap();
+        fs::write(lock, []).unwrap();
+        let failure = policy.current_generation().err().unwrap();
+        assert_eq!(failure.to_json()["reason"], "enrollment_changed");
+    }
 
     #[tokio::test]
     async fn cancellation_does_not_wait_for_a_stalled_policy_lookup() {

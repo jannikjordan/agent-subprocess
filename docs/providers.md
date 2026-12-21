@@ -32,7 +32,7 @@ coverage and limits.
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Typed run usage](#run-usage) | N | N | N | N | N | N |
-| [Claude app tools](#app-tool-runs) | P | R | P | R | R | R |
+| [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
 | [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | N | N | N | N | N |
 | [Structured output](#structured-output) [6] | S | S | S | S | S | S |
@@ -1084,8 +1084,8 @@ on stdin and stdout. It loads one dynamic stdio MCP server named `app`.
 The app supplies its exact tool allowlist. The optional native allowlist
 accepts `Read`, `Grep` and `Glob` and defaults to empty. Production cells
 remain disabled pending [live qualification](verification.md#claude-app-tools).
-Codex and Windows workers return `unsupported_setting` before launch.
-macOS also requires a way to attest changes to the active Keychain login.
+Codex, Windows and macOS workers return `unsupported_setting` before
+launch. macOS enrollment requires attestation of the active Keychain login.
 
 The launch uses `--restricted`, strict MCP configuration, empty setting
 sources and explicit settings for disabling hooks, connectors, fast mode
@@ -1098,10 +1098,11 @@ mode. See the [permission boundary](session-contract.md#app-tools).
 
 ## Run tool inventory
 
-Claude restricted and configured runs publish the tool inventory when
-`system/init` arrives. The app profile first publishes `mcp_status`, with native
-tools unknown until init. The inventory includes only names, server
-status, provenance and known tool lists.
+Claude `app_tools` runs report MCP inventory from `mcp_status` before the
+prompt. Native tools become known at `system/init`. Other Claude runs
+use the inventory in `system/init` for reporting only, just after the
+prompt. The inventory includes only names, server status, provenance and
+known tool lists.
 
 Codex run adapters currently have no MCP inventory RPC. The SDK reports
 inventory as unavailable for Codex and for Claude runs without usable

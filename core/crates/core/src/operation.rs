@@ -940,21 +940,40 @@ pub struct RunOutcome {
 }
 
 impl RunOutcome {
-    /// Build the `finished` result after cleanup settles or reaches its bound.
+    /// Publish the `finished` result after cleanup settles or reaches its bound.
     /// An invalid frame received during cleanup still wins.
-    pub async fn finish(self, stop: &Stop, cleanup: Option<Failure>, deadline: Instant) -> RunResult {
+    pub async fn finish(
+        self,
+        writer: &Writer,
+        stop: &Stop,
+        cleanup: Option<Failure>,
+        deadline: Instant,
+    ) {
         drop(self.schema_file);
         let profile_cleanup = self
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
         let release_error = Claim::release(self.claim).err();
         let mut error = self.error.or(cleanup).or(profile_cleanup).or(release_error);
-        if error.is_none() && let Some(policy) = &self.app_policy {
-            error = policy.validate(stop, deadline).await.err().map(Error::into_failure);
+        let _permit = if error.is_none() && let Some(policy) = &self.app_policy {
+            let permit = match policy.admit(stop, deadline).await {
+                Ok(permit) => Some(permit),
+                Err(failure) => {
+                    error = Some(failure.into_failure());
+                    None
+                }
+            };
             if error.is_none() {
-                error = if stop.is_set() { Some(Failure::cancelled()) } else { check_deadline(deadline).err() };
+                error = if stop.is_set() {
+                    Some(Failure::cancelled())
+                } else {
+                    check_deadline(deadline).err()
+                };
             }
-        }
+            permit
+        } else {
+            None
+        };
         if stop.reason() == Some(StopReason::Invalid) {
             error = Some(Failure::invalid_frame());
         }
@@ -965,7 +984,7 @@ impl RunOutcome {
             Some(_) => "failed",
         };
         let decoder = self.decoder;
-        RunResult {
+        writer.finish_run(RunResult {
             run_id: self.run_id,
             provider: self.provider.name(),
             status,
@@ -977,7 +996,7 @@ impl RunOutcome {
             usage_summary: decoder.usage_summary.and_then(crate::run_usage::RunUsage::known),
             tool_inventory: decoder.tool_inventory.filter(|_| self.inventory_events),
             structured_output: self.structured_output.filter(|_| error.is_none()),
-        }
+        });
     }
 }
 

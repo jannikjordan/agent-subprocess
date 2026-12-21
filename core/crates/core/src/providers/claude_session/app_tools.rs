@@ -31,7 +31,8 @@ use tokio::time::{Instant, sleep_until};
 const POLL: Duration = Duration::from_millis(250);
 const FIRST_MCP_RETRY: Duration = Duration::from_millis(25);
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
-const RELEASE_LEASE: Duration = Duration::from_millis(50);
+#[cfg(test)]
+tokio::task_local! { static TEST_GENERATION_HOLD: Arc<transport::ApprovalHold>; }
 
 #[cfg(test)]
 tokio::task_local! { static TEST_STARTUP_BUDGET: Duration; }
@@ -586,13 +587,7 @@ impl Turn<'_> {
             }
             if now >= next_policy {
                 self.policy.validate(self.stop, self.deadline).await?;
-                if !sent && receipt.is_some() {
-                    let checked = Instant::now();
-                    gate.checked_until(self.startup.min(checked + RELEASE_LEASE));
-                    next_policy = checked + RELEASE_LEASE / 2;
-                } else {
-                    next_policy = Instant::now() + POLL;
-                }
+                next_policy = Instant::now() + POLL;
             }
             if expired(next_status) {
                 next_status = None;
@@ -628,8 +623,8 @@ impl Turn<'_> {
                 () = self.stop.wait() => return Err(Failure::cancelled().into()),
                 () = sleep_until(self.deadline) => return Err(Failure::timeout().into()),
                 () = sleep_until(wake) => continue,
-                accepted = poll_fn(|cx| receipt.as_mut().unwrap().started(cx)), if receipt.is_some() && !sent => {
-                    if !accepted {
+                accepted = poll_fn(|cx| receipt.as_mut().unwrap().admitted(cx)), if receipt.is_some() && !sent => {
+                    if !accepted? {
                         return Err(Failure::protocol("Claude app_tools prompt release was withdrawn.").into());
                     }
                     sent = true;
@@ -698,19 +693,29 @@ impl Turn<'_> {
                             next_status = Some(Instant::now() + POLL);
                         }
                         if ready && !sent && receipt.is_none() {
-                            self.policy.validate(self.stop, self.startup).await?;
-                            let checked = Instant::now();
-                            next_policy = checked + RELEASE_LEASE / 2;
                             if self.request.inventory_events {
                                 self.writer.event(RunEvent::ToolInventory(inventory.clone()));
                             }
                             self.decoder.tool_inventory = Some(inventory);
                             let stop = self.stop.clone();
-                            gate.checked_until(self.startup.min(checked + RELEASE_LEASE));
+                            let check_stop = stop.clone();
+                            let policy = Arc::clone(&self.policy);
+                            gate.set_deadline(startup);
                             gate.attest(transport::Attestation::Verified, None);
                             receipt = Some(input.as_ref().unwrap().guarded_prompt_with(
                                 codec::user(self.request.prompt.clone(), None, &prompt_id),
                                 Arc::clone(&gate),
+                                Some(Box::new(move || {
+                                    let policy = Arc::clone(&policy);
+                                    let stop = check_stop.clone();
+                                    Box::pin(async move {
+                                        let permit = policy
+                                            .admit(&stop, startup)
+                                            .await
+                                            .map_err(crate::failure::Error::into_failure)?;
+                                        Ok(Box::new(permit) as Box<dyn Send>)
+                                    })
+                                })),
                                 move |write| {
                                     stop.with_reason(|stop| {
                                         (stop.is_none() && Instant::now() < startup).then(write)
