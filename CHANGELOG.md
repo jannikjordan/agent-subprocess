@@ -8,6 +8,9 @@
   when their core supports the extension. SDK-local request tags follow
   events, approval receipts and the result. (#250)
   [Run usage and tags](docs/session-contract.md#run-usage-and-tags)
+- Qualified terminal run usage on macOS for Claude restricted prompt
+  runs and fresh ephemeral workspace reads.
+  [Run usage evidence](docs/verification.md#run-usage-qualification)
 - Added the opt-in `max_turns` contract and typed cutoff results. The
   Claude print route awaits live qualification. (#250)
   [Native turn limit](docs/session-contract.md#native-turn-limit)
