@@ -3131,14 +3131,15 @@ mod schema_tests {
             return;
         }
         for cap in [1, 2, 3, i32::MAX] {
-            for (extra, reason, expected) in [
-                (0, Some("max_turns"), "limit_turns"),
-                (1, Some("max_turns"), "limit_turns"),
-                (2, Some("max_turns"), "protocol_error"),
-                (1, None, "protocol_error"),
-                (1, Some("aborted_tools"), "protocol_error"),
+            for (subtype, extra, reason, expected) in [
+                ("error_max_turns", 0, Some("max_turns"), "limit_turns"),
+                ("error_max_turns", 1, Some("max_turns"), "limit_turns"),
+                ("error_max_turns", 2, Some("max_turns"), "protocol_error"),
+                ("error_max_turns", 1, None, "protocol_error"),
+                ("error_max_turns", 1, Some("aborted_tools"), "protocol_error"),
+                ("error_during_execution", 1, Some("max_turns"), "protocol_error"),
             ] {
-                let mut result = json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                let mut result = json!({"type":"result","subtype":subtype,"is_error":true,
                     "session_id":"fixture","num_turns":i64::from(cap) + extra});
                 if let Some(reason) = reason {
                     result["terminal_reason"] = json!(reason);
@@ -3151,7 +3152,7 @@ mod schema_tests {
                 let bytes = WIRE_TURN_VALUE.scope(cap, WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
                     wire(Provider::Claude, None, steps))).await;
                 let result = terminal(&bytes);
-                assert_eq!(result["error"]["code"], expected, "cap={cap}, extra={extra}, reason={reason:?}: {result}");
+                assert_eq!(result["error"]["code"], expected, "subtype={subtype}, cap={cap}, extra={extra}, reason={reason:?}: {result}");
                 assert_error(&result, expected);
             }
         }
