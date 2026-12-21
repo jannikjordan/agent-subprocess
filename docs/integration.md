@@ -612,3 +612,96 @@ cancellation, caller loss or an uncertain result.
 The [core protocol](protocol.md#workspace-trust) describes the wire format.
 The [2026-12-18 live checks](verification.md#live-signed-in-checks-2026-12-18)
 record the tested CLI versions and results for each operating system.
+
+## Run with app-owned tools
+
+Check the selected worker before opening a run or granting app authority.
+Await `Client.list_providers(operation="run")` and inspect the Claude
+entry's `feature_status(operation="run", permissions="app_tools")`. The
+profile is pending live qualification. The transport support in the
+core handshake is independent of route availability.
+
+After qualification, enroll a dedicated Linux worker with a supervisor that
+controls the executable, launcher prefix, credential store and Claude login
+under an unprivileged worker UID. The root-owned enrollment lives under
+`/etc/agent-subprocess/app-tools/<effective-uid>.json`. Provision a sibling
+`<effective-uid>.lock` file on a local filesystem. The parent directories
+and both files must be root-owned and unwritable by group and others.
+The lock file must be a regular file readable by the worker, with one
+link. Keep the store, lock and record outside the run workspace.
+
+The record carries the effective UID as a string in `worker`, absolute
+resolved `executable`, literal `prefix`, absolute `credential_store`,
+`login_generation`, `policy_generation` and an integer Unix timestamp
+`expires_at`. `executable_identity` and `credential_identity` each list
+the device, inode, size, mtime seconds and nanoseconds, and ctime seconds
+and nanoseconds. The second identity covers the store's
+`.credentials.json` file. The core compares its metadata without reading
+credential contents. Refresh or replacement of that file invalidates the
+run until the supervisor enrolls the new revision. The directory
+`credential_store_identity` lists device and inode.
+
+The supervisor verifies the launcher prefix, keeps its executable operands
+stable through settlement, and attests the absence of local, server-managed,
+MDM and organization policy. Use an exclusive `flock(2)` on the lock file
+to publish or revoke an enrollment. Keep the same lock inode while the
+worker can run and assign a new generation for each login or policy revision.
+When invalidating enrollment, revoke app grants before waiting for the
+exclusive lock. Invalidate enrollment before changing the bound login,
+policy or executable. The core takes a nonblocking shared lock to check
+the generation through the first prompt write and when publishing
+success. A missing or busy lock prevents either publication.
+macOS requires independent Keychain login attestation before
+enrollment can be enabled. Windows enrollment is unavailable.
+
+This example assumes the application has a broker and an enrolled worker.
+The reference passed in argv identifies a run. The server authenticates
+independently when binding the broker grant. Configure the broker to revoke
+on expiry, supervisor invalidation and server loss. The app also revokes
+before its run context exits as shown below.
+
+```python
+from agent_subprocess import AppToolsConfig, Prompt, RunRequest
+
+providers = await client.list_providers(operation="run")
+claude = next(info for info in providers if info.provider == "claude")
+profile, = claude.feature_status(operation="run", permissions="app_tools")
+if profile.available:
+    app_names = ("lookup",)
+    grant = await broker.reserve(
+        caller=caller, allowed_tools=app_names, policy_generation=worker.policy_generation,
+    )
+    try:
+        request = RunRequest(
+            "claude", worker.workspace, Prompt.text("Look up the requested record."),
+            permissions="app_tools", model="haiku", host_policy_attested=True,
+            app_tools=AppToolsConfig(
+                worker.server_executable, ("--run-ref", grant.reference),
+                allowed_tools=app_names, native_tools=("Read",),
+            ),
+        )
+        async with client.start(request) as run:
+            try:
+                async for event in run.events():
+                    if event.tool_inventory is not None:
+                        show_inventory(event.tool_inventory)
+                    if event.app_tool is not None:
+                        show_tool_status(event.app_tool)
+                result = await run.wait()
+            finally:
+                await broker.revoke(grant)
+    finally:
+        await broker.revoke(grant)  # Idempotent, including failed context entry.
+```
+
+The example opts into `Read`. Use the default empty native list for an
+app-only inventory. The app server authorizes each lookup before effects.
+See the [app tools contract](session-contract.md#app-tools) for the init
+window, filesystem reach and commit fencing.
+
+For any run, check `result.tool_inventory` before displaying the loaded
+tools. A value of `None` means the provider did not supply a usable
+inventory. If streaming, update the display on each `tool_inventory` event.
+Claude `app_tools` runs report MCP inventory before the prompt. Other
+Claude runs use the inventory in `system/init` for reporting only, just
+after the prompt.

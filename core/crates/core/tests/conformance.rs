@@ -84,7 +84,7 @@ const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// Opt-in request fields, which the harness sends as given.
-const OPT_IN_FIELDS: [&str; 9] = [
+const OPT_IN_FIELDS: [&str; 12] = [
     "output_schema",
     "session",
     "resume_session_id",
@@ -94,13 +94,18 @@ const OPT_IN_FIELDS: [&str; 9] = [
     "artifact_dir",
     "run_usage",
     "max_turns",
+    "tool_inventory",
+    "app_tools",
+    "host_policy_attested",
 ];
 /// Values a core sends only for a request that carried the opt-in field
 /// named here (docs/protocol.md, Versioning): event kinds, result fields,
 /// error codes.
-const OPT_IN_EVENT_KINDS: [(&str, &str); 2] = [("report", "reports"), ("usage", "run_usage")];
-const OPT_IN_RESULT_FIELDS: [(&str, &str); 4] = [
-    ("structured_output", "output_schema"), ("usage_summary", "run_usage"),
+const OPT_IN_EVENT_KINDS: [(&str, &str); 4] = [
+    ("report", "reports"), ("usage", "run_usage"), ("tool_inventory", "tool_inventory"), ("app_tool", "app_tools"),
+];
+const OPT_IN_RESULT_FIELDS: [(&str, &str); 5] = [
+    ("structured_output", "output_schema"), ("usage_summary", "run_usage"), ("tool_inventory", "tool_inventory"),
     ("limits_hit", "max_turns"), ("partial_text", "max_turns"),
 ];
 const OPT_IN_ERROR_CODES: [(&str, &str); 5] = [
@@ -388,6 +393,8 @@ struct Event {
     activity: Value,
     report: Value,
     usage_summary: Value,
+    tool_inventory: Value,
+    app_tool: Value,
 }
 
 impl Event {
@@ -398,6 +405,8 @@ impl Event {
             activity,
             report: Value::Null,
             usage_summary: Value::Null,
+            tool_inventory: Value::Null,
+            app_tool: Value::Null,
         }
     }
 
@@ -405,6 +414,7 @@ impl Event {
         json!({
             "sequence": sequence, "kind": self.kind, "text": self.text,
             "activity": self.activity, "report": self.report, "usage_summary": self.usage_summary,
+            "tool_inventory": self.tool_inventory, "app_tool": self.app_tool,
         })
     }
 }
@@ -450,7 +460,7 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
             .any(|key| error.get(key).is_some())
         {
             ensure!(
-                ["native_tools", "artifact_dir"]
+                (opted.contains(&"app_tools") && error["reason"].is_string() && error.get("tool").is_none() && error.get("remedy").is_none()) || ["native_tools", "artifact_dir"]
                     .iter()
                     .any(|key| opted.contains(key))
                     && ["reason", "tool", "remedy"]
@@ -889,6 +899,8 @@ impl Case<'_> {
                     );
                     event.report = frame["report"].clone();
                     event.usage_summary = frame["usage_summary"].clone();
+                    event.tool_inventory = frame["tool_inventory"].clone();
+                    event.app_tool = frame["app_tool"].clone();
                     events.push(event);
                     if let Some(barrier) = barrier.as_deref_mut() {
                         barrier.observe(&frame, received)?;
@@ -1008,6 +1020,7 @@ impl Case<'_> {
             "actual_model",
             "usage",
             "usage_summary",
+            "tool_inventory",
             "structured_output",
         ] {
             if let Some(value) = expected.get(key) {

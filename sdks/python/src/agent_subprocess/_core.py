@@ -1768,14 +1768,17 @@ class CoreTransport:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
             return
-        if isinstance(self._operation, RunOperation) and "run_usage" in hello.features:
+        if isinstance(self._operation, RunOperation):
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
-            extension = b',"run_usage":true}\n'
-            if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
-                self._frame_error(WireError("invalid_request", "The run request is too large."))
-                return
-            self._request.data[-2:] = extension
-            self._inbound.select_run_usage()
+            for feature, select in (("run_usage", self._inbound.select_run_usage),
+                                    ("tool_inventory", self._inbound.select_tool_inventory)):
+                if feature in hello.features:
+                    extension = f',"{feature}":true}}\n'.encode()
+                    if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
+                        self._frame_error(WireError("invalid_request", "The run request is too large."))
+                        return
+                    self._request.data[-2:] = extension
+                    select()
         if isinstance(self._operation, RunOperation) and self._operation.request.permissions == "user_cli":
             enabled = "interactive_event_credit" in hello.features
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)

@@ -133,7 +133,15 @@
         "else": {
           "not": {"required": ["remedy"]},
           "if": {"required": ["reason"]},
-          "then": {"properties": {"code": {"const": "unsupported_setting"}, "reason": {"const": "workspace_untrusted"}}}
+          "then": {"oneOf": [
+            {"properties": {"code": {"const": "unsupported_setting"}, "reason": {"enum": [
+              "workspace_untrusted", "enrollment_unverified", "enrollment_mismatch", "enrollment_expired",
+              "enrollment_changed", "managed_policy_unresolved", "managed_policy_present", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"
+            ]}}},
+            {"properties": {"code": {"const": "provider_error"}, "reason": {"enum": [
+              "app_server_startup", "app_server_lost", "app_mcp_timeout"
+            ]}}}
+          ]}
         }
       }
     },
@@ -246,7 +254,9 @@
         "answer_delta",
         "answer_snapshot",
         "report",
-        "usage"
+        "usage",
+        "tool_inventory",
+        "app_tool"
       ]
     },
     "usage": {
@@ -285,6 +295,42 @@
         "byte_count": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615}
       }
     },
+    "app_tool_name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+    "inventory_label": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"},
+    "inventory_names": {
+      "type": ["array", "null"], "maxItems": 1024, "uniqueItems": true,
+      "items": {"$ref": "#/$defs/inventory_label"}
+    },
+    "tool_inventory": {
+      "type": "object", "additionalProperties": false, "required": ["native_tools", "mcp_servers"],
+      "properties": {
+        "native_tools": {"$ref": "#/$defs/inventory_names"},
+        "mcp_servers": {
+          "type": "array", "maxItems": 128,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "status", "source", "tools"],
+            "properties": {
+              "name": {"$ref": "#/$defs/inventory_label"},
+              "status": {"$ref": "#/$defs/inventory_label"},
+              "source": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/inventory_label"}]},
+              "tools": {"$ref": "#/$defs/inventory_names"}
+            }
+          }
+        }
+      }
+    },
+    "app_tool": {
+      "type": "object", "additionalProperties": false, "required": ["name", "call_id", "phase"],
+      "properties": {
+        "name": {"$ref": "#/$defs/app_tool_name"},
+        "call_id": {"$ref": "#/$defs/inventory_label"},
+        "phase": {"enum": ["call", "result", "denied"]},
+        "is_error": {"type": "boolean"}
+      },
+      "if": {"properties": {"phase": {"const": "result"}}},
+      "then": {"required": ["is_error"]},
+      "else": {"not": {"required": ["is_error"]}}
+    },
     "run_result": {
       "type": "object",
       "required": [
@@ -295,6 +341,7 @@
         "error"
       ],
       "properties": {
+        "tool_inventory": {"$ref": "#/$defs/tool_inventory"},
         "run_id": {
           "$ref": "#/$defs/run_id"
         },
@@ -355,7 +402,8 @@
         {
           "if": {"properties": {"provider": {"const": "claude"}}},
           "then": {"properties": {"error": {"not": {
-            "type": "object", "required": ["reason"], "not": {"required": ["tool"]}
+            "type": "object", "required": ["reason"], "not": {"required": ["tool"]},
+            "properties": {"reason": {"const": "workspace_untrusted"}}
           }}}}
         },
         {

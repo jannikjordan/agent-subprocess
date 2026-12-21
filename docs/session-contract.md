@@ -152,6 +152,7 @@ requires native enforcement on a qualified route. An ineligible request
 raises `RunSettingError` with code `limit_unsupported` and a remedy before
 creating a run handle. An older core or an incompatible CLI settles the
 handle with the same code. [Provider eligibility](providers.md#native-turn-limit)
+Claude `app_tools` also rejects `max_turns` with `limit_unsupported`.
 
 The cutoff contract applies once a route is qualified. When Claude confirms
 that it reached the limit and exits as expected,
@@ -874,6 +875,8 @@ one `finished` event carrying a `RunResult`, including when startup fails.
 | `activity` | Available user-visible work status from the runtime, such as a tool starting or completing. |
 | `answer_delta` | Append this text to the current response. Produced by a transport that exposes text deltas. |
 | `answer_snapshot` | Replace the current response with this complete text. Used for completed messages or to reconcile the displayed answer. |
+| `tool_inventory` | Provider-reported native tools and MCP servers when the inventory becomes known. |
+| `app_tool` | Call, result or explicit Claude denial for an allowlisted app tool. |
 | `finished` | Terminal result. The successful final text in the result is authoritative. |
 
 `RunResult` includes the run ID, provider and a `status` of `succeeded`,
@@ -949,3 +952,73 @@ An image selection requires `artifact_dir`. The result contract exposes
 `RunResult.artifacts`, a tuple of `RunArtifact` records with an absolute
 `path`, `media_type` and `byte_count` for each published file. All image
 routes are currently closed.
+
+### App tools
+
+`permissions="app_tools"` selects a fresh ephemeral Claude run with one
+app-owned stdio MCP server. Supply an `AppToolsConfig` and explicitly set
+`host_policy_attested=True` for a supervisor-enrolled worker. The core
+assigns the server name `app`. Supply an absolute worker-local executable,
+literal argv and 1-32 unique app tool names matching
+`[a-z][a-z0-9_]{0,63}`. The config accepts at most 64 arguments and 8 KiB
+across the compact MCP config and qualified app allowlist. The optional
+native allowlist accepts only distinct `Read`, `Grep` and `Glob`. These
+tools can read paths accessible to the worker, including absolute paths
+and symlink targets. Apply OS-level confinement where the app needs a
+filesystem boundary. The profile supports usage and SDK-local tags.
+
+Before Claude starts, the core checks the supervisor enrollment against
+the worker, candidate executable and launcher prefix, and its dedicated
+credential store. Enrollment is required through the run deadline. The
+supervisor owns the login and policy generations and invalidates the
+record before changes. The spawner checks enrollment before creating
+the process, and the core checks it again before the native exec gate
+opens. The writer reads the current generation under the supervisor's
+shared lock and holds it through the first user-frame write. After
+subprocess settlement the core uses the same lock to check the current
+generation and publish success. See the [supervisor setup](integration.md#run-with-app-owned-tools).
+A managed local policy file, an unresolved policy source or missing
+enrollment causes refusal. Server-managed policy, MDM
+and registry exclusion are also part of supervisor enrollment.
+
+The core sends control frames first. A successful `initialize` and a
+correlated `mcp_status` reply must attest exactly the connected dynamic
+`app` server and exactly the requested app tools before the writer starts
+the user frame. The writer also checks cancellation. On `system/init`,
+the core checks the complete tool inventory, server, `dontAsk` mode,
+workspace, subscription authentication, model, session ID and any reported
+explicit effort. Assistant output and tool events require a valid init.
+The spike observed an interval of
+roughly 30 ms between prompt submission and init. This is an observation,
+and timing can vary. During that interval the CLI has the prompt and
+native tool exposure depends on its handling of `--tools`. A CLI that
+misapplies the flag can act before the core learns of the mismatch.
+
+The app owns authorization for every call and must validate the caller,
+the tool and its arguments before effects. Bind the grant once to the
+authenticated first server instance. Keep the tool inventory immutable
+for the run. Revoke the grant on attempted mutation, disconnect,
+completion, cancellation, timeout, policy invalidation or expiry. Fence
+commits on both the grant and the supervisor policy generation, including
+work already handed to the app. A short change between core polls or a
+same-inventory replacement can evade observation. The broker still
+enforces effect authority. A failed run can have committed an action.
+Use app-owned idempotency before retrying.
+
+App calls emit `app_tool` events with the unqualified name, call ID and
+`call`, `result` or `denied` phase. A native error result has
+`is_error=True`. A later explicit Claude denial can follow an error
+result. Native read calls use ordinary activity events. Events carry
+no tool arguments, results or provider diagnostics.
+
+### Tool inventory
+
+Read `RunEvent.tool_inventory` on a `tool_inventory` event and
+`RunResult.tool_inventory` for the latest usable observation. The
+`ToolInventory` contains native tool names and typed `McpServer` entries
+with name, status, source and tool names. `None` means unavailable. An
+empty tuple means the provider reported an empty list. Claude `app_tools`
+runs report MCP inventory from `mcp_status` before the prompt, with
+`native_tools=None` until init. Other Claude runs use the inventory in
+`system/init` for reporting only, just after the prompt. An MCP server can
+also have unknown provenance or tool names.

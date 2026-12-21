@@ -1,5 +1,6 @@
 //! Claude Code's persistent stream-json adapter.
 
+pub(crate) mod app_tools;
 mod codec;
 pub(crate) mod configured;
 mod events;
@@ -785,6 +786,7 @@ impl<'a> Connection<'a> {
                 }
                 Some("system") if frame["subtype"] == "init" => {
                     self.observe_init(&frame, startup)?;
+                    self.publish_inventory(&frame).await?;
                 }
                 Some("system") if frame["subtype"] == "status" => {
                     self.observe_status(&frame)?;
@@ -1043,7 +1045,7 @@ impl<'a> Connection<'a> {
                 .map_err(|_| connection_closed())?;
             prompt.write = Some(PromptWrite { receipt, id });
         }
-        self.prompt_gate.checked_until(prompt.deadline);
+        self.prompt_gate.set_deadline(prompt.deadline);
         Ok(())
     }
 
@@ -1269,6 +1271,7 @@ impl<'a> Connection<'a> {
                     .attest_by
                     .unwrap_or_else(|| control_deadline(hook_label!("claude-attestation")));
                 self.observe_init(&frame, deadline)?;
+                self.publish_inventory(&frame).await?;
             }
             Some("system") if frame["subtype"] == "status" && !self.failed && !closing => {
                 self.observe_status(&frame)?;
@@ -1513,6 +1516,17 @@ impl<'a> Connection<'a> {
         if let Some(mode) = frame.get("permissionMode") {
             check_mode(&self.settings.mode, mode)?;
             self.reported_session_id(frame)?;
+        }
+        Ok(())
+    }
+
+    async fn publish_inventory(&mut self, frame: &Value) -> Result<()> {
+        if self.settings.configured.is_some()
+            && let Some(inventory) = crate::tool_inventory::ToolInventory::from_init(frame)
+        {
+            self.events
+                .send(ProviderEvent::RunToolInventory(inventory))
+                .await?;
         }
         Ok(())
     }

@@ -13,8 +13,9 @@ for chat.
 
 ## Feature support
 
-`S` = supported on a live-verified route. `R` = refused with
-`RunSettingError` at run entry. See the footnotes for coverage and limits.
+`S` = supported on a live-verified route. `R` = refused before provider
+launch. Static SDK refusals raise `RunSettingError`. See the footnotes for
+coverage and limits.
 
 | Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -31,6 +32,8 @@ for chat.
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Typed run usage](#run-usage) | N | N | N | N | N | N |
+| [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
+| [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | N | N | N | N | N |
 | [Native run turn limit](#native-turn-limit) | R | R | R | R | R | R |
 | [Structured output](#structured-output) [6] | S | S | S | S | S | S |
@@ -40,7 +43,9 @@ for chat.
 | [Interactive `auto_review`](#interactive-compatibility) [8] | S | S | S | S | S | S |
 | [Interactive `full_access`](#interactive-compatibility) [8] | S | S | S | S | S | S |
 
-`N` means "not live-verified, not unsupported".
+`N` means pending live verification. `P` means implemented behind a
+qualification gate and refused until its live rows pass. `U` means the
+provider inventory source is unavailable.
 
 1. Discovery paths exist on all three platforms. These docs record live
    discovery and account checks on macOS; Linux and Windows inference
@@ -645,6 +650,7 @@ Installation discovery checks for the value-taking option in print help.
 A newer Claude CLI may advertise the option and ignore it during a run.
 The core returns `protocol_error` if Claude reports an overrun. That check
 occurs after inference, so extra turns may already have run.
+Claude `app_tools` with `max_turns` returns `limit_unsupported` before launch.
 [Verification](verification.md#native-turn-limit-qualification)
 
 ## List providers and usage
@@ -1089,3 +1095,34 @@ OpenAI documents [hosted Codex search](https://learn.chatgpt.com/docs/web-search
 and its [Responses API actions](https://developers.openai.com/api/docs/guides/tools-web-search).
 See the [Codex image tool destination](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/skills/src/assets/samples/imagegen/SKILL.md#L34-L41)
 and [exec image-event mapping](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L347-L352).
+
+## App tool runs
+
+Claude's `app_tools` route uses fresh ephemeral print mode with stream JSON
+on stdin and stdout. It loads one dynamic stdio MCP server named `app`.
+The app supplies its exact tool allowlist. The optional native allowlist
+accepts `Read`, `Grep` and `Glob` and defaults to empty. Production cells
+remain disabled pending [live qualification](verification.md#claude-app-tools).
+Codex, Windows and macOS workers return `unsupported_setting` before
+launch. macOS enrollment requires attestation of the active Keychain login.
+
+The launch uses `--restricted`, strict MCP configuration, empty setting
+sources and explicit settings for disabling hooks, connectors, fast mode
+and auto memory. A Haiku spike on Claude Code 2.1.353 observed
+`--safe-mode` suppressing the app server. The app launch omits that flag.
+A correlated `initialize` reply and a connected `mcp_status` reply
+establish the MCP inventory before prompt release. The core also polls
+during the turn. `system/init` supplies the full inventory and effective
+mode. See the [permission boundary](session-contract.md#app-tools).
+
+## Run tool inventory
+
+Claude `app_tools` runs report MCP inventory from `mcp_status` before the
+prompt. Native tools become known at `system/init`. Other Claude runs
+use the inventory in `system/init` for reporting only, just after the
+prompt. The inventory includes only names, server status, provenance and
+known tool lists.
+
+Codex run adapters currently have no MCP inventory RPC. The SDK reports
+inventory as unavailable for Codex and for Claude runs without usable
+metadata. An observed empty inventory is represented by empty lists.

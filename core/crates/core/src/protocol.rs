@@ -7,6 +7,7 @@ use crate::failure::Failure;
 use crate::process::{StopHandle, StopReason};
 use crate::providers::{EventKind, Provider};
 use crate::reports::TaskReport;
+use crate::tool_inventory::ToolInventory;
 use crate::run_rules::{EVENT_WINDOW_BYTES, EVENT_WINDOW_FRAMES, RECEIPT_BYTES, TITLE_PERMITS};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
@@ -42,6 +43,8 @@ pub const FEATURES: &[&str] = &[
     "workspace_trust",
     "approval_policy",
     "native_tools",
+    "tool_inventory",
+    "app_tools",
     #[cfg(debug_assertions)]
     "x_test_interactive",
     #[cfg(debug_assertions)]
@@ -81,6 +84,8 @@ pub struct RunFrame {
     pub(crate) answer_deltas: bool,
     pub(crate) run_usage: bool,
     pub(crate) max_turns: Option<i32>,
+    pub(crate) inventory_events: bool,
+    pub(crate) app_tools: Option<crate::providers::claude_session::app_tools::Config>,
     pub(crate) native_web_search: bool,
 }
 
@@ -202,6 +207,12 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     if deadline(frame).is_err() {
         return Some(crate::run_rules::validation_failure("deadline"));
     }
+    if frame.get("permissions").and_then(Value::as_str) == Some("app_tools")
+        || frame.contains_key("app_tools")
+        || frame.contains_key("host_policy_attested")
+    {
+        return crate::providers::claude_session::app_tools::config(frame).err();
+    }
     if !matches!(
         frame.get("permissions").and_then(Value::as_str),
         Some("prompt_only" | "workspace_read" | "user_cli")
@@ -322,7 +333,8 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     let Some(RunIdentity { run_id, provider }) = identity(frame, "run_id") else {
         return Inbound::Invalid;
     };
-    let scoped = frame.get("permissions").and_then(Value::as_str) == Some("user_cli")
+    let scoped = matches!(frame.get("permissions").and_then(Value::as_str), Some("user_cli" | "app_tools"))
+        || frame.contains_key("app_tools") || frame.contains_key("host_policy_attested")
         || frame.contains_key(crate::turn_limit::FEATURE)
         || frame
             .get("native_tools")
@@ -399,6 +411,12 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             },
             output_schema: raw_object(frame, "output_schema")?,
             reports: raw_object(frame, "reports")?,
+            inventory_events: match frame.get("tool_inventory") {
+                None => false,
+                Some(Value::Bool(true)) => true,
+                _ => return Err(()),
+            },
+            app_tools: crate::providers::claude_session::app_tools::config(frame).ok().flatten(),
             run_usage: match frame.get(RUN_USAGE) {
                 None => false,
                 Some(Value::Bool(true)) => true,
@@ -690,6 +708,8 @@ const OPEN_SESSION: &[Field] = &[
     plain("approval_timeout_seconds"),
     consent("approval_policy"),
     payload("native_tools"),
+    payload("app_tools"),
+    payload("host_policy_attested"),
     plain("executable"),
     plain("env_passthrough"),
     consent("trust_workspace"),
@@ -803,6 +823,13 @@ const RUN: &[Field] = &[
     payload(RUN_USAGE),
     raw_payload(crate::turn_limit::FEATURE),
     payload("native_tools"),
+    payload("tool_inventory"),
+    raw_payload("app_tools"),
+    consent("host_policy_attested"),
+    payload("approval_mode"),
+    payload("acknowledge_unrestricted"),
+    payload("env_passthrough"),
+    payload("trust_workspace"),
     payload("artifact_dir"),
     payload("approval_policy"),
     payload("approval_timeout_seconds"),
@@ -827,7 +854,9 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
     Inbound::InvalidRun {
         run_id,
         provider,
-        scoped: presence.contains_key("workspace_trusted")
+        scoped: presence.contains_key("app_tools")
+            || presence.contains_key("host_policy_attested")
+            || presence.contains_key("workspace_trusted")
             || presence.contains_key(crate::turn_limit::FEATURE)
             || presence.contains_key("native_tools")
             || presence.contains_key("artifact_dir")
@@ -1120,6 +1149,8 @@ pub(crate) enum RunEvent {
     Plain(EventKind, Option<String>),
     Report(TaskReport),
     Usage(RunUsage),
+    ToolInventory(ToolInventory),
+    AppTool(crate::providers::claude_session::app_tools::ToolEvent),
 }
 
 struct RunEventFrame<'a> {
@@ -1128,6 +1159,8 @@ struct RunEventFrame<'a> {
     provider: &'static str,
     report: Option<TaskReport>,
     usage_summary: Option<RunUsage>,
+    tool_inventory: Option<ToolInventory>,
+    app_tool: Option<crate::providers::claude_session::app_tools::ToolEvent>,
     run_id: &'a str,
     sequence: u64,
     text: Option<String>,
@@ -1136,7 +1169,8 @@ struct RunEventFrame<'a> {
 impl Serialize for RunEventFrame<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut frame = serializer.serialize_map(None)?;
-        if self.usage_summary.is_none() {
+        let plain = self.usage_summary.is_none() && self.tool_inventory.is_none() && self.app_tool.is_none();
+        if plain {
             frame.serialize_entry("activity", &self.activity)?;
         }
         frame.serialize_entry("kind", self.kind)?;
@@ -1148,6 +1182,10 @@ impl Serialize for RunEventFrame<'_> {
         frame.serialize_entry("sequence", &self.sequence)?;
         if let Some(summary) = self.usage_summary {
             frame.serialize_entry("usage_summary", &summary)?;
+        } else if let Some(inventory) = &self.tool_inventory {
+            frame.serialize_entry("tool_inventory", inventory)?;
+        } else if let Some(tool) = &self.app_tool {
+            frame.serialize_entry("app_tool", tool)?;
         } else {
             frame.serialize_entry("text", &self.text)?;
         }
@@ -1164,6 +1202,8 @@ impl RunEvent {
             provider: run.provider.name(),
             report: None,
             usage_summary: None,
+            tool_inventory: None,
+            app_tool: None,
             run_id: &run.run_id,
             sequence,
             text: None,
@@ -1185,6 +1225,14 @@ impl RunEvent {
                 frame.kind = "usage";
                 frame.usage_summary = Some(summary);
             }
+            Self::ToolInventory(inventory) => {
+                frame.kind = "tool_inventory";
+                frame.tool_inventory = Some(inventory);
+            }
+            Self::AppTool(tool) => {
+                frame.kind = "app_tool";
+                frame.app_tool = Some(tool);
+            }
         }
         frame
     }
@@ -1201,6 +1249,7 @@ pub(crate) struct RunResult {
     pub(crate) usage: Option<Map<String, Value>>,
     pub(crate) usage_summary: Option<RunUsage>,
     pub(crate) partial_text: Option<String>,
+    pub(crate) tool_inventory: Option<ToolInventory>,
     // Keep exact decimals out of serde_json::Value through the final write.
     pub(crate) structured_output: Option<Box<RawValue>>,
 }
@@ -1225,6 +1274,9 @@ impl Serialize for RunResult {
         if let Some(partial_text) = &self.partial_text {
             result.serialize_entry("limits_hit", &[crate::turn_limit::FEATURE])?;
             result.serialize_entry("partial_text", partial_text)?;
+        }
+        if let Some(inventory) = &self.tool_inventory {
+            result.serialize_entry("tool_inventory", inventory)?;
         }
         result.end()
     }
@@ -1597,6 +1649,12 @@ impl Writer {
             }
             Pending::Event(RunEvent::Usage(summary)) => {
                 Some(json!({"kind":"usage","usage_summary":summary}))
+            }
+            Pending::Event(RunEvent::ToolInventory(inventory)) => {
+                Some(json!({"kind":"tool_inventory","tool_inventory":inventory}))
+            }
+            Pending::Event(RunEvent::AppTool(tool)) => {
+                Some(json!({"kind":"app_tool","app_tool":tool}))
             }
             Pending::Session(frame, _) => Some(frame),
             _ => None,
@@ -2062,6 +2120,7 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         usage: None,
         usage_summary: None,
         partial_text: None,
+        tool_inventory: None,
         structured_output: None,
     }
 }
@@ -2462,6 +2521,8 @@ mod tests {
                 Pending::Event(RunEvent::Plain(kind, _)) => kind.name(),
                 Pending::Event(RunEvent::Report(_)) => "report",
                 Pending::Event(RunEvent::Usage(_)) => "usage",
+                Pending::Event(RunEvent::ToolInventory(_)) => "tool_inventory",
+                Pending::Event(RunEvent::AppTool(_)) => "app_tool",
                 Pending::Session(..) => "session_event",
             });
         }
@@ -2759,6 +2820,7 @@ mod tests {
             usage: None,
             usage_summary: None,
             partial_text: None,
+            tool_inventory: None,
             structured_output: None,
         });
         tokio::time::advance(std::time::Duration::from_secs(6)).await;

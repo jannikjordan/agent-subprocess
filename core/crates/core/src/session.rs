@@ -141,6 +141,9 @@ fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
 
 impl OpenSession {
     fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
+        if frame.contains_key("app_tools") || frame.contains_key("host_policy_attested") {
+            return Err(invalid());
+        }
         if let Some(failure) = crate::run_rules::native_tool_failure(
             frame.get("native_tools"),
             None,
@@ -264,6 +267,7 @@ pub(crate) enum ProviderEvent {
     Attested(Value, Option<u64>),
     Event(u64, String, Value),
     RunUsage(crate::run_usage::UsageObservation),
+    RunToolInventory(crate::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
     SessionEvent(&'static str, Value),
     TitleResult(std::result::Result<Value, Failure>),
@@ -2071,6 +2075,9 @@ impl<'a> Session<'a> {
         let buffered = self.buffered_at_drain > 0;
         self.buffered_at_drain = self.buffered_at_drain.saturating_sub(1);
         match event {
+            ProviderEvent::RunToolInventory(inventory) if one_turn::active() => {
+                one_turn::tool_inventory(self.writer, inventory);
+            }
             ProviderEvent::StartupControl { id, pending } if self.startup.is_some() => {
                 if pending {
                     self.startup_controls

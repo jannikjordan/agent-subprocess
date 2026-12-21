@@ -1,0 +1,17 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Claude refuses app_tools with a native turn limit before starting either process.",
+  "operation": "run",
+  "requires": ["app_tools", "max_turns"],
+  "request": {
+    "provider": "claude", "prompt": {"text": "Synthetic."}, "permissions": "app_tools",
+    "app_tools": {"command": "/synthetic/app-server", "allowed_tools": ["ping"]},
+    "host_policy_attested": true,
+    "max_turns": 1
+  },
+  "expect": {
+    "events": {"kinds": ["finished"]},
+    "result": {"status": "failed", "error": {"code": "limit_unsupported", "message": "Claude app_tools cannot be combined with max_turns."}},
+    "observed": {"claude": {"invocations": []}}
+  }
+}

@@ -584,7 +584,8 @@ impl<'a> Installation<'a> {
             Ok(_) => Ok(None),
             // Oversized or unreadable output rejects the candidate only.
             Err(Error::Fail(failure))
-                if matches!(failure.code, "unsupported_setting" | "protocol_error") =>
+                if matches!(failure.code, "unsupported_setting" | "protocol_error")
+                    && failure.reason().is_none() =>
             {
                 Ok(None)
             }

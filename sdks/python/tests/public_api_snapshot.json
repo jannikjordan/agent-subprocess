@@ -23,6 +23,10 @@
     "AuthStatus",
     "Client",
     "EventKind",
+    "AppToolsConfig",
+    "AppToolEvent",
+    "McpServer",
+    "ToolInventory",
     "Permission",
     "Prompt",
     "Provider",
@@ -709,15 +713,164 @@
         "answer_snapshot",
         "report",
         "usage",
+        "tool_inventory",
+        "app_tool",
         "finished"
       ]
+    },
+    "AppToolsConfig": {
+      "kind": "class",
+      "doc": "One app-owned stdio server and its exact per-run tool allowlists.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(command: str | pathlib.Path, args: tuple[str, ...] | list[str] = (), *, allowed_tools: tuple[str, ...] | list[str], native_tools: tuple[str, ...] | list[str] = ()) -> None",
+        "fields": [
+          {
+            "name": "command",
+            "type": "str | pathlib.Path",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "args",
+            "type": "tuple[str, ...] | list[str]",
+            "default": "()",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "allowed_tools",
+            "type": "tuple[str, ...] | list[str]",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "native_tools",
+            "type": "tuple[str, ...] | list[str]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "AppToolEvent": {
+      "kind": "class",
+      "doc": "Status of one app tool call, without arguments or results.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(name: str, call_id: str, phase: Literal['call', 'result', 'denied'], is_error: bool | None = None) -> None",
+        "fields": [
+          {
+            "name": "name",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "call_id",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "phase",
+            "type": "Literal['call', 'result', 'denied']",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "is_error",
+            "type": "bool | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "McpServer": {
+      "kind": "class",
+      "doc": "One reported MCP server. Unknown tools or provenance are None.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(name: str, status: str, source: str | None, tools: tuple[str, ...] | None) -> None",
+        "fields": [
+          {
+            "name": "name",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "status",
+            "type": "str",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "source",
+            "type": "str | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tools",
+            "type": "tuple[str, ...] | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
+    "ToolInventory": {
+      "kind": "class",
+      "doc": "Provider-reported tool inventory. Native tools may be unknown before init.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(native_tools: tuple[str, ...] | None, mcp_servers: tuple[agent_subprocess.McpServer, ...]) -> None",
+        "fields": [
+          {
+            "name": "native_tools",
+            "type": "tuple[str, ...] | None",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "mcp_servers",
+            "type": "tuple[agent_subprocess.McpServer, ...]",
+            "default": null,
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
     },
     "Permission": {
       "kind": "literal",
       "values": [
         "prompt_only",
         "workspace_read",
-        "user_cli"
+        "user_cli",
+        "app_tools"
       ]
     },
     "Prompt": {
@@ -763,7 +916,7 @@
       "methods": {
         "feature_status": {
           "kind": "function",
-          "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] | Literal['user_cli'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] | None = None, resume: bool = False, selected: tuple[str, ...] = (), operation: Literal['run', 'interactive', 'auth'] | None = None, approval_mode: str = 'ask', native_tools: tuple[str, ...] | list[str] = ()) -> tuple[agent_subprocess.FeatureStatus, ...]",
+          "signature": "(self, *, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] | Literal['user_cli'] = 'prompt_only', session: Literal['ephemeral', 'persistent'] | None = None, resume: bool = False, selected: tuple[str, ...] = (), operation: Literal['run', 'interactive', 'auth'] | None = None, approval_mode: str = 'ask', native_tools: tuple[str, ...] | list[str] = ()) -> tuple[agent_subprocess.FeatureStatus, ...]",
           "doc": "Check feature eligibility without launching a process.\n\nOmit operation for the legacy static schema, report and delta rules.\nExplicit run or interactive queries use this inventory's worker and\ncandidate facts. Interactive defaults to user_cli, persistent and ask. Each feature\nis checked together with selected. Availability means eligible to\nrequest, with deferred_checks still required at launch. Workspace trust\nis a launch prerequisite and is never authorized by discovery."
         }
       },
@@ -894,7 +1047,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(name: str, available: bool, code: str | None = None, message: str | None = None, minimum_version: str | None = None, deferred_checks: tuple[str, ...] = (), reason: str | None = None, remedy: str | None = None, live_verified: bool | None = None) -> None",
+        "signature": "(name: str, available: bool, code: str | None = None, message: str | None = None, minimum_version: str | None = None, deferred_checks: tuple[str, ...] = (), reason: str | None = None, remedy: str | None = None, live_verified: bool | None = None, eligible_native_tools: tuple[str, ...] = ()) -> None",
         "fields": [
           {
             "name": "name",
@@ -956,6 +1109,13 @@
             "name": "live_verified",
             "type": "bool | None",
             "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "eligible_native_tools",
+            "type": "tuple[str, ...]",
+            "default": "()",
             "default_factory": false,
             "repr": true
           }
@@ -1141,7 +1301,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(run_id: str, provider: Literal['codex', 'claude'], sequence: int, kind: Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'report', 'usage', 'finished'], text: str | None = None, activity: str | None = None, result: agent_subprocess.RunResult | None = None, report: agent_subprocess.TaskReport | None = None, usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None) -> None",
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], sequence: int, kind: Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'report', 'usage', 'tool_inventory', 'app_tool', 'finished'], text: str | None = None, activity: str | None = None, result: agent_subprocess.RunResult | None = None, report: agent_subprocess.TaskReport | None = None, usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None, tool_inventory: agent_subprocess.ToolInventory | None = None, app_tool: agent_subprocess.AppToolEvent | None = None) -> None",
         "fields": [
           {
             "name": "run_id",
@@ -1166,7 +1326,7 @@
           },
           {
             "name": "kind",
-            "type": "Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'report', 'usage', 'finished']",
+            "type": "Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'report', 'usage', 'tool_inventory', 'app_tool', 'finished']",
             "default": null,
             "default_factory": false,
             "repr": true
@@ -1212,18 +1372,32 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "tool_inventory",
+            "type": "agent_subprocess.ToolInventory | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "app_tool",
+            "type": "agent_subprocess.AppToolEvent | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nPass `max_turns` to require native turn enforcement on a qualified route.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nAn excluded schema, report, delta or turn limit raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
+      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nPass `max_turns` to require native turn enforcement on a qualified route.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nThe app_tools profile takes an AppToolsConfig and requires explicit\nhost_policy_attested=True on a supervisor-enrolled worker.\nAn excluded schema, report, delta or turn limit raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | None = None, host_policy_attested: bool = False) -> None",
         "fields": [
           {
             "name": "provider",
@@ -1262,7 +1436,7 @@
           },
           {
             "name": "permissions",
-            "type": "Literal['prompt_only', 'workspace_read', 'user_cli']",
+            "type": "Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools']",
             "default": "'prompt_only'",
             "default_factory": false,
             "repr": true
@@ -1357,6 +1531,20 @@
             "default": "None",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "app_tools",
+            "type": "agent_subprocess.AppToolsConfig | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "host_policy_attested",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }
@@ -1368,7 +1556,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = (), usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None, limits_hit: tuple[Literal['max_turns'], ...] = (), partial_text: str | None = None) -> None",
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = (), usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None, limits_hit: tuple[Literal['max_turns'], ...] = (), partial_text: str | None = None, tool_inventory: agent_subprocess.ToolInventory | None = None) -> None",
         "fields": [
           {
             "name": "run_id",
@@ -1467,6 +1655,13 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "tool_inventory",
+            "type": "agent_subprocess.ToolInventory | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }

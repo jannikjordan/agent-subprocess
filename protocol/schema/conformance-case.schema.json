@@ -683,7 +683,8 @@
         "permissions": {
           "enum": [
             "prompt_only",
-            "workspace_read"
+            "workspace_read",
+            "app_tools"
           ]
         },
         "deadline_seconds": {
@@ -719,6 +720,9 @@
         "answer_deltas": {"$ref": "run.schema.json#/properties/answer_deltas"},
         "run_usage": {"$ref": "run.schema.json#/properties/run_usage"},
         "max_turns": {"$ref": "run.schema.json#/properties/max_turns"},
+        "tool_inventory": {"$ref": "run.schema.json#/properties/tool_inventory"},
+        "app_tools": {"$ref": "run.schema.json#/properties/app_tools"},
+        "host_policy_attested": {"$ref": "run.schema.json#/properties/host_policy_attested"},
         "native_tools": {"type": "array", "items": {"type": "string"}},
         "artifact_dir": {"$ref": "run.schema.json#/properties/artifact_dir"},
         "reports": {
@@ -775,7 +779,9 @@
             "answer_snapshot",
             "finished",
             "report",
-            "usage"
+            "usage",
+            "tool_inventory",
+            "app_tool"
           ]
         },
         "text": {
@@ -785,6 +791,8 @@
           "type": "string"
         },
         "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
+        "tool_inventory": {"$ref": "common.schema.json#/$defs/tool_inventory"},
+        "app_tool": {"$ref": "common.schema.json#/$defs/app_tool"},
         "report": {
           "description": "A report event's report: its name and typed fields.",
           "type": "object",
@@ -1010,6 +1018,7 @@
               "$ref": "common.schema.json#/$defs/usage"
             },
             "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
+            "tool_inventory": {"anyOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/tool_inventory"}]},
             "structured_output": {
               "description": "Opt-in output_schema: the provider-validated object, or null.",
               "type": [
@@ -1260,6 +1269,8 @@
         "workspace_trust",
         "approval_policy",
         "native_tools",
+        "tool_inventory",
+        "app_tools",
         "x_test_interactive",
         "x_test_interactive_control"
       ],

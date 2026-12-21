@@ -354,6 +354,8 @@ struct RunState<'a> {
     decoder: Decoder,
     answer_bytes: usize,
     partial_text: Option<String>,
+    inventory_events: bool,
+    app_policy: Option<Arc<claude_session::app_tools::Policy>>,
     writer: &'a Writer,
     claim: Option<Claim>,
     schema: Option<SchemaRun>,
@@ -531,9 +533,11 @@ fn validate_output(
 impl RunState<'_> {
     fn record(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
         let before = self.decoder.usage_summary;
+        let had_inventory = self.decoder.tool_inventory.is_some();
         let event = self.decoder.decode_with_report_budget(record, MAX_ANSWER_BYTES - self.answer_bytes);
         self.publish_usage(before);
         let event = event?;
+        self.publish_inventory(had_inventory);
         self.publish(event, true)?;
         let record = self.decoder.take_report_record();
         // The adapter accepted the original native bytes before editing
@@ -568,6 +572,7 @@ impl RunState<'_> {
     ) -> std::result::Result<Reply, Failure> {
         let terminal = self.decoder.terminal;
         let before = self.decoder.usage_summary;
+        let had_inventory = self.decoder.tool_inventory.is_some();
         let decoded = self.decoder.decode(record);
         self.publish_usage(before);
         let schema = self.schema.as_mut().expect("schema route");
@@ -575,6 +580,7 @@ impl RunState<'_> {
         match decoded {
             Ok(event) => {
                 let visible = schema.malformed.is_none();
+                self.publish_inventory(had_inventory);
                 self.publish(event, visible)?;
                 if !terminal && self.decoder.terminal {
                     self.schema.as_mut().expect("schema route").terminal(
@@ -592,6 +598,14 @@ impl RunState<'_> {
             Err(error) => return Err(error),
         }
         Ok(Reply::Nothing)
+    }
+
+    fn publish_inventory(&self, had_inventory: bool) {
+        if self.inventory_events && !had_inventory
+            && let Some(inventory) = &self.decoder.tool_inventory
+        {
+            self.writer.event(RunEvent::ToolInventory(inventory.clone()));
+        }
     }
 
     fn publish_usage(&self, before: Option<crate::run_usage::RunUsage>) {
@@ -684,7 +698,7 @@ async fn execute(
     .into_iter()
     .filter_map(|(present, name)| present.then_some(name))
     .collect();
-    let opt_in = if features.is_empty() {
+    let opt_in = if features.is_empty() || request.app_tools.is_some() {
         None
     } else {
         let selection = select_run(&settings, true)?;
@@ -717,6 +731,13 @@ async fn execute(
         .into());
     }
     check_executable(request.executable.as_deref())?;
+    if let Some(config) = &request.app_tools {
+        // Keep the control-stream driver off the legacy run futures' stack.
+        state.app_policy = Some(Box::pin(claude_session::app_tools::run(
+            request, config, &cwd, &mut state.decoder, state.writer, stop, deadline,
+        )).await?);
+        return Ok(());
+    }
     let selection = match &opt_in {
         Some((selection, _)) => *selection,
         None => match crate::providers::RunLaunch::select(request, false)? {
@@ -957,24 +978,50 @@ pub struct RunOutcome {
     claim: Option<Claim>,
     schema_file: Option<SchemaFile>,
     claude_profile_directory: Option<ProfileDirectory>,
+    app_policy: Option<Arc<claude_session::app_tools::Policy>>,
+    inventory_events: bool,
     structured_output: Option<Box<RawValue>>,
     partial_text: Option<String>,
 }
 
 impl RunOutcome {
-    /// Build the `finished` result after cleanup settles or reaches its bound.
+    /// Publish the `finished` result after cleanup settles or reaches its bound.
     /// An invalid frame received during cleanup still wins.
-    pub fn finish(self, stop: &Stop, cleanup: Option<Failure>) -> RunResult {
+    pub async fn finish(
+        self,
+        writer: &Writer,
+        stop: &Stop,
+        cleanup: Option<Failure>,
+        deadline: Instant,
+    ) {
         drop(self.schema_file);
         let profile_cleanup = self
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
         let release_error = Claim::release(self.claim).err();
-        let error = if stop.reason() == Some(StopReason::Invalid) {
-            Some(Failure::invalid_frame())
+        let mut error = self.error.or(cleanup).or(profile_cleanup).or(release_error);
+        let _permit = if error.is_none() && let Some(policy) = &self.app_policy {
+            let permit = match policy.admit(stop, deadline).await {
+                Ok(permit) => Some(permit),
+                Err(failure) => {
+                    error = Some(failure.into_failure());
+                    None
+                }
+            };
+            if error.is_none() {
+                error = if stop.is_set() {
+                    Some(Failure::cancelled())
+                } else {
+                    check_deadline(deadline).err()
+                };
+            }
+            permit
         } else {
-            self.error.or(cleanup).or(profile_cleanup).or(release_error)
+            None
         };
+        if stop.reason() == Some(StopReason::Invalid) {
+            error = Some(Failure::invalid_frame());
+        }
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
             Some("timeout") => "timed_out",
@@ -982,7 +1029,7 @@ impl RunOutcome {
             Some(_) => "failed",
         };
         let decoder = self.decoder;
-        RunResult {
+        writer.finish_run(RunResult {
             run_id: self.run_id,
             provider: self.provider.name(),
             status,
@@ -995,9 +1042,20 @@ impl RunOutcome {
             partial_text: self.partial_text.filter(|_| {
                 error.as_ref().is_some_and(|failure| failure.code == "limit_turns")
             }),
+            tool_inventory: decoder.tool_inventory.filter(|_| self.inventory_events),
             structured_output: self.structured_output.filter(|_| error.is_none()),
-        }
+        });
     }
+}
+
+pub(crate) fn isolated_claude_environment(profiles: &ProfileDirectory) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env = restricted_environment();
+    env.retain(|(key, _)| {
+        !key.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR")
+            && !key.eq_ignore_ascii_case("ANTHROPIC_PROFILE")
+    });
+    env.push(("ANTHROPIC_CONFIG_DIR".into(), profiles.path().as_os_str().into()));
+    env
 }
 
 /// Run one provider session and return its outcome.
@@ -1014,6 +1072,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
             .expect_max_turns(request.max_turns),
         answer_bytes: 0,
         partial_text: request.max_turns.map(|_| String::new()),
+        inventory_events: request.inventory_events,
+        app_policy: None,
         writer,
         claim: None,
         schema: None,
@@ -1022,7 +1082,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     };
     let guarded =
         request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas
-            || request.max_turns.is_some();
+            || request.max_turns.is_some()
+            || request.app_tools.is_some();
     let mut claude_profile_directory = None;
     let execution = async {
         if request.provider != Provider::Claude {
@@ -1032,15 +1093,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         // Claude can load Anthropic profiles even with --safe-mode --restricted.
         // Keep subscription credentials in their usual store and isolate profiles.
         let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
-        let mut env = restricted_environment();
-        env.retain(|(key, _)| {
-            !key.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR")
-                && !key.eq_ignore_ascii_case("ANTHROPIC_PROFILE")
-        });
-        env.push((
-            "ANTHROPIC_CONFIG_DIR".into(),
-            profiles.path().as_os_str().into(),
-        ));
+        let env = isolated_claude_environment(profiles);
         crate::process::CHILD_ENVIRONMENT
             .scope(env, execute(&request, &mut state, stop, deadline))
             .await
@@ -1064,6 +1117,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         claim: state.claim,
         schema_file: state.schema_file,
         claude_profile_directory,
+        app_policy: state.app_policy,
+        inventory_events: state.inventory_events,
         structured_output: state.structured_output,
         partial_text: state.partial_text,
     }
@@ -1487,6 +1542,13 @@ pub(crate) async fn provider_info_for(
                 facts["evidence"] = json!(evidence::inventory_interactive(provider));
             }
             info.feature_checks = Some(json!({operation: facts}));
+        }
+    }
+    if operation == Some("run") && let Some(checks) = &mut info.feature_checks {
+        if let Some(platform) = platform::current() {
+            checks["run"]["app_tools"] = Box::pin(claude_session::app_tools::discovery(
+                provider, platform, executable, info.executable.as_deref(), stop, deadline,
+            )).await;
         }
     }
     info
@@ -2323,6 +2385,8 @@ mod schema_tests {
             answer_deltas: false,
             run_usage: false,
             max_turns,
+            inventory_events: false,
+            app_tools: None,
         };
         let (output, sink) = io::pipe().unwrap();
         crate::process::start_test_spawner();
@@ -2610,6 +2674,8 @@ mod schema_tests {
             decoder: Decoder::new(Provider::Claude, Permission::WorkspaceRead),
             answer_bytes: 0,
             partial_text: Some(String::new()),
+            inventory_events: false,
+            app_policy: None,
             writer: &Writer::new(),
             claim: None,
             schema: None,

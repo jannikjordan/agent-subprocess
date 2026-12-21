@@ -163,6 +163,8 @@ impl Fake {
             resume_session_id: None,
             selector_failure: None,
             native_web_search: false,
+            app_tools: None,
+            inventory_events: false,
             output_schema: schema.map(|text| RawValue::from_string(text.to_owned()).unwrap()),
             reports: None,
             answer_deltas: false,

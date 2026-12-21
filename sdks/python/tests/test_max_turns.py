@@ -68,6 +68,18 @@ class TurnLimitWireTest(unittest.TestCase):
         frame = {"type": "finished", "result": {**cutoff(), "partial_text": partial}}
         self.assertEqual(inbound.accept(json.dumps(frame, ensure_ascii=False).encode()).result.partial_text, partial)
 
+    def test_cutoff_preserves_opted_in_tool_inventory(self):
+        inbound = InboundFrames(RUN_ID, "claude", frozenset({"max_turns"}))
+        hello = {**HELLO, "features": ["max_turns", "tool_inventory"]}
+        inbound.accept(json.dumps(hello).encode())
+        inbound.select_tool_inventory()
+        frame = {"type": "finished", "result": {
+            **cutoff(), "tool_inventory": {"native_tools": ["Read"], "mcp_servers": []},
+        }}
+        result = inbound.accept(json.dumps(frame).encode()).result
+        self.assertEqual(result.limits_hit, ("max_turns",))
+        self.assertEqual(result.tool_inventory.native_tools, ("Read",))
+
     def test_limit_fields_and_codes_are_gated(self):
         complete = cutoff()
         invalid = [

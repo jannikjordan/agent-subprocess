@@ -241,7 +241,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.11.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
+{"type":"hello","protocol":1,"core_version":"0.11.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -691,7 +691,7 @@ A peer advertising `interactive_event_credit` also supports the optional
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.11.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
+{"type":"hello","protocol":1,"core_version":"0.11.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -1768,3 +1768,32 @@ Every terminal result carries independent states for mutation and helper
 teardown. Partial dispatch or loss of the terminal envelope may leave
 both states uncertain. See [the SDK workflow](integration.md#maintain-native-workspace-trust)
 for admission and recovery.
+
+## App tools and tool inventory
+
+A core that implements the app profile advertises `app_tools` in
+`hello.features`. Require it before sending a run with
+`permissions: "app_tools"`, `host_policy_attested: true` and
+`app_tools: {command, args, allowed_tools, native_tools}`. The latter two
+lists refer to the unqualified app MCP tool names and exact native tool
+names respectively. `args` and the native list default to empty. The
+profile accepts ephemeral Claude runs only. Both app config fields are
+exclusive to this profile and are forbidden on `open_session`.
+
+The core assigns the MCP server `app` and checks same-process
+`initialize` and `mcp_status` replies before writing the user frame.
+The profile opts into `event(kind="app_tool")` with
+`app_tool: {name, call_id, phase, is_error?}`. Result phases include
+`is_error`. Call and denial phases omit it.
+
+When hello lists `tool_inventory`, the SDK sends `tool_inventory: true`
+to receive `event(kind="tool_inventory")`. The event's `tool_inventory`
+object carries `native_tools` and `mcp_servers`. Each server has
+`name`, `status`, `source` and `tools`. An unknown native or server
+tool list or unknown source is `null`. The latest usable observation is
+available on the result when known and requested. An absent result member means
+unavailable. The SDK can use an older core with the inventory unavailable.
+Claude `app_tools` runs report MCP inventory from `mcp_status` before the
+prompt. Other Claude runs use the inventory in `system/init` for
+reporting only, just after the prompt.
+Both event kinds use the ordinary run event sequence and truncation rules.

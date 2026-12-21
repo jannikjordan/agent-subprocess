@@ -34,6 +34,8 @@ struct State {
     provider: Provider,
     answer_deltas: bool,
     collect_usage: bool,
+    inventory_events: bool,
+    tool_inventory: Option<crate::tool_inventory::ToolInventory>,
     usage: Option<UsageObservation>,
     prompt: Option<String>,
     #[cfg(test)]
@@ -55,6 +57,8 @@ impl State {
             provider,
             answer_deltas: false,
             collect_usage: false,
+            inventory_events: false,
+            tool_inventory: None,
             usage: None,
             prompt,
             #[cfg(test)]
@@ -166,6 +170,16 @@ pub(super) fn initial_send(writer: &Writer) -> Option<(Command, String)> {
 }
 
 /// Retain the native reading even when presentation frames overflow.
+pub(super) fn tool_inventory(writer: &Writer, inventory: crate::tool_inventory::ToolInventory) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.inventory_events && state.tool_inventory.as_ref() != Some(&inventory) {
+            writer.event(RunEvent::ToolInventory(inventory.clone()));
+        }
+        state.tool_inventory = Some(inventory);
+    });
+}
+
 pub(super) fn usage(writer: &Writer, observation: UsageObservation) {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
@@ -539,6 +553,7 @@ pub(crate) async fn run(
                 let mut state = state.borrow_mut();
                 state.answer_deltas = request.answer_deltas;
                 state.collect_usage = request.run_usage;
+                state.inventory_events = request.inventory_events;
                 state.environment = environment.clone();
                 state.screen = Some(screen.clone());
                 state.policy = policy.map(|model| crate::providers::claude_session::configured::Policy::new(model, screen.clone(), &environment));
@@ -609,7 +624,10 @@ pub(crate) async fn run(
                     error
                 }), native_session_id: None,
                 actual_model: state.model.take(), usage: None,
-                usage_summary, structured_output: None, partial_text: None,
+                usage_summary,
+                tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
+                structured_output: None,
+                partial_text: None,
             }
         })
     }).await;
