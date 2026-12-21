@@ -520,7 +520,7 @@ mod tests {
     fn a_combination_names_every_feature_and_one_alternative_each() {
         let both = mode(
             "claude",
-            "darwin",
+            "linux",
             "prompt_only",
             "ephemeral",
             &["reports", "output_schema"],
@@ -583,9 +583,9 @@ mod tests {
             Some(("unsupported_setting", expected))
         );
         // A plural feature label still reads as one subject with "is".
-        let reports = mode("claude", "darwin", "prompt_only", "ephemeral", &["reports"]);
+        let reports = mode("claude", "linux", "prompt_only", "ephemeral", &["reports"]);
         let expected = format!(
-            "Claude task reporting (reports) is unverified for permissions=\"prompt_only\" with fresh ephemeral on macOS in this build. Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. {REPORTS_FRESH}"
+            "Claude task reporting (reports) is unverified for permissions=\"prompt_only\" with fresh ephemeral on Linux in this build. Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. {REPORTS_FRESH}"
         );
         assert_eq!(
             check(reports, &packaged),

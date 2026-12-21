@@ -156,11 +156,18 @@ RUN_REMEDY = {'fallback_permissions': 'prompt_only', 'retention': 'ephemeral', '
 # (feature, provider, os, permissions, retention) of each verified route.
 RUN_EVIDENCE = frozenset({
     ('output_schema', 'claude', 'darwin', 'prompt_only', 'ephemeral'),
+    ('output_schema', 'claude', 'darwin', 'prompt_only', 'persistent'),
+    ('output_schema', 'claude', 'darwin', 'prompt_only', 'resume'),
     ('output_schema', 'claude', 'linux', 'prompt_only', 'ephemeral'),
     ('output_schema', 'claude', 'win32', 'prompt_only', 'ephemeral'),
     ('output_schema', 'codex', 'darwin', 'prompt_only', 'ephemeral'),
+    ('output_schema', 'codex', 'darwin', 'prompt_only', 'persistent'),
+    ('output_schema', 'codex', 'darwin', 'prompt_only', 'resume'),
     ('output_schema', 'codex', 'linux', 'prompt_only', 'ephemeral'),
     ('output_schema', 'codex', 'win32', 'prompt_only', 'ephemeral'),
+    ('reports', 'claude', 'darwin', 'prompt_only', 'ephemeral'),
+    ('reports', 'claude', 'darwin', 'prompt_only', 'persistent'),
+    ('reports', 'claude', 'darwin', 'prompt_only', 'resume'),
     ('reports', 'codex', 'darwin', 'prompt_only', 'ephemeral'),
     ('reports', 'codex', 'linux', 'prompt_only', 'ephemeral'),
     ('reports', 'codex', 'win32', 'prompt_only', 'ephemeral'),

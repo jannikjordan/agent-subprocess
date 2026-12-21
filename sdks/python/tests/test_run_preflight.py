@@ -50,15 +50,18 @@ def packaged_cases():
     label = {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}[os]
     schema = expected_alternative("output_schema", "claude", os, SCHEMA_FRESH)
     reports = expected_alternative("reports", "codex", os, REPORTS_FRESH)
-    yield {"output_schema": {"type": "string"}, "session": "persistent"}, (
-        'Claude structured output (output_schema) is unverified for permissions="prompt_only" '
+    # macOS qualified the persistent prompt_only schema and Claude reports, so use workspace_read there.
+    profile = "workspace_read" if os == "darwin" else "prompt_only"
+    yield {"output_schema": {"type": "string"}, "session": "persistent", "permissions": profile}, (
+        f'Claude structured output (output_schema) is unverified for permissions="{profile}" '
         f"with fresh persistent on {label} in this build. " + schema)
     yield {"provider": "codex", "reports": {}, "session": "persistent"}, (
         "Codex task reports (reports) require fresh ephemeral exec instructions. " + reports)
-    yield {"reports": {}}, (
-        'Claude task reporting (reports) is unverified for permissions="prompt_only" '
-        f"with fresh ephemeral on {label} in this build. Requires a Claude build and worker advertising "
-        "reports for prompt_only and fresh ephemeral. " + REPORTS_FRESH)
+    claude_reports = "" if os == "darwin" else (
+        "Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. ")
+    yield {"reports": {}, "permissions": profile}, (
+        f'Claude task reporting (reports) is unverified for permissions="{profile}" '
+        f"with fresh ephemeral on {label} in this build. {claude_reports}" + REPORTS_FRESH)
     if os != "darwin":
         yield {"permissions": "workspace_read", "output_schema": None}, (
             f'Claude structured output (output_schema) cannot use permissions="workspace_read" on {label}. '
@@ -127,8 +130,10 @@ class EntryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_packaged_combination_matches_the_raw_wire_literal(self):
         await self.assert_entry_failure(request(output_schema=Poison(), reports=Poison()), "unsupported_setting",
-            COMBINED + expected_alternative("output_schema", "claude", _run_rules.host_os(), SCHEMA_FRESH) + " Requires a Claude build and worker advertising reports for "
-            "prompt_only and fresh ephemeral. " + REPORTS_FRESH,
+            COMBINED + expected_alternative("output_schema", "claude", _run_rules.host_os(), SCHEMA_FRESH) + " "
+            + ("" if _run_rules.host_os() == "darwin" else
+               "Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. ")
+            + REPORTS_FRESH,
             os=_run_rules.host_os(), eligible=_run_rules.verified)
 
     async def test_every_static_reason_and_overlap_has_exact_words(self):

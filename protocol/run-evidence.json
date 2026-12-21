@@ -63,7 +63,14 @@
     {"feature": "answer_deltas", "provider": "claude", "os": "win32", "permissions": "prompt_only", "retention": "resume", "receipt": "2026-12-16 Windows 11 live receipt, Claude Code 2.1.348, haiku"},
     {"feature": "output_schema", "provider": "claude", "os": "win32", "permissions": "prompt_only", "retention": "ephemeral", "receipt": "2026-12-16 Windows 11 live receipt, Claude Code 2.1.348, haiku"},
     {"feature": "output_schema", "provider": "codex", "os": "win32", "permissions": "prompt_only", "retention": "ephemeral", "receipt": "2026-12-16 Windows 11 live receipt, codex-cli 0.177.4"},
-    {"feature": "reports", "provider": "codex", "os": "win32", "permissions": "prompt_only", "retention": "ephemeral", "receipt": "2026-12-16 Windows 11 live receipt, codex-cli 0.177.4, gpt-6-luna low"}
+    {"feature": "reports", "provider": "codex", "os": "win32", "permissions": "prompt_only", "retention": "ephemeral", "receipt": "2026-12-16 Windows 11 live receipt, codex-cli 0.177.4, gpt-6-luna low"},
+    {"feature": "output_schema", "provider": "claude", "os": "darwin", "permissions": "prompt_only", "retention": "persistent", "receipt": "2026-12-21 macOS arm64 live receipt, Claude Code 2.1.353, haiku"},
+    {"feature": "output_schema", "provider": "claude", "os": "darwin", "permissions": "prompt_only", "retention": "resume", "receipt": "2026-12-21 macOS arm64 live receipt, Claude Code 2.1.353, haiku"},
+    {"feature": "output_schema", "provider": "codex", "os": "darwin", "permissions": "prompt_only", "retention": "persistent", "receipt": "2026-12-21 macOS arm64 live receipt, codex-cli 0.179.0, gpt-6-luna low"},
+    {"feature": "output_schema", "provider": "codex", "os": "darwin", "permissions": "prompt_only", "retention": "resume", "receipt": "2026-12-21 macOS arm64 live receipt, codex-cli 0.179.0, gpt-6-luna low"},
+    {"feature": "reports", "provider": "claude", "os": "darwin", "permissions": "prompt_only", "retention": "ephemeral", "receipt": "2026-12-21 macOS arm64 live receipt, Claude Code 2.1.353, haiku, causal observer pass"},
+    {"feature": "reports", "provider": "claude", "os": "darwin", "permissions": "prompt_only", "retention": "persistent", "receipt": "2026-12-21 macOS arm64 live receipt, Claude Code 2.1.353, haiku, causal observer pass"},
+    {"feature": "reports", "provider": "claude", "os": "darwin", "permissions": "prompt_only", "retention": "resume", "receipt": "2026-12-21 macOS arm64 live receipt, Claude Code 2.1.353, haiku, causal observer pass"}
   ],
   "configured_routes": [
     {"feature": "run_user_cli", "provider": "claude", "os": "darwin", "permissions": "user_cli", "retention": "ephemeral", "status": "PASS", "enabled": true, "receipt": "2026-12-16, Claude Code 2.1.348, live gate C, configured user_cli, macOS"},

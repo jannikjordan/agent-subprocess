@@ -1,0 +1,1 @@
+Qualified macOS Claude persistent and resumed structured output, Codex persistent and resumed structured output and Claude task reports, plus configured Claude failure accounting. [Evidence](docs/verification.md#claude-configured-failure-and-codex-configured-close-on-macos-arm64-2026-12-21-291)

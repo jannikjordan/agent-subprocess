@@ -86,7 +86,7 @@ class EvaluatorTest(unittest.TestCase):
         self.assertIn("Claude live_usage is unverified", message)
 
     def test_a_combination_names_every_feature_and_one_alternative_each(self):
-        mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("reports", "output_schema"))
+        mode = RunMode("claude", "linux", "prompt_only", "ephemeral", ("reports", "output_schema"))
         self.assertEqual(refusal(mode), (
             "unsupported_setting",
             "Claude cannot combine structured output (output_schema), task reports (reports) in one run. "
@@ -117,11 +117,11 @@ class EvaluatorTest(unittest.TestCase):
             f"with persistent resume on macOS in this build. {SCHEMA_FRESH}",
         ))
         # A plural feature label still reads as one subject with "is".
-        mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("reports",))
+        mode = RunMode("claude", "linux", "prompt_only", "ephemeral", ("reports",))
         self.assertEqual(refusal(mode), (
             "unsupported_setting",
             'Claude task reporting (reports) is unverified for permissions="prompt_only" with fresh ephemeral '
-            "on macOS in this build. Requires a Claude build and worker advertising reports for prompt_only and "
+            "on Linux in this build. Requires a Claude build and worker advertising reports for prompt_only and "
             f"fresh ephemeral. {REPORTS_FRESH}",
         ))
 
@@ -280,21 +280,21 @@ class GeneratorTest(unittest.TestCase):
                 self.generate(edit_routes=edit)
 
     def test_evidence_is_ordered_by_table_order_not_file_order(self):
-        row = {"feature": "reports", "provider": "claude", "os": "darwin", "permissions": "prompt_only",
+        row = {"feature": "reports", "provider": "claude", "os": "linux", "permissions": "prompt_only",
                "retention": "ephemeral", "receipt": "synthetic receipt"}
         sequence = [row | {"retention": retention} for retention in ("ephemeral", "persistent", "resume")]
         forward = self.generate(edit_routes=lambda rows: rows.extend(sequence))["evidence"]
         backward = self.generate(edit_routes=lambda rows: (rows.extend(sequence), rows.reverse()))["evidence"]
         self.assertEqual(forward, backward)
-        self.assertEqual([row for row in forward if row[0] == "reports" and row[2] == "darwin"], [
-            ("reports", "claude", "darwin", "prompt_only", "ephemeral"),
-            ("reports", "claude", "darwin", "prompt_only", "persistent"),
-            ("reports", "claude", "darwin", "prompt_only", "resume"),
-            ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
+        self.assertEqual([row for row in forward if row[0] == "reports" and row[2] == "linux"], [
+            ("reports", "claude", "linux", "prompt_only", "ephemeral"),
+            ("reports", "claude", "linux", "prompt_only", "persistent"),
+            ("reports", "claude", "linux", "prompt_only", "resume"),
+            ("reports", "codex", "linux", "prompt_only", "ephemeral"),
         ])
 
     def test_claude_reports_require_the_whole_sequence(self):
-        row = {"feature": "reports", "provider": "claude", "os": "darwin", "permissions": "prompt_only",
+        row = {"feature": "reports", "provider": "claude", "os": "linux", "permissions": "prompt_only",
                "retention": "resume", "receipt": "synthetic receipt"}
         with self.assertRaisesRegex(ValueError, "all three"):
             self.generate(edit_routes=lambda rows: rows.append(row))

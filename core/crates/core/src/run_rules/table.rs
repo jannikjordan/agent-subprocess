@@ -172,11 +172,18 @@ pub(super) const MISSING_BUILD: &str = "Requires a {provider} build and worker a
 pub(super) const RUN_USAGE_FEATURES: &[&str] = &["run_usage", "live_usage"];
 pub(crate) const EVIDENCE: &[Route] = &[
     ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),
+    ("output_schema", "claude", "darwin", "prompt_only", "persistent"),
+    ("output_schema", "claude", "darwin", "prompt_only", "resume"),
     ("output_schema", "claude", "linux", "prompt_only", "ephemeral"),
     ("output_schema", "claude", "win32", "prompt_only", "ephemeral"),
     ("output_schema", "codex", "darwin", "prompt_only", "ephemeral"),
+    ("output_schema", "codex", "darwin", "prompt_only", "persistent"),
+    ("output_schema", "codex", "darwin", "prompt_only", "resume"),
     ("output_schema", "codex", "linux", "prompt_only", "ephemeral"),
     ("output_schema", "codex", "win32", "prompt_only", "ephemeral"),
+    ("reports", "claude", "darwin", "prompt_only", "ephemeral"),
+    ("reports", "claude", "darwin", "prompt_only", "persistent"),
+    ("reports", "claude", "darwin", "prompt_only", "resume"),
     ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
     ("reports", "codex", "linux", "prompt_only", "ephemeral"),
     ("reports", "codex", "win32", "prompt_only", "ephemeral"),

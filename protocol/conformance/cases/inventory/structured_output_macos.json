@@ -2,7 +2,7 @@
   "$schema": "../../../schema/conformance-case.schema.json",
   "description": "Compatible installations advertise their verified schema and answer-delta routes.",
   "operation": "list_providers",
-  "run_evidence": [{"feature": "output_schema", "provider": "codex", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "output_schema", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "answer_deltas", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}],
+  "run_evidence": [{"feature": "output_schema", "provider": "codex", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "output_schema", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "answer_deltas", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "reports", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": false}],
   "requires": ["output_schema", "interactive"],
   "request": {"include_usage": false, "deadline_seconds": 15},
   "fake": {

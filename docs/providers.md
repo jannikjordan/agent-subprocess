@@ -42,8 +42,8 @@ coverage and limits.
 | [Image input](#image-input) [12] | P | R | P | R | P | R |
 | [Native run turn limit](#native-turn-limit) | P | R | R | R | R | R |
 | [Structured output in fresh ephemeral runs](#structured-output) [6] | S | S | S | S | S | S |
-| [Structured output in persistent and resumed runs](#structured-output) [6] | P | P | P | P | P | P |
-| [Task reports](#task-reports) [6] | P | S | R | S | R | S |
+| [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | P | P | P | P |
+| [Task reports](#task-reports) [6] | S | S | R | S | R | S |
 | [SDK to native CLI and back](#interactive-compatibility) [7] | S | S | S | S | S | S |
 | [Interactive `ask`, `accept_edits`, `plan`](#interactive-compatibility) | S | S | S | S | S | S |
 | [Interactive `auto_review`](#interactive-compatibility) [8] | S | S | S | S | S | S |
@@ -71,7 +71,8 @@ provider inventory source is unavailable.
    provide snapshots and refuse this selector. Interactive Codex chat has
    its own delta events; the run selector does not govern chat.
 6. Verified schemas and Codex reports cover fresh ephemeral `prompt_only`.
-   Persistent and resumed schemas and Claude reports await live evidence.
+   Persistent and resumed schemas and Claude reports passed on macOS.
+   Linux and Windows await live evidence.
    Schema, report and explicit delta selectors cannot be combined.
    Check mode eligibility with [feature_status](#static-run-feature-checks).
 7. On macOS, Claude TUI handoff passed with a pre-trusted workspace.
@@ -463,9 +464,11 @@ Apple Silicon macOS with Claude Code 2.1.347 (`haiku`) and codex-cli
 Claude Code 2.1.348 (`haiku`) and codex-cli 0.177.4. On December 16,
 2026, the same routes passed on Windows 11 with Claude Code 2.1.348 and
 codex-cli 0.177.4. Other run routes return `unsupported_setting` for
-`output_schema`. Fresh persistent and explicit resume candidates use the
+`output_schema`. Fresh persistent and explicit resume runs use the
 same `prompt_only` restrictions and validate the schema supplied for that
-invocation. [Qualification](verification.md#persistent-and-resumed-structured-output)
+invocation. On December 21, 2026, both persistent routes passed on macOS
+arm64 with Claude Code 2.1.353 (`haiku`) and codex-cli 0.179.0
+(`gpt-6-luna`, low effort). [Qualification](verification.md#persistent-and-resumed-structured-output)
 
 Claude Code print mode accepts an inline `--json-schema` argument. The
 schema can appear in the process list. Use schemas without secrets. The
@@ -567,8 +570,11 @@ the observer independently and does not qualify a live provider.
 On December 15, 2026, fresh ephemeral `prompt_only` Codex runs passed
 on Apple Silicon macOS and Linux x64 (Debian 13) with codex-cli 0.177.4
 (`gpt-6-luna`, low effort), and on December 16, 2026 on Windows 11 with
-the same version. Every other route returns `unsupported_setting` for `reports`
-before any CLI starts. Claude Code reports await qualification in
+the same version. On December 21, 2026, Claude Code 2.1.353 (`haiku`)
+passed fresh ephemeral, fresh persistent and resume `prompt_only` runs on
+Apple Silicon macOS, so those three routes are enabled. Every other route
+returns `unsupported_setting` for `reports` before any CLI starts. Linux and
+Windows Claude reports await qualification in
 [#142](https://github.com/jannikjordan/agent-subprocess/issues/142). With
 Claude Code 2.1.347 (`haiku`), the fresh ephemeral run did not emit the
 instructed report line, and the persistent run delivered its report after
@@ -669,8 +675,10 @@ runs on macOS and Linux. Configured ephemeral Codex runs on macOS are
 qualified for pre-terminal usage. Codex restricted resume reported
 cumulative output on macOS and Linux, so it has no usage receipt, and
 configured runs still need a post-completion update for terminal token
-accounting. Configured Claude and the Windows usage routes still require
-qualification.
+accounting. Configured Claude ephemeral runs on macOS have recorded
+evidence, including a native failure result with zero counts, but no
+registry route. The Windows usage routes and configured Claude on Linux
+still require qualification.
 
 | Provider and route | Native counts and scope | Timing |
 | --- | --- | --- |
@@ -706,6 +714,8 @@ A newer Claude CLI may advertise the option and ignore it during a run.
 The core returns `protocol_error` if Claude reports an overrun. That check
 occurs after inference, so extra turns may already have run.
 Claude `app_tools` with `max_turns` returns `limit_unsupported` before launch.
+On December 21, 2026, Claude Code 2.1.353 print help did not declare
+`--max-turns`, so the macOS candidate stayed unqualified.
 [Verification](verification.md#native-turn-limit-qualification)
 
 ## List providers and usage

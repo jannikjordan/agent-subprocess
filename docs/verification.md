@@ -568,6 +568,12 @@ so SDK install, no-change and cancellation remain unqualified on macOS.
 The test account stayed signed out and its installer-created files were
 removed.
 
+On December 21, 2026, a repeat as the same account with a system-only PATH
+confirmed that `list_providers` reports `unqualified_platform` for both
+providers and `install_cli` returns `installer_unavailable`. The core
+compiles the install recipes for Linux only, so the macOS SDK install stays
+unavailable. Nothing was installed.
+
 ## Host authentication qualification
 
 The offline SDK auth matrix covers missing executables, old and malformed
@@ -1099,7 +1105,7 @@ counters were separate from regular input.
 | Claude restricted persistent prompt | Pass | `2 / 3022 / 0 / 3`, one turn, zero tool calls. |
 | Claude restricted resume | Pass | Same session, `2 / 3021 / 51 / 3`, one turn, zero tool calls. The prior invocation also used three output tokens and the resumed total was three. |
 | Claude restricted ephemeral workspace read | Pass for token and turn accounting | Returned the synthetic file marker. `4 / 9036 / 2585 / 140`, two turns. Complete tool-instance coverage was unverified, so the public tool count stayed unknown. |
-| Claude configured ephemeral text and tool | Incomplete | Both succeeded with matching usage events and summaries. Text reported `2 / 13573 / 20641 / 3` and one turn. The tool case returned the fixture marker and reported `4 / 46892 / 19573 / 365` and two turns. Tool totals stayed unknown. The attributable failure case was untested. |
+| Claude configured ephemeral text and tool | Pass for token and turn accounting, with the failure case in the follow-up below | Both succeeded with matching usage events and summaries. Text reported `2 / 13573 / 20641 / 3` and one turn. The tool case returned the fixture marker and reported `4 / 46892 / 19573 / 365` and two turns. Tool totals stayed unknown. |
 | Codex restricted ephemeral, persistent and workspace read | Blocked before launch | The core returned `permission_denied`. The prescribed workspace had a project `.codex` marker on its ancestor chain, which the restricted workspace gate rejects. Resume was skipped because the persistent run produced no session. |
 | Codex configured ephemeral text and tool | Fail | Both emitted correlated pre-completion samples, then a turn-only usage event at completion. The last live samples had input, cached input and output of `21919 / 11520 / 5` for text and `43924 / 33414 / 45` for the tool case. Cache writes and reasoning were zero. Both ended with `protocol_error` and retained the last live counts as partial usage. A text repeat confirmed the CLI missed the two-second exit and settlement budget. |
 | Codex configured successive late updates | Unqualified | No successive late updates were observed. |
@@ -1130,6 +1136,28 @@ Nonzero reasoning inclusion remains unverified.
 The configured retry settled in about 20 ms, within the production close
 budget. A separate configured tool turn and successive late updates were
 outside this follow-up.
+
+### Claude configured failure and Codex configured close on macOS arm64, 2026-12-21 (#291)
+
+The core at `60c4e1a` ran with Claude Code 2.1.353 (`--model haiku`, reported
+`claude-haiku-5-5`) and Codex CLI 0.179.0 (`gpt-6-luna`, low effort) in
+synthetic workspaces. Claude ran inside the GUI session. Codex used a
+process-local trust entry. No settings file changed.
+
+| Route | Result | Witness |
+| --- | --- | --- |
+| Claude configured failure | Pass | A configured run with an unavailable Haiku model name produced one native assistant error result. The SDK emitted a usage event with zero counts and one turn before `finished`, and the run returned `provider_error`. |
+| Codex configured text close | Pass | Production budget: success, native usage `16162 / 9856 / 5` before completion, then a turn-only usage event, then `finished`. |
+| Codex configured tool turn | Pass | A shell read of the fixture file succeeded. Cumulative live samples `16178 / 9856 / 35`, then `32420 / 26031 / 51`, then a turn-only usage event. Terminal token counts stayed unknown. |
+| Codex close diagnostic, text | Fast close | `close_started` and `stdin_eof` at 1927 ms, `stdout_eof` and `native_exit` (status 0) at 1946 ms, `tree_settled` 1946 ms, `tree_reaped` and `close_verdict` (status 0) at 1947 ms. |
+| Codex close diagnostic, tool turn | Fast close | `close_started` and `stdin_eof` at 3587 ms, `stdout_eof`, `native_exit` and `tree_settled` at 3606 ms, `close_verdict` status 0 at 3607 ms. |
+
+The diagnostic ran through a wrapper that started the debug core with
+`--observe-codex-close=native` and kept only the core's stderr. Every stage
+settled within about 20 ms of the close start, so the production budget
+needs no change on this host. The launch used no `scripts/live-run` launch
+slot, so the harness settings guard was replaced by a digest comparison of
+the CLI settings files before and after each run.
 
 ### Configured Codex close diagnostic
 
@@ -1217,13 +1245,25 @@ the extra turns may already have run.
 
 | Provider and route | Case | Status |
 | --- | --- | --- |
-| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and answer text before cutoff. Verify `limit_turns` and the partial answer. | Not yet run |
-| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and no answer text before cutoff. Verify `limit_turns` and empty partial text. | Not yet run |
-| Claude Haiku, macOS fresh ephemeral `workspace_read` | Verify the native accepted range and use a supported value above one on a controlled run. | Not yet run |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and answer text before cutoff. Verify `limit_turns` and the partial answer. | Fail: `limit_unsupported`, the CLI help does not declare `--max-turns` |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and no answer text before cutoff. Verify `limit_turns` and empty partial text. | Fail: same gate |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | Verify the native accepted range and use a supported value above one on a controlled run. | Not run: the gate refuses every value |
 | Claude Haiku, Linux and Windows | Tool-using cutoff awaits an eligible restricted tool route. | Unqualified |
 | Codex, all platforms | Native enforcement awaits a verified control. | Unqualified |
 
 ## Persistent and resumed structured output
+
+### macOS arm64, 2026-12-21
+
+Claude Code 2.1.353 (`haiku`) and Codex CLI 0.179.0 (`gpt-6-luna`, low
+effort) ran fresh persistent `prompt_only` requests with one schema, then
+resumed the returned ID with a different schema and a different synthetic
+answer. All four runs succeeded with the validated object for that
+invocation, a native session ID and a usage event before `finished`. An
+unknown resume ID returned `session_not_found` before any inference for both
+providers with the schema option installed. No private schema file remained
+in the temp root afterward. The Claude runs reported two turns each.
+
 
 On macOS, Linux x86-64 and Windows, run a fresh persistent `prompt_only`
 request and resume the returned ID. Supply different schemas on the two
@@ -1251,6 +1291,13 @@ which invocation produced the final item.
 [Codex exec event reference](https://learn.chatgpt.com/docs/non-interactive-mode#make-output-machine-readable)
 
 ## Claude task-report qualification
+
+On macOS arm64 on December 21, 2026, Claude Code 2.1.353 (`haiku`) passed
+fresh ephemeral, fresh persistent and resume in one sequence through the
+causal observer. Each run delivered one `checks_finished` report before the
+final message's `message_stop`, the observer verdict was `pass`, and the
+final prose matched the result. The prompts did not spell out the marker
+line.
 
 Run the macOS Haiku R2c.2 fresh ephemeral, fresh persistent and resume
 sequence on an unpublished candidate. Use ordinary prompts that request
@@ -1327,12 +1374,20 @@ inference. An all-zero snapshot leaves the over-threshold witness pending.
 
 | OS | Provider | Quota-only read | Allowed run | Refused run | Session | Weekly |
 | --- | --- | --- | --- | --- | --- | --- |
-| macOS | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
-| macOS | Codex | Pending | Pending | Pending | Pending | Pending |
+| macOS | Claude Haiku | Unavailable | Fail | Not run | Not run | Not run |
+| macOS | Codex | Weekly only | Fail | Fail | Not run | Read only |
 | Linux | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
 | Linux | Codex | Pending | Pending | Pending | Pending | Pending |
 | Windows | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
 | Windows | Codex | Pending | Pending | Pending | Pending | Pending |
+
+On macOS arm64 on December 21, 2026, `list_providers(include_usage=True)`
+returned no Claude windows (`usage_status` unavailable) and a weekly Codex
+window only. Every guarded run on both providers returned
+`usage_probe_failed` ("could not be verified and settled") before inference,
+with and without `on_unavailable="allow"` and with provisional route
+receipts present. The failing probe step was not isolated. The guard stays
+unqualified on macOS.
 
 Record sanitized account binding across the probe and inference CLI,
 effective backend and credential store, a runtime fresh-fetch signal,
@@ -1351,9 +1406,15 @@ during qualification.
 
 | OS | Restricted ephemeral Claude Haiku | Held-turn release | Guard with images |
 | --- | --- | --- | --- |
-| macOS | Pending | Pending | Pending |
+| macOS | Fail | Not run | Not run |
 | Linux | Pending | Pending | Pending |
 | Windows | Pending | Pending | Closed pending delivery proof |
+
+On macOS arm64 on December 21, 2026, a Claude Code 2.1.353 Haiku request
+with a PNG attachment returned `unsupported_input` ("no live-qualified
+route") with and without provisional admission receipts. Production has no
+live-qualified native acceptance adapter, so the held-turn witnesses could
+not run. The row stays pending.
 
 Use synthetic files to witness one PNG, one JPEG, repeated attachments,
 and a portrait 1080x1920 still. Confirm the effective canonical Haiku ID
