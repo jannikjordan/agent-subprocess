@@ -32,6 +32,11 @@
   events and terminal summaries. (#265)
 - The core gates Claude prompt writes on attestation when the reader has already observed an early `system/init`. [Session contract](docs/session-contract.md#workspace-and-modes)
 
+### Maintenance
+
+- Reduce local Rust build output with line-table debug info and disabled
+  incremental compilation in the dev and test profiles.
+
 ## 0.11.0
 
 Released 2026-12-20.

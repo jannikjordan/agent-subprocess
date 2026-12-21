@@ -1,5 +1,10 @@
 # Verification
 
+Use the checkout's `core/target` directory for local Cargo builds and tests.
+Build scripts that set `CARGO_TARGET_DIR` must reuse a stable directory
+outside temporary storage across runs. The dev and test profiles keep
+debug line tables and disable incremental compilation to save disk space.
+
 Install the package in an isolated environment using the
 [README](../README.md#quick-start). In a checkout, build the debug core and
 set `AGENT_SUBPROCESS_CORE_PATH` to it, otherwise the example tests that
