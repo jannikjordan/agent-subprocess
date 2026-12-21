@@ -162,7 +162,7 @@ or an incompatible CLI settles the handle with the same code.
 [Provider eligibility](providers.md#native-turn-limit)
 Claude `app_tools` also rejects `max_turns` with `limit_unsupported`.
 
-The cutoff contract applies once a route is qualified. Claude can report
+The cutoff contract applies on a qualified route. Claude can report
 the requested count in an `error_max_turns` result or report one more if
 the terminal reason is `max_turns`. When Claude confirms the cutoff and
 exits as expected,

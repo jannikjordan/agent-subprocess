@@ -232,7 +232,8 @@ become unknown. Pass a job identifier in
 `RunRequest.tags` to correlate events, approvals and the result in your
 application. [Run usage and tags](session-contract.md#run-usage-and-tags)
 
-All routes currently refuse a requested native turn limit. Check `max_turns` in
+Only fresh ephemeral Claude `workspace_read` runs on macOS accept a native
+turn limit. Check `max_turns` in
 `ProviderInfo.feature_status(operation="run", permissions="workspace_read")`.
 Catch `RunSettingError` at operation entry and handle `limit_unsupported`
 in the terminal result as well. A `limit_turns` result includes any

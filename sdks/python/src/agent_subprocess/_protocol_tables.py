@@ -221,4 +221,5 @@ RUN_EVIDENCE = frozenset({
     ('live_usage', 'codex', 'darwin', 'user_cli', 'ephemeral'),
     ('live_usage', 'codex', 'linux', 'user_cli', 'ephemeral'),
     ('live_usage', 'codex', 'win32', 'user_cli', 'ephemeral'),
+    ('max_turns', 'claude', 'darwin', 'workspace_read', 'ephemeral'),
 })
