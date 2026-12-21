@@ -31,10 +31,10 @@ coverage and limits.
 | [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
-| [Typed run usage](#run-usage) | S | N | N | N | N | N |
+| [Typed run usage](#run-usage) | S | S | N | N | N | N |
 | [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
 | [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
-| [Pre-terminal run usage](#run-usage) | N | N | N | N | N | N |
+| [Pre-terminal run usage](#run-usage) | N | S | N | N | N | N |
 | [Subscription usage guard](#subscription-usage-guard) [11] | P | P | P | P | P | P |
 | [Image input](#image-input) [12] | P | R | P | R | P | R |
 | [Native run turn limit](#native-turn-limit) | R | R | R | R | R | R |
@@ -579,7 +579,7 @@ that Codex applies the key without inference.
 
 ## Official CLI installers
 
-The qualified recipes run on x86-64 Linux. Claude Code uses Bash and starts
+The SDK installation recipes run on x86-64 Linux. Claude Code uses Bash and starts
 from `https://claude.ai/install.sh` with redirects limited to `claude.ai` and
 `downloads.claude.ai`. Codex uses sh and starts from
 `https://chatgpt.com/codex/install.sh` with redirects limited to
@@ -610,7 +610,10 @@ runs again with the worker's own PATH.
 Windows and macOS offer manual setup. Windows qualification found that
 preserving Internet origin metadata and honoring the tested execution
 policies blocked unattended execution. The PowerShell bootstrap steps also
-failed to use the configured proxy. macOS still needs qualification.
+failed to use the configured proxy. Both official bootstraps passed fresh
+install, no-change and process-group cancellation checks on macOS arm64.
+The SDK reports `manual_install` because its recipes are implemented only
+for Linux x86-64. [Installer verification](verification.md#official-installer-qualification)
 [Claude Code setup](https://code.claude.com/docs/en/setup) ·
 [Codex CLI setup](https://developers.openai.com/codex/cli/)
 
@@ -620,14 +623,19 @@ failed to use the configured proxy. macOS still needs qualification.
 [session contract](session-contract.md#run-usage-and-tags). On macOS, Claude
 terminal usage is qualified for default `prompt_only` options on fresh
 ephemeral, fresh persistent and resumed runs, and for fresh ephemeral
-`workspace_read` runs. Configured Claude, Codex, pre-terminal cadence, and
-the Linux and Windows routes still require qualification.
+`workspace_read` runs. Codex terminal usage is qualified for fresh
+ephemeral and fresh persistent `prompt_only` runs. Configured ephemeral Codex runs are qualified for
+pre-terminal usage. Codex restricted resume reported cumulative output,
+and configured runs still need a post-completion update for terminal token
+accounting. Configured Claude and the Linux and Windows usage routes still
+require qualification.
 
 | Provider and route | Native counts and scope | Timing |
 | --- | --- | --- |
 | Claude restricted print, fresh ephemeral, fresh persistent and resume | `result.usage` and `result.num_turns` for the invocation. Cache reads and writes are separate from regular input. | At the attributable result. |
 | Claude configured ephemeral | Same counts for an attested, prompt-attributed top-level result, including a reported failure with counts. | At the attributable result. |
-| Codex restricted exec, fresh ephemeral, fresh persistent and resume | `turn.completed.usage` for the current exec turn. Cached input and reasoning are reported as portions of input and output respectively, pending live confirmation. | At native turn completion. |
+| Codex restricted exec, fresh ephemeral and fresh persistent | `turn.completed.usage`. Cached input is included in input. Nonzero reasoning remains unverified. | At native turn completion. |
+| Codex restricted exec, resume | The macOS run reported cumulative output in `turn.completed.usage`. Turn-local accounting remains unqualified. | At native turn completion. |
 | Codex configured ephemeral | `thread/tokenUsage/updated` cumulative totals, less a same-thread pre-turn baseline. | Live readings before completion. Terminal token counts require a distinct correlated update after completion within the close window. |
 | Codex App Server native resume | Requires a same-thread pre-turn baseline with a matching prior completion followed by a distinct cumulative update. | Provider-only qualification. Public configured runs accept fresh ephemeral requests. |
 

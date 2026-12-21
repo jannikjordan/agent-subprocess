@@ -540,7 +540,23 @@ On Windows, the default Restricted policy blocked script files and the
 downloader omitted the Internet origin marker. With the marker present,
 RemoteSigned also blocked the tested scripts. The PowerShell download steps
 ignored `HTTPS_PROXY`. Automated Windows installation remains unavailable.
-The macOS recipe and live tests through the final SDK are pending.
+
+On December 21, 2026, both vendor bootstraps installed successfully on a
+lab macOS host (26.6.1 arm64). A non-admin test account started with a clean
+login environment, a system-only PATH and neither CLI on PATH. The recipes
+used the documented HTTPS bootstrap URLs and redirect allowlists, ran with
+null stdin and used the provider's default release channel.
+
+| Provider | Fresh install | Repeat | Recipe cancellation |
+| --- | --- | --- | --- |
+| Claude Code | Exit zero, native launcher target under the expected versions directory, CLI 2.1.353 | Exit zero, identical binary content | SIGTERM during an active bootstrap, zero group members after 15 ms, installed binary unchanged |
+| Codex | Exit zero, native launcher target under the expected standalone releases directory, CLI 0.179.0 | Exit zero, identical binary content | SIGTERM during an active bootstrap, zero group members after 15 ms, installed binary unchanged |
+
+Both SDK calls returned `installer_unavailable` with
+`unqualified_platform`. The core only implements the Linux x86-64 recipes,
+so SDK install, no-change and cancellation remain unqualified on macOS.
+The test account stayed signed out and its installer-created files were
+removed.
 
 ## Host authentication qualification
 
@@ -1014,7 +1030,8 @@ The fake CLI cases use synthetic status and do not open a browser.
 Live Linux checks covered fresh install, no-change, upgrade, proxy use and
 cancellation. On Windows and macOS, `install_cli()` reports `manual_install`
 by default and `update_override` for an explicit executable override.
-[Installer details](providers.md#official-cli-installers)
+The official macOS bootstraps passed the recipe checks.
+[Installer qualification](#official-installer-qualification)
 
 ### Restricted Claude runs on Windows
 
@@ -1077,6 +1094,31 @@ counters were separate from regular input.
 | Codex configured ephemeral text and tool | Fail | Both emitted correlated pre-completion samples, then a turn-only usage event at completion. The last live samples had input, cached input and output of `21919 / 11520 / 5` for text and `43924 / 33414 / 45` for the tool case. Cache writes and reasoning were zero. Both ended with `protocol_error` and retained the last live counts as partial usage. A text repeat confirmed the CLI missed the two-second exit and settlement budget. |
 | Codex configured successive late updates | Unqualified | No successive late updates were observed. |
 | Codex direct App Server fresh and resumed | Pre-completion evidence only | An empty fresh thread emitted cumulative input, cached input and output of `20182 / 11520 / 6` before completion. The resume response contained the prior completed turn. The prior usage sample replayed after that response and before the resumed turn started. The resumed sample had cumulative `41545 / 31666 / 12` and native last-turn counts of `21363 / 20146 / 6`, before completion. The cumulative difference matched the last-turn counts. `totalTokens` equaled input plus output with nonzero cached input, confirming cached input is included. Reasoning and cache writes were zero, leaving nonzero reasoning inclusion unverified. Neither turn delivered a distinct post-completion update during the observation window. |
+
+### Codex follow-up on macOS arm64, 2026-12-21 (#274)
+
+A lab macOS host (26.6.1) ran base revision `336d2c5` with local timing
+probes in the debug core, Codex CLI 0.179.0 and `gpt-6-luna` at low effort.
+The restricted workspace and its ancestors had no project `.codex` marker.
+The harness reported no changes to guarded settings, archived both
+persistent threads and removed the scratch runs.
+
+Counts below are input, cached input and output. Every sample included
+zero cache writes and zero reasoning tokens. Direct App Server
+`totalTokens` equaled input plus output with nonzero cached input.
+Nonzero reasoning inclusion remains unverified.
+
+| Route | Result | Observed order and counts |
+| --- | --- | --- |
+| Restricted fresh ephemeral prompt | Pass for terminal usage | Native `turn.started`, then `turn.completed.usage` with `11261 / 6656 / 5`, then one SDK usage event, then `finished` with a matching summary. One turn, zero tool calls. No separate native usage update. |
+| Restricted fresh persistent prompt | Pass for terminal usage | Same order and counts as fresh ephemeral. |
+| Restricted resume | Unqualified | Same session and event order. Native completion and the SDK summary reported `22538 / 17914 / 10`, including cumulative output after a prior five-token turn. The SDK reported one turn and zero tool calls. |
+| Configured ephemeral prompt | Pass for pre-terminal usage | The default launch refused with `workspace_untrusted` before inference. A retry used a process-local trust entry. Native usage `15770 / 9856 / 5` arrived at 2.400 s, native completion at 2.401 s and stdin close started at 2.402 s, all relative to row start. The SDK emitted a matching live reading, then a turn-only usage event. The CLI exited zero at 2.421 s and settlement completed at 2.422 s. No post-completion usage arrived. `finished` succeeded with one turn and unknown terminal token counts. |
+| Direct App Server fresh | Pre-completion evidence only | An empty thread reply, then turn start, then a correlated update of `13616 / 8960 / 5`, then completion 9 ms later. No usage update during the two-second post-completion window. |
+| Direct App Server cold resume | Pre-completion evidence only | Resume replied with the prior completed turn, then replayed the prior usage before turn start. The next update reported cumulative `32605 / 22573 / 10` and last-turn `18989 / 13613 / 5`. The cumulative difference matched the last-turn counters. Completion followed 3 ms later, with no usage update during the two-second post-completion window. |
+
+The configured retry settled within the close budget. A separate configured
+tool turn and successive late updates were outside this follow-up.
 
 ## Native turn limit qualification
 
