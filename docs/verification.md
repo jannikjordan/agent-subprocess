@@ -1099,8 +1099,10 @@ the current production budget. If the close times out, repeat in a guarded
 scratch workspace with the debug core's `--observe-codex-close=native`
 argument and the same configured run request. The guarded macOS
 `scripts/live-run` launcher accepts `codex_close_diagnostic="native"` for
-this launch. On Linux, supply an equivalent guarded launcher. The Windows
-core refuses diagnostic arguments before starting any provider.
+this launch. On Linux, start the debug core directly. It requires kernel
+child subreaping and readable child lists before accepting a request, and
+reaps descendants that leave the provider group. The Windows core refuses
+diagnostic arguments before starting any provider.
 Use the core's stdio protocol and keep stdin open for cancellation until the
 terminal result. Drain stderr and retain only `codex-close` timing records.
 Use the `=wrapped` variant if the configured executable is a wrapper.
@@ -1179,7 +1181,9 @@ the task without spelling out the marker line. With the causal observer,
 capture primary init and native result attribution, public marker delivery
 before the final message's `message_stop`, the valid declared payload and
 normal final prose. Check that the observer binds resume to the requested
-persistent ID and anchors final completion to that invocation's result.
+persistent ID and matches the final assistant snapshot's text to that
+invocation's result. The snapshot's message ID must have its own
+`message_stop` paired with `message_start`.
 Enable all three routes together only after the full sequence passes.
 
 ## Claude app tools

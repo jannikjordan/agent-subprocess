@@ -569,8 +569,10 @@ An `assistant` record completes one content block. Thinking, text and tool
 blocks can share a message ID, so none of those snapshots ends the message.
 Missing start/stop events cannot qualify that message. Codex still completes
 at `item.completed`. On resume, the observer binds Claude init to the requested
-session ID. For every Claude report row, the same primary invocation's
-successful result must follow the final message stop. This follows the official
+session ID. For every Claude report row, the final assistant snapshot's
+text must match the primary invocation's successful result. Its message ID
+must have a matching message start and stop before that result. This uses
+the official
 [streaming message flow](https://code.claude.com/docs/en/agent-sdk/streaming-output#message-flow).
 Checked December 16, 2026 with Claude Code 2.1.347, `claude --version` and
 `claude --help` (`--output-format stream-json`, `--include-partial-messages`).

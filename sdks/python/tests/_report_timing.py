@@ -98,6 +98,7 @@ class Messages:
         self._claude_resume = resume
         self._claude_session: str | None = None
         self._claude_last_completed: int | None = None
+        self._claude_snapshot: tuple[int, str] | None = None
         self._claude_finished = False
 
     def _ordinal(self, key: str) -> int:
@@ -133,6 +134,16 @@ class Messages:
                 self._claude_session = session
                 self._current = None
                 self._claude_last_completed = None
+                self._claude_snapshot = None
+        elif kind == "assistant" and self._claude_stream(record):
+            message = record.get("message") or {}
+            identity = message.get("id")
+            text = [block.get("text") for block in (message.get("content") or [])
+                    if block.get("type") == "text"]
+            if text:
+                self._claude_snapshot = None
+                if isinstance(identity, str) and identity and all(isinstance(part, str) for part in text):
+                    self._claude_snapshot = self._ordinal("claude:" + identity), "".join(text)
         elif kind == "stream_event" and self._claude_stream(record):
             event = record.get("event") or {}
             if event.get("type") == "message_start":
@@ -157,7 +168,8 @@ class Messages:
                 or not self._claude_primary(record)):
             return None
         self._claude_finished = True
-        if record.get("subtype") == "success" and record.get("is_error") is False:
+        if (record.get("subtype") == "success" and record.get("is_error") is False
+                and self._claude_snapshot == (self._claude_last_completed, record.get("result"))):
             return self._claude_last_completed
         return None
 

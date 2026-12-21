@@ -33,6 +33,10 @@ use unix as sys;
 pub(crate) use unix::argument_limit;
 #[cfg(unix)]
 pub use unix::{install_panic_cleanup, lead_own_group};
+#[cfg(all(debug_assertions, target_os = "linux"))]
+pub(super) fn diagnostic_adoption_available() -> bool {
+    sys::orphan_adoption_available()
+}
 
 #[cfg(windows)]
 mod windows;
@@ -830,9 +834,10 @@ where
     };
     let tree = &mut child.tree;
     let observe_exit = ONE_TURN_EXIT.try_with(|_| ()).is_ok();
+    let close_deadline = outcome.as_ref().ok().and_then(close_deadline);
     let settled = wait_for_session_exit(
         stop,
-        outcome.as_ref().ok().and_then(close_deadline),
+        close_deadline,
         |limit| async move {
             if observe_exit {
                 let until = Instant::now() + limit;
@@ -855,7 +860,7 @@ where
         },
     )
     .await;
-    let _ = ONE_TURN_SETTLED.try_with(|exit| exit.set(settled));
+    #[cfg(not(target_os = "linux"))]
     if settled && let Some(trace) = diagnostic {
         trace.record("tree_settled", None);
     }
@@ -866,6 +871,25 @@ where
         gate.wait().await;
     }
     cleanup(&mut child).await;
+    #[cfg(target_os = "linux")]
+    let settled = if let Some(trace) = diagnostic {
+        // The group leader must be reaped before checking the adopted
+        // children. Keep the same close deadline for their natural exit.
+        let settled = settled && wait_for_session_exit(stop, close_deadline, |limit| {
+            poll_until(limit, sys::orphans_settled)
+        }).await;
+        if settled {
+            trace.record("tree_settled", None);
+        }
+        // Keep ownership even when cancellation or expiry ends observation.
+        while !sys::orphans_gone() {
+            tokio::time::sleep(POLL).await;
+        }
+        settled
+    } else {
+        settled
+    };
+    let _ = ONE_TURN_SETTLED.try_with(|exit| exit.set(settled));
     if let Some(trace) = diagnostic {
         trace.record("tree_reaped", None);
     }

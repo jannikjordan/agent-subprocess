@@ -152,6 +152,15 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(_report_timing.delta_verdict(completions, [(2, late)]), _report_timing.FAIL)
 
     def test_claude_resume_verdict_uses_the_requested_invocations_final_message(self):
+        for final_streamed, final_text, expected in (
+            (False, "Final answer.", _report_timing.FAIL),
+            (True, "Final answer.", _report_timing.PASS),
+            (True, "Different answer.", _report_timing.FAIL),
+        ):
+            with self.subTest(final_streamed=final_streamed, expected=expected):
+                self.check_claude_resume_verdict(final_streamed, final_text, expected)
+
+    def check_claude_resume_verdict(self, final_streamed, final_text, expected):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             log = root / "timing.jsonl"
@@ -160,11 +169,17 @@ class LauncherTest(unittest.TestCase):
             resumed_id = FIXTURE_SESSION_ID
             foreign_id = "11234567-89ab-cdef-0123-456789abcdef"
             init = {"type": "system", "subtype": "init", "session_id": resumed_id}
-            result = {"type": "result", "subtype": "success", "session_id": resumed_id, "is_error": False}
+            result = {"type": "result", "subtype": "success", "session_id": resumed_id,
+                      "is_error": False, "result": "Final answer."}
             stop = {"type": "stream_event", "session_id": resumed_id, "event": {"type": "message_stop"}}
 
             def start(identity, **scope):
                 return (stop | {"event": {"type": "message_start", "message": {"id": identity}}}
+                        | scope)
+
+            def snapshot(identity, text, **scope):
+                return ({"type": "assistant", "session_id": resumed_id,
+                         "message": {"id": identity, "content": [{"type": "text", "text": text}]}}
                         | scope)
 
             with (subprocess.Popen([*executable, "--resume", resumed_id],
@@ -181,14 +196,22 @@ class LauncherTest(unittest.TestCase):
                     send(init | {"session_id": foreign_id}, start("foreign", session_id=foreign_id),
                          stop | {"session_id": foreign_id}, result | {"session_id": foreign_id},
                          start("before-init"), stop, init | {"isReplay": True}, init,
-                         start("current"))
+                         start("intermediate"))
                     self.assertEqual(_report_timing.read_completions(log), [])
                     early = _report_timing.record_delivery(log)
+                    send(snapshot("intermediate", "Checking."), stop)
+                    if final_streamed:
+                        send(start("final"))
+                    send(snapshot("final", final_text))
+                    if final_streamed:
+                        send(stop)
                     send(stop)
                     late = _report_timing.record_delivery(log)
                     send(start("replay", isReplay=True), stop | {"isReplay": True},
                          start("nested", agent_id="child"), stop | {"agent_id": "child"},
                          start("foreign-again", session_id=foreign_id), stop | {"session_id": foreign_id},
+                         snapshot("foreign", "Foreign.", session_id=foreign_id),
+                         snapshot("replay", "Replay.", isReplay=True),
                          result | {"isReplay": True}, result | {"session_id": foreign_id})
                     self.assertEqual(_report_timing.verdict("claude", log, [early]), _report_timing.FAIL)
                     send(stop, result, start("after-result"), stop)
@@ -198,8 +221,9 @@ class LauncherTest(unittest.TestCase):
                     if process.poll() is None:
                         process.stdin.close()
                         process.kill()
-            self.assertEqual([message for message, _ in _report_timing.read_completions(log)], [1])
-            self.assertEqual(_report_timing.verdict("claude", log, [early]), _report_timing.PASS)
+            self.assertEqual([message for message, _ in _report_timing.read_completions(log)],
+                             [1, 2] if final_streamed else [1])
+            self.assertEqual(_report_timing.verdict("claude", log, [early]), expected)
             self.assertEqual(_report_timing.verdict("claude", log, [late]), _report_timing.FAIL)
             self.assertNotIn(resumed_id, log.read_text("utf-8"))
 
