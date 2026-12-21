@@ -167,6 +167,8 @@ RUN_EVIDENCE = frozenset({
     ('output_schema', 'codex', 'darwin', 'prompt_only', 'persistent'),
     ('output_schema', 'codex', 'darwin', 'prompt_only', 'resume'),
     ('output_schema', 'codex', 'linux', 'prompt_only', 'ephemeral'),
+    ('output_schema', 'codex', 'linux', 'prompt_only', 'persistent'),
+    ('output_schema', 'codex', 'linux', 'prompt_only', 'resume'),
     ('output_schema', 'codex', 'win32', 'prompt_only', 'ephemeral'),
     ('output_schema', 'codex', 'win32', 'prompt_only', 'persistent'),
     ('output_schema', 'codex', 'win32', 'prompt_only', 'resume'),
