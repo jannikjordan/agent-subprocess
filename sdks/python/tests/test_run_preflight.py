@@ -238,8 +238,9 @@ class WireTest(unittest.IsolatedAsyncioTestCase):
     async def test_attributed_wire_refuses_combination_before_invalid_payload(self):
         # The installed core has a fixture-independent packaged matrix.
         prefix = COMBINED
-        schema = expected_alternative("output_schema", "claude", _run_rules.host_os(), SCHEMA_FRESH)
-        reports = "Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. " + REPORTS_FRESH
+        os = _run_rules.host_os()
+        schema = expected_alternative("output_schema", "claude", os, SCHEMA_FRESH)
+        reports = expected_alternative("reports", "claude", os, REPORTS_FRESH)
         error = await self.wire({"output_schema": None, "reports": {"malformed": True}})
         self.assertEqual(error, {"code": "unsupported_setting", "message": prefix + schema + " " + reports})
 

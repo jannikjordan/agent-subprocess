@@ -989,7 +989,10 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
             if case.get("run_evidence"):
                 self.assertFalse(set(case.get("tags", ())) & {"macos_only", "non_macos"}, path)
                 if all(condition["present"] for condition in case["run_evidence"]):
-                    self.assertTrue(evidence_allows(case, os_name="linux"), path)
+                    self.assertTrue(
+                        any(evidence_allows(case, os_name=host) for host in ("darwin", "linux", "win32")),
+                        path,
+                    )
 
     def test_a_case_is_skipped_exactly_for_unsupported_features(self):
         case = {"operation": "run", "requires": ["reports", "output_schema"]}

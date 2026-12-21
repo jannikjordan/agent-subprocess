@@ -132,7 +132,7 @@ belong to the consuming orchestrator.
    sessions is on only when its checks pass. Version 0.6.0 added final JSON
    Schema output, opt-in Codex task reports and explicit Claude answer deltas
    on [verified routes](docs/providers.md#structured-output). Claude task
-   reports do not work and remain refused on every route (#142). Clean Codex
+   reports were still unqualified in 0.6.0 (#142). Clean Codex
    deltas remain deferred. Version 0.7.0 added configured ephemeral runs,
    native deltas and `auto_deny` for both providers on macOS, Linux and Windows.
    Version 0.8.0 adds configured Claude `auto_approve` for eligible workspace
@@ -148,6 +148,9 @@ belong to the consuming orchestrator.
    [Provider setup](docs/integration.md#install-the-provider-cli)
    Version 0.11.0 adds Claude GUI sign-in in macOS Aqua sessions.
    [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
+   macOS now supports Claude reports on fresh ephemeral, fresh persistent
+   and resumed `prompt_only` runs, and both providers support schemas on
+   those routes. [Provider guide](docs/providers.md#structured-output)
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
 4. **More languages.** Add the C# SDK, then the Node.js SDK. The first

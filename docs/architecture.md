@@ -440,7 +440,7 @@ Each phase is one or more PRs into `dev` with independent review.
    applies only to the tested routes.
 9. **Python workflow features (0.6.0).** Final JSON Schema output, opt-in
    Codex task reports and explicit Claude answer deltas on verified routes.
-   Claude task reports remain refused on every route (#142). Clean Codex
+   Claude task reports were still unqualified in 0.6.0 (#142). Clean Codex
    runs provide snapshots. Version 0.7.0 added configured ephemeral runs,
    native deltas and `auto_deny` for both providers on macOS, Linux and Windows.
    Version 0.8.0 adds configured Claude `auto_approve` for eligible workspace
@@ -455,6 +455,9 @@ Each phase is one or more PRs into `dev` with independent review.
    sign-in and negotiation of detailed authentication inventory. Version
    0.11.0 extends Claude GUI sign-in to macOS Aqua sessions.
    [Protocol](protocol.md#host-authentication)
+   macOS now supports Claude reports on fresh ephemeral, fresh persistent
+   and resumed `prompt_only` runs, and both providers support schemas on
+   those routes. [Provider guide](providers.md#structured-output)
 10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a
     session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,
     `ListProvidersAsync`, an interactive session type and the same inherited
