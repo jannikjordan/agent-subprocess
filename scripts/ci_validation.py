@@ -1,4 +1,4 @@
-"""Validate release CI, owner approval and main-to-dev sync."""
+"""Validate release CI, publish bot PR statuses, check owner approval and sync main to dev."""
 
 import json
 import os
@@ -22,6 +22,9 @@ STAGING_BASE = "ci/bot-pr-base"
 SYNC_RUN_WAIT = 95 * 60
 SYNC_RECEIPT_WAIT = 120
 SYNC_POLL = 30
+STATUS_ATTEMPTS = 3
+STATUS_RETRY_DELAY = 5
+MISSING_STATUS = "missing the commit status of its dispatched run"
 FIXTURE_RUNNERS = ("ubuntu-24.04", "windows-2025", "macos-26")
 RELEASE_TARGETS = (
     "aarch64-apple-darwin",
@@ -105,6 +108,60 @@ def verify_ci(repo: str, number: int, base: str, sha: str, run_id: int) -> None:
     verify_pr_head(repo, number, base, sha)
 
 
+def status_context(base: str) -> str:
+    """Name the required check, shared with its commit status."""
+    return f"ci-ok ({base})"
+
+
+def status_target(run: dict) -> str:
+    """Link a status to the run attempt that produced its verdict."""
+    url = run["html_url"].split("/attempts/")[0]
+    return f"{url}/attempts/{run['run_attempt']}"
+
+
+def publish_status(repo: str, number: int, base: str, sha: str, state: str) -> None:
+    """Post the required status of a bot PR from its own dispatched run.
+
+    GitHub does not count the checks of a dispatched run toward a PR.
+    """
+    ref = os.environ["GITHUB_REF"]
+    branch = ref.removeprefix("refs/heads/")
+    release = base == "main" and ref.startswith("refs/heads/release/")
+    sync = base == "dev" and ref == SYNC_REF and os.environ.get("SYNC_HEAD") == sha and state == "success"
+    if not (release or sync) or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        raise ValueError(f"A run on {ref} cannot post {state} for {status_context(base)}.")
+    if sha != os.environ["GITHUB_SHA"]:
+        raise ValueError(f"Dispatch tested {os.environ['GITHUB_SHA']}, expected PR head {sha}.")
+    pr = api(repo, f"pulls/{number}")
+    # A maintainer's release PR gets its required check from its own PR event.
+    if release and pr["user"]["login"] != BOT:
+        print(f"PR #{number} is not a bot release PR. No status is needed.")
+        return
+    if not (
+        matches_head(pr, base, sha) and pr["state"] == "open" and not pr["draft"]
+        and same_repo(pr, repo) and pr["head"]["ref"] == branch and pr["user"]["login"] == BOT
+    ):
+        raise ValueError(f"PR #{number} is not the open bot PR from {branch} into {base} at {sha}.")
+    server = os.environ["GITHUB_SERVER_URL"]
+    target = status_target({
+        "html_url": f"{server}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+        "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+    })
+    for attempt in range(1, STATUS_ATTEMPTS + 1):
+        try:
+            api(
+                repo, f"statuses/{sha}", "--method", "POST",
+                "-f", f"context={status_context(base)}", "-f", f"state={state}",
+                "-f", f"description={'Release' if release else 'Sync'} PR #{number}",
+                "-f", f"target_url={target}",
+            )
+            return
+        except subprocess.CalledProcessError:
+            if attempt == STATUS_ATTEMPTS:
+                raise
+            time.sleep(STATUS_RETRY_DELAY)
+
+
 def matches_head(pr: dict, base: str, sha: str) -> bool:
     """Match the destination and exact reviewed or tested SHA."""
     return pr["base"]["ref"] == base and pr["head"]["sha"] == sha
@@ -168,10 +225,13 @@ def attempt_verdict(repo: str, run: dict, sha: str) -> str | None:
     return check["conclusion"] or "pending"
 
 
-def verdict_state(repo: str, runs: list[dict], sha: str) -> str:
-    """Use the newest relevant start, retaining the cancelled-rerun exception."""
+def verdict_state(repo: str, runs: list[dict], sha: str) -> tuple[str, dict | None]:
+    """Use the newest relevant start, retaining the cancelled-rerun exception.
+
+    Also return the run attempt that supplied the verdict, if one did.
+    """
     if any(run["status"] != "completed" for run in runs):
-        return "pending"
+        return "pending", None
     candidates = [(run, None) for run in runs]
     while candidates:
         candidates.sort(
@@ -181,9 +241,9 @@ def verdict_state(repo: str, runs: list[dict], sha: str) -> str:
         if verdict is None:
             verdict = attempt_verdict(repo, run, sha)
         if verdict is not None:
-            return verdict
+            return verdict, run
         if run["conclusion"] != "cancelled":
-            return "missing"
+            return "missing", None
         # Only a rerun with evidence from a prior attempt can fall back.
         while run["run_attempt"] > 1:
             run = api(repo, attempt_path({**run, "run_attempt": run["run_attempt"] - 1}))
@@ -192,10 +252,26 @@ def verdict_state(repo: str, runs: list[dict], sha: str) -> str:
                 candidates.append((run, verdict))
                 break
             if run["conclusion"] != "cancelled":
-                return "missing"
+                return "missing", None
         else:
-            return "cancelled"
-    return "pending"
+            return "cancelled", None
+    return "pending", None
+
+
+def required_status_state(repo: str, sha: str, run: dict) -> str:
+    """Check that GitHub's commit status does not contradict a green verdict."""
+    statuses = paged(repo, f"commits/{sha}/statuses")
+    # The API lists the newest status first.
+    latest = next((item for item in statuses if item["context"] == status_context("main")), None)
+    if run["event"] == "workflow_dispatch":
+        published = latest is not None and (
+            latest["state"] == "success" and latest["target_url"] == status_target(run)
+            and (latest.get("creator") or {}).get("login") == BOT
+        )
+        return "success" if published else MISSING_STATUS
+    if latest is None or latest["state"] == "success":
+        return "success"
+    return f"blocked by a {latest['state']} commit status (run Open release PR again for fresh checks)"
 
 
 def release_pr(repo: str, number: int, sha: str) -> dict:
@@ -229,10 +305,12 @@ def approval_state(repo: str, number: int, sha: str, review_id: int) -> str:
         raise ValueError("The approval is no longer effective for this head.")
 
     runs = relevant_runs(repo, pr)
-    state = verdict_state(repo, runs, sha)
-    if state == "success" and relevant_runs(repo, pr) != runs:
-        return "pending"
-    return state
+    state, run = verdict_state(repo, runs, sha)
+    if state != "success":
+        return state
+    if (pr.get("user") or {}).get("login") == BOT:
+        state = required_status_state(repo, sha, run)
+    return state if relevant_runs(repo, pr) == runs else "pending"
 
 
 def wait_for_approval(repo: str, number: int, sha: str, review_id: int) -> None:
@@ -247,10 +325,10 @@ def wait_for_approval(repo: str, number: int, sha: str, review_id: int) -> None:
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 output.write("merge=true\n")
             return
-        if state != "pending":
-            raise ValueError(f"ci-ok (main) concluded {state} for the approved head.")
+        if state not in ("pending", MISSING_STATUS):
+            raise ValueError(f"ci-ok (main) is {state} for the approved head.")
         time.sleep(30)
-    raise ValueError("Timed out waiting for ci-ok (main) on the approved head.")
+    raise ValueError(f"Timed out waiting for ci-ok (main) on the approved head. Last state: {state}.")
 
 
 def merge_approved(repo: str, number: int, sha: str, review_id: int) -> None:
@@ -370,7 +448,7 @@ def sync_dispatch_state(repo: str, number: int, head: str, after: int = 0) -> tu
     successful = [run for run in matching if run["status"] == "completed" and run["conclusion"] == "success"]
     if successful:
         statuses = paged(repo, f"commits/{head}/statuses")
-        receipts = [item for item in statuses if item["context"] == "ci-ok (dev)"]
+        receipts = [item for item in statuses if item["context"] == status_context("dev")]
         verified = [
             item for item in receipts if item["state"] == "success" and item["description"] == f"Sync PR #{number}"
             and (item.get("creator") or {}).get("login") == BOT
@@ -378,7 +456,7 @@ def sync_dispatch_state(repo: str, number: int, head: str, after: int = 0) -> tu
         if receipts and verified and receipts[0] == verified[0]:
             targets = {status["target_url"] for status in verified}
             for run in successful:
-                if f"{run['html_url']}/attempts/{run['run_attempt']}" in targets:
+                if status_target(run) in targets:
                     return run["id"], "published"
 
     active = next((run for run in matching if run["status"] != "completed"), None)
@@ -592,12 +670,14 @@ def main() -> int:
     parser = ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("classifier")
-    for name in ("verify-ci", "wait", "merge"):
+    for name in ("verify-ci", "publish-status", "wait", "merge"):
         command = commands.add_parser(name)
         command.add_argument("--pr", required=True, type=int)
         command.add_argument("--sha", required=True)
-        if name == "verify-ci":
+        if name in ("verify-ci", "publish-status"):
             command.add_argument("--base", required=True)
+            if name == "publish-status":
+                command.add_argument("--state", required=True, choices=("pending", "success", "failure"))
         else:
             command.add_argument("--review", required=True, type=int)
     prepare = commands.add_parser("sync-dev")
@@ -632,6 +712,8 @@ def main() -> int:
                 raise ValueError(f"An older head merged for sync PR #{args.pr}. Scheduled recovery will prepare a new PR.")
         elif args.command == "verify-ci":
             verify_ci(repo, args.pr, args.base, args.sha, int(os.environ["GITHUB_RUN_ID"]))
+        elif args.command == "publish-status":
+            publish_status(repo, args.pr, args.base, args.sha, args.state)
         else:
             if args.review < 1:
                 raise ValueError("Invalid review ID.")

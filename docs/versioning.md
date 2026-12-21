@@ -153,7 +153,8 @@ prompts out of issues. [Open an issue](https://github.com/jannikjordan/agent-sub
   the bot restores the request if the owner has neither a pending request
   nor an approval on the current head.
   Wait for `ci-ok (main)` on the final head before asking the owner to
-  approve it.
+  approve it. The dispatched run also posts it as a commit status, because
+  GitHub does not count a dispatched run's checks toward a pull request.
 
   The command runs the workflow file from the release branch. If that
   branch predates staged PR opening, merge current `dev` into it or
@@ -213,6 +214,15 @@ them before marking them ready. The bot dispatches checks on the final
 head. A maintainer push to an open release PR triggers normal PR checks.
 The release approval workflow ignores legacy PR runs started by
 `github-actions[bot]`.
+
+A dispatched run for the bot's release PR into main posts the `ci-ok (main)`
+commit status on the head: `pending` at the start, then `success` or
+`failure`. A cancelled run leaves it pending. A sync dispatch posts only a
+verified `ci-ok (dev)` success. When the newest verdict comes from a
+dispatched run, **Release** also requires the successful status of that run
+and fails after its wait without it. A verdict from a maintainer's PR event
+needs no status, but a pending or failed status left on the same head still
+blocks the merge. Run **Open release PR** again for a fresh dispatch.
 [GitHub token rules](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs),
 [Branch filters](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#using-filters-to-target-specific-branches-for-pull-request-events)
 
@@ -383,8 +393,8 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   is a child of the selected main commit with the same tree. Release
   dispatches checks at that exact head. The dispatch verifies the full CI
   inventory, including packaging, even if the sampled dev diff would skip
-  it. It rechecks the live PR before publishing `ci-ok (dev)` for that head
-  and destination branch.
+  it. It rechecks the live PR before publishing the `ci-ok (dev)` status
+  for that head and destination branch.
 - After preparation, a job keyed to the sync PR recreates the expected
   child of the selected main snapshot and verifies its SHA. It uses a
   verified passing dispatch or waits for an active dispatch for that PR
