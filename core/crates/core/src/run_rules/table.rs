@@ -149,6 +149,7 @@ pub(super) const RETENTION: &str = "ephemeral";
 pub(super) const SETTINGS: &[&str] = &["permissions=\"{permissions}\"", "workspace_trusted=False", "session=\"ephemeral\"", "omit resume_session_id"];
 pub(super) const ALTERNATIVE: &str = "For {feature}, use {settings}, omit approval_policy, omit approval_timeout_seconds.";
 pub(super) const MISSING_BUILD: &str = "Requires a {provider} build and worker advertising {capability} for {permissions} and {retention}.";
+pub(super) const RUN_USAGE_FEATURES: &[&str] = &["run_usage", "live_usage"];
 pub(crate) const EVIDENCE: &[Route] = &[
     ("output_schema", "claude", "darwin", "prompt_only", "ephemeral"),
     ("output_schema", "claude", "linux", "prompt_only", "ephemeral"),
@@ -183,4 +184,8 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("run_user_cli", "codex", "darwin", "user_cli", "ephemeral"),
     ("run_user_cli", "codex", "linux", "user_cli", "ephemeral"),
     ("run_user_cli", "codex", "win32", "user_cli", "ephemeral"),
+    ("run_usage", "claude", "darwin", "prompt_only", "ephemeral"),
+    ("run_usage", "claude", "darwin", "prompt_only", "persistent"),
+    ("run_usage", "claude", "darwin", "prompt_only", "resume"),
+    ("run_usage", "claude", "darwin", "workspace_read", "ephemeral"),
 ];

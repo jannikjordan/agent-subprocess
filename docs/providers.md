@@ -31,7 +31,7 @@ coverage and limits.
 | [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
-| [Typed run usage](#run-usage) | N | N | N | N | N | N |
+| [Typed run usage](#run-usage) | S | N | N | N | N | N |
 | [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
 | [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | N | N | N | N | N |
@@ -615,9 +615,11 @@ failed to use the configured proxy. macOS still needs qualification.
 ## Run usage
 
 `RunResult.usage_summary` and the run `usage` event use the fields in the
-[session contract](session-contract.md#run-usage-and-tags). Qualification is
-pending on macOS, Linux and Windows. The source and timing below describe
-the adapter paths awaiting live verification.
+[session contract](session-contract.md#run-usage-and-tags). On macOS, Claude
+terminal usage is qualified for default `prompt_only` options on fresh
+ephemeral, fresh persistent and resumed runs, and for fresh ephemeral
+`workspace_read` runs. Configured Claude, Codex, pre-terminal cadence, and
+the Linux and Windows routes still require qualification.
 
 | Provider and route | Native counts and scope | Timing |
 | --- | --- | --- |

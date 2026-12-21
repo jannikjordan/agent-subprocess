@@ -73,7 +73,12 @@ def _reasons(mode: RunMode, eligible: Eligible) -> list[tuple[str, str]]:
             # A route without evidence matters only for an otherwise legal shape.
             if found:
                 break
-            named = tuple(feature for feature in requested if not eligible(feature, mode))
+            usage = tuple(name for name in _tables.RUN_USAGE_FEATURES if name in mode.features)
+            found.extend(
+                (rule["code"], _render(rule["reason"], mode, (feature,)))
+                for feature in (*requested, *usage) if not eligible(feature, mode)
+            )
+            break
         elif len(requested) >= rule["min_features"] and all(
             not rule[key] or getattr(mode, key) in rule[key] for key in _ROUTE_KEYS
         ):
@@ -114,9 +119,10 @@ def _alternative(feature: str, mode: RunMode, eligible: Eligible) -> str:
 
 def _render(template: str, mode: RunMode, features: tuple[str, ...]) -> str:
     return template.format(
-        features=", ".join(_FEATURES[name]["label"] for name in features),
-        subject=", ".join(_FEATURES[name]["subject"] for name in features),
-        **{key: _label(key, getattr(mode, key)) for key in _ROUTE_KEYS},
+        features=", ".join(_FEATURES[name]["label"] if name in _FEATURES else name for name in features),
+        subject=", ".join(_FEATURES[name]["subject"] if name in _FEATURES else name for name in features),
+        os=_tables.RUN_LABELS["os"].get(mode.os, "this host"),
+        **{key: _label(key, getattr(mode, key)) for key in _ROUTE_KEYS if key != "os"},
     )
 
 
@@ -633,9 +639,10 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         if operation == "run":
             if profile == "user_cli" and ("run_user_cli", "user_cli", "ephemeral") not in facts["evidence"]:
                 return "unsupported_setting", CONFIGURED_UNAVAILABLE
-            for opt in (*opts, *usage):
-                if (opt, profile, keep) not in facts["evidence"]:
-                    return "unsupported_setting", f"Use a worker with verified {opt} for {label} {profile} and {keep}."
+            missing = tuple(opt for opt in (*opts, *usage) if (opt, profile, keep) not in facts["evidence"])
+            if missing:
+                features = " and ".join(missing)
+                return "unsupported_setting", f"Use a worker with verified {features} for {label} {profile} and {keep}."
             if keep != "ephemeral" and not facts["session"]:
                 return "unsupported_setting", "Use a worker with verified session support."
         elif "interactive" not in facts["evidence"] or any(f"interactive_{mode}" not in facts["evidence"] for mode in modes):
