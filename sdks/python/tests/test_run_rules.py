@@ -192,7 +192,9 @@ class EvaluatorTest(unittest.TestCase):
         self.assertEqual(FEATURES, ("output_schema", "reports", "answer_deltas"))
         self.assertEqual({key: tuple(labels) for key, labels in _protocol_tables.RUN_LABELS.items()}, DOMAINS)
         data = json.loads(generator.RUN_EVIDENCE.read_text(encoding="utf-8"))
-        routes = data["routes"] + [row for row in data["configured_routes"] if row["enabled"]]
+        routes = data["routes"] + data["usage_routes"] + [
+            row for row in data["configured_routes"] if row["enabled"]
+        ]
         self.assertEqual(_protocol_tables.RUN_EVIDENCE, {
             tuple(row[key] for key in ("feature", *DOMAINS)) for row in routes
         })

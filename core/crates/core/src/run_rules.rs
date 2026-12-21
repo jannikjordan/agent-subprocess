@@ -250,6 +250,13 @@ fn reasons(mode: RunMode<'_>, eligible: Eligible<'_>) -> Vec<(&'static str, Stri
                 break;
             }
             mode.requested()
+                // Usage receipts qualify discovery without adding a run option or remedy.
+                .chain(
+                    table::RUN_USAGE_FEATURES
+                        .iter()
+                        .copied()
+                        .filter(|name| mode.features.contains(name)),
+                )
                 .filter(|feature| !eligible(feature, mode))
                 .collect()
         } else if mode.requested().count() >= rule.min_features
@@ -347,7 +354,16 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
 
 fn render(template: &str, mode: RunMode<'_>, features: &[&str]) -> String {
     let join = |part: fn(&Feature) -> &'static str| -> String {
-        let parts: Vec<&str> = features.iter().map(|name| part(wording(name))).collect();
+        let parts: Vec<&str> = features
+            .iter()
+            .map(|name| {
+                if table::RUN_USAGE_FEATURES.contains(name) {
+                    *name
+                } else {
+                    part(wording(name))
+                }
+            })
+            .collect();
         parts.join(", ")
     };
     template
