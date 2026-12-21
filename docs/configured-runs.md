@@ -180,9 +180,11 @@ and approval events. Claude attributes counts using the attested session,
 a unique result ID and the prompt UUID. Codex subtracts an observed baseline
 from each cumulative field. A proved fresh empty thread starts at zero.
 Only notifications for the confirmed thread and turn contribute. A successful
-completion clears unverified live token counts. A distinct correlated update
-after completion can supply terminal counts through the bounded close drain.
-An unknown baseline leaves that field unknown. [Provider routes](providers.md#run-usage)
+completion leaves provisional counts out of the success summary. Correlated
+updates in the bounded close drain qualify fields with new evidence.
+Regressing updates cannot qualify any field. If the run later fails, it
+retains the accepted partial counts. An unknown baseline leaves that field
+unknown. [Provider routes](providers.md#run-usage)
 
 The SDK attaches request tags to approval cards, approval resolutions and
 command receipts, including the value returned by `Session.reply()`.

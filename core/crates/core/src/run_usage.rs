@@ -93,13 +93,30 @@ impl Totals {
     }
 }
 
+/// Keep the public reading and the accepted accounting for a failed run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UsageObservation {
+    pub current: RunUsage,
+    pub on_failure: RunUsage,
+}
+
+impl From<RunUsage> for UsageObservation {
+    fn from(current: RunUsage) -> Self {
+        Self {
+            current,
+            on_failure: current,
+        }
+    }
+}
+
 /// Track cumulative snapshots separately from their per-turn projection.
 #[derive(Default)]
 pub(crate) struct CumulativeUsage {
     high_water: Totals,
-    latest: Totals,
+    live: Totals,
+    live_seen: [bool; 5],
     recent: VecDeque<Totals>,
-    completed: bool,
+    final_totals: Option<Totals>,
 }
 
 impl CumulativeUsage {
@@ -111,7 +128,24 @@ impl CumulativeUsage {
             .iter()
             .zip(self.high_water.0)
             .any(|(next, last)| next.zip(last).is_some_and(|(next, last)| next < last));
-        if (old || self.completed) && self.recent.contains(&total) {
+        if let Some(final_totals) = &mut self.final_totals {
+            // A regressing record cannot establish any final counts. A
+            // repeated field in a late record cannot confirm its live value.
+            if old || self.recent.contains(&total) {
+                return false;
+            }
+            let previous = self.high_water;
+            let verified = self.high_water.verify(total);
+            for (index, count) in final_totals.0.iter_mut().enumerate() {
+                if let Some(next) = verified.0[index]
+                    && (!self.live_seen[index] || previous.0[index].is_none_or(|last| next > last))
+                {
+                    *count = Some(next);
+                }
+            }
+            return true;
+        }
+        if old && self.recent.contains(&total) {
             return false;
         }
         if self.recent.back() != Some(&total) {
@@ -120,23 +154,19 @@ impl CumulativeUsage {
             }
             self.recent.push_back(total);
         }
-        self.latest = self.high_water.verify(total);
+        self.live = self.high_water.verify(total);
+        for (seen, count) in self.live_seen.iter_mut().zip(self.live.0) {
+            *seen |= count.is_some();
+        }
         true
     }
 
     pub(crate) fn complete(&mut self) {
-        if !self.completed {
-            self.completed = true;
-            self.latest = Totals::default();
-        }
+        self.final_totals.get_or_insert_with(Totals::default);
     }
 
     pub(crate) fn final_totals(&self) -> Totals {
-        if self.completed {
-            self.latest
-        } else {
-            Totals::default()
-        }
+        self.final_totals.unwrap_or_default()
     }
 }
 
@@ -144,7 +174,7 @@ impl CumulativeUsage {
 pub(crate) struct ThreadUsage {
     baseline: Totals,
     cumulative: CumulativeUsage,
-    published: RunUsage,
+    published: UsageObservation,
 }
 
 impl ThreadUsage {
@@ -155,13 +185,13 @@ impl ThreadUsage {
                 high_water: baseline,
                 ..CumulativeUsage::default()
             },
-            published: RunUsage::default(),
+            published: UsageObservation::default(),
         }
     }
 
-    /// Missing and regressing fields clear the reading while preserving their
-    /// last verified total for recovery. Repeated readings need no new event.
-    pub(crate) fn observe(&mut self, total: Totals) -> Option<RunUsage> {
+    /// Missing and regressing live fields clear the reading while preserving
+    /// their last verified total for recovery.
+    pub(crate) fn observe(&mut self, total: Totals) -> Option<UsageObservation> {
         if self.cumulative.observe(total) {
             self.publish()
         } else {
@@ -169,31 +199,44 @@ impl ThreadUsage {
         }
     }
 
-    pub(crate) fn complete(&mut self) -> Option<RunUsage> {
+    pub(crate) fn complete(&mut self) -> Option<UsageObservation> {
         self.cumulative.complete();
         self.publish()
     }
 
-    fn publish(&mut self) -> Option<RunUsage> {
+    fn publish(&mut self) -> Option<UsageObservation> {
+        let live = self.cumulative.live;
+        let observation = if let Some(final_totals) = self.cumulative.final_totals {
+            let partial = Totals(std::array::from_fn(|index| {
+                final_totals.0[index].or(live.0[index])
+            }));
+            UsageObservation {
+                current: self.project(final_totals, Some(1)),
+                on_failure: self.project(partial, Some(1)),
+            }
+        } else {
+            self.project(live, None).into()
+        };
+        (std::mem::replace(&mut self.published, observation) != observation).then_some(observation)
+    }
+
+    fn project(&self, total: Totals, turns: Option<u64>) -> RunUsage {
         let [
             input_tokens,
             cached_input_tokens,
             cache_write_input_tokens,
             output_tokens,
             reasoning_tokens,
-        ] = std::array::from_fn(|index| {
-            self.cumulative.latest.0[index]?.checked_sub(self.baseline.0[index]?)
-        });
-        let reading = RunUsage {
+        ] = std::array::from_fn(|index| total.0[index]?.checked_sub(self.baseline.0[index]?));
+        RunUsage {
             input_tokens,
             cached_input_tokens,
             cache_write_input_tokens,
             output_tokens,
             reasoning_tokens,
-            turns: self.cumulative.completed.then_some(1),
+            turns,
             ..RunUsage::default()
-        };
-        (std::mem::replace(&mut self.published, reading) != reading).then_some(reading)
+        }
     }
 }
 
@@ -311,33 +354,34 @@ mod tests {
             }))
         };
         let mut usage = ThreadUsage::new(sample(100, 4, Value::Null));
+        let mut observe = |sample| usage.observe(sample).map(|observation| observation.current);
         assert_eq!(
-            usage.observe(sample(99, 4, json!(10))),
+            observe(sample(99, 4, json!(10))),
             Some(RunUsage {
                 cached_input_tokens: Some(0),
                 ..RunUsage::default()
             })
         );
         assert_eq!(
-            usage.observe(sample(102, 3, json!(11))),
+            observe(sample(102, 3, json!(11))),
             Some(RunUsage {
                 input_tokens: Some(2),
                 ..RunUsage::default()
             })
         );
-        assert_eq!(usage.observe(sample(99, 4, json!(10))), None);
+        assert_eq!(observe(sample(99, 4, json!(10))), None);
         let cleared = Totals::app_server(&json!({"tokenUsage":{"total":{"inputTokens":"bad"}}}));
-        assert_eq!(usage.observe(cleared), Some(RunUsage::default()));
-        assert_eq!(usage.observe(cleared), None);
+        assert_eq!(observe(cleared), Some(RunUsage::default()));
+        assert_eq!(observe(cleared), None);
         assert_eq!(
-            usage.observe(sample(101, 5, json!(12))),
+            observe(sample(101, 5, json!(12))),
             Some(RunUsage {
                 cached_input_tokens: Some(1),
                 ..RunUsage::default()
             })
         );
         assert_eq!(
-            usage.observe(sample(103, 5, json!(12))),
+            observe(sample(103, 5, json!(12))),
             Some(RunUsage {
                 input_tokens: Some(3),
                 cached_input_tokens: Some(1),

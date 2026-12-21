@@ -276,9 +276,7 @@ impl<'a> UsageAuthority<'a> {
         {
             turn.usage_observed = true;
             self.events
-                .send(ProviderEvent::RunUsage(crate::run_usage::RunUsage::claude(
-                    result,
-                )))
+                .send(ProviderEvent::RunUsage(crate::run_usage::RunUsage::claude(result).into()))
                 .await?;
         }
         Ok(())

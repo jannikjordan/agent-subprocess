@@ -3,7 +3,7 @@
 use super::*;
 use crate::protocol::{RunEvent, RunFrame, RunResult};
 use crate::providers::EventKind;
-use crate::run_usage::RunUsage;
+use crate::run_usage::UsageObservation;
 use crate::user_cli::screen::{self, Screen};
 use std::cell::RefCell;
 #[cfg(test)]
@@ -34,7 +34,7 @@ struct State {
     provider: Provider,
     answer_deltas: bool,
     collect_usage: bool,
-    usage_summary: Option<RunUsage>,
+    usage: Option<UsageObservation>,
     prompt: Option<String>,
     #[cfg(test)]
     deadline: Instant,
@@ -55,7 +55,7 @@ impl State {
             provider,
             answer_deltas: false,
             collect_usage: false,
-            usage_summary: None,
+            usage: None,
             prompt,
             #[cfg(test)]
             deadline: _deadline,
@@ -166,11 +166,14 @@ pub(super) fn initial_send(writer: &Writer) -> Option<(Command, String)> {
 }
 
 /// Retain the native reading even when presentation frames overflow.
-pub(super) fn usage(writer: &Writer, summary: RunUsage) {
+pub(super) fn usage(writer: &Writer, observation: UsageObservation) {
     STATE.with(|state| {
         let mut state = state.borrow_mut();
-        if state.collect_usage && state.usage_summary.replace(summary) != Some(summary) {
-            writer.event(RunEvent::Usage(summary));
+        if state.collect_usage
+            && state.usage.replace(observation).map(|previous| previous.current)
+                != Some(observation.current)
+        {
+            writer.event(RunEvent::Usage(observation.current));
         }
     });
 }
@@ -578,6 +581,9 @@ pub(crate) async fn run(
                     }
                 })
             };
+            let usage_summary = state.usage.and_then(|usage| {
+                if failure.is_some() { usage.on_failure } else { usage.current }.known()
+            });
             RunResult {
                 run_id: request.run_id, provider: request.provider.name(),
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
@@ -593,7 +599,7 @@ pub(crate) async fn run(
                     error
                 }), native_session_id: None,
                 actual_model: state.model.take(), usage: None,
-                usage_summary: state.usage_summary.and_then(RunUsage::known), structured_output: None,
+                usage_summary, structured_output: None,
             }
         })
     }).await;

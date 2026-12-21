@@ -10,6 +10,7 @@ cleanup belong to the core.
 import asyncio
 import uuid
 from dataclasses import replace
+from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -125,9 +126,9 @@ class Session:
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
         self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(
-            maxsize=_BUFFERED_EVENTS + _BUFFERED_USAGE_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES
-            + _protocol_tables.RECEIPT_FRAMES + 2
+            maxsize=_BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2
         )
+        self._usage_events: deque[RunEvent] = deque()
         self._available = asyncio.Event()
         self._control_bytes = 0
         self._control_sizes: dict[int, int] = {}
@@ -140,7 +141,6 @@ class Session:
         self._consumer = False
         self._overflow = False
         self._ordinary = 0
-        self._buffered_usage = 0
         self._usage_summary: RunUsage | None = None
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
@@ -245,18 +245,21 @@ class Session:
         while True:
             control = self._credited_queue.peek() if self._credited_queue is not None else None
             ordinary = self._queue._queue[0] if not self._queue.empty() else None
+            usage = self._usage_events[0] if self._usage_events else None
+            if usage is not None and (ordinary is None or usage.sequence < ordinary.sequence):
+                ordinary = usage
             if control is not None and (ordinary is None or control.get("_run_sequence", self._sequence) <= ordinary.sequence):
                 raw = self._credited_queue.pop()
                 event = _public_run_control(raw)
                 if self._credited_queue.consumed is not None:
                     through, self._credited_queue.consumed = self._credited_queue.consumed, None
                     self._receipts.acknowledge(self.run_id, through)
+            elif ordinary is not None and ordinary is usage:
+                event = self._usage_events.popleft()
             elif ordinary is not None:
                 event = self._queue.get_nowait()
                 size = self._control_sizes.pop(id(event), None)
-                if isinstance(event, RunEvent) and event.kind == "usage":
-                    self._buffered_usage -= 1
-                elif size is None:
+                if size is None:
                     self._ordinary -= 1
                 else:
                     self._control_bytes -= size
@@ -305,24 +308,23 @@ class Session:
         usage_summary: RunUsage | None = None,
         required: bool = False,
     ) -> None:
-        """Queue usage independently of presentation overflow in the same order."""
-        if kind == "usage":
-            if self._buffered_usage >= _BUFFERED_USAGE_EVENTS:
-                raise WireError("consumer_stalled", "The run usage event reserve is exhausted.")
-            self._buffered_usage += 1
-        else:
-            if not required and (self._overflow or self._ordinary >= _BUFFERED_EVENTS):
-                self._overflow = True
-                return
-            self._ordinary += 1
-        self._available.set()
+        """Queue presentation and usage with independent bounds and one sequence."""
+        if kind != "usage" and not required and (self._overflow or self._ordinary >= _BUFFERED_EVENTS):
+            self._overflow = True
+            return
         self._sequence += 1
-        self._queue.put_nowait(
-            RunEvent(
-                self.run_id, self._provider, self._sequence, kind, text, activity, result,
-                report, usage_summary,
-            )
+        event = RunEvent(
+            self.run_id, self._provider, self._sequence, kind, text, activity, result,
+            report, usage_summary,
         )
+        if kind == "usage":
+            if len(self._usage_events) == _BUFFERED_USAGE_EVENTS:
+                self._usage_events.pop()
+            self._usage_events.append(event)
+        else:
+            self._ordinary += 1
+            self._queue.put_nowait(event)
+        self._available.set()
 
     def _publish(self, finished: Finished) -> None:
         result = finished.result

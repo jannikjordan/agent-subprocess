@@ -133,7 +133,8 @@ and omits the terminal summary if every count is unknown. A terminal result
 from the core is authoritative, including when it omits the summary. If the
 SDK must synthesize a terminal result, it uses the latest validated reading.
 The SDK keeps received usage events through ordinary queue overflow.
-Exhausting their dedicated reserve settles the run with `consumer_stalled`.
+A full usage reserve coalesces its newest pending event into the latest snapshot.
+The terminal frame bypasses this reserve.
 Discovery rows for `run_usage` and `live_usage` use the existing
 `[feature, profile, retention]` shape and qualify default options.
 Request tags are local to the SDK and have no wire representation.

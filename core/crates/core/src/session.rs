@@ -263,7 +263,7 @@ pub(crate) enum ProviderEvent {
     Ready(Value, Option<u64>),
     Attested(Value, Option<u64>),
     Event(u64, String, Value),
-    RunUsage(crate::run_usage::RunUsage),
+    RunUsage(crate::run_usage::UsageObservation),
     DroppedRequiredEvent(u64, &'static str, bool),
     SessionEvent(&'static str, Value),
     TitleResult(std::result::Result<Value, Failure>),

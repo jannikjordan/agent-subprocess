@@ -1928,10 +1928,18 @@ mod usage_tests {
             if !early {
                 resume.confirm(&resumed);
             }
-            resume.observe(update, &sample("thread", "previous", 100));
+            resume.observe(update, &json!({
+                "threadId":"thread","turnId":"previous",
+                "tokenUsage":{"total":{"inputTokens":100,"outputTokens":2}},
+            }));
             assert_eq!(resume.totals.final_totals(), Totals::default());
             resume.observe("turn/completed", &done);
             resume.observe(update, &sample("thread", "previous", 100));
+            let regressing = json!({
+                "threadId":"thread","turnId":"previous",
+                "tokenUsage":{"total":{"inputTokens":100,"outputTokens":1}},
+            });
+            resume.observe(update, &regressing);
             resume.observe(update, &sample("wrong-thread", "previous", 999));
             resume.observe(update, &sample("thread", "wrong-turn", 999));
             assert_eq!(resume.totals.final_totals(), Totals::default());
@@ -1947,7 +1955,7 @@ mod usage_tests {
             let current = ThreadUsage::new(baseline)
                 .observe(Totals::app_server(&sample("thread", "current", 114)))
                 .unwrap();
-            assert_eq!(current.input_tokens, Some(4));
+            assert_eq!(current.current.input_tokens, Some(4));
         }
     }
 }

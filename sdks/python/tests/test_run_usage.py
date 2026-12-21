@@ -162,17 +162,47 @@ class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(event.tags is result.tags for event in events))
             self.assertIs(json.loads(request_read(root))["run_usage"], True)
 
-    async def test_usage_reserve_exhaustion_fails_with_admitted_events_intact(self):
+    async def test_usage_burst_coalesces_before_a_waiting_reader_resumes(self):
         async with self.case_directory() as directory:
             root = Path(directory).resolve()
-            frames = [usage(i, input_tokens=i) for i in range(1, 5)]
-            client = await self.simulate(root, [*frames, finished()])
-            with patch.object(_client, "_BUFFERED_USAGE_EVENTS", 3):
+            frames = [
+                *(usage(i, input_tokens=i) for i in range(1, 129)),
+                dict(type="event", run_id=RUN, provider="codex", sequence=129,
+                     kind="activity", activity="working"),
+                usage(130, input_tokens=129),
+                finished(usage_summary={"input_tokens": 130}),
+            ]
+            client = await self.simulate(root, frames)
+            waiting = asyncio.Event()
+            read_chunk = _core.CoreTransport._chunk
+
+            async def buffered_chunk(transport):
+                if not transport._greeted:
+                    return await read_chunk(transport)
+                await waiting.wait()
+                data = bytearray()
+                while chunk := await read_chunk(transport):
+                    data.extend(chunk)
+                return bytes(data)
+
+            with patch.object(_core.CoreTransport, "_chunk", buffered_chunk):
                 async with client.start(RunRequest("codex", root, Prompt.text("Synthetic."))) as run:
+                    wait_for_event = run._available.wait
+
+                    async def observed_wait():
+                        waiting.set()
+                        await wait_for_event()
+
+                    with patch.object(run._available, "wait", observed_wait):
+                        events = [event async for event in run.events()]
                     result = await run.wait()
-                    events = [event async for event in run.events()]
-            self.assertEqual(result.error.code, "consumer_stalled")
-            self.assertEqual([event.usage_summary.input_tokens for event in events[:-1]], [1, 2, 3])
+
+            self.assertEqual(result.status, "succeeded", result.error)
+            self.assertEqual(result.usage_summary, RunUsage(input_tokens=130))
+            self.assertEqual([event.usage_summary.input_tokens for event in events if event.kind == "usage"],
+                             [*range(1, 128), 129])
+            self.assertEqual([event.kind for event in events[-3:]], ["activity", "usage", "finished"])
+            self.assertEqual([event.sequence for event in events], list(range(1, len(events) + 1)))
             self.assertIs(events[-1].result, result)
 
     async def test_core_result_remains_authoritative_and_null_sample_clears(self):

@@ -128,9 +128,9 @@ A zero is a reading and `None` is unknown. Follow the
 A `usage` event carries a replacement reading in `event.usage_summary`.
 Use `result.usage_summary` for the terminal reading. The SDK keeps received
 usage events in delivery order even if the ordinary event queue overflows.
-If the dedicated usage reserve fills, the SDK settles with
-`consumer_stalled` and delivers the events it queued. Counts on failed,
-cancelled or timed-out runs may be partial. Older cores return `None` for
+If the dedicated reserve fills, the SDK coalesces the newest pending usage
+event into the latest snapshot. The terminal result has its own slot. Counts
+on failed, cancelled or timed-out runs may be partial. Older cores return `None` for
 the summary. The legacy `RunResult.usage` dictionary remains available.
 
 Pass `tags={"job": job_id}` to `RunRequest` to carry caller metadata through
