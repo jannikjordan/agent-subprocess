@@ -329,11 +329,15 @@ async fn app_tools_cancel_before_release_writes_zero_prompt_bytes() {
 async fn app_tools_success_polls_pending_and_delivers_attested_inventory_and_calls() {
     for native in [vec![], vec!["Read", "Grep", "Glob"]] {
         let mut script = starting();
+        let active_poll = expect("mcp_status");
         script.extend([
             response(json!({"mcpServers":[server("pending")]})),
             expect("mcp_status"),
             response(json!({"mcpServers":[server("connected")]})),
-            json!({"expect":{"type":"user","message":{"content":PROMPT}}}),
+            json!({
+                "expect":{"type":"user","message":{"content":PROMPT}},
+                "defer":[active_poll["expect"]],
+            }),
         ]);
         let mut fake = Fake::new(script);
         fake.request["app_tools"]["native_tools"] = json!(native);
@@ -352,7 +356,10 @@ async fn app_tools_success_polls_pending_and_delivers_attested_inventory_and_cal
                     call,
                     settled.clone(),
                     settled,
+                    // Finish the turn while an active status poll is outstanding.
+                    active_poll,
                     terminal,
+                    response(json!({"mcpServers":[server("connected")]})),
                 ])
         });
         let (result, events) = fake.run().await;
@@ -380,7 +387,15 @@ async fn app_tools_success_polls_pending_and_delivers_attested_inventory_and_cal
         assert_eq!(wire[0]["request"]["subtype"], "initialize");
         assert_eq!(wire[1]["request"]["subtype"], "mcp_status");
         assert_eq!(wire[2]["request"]["subtype"], "mcp_status");
-        assert_eq!(wire[3]["message"]["content"], PROMPT);
+        let (prompt, poll) = if wire[3]["type"] == "user" {
+            (&wire[3], &wire[4])
+        } else {
+            (&wire[4], &wire[3])
+        };
+        assert_eq!(prompt["type"], "user");
+        assert_eq!(prompt["message"]["content"], PROMPT);
+        assert_eq!(poll["type"], "control_request");
+        assert_eq!(poll["request"]["subtype"], "mcp_status");
         let seen = fake.observed();
         let argv = seen
             .iter()
