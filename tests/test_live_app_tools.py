@@ -5,6 +5,7 @@ from collections import defaultdict
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from agent_subprocess import AppToolsConfig, Client, Prompt, RunRequest
@@ -57,6 +58,30 @@ FULL_APP_SUCCESS = {*NATIVE, "settings_and_memory"}
 APP_TOOL_NAMES = ("ping", "lookup")
 
 
+def count(path, name):
+    """Read an initialized numeric witness without logging its contents."""
+    try:
+        value = int(path.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        raise AssertionError(f"Unreadable or uninitialized witness: {name}") from None
+    if value < 0:
+        raise AssertionError(f"Negative witness: {name}")
+    return value
+
+
+class WitnessTest(unittest.TestCase):
+    def test_requires_an_initialized_counter_at_each_read(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "counter"
+            with self.assertRaisesRegex(AssertionError, "prompt_frames"):
+                count(path, "prompt_frames")
+            path.write_text("0\n", encoding="ascii")
+            self.assertEqual(count(path, "prompt_frames"), 0)
+            path.unlink()
+            with self.assertRaisesRegex(AssertionError, "prompt_frames"):
+                count(path, "prompt_frames")
+
+
 @unittest.skipUnless(MANIFEST, "requires an enrolled app_tools qualification worker")
 class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
     async def test_supervised_haiku_rows(self):
@@ -79,7 +104,7 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(witnesses), set(required))
         self.assertTrue(all(path.is_absolute() for path in witnesses.values()))
         self.assertEqual(len(set(witnesses.values())), len(witnesses))
-        before = {key: self.count(path) for key, path in witnesses.items()}
+        before = {key: count(path, key) for key, path in witnesses.items()}
         cancel_at = witnesses.get("grant_revoked") if name == "cancel_pending" else None
         native = NATIVE.get(name, ())
         inventories = []
@@ -122,7 +147,7 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
                 async with asyncio.TaskGroup() as group:
                     group.create_task(collect())
                     async with asyncio.timeout(request.deadline_seconds):
-                        while self.count(cancel_at) == before["grant_revoked"]:
+                        while count(cancel_at, "grant_revoked") == before["grant_revoked"]:
                             await asyncio.sleep(0.02)
                     # The supervisor publishes this witness after revoking the grant.
                     await run.cancel()
@@ -137,7 +162,7 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
         else:
             self.assertEqual(outcome, (status, code))
         for key, expected in required.items():
-            self.assertEqual(self.count(witnesses[key]) - before[key], expected, key)
+            self.assertEqual(count(witnesses[key], key) - before[key], expected, key)
         for phases in calls.values():
             self.assertEqual(len({event.name for event in phases}), 1)
             self.assertIn([event.phase for event in phases], (
@@ -177,11 +202,3 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(inventory.native_tools, ())
                 self.assertEqual(inventory.mcp_servers, ())
             self.assertFalse(calls)
-
-    @staticmethod
-    def count(path):
-        """Read a supervisor-owned numeric witness without logging its contents."""
-        try:
-            return int(path.read_text(encoding="ascii"))
-        except FileNotFoundError:
-            return 0

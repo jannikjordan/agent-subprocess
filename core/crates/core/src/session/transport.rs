@@ -287,13 +287,16 @@ impl Writer {
         events: Arc<ProviderEvents>,
         turn: Option<u64>,
     ) -> io::Result<PromptReceipt> {
-        self.guarded_prompt_with(frame, gate, move |write| events.while_active(turn, write))
+        self.guarded_prompt_with(frame, gate, None, move |write| {
+            events.while_active(turn, write)
+        })
     }
 
     pub(crate) fn guarded_prompt_with(
         &self,
         frame: Value,
         gate: Arc<PromptGate>,
+        check: Option<Box<CheckPrompt>>,
         authorize: impl Fn(&mut PromptWrite) -> Option<WritePoll> + Send + Sync + 'static,
     ) -> io::Result<PromptReceipt> {
         let line = encode(frame.clone())?;
@@ -303,6 +306,8 @@ impl Writer {
             line,
             gate: Arc::clone(&gate),
             authorize: Box::new(authorize),
+            check,
+            checking: None,
             started: Some(started),
             #[cfg(test)]
             bytes: TEST_PROMPT_BYTES.try_with(Arc::clone).ok(),
@@ -367,7 +372,7 @@ enum StdoutState {
 struct PromptGateState {
     attestation: Attestation,
     stdout: StdoutState,
-    checked_until: Option<Instant>,
+    deadline: Option<Instant>,
     session_id: String,
 }
 
@@ -384,7 +389,7 @@ impl PromptGate {
             state: Mutex::new(PromptGateState {
                 attestation: Attestation::AwaitingInit,
                 stdout: StdoutState::Reading,
-                checked_until: None,
+                deadline: None,
                 session_id: session_id.unwrap_or("default").to_owned(),
             }),
             changed: Notify::new(),
@@ -395,7 +400,7 @@ impl PromptGate {
         let mut state = self.state.lock().unwrap();
         state.attestation = attestation;
         if attestation == Attestation::Pending {
-            state.checked_until = None;
+            state.deadline = None;
         }
         if let Some(id) = session_id {
             state.session_id = id.to_owned();
@@ -403,10 +408,10 @@ impl PromptGate {
         self.changed.notify_one();
     }
 
-    pub(crate) fn checked_until(&self, deadline: Instant) {
+    pub(crate) fn set_deadline(&self, deadline: Instant) {
         let mut state = self.state.lock().unwrap();
-        if state.checked_until != Some(deadline) {
-            state.checked_until = Some(deadline);
+        if state.deadline != Some(deadline) {
+            state.deadline = Some(deadline);
             self.changed.notify_one();
         }
     }
@@ -436,22 +441,34 @@ impl PromptGate {
     }
 }
 
+type PromptStart = std::result::Result<(), Failure>;
+
 pub(crate) struct PromptReceipt {
-    receipt: Option<oneshot::Receiver<()>>,
+    receipt: Option<oneshot::Receiver<PromptStart>>,
     gate: Arc<PromptGate>,
 }
 
 impl PromptReceipt {
     pub(crate) fn started(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        self.admitted(cx).map(|result| matches!(result, Ok(true)))
+    }
+
+    pub(crate) fn admitted(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::result::Result<bool, Failure>> {
         match &mut self.receipt {
-            Some(receipt) => Pin::new(receipt).poll(cx).map(|result| result.is_ok()),
+            Some(receipt) => Pin::new(receipt).poll(cx).map(|result| match result {
+                Ok(started) => started.map(|()| true),
+                Err(_) => Ok(false),
+            }),
             None => Poll::Pending,
         }
     }
 
     pub(crate) fn try_started(&mut self) -> Option<bool> {
         match self.receipt.as_mut()?.try_recv() {
-            Ok(()) => Some(true),
+            Ok(started) => Some(started.is_ok()),
             Err(oneshot::error::TryRecvError::Closed) => Some(false),
             Err(oneshot::error::TryRecvError::Empty) => None,
         }
@@ -463,7 +480,7 @@ impl PromptReceipt {
         let started = self
             .receipt
             .take()
-            .is_some_and(|mut receipt| receipt.try_recv().is_ok());
+            .is_some_and(|mut receipt| matches!(receipt.try_recv(), Ok(Ok(()))));
         self.gate.changed.notify_one();
         started
     }
@@ -480,13 +497,18 @@ impl Drop for PromptReceipt {
 type WritePoll = Poll<io::Result<Option<usize>>>;
 type PromptWrite<'a> = dyn FnMut() -> WritePoll + 'a;
 type AuthorizePrompt = dyn Fn(&mut PromptWrite) -> Option<WritePoll> + Send + Sync;
+type PromptPermit = Box<dyn Send>;
+type PromptCheck = Pin<Box<dyn Future<Output = std::result::Result<PromptPermit, Failure>> + Send>>;
+pub(crate) type CheckPrompt = dyn Fn() -> PromptCheck + Send + Sync;
 
 struct GuardedPrompt {
     frame: Value,
     line: Vec<u8>,
     gate: Arc<PromptGate>,
     authorize: Box<AuthorizePrompt>,
-    started: Option<oneshot::Sender<()>>,
+    check: Option<Box<CheckPrompt>>,
+    checking: Option<PromptCheck>,
+    started: Option<oneshot::Sender<PromptStart>>,
     #[cfg(test)]
     bytes: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
@@ -512,15 +534,34 @@ impl GuardedPrompt {
         if state.stdout != StdoutState::Drained
             || state.attestation == Attestation::Pending
             || state
-                .checked_until
+                .deadline
                 .is_none_or(|deadline| Instant::now() >= deadline)
         {
+            self.checking = None;
             return Poll::Pending;
         }
         if self.frame["session_id"] != state.session_id {
             self.frame["session_id"] = Value::String(state.session_id.clone());
             self.line = encode(self.frame.clone())?;
         }
+        let _permit = if let Some(check) = &self.check {
+            let result = ready!(self.checking.get_or_insert_with(check).as_mut().poll(cx));
+            self.checking = None;
+            match result {
+                Ok(permit) => Some(permit),
+                Err(failure) => {
+                    let _ = self
+                        .started
+                        .take()
+                        .expect("prompt is queued")
+                        .send(Err(failure));
+                    return Poll::Ready(Ok(None));
+                }
+            }
+        } else {
+            None
+        };
+        // A pipe that cannot accept the first byte must get a new permit on retry.
         (self.authorize)(&mut || {
             let count = ready!(Pin::new(&mut *output).poll_write(cx, &self.line))?;
             #[cfg(test)]
@@ -536,7 +577,7 @@ impl GuardedPrompt {
         .map(|result| {
             if matches!(result, Ok(Some(_))) {
                 // Publication must precede reader handling of any native reply.
-                let _ = self.started.take().expect("prompt is starting").send(());
+                let _ = self.started.take().expect("prompt is starting").send(Ok(()));
             }
             result
         })

@@ -1065,7 +1065,7 @@ afterward. The spike did not qualify the route.
 | App denial and server loss | Exercise startup crash, policy denial and mid-call crash with same-inventory replacement. Check outcomes and effect markers. | Not run |
 | Late and transient inventory change | An observed late tool stops the run. Mutation and reversal between polls cannot restore grant authority. | Not run |
 | Pending cancellation and timeout | Pause an action before commit on both routes. Confirm revocation or expiry prevents its commit. | Not run |
-| Inventory on existing Claude routes | Check init inventory on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Not run |
+| Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Not run |
 
 The opt-in SDK checks in `tests/test_live_app_tools.py` take a
 supervisor-prepared manifest from `AGENT_SUBPROCESS_LIVE_APP_TOOLS`.
@@ -1073,7 +1073,9 @@ Use a qualification build on an enrolled worker. The manifest supplies
 the `claude` executable and prefix and the exact `rows` set named in the
 test. Each row supplies a scratch `cwd`, fixture `prompt`,
 `deadline_seconds` and a `witnesses` object mapping the required witness
-names to independent absolute counter paths. The test owns expected
+names to independent absolute counter paths. Initialize each counter
+before the run, including those expected to stay at zero. Each witness
+must remain readable when the harness checks it. The test owns expected
 outcomes and counter deltas. App rows also supply the `server` executable
 and optional literal `args`. The app-only and native rows require two
 successful calls to `ping` and `lookup`, each with one correlated call ID

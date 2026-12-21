@@ -616,9 +616,11 @@ core handshake is independent of route availability.
 After qualification, enroll a dedicated Linux worker with a supervisor that
 controls the executable, launcher prefix, credential store and Claude login
 under an unprivileged worker UID. The root-owned enrollment lives under
-`/etc/agent-subprocess/app-tools/<effective-uid>.json`. Its parent directories
-and record must be root-owned and unwritable by group and others. Keep the
-store and record outside the run workspace.
+`/etc/agent-subprocess/app-tools/<effective-uid>.json`. Provision a sibling
+`<effective-uid>.lock` file on a local filesystem. The parent directories
+and both files must be root-owned and unwritable by group and others.
+The lock file must be a regular file readable by the worker, with one
+link. Keep the store, lock and record outside the run workspace.
 
 The record carries the effective UID as a string in `worker`, absolute
 resolved `executable`, literal `prefix`, absolute `credential_store`,
@@ -631,12 +633,18 @@ credential contents. Refresh or replacement of that file invalidates the
 run until the supervisor enrolls the new revision. The directory
 `credential_store_identity` lists device and inode.
 
-The supervisor verifies the launcher prefix and keeps its executable
-operands stable through settlement. It attests that no local,
-server-managed, MDM or organization policy applies and revokes enrollment
-and app grants before changing the bound login or executable. macOS
-requires independent Keychain login attestation before enrollment can
-be enabled. Windows enrollment is unavailable.
+The supervisor verifies the launcher prefix, keeps its executable operands
+stable through settlement, and attests the absence of local, server-managed,
+MDM and organization policy. Use an exclusive `flock(2)` on the lock file
+to publish or revoke an enrollment. Keep the same lock inode while the
+worker can run and assign a new generation for each login or policy revision.
+When invalidating enrollment, revoke app grants before waiting for the
+exclusive lock. Invalidate enrollment before changing the bound login,
+policy or executable. The core takes a nonblocking shared lock to check
+the generation through the first prompt write and when publishing
+success. A missing or busy lock prevents either publication.
+macOS requires independent Keychain login attestation before
+enrollment can be enabled. Windows enrollment is unavailable.
 
 This example assumes the application has a broker and an enrolled worker.
 The reference passed in argv identifies a run. The server authenticates
@@ -686,3 +694,6 @@ window, filesystem reach and commit fencing.
 For any run, check `result.tool_inventory` before displaying the loaded
 tools. A value of `None` means the provider did not supply a usable
 inventory. If streaming, update the display on each `tool_inventory` event.
+Claude `app_tools` runs report MCP inventory before the prompt. Other
+Claude runs use the inventory in `system/init` for reporting only, just
+after the prompt.

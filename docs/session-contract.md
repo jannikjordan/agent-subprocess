@@ -953,7 +953,10 @@ credential store. Enrollment is required through the run deadline. The
 supervisor owns the login and policy generations and invalidates the
 record before changes. The spawner checks enrollment before creating
 the process, and the core checks it again before the native exec gate
-opens and after subprocess settlement before publishing success.
+opens. The writer reads the current generation under the supervisor's
+shared lock and holds it through the first user-frame write. After
+subprocess settlement the core uses the same lock to check the current
+generation and publish success. See the [supervisor setup](integration.md#run-with-app-owned-tools).
 A managed local policy file, an unresolved policy source or missing
 enrollment causes refusal. Server-managed policy, MDM
 and registry exclusion are also part of supervisor enrollment.
@@ -961,12 +964,11 @@ and registry exclusion are also part of supervisor enrollment.
 The core sends control frames first. A successful `initialize` and a
 correlated `mcp_status` reply must attest exactly the connected dynamic
 `app` server and exactly the requested app tools before the writer starts
-the user frame. The writer also checks cancellation and requires a policy
-observation from the preceding 50 ms. The broker still fences any change
-between that observation and release. On `system/init`, the core checks
-the complete tool inventory, server, `dontAsk` mode, workspace, subscription authentication,
-model, session ID and any reported explicit effort. Assistant output and
-tool events require a valid init. The spike observed an interval of
+the user frame. The writer also checks cancellation. On `system/init`,
+the core checks the complete tool inventory, server, `dontAsk` mode,
+workspace, subscription authentication, model, session ID and any reported
+explicit effort. Assistant output and tool events require a valid init.
+The spike observed an interval of
 roughly 30 ms between prompt submission and init. This is an observation,
 and timing can vary. During that interval the CLI has the prompt and
 native tool exposure depends on its handling of `--tools`. A CLI that
@@ -995,7 +997,8 @@ Read `RunEvent.tool_inventory` on a `tool_inventory` event and
 `RunResult.tool_inventory` for the latest usable observation. The
 `ToolInventory` contains native tool names and typed `McpServer` entries
 with name, status, source and tool names. `None` means unavailable. An
-empty tuple means the provider reported an empty list. A pre-prompt app
-MCP observation has `native_tools=None` until the full Claude init arrives.
-Configured and restricted Claude runs publish their inventory at
-`system/init`. An MCP server can also have unknown provenance or tool names.
+empty tuple means the provider reported an empty list. Claude `app_tools`
+runs report MCP inventory from `mcp_status` before the prompt, with
+`native_tools=None` until init. Other Claude runs use the inventory in
+`system/init` for reporting only, just after the prompt. An MCP server can
+also have unknown provenance or tool names.
