@@ -472,8 +472,8 @@ mod tests {
     #[test]
     fn verified_routes_and_plain_runs_pass() {
         for &(feature, provider, os, permissions, retention) in EVIDENCE {
-            if feature == "run_user_cli" {
-                continue; // Manual route gating has its own configured evidence tests.
+            if matches!(feature, "run_user_cli" | "max_turns") {
+                continue; // Gated by configured evidence and by turn_limit::check, not this evaluator.
             }
             let features = [feature];
             let selection = mode(provider, os, permissions, retention, &features);

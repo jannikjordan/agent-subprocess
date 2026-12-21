@@ -2240,17 +2240,25 @@ mod tests {
         let platform = platform::current().unwrap();
         let binary = inventory_candidate(root.path(), "inventory", "2.1.351 (Claude Code)", &[]);
         let argv = [binary.to_str().unwrap().to_owned()];
+        // Inject the turn-limit route so every OS runs its version-gated check.
+        let route = RunRoute::new(Provider::Claude, platform, Permission::WorkspaceRead, Session::Ephemeral);
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let seen = calls.clone();
+        let inventory = async {
+            let info = provider_info_for(Provider::Claude, Some(&argv), false, Some("run"), &stop, Instant::now() + Duration::from_secs(15)).await;
+            assert!(info.version.is_none());
+            let json = info.to_json();
+            let checks = &json["feature_checks"]["run"]["route_checks"];
+            assert!(checks["user_cli/ephemeral"].is_string(), "{json}");
+            assert!(checks["workspace_read/ephemeral/max_turns"].is_string(), "{json}");
+            assert_eq!(calls.get(), 1, "inventory must not retry optional metadata as required qualification");
+        };
         crate::compat::VERSION_CAPTURE.scope(Box::new(move |_| {
             seen.set(seen.get() + 1);
             Err(Failure::timeout().into())
-        }), evidence::TEST_CONFIGURED_ROUTES.scope(vec![(Provider::Claude, platform)], async {
-            let info = provider_info_for(Provider::Claude, Some(&argv), false, Some("run"), &stop, Instant::now() + Duration::from_secs(15)).await;
-            assert!(info.version.is_none());
-            assert!(info.to_json()["feature_checks"]["run"]["route_checks"]["user_cli/ephemeral"].is_string());
-            assert_eq!(calls.get(), 1, "inventory must not retry optional metadata as required qualification");
-        })).await;
+        }), evidence::TEST_CONFIGURED_ROUTES.scope(vec![(Provider::Claude, platform)],
+            TEST_DISCOVERY_CANDIDATES.scope(vec![binary.clone()],
+                evidence::TEST_RUN_ROUTES.scope(vec![route], inventory)))).await;
     }
 
     struct PrivateSelector<'a> {

@@ -1,12 +1,11 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "An excluded schema route is refused before persistent-session evidence, schema validation or workspace policy.",
+  "description": "Schema evidence switched off refuses before persistent-session evidence, schema validation and any CLI launch.",
   "operation": "run",
-  "run_evidence": [{"feature": "output_schema", "provider": "codex", "permissions": "prompt_only", "retention": "persistent", "present": false}],
   "requires": ["output_schema", "session"],
   "setup": {
     "codex_config_in_parent": true,
-    "host_env": {"AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "codex:session"}
+    "host_env": {"AGENT_SUBPROCESS_CORE_TEST_EVIDENCE_OFF": "codex:output_schema,codex:session"}
   },
   "request": {
     "provider": "codex",
