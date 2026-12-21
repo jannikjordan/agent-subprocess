@@ -166,6 +166,11 @@ pub(crate) fn account_name() -> Option<OsString> {
     account_field(|account| account.pw_name)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn account_shell() -> Option<OsString> {
+    account_field(|account| account.pw_shell)
+}
+
 #[cfg(unix)]
 fn account_field(field: impl Fn(&libc::passwd) -> *const libc::c_char) -> Option<OsString> {
     use std::os::unix::ffi::OsStrExt;

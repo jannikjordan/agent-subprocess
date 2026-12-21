@@ -280,6 +280,8 @@ pub(super) enum StdioMode {
     Pipes,
     #[cfg(target_os = "macos")]
     ObservedPipes,
+    #[cfg(target_os = "macos")]
+    ObservedNull,
     Null,
     GuiAuth,
     Terminal,
@@ -1185,6 +1187,8 @@ pub(crate) const AUTH_VERIFICATION_UNSAFE: &str = "A Claude Code descendant may 
 
 pub(crate) enum AuthProgress<'a> {
     Quiet,
+    #[cfg(target_os = "macos")]
+    QuietObserved,
     Terminal(&'a dyn Fn() -> Result<()>),
     Gui {
         confirmed: &'a dyn Fn() -> Result<()>,
@@ -1202,6 +1206,8 @@ pub(crate) async fn run_auth_command(
 ) -> Result<()> {
     let (mode, started, execution_possible, cleanup_unsafe) = match progress {
         AuthProgress::Quiet => (StdioMode::Null, None, None, None),
+        #[cfg(target_os = "macos")]
+        AuthProgress::QuietObserved => (StdioMode::ObservedNull, None, None, None),
         AuthProgress::Terminal(started) => (StdioMode::Terminal, Some(started), None, None),
         AuthProgress::Gui {
             confirmed,
@@ -1229,7 +1235,11 @@ pub(crate) async fn run_auth_command(
         ),
     };
     let unsafe_cleanup = || {
-        let code = if mode == StdioMode::GuiAuth {
+        #[cfg(target_os = "macos")]
+        let observed_installer = mode == StdioMode::ObservedNull;
+        #[cfg(not(target_os = "macos"))]
+        let observed_installer = false;
+        let code = if mode == StdioMode::GuiAuth || observed_installer {
             "auth_cleanup_unsafe"
         } else {
             "auth_flow_failed"

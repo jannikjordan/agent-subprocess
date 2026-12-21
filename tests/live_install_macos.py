@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import pwd
+import subprocess
 import sys
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def snapshot(home, provider):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-async def qualify(args, home):
+async def qualify(args, home, shell):
     """Record the selected CLI, update result and signed-out status."""
     provider = args.provider
     client = Client()
@@ -68,6 +69,13 @@ async def qualify(args, home):
         fail("Auth inventory did not select the installed CLI and attest signed-out status.")
     if outcome.destination and (outcome.destination.executable != binary or outcome.selected != outcome.destination):
         fail("The installer reported a different destination or selected CLI.")
+    if provider == "codex":
+        login = subprocess.run(
+            [shell, "-lc", "command -v codex"], cwd=home, timeout=10, check=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        if login.returncode or Path(login.stdout.strip()).resolve() != binary:
+            fail("A new login shell did not select the installed Codex CLI.")
     if list(home.glob("provider-cli-check-*")):
         fail("A core installer scratch directory remains.")
     print(json.dumps({
@@ -79,6 +87,7 @@ async def qualify(args, home):
         "version_after": selected.version,
         "outcome": outcome.error.code if outcome.error else outcome.outcome,
         "auth_status": selected.auth_status,
+        "login_shell_selection": "codex" if provider == "codex" else None,
     }))
 
 
@@ -97,7 +106,8 @@ def main():
         fail("This row requires macOS arm64.")
     account = pwd.getpwuid(os.getuid())
     admin = grp.getgrnam("admin").gr_gid
-    if account.pw_name != args.disposable_account or not account.pw_uid or admin in os.getgroups():
+    if (account.pw_name != args.disposable_account or not account.pw_uid
+            or admin in os.getgrouplist(account.pw_name, account.pw_gid)):
         fail("Run as the named disposable non-admin account.")
     home = Path(account.pw_dir).resolve(strict=True)
     core = args.core.resolve(strict=True)
@@ -109,7 +119,7 @@ def main():
         HOME=str(home), PATH="/usr/bin:/bin", DO_NOT_TRACK="1",
         AGENT_SUBPROCESS_CORE_PATH=str(core), AGENT_SUBPROCESS_CORE_TEST_INSTALL_MACOS_LIVE="1",
     )
-    asyncio.run(qualify(args, home))
+    asyncio.run(qualify(args, home, account.pw_shell))
 
 
 if __name__ == "__main__":

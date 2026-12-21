@@ -1003,7 +1003,10 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
     } else {
         None
     };
-    let null = if matches!(mode, StdioMode::Null | StdioMode::GuiAuth) {
+    let quiet = matches!(mode, StdioMode::Null | StdioMode::GuiAuth);
+    #[cfg(target_os = "macos")]
+    let quiet = quiet || mode == StdioMode::ObservedNull;
+    let null = if quiet {
         Some(
             std::fs::OpenOptions::new()
                 .read(true)
@@ -1123,7 +1126,10 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
             #[cfg(target_os = "macos")]
             descendants: matches!(
                 mode,
-                StdioMode::Terminal | StdioMode::GuiAuth | StdioMode::ObservedPipes
+                StdioMode::Terminal
+                    | StdioMode::GuiAuth
+                    | StdioMode::ObservedPipes
+                    | StdioMode::ObservedNull
             )
             .then(darwin_descendants::Descendants::default),
             #[cfg(target_os = "macos")]

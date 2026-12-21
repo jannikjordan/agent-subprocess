@@ -78,10 +78,13 @@ fn remedy(reason: &str) -> &'static str {
 
 pub(crate) async fn inventory(
     overrides: [bool; 2],
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    entries: &[operation::ProviderInfo],
     stop: &process::Stop,
     deadline: Instant,
 ) -> [Value; 2] {
-    let reasons = [
+    #[allow(unused_mut)]
+    let mut reasons = [
         unavailable(Provider::Codex, overrides[0]),
         unavailable(Provider::Claude, overrides[1]),
     ];
@@ -91,10 +94,29 @@ pub(crate) async fn inventory(
     } else if stop.is_set() || Instant::now() >= deadline {
         Some("prerequisite_check_failed")
     } else {
-        unix::prerequisites(stop, deadline)
-            .await
-            .err()
-            .map(|error| prerequisite_reason(&error))
+        match unix::prerequisites(stop, deadline).await {
+            Ok(_account) => {
+                #[cfg(target_os = "macos")]
+                for (reason, info) in reasons.iter_mut().zip(entries) {
+                    if reason.is_none()
+                        && let Some(selected) = &info.executable
+                    {
+                        *reason = unix::check_selected_package(
+                            info.provider,
+                            &_account.home,
+                            selected,
+                            stop,
+                            deadline,
+                        )
+                        .await
+                        .err()
+                        .map(|error| prerequisite_reason(&error));
+                    }
+                }
+                None
+            }
+            Err(error) => Some(prerequisite_reason(&error)),
+        }
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let common = {
@@ -138,8 +160,6 @@ pub(crate) async fn run(
         let deadline = operation::deadline_after(request.deadline_seconds, start);
         process::check_deadline(deadline)?;
         if let Some(reason) = unavailable(id.provider, request.custom_executable) {
-            result["setup_url"] = json!(recipe(id.provider).setup);
-            result["remedy"] = json!(remedy(reason));
             return Err(Failure::new(
                 "installer_unavailable",
                 "Use the official setup instructions.",
@@ -148,17 +168,8 @@ pub(crate) async fn run(
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let home = match unix::prerequisites(stop, deadline).await {
-                Ok(home) => home,
-                Err(error) if matches!(error.code, "cancelled" | "timeout") => return Err(error),
-                Err(error) => {
-                    let reason = prerequisite_reason(&error);
-                    result["setup_url"] = json!(recipe(id.provider).setup);
-                    result["remedy"] = json!(remedy(reason));
-                    return Err(error);
-                }
-            };
-            unix::install(id.provider, &home, &mut result, stop, deadline).await
+            let account = unix::prerequisites(stop, deadline).await?;
+            unix::install(id.provider, &account, &mut result, stop, deadline).await
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Err(Failure::new(
@@ -167,23 +178,26 @@ pub(crate) async fn run(
         ))
     }
     .await;
-    let outcome = if stop.is_set() {
-        Err(crate::host_auth::interruption(stop))
-    } else {
-        outcome
+    let outcome = match outcome {
+        Err(error) if error.code == "auth_cleanup_unsafe" => Err(Failure::new(
+            "installer_execution_failed",
+            "An installer descendant may still be running. The install destination could not be verified.",
+        )),
+        _ if stop.is_set() => Err(crate::host_auth::interruption(stop)),
+        _ => outcome,
     };
     match outcome {
         Ok(()) => result["outcome"] = json!("installed"),
         Err(error) => {
             result["outcome"] = json!("error");
             result["error"] = error.to_json();
-            if !matches!(
-                error.code,
-                "installer_unavailable" | "installer_selection_mismatch"
-            ) {
+            if error.code == "installer_unavailable" {
+                let reason = error.reason().unwrap_or("prerequisite_check_failed");
+                result["setup_url"] = json!(recipe(id.provider).setup);
+                result["remedy"] = json!(remedy(reason));
+            } else if error.code != "installer_selection_mismatch" {
                 result.as_object_mut().unwrap().remove("destination");
                 result.as_object_mut().unwrap().remove("selected");
-                result.as_object_mut().unwrap().remove("setup_url");
                 result.as_object_mut().unwrap().remove("remedy");
             }
         }
