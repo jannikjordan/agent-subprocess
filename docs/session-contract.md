@@ -8,7 +8,7 @@ Import the public types from `agent_subprocess`. See the
 | Field | Meaning |
 | --- | --- |
 | `provider` | `codex` or `claude`; any other value is `unsupported_setting` |
-| `model`, `effort` | Provider-specific values. Omission delegates the choice to that provider. The wrapper forwards explicit values and surfaces provider errors. Compare the reported actual model when the provider resolves an alias. |
+| `model`, `effort` | Provider-specific values. Omission delegates the choice to that provider. The wrapper forwards explicit values and surfaces provider errors, except that a bare lowercase Codex run model selects a [family](integration.md#model-catalog-and-family-selectors) unless `model_literal=True`. Compare the reported actual model when the provider resolves an alias. |
 | `cwd` | An existing host directory selected by the caller, a `str` or `os.PathLike` whose text is valid UTF-8 (otherwise `invalid_request`). It is sent as given: a relative path resolves against the host's working directory, which the core inherits, and an empty path means that directory. Relative paths inside the task resolve from this workspace. |
 | `permissions` | `prompt_only` is the default and disables host tools. On macOS, `workspace_read` permits read-only task access within the approved workspace. Consult the provider guide for runtime filesystem exceptions. Linux and Windows refuse `workspace_read` ("Workspace reads require macOS."). Unsupported profiles and non-text values fail before inference with `unsupported_setting`. |
 | `prompt` | One starting prompt, up to 1 MiB encoded as UTF-8. `Prompt.text(...)` carries text. `Prompt.from_file(...)` loads a regular UTF-8 file using the application's access before starting a provider process. |
@@ -80,8 +80,9 @@ payloads. Each report is a claim by the model, so display it as
 unverified and never act on it without your own check. Reports drop with
 other live events when a queue overflows; the result stays
 authoritative. Excluded selections raise `RunSettingError` at operation
-entry as described above. Only fresh ephemeral `prompt_only` Codex
-runs on macOS, Linux x64 and Windows 11 are verified.
+entry as described above. Codex
+reports are verified only on fresh ephemeral `prompt_only` runs on macOS,
+Linux x64 and Windows 11.
 Claude reports are supported on macOS for fresh ephemeral, fresh persistent
 and resumed `prompt_only` runs. Linux and Windows await live qualification.
 [Provider evidence](providers.md#task-reports) and
