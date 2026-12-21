@@ -613,22 +613,30 @@ entry's `feature_status(operation="run", permissions="app_tools")`. The
 profile is pending live qualification. The transport support in the
 core handshake is independent of route availability.
 
-After qualification, enroll a dedicated worker with a supervisor that
-controls the executable, launcher prefix, credential store and Claude
-login under a dedicated unprivileged worker UID. On Unix workers the root-owned enrollment lives under
-`/etc/agent-subprocess/app-tools/<effective-uid>.json` (the resolved
-`/private/etc` path on macOS). Its parent directories and record must
-be root-owned and unwritable by group and others. Keep the store and
-record outside the run workspace. The record carries the effective UID
-as a string in `worker`, absolute resolved `executable`, literal
-`prefix`, absolute `credential_store`, `login_generation`,
-`policy_generation` and an integer Unix timestamp `expires_at`.
-`executable_identity` lists the device, inode, size, mtime seconds and
-nanoseconds, and ctime seconds and nanoseconds. The directory
-`credential_store_identity` lists device and inode. The supervisor verifies the launcher prefix and keeps its executable
+After qualification, enroll a dedicated Linux worker with a supervisor that
+controls the executable, launcher prefix, credential store and Claude login
+under an unprivileged worker UID. The root-owned enrollment lives under
+`/etc/agent-subprocess/app-tools/<effective-uid>.json`. Its parent directories
+and record must be root-owned and unwritable by group and others. Keep the
+store and record outside the run workspace.
+
+The record carries the effective UID as a string in `worker`, absolute
+resolved `executable`, literal `prefix`, absolute `credential_store`,
+`login_generation`, `policy_generation` and an integer Unix timestamp
+`expires_at`. `executable_identity` and `credential_identity` each list
+the device, inode, size, mtime seconds and nanoseconds, and ctime seconds
+and nanoseconds. The second identity covers the store's
+`.credentials.json` file. The core compares its metadata without reading
+credential contents. Refresh or replacement of that file invalidates the
+run until the supervisor enrolls the new revision. The directory
+`credential_store_identity` lists device and inode.
+
+The supervisor verifies the launcher prefix and keeps its executable
 operands stable through settlement. It attests that no local,
 server-managed, MDM or organization policy applies and revokes enrollment
-and app grants before changing the bound login or executable.
+and app grants before changing the bound login or executable. macOS
+requires independent Keychain login attestation before enrollment can
+be enabled. Windows enrollment is unavailable.
 
 This example assumes the application has a broker and an enrolled worker.
 The reference passed in argv identifies a run. The server authenticates

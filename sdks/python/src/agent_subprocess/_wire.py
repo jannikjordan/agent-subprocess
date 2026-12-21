@@ -122,7 +122,7 @@ _OPT_IN_ERROR_CODES = {
     "session_not_found": "resume_session_id",
     "session_busy": "resume_session_id",
 }
-_OPT_IN_RESULT_FIELDS = {"structured_output": "output_schema", "artifacts": "artifact_dir", "usage_summary": "run_usage"}
+_OPT_IN_RESULT_FIELDS = {"structured_output": "output_schema", "artifacts": "artifact_dir", "usage_summary": "run_usage", "tool_inventory": "tool_inventory"}
 _FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
 # How the core derives a status from the error code (docs/protocol.md).
@@ -1689,12 +1689,11 @@ class InboundFrames:
             self._solicited(_OPT_IN_ERROR_CODES.get(error["code"]))
             details = error.keys() & {"reason", "tool", "remedy"}
             if details == {"reason"}:
-                if "app_tools" in self._opt_ins and error["reason"] in {
-                    "enrollment_unverified", "enrollment_mismatch", "enrollment_expired", "enrollment_changed",
-                    "managed_policy_unresolved", "managed_policy_present", "managed_mcp_conflict",
-                    "mcp_sideload_disabled", "mcp_server_filtered",
-                    "app_server_startup", "app_server_lost", "app_mcp_timeout",
-                }:
+                code = _protocol_tables.APP_TOOLS_ERROR_REASONS.get(error["reason"])
+                if code is not None:
+                    self._solicited("app_tools")
+                    if self._run is None or self._run[1] != "claude" or error["code"] != code:
+                        raise _bad_frame("The core sent an invalid app_tools error reason.")
                     return
                 self._solicited("workspace_trusted")
                 if (self._run is None or self._run[1] != "codex"

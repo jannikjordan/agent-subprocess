@@ -187,6 +187,36 @@ fn protocol_error_reference_lists_session_reasons() {
 }
 
 #[test]
+fn app_tools_rejects_configured_launch_fields_and_wrong_error_pairs() {
+    let registry = registry();
+    let run = validator(&registry, "run.schema.json");
+    let request = json!({
+        "type":"run", "run_id":"synthetic", "provider":"claude", "cwd":"/w", "prompt":"Fixture",
+        "permissions":"app_tools","deadline_seconds": 1, "host_policy_attested":true,
+        "app_tools":{"command":"/synthetic/server", "allowed_tools":["ping"]}
+    });
+    assert!(run.is_valid(&request));
+    for field in ["approval_mode", "acknowledge_unrestricted", "env_passthrough", "trust_workspace"] {
+        let mut frame = request.clone();
+        frame[field] = Value::Null;
+        assert!(!run.is_valid(&frame), "{field}");
+    }
+    let finished = validator(&registry, "finished.schema.json");
+    for (reason, correct, wrong) in [
+        ("enrollment_changed", "unsupported_setting", "provider_error"),
+        ("app_server_lost", "provider_error", "unsupported_setting"),
+    ] {
+        let mut result = json!({"type":"finished","result":{
+            "run_id":"synthetic","provider":"claude","status":"failed","text":null,
+            "error":{"code":correct,"reason":reason,"message":"Fixture"}
+        }});
+        assert!(finished.is_valid(&result));
+        result["result"]["error"]["code"] = json!(wrong);
+        assert!(!finished.is_valid(&result));
+    }
+}
+
+#[test]
 fn invalid_frames_are_rejected() {
     let registry = registry();
     let validator = validator(&registry, "message.schema.json");

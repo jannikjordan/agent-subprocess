@@ -189,7 +189,9 @@
           {"required": ["resume_session_id"]}, {"required": ["artifact_dir"]},
           {"required": ["workspace_trusted"]}, {"required": ["approval_policy"]},
           {"required": ["approval_timeout_seconds"]}, {"required": ["output_schema"]},
-          {"required": ["reports"]}
+          {"required": ["reports"]}, {"required": ["approval_mode"]},
+          {"required": ["acknowledge_unrestricted"]}, {"required": ["env_passthrough"]},
+          {"required": ["trust_workspace"]}
         ]}
       },
       "else": {"not": {"anyOf": [{"required": ["app_tools"]}, {"required": ["host_policy_attested"]}]}}

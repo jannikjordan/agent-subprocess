@@ -951,15 +951,20 @@ Before Claude starts, the core checks the supervisor enrollment against
 the worker, candidate executable and launcher prefix, and its dedicated
 credential store. Enrollment is required through the run deadline. The
 supervisor owns the login and policy generations and invalidates the
-record before changes. A managed local policy file, an unresolved policy
-source or missing enrollment causes refusal. Server-managed policy, MDM
+record before changes. The spawner checks enrollment before creating
+the process, and the core checks it again before the native exec gate
+opens and after subprocess settlement before publishing success.
+A managed local policy file, an unresolved policy source or missing
+enrollment causes refusal. Server-managed policy, MDM
 and registry exclusion are also part of supervisor enrollment.
 
 The core sends control frames first. A successful `initialize` and a
 correlated `mcp_status` reply must attest exactly the connected dynamic
 `app` server and exactly the requested app tools before the writer starts
-the user frame. On `system/init`, the core checks the complete tool
-inventory, server, `dontAsk` mode, workspace, subscription authentication,
+the user frame. The writer also checks cancellation and requires a policy
+observation from the preceding 50 ms. The broker still fences any change
+between that observation and release. On `system/init`, the core checks
+the complete tool inventory, server, `dontAsk` mode, workspace, subscription authentication,
 model, session ID and any reported explicit effort. Assistant output and
 tool events require a valid init. The spike observed an interval of
 roughly 30 ms between prompt submission and init. This is an observation,
@@ -992,4 +997,5 @@ Read `RunEvent.tool_inventory` on a `tool_inventory` event and
 with name, status, source and tool names. `None` means unavailable. An
 empty tuple means the provider reported an empty list. A pre-prompt app
 MCP observation has `native_tools=None` until the full Claude init arrives.
-An MCP server can also have unknown provenance or tool names.
+Configured and restricted Claude runs publish their inventory at
+`system/init`. An MCP server can also have unknown provenance or tool names.
