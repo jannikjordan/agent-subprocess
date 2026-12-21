@@ -211,7 +211,9 @@ GitHub requires approval for matching PR runs created by `GITHUB_TOKEN`
 on opening, synchronizing or reopening a PR. The branch filters apply to
 the base, so the bot opens drafts against `ci/bot-pr-base` and retargets
 them before marking them ready. The bot dispatches checks on the final
-head. A maintainer push to an open release PR triggers normal PR checks.
+head. Marking a PR ready counts too, so the sync PR is marked ready while
+it still targets `ci/bot-pr-base`. A maintainer push to an open release PR
+triggers normal PR checks.
 The release approval workflow ignores legacy PR runs started by
 `github-actions[bot]`.
 [GitHub token rules](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs),
@@ -395,9 +397,15 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   approval workflow lacks write access, the owner merges manually after
   approval and checks pass.
 - **Release** opens or updates the bot's draft sync PR against
-  `ci/bot-pr-base`, sets the base to dev and marks it ready. The PR head
-  is a child of the selected main commit with the same tree. Release
-  dispatches checks at that exact head. The dispatch verifies the full CI
+  `ci/bot-pr-base`, pushes its head, marks it ready and only then sets the
+  base to dev, so that no PR run waits for a maintainer's approval. The PR
+  head is a child of the selected main commit with the same tree.
+- When dev is an ancestor of that main commit, the head's tree equals the
+  tree of the release head merged by it, and that release PR's
+  `ci-ok (main)` verdict verifies as for an approval, the finishing job
+  publishes `ci-ok (dev)` for the sync head and merges without a new suite.
+  It rechecks the live PR right before publishing.
+- In every other case Release dispatches checks at that exact head. The dispatch verifies the full CI
   inventory, including packaging, even if the sampled dev diff would skip
   it. It rechecks the live PR before publishing the `ci-ok (dev)` status
   for that head and destination branch.

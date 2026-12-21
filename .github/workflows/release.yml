@@ -130,7 +130,8 @@ jobs:
           needs.reconcile.outputs.main_sha != '' && needs.reconcile.outputs.head_sha != '' }}
     permissions:
       actions: write
-      statuses: read
+      checks: read
+      statuses: write
       contents: write
       pull-requests: write
     uses: ./.github/workflows/finish-sync.yml

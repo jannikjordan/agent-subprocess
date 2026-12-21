@@ -590,6 +590,96 @@ class PublishStatusTest(unittest.TestCase):
             self.publish(self.live("main"), "main", post_failures=ci.STATUS_ATTEMPTS)
 
 
+class ReuseReleaseVerdictTest(unittest.TestCase):
+    RELEASED = "d" * 40
+
+    def released_pr(self, **updates):
+        return {**release_pr(), "head": {**release_pr()["head"], "sha": self.RELEASED},
+                "merged_at": "2026-12-21T23:18:47Z", "merge_commit_sha": MAIN,
+                "user": {"login": ci.BOT}, **updates}
+
+    def finish(self, *, parents=None, trees=("tree", "tree"), prs=None, verdict="success",
+               dev_is_ancestor=True, live=None, post_error=None):
+        """Run finish-sync up to the merge or the suite and record the steps."""
+        events = []
+
+        def git(*args):
+            if args[0] == "show":
+                return parents if parents is not None else f"{OLDER} {self.RELEASED}"
+            if args[0] == "rev-parse":
+                return trees[0] if args[1] == f"{CHILD}^{{tree}}" else trees[1]
+            events.append("fetch dev")
+            return ""
+
+        def head_verdict(repo, pr, sha):
+            self.assertEqual(sha, self.RELEASED)
+            events.append("verdict")
+            return verdict, dispatched_suite(9, 1) if verdict == "success" else None
+
+        def api(repo, path, *args):
+            events.append("read PR")
+            return live or sync_pr(CHILD)
+
+        def post(*args):
+            events.append(("post", *args[1:]))
+            if post_error:
+                raise post_error
+
+        with (
+            patch.object(ci, "git", side_effect=git),
+            patch.object(ci, "paged", return_value=[self.released_pr()] if prs is None else prs),
+            patch.object(ci, "head_verdict", side_effect=head_verdict),
+            patch.object(ci, "is_ancestor", return_value=dev_is_ancestor),
+            patch.object(ci, "api", side_effect=api),
+            patch.object(ci, "post_status", side_effect=post),
+            patch.object(ci, "merge_sync_pr", return_value="done") as merge,
+            patch.object(ci, "wait_for_sync_status", return_value="suite") as suite_path,
+        ):
+            result = ci.finish_sync(REPO, 7, MAIN, CHILD)
+        self.assertEqual((merge.called, suite_path.called), (result == "done", result == "suite"))
+        return result, events
+
+    def test_equal_tree_with_a_verified_verdict_merges_without_a_suite(self):
+        result, events = self.finish()
+        self.assertEqual(result, "done")
+        # The live PR is read last, right before the status is posted.
+        self.assertEqual(events, ["verdict", "fetch dev", "read PR", (
+            "post", CHILD, "dev", "success", "Sync PR #7",
+            f"https://github.com/{REPO}/actions/runs/9/attempts/1",
+        )])
+
+    def test_any_doubt_falls_back_to_the_suite_without_a_status(self):
+        cases = {
+            "not a merge commit": {"parents": OLDER},
+            "different tree": {"trees": ("sync", "released")},
+            "no release PR": {"prs": []},
+            "another merge commit": {"prs": [self.released_pr(merge_commit_sha=OLDER)]},
+            "unmerged PR": {"prs": [self.released_pr(merged_at=None)]},
+            "not a release branch": {"prs": [self.released_pr(
+                head={"sha": self.RELEASED, "ref": "dependabot/x", "repo": {"full_name": REPO}})]},
+            "fork": {"prs": [self.released_pr(
+                head={"sha": self.RELEASED, "ref": "release/1.2.3", "repo": {"full_name": "other/repo"}})]},
+            "failed verdict": {"verdict": "failure"},
+            "active suite": {"verdict": "pending"},
+            "missing status": {"verdict": ci.MISSING_STATUS},
+            "dev has own commits": {"dev_is_ancestor": False},
+            "head changed": {"live": sync_pr(OLDER)},
+            "base changed": {"live": sync_pr(CHILD, base="main")},
+            "foreign author": {"live": {**sync_pr(CHILD), "user": {"login": "human"}}},
+            "draft": {"live": sync_pr(CHILD, draft=True)},
+            "conflict": {"live": {**sync_pr(CHILD), "mergeable": False}},
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                result, events = self.finish(**case)
+                self.assertEqual(result, "suite")
+                self.assertNotIn("post", [event[0] for event in events])
+
+    def test_a_failed_post_falls_back_to_the_suite(self):
+        result, _ = self.finish(post_error=subprocess.CalledProcessError(1, "gh"))
+        self.assertEqual(result, "suite")
+
+
 @unittest.skipUnless(shutil.which("ruby"), "workflow YAML inspection uses Ruby")
 class StatusWorkflowTest(unittest.TestCase):
     @classmethod
@@ -669,6 +759,12 @@ class ScheduledRecoveryTest(unittest.TestCase):
             self.assertEqual(job["uses"], "./.github/workflows/finish-sync.yml")
         self.assertEqual(set(finish_sync["jobs"]), {"finish"})
         finish = finish_sync["jobs"]["finish"]
+        # The finishing job posts the reused status; its callers must allow that.
+        for job in (finish, jobs["recover-sync"], release["jobs"]["finish-sync"]):
+            self.assertEqual(job["permissions"], {
+                "actions": "write", "checks": "read", "statuses": "write",
+                "contents": "write", "pull-requests": "write",
+            })
         self.assertEqual(finish["steps"][0]["with"]["ref"], "refs/heads/main")
         self.assertEqual(finish["concurrency"], {"group": "release-sync-pr-${{ inputs.pr }}", "cancel-in-progress": False})
         self.assertEqual([step["run"] for step in finish["steps"] if "run" in step], [
@@ -774,8 +870,8 @@ class SyncTest(unittest.TestCase):
             call.github("pr", "merge", "7", "--repo", REPO, "--disable-auto"),
             call.api(REPO, "pulls/7", "--method", "PATCH", "-f", f"base={ci.STAGING_BASE}"),
             call.git("push", f"--force-with-lease={ci.SYNC_REF}:{MAIN}", "origin", f"{CHILD}:{ci.SYNC_REF}"),
-            call.api(REPO, "pulls/7", "--method", "PATCH", "-f", "base=dev"),
             call.github("pr", "ready", "7", "--repo", REPO),
+            call.api(REPO, "pulls/7", "--method", "PATCH", "-f", "base=dev"),
         ])
 
     def test_missing_staging_branch_leaves_existing_sync_pr_untouched(self):
@@ -892,9 +988,12 @@ class SyncTest(unittest.TestCase):
         staged = sync_pr(MAIN, base=ci.STAGING_BASE, draft=True)
         draft = sync_pr(CHILD, draft=True)
         ready = sync_pr(CHILD)
+        parked = sync_pr(CHILD, base=ci.STAGING_BASE)
         for prs, refs, replies, methods in (
-            ([], "", [staged, draft, ready], ["POST", "PATCH", "GET"]),
-            ([staged], f"{MAIN}\t{ci.SYNC_REF}", [draft, ready], ["PATCH", "GET"]),
+            ([], "", [staged, ready, ready], ["POST", "PATCH", "GET"]),
+            ([staged], f"{MAIN}\t{ci.SYNC_REF}", [ready, ready], ["PATCH", "GET"]),
+            # Stopped after marking ready, before the retarget.
+            ([parked], f"{CHILD}\t{ci.SYNC_REF}", [ready, ready], ["PATCH", "GET"]),
             ([draft], f"{CHILD}\t{ci.SYNC_REF}", [ready], ["GET"]),
             ([ready], f"{CHILD}\t{ci.SYNC_REF}", [ready], ["GET"]),
         ):
@@ -919,7 +1018,7 @@ class SyncTest(unittest.TestCase):
                 contains.assert_called_once_with(MAIN)
                 self.assertEqual([request.args[3] if len(request.args) > 2 else "GET"
                                   for request in api.call_args_list], methods)
-                self.assertEqual(gh.call_args_list, [] if prs == [ready] else [
+                self.assertEqual(gh.call_args_list, [] if prs in ([ready], [parked]) else [
                     call("pr", "ready", "7", "--repo", REPO),
                 ])
 
@@ -942,7 +1041,7 @@ class SyncTest(unittest.TestCase):
                 patch.object(sys, "argv", argv),
                 patch.object(ci, "is_ancestor", return_value=in_main) as ancestor,
                 patch.object(ci, "sync_commit", return_value=generated) as commit,
-                patch.object(ci, "wait_for_sync_status", return_value="done") as wait,
+                patch.object(ci, "finish_sync", return_value="done") as wait,
             ):
                 self.assertEqual(ci.main(), exit_code)
                 ancestor.assert_called_once_with(MAIN, "HEAD")
@@ -954,6 +1053,24 @@ class SyncTest(unittest.TestCase):
                     wait.assert_called_once_with(REPO, 7, MAIN, CHILD)
                 else:
                     wait.assert_not_called()
+
+    def test_a_new_sync_pr_is_pushed_and_marked_ready_before_it_targets_dev(self):
+        events = unittest.mock.Mock()
+        events.git.side_effect = ["", f"{OLDER}\trefs/heads/{ci.STAGING_BASE}", "", ""]
+        events.api.side_effect = [sync_pr(base=ci.STAGING_BASE, draft=True), sync_pr(CHILD)]
+        with (
+            patch.object(ci, "git", events.git),
+            patch.object(ci, "api", events.api),
+            patch.object(ci, "github", events.github),
+            patch.object(ci, "paged", return_value=[]),
+            patch.object(ci, "sync_commit", return_value=CHILD),
+        ):
+            ci.update_sync_pr(REPO, MAIN)
+        self.assertEqual(events.mock_calls[-3:], [
+            call.git("push", f"--force-with-lease={ci.SYNC_REF}:{MAIN}", "origin", f"{CHILD}:{ci.SYNC_REF}"),
+            call.github("pr", "ready", "7", "--repo", REPO),
+            call.api(REPO, "pulls/7", "--method", "PATCH", "-f", "base=dev"),
+        ])
 
     def test_green_sync_disarms_existing_auto_merge_and_pins_the_direct_merge(self):
         ready = {**sync_pr(CHILD), "auto_merge": None}

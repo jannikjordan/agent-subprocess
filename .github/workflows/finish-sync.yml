@@ -29,7 +29,8 @@ jobs:
     timeout-minutes: 195
     permissions:
       actions: write
-      statuses: read
+      checks: read
+      statuses: write
       contents: write
       pull-requests: write
     steps:
