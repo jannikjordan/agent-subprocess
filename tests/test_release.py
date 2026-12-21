@@ -826,31 +826,34 @@ class RevisionVersionTest(unittest.TestCase):
                 result = self.changelog_check(main, "HEAD", dev)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_ci_preserves_all_existing_version_sections_byte_for_byte(self):
-        preface = "# Changelog\n\n"
-        legacy = "## Unreleased\n\n- Pending legacy change.\n\n"
-        history = CHANGELOG.removeprefix(preface)
-        self.commit("CHANGELOG.md", preface + legacy + history)
+    def test_version_neutral_ci_requires_byte_identical_changelog_apart_from_crlf(self):
+        self.git("config", "core.autocrlf", "false")
+        self.commit("CHANGELOG.md", CHANGELOG)
         self.commit(NEW_METADATA, '[project]\nversion="0.2.1"\n')
         base = self.git("rev-parse", "HEAD")
-        self.commit("CHANGELOG.md", CHANGELOG)
-        result = self.changelog_check(base, "HEAD", base, target="dev", branch="chore/migrate")
+
+        self.commit("changes/412.fixed.md", "Fix the issue.\n")
+        result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.commit("CHANGELOG.md", CHANGELOG.replace("\n", "\r\n"))
-        result = self.changelog_check(base, "HEAD", base, target="dev", branch="chore/migrate")
+
+        crlf = CHANGELOG.replace("\n", "\r\n")
+        self.commit("CHANGELOG.md", crlf)
+        committed = subprocess.check_output(["git", "show", "HEAD:CHANGELOG.md"], cwd=self.root)
+        self.assertEqual(committed, crlf.encode("utf-8"))
+        result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
         self.assertEqual(result.returncode, 0, result.stderr)
-        current_start = CHANGELOG.index("## 0.2.1\n")
-        older_start = CHANGELOG.index("## 0.2.0\n")
+
         for invalid in (
-            CHANGELOG[:current_start] + CHANGELOG[older_start:],
+            CHANGELOG.replace("# Changelog", "# Project changelog"),
+            CHANGELOG.replace("# Changelog\n", "# Changelog\n\n<!-- Note -->"),
             CHANGELOG.replace("Older notes", "Older notes "),
-            CHANGELOG.replace("Older notes\n", "Older notes"),
+            CHANGELOG.removesuffix("\n"),
         ):
             with self.subTest(invalid=invalid):
                 self.commit("CHANGELOG.md", invalid)
                 result = self.changelog_check(base, "HEAD", base, target="dev", branch="fix/changelog")
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("version sections byte-identical", result.stderr)
+                self.assertIn("Keep CHANGELOG.md byte-identical", result.stderr)
 
     def test_reads_both_layouts_from_a_subdirectory(self):
         self.commit(OLD_METADATA, '[project]\nversion="0.2.0"\n')

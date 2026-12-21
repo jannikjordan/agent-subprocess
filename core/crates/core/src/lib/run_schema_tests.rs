@@ -1459,6 +1459,32 @@ async fn guarded_account_probe_reports_unsettled_before_releasing_ownership() {
 }
 
 #[tokio::test]
+async fn guarded_account_probe_preserves_diagnosis_during_delayed_cleanup() {
+    for (status, expected) in [
+        (
+            json!({"loggedIn": false, "authMethod": "none"}),
+            "auth_required",
+        ),
+        (
+            json!({"loggedIn": true, "authMethod": "api_key"}),
+            "subscription_required",
+        ),
+    ] {
+        let fake = Fake::new(Provider::Claude, true, Vec::new(), Vec::new());
+        let path = fake.root.path().join("scenario.json");
+        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        scenario["account"]["result"] = status;
+        fs::write(path, scenario.to_string()).unwrap();
+        let mut request = fake.request(None, Permission::PromptOnly);
+        request.usage_guard =
+            crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
+        let result = result_during_cleanup(request, "account", false).await;
+        assert_eq!(result["error"]["code"], expected, "{result}");
+        assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
+    }
+}
+
+#[tokio::test]
 async fn image_run_reports_stalled_spawn_before_receiving_the_handle() {
     use crate::image_input::validator::TEST_VALIDATOR_ARGV;
     use crate::operation::TEST_IMAGE_ROUTE;

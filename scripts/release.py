@@ -296,22 +296,10 @@ def committed_fragment_body(blobs: dict[str, str]) -> str:
     return fragment_body({name: git_raw("cat-file", "blob", oid) for name, oid in blobs.items()})
 
 
-def released_sections(changelog: str) -> list[str]:
-    """Return version sections with their original whitespace apart from CRLF."""
-    changelog = changelog_lf(changelog)
-    headings = list(CHANGELOG_SECTION.finditer(markdown_without_fences(changelog)))
-    boundaries = [*(heading.start() for heading in headings), len(changelog)]
-    return [
-        changelog[heading.start():end]
-        for heading, end in zip(headings, boundaries[1:], strict=True)
-        if VERSION.fullmatch(heading[1].strip())
-    ]
-
-
 def check_changelog(
     base: str, head: str, release_source: str, *, base_branch: str, head_branch: str
 ) -> None:
-    """Reject fragment deletions outside releases and verify release collection."""
+    """Protect the changelog and fragments outside releases and verify collection."""
     baseline = git("merge-base", base, head)
     remaining = fragment_blobs(head)
     previous, current = revision_version(baseline), revision_version(head)
@@ -321,8 +309,10 @@ def check_changelog(
             raise ValueError(f"Only a release can remove fragments: {', '.join(sorted(removed))}.")
         previous_log = git_raw("show", f"{baseline}:CHANGELOG.md")
         current_log = git_raw("show", f"{head}:CHANGELOG.md")
-        if released_sections(previous_log) != released_sections(current_log):
-            raise ValueError("Keep existing changelog version sections byte-identical apart from CRLF.")
+        if changelog_lf(previous_log) != changelog_lf(current_log):
+            raise ValueError(
+                "Keep CHANGELOG.md byte-identical apart from CRLF. Add release notes in changes/."
+            )
         committed_fragment_body(remaining)
         return
     if base_branch != "main" or not head_branch.startswith("release/") or head_branch == "release/":

@@ -1149,6 +1149,44 @@ no successful run result.
 Qualification requires a conclusive observation for the route. Raise the
 production budget only for a stage that the timing identifies as slow.
 
+### Lab Linux host x86-64, 2026-12-21
+
+The Python SDK and debug core at `bbe14d9` used synthetic workspaces.
+Claude Code 2.1.353 selected Haiku explicitly and reported
+`claude-haiku-5-5`. Codex CLI 0.179.0 used `gpt-6-luna` with low effort.
+
+Claude counts list regular input, cache reads, cache writes and output.
+Codex counts list input, cached input, cache writes, output and reasoning.
+Each successful SDK run below emitted one usage event matching its terminal
+summary. Claude usage came with the native result. Codex exec usage came
+with `turn.completed`. In both cases the SDK usage event preceded
+`finished`. The SDK received no additional usage events on these routes.
+
+| Route | Result | Witness |
+| --- | --- | --- |
+| Claude restricted ephemeral prompt | Pass | `2 / 649 / 2206 / 4`, one turn, zero tool calls. |
+| Claude restricted persistent prompt | Pass | `2 / 2855 / 0 / 4`, one turn, zero tool calls. |
+| Claude restricted resume | Pass | Same session, `2 / 2854 / 41 / 4`, one turn, zero tool calls. The preceding invocation also reported four output tokens. |
+| Codex restricted ephemeral prompt | Pass | `11202 / 6656 / 0 / 5 / 0`, one turn, zero tool calls. |
+| Codex restricted persistent prompt | Pass | `11202 / 6656 / 0 / 5 / 0`, one turn, zero tool calls. |
+| Codex restricted resume | Fail for usage attribution | Same thread, `22420 / 17855 / 0 / 10 / 0`. The output total included the previous turn's five tokens. Usage discovery stays unavailable for resume. |
+| Claude restricted ephemeral with `web_search` | Usage observed | Init listed only `WebSearch`. The two-turn public-query run succeeded with `4 / 4803 / 3103 / 244`. The response did not match the exact requested text and the tool count stayed unknown. This supplies no native-tool receipt. |
+| Restricted workspace tool turns | Ineligible | The `workspace_read` profile is unavailable on Linux. |
+| Claude configured ephemeral text and tool | Incomplete | The text run reported `2 / 10990 / 14881 / 4` and one turn. Two tool runs reported `4 / 38836 / 16777 / 199` and `4 / 40641 / 16812 / 187`, each with two turns. The project fixture run returned the marker. Tool counts stayed unknown. An attributable native failure result was untested. |
+| Codex configured ephemeral text and tool | Blocked before inference | Both returned `workspace_untrusted`. The lab account reported no trusted workspace entries. There was no usage, completion or turn-close timing to measure. |
+| Codex configured successive late updates | Unqualified | The configured workspace trust gate blocked the turn. |
+| Codex direct App Server fresh and resumed | Pre-completion evidence only | An empty fresh thread reported cumulative input, cached input and output of `14534 / 9856 / 5` before completion. A new process resumed the same thread, reported the prior completed turn in its reply, and replayed those counts before the next turn. The new cumulative sample `29090 / 24387 / 10` preceded completion and its increment matched native last-turn counts `14556 / 14531 / 5`. No post-completion update arrived in either two-second observation window. Both processes exited zero and the thread was archived. |
+
+The tested Codex exec JSON mapper starts its baseline at zero and
+accumulates increases in the native cumulative counters through completion.
+The restricted resume run did not exclude the prior usage.
+[Codex exec usage mapping](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L666-L724)
+
+For Codex App Server, `totalTokens` equaled input plus output with
+nonzero cached input, confirming cached input is included. Reasoning and
+cache writes were zero in both direct turns. Nonzero reasoning inclusion
+remains unverified.
+
 ## Native turn limit qualification
 
 Use the installed Claude Code with Haiku selected explicitly. Use a
@@ -1233,7 +1271,21 @@ afterward. The spike did not qualify the route.
 | App denial and server loss | Exercise startup crash, policy denial and mid-call crash with same-inventory replacement. Check outcomes and effect markers. | Not run |
 | Late and transient inventory change | An observed late tool stops the run. Mutation and reversal between polls cannot restore grant authority. | Not run |
 | Pending cancellation and timeout | Pause an action before commit on both routes. Confirm revocation or expiry prevents its commit. | Not run |
-| Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Not run |
+| Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Incomplete: Linux probes ran; the connected-tool witness is missing |
+
+On a lab Linux host (x86-64, December 21, 2026), a public SDK
+`app_tools` request with explicit Haiku and Claude Code 2.1.353 returned
+`unsupported_setting` at the qualification gate. The host had no supervisor
+enrollment or witness manifest. The app-only, native opt-in, exclusion,
+settings and memory, managed policy, active invalidation, app denial,
+server loss, inventory drift, cancellation and timeout rows remain pending.
+
+The existing-route probes with the same CLI returned one empty inventory
+before the first answer on each restricted ephemeral, persistent and resumed
+run. The configured prompt returned one inventory before the answer. A
+configured test with a project MCP fixture returned the synthetic file
+marker but emitted no inventory event, leaving the required connected
+`fixture` tool witness unverified. The full inventory row remains pending.
 
 The opt-in SDK checks in `tests/test_live_app_tools.py` take a
 supervisor-prepared manifest from `AGENT_SUBPROCESS_LIVE_APP_TOOLS`.

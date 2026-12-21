@@ -31,7 +31,7 @@ coverage and limits.
 | [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
-| [Typed run usage](#run-usage) | S | S | N | N | N | N |
+| [Typed run usage](#run-usage) | S | S | S | S | N | N |
 | [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
 | [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | S | N | N | N | N |
@@ -631,22 +631,24 @@ for Linux x86-64. [Installer verification](verification.md#official-installer-qu
 ## Run usage
 
 `RunResult.usage_summary` and the run `usage` event use the fields in the
-[session contract](session-contract.md#run-usage-and-tags). On macOS, Claude
-terminal usage is qualified for default `prompt_only` options on fresh
-ephemeral, fresh persistent and resumed runs, and for fresh ephemeral
-`workspace_read` runs. Codex terminal usage is qualified for fresh
-ephemeral and fresh persistent `prompt_only` runs. Configured ephemeral Codex runs are qualified for
-pre-terminal usage. Codex restricted resume reported cumulative output,
-and configured runs still need a post-completion update for terminal token
-accounting. Configured Claude and the Linux and Windows usage routes still
-require qualification.
+[session contract](session-contract.md#run-usage-and-tags). Claude terminal
+usage is qualified for default `prompt_only` options on fresh ephemeral,
+fresh persistent and resumed runs on macOS and Linux, and for fresh
+ephemeral `workspace_read` runs on macOS. Codex terminal usage is qualified
+for default `prompt_only` options on fresh ephemeral and fresh persistent
+runs on macOS and Linux. Configured ephemeral Codex runs on macOS are
+qualified for pre-terminal usage. Codex restricted resume reported
+cumulative output on macOS and Linux, so it has no usage receipt, and
+configured runs still need a post-completion update for terminal token
+accounting. Configured Claude and the Windows usage routes still require
+qualification.
 
 | Provider and route | Native counts and scope | Timing |
 | --- | --- | --- |
 | Claude restricted print, fresh ephemeral, fresh persistent and resume | `result.usage` and `result.num_turns` for the invocation. Cache reads and writes are separate from regular input. | At the attributable result. |
 | Claude configured ephemeral | Same counts for an attested, prompt-attributed top-level result, including a reported failure with counts. | At the attributable result. |
 | Codex restricted exec, fresh ephemeral and fresh persistent | `turn.completed.usage`. Cached input is included in input. Nonzero reasoning remains unverified. | At native turn completion. |
-| Codex restricted exec, resume | The macOS run reported cumulative output in `turn.completed.usage`. Turn-local accounting remains unqualified. | At native turn completion. |
+| Codex restricted exec, resume | The macOS and Linux runs reported cumulative output in `turn.completed.usage`. Turn-local accounting remains unqualified. | At native turn completion. |
 | Codex configured ephemeral | `thread/tokenUsage/updated` cumulative totals, less a same-thread pre-turn baseline. | Live readings before completion. Terminal token counts require a distinct correlated update after completion within the close window. |
 | Codex App Server native resume | Requires a same-thread pre-turn baseline with a matching prior completion followed by a distinct cumulative update. | Provider-only qualification. Public configured runs accept fresh ephemeral requests. |
 
