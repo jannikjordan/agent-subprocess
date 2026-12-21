@@ -104,16 +104,25 @@ prompts out of issues. [Open an issue](https://github.com/jannikjordan/agent-sub
 
 ## Release notes
 
-- Add public changes to the [changelog](../CHANGELOG.md) with the change.
-  Use `Unreleased` between release preparations. Write a top-level bullet
-  for each change under Added, Fixed, Changed, or Maintenance. Put the
-  summary in the first sentence and keep the details in the same entry.
-- Choose the next version in `sdks/python/pyproject.toml` and the changelog in the
+- Add one fragment per PR, or use the `no-changelog` label if the PR has no
+  release note. Name the fragment
+  `changes/<issue-or-slug>.<group>.md`, using lowercase letters, digits,
+  and hyphens for the issue or slug. Groups are `added`, `fixed`, `changed`,
+  `security`, and `maintenance`. Write one short line of Markdown without
+  a bullet marker. An issue link is optional. Record verification in the
+  relevant docs or PR checks. Run `python scripts/release.py changelog --dry-run`
+  from the repository root to preview the pending notes.
+- Choose the next version in `sdks/python/pyproject.toml` in the
   release PR. During `0.x`, use a minor version for new API behavior or
   breaking changes and a patch for compatible fixes. Call out changes that
   require a consuming project to adapt.
-- Cut a short-lived release branch from tested `dev`. Before opening the
-  release PR into `main`, check `README.md`, the status sections of
+- Cut a short-lived release branch from tested `dev`. After bumping the
+  version, run `python scripts/release.py changelog` from the repository
+  root. Commit the new [changelog](../CHANGELOG.md) section and the consumed
+  fragment deletions with the version bump. If collection is interrupted,
+  restore the changelog and fragments from the pre-collection revision
+  before retrying. Before opening the release PR into `main`, check
+  `README.md`, the status sections of
   `VISION.md`, the docs in `docs/`, the example READMEs and
   `sdks/python/README.md` against the new version's changelog entry. Update
   anything stale. The release reviewer checks the same files against the
@@ -160,13 +169,10 @@ prompts out of issues. [Open an issue](https://github.com/jannikjordan/agent-sub
 - **Publish release** pins the current first-parent tip of `main` when it
   starts. It skips a version that equals the highest published release and
   fails if the package version is lower. It builds, tags and publishes
-  an unpublished newer version. It takes the first sentence of each change
-  from the pinned changelog, skips empty groups, and links to the full
-  entry. Documentation and Verification entries appear under Maintenance.
-  Ungrouped bullets and legacy headings such as Changes for consumers appear
-  under Changed. A later run can catch up if Actions replaces a pending run
-  or if a version-neutral merge follows a bump. A tag without a completed
-  release still needs publication.
+  an unpublished newer version. It uses the generated lines from the pinned
+  changelog and links to the full version entry. A later run can catch up if
+  Actions replaces a pending run or if a version-neutral merge follows a
+  bump. A tag without a completed release still needs publication.
 - Run **Publish release** manually on any branch to rehearse a release. It
   checks the assets and prints the notes and asset list with a read-only token.
 

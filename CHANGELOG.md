@@ -1,34 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Added
-
-- One-shot runs expose typed `RunUsage` readings and terminal summaries
-  when their core supports the extension. SDK-local request tags follow
-  events, approval receipts and the result. (#250)
-  [Run usage and tags](docs/session-contract.md#run-usage-and-tags)
-- Added the opt-in `max_turns` contract and typed cutoff results. The
-  Claude print route awaits live qualification. (#250)
-  [Native turn limit](docs/session-contract.md#native-turn-limit)
-
-- Claude's `app_tools` profile adds an exact MCP inventory gate and
-  typed app call events. An enrolled worker's supervisor generation
-  gates prompt release and successful results. The profile is disabled
-  pending live qualification.
-  (#253) [App tool runs](docs/providers.md#app-tool-runs)
-- Claude runs expose typed tool and MCP server inventory through run
-  events and the result when provider metadata is available. The app
-  profile reports MCP inventory before the prompt. Other Claude routes
-  report it at init. Codex reports inventory as unavailable. (#268)
-  [Tool inventory](docs/session-contract.md#tool-inventory)
-
-### Fixed
-
-- Late Codex App Server usage updates clear omitted token counts in usage
-  events and terminal summaries. (#265)
-- The core gates Claude prompt writes on attestation when the reader has already observed an early `system/init`. [Session contract](docs/session-contract.md#workspace-and-modes)
-
 ## 0.11.0
 
 Released 2026-12-20.

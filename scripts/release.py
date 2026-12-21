@@ -1,11 +1,13 @@
-"""Prepare and publish a release from the pinned main snapshot."""
+"""Build the changelog and publish a release from the pinned main snapshot."""
 
 import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -19,7 +21,10 @@ VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
 UPSTREAM = "jannikjordan/agent-subprocess"
-NOTE_GROUPS = ("Added", "Fixed", "Changed", "Maintenance")
+NOTE_GROUPS = ("Added", "Fixed", "Changed", "Security", "Maintenance")
+FRAGMENT_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.([a-z]+)\.md")
+FRAGMENT_MARKER = "<!-- Generated from changes/ -->"
+CHANGELOG_SECTION = re.compile(r"^## +([^\n]+)(?:\n|$)", re.MULTILINE)
 NOTE_SECTIONS = re.compile(r"^### +([^\n]+)\n", re.MULTILINE)
 NOTE_BULLETS = re.compile(
     r"^[-*+] (\S[^\n]*(?:\n(?![ \t]+[-*+] ) {2,}\S[^\n]*)*)",
@@ -60,13 +65,14 @@ def package_version(metadata: str) -> str:
     return version
 
 
-def note_summary(bullet: str, tree_url: str) -> str:
-    """Keep the first sentence and resolve any links it uses."""
+def note_summary(bullet: str, tree_url: str, *, shorten: bool) -> str:
+    """Resolve links and shorten entries from older changelogs."""
     summary = " ".join(line.strip() for line in bullet.splitlines())
-    for token in NOTE_TOKENS.finditer(summary):
-        if token.group("end"):
-            summary = summary[:token.end()]
-            break
+    if shorten:
+        for token in NOTE_TOKENS.finditer(summary):
+            if token.group("end"):
+                summary = summary[:token.end()]
+                break
 
     def resolve_link(token: re.Match[str]) -> str:
         target = token.group("target")
@@ -78,9 +84,65 @@ def note_summary(bullet: str, tree_url: str) -> str:
     return NOTE_TOKENS.sub(resolve_link, summary)
 
 
+def grouped_bullets(groups: dict[str, list[str]]) -> str:
+    """Render populated groups in release order."""
+    return "\n\n".join(
+        f"### {group}\n\n" + "\n".join(f"- {summary}" for summary in groups[group])
+        for group in NOTE_GROUPS
+        if groups[group]
+    )
+
+
+def build_changelog(root: Path, *, dry_run: bool) -> str:
+    """Preview pending fragments or consume them into the next version."""
+    directory = root / "changes"
+    if directory.is_symlink():
+        raise ValueError("changes/ must be a regular directory.")
+    paths = sorted(directory.iterdir()) if directory.exists() else []
+    groups: dict[str, list[str]] = {group: [] for group in NOTE_GROUPS}
+    for path in paths:
+        name = FRAGMENT_NAME.fullmatch(path.name)
+        if not name or path.is_symlink() or not path.is_file():
+            raise ValueError(f"Invalid changelog fragment: {path.name}.")
+        group = name[1].capitalize()
+        if group not in groups:
+            raise ValueError(f"Unknown changelog group in {path.name}.")
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if len(lines) != 1 or not lines[0].strip():
+            raise ValueError(f"{path.name} must contain one nonempty line.")
+        groups[group].append(lines[0].strip())
+    if not paths:
+        raise ValueError("No changelog fragments in changes/.")
+
+    body = grouped_bullets(groups)
+    if dry_run:
+        return f"## Unreleased\n\n{body}\n"
+
+    version = package_version((root / "sdks/python/pyproject.toml").read_text(encoding="utf-8"))
+    changelog = root / "CHANGELOG.md"
+    previous = changelog.read_bytes().decode("utf-8")
+    sections = list(CHANGELOG_SECTION.finditer(previous))
+    if any(heading[1].strip() == version for heading in sections):
+        raise ValueError(f"CHANGELOG.md already has a section for {version}.")
+    if any(heading[1].strip() == "Unreleased" for heading in sections):
+        raise ValueError("Move the Unreleased section to fragments before cutting a release.")
+    start = sections[0].start() if sections else len(previous)
+    section = f"## {version}\n\n{FRAGMENT_MARKER}\n\n{body}\n"
+    # Replace the changelog before removing any fragment so every summary survives.
+    with tempfile.TemporaryDirectory(dir=root) as scratch:
+        staged = Path(scratch) / changelog.name
+        updated = f"{previous[:start].rstrip()}\n\n{section}\n{previous[start:]}"
+        staged.write_bytes(updated.encode("utf-8"))
+        staged.chmod(stat.S_IMODE(changelog.stat().st_mode))
+        staged.replace(changelog)
+    for path in paths:
+        path.unlink()
+    return section
+
+
 def release_notes(changelog: str, version: str, repository: str, commit: str) -> str:
     """Generate notes from the matching changelog section at the pinned commit."""
-    sections = re.split(r"^## +([^\n]+)(?:\n|$)", changelog, flags=re.MULTILINE)
+    sections = CHANGELOG_SECTION.split(changelog)
     entries = [
         notes.strip()
         for heading, notes in zip(sections[1::2], sections[2::2], strict=True)
@@ -92,27 +154,26 @@ def release_notes(changelog: str, version: str, repository: str, commit: str) ->
         )
     tree_url = f"https://github.com/{repository}/blob/{commit}"
     groups: dict[str, list[str]] = {group: [] for group in NOTE_GROUPS}
+    shorten = not entries[0].startswith(FRAGMENT_MARKER + "\n")
     preamble, *sections = NOTE_SECTIONS.split(entries[0])
     headings = ["Changed", *sections[::2]]
     bodies = [preamble, *sections[1::2]]
     for heading, body in zip(headings, bodies, strict=True):
         heading = heading.strip()
         group = heading if heading in groups else "Changed"
-        if heading in {"Documentation", "Verification"}:
+        if heading == "Documentation":
             group = "Maintenance"
+        if heading == "Verification":
+            continue
         groups[group].extend(
-            note_summary(bullet, tree_url) for bullet in NOTE_BULLETS.findall(body)
+            note_summary(bullet, tree_url, shorten=shorten)
+            for bullet in NOTE_BULLETS.findall(body)
         )
-    blocks = [
-        f"### {group}\n\n" + "\n".join(f"- {summary}" for summary in summaries)
-        for group, summaries in groups.items()
-        if summaries
-    ]
-    if not blocks:
+    body = grouped_bullets(groups)
+    if not body:
         raise ValueError(f"CHANGELOG.md entry '## {version}' needs a change bullet.")
     anchor = version.lower().replace(".", "")
-    blocks.append(f"[Full changelog]({tree_url}/CHANGELOG.md#{anchor})")
-    return "\n\n".join(blocks) + "\n"
+    return f"{body}\n\n[Full changelog]({tree_url}/CHANGELOG.md#{anchor})\n"
 
 
 def version_key(version: str) -> tuple[int, ...]:
@@ -450,6 +511,8 @@ def main() -> int:
     """Prepare or publish the source release and return a CLI exit code."""
     parser = ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
+    changelog_parser = commands.add_parser("changelog", help="collect changelog fragments")
+    changelog_parser.add_argument("--dry-run", action="store_true")
     prepare_parser = commands.add_parser("prepare", help="select the version and notes")
     prepare_parser.add_argument("--plan", type=Path, required=True)
     prepare_parser.add_argument("--output", type=Path, required=True)
@@ -464,7 +527,9 @@ def main() -> int:
     publish_parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
-        if args.command == "prepare":
+        if args.command == "changelog":
+            print(build_changelog(Path.cwd(), dry_run=args.dry_run), end="")
+        elif args.command == "prepare":
             prepare(args.plan, args.output, main_sha=args.main_sha, dry_run=args.dry_run)
         else:
             publish(args.plan, args.assets, main_sha=args.main_sha, dry_run=args.dry_run)

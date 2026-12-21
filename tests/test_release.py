@@ -87,10 +87,6 @@ Use the upgrade guide.
 - Also changed outside a heading.
 - Rebuild the SDK.
 
-### Maintenance
-
-- Verified on Linux!
-
 [Full changelog]({TREE}/{AFTER}/CHANGELOG.md#021)
 """,
         )
@@ -98,6 +94,85 @@ Use the upgrade guide.
     def test_rejects_a_section_without_change_bullets(self):
         with self.assertRaisesRegex(ValueError, "needs a change bullet"):
             release.release_notes("## 0.2.1\n\nReleased today.", "0.2.1", REPO, AFTER)
+
+
+class ChangelogTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.changelog = self.root / "CHANGELOG.md"
+        self.changelog.write_text(CHANGELOG, encoding="utf-8")
+        self.fragments = self.root / "changes"
+        self.fragments.mkdir()
+        metadata = self.root / NEW_METADATA
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text('[project]\nversion = "0.3.0"\n', encoding="utf-8")
+
+    def run_changelog(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "changelog", *args],
+            cwd=self.root, capture_output=True, encoding="utf-8",
+        )
+
+    def test_preview_and_release_use_the_same_sorted_fragments(self):
+        for name, line in (
+            ("tool.added.md", "Add tools."),
+            ("247.added.md", "Add sign-in. [#247](https://example.com/issues/247)"),
+            ("auth.security.md", "Redact credentials."),
+        ):
+            (self.fragments / name).write_text(line + "\n", encoding="utf-8")
+        added = "Add sign-in. [#247](https://example.com/issues/247)"
+        body = f"### Added\n\n- {added}\n- Add tools.\n\n### Security\n\n- Redact credentials.\n"
+        preview = self.run_changelog("--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(preview.stdout, f"## Unreleased\n\n{body}")
+        self.assertEqual(self.changelog.read_text(encoding="utf-8"), CHANGELOG)
+        self.assertEqual(len(list(self.fragments.iterdir())), 3)
+
+        collected = self.run_changelog()
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        self.assertEqual(list(self.fragments.iterdir()), [])
+        updated = self.changelog.read_text(encoding="utf-8")
+        self.assertEqual(
+            updated,
+            CHANGELOG.replace("## 0.2.10", collected.stdout + "\n## 0.2.10", 1),
+        )
+        self.assertEqual(
+            release.release_notes(updated, "0.3.0", REPO, AFTER),
+            f"{body}\n[Full changelog]({TREE}/{AFTER}/CHANGELOG.md#030)\n",
+        )
+
+    def test_invalid_fragments_leave_changelog_and_other_fragments_in_place(self):
+        good = self.fragments / "247.fixed.md"
+        good.write_text("Fix sign-in.\n", encoding="utf-8")
+        for name, text, error in (
+            ("unknown.other.md", "Unexpected.", "Unknown changelog group"),
+            ("empty.added.md", " \n", "one nonempty line"),
+            ("multiline.added.md", "First.\nSecond.\n", "one nonempty line"),
+            ("blank-line.added.md", "First.\n\n", "one nonempty line"),
+            ("missing-group.md", "Missing group.", "Invalid changelog fragment"),
+        ):
+            with self.subTest(name=name):
+                invalid = self.fragments / name
+                invalid.write_text(text, encoding="utf-8")
+                collected = self.run_changelog()
+                self.assertEqual(collected.returncode, 1)
+                self.assertIn(error, collected.stderr)
+                self.assertEqual(self.changelog.read_text(encoding="utf-8"), CHANGELOG)
+                self.assertTrue(good.is_file())
+                self.assertTrue(invalid.is_file())
+                invalid.unlink()
+
+    def test_refuses_to_overwrite_a_version_or_cut_an_empty_release(self):
+        self.assertIn("No changelog fragments", self.run_changelog().stderr)
+        previous = CHANGELOG.replace("## 0.2.10", "## 0.3.0")
+        self.changelog.write_text(previous, encoding="utf-8")
+        fragment = self.fragments / "auth.fixed.md"
+        fragment.write_text("Fix sign-in.", encoding="utf-8")
+        self.assertIn("already has a section", self.run_changelog().stderr)
+        self.assertEqual(self.changelog.read_text(encoding="utf-8"), previous)
+        self.assertTrue(fragment.is_file())
 
 
 class ReleaseTest(unittest.TestCase):
