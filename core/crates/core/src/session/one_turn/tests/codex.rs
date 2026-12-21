@@ -477,7 +477,10 @@ async fn configured_codex_usage_survives_failure_cancel_and_deadline() {
             traffic.push(completed("failed"));
         } else {
             traffic.extend([
-                json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}}}),
+                json!({
+                    "expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},
+                    "timeout_ms":FIXTURE_BUDGET.as_millis(),
+                }),
                 json!({"send":{"id":9,"result":{}}}),
                 completed("interrupted"),
             ]);
@@ -488,24 +491,31 @@ async fn configured_codex_usage_survives_failure_cancel_and_deadline() {
         codex.script(steps);
         let mut request = codex.request();
         request.run_usage = true;
-        if expected == "timed_out" {
-            request.deadline_seconds = if cfg!(windows) { 20.0 } else { 6.0 };
-        }
         let (result, _) = codex.case.run_controlled(request, codex.case.fixture(), vec![],
             |writer, stop, _| async move {
-                if expected == "cancelled" {
-                    loop {
-                        if writer.take_event_for_one_turn_test().is_some_and(|frame| frame["kind"] == "usage") {
-                            stop.request(StopReason::Cancel);
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
+                if expected == "failed" {
+                    return;
+                }
+                poll_fixture(|| {
+                    writer.take_event_for_one_turn_test()
+                        .filter(|frame| frame["kind"] == "usage")
+                })
+                .await
+                .expect("usage recorded before stopping the run");
+                if expected == "timed_out" {
+                    // Expire the run only after accounting, without racing the
+                    // fake's wall-clock timeout while it awaits the interrupt.
+                    tokio::time::pause();
+                    tokio::time::advance(FIXTURE_BUDGET).await;
+                    tokio::time::resume();
+                } else {
+                    stop.request(StopReason::Cancel);
                 }
             }).await;
         assert_eq!(result["result"]["status"], expected, "{result}");
         assert_eq!(result["result"]["usage_summary"]["input_tokens"], 8);
         assert!(result["result"]["usage_summary"]["turns"].is_null());
+        codex.assert_no_failed_assertions();
     }
 }
 
