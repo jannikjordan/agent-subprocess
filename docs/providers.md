@@ -20,8 +20,8 @@ coverage and limits.
 | Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
 | --- | --- | --- | --- | --- | --- | --- |
 | [Discovery, compatibility and sign-in checks](#compatibility-checks) [1] | S | S | N | N | N | N |
-| [Model catalog inventory](#model-catalog) | N | N | N | N | N | N |
-| [Codex family selectors in configured runs](#model-catalog) | R | N | R | N | R | N |
+| [Model catalog inventory](#model-catalog) | N | N | N | N | S | S |
+| [Codex family selectors in configured runs](#model-catalog) | R | N | R | N | R | S |
 | [Codex family selectors in restricted runs](#model-catalog) | R | R | R | R | R | R |
 | [One-shot runs with live events](#provider-compatibility) [2] | S | S | S | S | S | S |
 | [Restricted `workspace_read` runs](#compatibility-checks) [2] | S | S | R | R | R | R |
@@ -109,7 +109,12 @@ Observed on macOS, Codex CLI `0.179.0` returned nine visible entries through
 App Server's stdio `model/list`. Claude Code `2.1.353` returned five entries
 from the `initialize` response of a restricted ephemeral stream-JSON process
 started with Haiku and no prompt. These are catalog observations. Live SDK
-qualification on macOS, Linux and Windows remains pending.
+qualification passed on Windows (below) and remains pending on macOS and Linux.
+
+On the lab Windows host, Codex CLI `0.178.0` returned nine entries and Claude
+Code `2.1.353` returned five, each with picker `id` and launch `model`. A
+configured Codex run with `model="luna"` and low effort resolved to the
+newest `luna` ID of that catalog and attested it.
 
 Configured Codex runs can select a family with a bare lowercase word such as
 `luna`. The core reads the same App Server connection's catalog before opening

@@ -35,12 +35,23 @@ smoke tests. The checks below describe the evidence a release needs.
 ## Model catalog qualification
 
 Fake CLIs cover catalog parsing and configured Codex selection, including
-refusal before a turn for a missing family. Live qualification remains
-pending on macOS, Linux and Windows. The configured Codex row requires
+refusal before a turn for a missing family. Live qualification passed on
+Windows and remains pending on macOS and Linux. The configured Codex row requires
 `resolved_model` and `actual_model` to match the newest visible `luna` ID
 returned by the catalog under the run's configuration. Use Haiku for Claude
 inventory and run checks. Restricted Codex rows also require equivalent
 catalog isolation and effective model attestation.
+
+Windows evidence (2026-12-21, base `131a63b`, debug core, lab Windows host,
+Codex 0.178.0 and Claude Code 2.1.353, versions observed, not pinned):
+`list_providers(operation="run", include_models=True)` returned nine Codex
+entries and five Claude entries with no catalog error, each with picker `id`
+and launch `model`. A configured Codex run in a synthetic scratch workspace
+with `model="luna"` and low effort succeeded. The catalog held `gpt-6-luna` and
+`gpt-5.6-luna`; `resolved_model` and `actual_model` were both `gpt-6-luna`.
+Workspace trust was granted and revoked through the SDK. The Codex
+`config.toml` hash was identical before and after. The Claude catalog needed
+no Claude run. Restricted Codex family selection stays refused.
 
 ## Library checks
 
