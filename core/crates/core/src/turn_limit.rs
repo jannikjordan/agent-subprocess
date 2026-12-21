@@ -47,3 +47,29 @@ pub(crate) fn check(request: &RunFrame, platform: Platform) -> Result<(), Failur
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Inbound, parse_frame};
+
+    #[test]
+    fn only_the_macos_receipt_opens_the_native_turn_limit() {
+        let frame = serde_json::json!({
+            "type": "run", "run_id": "turn-limit", "provider": "claude", "cwd": "synthetic",
+            "prompt": "Synthetic.", "permissions": "workspace_read", "deadline_seconds": 1,
+            "max_turns": 1,
+        });
+        let Inbound::Run(request) = parse_frame(frame.to_string().as_bytes(), true) else {
+            panic!("expected a run frame");
+        };
+        let refused = |platform| {
+            let failure = check(&request, platform).expect_err("the route stays closed");
+            assert_eq!(failure.code, "limit_unsupported");
+        };
+        assert!(check(&request, Platform::Darwin).is_ok());
+        refused(Platform::Linux);
+        refused(Platform::Win32);
+        crate::evidence::TEST_RUN_ROUTES.sync_scope(Vec::new(), || refused(Platform::Darwin));
+    }
+}

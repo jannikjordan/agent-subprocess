@@ -294,7 +294,16 @@ fn metadata<T>(probe: Result<Option<T>>, stopped: bool) -> Result<Option<T>> {
 
 type HelpKey = (Vec<OsString>, Vec<String>);
 type HelpProbe = Arc<OnceCell<Option<Help>>>;
-type VersionProbe = Arc<tokio::sync::Mutex<Option<Vec<u8>>>>;
+type VersionProbe = Arc<tokio::sync::Mutex<VersionReply>>;
+
+/// What one operation already learned from `--version`.
+#[derive(Default)]
+enum VersionReply {
+    #[default]
+    Unread,
+    Failed,
+    Read(Vec<u8>),
+}
 
 /// Scoped to one operation. Searches reuse successful help probes by argv and scope.
 #[derive(Clone, Default)]
@@ -349,6 +358,8 @@ pub(crate) fn configured_minimum(provider: Provider) -> [u32; 3] {
 #[derive(Clone, Copy)]
 enum VersionPolicy {
     Optional,
+    /// Optional, but a probe that already failed in this operation stays failed.
+    Remembered,
     Required,
 }
 
@@ -442,7 +453,7 @@ impl<'a> Installation<'a> {
         }
         if absent.is_empty() && native_turn_limit {
             // Claude accepts this option even when print help omits it.
-            let version = self.probe_version(VersionPolicy::Optional).await?;
+            let version = self.probe_version(VersionPolicy::Remembered).await?;
             return Ok(version_failure(
                 self.provider,
                 &version,
@@ -527,25 +538,32 @@ impl<'a> Installation<'a> {
                 .or_default(),
         );
         let mut cached = probe.lock().await;
-        if let Some(output) = cached.as_ref() {
-            return Ok(output.clone());
+        match (&*cached, policy) {
+            (VersionReply::Read(output), _) => return Ok(output.clone()),
+            (VersionReply::Failed, VersionPolicy::Remembered) => return Ok(Vec::new()),
+            _ => {}
         }
         let deadline = match policy {
-            VersionPolicy::Optional => self.deadline.min(Instant::now() + VERSION_TIME),
+            VersionPolicy::Optional | VersionPolicy::Remembered => {
+                self.deadline.min(Instant::now() + VERSION_TIME)
+            }
             VersionPolicy::Required => self.deadline,
         };
         let capture = self
             .capture(&["--version".to_owned()], MAX_VERSION_BYTES, deadline)
             .await;
         let output = match policy {
-            VersionPolicy::Optional => metadata(capture, self.stop.is_set())?,
+            VersionPolicy::Optional | VersionPolicy::Remembered => {
+                metadata(capture, self.stop.is_set())?
+            }
             VersionPolicy::Required => capture?,
         };
         // A failed optional probe must not poison a later required qualification.
         if let Some(output) = output {
-            *cached = Some(output.clone());
+            *cached = VersionReply::Read(output.clone());
             Ok(output)
         } else {
+            *cached = VersionReply::Failed;
             Ok(Vec::new())
         }
     }
