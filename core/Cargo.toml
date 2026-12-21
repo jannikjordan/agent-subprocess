@@ -21,6 +21,12 @@ windows-sys = "0.101.0"
 # before the process ends; unwinding could skip that cleanup.
 [profile.dev]
 panic = "abort"
+debug = "line-tables-only"
+incremental = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false
 
 [profile.release]
 panic = "abort"
