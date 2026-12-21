@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The core gates Claude prompt writes on attestation when the reader has already observed an early `system/init`. [Session contract](docs/session-contract.md#workspace-and-modes)
+
 ## 0.11.0
 
 Released 2026-12-20.
