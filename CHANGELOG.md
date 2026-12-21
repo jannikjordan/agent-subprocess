@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.12.0
+
+<!-- Generated from changes/ -->
+
+### Added
+
+- One-shot runs expose typed `RunUsage` and terminal summaries on supported cores. SDK request tags follow events, approval receipts, and results. (#250) [Run usage and tags](docs/session-contract.md#run-usage-and-tags)
+- Added an opt-in subscription usage guard and typed quota readings. Guarded routes remain unavailable until live qualification for the provider and platform. (#251) [Subscription usage guard](docs/session-contract.md#subscription-usage-guard)
+- Added immutable PNG and JPEG attachments to Python prompts and image input negotiation. Claude routes stay unavailable until live qualification. Codex returns `unsupported_input` before CLI discovery. (#252) [Image input](docs/session-contract.md#image-input)
+- Claude `app_tools` checks exact MCP inventory before prompting and supervisor generation before prompts or success. It emits typed app calls and stays disabled until live qualification. (#253) [App tool runs](docs/providers.md#app-tool-runs)
+- Claude reports typed tool and MCP inventory when available: `app_tools` reports MCP inventory before prompting, other routes at init. Codex reports unavailable. (#268) [Tool inventory](docs/session-contract.md#tool-inventory)
+- Qualified macOS Codex terminal usage for fresh restricted prompt runs and pre-terminal usage for configured ephemeral runs. [Run usage evidence](docs/verification.md#run-usage-qualification)
+- macOS Claude terminal usage is qualified for default `prompt_only` fresh and resumed runs and fresh ephemeral `workspace_read`. (#275) [Run usage evidence](docs/verification.md#run-usage-qualification)
+- Prepare persistent and resumed structured runs for both providers with per-invocation output validation and live qualification gates.
+- Add CLI model inventories and Codex family selectors for configured runs.
+- Add Linux x64 support for structured output on fresh persistent and resumed Claude `prompt_only` runs and pre-terminal usage on configured Codex runs.
+- Qualify terminal run usage on Linux for fresh Claude and Codex prompt runs and Claude prompt resume.
+- On macOS, fresh persistent and resumed `prompt_only` runs support structured output with Claude and Codex. Claude task reports are available for fresh ephemeral, fresh persistent and resumed `prompt_only` runs. [Structured output evidence](docs/verification.md#persistent-and-resumed-structured-output) and [task report evidence](docs/verification.md#claude-task-report-qualification).
+- Qualify persistent and resumed `prompt_only` structured output with both providers on Windows and with Codex on Linux. On Windows, qualify run usage for fresh and resumed Claude prompt runs and fresh Codex prompt runs, and Codex pre-terminal usage in configured runs. Verify the model catalog inventory and Codex family selectors in configured runs on macOS, Linux and Windows. [Schema](docs/verification.md#persistent-and-resumed-structured-output), [usage](docs/verification.md#run-usage-qualification) and [model catalog](docs/verification.md#model-catalog-qualification) evidence
+- Added opt-in `max_turns` and typed cutoff results. Fresh ephemeral Claude `workspace_read` runs on macOS are qualified; other routes refuse it. (#250) [Native turn limit](docs/session-contract.md#native-turn-limit)
+
+### Fixed
+
+- Claude's task-report instruction includes a concrete example and asks for delivery at the milestone. Only current-invocation reports count toward qualification.
+- Late Codex App Server usage updates clear omitted token counts in usage events and terminal summaries. (#265)
+- Claude's capped runs reconcile duplicate answer records.
+- Configured Codex requires timely proof of clean shutdown and responds to cancellation during close. Debug builds on macOS and Linux can record close timing while retaining process containment.
+- Require version-neutral PRs to record changelog updates in fragments and preserve CHANGELOG.md apart from CRLF normalization.
+- Preserve Claude usage guard sign-in and subscription errors when probe cleanup is delayed.
+- Claude waits for attestation before writing the prompt when `system/init` arrives early. [Session contract](docs/session-contract.md#workspace-and-modes)
+- Allow Claude Code turn-limit qualification when print help omits the native `--max-turns` option.
+- Claude's native turn limit accepts the CLI's extra reported turn at a confirmed cutoff and uses the library's existing input range.
+- Run usage discovery returns `unsupported_setting` for routes without a matching qualification receipt. Counts can still arrive when available. [Run usage](docs/providers.md#run-usage)
+
+### Changed
+
+- Codex `RunRequest.model` values made only of lowercase letters, such as `luna`, are now family selectors. Restricted runs refuse them with `model_catalog_unavailable`; pass a full model ID or set `model_literal=True`. Runs can also emit `usage` and `tool_inventory` events without an opt-in, so ignore event kinds you do not handle. [Model selectors](docs/integration.md#model-catalog-and-family-selectors)
+
+### Maintenance
+
+- Dev and test builds use line-table debug info and no incremental compilation, which shrinks local build output.
+- Release notes use per-PR changelog fragments.
+
 ## 0.11.0
 
 Released 2026-12-20.

@@ -148,9 +148,12 @@ belong to the consuming orchestrator.
    [Provider setup](docs/integration.md#install-the-provider-cli)
    Version 0.11.0 adds Claude GUI sign-in in macOS Aqua sessions.
    [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
-   macOS now supports Claude reports on fresh ephemeral, fresh persistent
-   and resumed `prompt_only` runs. Schemas are supported on those routes
-   with either provider on macOS, Linux x64 and Windows 11.
+   Version 0.12.0 adds typed run usage, a native turn limit for Claude on
+   macOS, the CLIs' model catalogs and Codex family selectors in configured
+   runs. [Feature support](docs/providers.md#feature-support)
+   Claude reports are supported on macOS for fresh ephemeral, fresh
+   persistent and resumed `prompt_only` runs. Both providers support schemas
+   on those routes on macOS, Linux x64 and Windows 11.
    [Provider guide](docs/providers.md#structured-output)
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.

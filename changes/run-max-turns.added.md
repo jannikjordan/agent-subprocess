@@ -1,1 +1,0 @@
-Added opt-in `max_turns` and typed cutoff results. Fresh ephemeral Claude `workspace_read` runs on macOS are qualified; other routes refuse it. (#250) [Native turn limit](docs/session-contract.md#native-turn-limit)

@@ -906,6 +906,12 @@ event loop. Hosted or embedded applications using a Selector event loop
 can run the library in a dedicated worker process. If the Python host
 has no console, the SDK starts the core without opening one.
 
+Codex's elevated Windows sandbox can fail to start shell commands when Codex
+runs inside an SSH session: its command runner does not connect and the
+command times out. `codex exec` and a direct App Server client fail the same
+way without this library. Run tool turns from a signed-in desktop session.
+[Evidence](verification.md#run-usage-qualification)
+
 Restricted Claude runs can use a shared temporary base with grants to
 other accounts if those grants cannot replace entries or change permissions.
 
