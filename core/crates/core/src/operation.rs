@@ -2010,9 +2010,10 @@ mod tests {
         crate::process::start_test_spawner();
         let root = platform::TemporaryDirectory::for_test();
         // The default fake help has no --max-turns.
-        let old = inventory_candidate(root.path(), "old", "2.1.352 (Claude Code)", &[]);
-        let missing_print = inventory_candidate(root.path(), "missing-print", "2.2.0 (Claude Code)", &["--print"]);
-        let newer = inventory_candidate(root.path(), "newer", "2.2.0 (Claude Code)", &[]);
+        let old = inventory_candidate(root.path(), "old", "2.1.352+build.9 (Claude Code)", &[]);
+        let newer_version = "2.2.0+build.1 (Claude Code)";
+        let missing_print = inventory_candidate(root.path(), "missing-print", newer_version, &["--print"]);
+        let newer = inventory_candidate(root.path(), "newer", newer_version, &[]);
         let mut launch = claude_launch(Permission::WorkspaceRead, None, None, "text", Session::Ephemeral);
         crate::turn_limit::add_to_launch(&mut launch, 1);
         let (_handle, stop) = crate::process::stop_channel();
@@ -2035,9 +2036,10 @@ mod tests {
                 let checks = &json["feature_checks"]["run"]["route_checks"];
                 let problem = checks.get("workspace_read/ephemeral/max_turns").unwrap();
                 if accepted {
+                    assert_eq!(info.version.as_deref(), Some(newer_version));
                     assert!(problem.is_null(), "{json}");
                 } else {
-                    assert!(problem.as_str().unwrap().contains("2.1.353"), "{json}");
+                    assert!(problem.as_str().unwrap().contains("Detected 2.1.352."), "{json}");
                 }
             }
         })).await;
@@ -4131,10 +4133,30 @@ mod schema_tests {
     #[cfg(debug_assertions)]
     #[test]
     fn native_tools_reject_a_trailing_record_held_across_drain_cutoff() {
+        assert_run_rejects_incomplete_drain(
+            "operation::schema_tests::native_tools_reject_a_trailing_record_held_across_drain_cutoff",
+            false,
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn claude_max_turns_rejects_incomplete_drain_after_matching_exit() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        assert_run_rejects_incomplete_drain(
+            "operation::schema_tests::claude_max_turns_rejects_incomplete_drain_after_matching_exit",
+            true,
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_run_rejects_incomplete_drain(test: &str, capped: bool) {
         let Some(gate) = crate::hooks::exit_gate_directory("run") else {
             let gate = platform::TemporaryDirectory::for_test();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "operation::schema_tests::native_tools_reject_a_trailing_record_held_across_drain_cutoff"])
+                .args(["--exact", test])
                 .env(crate::hooks::EXIT_GATE, format!("run:{}", gate.path().display()))
                 .output()
                 .unwrap();
@@ -4148,9 +4170,24 @@ mod schema_tests {
         use std::io::BufRead;
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let budget = Duration::from_secs(3);
-            let steps = vec![
-                json!({"emit":{"type":"system","subtype":"init","session_id":"fixture","tools":["WebSearch"],"mcp_servers":[],"permissionMode":"dontAsk"}}),
-                json!({"emit":{"type":"result","subtype":"success","is_error":false,"result":"Ready."}}),
+            let tool = if capped { "Read" } else { "WebSearch" };
+            let mut steps = vec![
+                emit(json!({"type":"system","subtype":"init","session_id":"fixture","tools":[tool],"mcp_servers":[],"permissionMode":"dontAsk"})),
+            ];
+            let exit = if capped {
+                let answer = json!({"type":"assistant","session_id":"fixture",
+                    "message":{"id":"answer","content":[{"type":"text","text":"Ready."}]}});
+                let cutoff = json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                                    "session_id":"fixture","num_turns":1});
+                // Buffer the cutoff with the answer that tells the controller
+                // it can release the CLI to exit.
+                steps.push(json!({"stdout":format!("{answer}\n{cutoff}\n")}));
+                1
+            } else {
+                steps.push(emit(json!({"type":"result","subtype":"success","is_error":false,"result":"Ready."})));
+                0
+            };
+            steps.extend([
                 json!({"wait_for_file":"allow-exit","timeout_ms":4000}),
                 json!({"spawn":{"steps":[
                     {"stdout":r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash""#},
@@ -4159,8 +4196,9 @@ mod schema_tests {
                     {"stdout":"}]}}\n"}
                 ]}}),
                 json!({"wait_for_file":"partial-written","timeout_ms":4000}),
-            ];
-            let bytes = WIRE_NATIVE_SEARCH.scope((), run_wire_with(
+                json!({"exit":exit}),
+            ]);
+            let run = run_wire_with(
                 Provider::Claude, None, steps, budget, |sink| sink,
                 |_, fixture, output| async move {
                     tokio::task::spawn_blocking(move || {
@@ -4187,8 +4225,16 @@ mod schema_tests {
                         bytes
                     }).await.unwrap()
                 },
-            )).await;
-            assert_error(&terminal(&bytes), "timeout");
+            );
+            let bytes = if capped {
+                WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)", run).await
+            } else {
+                WIRE_NATIVE_SEARCH.scope((), run).await
+            };
+            let result = terminal(&bytes);
+            assert_error(&result, "timeout");
+            assert!(result.get("limits_hit").is_none());
+            assert!(result.get("partial_text").is_none());
         });
     }
 

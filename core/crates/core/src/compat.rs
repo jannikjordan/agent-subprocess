@@ -178,16 +178,39 @@ pub(crate) fn meets_ephemeral_minimum(
     output: &[u8],
     minimum: [u32; 3],
 ) -> bool {
+    meets_minimum(provider, output, minimum, BuildMetadata::Reject)
+}
+
+#[derive(Clone, Copy)]
+enum BuildMetadata {
+    Reject,
+    Allow,
+}
+
+fn release_version(
+    provider: Provider,
+    line: &[u8],
+    build_metadata: BuildMetadata,
+) -> Option<[u32; 3]> {
+    let version = parse_cli_version(provider, std::str::from_utf8(line).ok()?)?;
+    let eligible_suffix = match build_metadata {
+        BuildMetadata::Reject => version.suffix.is_none(),
+        BuildMetadata::Allow => version.suffix != Some('-'),
+    };
+    (eligible_suffix && !version.has_leading_zero).then_some(version.numbers)
+}
+
+fn meets_minimum(
+    provider: Provider,
+    output: &[u8],
+    minimum: [u32; 3],
+    build_metadata: BuildMetadata,
+) -> bool {
     let line = output
         .strip_suffix(b"\r\n")
         .or_else(|| output.strip_suffix(b"\n"))
         .unwrap_or(output);
-    std::str::from_utf8(line)
-        .ok()
-        .and_then(|line| parse_cli_version(provider, line))
-        .is_some_and(|version| {
-            version.suffix.is_none() && !version.has_leading_zero && version.numbers >= minimum
-        })
+    release_version(provider, line, build_metadata).is_some_and(|version| version >= minimum)
 }
 
 /// The first CLI release verified to support ephemeral interactive sessions.
@@ -211,6 +234,7 @@ fn ephemeral_version_failure(provider: Provider, output: &[u8]) -> Option<Failur
         output,
         minimum_ephemeral_version(provider),
         "ephemeral interactive session",
+        BuildMetadata::Reject,
     )
 }
 
@@ -223,13 +247,10 @@ fn version_failure(
     output: &[u8],
     minimum: [u32; 3],
     feature: &str,
+    build_metadata: BuildMetadata,
 ) -> Option<Failure> {
-    if !meets_ephemeral_minimum(provider, output, minimum) {
-        let detected = std::str::from_utf8(output.trim_ascii())
-            .ok()
-            .and_then(|line| parse_cli_version(provider, line))
-            .filter(|version| version.suffix.is_none() && !version.has_leading_zero)
-            .map(|version| version.numbers);
+    if !meets_minimum(provider, output, minimum, build_metadata) {
+        let detected = release_version(provider, output.trim_ascii(), build_metadata);
         return Some(minimum_failure(
             "unsupported_setting",
             provider,
@@ -311,6 +332,7 @@ impl VersionFacts {
             &self.output,
             configured_minimum(self.provider),
             CONFIGURED_FEATURE,
+            BuildMetadata::Reject,
         )
     }
 }
@@ -426,6 +448,7 @@ impl<'a> Installation<'a> {
                 &version,
                 crate::turn_limit::MINIMUM,
                 crate::turn_limit::FEATURE,
+                BuildMetadata::Allow,
             )
             .map(|failure| failure.message));
         }
@@ -539,7 +562,9 @@ impl<'a> Installation<'a> {
     /// Require a stable installed version at or above a qualified floor.
     pub(crate) async fn require_version(&self, minimum: [u32; 3], feature: &str) -> Result<()> {
         let output = self.probe_version(VersionPolicy::Required).await?;
-        if let Some(failure) = version_failure(self.provider, &output, minimum, feature) {
+        if let Some(failure) = version_failure(
+            self.provider, &output, minimum, feature, BuildMetadata::Reject,
+        ) {
             return Err(failure.into());
         }
         Ok(())
@@ -871,6 +896,28 @@ mod tests {
         }
         for banner in ["codex-cli 0.177.4", "codex-cli 1.0.0"] {
             assert!(ephemeral_version_failure(Provider::Codex, banner.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn max_turns_compares_release_versions_with_build_metadata() {
+        for (banner, allowed) in [
+            ("2.1.352+build.9 (Claude Code)", false),
+            ("2.1.353+build.1 (Claude Code)", true),
+            ("2.2.0+build.1 (Claude Code)", true),
+            ("2.2.0-rc.1+build.1 (Claude Code)", false),
+            ("2.2.0+build..1 (Claude Code)", false),
+        ] {
+            assert_eq!(
+                meets_minimum(
+                    Provider::Claude,
+                    banner.as_bytes(),
+                    crate::turn_limit::MINIMUM,
+                    BuildMetadata::Allow,
+                ),
+                allowed,
+                "{banner}",
+            );
         }
     }
 
