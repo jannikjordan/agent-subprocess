@@ -170,7 +170,8 @@ def configured_catalog(root, case):
         steps.extend([
             {"send_raw": padding + json.dumps({"id": 5, "result": {"data": [], "nextCursor": "next"}})},
             {"expect": {"id": 6, "method": "model/list", "params": {"cursor": "next"}}},
-            {"send_raw": padding + json.dumps({**page, "id": 6})},
+            # The core can stop reading mid-frame when this page exceeds the byte budget.
+            {"emit_raw": padding + json.dumps({**page, "id": 6})},
         ])
     elif case == "duplicate":
         steps.append({"send_raw": json.dumps(page).replace('"id": 5', '"id": 4, "id": 5', 1)})
