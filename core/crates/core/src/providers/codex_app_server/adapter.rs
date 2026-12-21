@@ -1944,18 +1944,23 @@ mod usage_tests {
             resume.observe(update, &sample("thread", "wrong-turn", 999));
             assert_eq!(resume.totals.final_totals(), Totals::default());
             resume.observe(update, &sample("thread", "previous", 110));
+            resume.observe(update, &json!({
+                "threadId":"thread","turnId":"previous",
+                "tokenUsage":{"total":{"inputTokens":111,"outputTokens":3}},
+            }));
+            resume.observe(update, &sample("thread", "previous", 112));
             if early {
                 resume.confirm(&resumed);
             }
             let baseline = resume.totals.final_totals();
             assert_eq!(
                 baseline,
-                Totals::app_server(&sample("thread", "previous", 110))
+                Totals::app_server(&sample("thread", "previous", 112))
             );
             let current = ThreadUsage::new(baseline)
                 .observe(Totals::app_server(&sample("thread", "current", 114)))
                 .unwrap();
-            assert_eq!(current.current.input_tokens, Some(4));
+            assert_eq!(current.current.input_tokens, Some(2));
         }
     }
 }

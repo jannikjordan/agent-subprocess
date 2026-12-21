@@ -158,12 +158,13 @@ class RunRequest(_ModelSelection, _RunInput):
     Pass `output_schema` to request a final object validated against a
     supported JSON Schema, or `reports` to receive typed milestone events.
     Use `answer_deltas=True` to require verified native live text.
+    Pass `max_turns` to require native turn enforcement on a qualified route.
     Configured ordinary text uses `permissions="user_cli"` with keyword-only
     `workspace_trusted=True`, acknowledging the workspace and native CLI setup.
     Only qualified ephemeral routes can launch. Optional approval policies and
     native deltas require their own qualification; request deltas explicitly with
     answer_deltas=True. Use events and reply for manual cards.
-    An excluded schema, report or delta selection raises `RunSettingError` when the operation
+    An excluded schema, report, delta or turn limit raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
     """
@@ -182,6 +183,7 @@ class RunRequest(_ModelSelection, _RunInput):
     native_tools: tuple[str, ...] | list[str] = field(default=(), kw_only=True)
     artifact_dir: str | Path | None = field(default=None, repr=False, kw_only=True)
     tags: Mapping[str, str] | None = field(default=None, repr=False, kw_only=True)
+    max_turns: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -379,7 +381,7 @@ class RunUsage:
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
-    """The terminal outcome, with a structured object after opted-in success."""
+    """The terminal outcome, including partial text on a verified turn cutoff."""
 
     run_id: str
     provider: Provider
@@ -393,6 +395,8 @@ class RunResult:
     artifacts: tuple[RunArtifact, ...] = ()
     usage_summary: RunUsage | None = None
     tags: Mapping[str, str] | None = field(default=None, repr=False)
+    limits_hit: tuple[Literal["max_turns"], ...] = ()
+    partial_text: str | None = field(default=None, repr=False)
 
     __setstate__ = _restore_slots
 

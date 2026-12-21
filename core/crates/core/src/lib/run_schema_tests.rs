@@ -167,6 +167,7 @@ impl Fake {
             reports: None,
             answer_deltas: false,
             run_usage: false,
+            max_turns: None,
         }
     }
 

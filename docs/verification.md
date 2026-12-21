@@ -1036,6 +1036,7 @@ versions, field presence, known zeros, final totals and delivery order.
 | Claude and Codex | Restricted tool turn where permitted, including `workspace_read` on macOS | Usage stays attributable with tools. Verify unique invocations if the native surface exposes complete coverage. |
 | Claude | Configured ephemeral text and controlled tool turn | Attested prompt/result attribution, native turns and invocation counts. Check failure accounting with an attributable result. |
 | Codex | Configured ephemeral text and controlled tool turn | Same-thread empty baseline, pre-terminal samples where delivered, final increment and close order. |
+| Codex | Configured ephemeral turn with successive late usage updates (not yet run) | A later partial update clears omitted fields from usage events and the terminal summary. |
 | Codex | Direct App Server fresh and resumed turns | Prove baseline and final totals separately for fresh and nonzero resumed threads. Any resume witness is provider-only. |
 
 Compare Claude's cache reads and writes with regular input. For Codex,
@@ -1046,3 +1047,17 @@ token counts unknown. Mark fields or cells unqualified when attribution,
 baseline or completion order cannot be proved. Record `live_usage` only
 when a correlated native sample arrives before native completion. Add default
 route receipts to `protocol/run-evidence.json` and regenerate the tables.
+
+## Native turn limit qualification
+
+Use the installed Claude Code with Haiku selected explicitly. Use a
+synthetic file and a prompt that invokes an allowed read tool. Record the
+CLI version, value-taking print option, native result, exit status, usage
+and process cleanup before adding a receipt to `protocol/run-evidence.json`.
+
+| Provider and route | Case | Status |
+| --- | --- | --- |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and answer text before cutoff. Verify `limit_turns` and the partial answer. | Not yet run |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and no answer text before cutoff. Verify `limit_turns` and empty partial text. | Not yet run |
+| Claude Haiku, Linux and Windows | Tool-using cutoff awaits an eligible restricted tool route. | Unqualified |
+| Codex, all platforms | Native enforcement awaits a verified control. | Unqualified |

@@ -353,6 +353,7 @@ impl OptIn {
 struct RunState<'a> {
     decoder: Decoder,
     answer_bytes: usize,
+    partial_text: Option<String>,
     writer: &'a Writer,
     claim: Option<Claim>,
     schema: Option<SchemaRun>,
@@ -611,6 +612,12 @@ impl RunState<'_> {
         }
         if matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta) {
             self.charge_answer(value.len())?;
+            if let Some(text) = &mut self.partial_text {
+                if kind == EventKind::AnswerSnapshot {
+                    text.clear();
+                }
+                text.push_str(&value);
+            }
         }
         if visible {
             self.writer.event(RunEvent::Plain(kind, Some(value)));
@@ -645,6 +652,9 @@ async fn execute(
         return Err(failure.as_ref().clone().into());
     }
     let platform = check_platform()?;
+    if request.max_turns.is_some() {
+        crate::turn_limit::check(request, platform)?;
+    }
     let settings = Settings {
         provider: request.provider,
         model: request.selection.model.as_deref(),
@@ -703,6 +713,9 @@ async fn execute(
     };
     let (_, session) = selection;
     let mut run = run_launch(&settings, &cwd, selection)?;
+    if let Some(max_turns) = request.max_turns {
+        run.args.extend([crate::turn_limit::FLAG.to_owned(), max_turns.to_string()]);
+    }
     if request.native_web_search {
         run.enable_claude_web_search(selection.0);
         state.decoder.require_web_search();
@@ -736,8 +749,19 @@ async fn execute(
             stop,
             deadline,
         )
-        .await?;
-        if let Some(problem) = installation.problem {
+        .await
+        .map_err(|error| {
+            if request.max_turns.is_some()
+                && matches!(error.code(), Some("unsupported_setting" | "protocol_error"))
+            {
+                return crate::turn_limit::unsupported(error.into_failure().message).into();
+            }
+            error
+        })?;
+        if let Some(problem) = &installation.problem {
+            if request.max_turns.is_some() {
+                return Err(crate::turn_limit::unsupported(problem.clone()).into());
+            }
             let failure = Failure::new("unsupported_setting", problem);
             return Err(if request.native_web_search {
                 failure.with_native_tool(
@@ -749,6 +773,9 @@ async fn execute(
                 failure
             }
             .into());
+        }
+        if request.max_turns.is_some() {
+            installation.check_max_turns(&run).await?;
         }
         check_subscription(
             request.provider,
@@ -824,9 +851,16 @@ async fn execute(
     // drain ended on legacy routes. A monitored run needs complete output
     // because a later record can still report a forbidden tool.
     if let Some(failure) = exit.incomplete()
-        && (request.native_web_search || !decoder.terminal)
+        && (request.native_web_search || request.max_turns.is_some() || !decoder.terminal)
     {
         return Err(failure.into());
+    }
+    if decoder.turn_cutoff {
+        return Err(if exit.code == 1 {
+            Failure::new("limit_turns", "Claude reached the requested turn limit.")
+        } else {
+            Failure::protocol("Claude reported a turn cutoff with an unexpected exit status.")
+        }.into());
     }
     settle_provider(
         decoder,
@@ -914,6 +948,7 @@ pub struct RunOutcome {
     schema_file: Option<SchemaFile>,
     claude_profile_directory: Option<ProfileDirectory>,
     structured_output: Option<Box<RawValue>>,
+    partial_text: Option<String>,
 }
 
 impl RunOutcome {
@@ -947,6 +982,9 @@ impl RunOutcome {
             actual_model: decoder.actual_model,
             usage: decoder.usage,
             usage_summary: decoder.usage_summary.and_then(crate::run_usage::RunUsage::known),
+            partial_text: self.partial_text.filter(|_| {
+                error.as_ref().is_some_and(|failure| failure.code == "limit_turns")
+            }),
             structured_output: self.structured_output.filter(|_| error.is_none()),
         }
     }
@@ -962,8 +1000,10 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     let mut state = RunState {
         decoder: Decoder::new(request.provider, permissions)
             .persistent(request.persistent, request.resume_session_id.as_deref())
-            .collect_usage(request.run_usage),
+            .collect_usage(request.run_usage)
+            .expect_max_turns(request.max_turns),
         answer_bytes: 0,
+        partial_text: request.max_turns.map(|_| String::new()),
         writer,
         claim: None,
         schema: None,
@@ -971,7 +1011,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         structured_output: None,
     };
     let guarded =
-        request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas;
+        request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas
+            || request.max_turns.is_some();
     let mut claude_profile_directory = None;
     let execution = async {
         if request.provider != Provider::Claude {
@@ -1014,6 +1055,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         schema_file: state.schema_file,
         claude_profile_directory,
         structured_output: state.structured_output,
+        partial_text: state.partial_text,
     }
 }
 
@@ -1182,6 +1224,19 @@ async fn probe_provider(
                             format!("{}/{retention}", permission.name()),
                             json!(installation.missing(&[&account, &launch]).await?),
                         );
+                        let route = RunRoute::new(provider, platform, permission, session);
+                        if evidence::supports_turn_limit(route, executable) {
+                            let problem = match installation.check_max_turns(&launch).await {
+                                Ok(()) => None,
+                                Err(error) if error.code() == Some("limit_unsupported") =>
+                                    Some(error.into_failure().message),
+                                Err(error) => return Err(error),
+                            };
+                            route_checks.insert(
+                                format!("{}/{retention}/max_turns", permission.name()),
+                                json!(problem),
+                            );
+                        }
                         if crate::run_rules::native_tool_candidate(
                             "web_search",
                             provider.name(),
@@ -2159,6 +2214,7 @@ mod schema_tests {
         /// The report specification a wire test sends in its run frame.
         pub(super) static WIRE_REPORTS: Box<RawValue>;
         static WIRE_NATIVE_SEARCH: ();
+        static WIRE_MAX_TURNS: &'static str;
     }
 
     pub(super) async fn run_wire_with<W: Write, F: Future<Output = Vec<u8>>>(
@@ -2192,11 +2248,19 @@ mod schema_tests {
                 json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}),
             ),
         };
-        let scenario = json!({
+        let max_turns = WIRE_MAX_TURNS.try_with(|_| 1).ok();
+        let help = WIRE_MAX_TURNS.try_with(|declaration| {
+            help.replacen("Options:\n", &format!("Options:\n{declaration}"), 1)
+        }).unwrap_or_else(|_| help.to_owned());
+        let mut scenario = json!({
             "help": {"raw": help},
             "account": {"result": account},
             "run": {"steps": steps},
         });
+        if max_turns.is_some() {
+            scenario["run"]["expect_argv"] = json!({"options":{"--max-turns":"1"}});
+            scenario["observe"] = json!("observed.jsonl");
+        }
         std::fs::write(&scenario_path, scenario.to_string()).unwrap();
         let request = RunFrame {
             event_window: None,
@@ -2211,7 +2275,7 @@ mod schema_tests {
                 model: None,
                 effort: None,
             },
-            permissions: "prompt_only".to_owned(),
+            permissions: if max_turns.is_some() { "workspace_read" } else { "prompt_only" }.to_owned(),
             deadline_seconds: budget.as_secs_f64(),
             executable: Some(vec![
                 evidence::schema_fake_cli().to_str().unwrap().to_owned(),
@@ -2225,6 +2289,7 @@ mod schema_tests {
             reports: WIRE_REPORTS.try_with(Clone::clone).ok(),
             answer_deltas: false,
             run_usage: false,
+            max_turns,
         };
         let (output, sink) = io::pipe().unwrap();
         crate::process::start_test_spawner();
@@ -2242,7 +2307,7 @@ mod schema_tests {
         let routes = vec![RunRoute {
             provider,
             platform,
-            permission: Permission::PromptOnly,
+            permission: if max_turns.is_some() { Permission::WorkspaceRead } else { Permission::PromptOnly },
             retention: Retention::Ephemeral,
         }];
         let control = async {
@@ -2312,6 +2377,108 @@ mod schema_tests {
             ready(())
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn claude_max_turns_requires_a_native_cutoff_and_matching_exit() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let init = emit(json!({"type":"system","subtype":"init","session_id":"fixture",
+                              "tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk"}));
+        let delta = emit(json!({"type":"stream_event","event":{
+            "type":"content_block_delta","delta":{"type":"text_delta","text":"Partial."}
+        }}));
+        for (subtype, session_id, turns, exit, show_text, expected) in [
+            ("error_max_turns", "fixture", 1, 1, true, "limit_turns"),
+            ("error_max_turns", "fixture", 1, 1, false, "limit_turns"),
+            ("error_max_turns", "fixture", 1, 0, true, "protocol_error"),
+            ("error_max_turns", "fixture", 2, 1, false, "protocol_error"),
+            ("error_max_turns", "other", 1, 1, false, "protocol_error"),
+            ("error_during_execution", "fixture", 1, 1, true, "provider_error"),
+        ] {
+            let mut steps = vec![init.clone(), json!({"hold_lock":"running"})];
+            if show_text {
+                steps.extend(std::iter::repeat_n(delta.clone(), 300));
+            }
+            steps.extend([
+                emit(json!({"type":"result","subtype":subtype,"is_error":true,
+                            "session_id":session_id,"num_turns":turns})),
+                json!({"exit":exit}),
+            ]);
+            let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+                run_wire_with(Provider::Claude, None, steps, Duration::from_secs(8), |sink| sink,
+                    |_, root, mut output| async move {
+                        tokio::task::spawn_blocking(move || {
+                            let mut bytes = Vec::new();
+                            output.read_to_end(&mut bytes).unwrap();
+                            std::fs::File::open(root.join("running")).unwrap().try_lock().unwrap();
+                            bytes
+                        }).await.unwrap()
+                    },
+                )
+            ).await;
+            let result = terminal(&bytes);
+            assert_error(&result, expected);
+            if expected == "limit_turns" {
+                assert_eq!(result["limits_hit"], json!(["max_turns"]));
+                assert_eq!(result["partial_text"], if show_text { "Partial.".repeat(300) } else { String::new() });
+            } else {
+                assert!(result.get("limits_hit").is_none());
+                assert!(result.get("partial_text").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_max_turns_refuses_help_without_a_value_before_inference() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        for help in ["", "  --max-turns  Synthetic switch without an operand.\n"] {
+            let bytes = WIRE_MAX_TURNS.scope(help, run_wire_with(
+                Provider::Claude, None, vec![], Duration::from_secs(8), |sink| sink,
+                |_, root, mut output| async move {
+                    tokio::task::spawn_blocking(move || {
+                        let mut bytes = Vec::new();
+                        output.read_to_end(&mut bytes).unwrap();
+                        let records = std::fs::read_to_string(root.join("observed.jsonl")).unwrap();
+                        assert!(!records.contains("--print"), "{records}");
+                        bytes
+                    }).await.unwrap()
+                },
+            )).await;
+            let result = terminal(&bytes);
+            assert_error(&result, "limit_unsupported");
+            assert_eq!(result["error"]["remedy"], crate::turn_limit::REMEDY);
+            assert!(!bytes.windows(b"\"kind\":\"started\"".len()).any(|part| part == b"\"kind\":\"started\""));
+        }
+    }
+
+    #[test]
+    fn claude_max_turns_partial_text_replaces_snapshots_even_after_queue_overflow() {
+        let mut state = RunState {
+            decoder: Decoder::new(Provider::Claude, Permission::WorkspaceRead),
+            answer_bytes: 0,
+            partial_text: Some(String::new()),
+            writer: &Writer::new(),
+            claim: None,
+            schema: None,
+            schema_file: None,
+            structured_output: None,
+        };
+        for _ in 0..crate::protocol::WRITER_QUEUE {
+            state.publish(Some((EventKind::AnswerDelta, "x".to_owned())), true).unwrap();
+        }
+        for (kind, text) in [
+            (EventKind::AnswerSnapshot, "Discard"),
+            (EventKind::AnswerDelta, " this"),
+            (EventKind::AnswerSnapshot, "Keep"),
+            (EventKind::AnswerDelta, " this"),
+        ] {
+            state.publish(Some((kind, text.to_owned())), true).unwrap();
+        }
+        assert_eq!(state.partial_text.as_deref(), Some("Keep this"));
     }
 
     #[tokio::test]

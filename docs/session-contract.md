@@ -126,6 +126,7 @@ support. [Negotiation](protocol.md#versioning)
 A zero is a reading and `None` is unknown. Follow the
 [provider accounting rules](providers.md#run-usage) before combining fields.
 A `usage` event carries a replacement reading in `event.usage_summary`.
+An unknown field clears the previous value for that field.
 Use `result.usage_summary` for the terminal reading. The SDK keeps received
 usage events in delivery order even if the ordinary event queue overflows.
 If the dedicated reserve fills, the SDK coalesces the newest pending usage
@@ -141,6 +142,22 @@ and keys and values together use up to 2,048. Invalid tags settle as
 `invalid_request` before startup. The immutable snapshot survives pickling.
 `dataclasses.asdict()` returns a detached dictionary. Tags stay local and
 are hidden from representations.
+
+## Native turn limit
+
+`RunRequest.max_turns` is a keyword-only positive integer up to 2,147,483,647.
+The default `None` leaves the provider's turn behavior in effect. The core
+requires native enforcement on a qualified route. An ineligible request
+raises `RunSettingError` with code `limit_unsupported` and a remedy before
+creating a run handle. An older core or an incompatible CLI settles the
+handle with the same code. [Provider eligibility](providers.md#native-turn-limit)
+
+When Claude confirms that it reached the limit and exits as expected,
+the result has `status="failed"`, `error.code="limit_turns"` and
+`limits_hit=("max_turns",)`. The core builds `partial_text` from answer
+snapshots and deltas within its 4 MiB answer budget. An empty string means
+the cutoff arrived before any answer text. Other outcomes leave
+`partial_text` unset and `limits_hit` empty.
 
 ## Sessions
 

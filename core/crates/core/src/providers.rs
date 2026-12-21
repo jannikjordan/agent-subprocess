@@ -2085,6 +2085,8 @@ pub struct Decoder {
     pub hint: Option<Failure>,
     pub terminal: bool,
     claude_initialized: bool,
+    max_turns: Option<i32>,
+    pub(crate) turn_cutoff: bool,
     native_web_search: bool,
     output_schema: bool,
     codex_authority: Option<CodexAuthority>,
@@ -2132,6 +2134,8 @@ impl Decoder {
             hint: None,
             terminal: false,
             claude_initialized: false,
+            max_turns: None,
+            turn_cutoff: false,
             native_web_search: false,
             output_schema: false,
             codex_authority: None,
@@ -2156,6 +2160,11 @@ impl Decoder {
 
     pub(crate) fn collect_usage(mut self, enabled: bool) -> Self {
         self.collect_usage = enabled;
+        self
+    }
+
+    pub(crate) fn expect_max_turns(mut self, limit: Option<i32>) -> Self {
+        self.max_turns = limit;
         self
     }
 
@@ -2292,7 +2301,7 @@ impl Decoder {
         };
         let strict = self.provider == Provider::Claude && self.native_web_search;
         let shape = if strict { &NATIVE_CLAUDE_EVENT } else { shape };
-        let accounting: &[(_, _)] = match (self.collect_usage, self.provider) {
+        let accounting: &[(_, _)] = match (self.collect_usage || self.max_turns.is_some(), self.provider) {
             (false, _) => &[],
             (true, Provider::Codex) if self.codex_authority.is_none() =>
                 &[("turn_id", Shape::AccountingId), ("item", ACCOUNTED_CODEX_ITEM)],
@@ -2301,6 +2310,7 @@ impl Decoder {
                 ("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf), ("num_turns", Shape::Count),
             ],
         };
+        let strict = strict || self.max_turns.is_some();
         let Some(Value::Object(event)) = parse_projection(text, Projection { shape, accounting, strict })
         else {
             return Err(invalid_record());
@@ -2784,12 +2794,13 @@ impl Decoder {
         // The print invocation submits one text input and does not request
         // replay. Correlate with the init before updating the legacy identity.
         let result_id = token(event.get("session_id"));
-        if self.collect_usage
-            && self.claude_initialized
+        let attributable = self.claude_initialized
             && result_id.is_some()
             && result_id == self.native_session_id
             && self.resume.as_ref().is_none_or(|resume| Some(resume) == result_id.as_ref())
-            && run_usage::claude_invocation(event)
+            && run_usage::claude_invocation(event);
+        if self.collect_usage
+            && attributable
             && event.get("subtype").and_then(Value::as_str).is_some()
             && event.get("is_error").and_then(Value::as_bool).is_some()
         {
@@ -2808,6 +2819,26 @@ impl Decoder {
         let text = event.get("result");
         let subtype = event.get("subtype");
         let is_error = event.get("is_error");
+        if let Some(max_turns) = self.max_turns {
+            let turns = event.get("num_turns").and_then(Value::as_i64);
+            match subtype.and_then(Value::as_str) {
+                Some("error_max_turns") => {
+                    if !attributable || is_error != Some(&Value::Bool(true))
+                        || turns != Some(i64::from(max_turns))
+                    {
+                        return Err(Failure::protocol("Claude emitted an invalid native turn cutoff."));
+                    }
+                    self.turn_cutoff = true;
+                    return Ok(None);
+                }
+                Some("success") if is_error == Some(&Value::Bool(false))
+                    && (!attributable || !turns.is_some_and(|turns| (1..=i64::from(max_turns)).contains(&turns))) =>
+                {
+                    return Err(Failure::protocol("Claude did not confirm the requested turn limit."));
+                }
+                _ => {}
+            }
+        }
         let failed_subtype = subtype
             .and_then(Value::as_str)
             .is_some_and(|subtype| subtype != "success");

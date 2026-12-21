@@ -30,6 +30,7 @@ pub const FEATURES: &[&str] = &[
     "install_cli",
     "run_user_cli",
     RUN_USAGE,
+    crate::turn_limit::FEATURE,
     "session",
     "interactive",
     "interactive_event_credit",
@@ -79,6 +80,7 @@ pub struct RunFrame {
     pub(crate) reports: Option<Box<RawValue>>,
     pub(crate) answer_deltas: bool,
     pub(crate) run_usage: bool,
+    pub(crate) max_turns: Option<i32>,
     pub(crate) native_web_search: bool,
 }
 
@@ -395,6 +397,10 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 Some(Value::Bool(true)) => true,
                 _ => return Err(()),
             },
+            max_turns: frame.get(crate::turn_limit::FEATURE).map(|value| {
+                value.as_i64().and_then(|turns| i32::try_from(turns).ok())
+                    .filter(|&turns| turns > 0).ok_or(())
+            }).transpose()?,
             native_web_search: frame
                 .get("native_tools")
                 .and_then(Value::as_array)
@@ -786,6 +792,7 @@ const RUN: &[Field] = &[
     raw_payload("reports"),
     payload("answer_deltas"),
     payload(RUN_USAGE),
+    payload(crate::turn_limit::FEATURE),
     payload("native_tools"),
     payload("artifact_dir"),
     payload("approval_policy"),
@@ -1183,6 +1190,7 @@ pub(crate) struct RunResult {
     pub(crate) actual_model: Option<String>,
     pub(crate) usage: Option<Map<String, Value>>,
     pub(crate) usage_summary: Option<RunUsage>,
+    pub(crate) partial_text: Option<String>,
     // Keep exact decimals out of serde_json::Value through the final write.
     pub(crate) structured_output: Option<Box<RawValue>>,
 }
@@ -1203,6 +1211,10 @@ impl Serialize for RunResult {
         result.serialize_entry("usage", &self.usage)?;
         if let Some(summary) = self.usage_summary {
             result.serialize_entry("usage_summary", &summary)?;
+        }
+        if let Some(partial_text) = &self.partial_text {
+            result.serialize_entry("limits_hit", &[crate::turn_limit::FEATURE])?;
+            result.serialize_entry("partial_text", partial_text)?;
         }
         result.end()
     }
@@ -2039,6 +2051,7 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         actual_model: None,
         usage: None,
         usage_summary: None,
+        partial_text: None,
         structured_output: None,
     }
 }
@@ -2734,7 +2747,8 @@ mod tests {
             native_session_id: None,
             actual_model: None,
             usage: None,
-        usage_summary: None,
+            usage_summary: None,
+            partial_text: None,
             structured_output: None,
         });
         tokio::time::advance(std::time::Duration::from_secs(6)).await;

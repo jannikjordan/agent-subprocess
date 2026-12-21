@@ -76,7 +76,7 @@ SHELL_RAN = "shell-ran"
 # Operations only the Rust harness runs: no public API can produce them.
 RUST_ONLY = frozenset(RUNNER["rust_only_operations"])
 # Request fields that opt into a feature, passed to RunRequest as given.
-OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports", "answer_deltas", "native_tools", "artifact_dir")
+OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports", "answer_deltas", "native_tools", "artifact_dir", "max_turns")
 OUTCOMES = _case_outcomes.Outcomes("process conformance")
 SESSION_SEAMS = {"x_test_interactive", "x_test_interactive_control"}
 # The Rust driver sends the malformed identifier to the core. The public

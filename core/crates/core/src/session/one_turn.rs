@@ -508,6 +508,9 @@ pub(crate) async fn run(
             #[cfg(test)]
             let consent = FIXTURE.try_with(|fixture| fixture.workspace_trusted).unwrap_or(consent);
             if let Some(failure) = &request.selector_failure { return Err((**failure).clone()); }
+            if request.max_turns.is_some() {
+                return Err(crate::turn_limit::unsupported("Configured runs cannot enforce max_turns."));
+            }
             let route = crate::providers::RunLaunch::select(&request, consent)?;
             if !crate::evidence::configured(request.provider, crate::operation::check_platform()?) {
                 return Err(Failure::new("unsupported_setting", crate::evidence::CONFIGURED_UNAVAILABLE));
@@ -589,6 +592,9 @@ pub(crate) async fn run(
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
                 text: failure.is_none().then(|| std::mem::take(&mut state.text)),
                 error: failure.map(|f| {
+                    if f.code == "limit_unsupported" {
+                        return f.to_json();
+                    }
                     let mut error = json!({"code": f.code, "message": f.message});
                     if request.provider == Provider::Codex
                         && f.code == "unsupported_setting"
@@ -599,7 +605,7 @@ pub(crate) async fn run(
                     error
                 }), native_session_id: None,
                 actual_model: state.model.take(), usage: None,
-                usage_summary, structured_output: None,
+                usage_summary, structured_output: None, partial_text: None,
             }
         })
     }).await;

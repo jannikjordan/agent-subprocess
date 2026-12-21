@@ -215,6 +215,21 @@ def native_tool_failure(
     return "unsupported_setting", f"{_NATIVE_MESSAGES[message_key]} {remedy}", reason, tool, remedy
 
 
+TURN_LIMIT_REMEDY = (
+    'Omit max_turns or use a worker and Claude CLI with verified native turn limits '
+    'for fresh ephemeral workspace_read runs on macOS.'
+)
+TURN_LIMIT_UPGRADE = "Upgrade the SDK and bundled core together or omit max_turns."
+
+
+def validate_max_turns(value: object) -> None:
+    """Validate the positive integer range shared with the core."""
+    from ._models import RunSettingError
+
+    if type(value) is not int or not 1 <= value <= _tables.MAX_TURNS:
+        raise RunSettingError("invalid_request", f"max_turns must be an integer from 1 to {_tables.MAX_TURNS}.")
+
+
 def preflight(request, *, eligible: Eligible = verified, os: str | None = None) -> None:
     """Refuse excluded S/T/D requests before allocating an operation or reading specs."""
     from ._models import RunSettingError
@@ -224,6 +239,20 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
         request.answer_deltas is True if name == "answer_deltas" else getattr(request, name) is not None
     ))
     tools = native_tool_selection(request.native_tools)
+    if request.max_turns is not None:
+        validate_max_turns(request.max_turns)
+        mode = RunMode(request.provider, host_os() if os is None else os, request.permissions,
+                       "resume" if request.resume_session_id is not None else request.session, features)
+        if ((mode.provider, mode.os, mode.permissions, mode.retention)
+                != ("claude", "darwin", "workspace_read", "ephemeral")
+                or features or tools or request.artifact_dir is not None
+                or request.workspace_trusted or request.answer_deltas is not False
+                or request.approval_policy is not None or request.approval_timeout_seconds is not None
+                or not eligible("max_turns", mode)):
+            raise RunSettingError(
+                "limit_unsupported", "Native turn limits (max_turns) are unverified for this run.",
+                remedy=TURN_LIMIT_REMEDY,
+            )
     if tools or request.artifact_dir is not None:
         try:
             _provider(request.provider)
@@ -423,8 +452,18 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         keep = "resume" if "resume" in names else "persistent" if "persistent" in names else retention
         opts = tuple(x for x in FEATURES if x in names)
         usage = tuple(x for x in _tables.RUN_USAGE_FEATURES if x in names)
+        limit = "max_turns" in names
+        if limit:
+            if (operation != "run" or info.provider != "claude" or host_os() != "darwin"
+                    or profile != "workspace_read" or keep != "ephemeral" or opts or tools
+                    or "native_tools" in names or any(x in names for x in ("auto_approve", "auto_deny"))
+                    or not verified("max_turns", RunMode(info.provider, host_os(), profile, keep, opts))
+                    or ("max_turns", profile, keep) not in facts.get("evidence", ())):
+                return "limit_unsupported", TURN_LIMIT_REMEDY
+            if "max_turns" not in hello:
+                return "limit_unsupported", TURN_LIMIT_UPGRADE
         if operation == "run":
-            if usage and (opts or tools or "native_tools" in names or approval_mode != "ask"
+            if usage and (opts or limit or tools or "native_tools" in names or approval_mode != "ask"
                           or any(x in names for x in ("auto_approve", "auto_deny"))):
                 return "unsupported_setting", usage_combination
             for policy in (x for x in names if x in ("auto_approve", "auto_deny")):
@@ -507,12 +546,12 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         if routes[key] is not None:
             return "unsupported_setting", routes[key]
         if operation == "run":
-            for opt in opts:
+            for opt in (*opts, *(("max_turns",) if limit else ())):
                 opt_key = f"{key}/{opt}"
                 if opt_key not in routes:
                     return "core_error", f"{label} {names[-1]} needs a worker advertising feature_checks. Upgrade the SDK and bundled core together."
                 if routes[opt_key] is not None:
-                    return "unsupported_setting", routes[opt_key]
+                    return "limit_unsupported" if opt == "max_turns" else "unsupported_setting", routes[opt_key]
         elif keep == "ephemeral" and facts.get("ephemeral_error"):
             return facts["ephemeral_error"]
         return None
@@ -554,7 +593,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 
     checks = []
     for name in registry:
-        if tools and not set((*selected, name)).intersection(_tables.RUN_USAGE_FEATURES):
+        if tools and not set((*selected, name)).intersection((*_tables.RUN_USAGE_FEATURES, "max_turns")):
             checks.append(native_status(name, (*selected, name), tools))
             continue
         failed = evaluate((*selected, name))
@@ -565,7 +604,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             message = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch."
         checks.append(FeatureStatus(name, failed is None, failed[0] if failed else None, message,
                                     facts.get("minimum_version") if operation == "interactive" and retention == "ephemeral" else None,
-                                    deferred))
+                                    deferred, remedy=TURN_LIMIT_REMEDY if failed and failed[0] == "limit_unsupported" else None))
     if operation == "run" or tools:
         checks.extend(native_status(name, selected, tuple(dict.fromkeys((*tools, name)))) for name in _NATIVE_RULES["tools"])
 

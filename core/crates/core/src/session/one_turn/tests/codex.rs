@@ -442,28 +442,54 @@ async fn configured_codex_only_finalizes_fields_with_evidence_after_completion()
 }
 
 #[tokio::test]
-async fn configured_codex_failure_after_completion_keeps_accepted_partial_counts() {
-    for late_increment in [false, true] {
+async fn configured_codex_late_sample_replaces_omitted_fields() {
+    for (failed, late) in [(false, true), (true, true), (true, false)] {
         let codex = Codex::new();
         let mut traffic = answer("Answer");
         traffic.insert(0, token_usage(ID, TURN, json!({"inputTokens":8, "outputTokens":2})));
         let mut steps = codex.turn(traffic);
         steps.iter_mut().find(|step| step["send"]["result"]["thread"]["id"] == ID)
             .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
-        if late_increment {
-            steps.push(token_usage(ID, TURN, json!({"outputTokens":3})));
+        if late {
+            steps.extend([
+                token_usage(ID, TURN, json!({"inputTokens":9, "outputTokens":3})),
+                token_usage(ID, TURN, json!({"outputTokens":3})),
+                token_usage(ID, TURN, json!({"inputTokens":9, "outputTokens":3})),
+                token_usage(ID, TURN, json!({"inputTokens":8, "outputTokens":4})),
+            ]);
         }
-        steps.push(completed("failed"));
+        if failed {
+            steps.push(completed("failed"));
+        }
         codex.script(steps);
         let mut request = codex.request();
         request.run_usage = true;
-        let (result, _) = codex.case.run(request, codex.case.fixture()).await;
-        assert_eq!(result["result"]["status"], "failed", "{result}");
-        assert_eq!(result["result"]["error"]["code"], "protocol_error");
+        let (result, frames) = codex.case.run(request, codex.case.fixture()).await;
+        if failed {
+            assert_eq!(result["result"]["status"], "failed", "{result}");
+            assert_eq!(result["result"]["error"]["code"], "protocol_error");
+        } else {
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        }
         let summary = &result["result"]["usage_summary"];
         assert_eq!(summary["turns"], 1);
-        assert_eq!(summary["input_tokens"], 8);
-        assert_eq!(summary["output_tokens"], if late_increment { 3 } else { 2 });
+        let readings: Vec<_> = frames.iter()
+            .filter(|frame| frame["kind"] == "usage")
+            .map(|frame| &frame["usage_summary"])
+            .collect();
+        if late {
+            assert!(summary["input_tokens"].is_null());
+            assert_eq!(summary["output_tokens"], 3);
+            assert_eq!(
+                readings.iter().map(|sample| sample["input_tokens"].as_u64()).collect::<Vec<_>>(),
+                [Some(8), None, Some(9), None],
+                "{frames:?}",
+            );
+            assert_eq!(readings.last().copied(), Some(summary));
+        } else {
+            assert_eq!(summary["input_tokens"], 8);
+            assert_eq!(summary["output_tokens"], 2);
+        }
         codex.assert_no_failed_assertions();
     }
 }

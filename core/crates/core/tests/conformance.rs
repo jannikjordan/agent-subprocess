@@ -84,7 +84,7 @@ const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// Opt-in request fields, which the harness sends as given.
-const OPT_IN_FIELDS: [&str; 8] = [
+const OPT_IN_FIELDS: [&str; 9] = [
     "output_schema",
     "session",
     "resume_session_id",
@@ -93,16 +93,22 @@ const OPT_IN_FIELDS: [&str; 8] = [
     "native_tools",
     "artifact_dir",
     "run_usage",
+    "max_turns",
 ];
 /// Values a core sends only for a request that carried the opt-in field
 /// named here (docs/protocol.md, Versioning): event kinds, result fields,
 /// error codes.
 const OPT_IN_EVENT_KINDS: [(&str, &str); 2] = [("report", "reports"), ("usage", "run_usage")];
-const OPT_IN_RESULT_FIELDS: [(&str, &str); 2] = [("structured_output", "output_schema"), ("usage_summary", "run_usage")];
-const OPT_IN_ERROR_CODES: [(&str, &str); 3] = [
+const OPT_IN_RESULT_FIELDS: [(&str, &str); 4] = [
+    ("structured_output", "output_schema"), ("usage_summary", "run_usage"),
+    ("limits_hit", "max_turns"), ("partial_text", "max_turns"),
+];
+const OPT_IN_ERROR_CODES: [(&str, &str); 5] = [
     ("output_invalid", "output_schema"),
     ("session_not_found", "resume_session_id"),
     ("session_busy", "resume_session_id"),
+    ("limit_turns", "max_turns"),
+    ("limit_unsupported", "max_turns"),
 ];
 /// The pseudo field for an interactive session: its operation frame opts
 /// into every interactive value at once.
@@ -432,7 +438,14 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
             .map(|entry| &entry["error"]),
     );
     for error in &errors {
-        if ["reason", "tool", "remedy"]
+        let code = error["code"].as_str().unwrap_or_default();
+        if code == "limit_unsupported" {
+            ensure!(
+                error["remedy"].as_str().is_some_and(|text| !text.is_empty())
+                    && error.get("tool").is_none() && error.get("reason").is_none(),
+                "inconsistent turn-limit error details: {error}"
+            );
+        } else if ["reason", "tool", "remedy"]
             .iter()
             .any(|key| error.get(key).is_some())
         {
@@ -446,7 +459,6 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
                 "unsolicited or incomplete native tool error: {error}"
             );
         }
-        let code = error["code"].as_str().unwrap_or_default();
         ensure!(
             !session_only_codes().iter().any(|only| only == code),
             "a run or inventory error with the session code {code}"

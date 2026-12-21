@@ -116,44 +116,37 @@ pub(crate) struct CumulativeUsage {
     live: Totals,
     live_seen: [bool; 5],
     recent: VecDeque<Totals>,
-    final_totals: Option<Totals>,
+    pre_completion_totals: Option<Totals>,
+    final_totals: Totals,
 }
 
 impl CumulativeUsage {
     pub(crate) fn observe(&mut self, total: Totals) -> bool {
-        // A replay of an earlier sample cannot establish final accounting.
-        const REPLAY_WINDOW: usize = 32;
         let old = total
             .0
             .iter()
             .zip(self.high_water.0)
             .any(|(next, last)| next.zip(last).is_some_and(|(next, last)| next < last));
-        if let Some(final_totals) = &mut self.final_totals {
-            // A regressing record cannot establish any final counts. A
-            // repeated field in a late record cannot confirm its live value.
+        if let Some(pre_completion) = self.pre_completion_totals {
+            // A regressing record or replay cannot replace final accounting.
             if old || self.recent.contains(&total) {
                 return false;
             }
-            let previous = self.high_water;
-            let verified = self.high_water.verify(total);
-            for (index, count) in final_totals.0.iter_mut().enumerate() {
-                if let Some(next) = verified.0[index]
-                    && (!self.live_seen[index] || previous.0[index].is_none_or(|last| next > last))
-                {
-                    *count = Some(next);
-                }
-            }
+            self.remember(total);
+            self.live = self.high_water.verify(total);
+            // Confirm only fields with evidence after completion. A field
+            // omitted here clears even a previously confirmed reading.
+            self.final_totals = Totals(std::array::from_fn(|index| {
+                self.live.0[index].filter(|next| {
+                    pre_completion.0[index].is_none_or(|last| *next > last)
+                })
+            }));
             return true;
         }
         if old && self.recent.contains(&total) {
             return false;
         }
-        if self.recent.back() != Some(&total) {
-            if self.recent.len() == REPLAY_WINDOW {
-                self.recent.pop_front();
-            }
-            self.recent.push_back(total);
-        }
+        self.remember(total);
         self.live = self.high_water.verify(total);
         for (seen, count) in self.live_seen.iter_mut().zip(self.live.0) {
             *seen |= count.is_some();
@@ -161,12 +154,26 @@ impl CumulativeUsage {
         true
     }
 
+    fn remember(&mut self, total: Totals) {
+        const REPLAY_WINDOW: usize = 32;
+        if self.recent.back() != Some(&total) {
+            if self.recent.len() == REPLAY_WINDOW {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(total);
+        }
+    }
+
     pub(crate) fn complete(&mut self) {
-        self.final_totals.get_or_insert_with(Totals::default);
+        self.pre_completion_totals.get_or_insert_with(|| {
+            Totals(std::array::from_fn(|index| {
+                self.high_water.0[index].filter(|_| self.live_seen[index])
+            }))
+        });
     }
 
     pub(crate) fn final_totals(&self) -> Totals {
-        self.final_totals.unwrap_or_default()
+        self.final_totals
     }
 }
 
@@ -206,13 +213,10 @@ impl ThreadUsage {
 
     fn publish(&mut self) -> Option<UsageObservation> {
         let live = self.cumulative.live;
-        let observation = if let Some(final_totals) = self.cumulative.final_totals {
-            let partial = Totals(std::array::from_fn(|index| {
-                final_totals.0[index].or(live.0[index])
-            }));
+        let observation = if self.cumulative.pre_completion_totals.is_some() {
             UsageObservation {
-                current: self.project(final_totals, Some(1)),
-                on_failure: self.project(partial, Some(1)),
+                current: self.project(self.cumulative.final_totals(), Some(1)),
+                on_failure: self.project(live, Some(1)),
             }
         } else {
             self.project(live, None).into()

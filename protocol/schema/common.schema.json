@@ -3,7 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/common.schema.json",
   "title": "Shared protocol definitions",
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
-  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage"],
+  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "max_turns"],
   "x-persistent-session-commands": ["set_mode", "set_title"],
   "x-native-tool-rules": {
     "tools": {
@@ -102,7 +102,7 @@
     "run_error_code": {
       "anyOf": [
         {"$ref": "#/$defs/error_code"},
-        {"enum": ["output_invalid"]}
+        {"enum": ["output_invalid", "limit_turns", "limit_unsupported"]}
       ]
     },
     "run_error": {
@@ -124,12 +124,17 @@
           "minLength": 1
         }
       },
-      "dependentRequired": {"tool": ["reason", "remedy"], "remedy": ["reason", "tool"]},
+      "dependentRequired": {"tool": ["reason", "remedy"]},
       "if": {"required": ["tool"]},
       "then": {"properties": {"code": {"enum": ["invalid_request", "unsupported_setting", "permission_denied"]}}},
       "else": {
-        "if": {"required": ["reason"]},
-        "then": {"properties": {"code": {"const": "unsupported_setting"}, "reason": {"const": "workspace_untrusted"}}}
+        "if": {"properties": {"code": {"const": "limit_unsupported"}}},
+        "then": {"required": ["remedy"], "not": {"required": ["reason"]}},
+        "else": {
+          "not": {"required": ["remedy"]},
+          "if": {"required": ["reason"]},
+          "then": {"properties": {"code": {"const": "unsupported_setting"}, "reason": {"const": "workspace_untrusted"}}}
+        }
       }
     },
     "error": {
@@ -315,6 +320,8 @@
         "usage": {
           "$ref": "#/$defs/usage"
         },
+        "limits_hit": {"const": ["max_turns"]},
+        "partial_text": {"type": "string", "maxLength": 4194304},
         "usage_summary": {
           "$ref": "#/$defs/run_usage",
           "description": "Final per-run usage when negotiated and at least one count is known.",
@@ -340,6 +347,11 @@
         }
       },
       "allOf": [
+        {
+          "if": {"properties": {"error": {"type": "object", "properties": {"code": {"const": "limit_turns"}}}}},
+          "then": {"required": ["limits_hit", "partial_text"], "properties": {"status": {"const": "failed"}, "provider": {"const": "claude"}}},
+          "else": {"not": {"anyOf": [{"required": ["limits_hit"]}, {"required": ["partial_text"]}]}}
+        },
         {
           "if": {"properties": {"provider": {"const": "claude"}}},
           "then": {"properties": {"error": {"not": {

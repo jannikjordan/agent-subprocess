@@ -8,9 +8,14 @@
   when their core supports the extension. SDK-local request tags follow
   events, approval receipts and the result. (#250)
   [Run usage and tags](docs/session-contract.md#run-usage-and-tags)
+- Added the opt-in `max_turns` contract and typed cutoff results. The
+  Claude print route awaits live qualification. (#250)
+  [Native turn limit](docs/session-contract.md#native-turn-limit)
 
 ### Fixed
 
+- Late Codex App Server usage updates clear omitted token counts in usage
+  events and terminal summaries. (#265)
 - The core gates Claude prompt writes on attestation when the reader has already observed an early `system/init`. [Session contract](docs/session-contract.md#workspace-and-modes)
 
 ## 0.11.0
