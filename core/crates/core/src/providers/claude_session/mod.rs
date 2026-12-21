@@ -1180,6 +1180,21 @@ impl<'a> Connection<'a> {
                 {
                     return Err(codec::invalid().into());
                 }
+                if self.events.collect_usage
+                    && self.settings.configured.is_some()
+                    && self.attested
+                    && self.native_id.is_some()
+                    && codec::id(&frame["uuid"]).is_ok()
+                    && codec::prompt_match(&frame, &self.turn.as_ref().unwrap().prompt_id) == Some(true)
+                    && let Some(result) = frame.as_object().filter(|result| crate::run_usage::claude_invocation(result))
+                    && result.get("subtype").and_then(Value::as_str).is_some()
+                    && result.get("is_error").and_then(Value::as_bool).is_some()
+                {
+                    self.events.send(ProviderEvent::RunUsage(crate::run_usage::RunUsage::claude(result))).await?;
+                }
+                if let Ok(id) = codec::id(&frame["uuid"]) {
+                    self.result_ids.insert(id.to_owned());
+                }
                 if self.settings.configured.is_some() && frame["is_error"] == true {
                     let failure = frame["errors"]
                         .as_array()
@@ -1210,9 +1225,6 @@ impl<'a> Connection<'a> {
                     _ if self.failed => "failed",
                     _ => return Err(codec::invalid().into()),
                 };
-                if let Ok(id) = codec::id(&frame["uuid"]) {
-                    self.result_ids.insert(id.to_owned());
-                }
                 let turn = self.turn.as_mut().unwrap();
                 self.events.stop_grants(turn.id);
                 turn.outcome = Some(outcome);

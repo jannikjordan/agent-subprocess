@@ -1,0 +1,310 @@
+//! Native accounting for one run. Provider totals are never combined across fields.
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::collections::{HashMap, VecDeque};
+
+pub(crate) const RUN_USAGE: &str = "run_usage";
+pub(crate) const LIVE_USAGE: &str = "live_usage";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct RunUsage {
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub turns: Option<u64>,
+    pub tool_calls: Option<u64>,
+}
+
+impl RunUsage {
+    pub(crate) fn known(self) -> Option<Self> {
+        (self != Self::default()).then_some(self)
+    }
+
+    pub(crate) fn claude(result: &Map<String, Value>) -> Self {
+        let count = |key| result.get("usage").and_then(|usage| usage[key].as_u64());
+        Self {
+            input_tokens: count("input_tokens"),
+            cached_input_tokens: count("cache_read_input_tokens"),
+            cache_write_input_tokens: count("cache_creation_input_tokens"),
+            output_tokens: count("output_tokens"),
+            turns: result.get("num_turns").and_then(Value::as_u64),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn codex_exec(usage: Option<&Value>) -> Self {
+        let count = |key| usage.and_then(|usage| usage[key].as_u64());
+        Self {
+            input_tokens: count("input_tokens"),
+            cached_input_tokens: count("cached_input_tokens"),
+            cache_write_input_tokens: count("cache_write_input_tokens"),
+            output_tokens: count("output_tokens"),
+            reasoning_tokens: count("reasoning_output_tokens"),
+            turns: Some(1),
+            ..Self::default()
+        }
+    }
+}
+
+/// A top-level result without the native replay markers.
+pub(crate) fn claude_invocation(result: &Map<String, Value>) -> bool {
+    ["parent_tool_use_id", "agent_id"]
+        .into_iter()
+        .all(|key| result.get(key).is_none_or(Value::is_null))
+        && result.get("isReplay").is_none_or(|value| *value == false)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Totals([Option<u64>; 5]);
+
+impl Totals {
+    pub(crate) const EMPTY_THREAD: Self = Self([Some(0); 5]);
+
+    pub(crate) fn verify(&mut self, total: Self) -> Self {
+        Self(std::array::from_fn(|index| {
+            let next = total.0[index]?;
+            let high_water = &mut self.0[index];
+            if high_water.is_some_and(|last| next < last) {
+                return None;
+            }
+            *high_water = Some(next);
+            Some(next)
+        }))
+    }
+
+    pub(crate) fn app_server(params: &Value) -> Self {
+        let total = &params["tokenUsage"]["total"];
+        Self(
+            [
+                "inputTokens",
+                "cachedInputTokens",
+                "cacheWriteInputTokens",
+                "outputTokens",
+                "reasoningOutputTokens",
+            ]
+            .map(|key| total[key].as_u64()),
+        )
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ThreadUsage {
+    baseline: Totals,
+    high_water: Totals,
+    latest: RunUsage,
+    recent: VecDeque<Totals>,
+}
+
+impl ThreadUsage {
+    pub(crate) fn new(baseline: Totals) -> Self {
+        Self {
+            baseline,
+            high_water: baseline,
+            ..Self::default()
+        }
+    }
+
+    /// Missing and regressing fields clear the reading while preserving their
+    /// last verified total for recovery. Repeated readings need no new event.
+    pub(crate) fn observe(&mut self, total: Totals) -> Option<RunUsage> {
+        // The native notification carries no sequence number. Ignore a
+        // repeated older snapshot when its counters prove it is stale.
+        const REPLAY_WINDOW: usize = 32;
+        let old = total
+            .0
+            .iter()
+            .zip(self.high_water.0)
+            .any(|(next, last)| next.zip(last).is_some_and(|(next, last)| next < last));
+        if old && self.recent.contains(&total) {
+            return None;
+        }
+        if self.recent.back() != Some(&total) {
+            if self.recent.len() == REPLAY_WINDOW {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(total);
+        }
+        let verified = self.high_water.verify(total);
+        let deltas =
+            std::array::from_fn(|index| verified.0[index]?.checked_sub(self.baseline.0[index]?));
+        let [
+            input_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            output_tokens,
+            reasoning_tokens,
+        ] = deltas;
+        self.replace(RunUsage {
+            input_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            output_tokens,
+            reasoning_tokens,
+            ..self.latest
+        })
+    }
+
+    pub(crate) fn complete(&mut self) -> Option<RunUsage> {
+        self.replace(RunUsage {
+            turns: Some(1),
+            ..self.latest
+        })
+    }
+
+    fn replace(&mut self, reading: RunUsage) -> Option<RunUsage> {
+        (std::mem::replace(&mut self.latest, reading) != reading).then_some(reading)
+    }
+}
+
+/// Exec has a single submitted input. Optional native IDs, when present,
+/// must agree with the thread and turn announced for that input.
+#[derive(Default)]
+pub(crate) struct ExecScope {
+    thread: Option<String>,
+    turn: Option<String>,
+    started: bool,
+    contradicted: bool,
+    tools: HashMap<String, bool>,
+    tools_incomplete: bool,
+}
+
+impl ExecScope {
+    pub(crate) fn thread(&mut self, thread: Option<&str>, resume: Option<&str>) {
+        if self.thread.is_some() && self.thread.as_deref() != thread
+            || resume.is_some() && thread != resume
+        {
+            self.contradicted = true;
+        }
+        self.thread = thread.map(str::to_owned);
+    }
+
+    pub(crate) fn start(&mut self, record: &Map<String, Value>) {
+        if !self.matches_thread(record)
+            || self.started && !Self::matches(record, "turn_id", self.turn.as_deref())
+        {
+            self.contradicted = true;
+        }
+        if !self.started {
+            self.turn = record
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        self.started = true;
+    }
+
+    fn matches(record: &Map<String, Value>, key: &str, expected: Option<&str>) -> bool {
+        record.get(key).is_none_or(|value| {
+            value
+                .as_str()
+                .zip(expected)
+                .is_some_and(|(reported, expected)| reported == expected)
+        })
+    }
+
+    fn matches_thread(&self, record: &Map<String, Value>) -> bool {
+        Self::matches(record, "thread_id", self.thread.as_deref())
+    }
+
+    pub(crate) fn item(&mut self, kind: &str, record: &Map<String, Value>) {
+        const MAX_TOOL_IDENTITIES: usize = 4096;
+        if !self.started
+            || !self.matches_thread(record)
+            || !Self::matches(record, "turn_id", self.turn.as_deref())
+            || self.tools_incomplete
+        {
+            return;
+        }
+        let Some(item) = record.get("item").and_then(Value::as_object) else {
+            self.tools_incomplete = true;
+            return;
+        };
+        if !self.matches_thread(item) || !Self::matches(item, "turn_id", self.turn.as_deref()) {
+            return;
+        }
+        match item.get("type").and_then(Value::as_str) {
+            Some("agent_message" | "reasoning" | "error") => return,
+            Some("command_execution" | "file_change" | "mcp_tool_call" | "web_search") => {}
+            _ => {
+                self.tools_incomplete = true;
+                return;
+            }
+        }
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| crate::protocol::is_wire_id(id));
+        if let Some(id) =
+            id.filter(|id| self.tools.len() < MAX_TOOL_IDENTITIES || self.tools.contains_key(*id))
+        {
+            *self.tools.entry(id.to_owned()).or_default() |= kind == "item.completed";
+        } else {
+            self.tools_incomplete = true;
+        }
+    }
+
+    pub(crate) fn completed(&self, record: &Map<String, Value>) -> Option<RunUsage> {
+        (self.thread.is_some()
+            && self.started
+            && !self.contradicted
+            && self.matches_thread(record)
+            && Self::matches(record, "turn_id", self.turn.as_deref()))
+        .then(|| RunUsage {
+            tool_calls: (!self.tools_incomplete && self.tools.values().all(|completed| *completed))
+                .then_some(self.tools.len() as u64),
+            ..RunUsage::codex_exec(record.get("usage"))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resumed_thread_usage_needs_a_per_field_baseline_and_checked_increments() {
+        let sample = |input, cached, output| {
+            Totals::app_server(&json!({
+                "tokenUsage":{"total":{"inputTokens":input,"cachedInputTokens":cached,"outputTokens":output}}
+            }))
+        };
+        let mut usage = ThreadUsage::new(sample(100, 4, Value::Null));
+        assert_eq!(
+            usage.observe(sample(99, 4, json!(10))),
+            Some(RunUsage {
+                cached_input_tokens: Some(0),
+                ..RunUsage::default()
+            })
+        );
+        assert_eq!(
+            usage.observe(sample(102, 3, json!(11))),
+            Some(RunUsage {
+                input_tokens: Some(2),
+                ..RunUsage::default()
+            })
+        );
+        assert_eq!(usage.observe(sample(99, 4, json!(10))), None);
+        let cleared = Totals::app_server(&json!({"tokenUsage":{"total":{"inputTokens":"bad"}}}));
+        assert_eq!(usage.observe(cleared), Some(RunUsage::default()));
+        assert_eq!(usage.observe(cleared), None);
+        assert_eq!(
+            usage.observe(sample(101, 5, json!(12))),
+            Some(RunUsage {
+                cached_input_tokens: Some(1),
+                ..RunUsage::default()
+            })
+        );
+        assert_eq!(
+            usage.observe(sample(103, 5, json!(12))),
+            Some(RunUsage {
+                input_tokens: Some(3),
+                cached_input_tokens: Some(1),
+                ..RunUsage::default()
+            })
+        );
+    }
+}

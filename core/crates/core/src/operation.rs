@@ -529,9 +529,10 @@ fn validate_output(
 
 impl RunState<'_> {
     fn record(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
-        let event = self
-            .decoder
-            .decode_with_report_budget(record, MAX_ANSWER_BYTES - self.answer_bytes)?;
+        let before = self.decoder.usage_summary;
+        let event = self.decoder.decode_with_report_budget(record, MAX_ANSWER_BYTES - self.answer_bytes);
+        self.publish_usage(before);
+        let event = event?;
         self.publish(event, true)?;
         let record = self.decoder.take_report_record();
         // The adapter accepted the original native bytes before editing
@@ -560,10 +561,13 @@ impl RunState<'_> {
         stop: &Stop,
         deadline: Instant,
     ) -> std::result::Result<Reply, Failure> {
+        let terminal = self.decoder.terminal;
+        let before = self.decoder.usage_summary;
+        let decoded = self.decoder.decode(record);
+        self.publish_usage(before);
         let schema = self.schema.as_mut().expect("schema route");
         schema.saw_record = true;
-        let terminal = self.decoder.terminal;
-        match self.decoder.decode(record) {
+        match decoded {
             Ok(event) => {
                 let visible = schema.malformed.is_none();
                 self.publish(event, visible)?;
@@ -583,6 +587,14 @@ impl RunState<'_> {
             Err(error) => return Err(error),
         }
         Ok(Reply::Nothing)
+    }
+
+    fn publish_usage(&self, before: Option<crate::run_usage::RunUsage>) {
+        if let Some(summary) = self.decoder.usage_summary
+            && Some(summary) != before
+        {
+            self.writer.event(RunEvent::Usage(summary));
+        }
     }
 
     fn publish(
@@ -934,6 +946,7 @@ impl RunOutcome {
             native_session_id: decoder.native_session_id,
             actual_model: decoder.actual_model,
             usage: decoder.usage,
+            usage_summary: decoder.usage_summary.and_then(crate::run_usage::RunUsage::known),
             structured_output: self.structured_output.filter(|_| error.is_none()),
         }
     }
@@ -948,7 +961,8 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     };
     let mut state = RunState {
         decoder: Decoder::new(request.provider, permissions)
-            .persistent(request.persistent, request.resume_session_id.as_deref()),
+            .persistent(request.persistent, request.resume_session_id.as_deref())
+            .collect_usage(request.run_usage),
         answer_bytes: 0,
         writer,
         claim: None,
@@ -1216,10 +1230,13 @@ async fn probe_provider(
                 Ok(json!({"route_checks": route_checks}))
             }
             .await;
+            // Observational usage receipts use the base route checks above.
+            // They add no provider flags or probe subprocesses.
+            let evidence = evidence::inventory_routes(provider);
             info.feature_checks = Some(json!({"run": optional_facts(json!({
                 "source": "base", "version": info.version, "compatible": info.compatible,
                 "problem": installation.problem, "capabilities": {},
-                "evidence": evidence::inventory_routes(provider),
+                "evidence": evidence,
                 "session": evidence::supports(provider, evidence::SESSION),
                 "deferred": ["account", "workspace", "runtime", "credentials"],
             }), optional)}));
@@ -2207,6 +2224,7 @@ mod schema_tests {
             output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),
             reports: WIRE_REPORTS.try_with(Clone::clone).ok(),
             answer_deltas: false,
+            run_usage: false,
         };
         let (output, sink) = io::pipe().unwrap();
         crate::process::start_test_spawner();

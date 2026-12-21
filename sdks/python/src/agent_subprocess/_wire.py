@@ -39,6 +39,7 @@ from ._models import (
     RunEvent,
     RunRequest,
     RunResult,
+    RunUsage,
     TaskReport,
     _ModelSelection,
 )
@@ -78,6 +79,7 @@ _RFC_3339 = re.compile(
 _EVENT_KINDS = ("started", "activity", "answer_delta", "answer_snapshot")
 # Opt-in request fields and the feature `hello` must list for each.
 _OPT_IN_FIELDS = {
+    "run_usage": "run_usage",
     "output_schema": "output_schema",
     "session": "session",
     "resume_session_id": "session",
@@ -107,14 +109,14 @@ def _reject(_value: object) -> bool:
 
 # Values a core sends only for a request that carried the opt-in field named
 # here (docs/protocol.md, Versioning). Unsolicited, each is a frame error.
-_OPT_IN_EVENT_KINDS = {"report": "reports"}
-_OPT_IN_EVENT_MEMBERS = {"report": "reports"}
+_OPT_IN_EVENT_KINDS = {"report": "reports", "usage": "run_usage"}
+_OPT_IN_EVENT_MEMBERS = {"report": "reports", "usage_summary": "run_usage"}
 _OPT_IN_ERROR_CODES = {
     "output_invalid": "output_schema",
     "session_not_found": "resume_session_id",
     "session_busy": "resume_session_id",
 }
-_OPT_IN_RESULT_FIELDS = {"structured_output": "output_schema", "artifacts": "artifact_dir"}
+_OPT_IN_RESULT_FIELDS = {"structured_output": "output_schema", "artifacts": "artifact_dir", "usage_summary": "run_usage"}
 _FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
 # How the core derives a status from the error code (docs/protocol.md).
@@ -1154,7 +1156,19 @@ _INVENTORY_ERROR = Field(
     _is_optional_object,
     inner={**_ERROR, **{key: _FORBIDDEN for key in ("reason", "tool", "remedy")}, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - _OPT_IN_ERROR_CODES.keys())))},
 )
+class _ClosedMembers(dict[str, Field]):
+    def get(self, key: str, default: Any = None) -> Field:  # type: ignore[override]
+        return super().get(key, _FORBIDDEN)
+
+
+_USAGE_COUNTS = tuple(RunUsage.__dataclass_fields__)
+_USAGE_COUNT = _whole(0)
+_USAGE_SUMMARY = Field(_is_object, required=False, inner=_ClosedMembers({
+    name: Field(lambda value: value is None or _USAGE_COUNT(value), required=False)
+    for name in _USAGE_COUNTS
+}))
 _RESULT = {
+    "usage_summary": _USAGE_SUMMARY,
     "run_id": Field(_matches(_RUN_ID)),
     "provider": Field(_one_of(*_PROVIDERS)),
     "status": Field(_one_of(*_RUN_STATUSES)),
@@ -1204,6 +1218,7 @@ _EVENT = {
     "provider": Field(_one_of(*_PROVIDERS)),
     "sequence": Field(_whole(1)),
     "kind": Field(_one_of(*_EVENT_KINDS, *_OPT_IN_EVENT_KINDS)),
+    "usage_summary": _USAGE_SUMMARY,
     "text": Field(_is_optional_str, required=False),
     "activity": Field(_is_optional_str, required=False),
     "report": Field(_is_object, required=False, inner=ExactPayload(MAX_REPORT_BYTES)),
@@ -1319,6 +1334,7 @@ class Finished:
     result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult | WorkspaceTrustResult | InstallResult
     truncated: bool = False
     opt_ins: frozenset[str] = frozenset()
+    synthesized: bool = False
 
 
 def _run_error(raw: dict[str, str] | None) -> RunError | None:
@@ -1342,6 +1358,10 @@ def _timestamp(raw: str | None) -> datetime | None:
     return moment
 
 
+def _run_usage(raw: dict[str, Any]) -> RunUsage:
+    return RunUsage(**{name: int(value) for name, value in raw.items() if value is not None})
+
+
 def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResult:
     if raw["run_id"] != run_id or raw["provider"] != provider:
         raise _bad_frame("The core answered for a different run.")
@@ -1354,6 +1374,9 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
     if raw["status"] != expected or (error is None) != (raw["text"] is not None):
         raise _bad_frame("The core sent a result that contradicts its status.")
     usage = raw.get("usage")
+    summary = _run_usage(raw["usage_summary"]) if "usage_summary" in raw else None
+    if summary == RunUsage():
+        raise _bad_frame("The core sent a terminal usage summary without a count.")
     output = raw.get("structured_output")
     artifacts = tuple(
         RunArtifact(Path(item["path"]), item["media_type"], int(item["byte_count"]))
@@ -1374,6 +1397,7 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
         usage=None if usage is None else {key: int(n) for key, n in usage.items()},
         structured_output=None if output is None else output.value(),
         artifacts=artifacts,
+        usage_summary=summary,
     )
 
 
@@ -1555,6 +1579,10 @@ class InboundFrames:
         """Require the extension on every entry after the request opts in."""
         self._operation_facts = True
 
+    def select_run_usage(self) -> None:
+        """Register the optional extension before sending the run request."""
+        self._opt_ins |= {"run_usage"}
+
     def select_credit(self, enabled: bool) -> None:
         """Use the shared command ledger for configured run controls."""
         assert self._controls is not None
@@ -1644,8 +1672,15 @@ class InboundFrames:
         report = None
         if frame["kind"] == "report" or "report" in frame:
             report = self._report(frame, text, activity)
+        usage = None
+        if frame["kind"] == "usage":
+            if "usage_summary" not in frame or frame.keys() & {"text", "activity", "report"}:
+                raise _bad_frame("The core sent an invalid usage event.")
+            usage = _run_usage(frame["usage_summary"])
+        elif "usage_summary" in frame:
+            raise _bad_frame("The core sent usage on a different event kind.")
         self._last_sequence = sequence
-        return RunEvent(run_id, provider, sequence, frame["kind"], text, activity, report=report)
+        return RunEvent(run_id, provider, sequence, frame["kind"], text, activity, report=report, usage_summary=usage)
 
     def _report(self, frame: dict[str, Any], text: str | None, activity: str | None) -> TaskReport:
         """Accept only a report of a declared type, alone on a report event."""

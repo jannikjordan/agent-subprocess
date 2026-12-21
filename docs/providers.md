@@ -30,6 +30,8 @@ for chat.
 | [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
+| [Typed run usage](#run-usage) | N | N | N | N | N | N |
+| [Pre-terminal run usage](#run-usage) | N | N | N | N | N | N |
 | [Structured output](#structured-output) [6] | S | S | S | S | S | S |
 | [Task reports](#task-reports) [6] | R | S | R | S | R | S |
 | [SDK to native CLI and back](#interactive-compatibility) [7] | S | S | S | S | S | S |
@@ -603,6 +605,29 @@ policies blocked unattended execution. The PowerShell bootstrap steps also
 failed to use the configured proxy. macOS still needs qualification.
 [Claude Code setup](https://code.claude.com/docs/en/setup) ·
 [Codex CLI setup](https://developers.openai.com/codex/cli/)
+
+## Run usage
+
+`RunResult.usage_summary` and the run `usage` event use the fields in the
+[session contract](session-contract.md#run-usage-and-tags). Qualification is
+pending on macOS, Linux and Windows. The source and timing below describe
+the adapter paths awaiting live verification.
+
+| Provider and route | Native counts and scope | Timing |
+| --- | --- | --- |
+| Claude restricted print, fresh ephemeral, fresh persistent and resume | `result.usage` and `result.num_turns` for the invocation. Cache reads and writes are separate from regular input. | At the attributable result. |
+| Claude configured ephemeral | Same counts for an attested, prompt-attributed top-level result, including a reported failure with counts. | At the attributable result. |
+| Codex restricted exec, fresh ephemeral, fresh persistent and resume | `turn.completed.usage` for the current exec turn. Cached input and reasoning are reported as portions of input and output respectively, pending live confirmation. | At native turn completion. |
+| Codex configured ephemeral | `thread/tokenUsage/updated` cumulative totals, less a same-thread pre-turn baseline. | Correlated updates and native completion, through the bounded close drain. |
+| Codex App Server native resume | Requires an actual same-thread pre-turn baseline. | Provider-only qualification. Public configured runs accept fresh ephemeral requests. |
+
+Use `list_providers(operation="run")` and
+`feature_status(operation="run", ...)` to check `run_usage` for terminal
+accounting and `live_usage` for pre-terminal samples. Each receipt covers
+default options for its profile and retention. Schema, reports, explicit
+deltas, native tool selections and approval policies need separate evidence.
+Missing evidence leaves counts opportunistic. The `workspace_read` profile
+is limited to macOS. [Live verification matrix](verification.md#run-usage-qualification)
 
 ## List providers and usage
 

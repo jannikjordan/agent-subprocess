@@ -93,6 +93,12 @@ run members.
   opt-in. The core omits it when the entry has no verified features.
   Requests without opt-in fields see the same statuses, codes, events,
   result fields and provider arguments as before.
+- The SDK adds `run_usage:true` to a run request when `hello.features`
+  lists `run_usage`. The core then may send `event.kind="usage"` and
+  `finished.result.usage_summary`. The usage event requires `usage_summary`
+  and omits `text`, `activity` and `report`. Other event kinds cannot carry
+  the summary. Both payloads use the same seven nullable unsigned 64-bit counts.
+  Requests without the opt-in receive legacy frames.
 - `answer_deltas=true` requires the `answer_deltas` hello bit. SDKs omit false;
   the core treats an explicit false as absent and rejects non-booleans.
   This bit adds a run selector, with no new event kind. Default Claude
@@ -120,6 +126,16 @@ run members.
   [opening](#opening) for retention checks. The release does not implement
   `reports` or `output_schema`. Later cores list both; see
   [structured output](#structured-output) and [task reports](#task-reports).
+
+A usage event replaces the previous reading. An all-null observation clears
+it. The core retains accepted accounting before trying to enqueue the event
+and omits the terminal summary if every count is unknown. A terminal result
+from the core is authoritative, including when it omits the summary. If the
+SDK must synthesize a terminal result, it uses the latest validated reading,
+including one dropped by the SDK event queue. Discovery rows for
+`run_usage` and `live_usage` use the existing
+`[feature, profile, retention]` shape and qualify default options.
+Request tags are local to the SDK and have no wire representation.
 
 ## Handshake
 

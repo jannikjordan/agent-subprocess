@@ -39,6 +39,7 @@
     "RunResult",
     "RunSettingError",
     "RunStatus",
+    "RunUsage",
     "Session",
     "SessionMode",
     "TaskReport",
@@ -707,6 +708,7 @@
         "answer_delta",
         "answer_snapshot",
         "report",
+        "usage",
         "finished"
       ]
     },
@@ -1139,7 +1141,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(run_id: str, provider: Literal['codex', 'claude'], sequence: int, kind: Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'report', 'finished'], text: str | None = None, activity: str | None = None, result: agent_subprocess.RunResult | None = None, report: agent_subprocess.TaskReport | None = None) -> None",
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], sequence: int, kind: Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'report', 'usage', 'finished'], text: str | None = None, activity: str | None = None, result: agent_subprocess.RunResult | None = None, report: agent_subprocess.TaskReport | None = None, usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None) -> None",
         "fields": [
           {
             "name": "run_id",
@@ -1164,7 +1166,7 @@
           },
           {
             "name": "kind",
-            "type": "Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'report', 'finished']",
+            "type": "Literal['started', 'activity', 'answer_delta', 'answer_snapshot', 'report', 'usage', 'finished']",
             "default": null,
             "default_factory": false,
             "repr": true
@@ -1196,6 +1198,20 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "usage_summary",
+            "type": "agent_subprocess.RunUsage | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
@@ -1207,7 +1223,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -1327,6 +1343,13 @@
             "default": "None",
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
@@ -1338,7 +1361,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = ()) -> None",
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = (), usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None) -> None",
         "fields": [
           {
             "name": "run_id",
@@ -1409,6 +1432,20 @@
             "default": "()",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "usage_summary",
+            "type": "agent_subprocess.RunUsage | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
@@ -1442,6 +1479,67 @@
         "timed_out",
         "cancelled"
       ]
+    },
+    "RunUsage": {
+      "kind": "class",
+      "doc": "Provider-reported counts attributable to one run.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(input_tokens: int | None = None, cached_input_tokens: int | None = None, cache_write_input_tokens: int | None = None, output_tokens: int | None = None, reasoning_tokens: int | None = None, turns: int | None = None, tool_calls: int | None = None) -> None",
+        "fields": [
+          {
+            "name": "input_tokens",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "cached_input_tokens",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "cache_write_input_tokens",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "output_tokens",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "reasoning_tokens",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "turns",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "tool_calls",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
     },
     "Session": {
       "kind": "class",
@@ -1517,7 +1615,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, text: str) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, text: str) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -1555,6 +1653,13 @@
             "repr": true
           },
           {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
             "name": "text",
             "type": "str",
             "default": null,
@@ -1571,7 +1676,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, text: str, truncated: bool = False) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, text: str, truncated: bool = False) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -1609,6 +1714,13 @@
             "repr": true
           },
           {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
             "name": "text",
             "type": "str",
             "default": null,
@@ -1632,7 +1744,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, request_id: str, approval_kind: str, decisions: tuple[str, ...], preview_complete: bool, action: dict[str, Any], call_id: str | None = None, truncated: bool = False) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, request_id: str, approval_kind: str, decisions: tuple[str, ...], preview_complete: bool, action: dict[str, Any], call_id: str | None = None, truncated: bool = False) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -1668,6 +1780,13 @@
             "default": "'approval_request'",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           },
           {
             "name": "request_id",
@@ -1728,7 +1847,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, request_id: str, reason: str, decision: str | None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, request_id: str, reason: str, decision: str | None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -1766,6 +1885,13 @@
             "repr": true
           },
           {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
             "name": "request_id",
             "type": "str",
             "default": null,
@@ -1796,7 +1922,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, review_id: str, call_id: str | None = None, status: str) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, review_id: str, call_id: str | None = None, status: str) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -1834,6 +1960,13 @@
             "repr": true
           },
           {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
             "name": "review_id",
             "type": "str",
             "default": null,
@@ -1864,7 +1997,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, review_id: str, call_id: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, review_id: str, call_id: str | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -1900,6 +2033,13 @@
             "default": "'approval_review_started'",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           },
           {
             "name": "review_id",
@@ -1966,7 +2106,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, command_id: str, outcome: str, error: agent_subprocess.SessionFailure | None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, command_id: str, outcome: str, error: agent_subprocess.SessionFailure | None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2004,6 +2144,13 @@
             "repr": true
           },
           {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
             "name": "command_id",
             "type": "str",
             "default": null,
@@ -2034,7 +2181,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, entries: tuple[dict[str, str], ...], truncated: bool = False) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, entries: tuple[dict[str, str], ...], truncated: bool = False) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2070,6 +2217,13 @@
             "default": "'plan'",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           },
           {
             "name": "entries",
@@ -2126,7 +2280,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, kind: str) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, kind: str, tags: collections.abc.Mapping[str, str] | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2162,6 +2316,13 @@
             "default": null,
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
@@ -2220,7 +2381,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, result: agent_subprocess.SessionResult) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, result: agent_subprocess.SessionResult) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2258,6 +2419,13 @@
             "repr": true
           },
           {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
             "name": "result",
             "type": "agent_subprocess.SessionResult",
             "default": null,
@@ -2274,7 +2442,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, reason: str, count: int | None = None, method: str | None = None, core_count: int | None = None, sdk_count: int | None = None, message: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, reason: str, count: int | None = None, method: str | None = None, core_count: int | None = None, sdk_count: int | None = None, message: str | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2310,6 +2478,13 @@
             "default": "'notice'",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           },
           {
             "name": "reason",
@@ -2555,7 +2730,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, state: str, approval_mode: str, native_session_id: str | None, model: str | None, cwd: str, title: str | None, title_source: str) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, state: str, approval_mode: str, native_session_id: str | None, model: str | None, cwd: str, title: str | None, title_source: str) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2591,6 +2766,13 @@
             "default": "'session'",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           },
           {
             "name": "state",
@@ -2651,7 +2833,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, title: str | None, title_source: str) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, title: str | None, title_source: str) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2689,6 +2871,13 @@
             "repr": true
           },
           {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
             "name": "title",
             "type": "str | None",
             "default": null,
@@ -2712,7 +2901,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, call_id: str, tool: str, category: str, status: str, input: Any = None, paths: tuple[str, ...] = (), command: str | None = None, cwd: str | None = None, output: str | None = None, exit_code: int | None = None, diff: str | None = None, parent_call_id: str | None = None, truncated: bool = False) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, call_id: str, tool: str, category: str, status: str, input: Any = None, paths: tuple[str, ...] = (), command: str | None = None, cwd: str | None = None, output: str | None = None, exit_code: int | None = None, diff: str | None = None, parent_call_id: str | None = None, truncated: bool = False) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2748,6 +2937,13 @@
             "default": "'tool_call'",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           },
           {
             "name": "call_id",
@@ -2850,7 +3046,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, outcome: str, error: agent_subprocess.SessionFailure | None, next_mode: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, outcome: str, error: agent_subprocess.SessionFailure | None, next_mode: str | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2888,6 +3084,13 @@
             "repr": true
           },
           {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
             "name": "outcome",
             "type": "str",
             "default": null,
@@ -2918,7 +3121,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, command_id: str) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, command_id: str) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -2956,6 +3159,13 @@
             "repr": true
           },
           {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
             "name": "command_id",
             "type": "str",
             "default": null,
@@ -2972,7 +3182,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, usage: dict[str, int] | None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, usage: dict[str, int] | None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3008,6 +3218,13 @@
             "default": "'usage'",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "tags",
+            "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           },
           {
             "name": "usage",

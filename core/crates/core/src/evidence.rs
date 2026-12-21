@@ -155,6 +155,7 @@ pub(crate) fn inventory_interactive(provider: Provider) -> Vec<&'static str> {
 }
 
 /// Content-free worker evidence for operation-aware inventory, including revocations.
+/// Usage receipts qualify default options and do not authorize any launch.
 pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
     let Some(platform) = crate::platform::current() else {
         return Vec::new();
@@ -165,7 +166,9 @@ pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
             row.1 == provider.name()
                 && row.2 == platform.name()
                 && !hooks::evidence_off(provider.name(), row.0)
-                && (row.3 != "user_cli" || configured(provider, platform))
+                && (row.3 != "user_cli" || configured(provider, platform)
+                    && (!matches!(row.0, crate::run_usage::RUN_USAGE | crate::run_usage::LIVE_USAGE)
+                        || row.4 == "ephemeral"))
         })
         .map(|row| vec![row.0, row.3, row.4])
         .collect();

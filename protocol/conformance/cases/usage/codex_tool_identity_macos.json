@@ -1,0 +1,164 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A Codex workspace read counts a tool identity once despite repeated item records.",
+  "tags": [
+    "macos_only"
+  ],
+  "operation": "run",
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Read task.md."
+    },
+    "permissions": "workspace_read",
+    "run_usage": true
+  },
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.171.0",
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "prolite"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "contains": [
+            "features.shell_tool=true",
+            "default_permissions='provider-proxy'",
+            "permissions.provider-proxy.network.enabled=false",
+            "shell_environment_policy.inherit='none'",
+            "--strict-config",
+            "--ignore-rules",
+            "chatgpt_base_url='https://chatgpt.com/backend-api/'",
+            "openai_base_url=''"
+          ],
+          "absent": [
+            "features.shell_tool=false"
+          ],
+          "absent_prefix": [
+            "--sandbox",
+            "-s"
+          ],
+          "contains_substring": [
+            "':workspace_roots'={'.'='read'}",
+            "':slash_tmp'='deny', ':tmpdir'='deny', '/private/var/tmp'='deny'"
+          ],
+          "suffix": [
+            "-"
+          ]
+        },
+        "steps": [
+          {
+            "read_stdin": {
+              "expect_prefix": "Read task.md"
+            }
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "test-thread"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.started",
+              "item": {
+                "type": "command_execution",
+                "id": "read-fixture"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "command_execution",
+                "id": "read-fixture"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "command_execution",
+                "id": "read-fixture"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "reasoning",
+                "text": "hidden"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "type": "agent_message",
+                "text": "Ready."
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "usage": {
+                "input_tokens": 2,
+                "internal": 42
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Ready.",
+      "usage_summary": {
+        "input_tokens": 2,
+        "cached_input_tokens": null,
+        "cache_write_input_tokens": null,
+        "output_tokens": null,
+        "reasoning_tokens": null,
+        "turns": 1,
+        "tool_calls": 1
+      }
+    },
+    "observed": {
+      "codex": {
+        "invocations": [
+          "help",
+          "help",
+          "account",
+          "run"
+        ]
+      }
+    },
+    "events": {
+      "contains_kinds": [
+        "usage"
+      ]
+    }
+  },
+  "requires": [
+    "run_usage"
+  ]
+}

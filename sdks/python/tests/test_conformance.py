@@ -321,17 +321,20 @@ def report_scenario(provider: str, marker: str) -> dict:
 def event_view(event) -> dict:
     # getattr: opt-in members exist only once their feature is supported.
     report = getattr(event, "report", None)
+    summary = getattr(event, "usage_summary", None)
     return {
         "sequence": event.sequence,
         "kind": event.kind,
         "text": event.text,
         "activity": event.activity,
         "report": None if report is None else {"name": report.name, "fields": dict(report.fields)},
+        "usage_summary": None if summary is None else asdict(summary),
     }
 
 
 def result_view(result) -> dict:
     error = result.error
+    summary = getattr(result, "usage_summary", None)
     return {
         "status": result.status,
         "text": result.text,
@@ -341,6 +344,7 @@ def result_view(result) -> dict:
         "native_session_id": result.native_session_id,
         "actual_model": result.actual_model,
         "usage": result.usage,
+        "usage_summary": None if summary is None else asdict(summary),
         "structured_output": getattr(result, "structured_output", None),
     }
 
@@ -459,7 +463,7 @@ class _CaseMixin(ScopedCoreTestMixin):
         self.assertEqual(view["status"], expected["status"], context)
         if "error" in expected:
             self.assert_error(view["error"], expected["error"], context)
-        for key in ("text", "native_session_id", "actual_model", "usage", "structured_output"):
+        for key in ("text", "native_session_id", "actual_model", "usage", "usage_summary", "structured_output"):
             if key in expected:
                 self.assert_json(view[key], expected[key], key)
         if "structured_output_json" in expected:
@@ -888,6 +892,10 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assert_observed(case, workspace)
         self.assertFalse((self.root / SHELL_RAN).exists(), "a batch shim or script ran through a shell")
         if not refused:
+            if "run_usage" not in spec:
+                # The raw-core cases without the opt-in still describe the
+                # legacy presentation. Public usage is checked by its cases.
+                events = [event for event in events if event.kind != "usage"]
             self.assert_events(expect.get("events", {}), events)
         self.assert_result(expect["result"], result)
         self.assert_redacted(

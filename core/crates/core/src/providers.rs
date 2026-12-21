@@ -5,6 +5,7 @@ use crate::evidence::{self, RunOptIn};
 use crate::failure::Failure;
 use crate::operation::check_answer_bytes;
 use crate::platform::{self, Platform};
+use crate::run_usage::{self, ExecScope, RunUsage};
 use crate::reports::{BlockId, Output as ReportOutput, Parser as ReportParser, ReportSpec};
 pub use crate::user_cli::child_environment;
 use serde::Deserialize;
@@ -833,7 +834,10 @@ const USAGE_SHAPE: Shape = Shape::Object(&[
     ("reasoning_output_tokens", Shape::Count),
 ]);
 
-const CODEX_ITEM: Shape = Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]);
+const CODEX_ITEM: Shape = Shape::Object(&[
+    ("type", Shape::Leaf), ("text", Shape::Leaf), ("id", Shape::Identity),
+    ("thread_id", Shape::Identity), ("turn_id", Shape::Identity),
+]);
 const CODEX_EVENT: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
     ("thread_id", Shape::Leaf),
@@ -998,6 +1002,7 @@ impl Shape {
 #[derive(Clone, Copy)]
 struct Projection {
     shape: &'static Shape,
+    accounting: &'static [(&'static str, Shape)],
     strict: bool,
 }
 
@@ -1068,9 +1073,18 @@ impl<'de> Visitor<'de> for Projection {
     fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Value, A::Error> {
         let mut kept = Map::new();
         while let Some(name) = members.next_key::<String>()? {
-            match self.shape.member(&name) {
+            let observed = self.accounting.iter()
+                .find(|(member, _)| *member == name)
+                .map(|(_, shape)| shape);
+            match self.shape.member(&name).or(observed) {
                 Some(shape) => {
                     if kept.contains_key(&name) {
+                        if observed.is_some() && self.shape.member(&name).is_none() {
+                            members.next_value::<IgnoredAny>()?;
+                            let ambiguous = if name == "num_turns" { Value::Null } else { Value::Bool(true) };
+                            kept.insert(name, ambiguous);
+                            continue;
+                        }
                         if self.strict
                             || (!matches!(shape, Shape::Identity)
                                 && (matches!(self.shape, Shape::Unique | Shape::Extended(..))
@@ -1084,7 +1098,7 @@ impl<'de> Visitor<'de> for Projection {
                             continue;
                         }
                     }
-                    kept.insert(name, members.next_value_seed(Self { shape, ..self })?);
+                    kept.insert(name, members.next_value_seed(Self { shape, accounting: &[], ..self })?);
                 }
                 None => {
                     members.next_value::<IgnoredAny>()?;
@@ -1118,6 +1132,7 @@ fn parse_value(text: &str, shape: &'static Shape) -> Option<Value> {
         text,
         Projection {
             shape,
+            accounting: &[],
             strict: false,
         },
     )
@@ -2048,6 +2063,9 @@ pub(crate) struct ReportRecord {
 const CLAUDE_WEB_SEARCH: &str = "WebSearch";
 
 pub struct Decoder {
+    collect_usage: bool,
+    exec_scope: ExecScope,
+    pub(crate) usage_summary: Option<RunUsage>,
     provider: Provider,
     permissions: Permission,
     pub text: Option<String>,
@@ -2094,6 +2112,9 @@ impl Decoder {
         Self {
             provider,
             permissions,
+            collect_usage: false,
+            exec_scope: ExecScope::default(),
+            usage_summary: None,
             text: None,
             native_session_id: None,
             actual_model: None,
@@ -2122,6 +2143,11 @@ impl Decoder {
             resume: resume.map(str::to_owned),
             ..self
         }
+    }
+
+    pub(crate) fn collect_usage(mut self, enabled: bool) -> Self {
+        self.collect_usage = enabled;
+        self
     }
 
     /// Accept Claude's synthetic result tool only on a schema launch.
@@ -2257,7 +2283,14 @@ impl Decoder {
         };
         let strict = self.provider == Provider::Claude && self.native_web_search;
         let shape = if strict { &NATIVE_CLAUDE_EVENT } else { shape };
-        let Some(Value::Object(event)) = parse_projection(text, Projection { shape, strict })
+        let accounting: &[(_, _)] = match (self.collect_usage, self.provider) {
+            (false, _) => &[],
+            (true, Provider::Codex) => &[("turn_id", Shape::Leaf)],
+            (true, Provider::Claude) => &[
+                ("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf), ("num_turns", Shape::Count),
+            ],
+        };
+        let Some(Value::Object(event)) = parse_projection(text, Projection { shape, accounting, strict })
         else {
             return Err(invalid_record());
         };
@@ -2419,18 +2452,30 @@ impl Decoder {
         {
             return Ok(None);
         }
+        if self.collect_usage && !self.terminal && matches!(kind, "item.started" | "item.completed") {
+            self.exec_scope.item(kind, event);
+        }
         match kind {
             "thread.started" => {
                 self.start();
                 self.native_session_id = token(event.get("thread_id"));
+                if self.collect_usage {
+                    self.exec_scope.thread(self.native_session_id.as_deref(), self.resume.as_deref());
+                }
             }
             "turn.started" => {
+                if self.collect_usage {
+                    self.exec_scope.start(event);
+                }
                 self.start();
                 return Ok(Some((EventKind::Activity, "turn_started".to_owned())));
             }
             "turn.completed" => {
                 self.complete()?;
                 self.usage = usage(event.get("usage"));
+                if self.collect_usage {
+                    self.usage_summary = self.exec_scope.completed(event);
+                }
                 if let Some(authority) = &self.codex_authority {
                     if self.output_schema {
                         self.text = authority.final_text().map(str::to_owned);
@@ -2723,7 +2768,25 @@ impl Decoder {
             None
         };
         self.complete()?;
-        self.native_session_id = token(event.get("session_id")).or(self.native_session_id.take());
+        // The print invocation submits one text input and does not request
+        // replay. Correlate with the init before updating the legacy identity.
+        let result_id = token(event.get("session_id"));
+        if self.collect_usage
+            && self.claude_initialized
+            && result_id.is_some()
+            && result_id == self.native_session_id
+            && self.resume.as_ref().is_none_or(|resume| Some(resume) == result_id.as_ref())
+            && run_usage::claude_invocation(event)
+            && event.get("subtype").and_then(Value::as_str).is_some()
+            && event.get("is_error").and_then(Value::as_bool).is_some()
+        {
+            let mut summary = RunUsage::claude(event);
+            if self.permissions == Permission::PromptOnly && !self.native_web_search && !self.output_schema {
+                summary.tool_calls = Some(0);
+            }
+            self.usage_summary = Some(summary);
+        }
+        self.native_session_id = result_id.or(self.native_session_id.take());
         self.usage = usage(event.get("usage"));
         if let Some(failure) = schema_failure {
             self.error = Some(failure);

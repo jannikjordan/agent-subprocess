@@ -1,0 +1,92 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Claude print usage attribution with a nested result and unchanged legacy counts.",
+  "operation": "run",
+  "requires": [
+    "run_usage"
+  ],
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Synthetic."
+    },
+    "run_usage": true
+  },
+  "fake": {
+    "claude": {
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Synthetic."
+            }
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "session_id": "00000000-0000-4000-8000-000000000250",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "session_id": "00000000-0000-4000-8000-000000000250",
+              "is_error": false,
+              "result": "Ready.",
+              "num_turns": 2,
+              "usage": {
+                "input_tokens": 0,
+                "cache_read_input_tokens": 2,
+                "cache_creation_input_tokens": 3,
+                "output_tokens": 5
+              },
+              "parent_tool_use_id": "parent"
+            }
+          }
+        ]
+      },
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "max"
+        },
+        "expect_argv": {
+          "equals": [
+            "--safe-mode",
+            "--restricted",
+            "auth",
+            "status",
+            "--json"
+          ]
+        }
+      },
+      "version": "2.1.330 (Claude Code)"
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "started",
+        "activity",
+        "answer_snapshot",
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "succeeded",
+      "text": "Ready.",
+      "usage": {
+        "input_tokens": 0,
+        "cache_read_input_tokens": 2,
+        "cache_creation_input_tokens": 3,
+        "output_tokens": 5
+      }
+    }
+  }
+}

@@ -91,7 +91,7 @@ class PublicEventTest(unittest.TestCase):
                 if kind == "notice":
                     specified.update(("core_count", "sdk_count"))
                 self.assertEqual(
-                    set(model) - {"session_ref", "provider", "sequence", "kind", "turn_id"},
+                    set(model) - {"session_ref", "provider", "sequence", "kind", "turn_id", "tags"},
                     specified,
                 )
                 self.assertTrue(cls.__dataclass_params__.frozen)

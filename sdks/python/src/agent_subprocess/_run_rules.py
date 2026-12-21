@@ -416,11 +416,17 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     label = _label("provider", info.provider)
     retention = "resume" if resume else session
 
+    usage_combination = "Run usage evidence covers default options for the selected profile and retention."
+
     def evaluate(names):
         profile = "user_cli" if permissions == "user_cli" or "user_cli" in names else "workspace_read" if "workspace_read" in names else permissions
         keep = "resume" if "resume" in names else "persistent" if "persistent" in names else retention
         opts = tuple(x for x in FEATURES if x in names)
+        usage = tuple(x for x in _tables.RUN_USAGE_FEATURES if x in names)
         if operation == "run":
+            if usage and (opts or tools or "native_tools" in names or approval_mode != "ask"
+                          or any(x in names for x in ("auto_approve", "auto_deny"))):
+                return "unsupported_setting", usage_combination
             for policy in (x for x in names if x in ("auto_approve", "auto_deny")):
                 from ._approval_policy import check
                 failed = selection(profile, "persistent" if keep == "resume" else keep, None)
@@ -447,7 +453,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 return "unsupported_setting", 'Interactive sessions require permissions="user_cli" and workspace_trusted=True.'
             if keep == "ephemeral" and any(name in _tables.PERSISTENT_SESSION_COMMANDS for name in names):
                 return "unsupported_setting", 'This control requires session="persistent". Use session="persistent" to change the mode or title.'
-            if opts or "workspace_read" in names:
+            if opts or usage or "workspace_read" in names:
                 return "unsupported_setting", "Run-only features are unavailable for interactive sessions. Use operation=\"run\"."
             if any(x in names for x in ("auto_approve", "auto_deny")):
                 from ._approval_policy import check
@@ -460,6 +466,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         if operation == "run" and any(x in names for x in ("auto_approve", "auto_deny")) and "approval_policy" not in hello:
             return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
         bits = [*(opts if operation == "run" else ("interactive",))]
+        if usage:
+            bits.append("run_usage")
         if operation == "run" and profile == "user_cli":
             bits.append("run_user_cli")
         if keep != "ephemeral":
@@ -481,7 +489,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         if operation == "run":
             if profile == "user_cli" and ("run_user_cli", "user_cli", "ephemeral") not in facts["evidence"]:
                 return "unsupported_setting", CONFIGURED_UNAVAILABLE
-            for opt in opts:
+            for opt in (*opts, *usage):
                 if (opt, profile, keep) not in facts["evidence"]:
                     return "unsupported_setting", f"Use a worker with verified {opt} for {label} {profile} and {keep}."
             if keep != "ephemeral" and not facts["session"]:
@@ -512,6 +520,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     tools = native_tool_selection(native_tools)
 
     def native_status(name, names, selection):
+        if any(feature in _tables.RUN_USAGE_FEATURES for feature in names):
+            return FeatureStatus(name, False, "unsupported_setting", usage_combination, live_verified=False)
         profile = "user_cli" if "user_cli" in names or operation == "interactive" else (
             "workspace_read" if "workspace_read" in names else permissions
         )
@@ -544,7 +554,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 
     checks = []
     for name in registry:
-        if tools:
+        if tools and not set((*selected, name)).intersection(_tables.RUN_USAGE_FEATURES):
             checks.append(native_status(name, (*selected, name), tools))
             continue
         failed = evaluate((*selected, name))

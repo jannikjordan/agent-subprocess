@@ -1,5 +1,7 @@
 {
-  "$comment": "The routes list records passing live receipts. The separate native_tool_candidates list records routes approved for provisional runtime checks without a live receipt. scripts/gen_protocol_tables.py generates the core's and each SDK's copy; a route without a row is unverified. The core may still switch a row off at runtime. Clean explicit answer_deltas rows are Claude only; configured delta cells require their own qualification; clean Codex D is refused by rule, and default Claude streaming is independent of explicit D.",
+  "$comment": "The routes list records passing live receipts. usage_routes records passing default-option run usage receipts. Live usage requires a pre-terminal native sample. The separate native_tool_candidates list records routes approved for provisional runtime checks without a live receipt. scripts/gen_protocol_tables.py generates the core's and each SDK's copy; a route without a row is unverified. The core may still switch a row off at runtime. Clean explicit answer_deltas rows are Claude only; configured delta cells require their own qualification; clean Codex D is refused by rule, and default Claude streaming is independent of explicit D.",
+  "usage_features": ["run_usage", "live_usage"],
+  "usage_routes": [],
   "native_tool_candidates": [
     {"tool": "web_search", "provider": "claude", "os": "darwin", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "live_verified": false},
     {"tool": "web_search", "provider": "claude", "os": "linux", "operation": "run", "permissions": "prompt_only", "retention": "ephemeral", "live_verified": false},

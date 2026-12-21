@@ -1,0 +1,218 @@
+"""Public run usage and SDK-local metadata against fake peers."""
+
+import asyncio
+from collections.abc import Mapping
+from dataclasses import asdict, replace
+import json
+import os
+from pathlib import Path
+import pickle
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from _binaries import fake_core
+from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations
+from agent_subprocess import Client, CommandResult, Prompt, RunEvent, RunRequest, RunResult, RunUsage
+from agent_subprocess import _client, _core
+from agent_subprocess._wire import InboundFrames, WireError
+from test_operation_discovery import entry, statuses
+
+
+RUN = "usage-case"
+HELLO = dict(type="hello", protocol=1, core_version="0.11.0")
+
+
+def usage(sequence, **counts):
+    return dict(type="event", run_id=RUN, provider="codex", sequence=sequence,
+                kind="usage", usage_summary=counts)
+
+
+def finished(**fields):
+    return dict(type="finished", result=dict(run_id=RUN, provider="codex",
+                status="succeeded", text="Ready.", error=None, **fields))
+
+
+def request_read(root):
+    reads = read_observations(root / "observed.jsonl")
+    return b"".join(bytes.fromhex(item["hex"]) for item in reads if item["event"] == "read")
+
+
+class UsageWireTest(unittest.TestCase):
+    def decode(self, frame, negotiated=True):
+        inbound = InboundFrames(RUN, "codex")
+        inbound.accept(json.dumps(HELLO).encode())
+        if negotiated:
+            inbound.select_run_usage()
+        return inbound.accept(json.dumps(frame).encode())
+
+    def test_usage_requires_solicitation_and_its_own_payload(self):
+        for frame in (usage(1, turns=1), finished(usage_summary={"turns": 1})):
+            with self.assertRaises(WireError):
+                self.decode(frame, negotiated=False)
+        for value in (None, [], {"x": 1}, {"turns": True}, {"turns": -1},
+                      {"turns": 2**64}, {"turns": 1.5}):
+            for frame in ({**usage(1), "usage_summary": value}, finished(usage_summary=value)):
+                with self.subTest(value=value), self.assertRaises(WireError):
+                    self.decode(frame)
+        for field in ("text", "activity", "report"):
+            with self.assertRaises(WireError):
+                self.decode({**usage(1), field: None})
+        with self.assertRaises(WireError):
+            self.decode(finished(usage_summary={"turns": None}))
+        missing = usage(1)
+        del missing["usage_summary"]
+        with self.assertRaises(WireError):
+            self.decode(missing)
+        with self.assertRaises(WireError):
+            self.decode({**usage(1), "kind": "started"})
+        self.assertEqual(self.decode(usage(1, input_tokens=0, output_tokens=2**64 - 1)).usage_summary,
+                         RunUsage(input_tokens=0, output_tokens=2**64 - 1))
+
+    def test_discovery_qualifies_only_default_route_and_cadence(self):
+        profile, retention = "prompt_only", "ephemeral"
+        terminal = ("run_usage", profile, retention)
+        live = ("live_usage", profile, retention)
+        for hello, evidence, expected in (
+            ((), [terminal, live], (False, False)),
+            (("run_usage",), [], (False, False)),
+            (("run_usage",), [terminal], (True, False)),
+            (("run_usage",), [terminal, live], (True, True)),
+        ):
+            candidate = entry("claude", bits=("feature_checks", "output_schema", "answer_deltas", *hello))
+            facts = dict(candidate._feature_checks)
+            facts["run"] = tuple((key, tuple(evidence) if key == "evidence" else value)
+                                 for key, value in facts["run"])
+            object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
+            checks = statuses(candidate)
+            self.assertEqual(tuple(checks[name].available for name in ("run_usage", "live_usage")), expected)
+            for option in ("output_schema", "answer_deltas", "auto_deny"):
+                checks = statuses(candidate, selected=(option,))
+                self.assertFalse(checks["run_usage"].available)
+                self.assertFalse(checks["live_usage"].available)
+            self.assertFalse(statuses(candidate, native_tools=("web_search",))["run_usage"].available)
+            self.assertEqual(tuple(item.name for item in candidate.feature_status()), ("output_schema", "reports", "answer_deltas"))
+
+    def test_older_pickle_state_uses_trailing_defaults(self):
+        receipt = CommandResult(session_ref=RUN, provider="codex", sequence=1, turn_id=None,
+                                command_id="reply", outcome="accepted", error=None)
+        request = RunRequest("codex", ".", Prompt.text("Synthetic."))
+        for item, new_count in ((request, 1), (RunEvent(RUN, "codex", 1, "started"), 2),
+                                (RunResult(RUN, "codex", "failed"), 2), (receipt, 1)):
+            restored = object.__new__(type(item))
+            restored.__setstate__(item.__getstate__()[:-new_count])
+            self.assertEqual(restored, item)
+
+
+class RunMetadataTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
+    async def simulate(self, root, frames, advertised=True):
+        binary = root / ("test-core.exe" if os.name == "nt" else "test-core")
+        hello = {**HELLO, "features": ["run_usage"] if advertised else []}
+        steps = [{"emit": hello}, {"read_stdin": {"lines": 1}}, *({"emit": frame} for frame in frames)]
+        install_sidecar(fake_core(), binary, {"stdin": "on_demand", "steps": steps}, "observed.jsonl")
+        self.enterContext(patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}))
+        self.enterContext(patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN)))
+        return Client()
+
+    async def test_old_core_receives_no_usage_flag_and_tags_stay_local(self):
+        async with self.case_directory() as directory:
+            root = Path(directory).resolve()
+            client = await self.simulate(root, [finished()], advertised=False)
+            tags = {"opaque": "tag-secret"}
+            with self.assertLogs("agent_subprocess", level="DEBUG") as logs:
+                async with client.start(RunRequest("codex", root, Prompt.text("Synthetic."), tags=tags)) as run:
+                    tags["opaque"] = "changed"
+                    events = [event async for event in run.events()]
+                    result = await run.wait()
+            self.assertIsNone(result.usage_summary)
+            self.assertEqual(dict(result.tags), {"opaque": "tag-secret"})
+            self.assertIs(events[-1].tags, result.tags)
+            self.assertIs(events[-1].result, result)
+            with self.assertRaises(TypeError):
+                result.tags["opaque"] = "changed"
+            copied = asdict(result)
+            self.assertEqual(copied["tags"], {"opaque": "tag-secret"})
+            copied["tags"]["opaque"] = "detached"
+            self.assertEqual(result.tags["opaque"], "tag-secret")
+            self.assertEqual(pickle.loads(pickle.dumps(events[-1])), events[-1])
+            for value in (events, logs.output, read_observations(root / "observed.jsonl")):
+                self.assertNotIn("tag-secret", repr(value))
+            self.assertNotIn("run_usage", json.loads(request_read(root)))
+            self.assertNotIn(b"tag-secret", request_read(root))
+
+    async def test_overflow_preserves_latest_usage_for_synthetic_settlement(self):
+        async with self.case_directory() as directory:
+            root = Path(directory).resolve()
+            activity = [dict(type="event", run_id=RUN, provider="codex", sequence=i,
+                             kind="activity", activity="working") for i in range(2, 133)]
+            client = await self.simulate(root, [usage(1, turns=1), *activity, usage(133, output_tokens=0)])
+            async with client.start(RunRequest("codex", root, Prompt.text("Synthetic."), tags={"job": "1"})) as run:
+                result = await run.wait()
+                events = [event async for event in run.events()]
+            self.assertEqual(result.error.code, "core_error")
+            self.assertEqual(result.usage_summary, RunUsage(output_tokens=0))
+            self.assertEqual(events[0].usage_summary, RunUsage(turns=1))
+            self.assertEqual(events[-2].activity, "stream_truncated")
+            self.assertTrue(all(event.tags is result.tags for event in events))
+            self.assertIs(json.loads(request_read(root))["run_usage"], True)
+
+    async def test_core_result_remains_authoritative_and_null_sample_clears(self):
+        for frames, expected in (
+            ([usage(1, turns=1), finished()], None),
+            ([usage(1, turns=1), finished(usage_summary={"output_tokens": 2})], RunUsage(output_tokens=2)),
+            ([usage(1, turns=1), usage(2, turns=None)], None),
+        ):
+            with self.subTest(frames=frames):
+                async with self.case_directory() as directory:
+                    root = Path(directory).resolve()
+                    client = await self.simulate(root, frames)
+                    async with client.start(RunRequest("codex", root, Prompt.text("Synthetic."))) as run:
+                        events = [event async for event in run.events()]
+                        result = await run.wait()
+                    self.assertEqual(result.usage_summary, expected)
+                    self.assertIs(events[-1].result, result)
+
+    async def test_invalid_tags_never_spawn_and_iteration_is_bounded(self):
+        class LargeTags(Mapping):
+            visits = 0
+
+            def __len__(self):
+                raise AssertionError("Tag validation does not ask for a length.")
+
+            def __getitem__(self, key):
+                return ""
+
+            def __iter__(self):
+                for i in range(100):
+                    self.visits += 1
+                    yield str(i)
+
+        oversized = LargeTags()
+        request = RunRequest("codex", ".", Prompt.text("Synthetic."))
+        invalid = (oversized, [("x", "y")], {"": ""}, {4: ""}, {"x": object()},
+                   {"x": "\ud800"}, {"é" * 33: ""}, {"x": "é" * 129},
+                   {str(i): "a" * 256 for i in range(8)})
+        with patch.object(_core, "_spawn_core", side_effect=AssertionError("unexpected spawn")) as spawn:
+            for tags in invalid:
+                async with Client().start(replace(request, tags=tags)) as run:
+                    events = [event async for event in run.events()]
+                    result = await run.wait()
+                self.assertEqual(result.error.code, "invalid_request", result)
+                self.assertEqual(events, [RunEvent(run.run_id, "codex", 1, "finished", result=result)])
+            self.assertEqual(oversized.visits, 17)
+            spawn.assert_not_called()
+
+    async def test_concurrent_tag_snapshots_remain_distinct_on_pre_hello_failure(self):
+        async with self.case_directory() as directory:
+            root = Path(directory).resolve()
+            tags = {"é" * 32: "é" * 128}
+            request = RunRequest("codex", root, Prompt.text("Synthetic."), tags=tags)
+            with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(root / "missing")}):
+                async with Client().start(request) as first:
+                    tags["other"] = "second"
+                    async with Client().start(request) as second:
+                        a, b = await asyncio.gather(first.wait(), second.wait())
+            self.assertEqual(dict(a.tags), {"é" * 32: "é" * 128})
+            self.assertEqual(dict(b.tags), tags)
+            self.assertEqual(a.error.code, "core_error")
+            self.assertNotEqual(a.run_id, b.run_id)

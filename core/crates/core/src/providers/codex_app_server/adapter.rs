@@ -8,6 +8,7 @@ use crate::operation::{check_executable, check_platform, find_installation};
 use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
 use crate::providers::{Provider, is_session_id, missing_session_failure};
+use crate::run_usage::{ThreadUsage, Totals};
 use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
     Transport, approval, transport,
@@ -318,6 +319,9 @@ struct Connection<'a> {
     answer_deltas: bool,
     /// The subscription plan this connection proved; later account reports must match it.
     account_plan: Option<String>,
+    usage_baseline: Totals,
+    baseline_high_water: Totals,
+    baseline_turn: Option<String>,
 }
 
 struct Rename {
@@ -379,6 +383,9 @@ impl<'a> Connection<'a> {
             configured: server.configured,
             answer_deltas: server.answer_deltas,
             account_plan: None,
+            usage_baseline: Totals::default(),
+            baseline_high_water: Totals::default(),
+            baseline_turn: None,
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
@@ -481,6 +488,16 @@ impl<'a> Connection<'a> {
             })
             .ok_or_else(|| Failure::protocol("Codex returned an invalid session ID."))?;
         connection.thread = thread.to_owned();
+        if events.collect_usage && let Some(turns) = opened["thread"]["turns"].as_array() {
+            if request.resume.is_none() && turns.is_empty() {
+                connection.usage_baseline = Totals::EMPTY_THREAD;
+            } else if request.resume.is_some()
+                && let Some(last) = turns.last()
+                && last["status"] == "completed"
+            {
+                connection.baseline_turn = last["id"].as_str().filter(|id| crate::protocol::is_wire_id(id)).map(str::to_owned);
+            }
+        }
         if let Some(error) = connection.early_settings.remove(thread) {
             return Err(error.failure().into());
         }
@@ -705,6 +722,9 @@ impl<'a> Connection<'a> {
                     self.server_request(id, &method, params.unwrap_or(Value::Null), None)
                         .await?;
                 }
+                Message::Notification { method, params: Some(params) } => {
+                    self.observe_idle_usage(&method, &params);
+                }
                 Message::Notification { .. } => {}
                 _ => return Err(exchange_failure(method, ExchangeError::UnexpectedResponse).into()),
             }
@@ -904,10 +924,12 @@ impl<'a> Connection<'a> {
                                 "threadId": self.thread,
                                 "input": [{"type":"text", "text":text}],
                             });
+                            let usage = self.events.collect_usage.then(|| ThreadUsage::new(self.usage_baseline));
                             let (start, revoked) = self.writer.turn_start(params, Arc::clone(self.events), id).map_err(write_failure)?;
                             turn = Some(Turn {
                                 id, start: Some(start), start_by: Some(Instant::now() + CONTROL_TIMEOUT),
                                 revoked: Some(revoked),
+                                usage,
                                 ..Turn::default()
                             });
                         }
@@ -1057,6 +1079,15 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
+    fn observe_idle_usage(&mut self, method: &str, params: &Value) {
+        if method == "thread/tokenUsage/updated"
+            && params["threadId"] == self.thread
+            && self.baseline_turn.as_ref().is_some_and(|id| params["turnId"] == *id)
+        {
+            self.usage_baseline = self.baseline_high_water.verify(Totals::app_server(params));
+        }
+    }
+
     async fn handle_confirmed(&mut self, message: Message, turn: Option<&mut Turn>) -> Result<()> {
         match message {
             Message::Request { id, method, params } => {
@@ -1120,6 +1151,8 @@ impl<'a> Connection<'a> {
                     _ => {
                         if let Some(turn) = turn {
                             self.turn_notification(turn, &method, params).await?;
+                        } else {
+                            self.observe_idle_usage(&method, &params);
                         }
                     }
                 }
@@ -1152,6 +1185,9 @@ impl<'a> Connection<'a> {
         if self.configured && turn.ended() {
             return turn.ended_notification(method, &params, self.events).await;
         }
+        if method == "thread/tokenUsage/updated" {
+            turn.observe_usage(&params, self.events).await?;
+        }
         if method == "turn/completed" {
             if turn.native.as_deref() != Some(turn_id(&params)?) {
                 return Ok(());
@@ -1163,6 +1199,9 @@ impl<'a> Connection<'a> {
             }
             if self.configured && outcome == "completed" {
                 turn.check_success(&params["turn"]["error"])?;
+                if let Some(summary) = turn.usage.as_mut().and_then(ThreadUsage::complete) {
+                    self.events.send(ProviderEvent::RunUsage(summary)).await?;
+                }
             }
             turn.outcome = Some(outcome);
             self.events.stop_grants(turn.id);
@@ -1410,9 +1449,19 @@ struct Turn {
     failure: Option<Failure>,
     early: Vec<Message>,
     early_bytes: usize,
+    usage: Option<ThreadUsage>,
 }
 
 impl Turn {
+    async fn observe_usage(&mut self, params: &Value, events: &ProviderEvents) -> Result<()> {
+        if self.matches(params)
+            && let Some(summary) = self.usage.as_mut().and_then(|usage| usage.observe(Totals::app_server(params)))
+        {
+            events.send(ProviderEvent::RunUsage(summary)).await?;
+        }
+        Ok(())
+    }
+
     fn observe_error(&mut self, params: &Value) -> Result<()> {
         if !self.matches(params) {
             return Ok(());
@@ -1512,6 +1561,8 @@ impl Turn {
                     self.check_success(&params["turn"]["error"])?;
                 }
             }
+        } else if method == "thread/tokenUsage/updated" {
+            self.observe_usage(params, events).await?;
         } else if method == "error" {
             self.observe_error(params)?;
         } else if self.matches(params)

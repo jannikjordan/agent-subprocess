@@ -173,6 +173,20 @@ Clock samples alone, tied observations, commentary alone and a snapshot arriving
 after completion do not prove native streaming. Gate C must repeat the public
 Python timing and cancel checks on each candidate before enabling its cell.
 
+## Run accounting
+
+Configured runs can deliver optional `RunUsage` readings alongside answer
+and approval events. Claude attributes counts using the attested session,
+a unique result ID and the prompt UUID. Codex subtracts an observed baseline
+from each cumulative field. A proved fresh empty thread starts at zero.
+Only notifications for the confirmed thread and turn contribute, including
+a final update received during close. An unknown baseline leaves that field
+unknown. [Provider routes](providers.md#run-usage)
+
+The SDK attaches request tags to approval cards, approval resolutions and
+command receipts, including the value returned by `Session.reply()`.
+[Run tags](session-contract.md#run-usage-and-tags)
+
 ## Startup checks and result metadata
 
 Claude sends the prompt after the correlated initialize response confirms manual

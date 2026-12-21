@@ -18,6 +18,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::Instant;
 
+use crate::run_usage::{RUN_USAGE, RunUsage};
+
 pub const PROTOCOL: u32 = 1;
 /// The opt-in request features this core implements on the wire, sent in
 /// `hello`. An SDK sends an opt-in field only when its feature is listed.
@@ -27,6 +29,7 @@ pub const FEATURES: &[&str] = &[
     "operation_facts_v1",
     "install_cli",
     "run_user_cli",
+    RUN_USAGE,
     "session",
     "interactive",
     "interactive_event_credit",
@@ -75,6 +78,7 @@ pub struct RunFrame {
     /// The exact report specification, compiled once the route is eligible.
     pub(crate) reports: Option<Box<RawValue>>,
     pub(crate) answer_deltas: bool,
+    pub(crate) run_usage: bool,
     pub(crate) native_web_search: bool,
 }
 
@@ -386,6 +390,11 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
             },
             output_schema: raw_object(frame, "output_schema")?,
             reports: raw_object(frame, "reports")?,
+            run_usage: match frame.get(RUN_USAGE) {
+                None => false,
+                Some(Value::Bool(true)) => true,
+                _ => return Err(()),
+            },
             native_web_search: frame
                 .get("native_tools")
                 .and_then(Value::as_array)
@@ -776,6 +785,7 @@ const RUN: &[Field] = &[
     raw_payload("output_schema"),
     raw_payload("reports"),
     payload("answer_deltas"),
+    payload(RUN_USAGE),
     payload("native_tools"),
     payload("artifact_dir"),
     payload("approval_policy"),
@@ -1092,6 +1102,7 @@ enum Pending {
 pub(crate) enum RunEvent {
     Plain(EventKind, Option<String>),
     Report(TaskReport),
+    Usage(RunUsage),
 }
 
 struct RunEventFrame<'a> {
@@ -1099,6 +1110,7 @@ struct RunEventFrame<'a> {
     kind: &'static str,
     provider: &'static str,
     report: Option<TaskReport>,
+    usage_summary: Option<RunUsage>,
     run_id: &'a str,
     sequence: u64,
     text: Option<String>,
@@ -1107,7 +1119,9 @@ struct RunEventFrame<'a> {
 impl Serialize for RunEventFrame<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut frame = serializer.serialize_map(None)?;
-        frame.serialize_entry("activity", &self.activity)?;
+        if self.usage_summary.is_none() {
+            frame.serialize_entry("activity", &self.activity)?;
+        }
         frame.serialize_entry("kind", self.kind)?;
         frame.serialize_entry("provider", self.provider)?;
         if let Some(report) = &self.report {
@@ -1115,7 +1129,11 @@ impl Serialize for RunEventFrame<'_> {
         }
         frame.serialize_entry("run_id", self.run_id)?;
         frame.serialize_entry("sequence", &self.sequence)?;
-        frame.serialize_entry("text", &self.text)?;
+        if let Some(summary) = self.usage_summary {
+            frame.serialize_entry("usage_summary", &summary)?;
+        } else {
+            frame.serialize_entry("text", &self.text)?;
+        }
         frame.serialize_entry("type", "event")?;
         frame.end()
     }
@@ -1128,6 +1146,7 @@ impl RunEvent {
             kind: "started",
             provider: run.provider.name(),
             report: None,
+            usage_summary: None,
             run_id: &run.run_id,
             sequence,
             text: None,
@@ -1145,6 +1164,10 @@ impl RunEvent {
                 frame.kind = "report";
                 frame.report = Some(report);
             }
+            Self::Usage(summary) => {
+                frame.kind = "usage";
+                frame.usage_summary = Some(summary);
+            }
         }
         frame
     }
@@ -1159,6 +1182,7 @@ pub(crate) struct RunResult {
     pub(crate) native_session_id: Option<String>,
     pub(crate) actual_model: Option<String>,
     pub(crate) usage: Option<Map<String, Value>>,
+    pub(crate) usage_summary: Option<RunUsage>,
     // Keep exact decimals out of serde_json::Value through the final write.
     pub(crate) structured_output: Option<Box<RawValue>>,
 }
@@ -1177,6 +1201,9 @@ impl Serialize for RunResult {
         }
         result.serialize_entry("text", &self.text)?;
         result.serialize_entry("usage", &self.usage)?;
+        if let Some(summary) = self.usage_summary {
+            result.serialize_entry("usage_summary", &summary)?;
+        }
         result.end()
     }
 }
@@ -1545,6 +1572,9 @@ impl Writer {
         match self.shared.0.lock().unwrap().next()? {
             Pending::Event(RunEvent::Plain(kind, text)) => {
                 Some(json!({"kind":kind.name(),"text":text}))
+            }
+            Pending::Event(RunEvent::Usage(summary)) => {
+                Some(json!({"kind":"usage","usage_summary":summary}))
             }
             Pending::Session(frame, _) => Some(frame),
             _ => None,
@@ -2008,6 +2038,7 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         native_session_id: None,
         actual_model: None,
         usage: None,
+        usage_summary: None,
         structured_output: None,
     }
 }
@@ -2407,6 +2438,7 @@ mod tests {
                 Pending::Barrier(_) => "commands_done",
                 Pending::Event(RunEvent::Plain(kind, _)) => kind.name(),
                 Pending::Event(RunEvent::Report(_)) => "report",
+                Pending::Event(RunEvent::Usage(_)) => "usage",
                 Pending::Session(..) => "session_event",
             });
         }
@@ -2702,6 +2734,7 @@ mod tests {
             native_session_id: None,
             actual_model: None,
             usage: None,
+        usage_summary: None,
             structured_output: None,
         });
         tokio::time::advance(std::time::Duration::from_secs(6)).await;

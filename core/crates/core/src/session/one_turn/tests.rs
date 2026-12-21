@@ -1146,6 +1146,62 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn configured_claude_usage_requires_exact_attribution_and_keeps_failures() {
+        for case_name in ["exact", "failure", "unattributed", "wrong_prompt", "wrong_session",
+                          "missing_result_id", "nested", "replay"] {
+            let (case, mut request, fixture) = setup(None, None);
+            request.run_usage = true;
+            edit(&case, |value| {
+                let steps = value["session"]["script"].as_array_mut().unwrap();
+                steps[2]["capture"] = json!({"prompt":"/uuid"});
+                let frame = &mut steps[5]["send"];
+                frame["user_message_uuid"] = json!({"$var":"prompt"});
+                frame["usage"] = json!({"input_tokens":8,"cache_read_input_tokens":0,
+                    "cache_creation_input_tokens":"bad","output_tokens":5});
+                frame["num_turns"] = json!(2);
+                match case_name {
+                    "failure" => {
+                        frame["is_error"] = json!(true);
+                        frame["subtype"] = json!("error_during_execution");
+                        frame["errors"] = json!(["rate limit"]);
+                    }
+                    "unattributed" => { frame.as_object_mut().unwrap().remove("user_message_uuid"); }
+                    "missing_result_id" => { frame.as_object_mut().unwrap().remove("uuid"); }
+                    "wrong_prompt" => frame["user_message_uuid"] = json!("other"),
+                    "wrong_session" => frame["session_id"] = json!("other"),
+                    "nested" => frame["parent_tool_use_id"] = json!("parent"),
+                    "replay" => frame["isReplay"] = json!(true),
+                    _ => {}
+                }
+                if case_name == "nested" {
+                    let mut valid = steps[5].clone();
+                    let valid = valid["send"].as_object_mut().unwrap();
+                    valid.remove("parent_tool_use_id");
+                    valid.remove("usage");
+                    valid.remove("num_turns");
+                    valid.remove("user_message_uuid");
+                    steps.push(json!({"send":valid}));
+                }
+            });
+            let (result, frames) = case.run(request, fixture).await;
+            let summary = &result["result"]["usage_summary"];
+            if matches!(case_name, "exact" | "failure") {
+                assert_eq!(summary["input_tokens"], 8, "{case_name}: {result}");
+                assert_eq!(summary["cached_input_tokens"], 0);
+                assert!(summary["cache_write_input_tokens"].is_null());
+                assert_eq!(summary["turns"], 2);
+                assert!(frames.iter().any(|frame| frame["usage_summary"] == *summary));
+            } else {
+                assert!(summary.is_null(), "{case_name}: {result}");
+                assert!(frames.iter().all(|frame| frame["kind"] != "usage"));
+            }
+            if case_name == "failure" {
+                assert_eq!(result["result"]["error"]["code"], "quota_exceeded");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn configured_claude_completes_a_tool_only_turn_with_empty_text() {
         for result_text in [None, Some("")] {
             let (case, request, fixture) = setup(None, None);

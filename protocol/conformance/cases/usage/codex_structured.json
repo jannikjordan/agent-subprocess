@@ -1,0 +1,118 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Codex accounting is independent of the structured projection.",
+  "operation": "run",
+  "run_evidence": [
+    {
+      "feature": "output_schema",
+      "provider": "codex",
+      "permissions": "prompt_only",
+      "retention": "ephemeral",
+      "present": true
+    }
+  ],
+  "requires": [
+    "output_schema",
+    "run_usage"
+  ],
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Return the synthetic count."
+    },
+    "output_schema_json": "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"additionalProperties\":false}",
+    "run_usage": true
+  },
+  "fake": {
+    "codex": {
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "plus"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "contains": [
+            "--ephemeral"
+          ]
+        },
+        "record_file_arg": "--output-schema",
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Return the synthetic count."
+            }
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "current-thread"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started",
+              "turn_id": "current-turn"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "id": "final",
+                "type": "agent_message",
+                "phase": "final_answer",
+                "text": "{\"n\":9007199254740993.0}"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "turn_id": "current-turn",
+              "usage": {
+                "input_tokens": 7,
+                "cached_input_tokens": 2,
+                "output_tokens": 0,
+                "reasoning_output_tokens": 0
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "structured_output_json": "{\"n\":9007199254740993}",
+      "usage_summary": {
+        "input_tokens": 7,
+        "cached_input_tokens": 2,
+        "cache_write_input_tokens": null,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "turns": 1,
+        "tool_calls": 0
+      }
+    },
+    "observed": {
+      "codex": {
+        "recorded_file": {
+          "absent_after": true,
+          "json_text": "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}},\"required\":[\"n\"],\"additionalProperties\":false}"
+        }
+      }
+    },
+    "events": {
+      "contains_kinds": [
+        "usage"
+      ]
+    }
+  }
+}

@@ -108,6 +108,10 @@
       "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "answer_deltas"}}}}
     },
     {
+      "if": {"required": ["request"], "properties": {"request": {"required": ["run_usage"]}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "run_usage"}}}}
+    },
+    {
       "if": {
         "properties": {
           "operation": {
@@ -709,6 +713,7 @@
           ]
         },
         "answer_deltas": {"$ref": "run.schema.json#/properties/answer_deltas"},
+        "run_usage": {"$ref": "run.schema.json#/properties/run_usage"},
         "native_tools": {"type": "array", "items": {"type": "string"}},
         "artifact_dir": {"$ref": "run.schema.json#/properties/artifact_dir"},
         "reports": {
@@ -764,7 +769,8 @@
             "answer_delta",
             "answer_snapshot",
             "finished",
-            "report"
+            "report",
+            "usage"
           ]
         },
         "text": {
@@ -773,6 +779,7 @@
         "activity": {
           "type": "string"
         },
+        "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
         "report": {
           "description": "A report event's report: its name and typed fields.",
           "type": "object",
@@ -997,6 +1004,7 @@
             "usage": {
               "$ref": "common.schema.json#/$defs/usage"
             },
+            "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
             "structured_output": {
               "description": "Opt-in output_schema: the provider-validated object, or null.",
               "type": [
@@ -1234,6 +1242,7 @@
         "operation_facts_v1",
         "install_cli",
         "run_user_cli",
+        "run_usage",
         "session",
         "interactive",
         "interactive_event_credit",
