@@ -16,7 +16,7 @@ Permission = Literal["prompt_only", "workspace_read", "user_cli"]
 SessionMode = Literal["ephemeral", "persistent"]
 RunStatus = Literal["succeeded", "failed", "timed_out", "cancelled"]
 EventKind = Literal[
-    "started", "activity", "answer_delta", "answer_snapshot", "report", "finished"
+    "started", "activity", "answer_delta", "answer_snapshot", "report", "usage", "finished"
 ]
 ReportFieldType = Literal["string", "number", "integer", "boolean"]
 
@@ -181,6 +181,7 @@ class RunRequest(_ModelSelection, _RunInput):
     workspace_trusted: bool = field(default=False, kw_only=True)
     native_tools: tuple[str, ...] | list[str] = field(default=(), kw_only=True)
     artifact_dir: str | Path | None = field(default=None, repr=False, kw_only=True)
+    tags: Mapping[str, str] | None = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -364,6 +365,19 @@ class RunArtifact:
 
 
 @dataclass(frozen=True, slots=True)
+class RunUsage:
+    """Provider-reported counts attributable to one run."""
+
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    cache_write_input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    turns: int | None = None
+    tool_calls: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RunResult:
     """The terminal outcome, with a structured object after opted-in success."""
 
@@ -377,6 +391,8 @@ class RunResult:
     usage: dict[str, int] | None = None
     structured_output: dict[str, object] | None = field(default=None, repr=False)
     artifacts: tuple[RunArtifact, ...] = ()
+    usage_summary: RunUsage | None = None
+    tags: Mapping[str, str] | None = field(default=None, repr=False)
 
     __setstate__ = _restore_slots
 
@@ -393,5 +409,7 @@ class RunEvent:
     activity: str | None = None
     result: RunResult | None = None
     report: TaskReport | None = field(default=None, repr=False)
+    usage_summary: RunUsage | None = None
+    tags: Mapping[str, str] | None = field(default=None, repr=False)
 
     __setstate__ = _restore_slots

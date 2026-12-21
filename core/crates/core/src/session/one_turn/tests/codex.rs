@@ -329,6 +329,196 @@ fn answer(text: &str) -> Vec<Value> {
     ]
 }
 
+fn token_usage(thread: &str, turn: &str, total: Value) -> Value {
+    notify("thread/tokenUsage/updated", json!({
+        "threadId":thread, "turnId":turn,
+        "tokenUsage":{"total":total,"last":{"inputTokens":9999}},
+    }))
+}
+
+#[tokio::test]
+async fn configured_codex_usage_correlates_early_and_late_snapshots() {
+    for baseline_known in [false, true] {
+        let codex = Codex::new();
+        let sample = |input: u64, output: Value| {
+            token_usage(ID, TURN, json!({"inputTokens":input,"outputTokens":output}))
+        };
+        let mut traffic = answer("Answer");
+        traffic.insert(0, token_usage(OTHER, TURN, json!({"inputTokens":99})));
+        traffic.insert(1, token_usage(ID, "wrong-turn", json!({"inputTokens":99})));
+        traffic.insert(2, sample(6, json!(null)));
+        traffic.insert(3, sample(6, json!(null)));
+        traffic.insert(4, sample(3, json!(0)));
+        let mut steps = codex.turn(traffic);
+        if baseline_known {
+            steps.iter_mut().find(|step| step["send"]["result"]["thread"]["id"] == ID)
+                .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
+        }
+        let start = steps.iter().position(|step| step["send"]["result"]["turn"]["id"] == TURN).unwrap();
+        steps.insert(start, sample(5, json!(0)));
+        steps.push(sample(7, json!(2)));
+        steps.push(token_usage(ID, "wrong-turn", json!({"inputTokens":99})));
+        codex.script(steps);
+        let mut request = codex.request();
+        request.run_usage = true;
+        let (result, frames) = codex.case.run(request, codex.case.fixture()).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert_eq!(result["result"]["usage"], Value::Null);
+        let usage = &result["result"]["usage_summary"];
+        assert_eq!(usage["turns"], 1);
+        assert_eq!(usage["input_tokens"], if baseline_known { json!(7) } else { Value::Null });
+        assert_eq!(usage["output_tokens"], if baseline_known { json!(2) } else { Value::Null });
+        let readings: Vec<_> = frames.iter().filter(|frame| frame["kind"] == "usage")
+            .map(|frame| &frame["usage_summary"]).collect();
+        if baseline_known {
+            assert_eq!(readings.iter().map(|sample| sample["input_tokens"].as_u64()).collect::<Vec<_>>(),
+                       [Some(5), Some(6), None, None, Some(7)], "{frames:?}");
+            assert_eq!(readings[0]["output_tokens"], 0);
+            assert!(readings[1]["output_tokens"].is_null());
+        } else {
+            assert_eq!(readings.len(), 1);
+        }
+        codex.assert_no_failed_assertions();
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_completion_without_a_final_increment_clears_live_counts() {
+    for replay in [false, true] {
+        let codex = Codex::new();
+        let sample = token_usage(ID, TURN, json!({"inputTokens":8, "outputTokens":0}));
+        let mut traffic = answer("Answer");
+        traffic.insert(0, sample.clone());
+        let mut steps = codex.turn(traffic);
+        steps.iter_mut().find(|step| step["send"]["result"]["thread"]["id"] == ID)
+            .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
+        if replay {
+            steps.push(sample);
+        }
+        codex.script(steps);
+        let mut request = codex.request();
+        request.run_usage = true;
+        let (result, frames) = codex.case.run(request, codex.case.fixture()).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        let summary = &result["result"]["usage_summary"];
+        assert_eq!(summary["turns"], 1);
+        assert!(summary["input_tokens"].is_null());
+        assert!(summary["output_tokens"].is_null());
+        assert!(frames.iter().any(|frame| frame["usage_summary"]["input_tokens"] == 8));
+        assert_eq!(frames.iter().filter(|frame| frame["kind"] == "usage").last().unwrap()["usage_summary"], *summary);
+        codex.assert_no_failed_assertions();
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_only_finalizes_fields_with_evidence_after_completion() {
+    let codex = Codex::new();
+    let sample = |input, output| {
+        token_usage(ID, TURN, json!({"inputTokens":input, "outputTokens":output}))
+    };
+    let mut traffic = answer("Answer");
+    traffic.insert(0, sample(8, 2));
+    let mut steps = codex.turn(traffic);
+    steps.iter_mut().find(|step| step["send"]["result"]["thread"]["id"] == ID)
+        .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
+    steps.extend([sample(8, 1), sample(8, 3)]);
+    codex.script(steps);
+    let mut request = codex.request();
+    request.run_usage = true;
+    let (result, frames) = codex.case.run(request, codex.case.fixture()).await;
+    assert_eq!(result["result"]["status"], "succeeded", "{result}");
+    let summary = &result["result"]["usage_summary"];
+    assert_eq!(summary["turns"], 1);
+    assert!(summary["input_tokens"].is_null());
+    assert_eq!(summary["output_tokens"], 3);
+    let final_readings: Vec<_> = frames.iter()
+        .filter_map(|frame| frame.get("usage_summary"))
+        .filter(|reading| reading["turns"] == 1)
+        .collect();
+    assert_eq!(final_readings.len(), 2, "{frames:?}");
+    assert!(final_readings[0]["output_tokens"].is_null());
+    assert_eq!(final_readings[1], summary);
+    codex.assert_no_failed_assertions();
+}
+
+#[tokio::test]
+async fn configured_codex_failure_after_completion_keeps_accepted_partial_counts() {
+    for late_increment in [false, true] {
+        let codex = Codex::new();
+        let mut traffic = answer("Answer");
+        traffic.insert(0, token_usage(ID, TURN, json!({"inputTokens":8, "outputTokens":2})));
+        let mut steps = codex.turn(traffic);
+        steps.iter_mut().find(|step| step["send"]["result"]["thread"]["id"] == ID)
+            .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
+        if late_increment {
+            steps.push(token_usage(ID, TURN, json!({"outputTokens":3})));
+        }
+        steps.push(completed("failed"));
+        codex.script(steps);
+        let mut request = codex.request();
+        request.run_usage = true;
+        let (result, _) = codex.case.run(request, codex.case.fixture()).await;
+        assert_eq!(result["result"]["status"], "failed", "{result}");
+        assert_eq!(result["result"]["error"]["code"], "protocol_error");
+        let summary = &result["result"]["usage_summary"];
+        assert_eq!(summary["turns"], 1);
+        assert_eq!(summary["input_tokens"], 8);
+        assert_eq!(summary["output_tokens"], if late_increment { 3 } else { 2 });
+        codex.assert_no_failed_assertions();
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_usage_survives_failure_cancel_and_deadline() {
+    for expected in ["failed", "cancelled", "timed_out"] {
+        let codex = Codex::new();
+        let mut traffic = vec![token_usage(ID, TURN, json!({"inputTokens":8}))];
+        if expected == "failed" {
+            traffic.push(completed("failed"));
+        } else {
+            traffic.extend([
+                json!({
+                    "expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},
+                    "timeout_ms":FIXTURE_BUDGET.as_millis(),
+                }),
+                json!({"send":{"id":9,"result":{}}}),
+                completed("interrupted"),
+            ]);
+        }
+        let mut steps = codex.turn(traffic);
+        steps.iter_mut().find(|step| step["send"]["result"]["thread"]["id"] == ID)
+            .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
+        codex.script(steps);
+        let mut request = codex.request();
+        request.run_usage = true;
+        let (result, _) = codex.case.run_controlled(request, codex.case.fixture(), vec![],
+            |writer, stop, _| async move {
+                if expected == "failed" {
+                    return;
+                }
+                poll_fixture(|| {
+                    writer.take_event_for_one_turn_test()
+                        .filter(|frame| frame["kind"] == "usage")
+                })
+                .await
+                .expect("usage recorded before stopping the run");
+                if expected == "timed_out" {
+                    // Expire the run only after accounting, without racing the
+                    // fake's wall-clock timeout while it awaits the interrupt.
+                    tokio::time::pause();
+                    tokio::time::advance(FIXTURE_BUDGET).await;
+                    tokio::time::resume();
+                } else {
+                    stop.request(StopReason::Cancel);
+                }
+            }).await;
+        assert_eq!(result["result"]["status"], expected, "{result}");
+        assert_eq!(result["result"]["usage_summary"]["input_tokens"], 8);
+        assert!(result["result"]["usage_summary"]["turns"].is_null());
+        codex.assert_no_failed_assertions();
+    }
+}
+
 #[tokio::test]
 async fn configured_discovery_launches_only_the_qualified_candidate() {
     let codex = Codex::new();

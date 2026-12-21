@@ -1,0 +1,128 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Codex accounting is independent of the reports projection.",
+  "operation": "run",
+  "run_evidence": [
+    {
+      "feature": "reports",
+      "provider": "codex",
+      "permissions": "prompt_only",
+      "retention": "ephemeral",
+      "present": true
+    }
+  ],
+  "requires": [
+    "reports",
+    "run_usage"
+  ],
+  "request": {
+    "provider": "codex",
+    "prompt": {
+      "text": "Report the synthetic milestone."
+    },
+    "reports": {
+      "reports": [
+        {
+          "name": "milestone",
+          "fields": {
+            "step": "string"
+          }
+        }
+      ]
+    },
+    "run_usage": true
+  },
+  "fake": {
+    "codex": {
+      "account": {
+        "result": {
+          "account": {
+            "type": "chatgpt",
+            "planType": "plus"
+          },
+          "requiresOpenaiAuth": true
+        }
+      },
+      "run": {
+        "expect_argv": {
+          "contains": [
+            "--ephemeral"
+          ]
+        },
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Report the synthetic milestone."
+            }
+          },
+          {
+            "emit": {
+              "type": "thread.started",
+              "thread_id": "current-thread"
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.started",
+              "turn_id": "current-turn"
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "id": "progress",
+                "type": "agent_message",
+                "text": "Working.\n@@report {\"name\":\"milestone\",\"fields\":{\"step\":\"probe\"}}"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "item.completed",
+              "item": {
+                "id": "final",
+                "type": "agent_message",
+                "phase": "final_answer",
+                "text": "Done"
+              }
+            }
+          },
+          {
+            "emit": {
+              "type": "turn.completed",
+              "turn_id": "current-turn",
+              "usage": {
+                "input_tokens": 7,
+                "cached_input_tokens": 2,
+                "output_tokens": 0,
+                "reasoning_output_tokens": 0
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "contains_kinds": [
+        "usage"
+      ]
+    },
+    "result": {
+      "status": "succeeded",
+      "error": null,
+      "text": "Done",
+      "usage_summary": {
+        "input_tokens": 7,
+        "cached_input_tokens": 2,
+        "cache_write_input_tokens": null,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "turns": 1,
+        "tool_calls": 0
+      }
+    }
+  }
+}

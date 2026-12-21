@@ -3,7 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/common.schema.json",
   "title": "Shared protocol definitions",
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
-  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage"],
+  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage"],
   "x-persistent-session-commands": ["set_mode", "set_title"],
   "x-native-tool-rules": {
     "tools": {
@@ -234,13 +234,14 @@
       ]
     },
     "event_kind": {
-      "description": "Event kinds the core sends. report only reaches a run that opted into reports. The SDK adds the public finished event and stream_truncated.",
+      "description": "Event kinds the core sends. Report and usage events require their respective opt-ins. The SDK adds the public finished event and stream_truncated.",
       "enum": [
         "started",
         "activity",
         "answer_delta",
         "answer_snapshot",
-        "report"
+        "report",
+        "usage"
       ]
     },
     "usage": {
@@ -252,6 +253,21 @@
         "type": "integer",
         "minimum": 0,
         "maximum": 18446744073709551615
+      }
+    },
+    "usage_count": {"type": ["integer", "null"], "minimum": 0, "maximum": 18446744073709551615},
+    "run_usage": {
+      "description": "A replacement observation of per-run counts. Null or omitted fields are unknown.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "input_tokens": {"$ref": "#/$defs/usage_count"},
+        "cached_input_tokens": {"$ref": "#/$defs/usage_count"},
+        "cache_write_input_tokens": {"$ref": "#/$defs/usage_count"},
+        "output_tokens": {"$ref": "#/$defs/usage_count"},
+        "reasoning_tokens": {"$ref": "#/$defs/usage_count"},
+        "turns": {"$ref": "#/$defs/usage_count"},
+        "tool_calls": {"$ref": "#/$defs/usage_count"}
       }
     },
     "artifact": {
@@ -298,6 +314,19 @@
         },
         "usage": {
           "$ref": "#/$defs/usage"
+        },
+        "usage_summary": {
+          "$ref": "#/$defs/run_usage",
+          "description": "Final per-run usage when negotiated and at least one count is known.",
+          "anyOf": [
+            {"required": ["input_tokens"], "properties": {"input_tokens": {"type": "integer"}}},
+            {"required": ["cached_input_tokens"], "properties": {"cached_input_tokens": {"type": "integer"}}},
+            {"required": ["cache_write_input_tokens"], "properties": {"cache_write_input_tokens": {"type": "integer"}}},
+            {"required": ["output_tokens"], "properties": {"output_tokens": {"type": "integer"}}},
+            {"required": ["reasoning_tokens"], "properties": {"reasoning_tokens": {"type": "integer"}}},
+            {"required": ["turns"], "properties": {"turns": {"type": "integer"}}},
+            {"required": ["tool_calls"], "properties": {"tool_calls": {"type": "integer"}}}
+          ]
         },
         "artifacts": {
           "description": "Published images, present only on success with a requested artifact destination.",
@@ -508,7 +537,7 @@
         "capabilities": {"type": "object", "additionalProperties": {"$ref": "#/$defs/optional_string"}},
         "session": {"type": "boolean"},
         "evidence": {"type": "array", "items": {
-          "description": "Feature, permission profile and retention on this worker's run transport and OS.",
+          "description": "Feature, permission profile and retention on this worker's run transport and OS. Usage rows qualify default options for that profile and retention.",
           "type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "string"}
         }}
       }

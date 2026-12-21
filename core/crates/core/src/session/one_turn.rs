@@ -3,6 +3,7 @@
 use super::*;
 use crate::protocol::{RunEvent, RunFrame, RunResult};
 use crate::providers::EventKind;
+use crate::run_usage::UsageObservation;
 use crate::user_cli::screen::{self, Screen};
 use std::cell::RefCell;
 #[cfg(test)]
@@ -32,6 +33,8 @@ tokio::task_local! {
 struct State {
     provider: Provider,
     answer_deltas: bool,
+    collect_usage: bool,
+    usage: Option<UsageObservation>,
     prompt: Option<String>,
     #[cfg(test)]
     deadline: Instant,
@@ -51,6 +54,8 @@ impl State {
         Self {
             provider,
             answer_deltas: false,
+            collect_usage: false,
+            usage: None,
             prompt,
             #[cfg(test)]
             deadline: _deadline,
@@ -93,6 +98,9 @@ pub(crate) fn answer_deltas() -> bool {
     STATE
         .try_with(|state| state.borrow().answer_deltas)
         .unwrap_or(false)
+}
+pub(super) fn collect_usage() -> bool {
+    STATE.try_with(|state| state.borrow().collect_usage).unwrap_or(false)
 }
 pub(crate) fn active() -> bool {
     STATE.try_with(|_| ()).is_ok()
@@ -155,6 +163,19 @@ pub(super) fn initial_send(writer: &Writer) -> Option<(Command, String)> {
         })
         .ok()
         .flatten()
+}
+
+/// Retain the native reading even when presentation frames overflow.
+pub(super) fn usage(writer: &Writer, observation: UsageObservation) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.collect_usage
+            && state.usage.replace(observation).map(|previous| previous.current)
+                != Some(observation.current)
+        {
+            writer.event(RunEvent::Usage(observation.current));
+        }
+    });
 }
 
 pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) -> bool {
@@ -510,6 +531,7 @@ pub(crate) async fn run(
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 state.answer_deltas = request.answer_deltas;
+                state.collect_usage = request.run_usage;
                 state.environment = environment.clone();
                 state.screen = Some(screen.clone());
                 state.policy = policy.map(|model| crate::providers::claude_session::configured::Policy::new(model, screen.clone(), &environment));
@@ -559,6 +581,9 @@ pub(crate) async fn run(
                     }
                 })
             };
+            let usage_summary = state.usage.and_then(|usage| {
+                if failure.is_some() { usage.on_failure } else { usage.current }.known()
+            });
             RunResult {
                 run_id: request.run_id, provider: request.provider.name(),
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
@@ -573,7 +598,8 @@ pub(crate) async fn run(
                     }
                     error
                 }), native_session_id: None,
-                actual_model: state.model.take(), usage: None, structured_output: None,
+                actual_model: state.model.take(), usage: None,
+                usage_summary, structured_output: None,
             }
         })
     }).await;

@@ -109,6 +109,39 @@ an older core fails with `core_error` before the SDK writes any request.
 The bit describes wire vocabulary and does not establish a provider's live
 support. [Negotiation](protocol.md#versioning)
 
+## Run usage and tags
+
+`RunUsage` is a frozen, slotted value with seven optional integer fields.
+
+| Field | Meaning |
+| --- | --- |
+| `input_tokens` | Input tokens as counted by the provider |
+| `cached_input_tokens` | Input tokens read from cache |
+| `cache_write_input_tokens` | Input tokens written to cache |
+| `output_tokens` | Output tokens as counted by the provider |
+| `reasoning_tokens` | Reasoning output tokens, when reported |
+| `turns` | Native turns attributable to the run |
+| `tool_calls` | Tool invocations on routes with complete accounting |
+
+A zero is a reading and `None` is unknown. Follow the
+[provider accounting rules](providers.md#run-usage) before combining fields.
+A `usage` event carries a replacement reading in `event.usage_summary`.
+Use `result.usage_summary` for the terminal reading. The SDK keeps received
+usage events in delivery order even if the ordinary event queue overflows.
+If the dedicated reserve fills, the SDK coalesces the newest pending usage
+event into the latest snapshot. The terminal result has its own slot. Counts
+on failed, cancelled or timed-out runs may be partial. Older cores return `None` for
+the summary. The legacy `RunResult.usage` dictionary remains available.
+
+Pass `tags={"job": job_id}` to `RunRequest` to carry caller metadata through
+a run. The SDK snapshots the mapping when the session starts and exposes it
+on each event, direct approval reply receipt and the shared result. Up to
+16 entries are accepted. Keys use 1-64 UTF-8 bytes, each value uses up to 256,
+and keys and values together use up to 2,048. Invalid tags settle as
+`invalid_request` before startup. The immutable snapshot survives pickling.
+`dataclasses.asdict()` returns a detached dictionary. Tags stay local and
+are hidden from representations.
+
 ## Sessions
 
 A persistent run returns the provider's session ID as `native_session_id`

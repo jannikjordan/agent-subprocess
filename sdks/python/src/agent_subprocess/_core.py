@@ -36,7 +36,7 @@ import time
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import copy_context
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
@@ -164,6 +164,7 @@ class RunOperation:
     run_id: str
     request: RunRequest
     executable: object = None
+    startup_error: RunError | None = field(default=None, kw_only=True)
 
     @property
     def budget(self) -> object:
@@ -172,6 +173,8 @@ class RunOperation:
     def prepare(
         self, seconds: float, host_cwd: str | OSError | None = None,
     ) -> tuple[bytes, frozenset[str]]:
+        if self.startup_error is not None:
+            raise WireError(self.startup_error.code, self.startup_error.message)
         request = replace(self.request, deadline_seconds=seconds)
         return prepare_run(self.run_id, request, _host_relative(self.executable, host_cwd))
 
@@ -180,7 +183,7 @@ class RunOperation:
 
     def failure(self, error: RunError) -> Finished:
         status = _STATUS_OF_CODE.get(error.code, "failed")
-        return Finished(RunResult(self.run_id, self.request.provider, status, error=error))
+        return Finished(RunResult(self.run_id, self.request.provider, status, error=error), synthesized=True)
 
 
 def _host_relative(executable: object, host_cwd: str | OSError | None) -> object:
@@ -1765,6 +1768,14 @@ class CoreTransport:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
             return
+        if isinstance(self._operation, RunOperation) and "run_usage" in hello.features:
+            assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
+            extension = b',"run_usage":true}\n'
+            if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
+                self._frame_error(WireError("invalid_request", "The run request is too large."))
+                return
+            self._request.data[-2:] = extension
+            self._inbound.select_run_usage()
         if isinstance(self._operation, RunOperation) and self._operation.request.permissions == "user_cli":
             enabled = "interactive_event_credit" in hello.features
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)

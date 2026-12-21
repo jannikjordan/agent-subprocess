@@ -15,6 +15,7 @@ your Python SDK and core setup before signing in to a provider.
 | Inspect or manage native workspace trust | [Workspace trust operations](session-contract.md#workspace-trust-operations) |
 | Request a validated final object | [Structured output](session-contract.md#structured-output) |
 | Display model-reported milestones | [Task reports and route limits](session-contract.md#task-reports) |
+| Read one-shot run accounting or carry local job metadata | [Run usage and tags](session-contract.md#run-usage-and-tags) |
 | Continue a chat in the native CLI | [Handoff contract](session-contract.md#closing-titles-and-resume) |
 | Check one-shot native tool eligibility | [Native tools](providers.md#native-tools) |
 | Require native live text | [Answer deltas and current refusals](session-contract.md#answer-deltas) |

@@ -10,6 +10,7 @@ cleanup belong to the core.
 import asyncio
 import uuid
 from dataclasses import replace
+from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -20,7 +21,7 @@ from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
 from ._run_rules import preflight
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
-    EventKind, Provider, ProviderInfo, RunEvent, RunRequest, RunResult,
+    EventKind, Provider, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, RunUsage,
     SessionRequest, TaskReport,
 )
 from ._session_api import AssistantSession, _ReceiptDispatcher, offer_session_event
@@ -33,6 +34,7 @@ from ._trust import TrustOperation, WorkspaceTrustError, WorkspaceTrustResult
 from ._wire import Finished, WireError, _deadline
 
 _BUFFERED_EVENTS = 128
+_BUFFERED_USAGE_EVENTS = 128
 _Executable = str | Path | tuple[str | Path, ...]
 
 
@@ -41,6 +43,64 @@ def _public_run_control(frame: dict) -> RunEvent | SessionEvent:
     if frame["type"] == "event":
         return RunEvent(frame["session_ref"], frame["provider"], frame["sequence"], "answer_delta", frame["data"]["text"])
     return public_event(frame)
+
+
+class _RunTags(Mapping[str, str]):
+    # Keep this a plain mapping so asdict delegates to the detached copy.
+    __slots__ = ("_entries",)
+
+    def __init__(self, entries: tuple[tuple[str, str], ...]):
+        if hasattr(self, "_entries"):
+            raise AttributeError("Run tags are immutable.")
+        object.__setattr__(self, "_entries", entries)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("Run tags are immutable.")
+
+    def __delattr__(self, name):
+        raise AttributeError("Run tags are immutable.")
+
+    def __iter__(self):
+        return (key for key, _ in self._entries)
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __getitem__(self, key):
+        for name, value in self._entries:
+            if key == name:
+                return value
+        raise KeyError(key)
+
+    def __reduce__(self):
+        return type(self), (self._entries,)
+
+    def __deepcopy__(self, memo):
+        return dict(self._entries)
+
+
+def _snapshot_tags(tags: Mapping[str, str] | None) -> _RunTags | None:
+    if tags is None:
+        return None
+    if not isinstance(tags, Mapping):
+        raise ValueError()
+    entries = {}
+    total = 0
+    for index, key in enumerate(tags):
+        if index == 16 or type(key) is not str or not 1 <= len(key) <= 64:
+            raise ValueError()
+        key_bytes = len(key.encode("utf-8"))
+        if key_bytes > 64 or key in entries:
+            raise ValueError()
+        value = tags[key]
+        if type(value) is not str or len(value) > 256:
+            raise ValueError()
+        value_bytes = len(value.encode("utf-8"))
+        total += key_bytes + value_bytes
+        if value_bytes > 256 or total > 2048:
+            raise ValueError()
+        entries[key] = value
+    return _RunTags(tuple(entries.items()))
 
 
 class Session:
@@ -53,12 +113,22 @@ class Session:
         *,
         _core: CoreLocation | None = None,
     ):
-        preflight(request)
+        startup_error = None
+        try:
+            self._tags = _snapshot_tags(request.tags)
+        except Exception:
+            self._tags = None
+            startup_error = RunError("invalid_request", "Run tags must be a mapping of up to 16 UTF-8 string pairs within the size limits.")
+        if startup_error is None:
+            preflight(request)
         # A client passes its captured selection, including the bundled default.
         core = configured_core() if _core is None else _core
         self.run_id = uuid.uuid4().hex
         self._provider = request.provider
-        self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(maxsize=_BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2)
+        self._queue: asyncio.Queue[RunEvent | SessionEvent] = asyncio.Queue(
+            maxsize=_BUFFERED_EVENTS + _protocol_tables.EVENT_WINDOW_FRAMES + _protocol_tables.RECEIPT_FRAMES + 2
+        )
+        self._usage_events: deque[RunEvent] = deque()
         self._available = asyncio.Event()
         self._control_bytes = 0
         self._control_sizes: dict[int, int] = {}
@@ -71,13 +141,14 @@ class Session:
         self._consumer = False
         self._overflow = False
         self._ordinary = 0
+        self._usage_summary: RunUsage | None = None
         # Published from the settlement itself, not from a task, so a
         # session nobody awaits still gets its result while the loop shuts down.
         self._result: asyncio.Future[Finished] = asyncio.get_running_loop().create_future()
         self._receipts = None
         self._transport = CoreTransport(
             core,
-            RunOperation(self.run_id, request, executable),
+            RunOperation(self.run_id, replace(request, tags=None), executable, startup_error=startup_error),
             self._on_frame,
             on_settled=self._publish,
             **({"session_sink": self._on_control, "session_negotiate": self._negotiate} if self._configured else {}),
@@ -94,7 +165,7 @@ class Session:
         """Reply to a pending configured run approval and await its receipt."""
         if self._policy is not None:
             raise SessionError(SessionFailure("invalid_request", "Manual replies are unavailable while approval_policy is active."))
-        return await self._reply(request_id, decision, message, answers, next_mode)
+        return replace(await self._reply(request_id, decision, message, answers, next_mode), tags=self._tags)
 
     async def _reply(self, request_id, decision, message=None, answers=None, next_mode=None):
         if not self._configured or self._result.done():
@@ -174,12 +245,17 @@ class Session:
         while True:
             control = self._credited_queue.peek() if self._credited_queue is not None else None
             ordinary = self._queue._queue[0] if not self._queue.empty() else None
+            usage = self._usage_events[0] if self._usage_events else None
+            if usage is not None and (ordinary is None or usage.sequence < ordinary.sequence):
+                ordinary = usage
             if control is not None and (ordinary is None or control.get("_run_sequence", self._sequence) <= ordinary.sequence):
                 raw = self._credited_queue.pop()
                 event = _public_run_control(raw)
                 if self._credited_queue.consumed is not None:
                     through, self._credited_queue.consumed = self._credited_queue.consumed, None
                     self._receipts.acknowledge(self.run_id, through)
+            elif ordinary is not None and ordinary is usage:
+                event = self._usage_events.popleft()
             elif ordinary is not None:
                 event = self._queue.get_nowait()
                 size = self._control_sizes.pop(id(event), None)
@@ -195,7 +271,7 @@ class Session:
                 public_sequence += 1
                 event = replace(event, sequence=public_sequence)
             self._transport.session_progress()
-            yield event
+            yield replace(event, tags=self._tags) if self._tags is not None else event
             if event.kind == "finished":
                 return
 
@@ -216,7 +292,10 @@ class Session:
     def _on_frame(self, frame: RunEvent | Finished) -> None:
         # The terminal frame is also the transport's result, which `_finish` awaits.
         if isinstance(frame, RunEvent):
-            self._emit(frame.kind, frame.text, frame.activity, report=frame.report)
+            if frame.kind == "usage":
+                self._usage_summary = frame.usage_summary
+            self._emit(frame.kind, frame.text, frame.activity, report=frame.report,
+                       usage_summary=frame.usage_summary)
 
     def _emit(
         self,
@@ -226,25 +305,35 @@ class Session:
         result: RunResult | None = None,
         *,
         report: TaskReport | None = None,
+        usage_summary: RunUsage | None = None,
         required: bool = False,
     ) -> None:
-        """Queue an event under the public sequence; past the bound only required ones."""
-        if not required and (self._overflow or self._ordinary >= _BUFFERED_EVENTS):
+        """Queue presentation and usage with independent bounds and one sequence."""
+        if kind != "usage" and not required and (self._overflow or self._ordinary >= _BUFFERED_EVENTS):
             self._overflow = True
             return
-        self._available.set()
         self._sequence += 1
-        self._ordinary += 1
-        self._queue.put_nowait(
-            RunEvent(
-                self.run_id, self._provider, self._sequence, kind, text, activity, result,
-                report,
-            )
+        event = RunEvent(
+            self.run_id, self._provider, self._sequence, kind, text, activity, result,
+            report, usage_summary,
         )
+        if kind == "usage":
+            if len(self._usage_events) == _BUFFERED_USAGE_EVENTS:
+                self._usage_events.pop()
+            self._usage_events.append(event)
+        else:
+            self._ordinary += 1
+            self._queue.put_nowait(event)
+        self._available.set()
 
     def _publish(self, finished: Finished) -> None:
         result = finished.result
         assert isinstance(result, RunResult)
+        summary = result.usage_summary
+        if finished.synthesized and self._usage_summary != RunUsage():
+            summary = self._usage_summary
+        result = replace(result, tags=self._tags, usage_summary=summary)
+        finished = replace(finished, result=result)
         if self._credited_queue is not None:
             self._credited_queue.finish()
         # The core's own overflow and the queue's merge into one activity.

@@ -48,6 +48,7 @@
         }
       ]
     },
+    "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
     "report": {
       "description": "Opt-in feature reports. A provisional milestone of a declared type, with exactly its declared fields. Strings hold at most 1024 UTF-8 bytes; numbers keep their exact decimal value.",
       "type": "object",
@@ -63,6 +64,14 @@
     }
   },
   "allOf": [
+    {
+      "if": {"properties": {"kind": {"const": "usage"}}},
+      "then": {
+        "required": ["usage_summary"],
+        "not": {"anyOf": [{"required": ["text"]}, {"required": ["activity"]}, {"required": ["report"]}]}
+      },
+      "else": {"not": {"required": ["usage_summary"]}}
+    },
     {
       "if": {
         "properties": {

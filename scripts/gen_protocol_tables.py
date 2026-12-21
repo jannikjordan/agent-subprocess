@@ -291,7 +291,12 @@ def run_mode() -> dict:
     selectors = table["selector_domains"]
     if set(selectors) != {"permissions", "session", "resume_session_id", "answer_deltas"} or not all(isinstance(value, str) and value for value in selectors.values()):
         raise ValueError("run-mode selector domains are incomplete")
-    routes = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["routes"]
+    evidence_file = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))
+    routes = evidence_file["routes"]
+    usage_features = tuple(evidence_file["usage_features"])
+    if (set(usage_features) != {"run_usage", "live_usage"}
+        or not set(usage_features) <= set(load("common")["x-discovery-features"])):
+        raise ValueError("Invalid run usage feature registry")
     keys = set()
     for route in routes:
         if route["feature"] == "approval_policy":
@@ -307,7 +312,7 @@ def run_mode() -> dict:
             raise ValueError(f"run evidence row {key} is unknown, duplicated or has no receipt")
         keys.add(key)
     configured_keys = set()
-    for route in json.loads(RUN_EVIDENCE.read_text()).get("configured_routes", []):
+    for route in evidence_file.get("configured_routes", []):
         key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
         if (set(route) != {"feature", *ROUTE_KEYS, "receipt", "enabled", "status"}
             or route["feature"] not in ("run_user_cli", "answer_deltas") or route["permissions"] != "user_cli"
@@ -324,9 +329,18 @@ def run_mode() -> dict:
             "run_user_cli", provider, os_name, permissions, retention
         ) not in keys:
             raise ValueError("Configured deltas require the ordinary configured route")
-    domains["permissions"].append("user_cli") if "user_cli" not in domains["permissions"] else None
+    for route in evidence_file["usage_routes"]:
+        key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
+        if (set(route) != {"feature", *ROUTE_KEYS, "receipt"}
+            or route["feature"] not in usage_features
+            or any(route[name] not in domains[name] for name in ROUTE_KEYS)
+            or not route["receipt"].strip() or key in keys
+            or (route["permissions"] == "user_cli" and
+                ("run_user_cli", *key[1:]) not in keys)):
+            raise ValueError("Invalid run usage evidence row")
+        keys.add(key)
     order = {name: {value: index for index, value in enumerate(domains[name])} for name in ROUTE_KEYS}
-    order["feature"] = {name: index for index, name in enumerate((*features, "run_user_cli"))}
+    order["feature"] = {name: index for index, name in enumerate((*features, "run_user_cli", *usage_features))}
     evidence = sorted(keys, key=lambda key: tuple(
         order[name][value] for name, value in zip(("feature", *ROUTE_KEYS), key)
     ))
@@ -349,6 +363,7 @@ def run_mode() -> dict:
         "rules": rules,
         "remedy": {**remedy, "settings": tuple(settings)},
         "evidence": evidence,
+        "usage_features": usage_features,
     }
 
 
@@ -400,6 +415,7 @@ def render_python(data: dict) -> str:
     lines.append(f"RUN_SELECTOR_DOMAINS = {run['selectors']!r}")
     lines.append(f"RUN_VALIDATION_MESSAGES = {run['validation_messages']!r}")
     lines.append(f"RUN_FEATURES = {tuple(run['features'])!r}")
+    lines.append(f"RUN_USAGE_FEATURES = {run['usage_features']!r}")
     lines.append("RUN_RULES = (")
     lines.extend(f"    {rule!r}," for rule in run["rules"])
     lines.append(")")

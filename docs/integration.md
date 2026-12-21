@@ -195,6 +195,11 @@ and pass their paths in the instructions. A standalone script can call the
 coroutine with `asyncio.run(...)` at its entry point. Inside an async worker
 or web server, await it on the existing event loop.
 
+Read `result.usage_summary` for available per-run counters. When streaming,
+handle `usage` by replacing your current reading. Pass a job identifier in
+`RunRequest.tags` to correlate events, approvals and the result in your
+application. [Run usage and tags](session-contract.md#run-usage-and-tags)
+
 Set `session="persistent"` in `RunRequest` to let the provider save the
 conversation. To continue it, pass the saved `native_session_id` as
 `resume_session_id` on a new persistent request. Follow the

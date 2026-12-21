@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- One-shot runs expose typed `RunUsage` readings and terminal summaries
+  when their core supports the extension. SDK-local request tags follow
+  events, approval receipts and the result. (#250)
+  [Run usage and tags](docs/session-contract.md#run-usage-and-tags)
+
 ### Fixed
 
 - The core gates Claude prompt writes on attestation when the reader has already observed an early `system/init`. [Session contract](docs/session-contract.md#workspace-and-modes)

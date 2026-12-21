@@ -263,6 +263,7 @@ pub(crate) enum ProviderEvent {
     Ready(Value, Option<u64>),
     Attested(Value, Option<u64>),
     Event(u64, String, Value),
+    RunUsage(crate::run_usage::UsageObservation),
     DroppedRequiredEvent(u64, &'static str, bool),
     SessionEvent(&'static str, Value),
     TitleResult(std::result::Result<Value, Failure>),
@@ -400,6 +401,7 @@ impl WriterClaim {
 }
 
 pub(crate) struct ProviderEvents {
+    pub(crate) collect_usage: bool,
     #[cfg(test)]
     test_hold: Option<Arc<transport::ApprovalHold>>,
     claim: Arc<WriterClaim>,
@@ -421,6 +423,7 @@ impl ProviderEvents {
     pub(crate) fn for_test_with_store(store: Store) -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
         let provider = Self {
+            collect_usage: false,
             test_hold: None,
             claim: Arc::new(WriterClaim::new(store, None)),
             events,
@@ -1088,6 +1091,7 @@ async fn run_open(
             let mut transport = adapter.start(
                 &request,
                 ProviderEvents {
+                    collect_usage: one_turn::collect_usage(),
                     #[cfg(test)]
                     test_hold: transport::TEST_APPROVAL_HOLD.try_with(Clone::clone).ok(),
                     claim: Arc::clone(&claim),
@@ -2109,6 +2113,9 @@ impl<'a> Session<'a> {
                     self.emit("session", None, report, SessionCapacity::Report);
                 }
             }
+            ProviderEvent::RunUsage(summary) if one_turn::active() => {
+                one_turn::usage(self.writer, summary);
+            }
             ProviderEvent::Event(turn, kind, mut data) if self.is_active_turn(turn) => {
                 if is_review_event(&kind) {
                     // Adapters correlate with an opaque key. Only the core assigns its wire namespace.
@@ -2690,6 +2697,7 @@ mod tests {
             ..ProviderState::default()
         }));
         let provider = ProviderEvents {
+            collect_usage: false,
             test_hold: None,
             claim: Arc::new(WriterClaim::new(Store::new(id.provider, None), None)),
             events,

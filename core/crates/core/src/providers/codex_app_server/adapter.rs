@@ -8,6 +8,7 @@ use crate::operation::{check_executable, check_platform, find_installation};
 use crate::process::{self, ChildInput, ChildOutput, Spec, Stop};
 use crate::protocol::ModelSelection;
 use crate::providers::{Provider, is_session_id, missing_session_failure};
+use crate::run_usage::{CumulativeUsage, ThreadUsage, Totals};
 use crate::session::{
     Adapter, CONTROL_QUEUE, CONTROL_TIMEOUT, Control, OpenSession, ProviderEvent, ProviderEvents,
     Transport, approval, transport,
@@ -318,12 +319,101 @@ struct Connection<'a> {
     answer_deltas: bool,
     /// The subscription plan this connection proved; later account reports must match it.
     account_plan: Option<String>,
+    empty_baseline: Totals,
+    resume_usage: Option<ResumeUsage>,
 }
 
 struct Rename {
     id: RequestId,
     title: String,
     deadline: Instant,
+}
+
+/// Resume notifications can arrive before the open response. Keep only
+/// normalized usage evidence and bind it to the last completed turn after
+/// the response attests the requested thread.
+struct ResumeUsage {
+    thread: String,
+    early: Vec<(String, BaselineRecord)>,
+    confirmed: bool,
+    lost_prefix: bool,
+    turn: Option<String>,
+    totals: CumulativeUsage,
+}
+
+enum BaselineRecord {
+    Complete,
+    Sample(Totals),
+}
+
+impl ResumeUsage {
+    fn new(thread: &str) -> Self {
+        Self {
+            thread: thread.to_owned(),
+            early: Vec::new(),
+            confirmed: false,
+            lost_prefix: false,
+            turn: None,
+            totals: CumulativeUsage::default(),
+        }
+    }
+
+    fn observe(&mut self, method: &str, params: &Value) {
+        if params["threadId"] != self.thread || self.lost_prefix {
+            return;
+        }
+        let (id, record) = match method {
+            "turn/completed"
+                if params["turn"]["status"] == "completed" && params["turn"]["error"].is_null() =>
+            {
+                (params["turn"]["id"].as_str(), BaselineRecord::Complete)
+            }
+            "thread/tokenUsage/updated" => (
+                params["turnId"].as_str(),
+                BaselineRecord::Sample(Totals::app_server(params)),
+            ),
+            _ => return,
+        };
+        let Some(id) = id.filter(|id| crate::protocol::is_wire_id(id)) else {
+            return;
+        };
+        if self.confirmed {
+            self.record(id, record);
+        } else if self.early.len() < CONTROL_QUEUE {
+            self.early.push((id.to_owned(), record));
+        } else {
+            // Evicting a prefix could hide the order that establishes authority.
+            self.early.clear();
+            self.lost_prefix = true;
+        }
+    }
+
+    fn confirm(&mut self, thread: &Value) {
+        self.confirmed = true;
+        if thread["id"] == self.thread
+            && let Some(last) = thread["turns"].as_array().and_then(|turns| turns.last())
+            && last["status"] == "completed"
+        {
+            self.turn = last["id"]
+                .as_str()
+                .filter(|id| crate::protocol::is_wire_id(id))
+                .map(str::to_owned);
+        }
+        for (id, record) in std::mem::take(&mut self.early) {
+            self.record(&id, record);
+        }
+    }
+
+    fn record(&mut self, id: &str, record: BaselineRecord) {
+        if self.turn.as_deref() == Some(id) {
+            match record {
+                BaselineRecord::Complete => self.totals.complete(),
+                BaselineRecord::Sample(total) => {
+                    self.totals.observe(total);
+                }
+            }
+        }
+    }
 }
 
 impl<'a> Connection<'a> {
@@ -379,6 +469,8 @@ impl<'a> Connection<'a> {
             configured: server.configured,
             answer_deltas: server.answer_deltas,
             account_plan: None,
+            empty_baseline: Totals::default(),
+            resume_usage: None,
         };
         for method in unsupported {
             connection.unsupported(&method, None).await?;
@@ -456,6 +548,9 @@ impl<'a> Connection<'a> {
             startup,
         )
         .await?;
+        if events.collect_usage && let Some(thread) = request.resume.as_deref() {
+            connection.resume_usage = Some(ResumeUsage::new(thread));
+        }
         let opened = connection
             .call(method, params, startup, request.resume.as_deref())
             .await?;
@@ -481,6 +576,14 @@ impl<'a> Connection<'a> {
             })
             .ok_or_else(|| Failure::protocol("Codex returned an invalid session ID."))?;
         connection.thread = thread.to_owned();
+        if let Some(baseline) = connection.resume_usage.as_mut() {
+            baseline.confirm(&opened["thread"]);
+        } else if events.collect_usage
+            && request.resume.is_none()
+            && opened["thread"]["turns"].as_array().is_some_and(Vec::is_empty)
+        {
+            connection.empty_baseline = Totals::EMPTY_THREAD;
+        }
         if let Some(error) = connection.early_settings.remove(thread) {
             return Err(error.failure().into());
         }
@@ -705,6 +808,9 @@ impl<'a> Connection<'a> {
                     self.server_request(id, &method, params.unwrap_or(Value::Null), None)
                         .await?;
                 }
+                Message::Notification { method, params: Some(params) } => {
+                    self.observe_idle_usage(&method, &params);
+                }
                 Message::Notification { .. } => {}
                 _ => return Err(exchange_failure(method, ExchangeError::UnexpectedResponse).into()),
             }
@@ -904,10 +1010,16 @@ impl<'a> Connection<'a> {
                                 "threadId": self.thread,
                                 "input": [{"type":"text", "text":text}],
                             });
+                            let usage = self.events.collect_usage.then(|| {
+                                let baseline = self.resume_usage.take()
+                                    .map_or(self.empty_baseline, |resume| resume.totals.final_totals());
+                                ThreadUsage::new(baseline)
+                            });
                             let (start, revoked) = self.writer.turn_start(params, Arc::clone(self.events), id).map_err(write_failure)?;
                             turn = Some(Turn {
                                 id, start: Some(start), start_by: Some(Instant::now() + CONTROL_TIMEOUT),
                                 revoked: Some(revoked),
+                                usage,
                                 ..Turn::default()
                             });
                         }
@@ -1057,6 +1169,12 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
+    fn observe_idle_usage(&mut self, method: &str, params: &Value) {
+        if let Some(resume) = self.resume_usage.as_mut() {
+            resume.observe(method, params);
+        }
+    }
+
     async fn handle_confirmed(&mut self, message: Message, turn: Option<&mut Turn>) -> Result<()> {
         match message {
             Message::Request { id, method, params } => {
@@ -1120,6 +1238,8 @@ impl<'a> Connection<'a> {
                     _ => {
                         if let Some(turn) = turn {
                             self.turn_notification(turn, &method, params).await?;
+                        } else {
+                            self.observe_idle_usage(&method, &params);
                         }
                     }
                 }
@@ -1152,6 +1272,9 @@ impl<'a> Connection<'a> {
         if self.configured && turn.ended() {
             return turn.ended_notification(method, &params, self.events).await;
         }
+        if method == "thread/tokenUsage/updated" {
+            turn.observe_usage(&params, self.events).await?;
+        }
         if method == "turn/completed" {
             if turn.native.as_deref() != Some(turn_id(&params)?) {
                 return Ok(());
@@ -1163,6 +1286,9 @@ impl<'a> Connection<'a> {
             }
             if self.configured && outcome == "completed" {
                 turn.check_success(&params["turn"]["error"])?;
+                if let Some(summary) = turn.usage.as_mut().and_then(ThreadUsage::complete) {
+                    self.events.send(ProviderEvent::RunUsage(summary)).await?;
+                }
             }
             turn.outcome = Some(outcome);
             self.events.stop_grants(turn.id);
@@ -1410,9 +1536,19 @@ struct Turn {
     failure: Option<Failure>,
     early: Vec<Message>,
     early_bytes: usize,
+    usage: Option<ThreadUsage>,
 }
 
 impl Turn {
+    async fn observe_usage(&mut self, params: &Value, events: &ProviderEvents) -> Result<()> {
+        if self.matches(params)
+            && let Some(summary) = self.usage.as_mut().and_then(|usage| usage.observe(Totals::app_server(params)))
+        {
+            events.send(ProviderEvent::RunUsage(summary)).await?;
+        }
+        Ok(())
+    }
+
     fn observe_error(&mut self, params: &Value) -> Result<()> {
         if !self.matches(params) {
             return Ok(());
@@ -1512,6 +1648,8 @@ impl Turn {
                     self.check_success(&params["turn"]["error"])?;
                 }
             }
+        } else if method == "thread/tokenUsage/updated" {
+            self.observe_usage(params, events).await?;
         } else if method == "error" {
             self.observe_error(params)?;
         } else if self.matches(params)
@@ -1768,4 +1906,56 @@ fn remote_failure(error: &RemoteError, resume: Option<&str>) -> Failure {
         .and_then(|id| missing_session_failure(Provider::Codex, &error.message, id))
         .or_else(|| super::super::recognized_error(&error.message))
         .unwrap_or_else(|| Failure::new("provider_error", "Codex rejected an App Server request."))
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn resumed_baseline_requires_ordered_evidence_before_or_after_confirmation() {
+        let sample = |thread, turn, input| {
+            json!({
+                "threadId":thread, "turnId":turn, "tokenUsage":{"total":{"inputTokens":input}},
+            })
+        };
+        let done = json!({"threadId":"thread","turn":{"id":"previous","status":"completed"}});
+        let resumed = json!({"id":"thread","turns":[{"id":"previous","status":"completed"}]});
+        let update = "thread/tokenUsage/updated";
+        for early in [false, true] {
+            let mut resume = ResumeUsage::new("thread");
+            resume.observe(update, &sample("thread", "previous", 90));
+            if !early {
+                resume.confirm(&resumed);
+            }
+            resume.observe(update, &json!({
+                "threadId":"thread","turnId":"previous",
+                "tokenUsage":{"total":{"inputTokens":100,"outputTokens":2}},
+            }));
+            assert_eq!(resume.totals.final_totals(), Totals::default());
+            resume.observe("turn/completed", &done);
+            resume.observe(update, &sample("thread", "previous", 100));
+            let regressing = json!({
+                "threadId":"thread","turnId":"previous",
+                "tokenUsage":{"total":{"inputTokens":100,"outputTokens":1}},
+            });
+            resume.observe(update, &regressing);
+            resume.observe(update, &sample("wrong-thread", "previous", 999));
+            resume.observe(update, &sample("thread", "wrong-turn", 999));
+            assert_eq!(resume.totals.final_totals(), Totals::default());
+            resume.observe(update, &sample("thread", "previous", 110));
+            if early {
+                resume.confirm(&resumed);
+            }
+            let baseline = resume.totals.final_totals();
+            assert_eq!(
+                baseline,
+                Totals::app_server(&sample("thread", "previous", 110))
+            );
+            let current = ThreadUsage::new(baseline)
+                .observe(Totals::app_server(&sample("thread", "current", 114)))
+                .unwrap();
+            assert_eq!(current.current.input_tokens, Some(4));
+        }
+    }
 }

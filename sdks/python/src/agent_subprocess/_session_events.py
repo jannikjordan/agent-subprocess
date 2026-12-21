@@ -1,6 +1,7 @@
 """Public interactive session events and outcomes."""
 
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 from typing import Any, Literal
 
 from ._models import Provider, _restore_slots
@@ -59,7 +60,29 @@ class SessionResult:
     native_session_id: str | None = field(repr=False)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+def _event_slots(event):
+    # Keep the new base field at the end of the pickle state for subclasses.
+    return sorted(fields(event), key=lambda definition: definition.name == "tags")
+
+
+def _event_state(event):
+    return [getattr(event, definition.name) for definition in _event_slots(event)]
+
+
+def _restore_event(event, state):
+    for index, definition in enumerate(_event_slots(event)):
+        value = state[index] if index < len(state) else definition.default
+        object.__setattr__(event, definition.name, value)
+
+
+def _session_event(cls):
+    cls = dataclass(frozen=True, slots=True, kw_only=True)(cls)
+    cls.__getstate__ = _event_state
+    cls.__setstate__ = _restore_event
+    return cls
+
+
+@_session_event
 class SessionEvent:
     """Common event metadata. Local notices and the terminal event have no sequence."""
 
@@ -68,9 +91,10 @@ class SessionEvent:
     sequence: int | None
     turn_id: str | None = field(repr=False)
     kind: str
+    tags: Mapping[str, str] | None = field(default=None, repr=False)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class SessionState(SessionEvent):
     """The session's native identity and last reported settings."""
 
@@ -84,7 +108,7 @@ class SessionState(SessionEvent):
     title_source: str
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class TurnStarted(SessionEvent):
     """A turn dispatched for the identified send command."""
 
@@ -92,7 +116,7 @@ class TurnStarted(SessionEvent):
     command_id: str = field(repr=False)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class AnswerDelta(SessionEvent):
     """An incremental update to the current answer."""
 
@@ -100,7 +124,7 @@ class AnswerDelta(SessionEvent):
     text: str = field(repr=False)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class AnswerSnapshot(SessionEvent):
     """The accumulated answer at a completed message boundary."""
 
@@ -109,7 +133,7 @@ class AnswerSnapshot(SessionEvent):
     truncated: bool = False
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class ToolCall(SessionEvent):
     """A tool call's progress and any available action or execution details."""
 
@@ -129,7 +153,7 @@ class ToolCall(SessionEvent):
     truncated: bool = False
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class ApprovalRequest(SessionEvent):
     """A pending human decision and the structured action it would authorize."""
 
@@ -143,7 +167,7 @@ class ApprovalRequest(SessionEvent):
     truncated: bool = False
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class ApprovalResolved(SessionEvent):
     """A request that has left the set of pending human decisions."""
 
@@ -153,7 +177,7 @@ class ApprovalResolved(SessionEvent):
     decision: str | None
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class ApprovalReviewStarted(SessionEvent):
     """An automated approval review in progress."""
 
@@ -162,7 +186,7 @@ class ApprovalReviewStarted(SessionEvent):
     call_id: str | None = field(default=None, repr=False)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class ApprovalReviewCompleted(SessionEvent):
     """The verdict of an automated approval review."""
 
@@ -172,7 +196,7 @@ class ApprovalReviewCompleted(SessionEvent):
     status: str
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class PlanUpdate(SessionEvent):
     """The current plan entries and their statuses."""
 
@@ -181,7 +205,7 @@ class PlanUpdate(SessionEvent):
     truncated: bool = False
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class UsageUpdate(SessionEvent):
     """The token counters the provider reported."""
 
@@ -189,7 +213,7 @@ class UsageUpdate(SessionEvent):
     usage: dict[str, int] | None = field(repr=False)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class TitleChanged(SessionEvent):
     """A session title and where it came from."""
 
@@ -198,7 +222,7 @@ class TitleChanged(SessionEvent):
     title_source: str
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class SessionNotice(SessionEvent):
     """A stream, compatibility or cleanup notice, with counts when applicable."""
 
@@ -211,7 +235,7 @@ class SessionNotice(SessionEvent):
     message: str | None = field(default=None, repr=False)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class CommandResult(SessionEvent):
     """The core's acceptance or rejection of one SDK command."""
 
@@ -221,7 +245,7 @@ class CommandResult(SessionEvent):
     error: SessionFailure | None
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class TurnFinished(SessionEvent):
     """The outcome of one turn, with the selected mode on plan acceptance."""
 
@@ -231,7 +255,7 @@ class TurnFinished(SessionEvent):
     next_mode: str | None = None
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@_session_event
 class SessionFinished(SessionEvent):
     """The final event carrying the settled session outcome."""
 

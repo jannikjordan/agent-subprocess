@@ -80,6 +80,7 @@
     "deadline_seconds"
   ],
   "properties": {
+    "run_usage": {"const": true, "description": "Opt in to typed run usage when advertised in hello."},
     "event_window": {"$ref": "open-session.schema.json#/properties/event_window"},
     "workspace_trusted": {"type": "boolean", "description": "Required true for user_cli. Acknowledges workspace and CLI setup."},
     "artifact_dir": {

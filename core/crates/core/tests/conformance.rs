@@ -84,7 +84,7 @@ const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// Opt-in request fields, which the harness sends as given.
-const OPT_IN_FIELDS: [&str; 7] = [
+const OPT_IN_FIELDS: [&str; 8] = [
     "output_schema",
     "session",
     "resume_session_id",
@@ -92,12 +92,13 @@ const OPT_IN_FIELDS: [&str; 7] = [
     "answer_deltas",
     "native_tools",
     "artifact_dir",
+    "run_usage",
 ];
 /// Values a core sends only for a request that carried the opt-in field
 /// named here (docs/protocol.md, Versioning): event kinds, result fields,
 /// error codes.
-const OPT_IN_EVENT_KINDS: [(&str, &str); 1] = [("report", "reports")];
-const OPT_IN_RESULT_FIELDS: [(&str, &str); 1] = [("structured_output", "output_schema")];
+const OPT_IN_EVENT_KINDS: [(&str, &str); 2] = [("report", "reports"), ("usage", "run_usage")];
+const OPT_IN_RESULT_FIELDS: [(&str, &str); 2] = [("structured_output", "output_schema"), ("usage_summary", "run_usage")];
 const OPT_IN_ERROR_CODES: [(&str, &str); 3] = [
     ("output_invalid", "output_schema"),
     ("session_not_found", "resume_session_id"),
@@ -380,6 +381,7 @@ struct Event {
     text: Value,
     activity: Value,
     report: Value,
+    usage_summary: Value,
 }
 
 impl Event {
@@ -389,13 +391,14 @@ impl Event {
             text,
             activity,
             report: Value::Null,
+            usage_summary: Value::Null,
         }
     }
 
     fn view(&self, sequence: usize) -> Value {
         json!({
             "sequence": sequence, "kind": self.kind, "text": self.text,
-            "activity": self.activity, "report": self.report,
+            "activity": self.activity, "report": self.report, "usage_summary": self.usage_summary,
         })
     }
 }
@@ -456,8 +459,11 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
     if frame["type"] == "event" {
         used.extend(
             find(&OPT_IN_EVENT_KINDS, frame["kind"].as_str())
-                .map(|f| ("kind report".to_owned(), f)),
+                .map(|f| (format!("event kind {}", frame["kind"]), f)),
         );
+        if frame.get("usage_summary").is_some() {
+            used.push(("an event usage summary".to_owned(), "run_usage"));
+        }
         if frame.get("report").is_some() {
             used.push(("an event report".to_owned(), "reports"));
         }
@@ -870,6 +876,7 @@ impl Case<'_> {
                         frame["activity"].clone(),
                     );
                     event.report = frame["report"].clone();
+                    event.usage_summary = frame["usage_summary"].clone();
                     events.push(event);
                     if let Some(barrier) = barrier.as_deref_mut() {
                         barrier.observe(&frame, received)?;
@@ -988,6 +995,7 @@ impl Case<'_> {
             "native_session_id",
             "actual_model",
             "usage",
+            "usage_summary",
             "structured_output",
         ] {
             if let Some(value) = expected.get(key) {

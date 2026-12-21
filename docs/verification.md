@@ -1017,3 +1017,32 @@ Live runs from Windows administrator accounts passed with a shared temporary
 base that granted write access to other accounts. The checks still reject
 grants that allow replacing entries or changing permissions.
 [Windows setup](providers.md#windows-setup)
+
+
+## Run usage qualification
+
+Local help was checked with Codex CLI 0.179.0 and Claude Code 2.1.353.
+These versions record the check only. Usage discovery stays unavailable
+until the corresponding live row passes.
+
+Repeat the following rows on Linux, macOS and Windows. Select Haiku
+explicitly for every Claude row. Use synthetic inputs and record CLI
+versions, field presence, known zeros, final totals and delivery order.
+
+| Provider | Route and case | Expected witness |
+| --- | --- | --- |
+| Claude and Codex | Restricted `prompt_only`, fresh ephemeral and fresh persistent | Current invocation or turn totals with a terminal usage event and summary. |
+| Claude and Codex | Restricted `prompt_only`, resume after nonzero prior usage | Counts describe the resumed invocation or exec turn. Prior usage is excluded. |
+| Claude and Codex | Restricted tool turn where permitted, including `workspace_read` on macOS | Usage stays attributable with tools. Verify unique invocations if the native surface exposes complete coverage. |
+| Claude | Configured ephemeral text and controlled tool turn | Attested prompt/result attribution, native turns and invocation counts. Check failure accounting with an attributable result. |
+| Codex | Configured ephemeral text and controlled tool turn | Same-thread empty baseline, pre-terminal samples where delivered, final increment and close order. |
+| Codex | Direct App Server fresh and resumed turns | Prove baseline and final totals separately for fresh and nonzero resumed threads. Any resume witness is provider-only. |
+
+Compare Claude's cache reads and writes with regular input. For Codex,
+verify which cached and reasoning counts are already included in the input
+and output counts. Record the order of native completion, the last cumulative
+update and the resume response. A pre-completion reading alone leaves final
+token counts unknown. Mark fields or cells unqualified when attribution,
+baseline or completion order cannot be proved. Record `live_usage` only
+when a correlated native sample arrives before native completion. Add default
+route receipts to `protocol/run-evidence.json` and regenerate the tables.
