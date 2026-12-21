@@ -16,9 +16,10 @@ from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import patch
 
 from _binaries import fake_cli, needs_debug_core, real_core
-from _scenarios import ScopedCoreTestMixin, install_sidecar, wait_for_path, workspace_directory, write_scenario
+from _scenarios import ScopedCoreTestMixin, install_sidecar, wait_for_path, wait_until, workspace_directory, write_scenario
 from agent_subprocess import Client
 from agent_subprocess._core import CoreTransport
+from agent_subprocess._install import InstallOperation
 from test_host_auth import ELIGIBLE, HANDSHAKE, LOGIN_ID, OUT, challenge, completed, read_account, start
 
 _HOSTS = {
@@ -219,6 +220,55 @@ class UnixInstallTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.assertTrue(codex.installer.available)
         self.offer("codex", "codex-cli 0.179.0")
         self.assertEqual((await self.install()).outcome, "installed")
+
+    @skipUnless(sys.platform == "darwin", "Darwin installer descendant observation")
+    async def test_cancel_during_escaped_child_cleanup_returns_typed_error(self):
+        steps = json.dumps([
+            {"setsid": True}, {"write_pid": "escaped-pid"}, {"touch": "escaped-ready"},
+            {"wait_for_file": "release-escaped", "timeout_ms": 15000},
+        ])
+        helper = shlex.join([str(self.cli), "--fake-cli-grandchild", str(self.home), steps])
+        self.reply = (200, (
+            f"{helper} &\n"
+            """printf '%s\n' "$$" > "$HOME/installer-pid.next"
+mv "$HOME/installer-pid.next" "$HOME/installer-pid"
+while [ ! -f "$HOME/finish-bootstrap" ]; do sleep 0.02; done
+sleep 0.2
+"""
+        ).encode(), {})
+
+        def reaped(pid):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        transport = self.scoped_transport(
+            real_core(), InstallOperation("codex", 120, False), lambda frame: None,
+            watchdog_seconds=5,
+        )
+        try:
+            self.assertTrue(await wait_for_path(self.home / "escaped-ready", 5))
+            self.assertTrue(await wait_for_path(self.home / "installer-pid", 1))
+            leader = int((self.home / "installer-pid").read_text())
+            (self.home / "finish-bootstrap").touch()
+            self.assertTrue(await wait_until(lambda: reaped(leader), 3))
+            self.assertTrue(list(self.home.glob("provider-cli-check-*")))
+            transport.cancel()
+            result = (await asyncio.wait_for(transport.result(), 3)).result
+            self.assertEqual(result.outcome, "error")
+            self.assertEqual(result.error.code, "installer_execution_failed")
+            self.assertIn("descendant may still be running", result.error.message)
+            self.assertFalse(list(self.home.glob("provider-cli-check-*")))
+        finally:
+            (self.home / "release-escaped").touch()
+            transport.cancel()
+            await transport.closed()
+            marker = self.home / "escaped-pid"
+            if marker.exists():
+                child = int(marker.read_text())
+                self.assertTrue(await wait_until(lambda: reaped(child), 3))
 
     async def test_cancel_after_download_prevents_execution(self):
         gate = self.root / "download-gate"

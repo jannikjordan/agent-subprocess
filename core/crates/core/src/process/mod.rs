@@ -1313,10 +1313,23 @@ pub(crate) async fn run_auth_command(
     let restoration = child.tree.restore_terminal();
     orphans.map_err(|_| unsafe_cleanup())?;
     #[cfg(target_os = "macos")]
-    let verification_safe = child
-        .tree
-        .wait_for_observed_descendants(deadline + GRACE)
-        .await;
+    let verification_safe = if mode == StdioMode::ObservedNull {
+        // The installer can receive a stop while it waits on an escaped child.
+        // Report unsafe cleanup before the SDK watchdog ends the core.
+        tokio::select! {
+            biased;
+            _ = stop.wait() => {
+                let until = (Instant::now() + GRACE).min(deadline + GRACE);
+                child.tree.wait_for_observed_descendants(until).await
+            }
+            settled = child.tree.wait_for_observed_descendants(deadline + GRACE) => settled,
+        }
+    } else {
+        child
+            .tree
+            .wait_for_observed_descendants(deadline + GRACE)
+            .await
+    };
     #[cfg(target_os = "macos")]
     if !verification_safe {
         return Err(unsafe_cleanup().into());

@@ -620,7 +620,7 @@ test account after recording the results.
 
 | Provider | Fresh install | No change | Update | Sign-in detection | New login shell |
 | --- | --- | --- | --- | --- | --- |
-| Claude Code | Pending | Pending | Pending | |
+| Claude Code | Pending | Pending | Pending | Pending signed-out inventory | Not applicable |
 | Codex | Pending | Pending | Pending | Pending signed-out inventory | Pending |
 
 The fake installer tests cover download failures, invalid payloads, refused
