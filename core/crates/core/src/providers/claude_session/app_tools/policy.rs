@@ -184,6 +184,18 @@ pub(crate) struct Policy {
     record: Enrollment,
     lock_id: (u64, u64),
     deadline: Instant,
+    revoked: tokio::sync::watch::Sender<bool>,
+    #[cfg(target_os = "linux")]
+    supervisor: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Policy {
+    fn drop(&mut self) {
+        if let Some(task) = self.supervisor.get_mut().unwrap().take() {
+            task.abort();
+        }
+    }
 }
 
 impl Policy {
@@ -199,7 +211,7 @@ impl Policy {
         })?;
         let executable = executable.map(<[String]>::to_vec);
         let cwd = cwd.map(Path::to_owned);
-        Ok(Arc::new(
+        let policy =
             bounded(stop, deadline, move || {
                 Self::load(
                     source,
@@ -209,8 +221,14 @@ impl Policy {
                     deadline,
                 )
             })
-            .await?,
-        ))
+            .await?;
+        #[cfg(test)]
+        let policy = if let Ok(revoked) = super::TEST_SUPERVISOR_FENCE.try_with(Clone::clone) {
+            Self { revoked, ..policy }
+        } else {
+            policy
+        };
+        Ok(Arc::new(policy))
     }
 
     fn load(
@@ -228,6 +246,9 @@ impl Policy {
             record,
             lock_id,
             deadline,
+            revoked: tokio::sync::watch::channel(false).0,
+            #[cfg(target_os = "linux")]
+            supervisor: std::sync::Mutex::new(None),
         };
         let record = &policy.record;
         let selected = match executable {
@@ -280,7 +301,46 @@ impl Policy {
         Ok(())
     }
 
+    pub(super) async fn supervise(&self, operation: &str, stop: &Stop, deadline: Instant) -> CoreResult<()> {
+        #[cfg(test)]
+        if self.source.fixture {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let socket = self.source.record.with_extension("sock");
+            let stream = super::supervisor::connect(&socket, stop, deadline).await?;
+            let control = super::supervisor::attach(
+                stream, operation, &self.record.policy_generation, self.revoked.clone(), stop, deadline,
+            ).await?;
+            *self.supervisor.lock().unwrap() = Some(control);
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (operation, stop, deadline);
+            Err(unsupported("This platform has no qualified app tools supervisor channel.").into())
+        }
+    }
+
+    pub(super) async fn wait_revoked(&self) {
+        let mut state = self.revoked.subscribe();
+        let _ = state.wait_for(|revoked| *revoked).await;
+    }
+
+    pub(super) fn fence(&self) {
+        self.revoked.send_replace(true);
+    }
+
+    pub(crate) fn while_live<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        let state = self.revoked.borrow();
+        (!*state).then(action)
+    }
+
     fn check_host(&self) -> Result<(), Failure> {
+        if *self.revoked.borrow() {
+            return Err(super::revoked());
+        }
         process::check_deadline(self.deadline)?;
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok();
         let remaining = self.deadline.saturating_duration_since(Instant::now());
@@ -312,6 +372,9 @@ impl Policy {
     }
 
     fn current_generation(&self) -> Result<Permit, Failure> {
+        if *self.revoked.borrow() {
+            return Err(super::revoked());
+        }
         let (permit, lock_id) = self.source.lock_current()?;
         if lock_id != self.lock_id || self.source.read(self.deadline)? != self.record {
             return Err(changed());

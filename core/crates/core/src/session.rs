@@ -141,7 +141,15 @@ fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
 
 impl OpenSession {
     fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
-        if frame.contains_key("app_tools") || frame.contains_key("host_policy_attested") {
+        if frame.get("permissions").and_then(Value::as_str) == Some("app_tools") {
+            claude_session::app_tools::session_preflight(provider, &frame)?;
+            return Err(claude_session::app_tools::unsupported(
+                "Interactive app_tools is pending live qualification on this worker.",
+            ));
+        }
+        if ["app_tools", "host_policy_attested", "system_prompt", "tool_inventory", "app_tool_events"]
+            .iter().any(|key| frame.contains_key(*key))
+        {
             return Err(invalid());
         }
         if let Some(failure) = crate::run_rules::native_tool_failure(
@@ -1707,13 +1715,15 @@ impl<'a> Session<'a> {
             }
             "interrupt" => return self.interrupt(Some(command)),
             "set_mode" => match mode.expect("set_mode").and_then(|(mode, acknowledged)| {
-                if self.request.approval_policy.is_some()
-                    && !crate::run_rules::POLICY_MODES.contains(&mode)
-                {
-                    return Err(Failure::new(
-                        "unsupported_setting",
-                        crate::run_rules::POLICY_ELEVATED,
-                    ));
+                if let Some(policy) = &self.request.approval_policy {
+                    // A persistent mode change reopens the existing native session.
+                    approval::check_policy(
+                        Some(&json!(policy)),
+                        "interactive",
+                        self.id.provider.name(),
+                        mode,
+                        "resume",
+                    )?;
                 }
                 validate_mode(self.id.provider, mode, acknowledged)?;
                 require_mode_mapping(mode, self.permission_modes)?;
@@ -3048,6 +3058,23 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn auto_deny_rejects_an_unqualified_base_mode_switch_before_native_control() {
+        with_policy_turn(Some("auto_deny"), |mut session, mut controls, _, _, _| {
+            session.turn = None;
+            session.command(
+                "switch".into(),
+                json!({"type":"set_mode", "approval_mode":"accept_edits"})
+                    .as_object().unwrap().clone(),
+                session.writer.reserve_command_slot(),
+            ).unwrap();
+            let result = session.writer.take_session_event().unwrap();
+            assert_eq!(result["data"]["outcome"], "rejected");
+            assert_eq!(result["data"]["error"]["code"], "unsupported_setting");
+            assert!(controls.try_recv().is_err());
+        });
     }
 
     #[test]

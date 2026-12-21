@@ -262,9 +262,12 @@ class SessionOperation:
         return prepare_open_session(self.session_ref, self.request, self.executable)
 
     def inbound(self) -> SessionFrames:
+        app_session = self.request.permissions == "app_tools"
         return SessionFrames(
-            self.session_ref, self.request.provider, approval_mode=self.request.approval_mode,
+            self.session_ref, self.request.provider, approval_mode="ask" if app_session else self.request.approval_mode,
             ephemeral=self.request.session == "ephemeral", policy=self.request.approval_policy is not None,
+            app_session=app_session, system_prompt=self.request.system_prompt is not None,
+            inventory=self.request.tool_inventory,
         )
 
     def failure(self, error: RunError) -> Finished:

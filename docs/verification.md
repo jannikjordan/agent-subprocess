@@ -1155,12 +1155,12 @@ afterward. The spike did not qualify the route.
 
 | Live row | Evidence to collect | Result |
 | --- | --- | --- |
-| App-only and native opt-in | No native tools by default. Repeat for each eligible tool and a mixed selection. Match inventory and correlate both app calls and effect markers. | Not run |
+| App-only and native opt-in | Capture complete same-process inventory, permission mode, workspace, subscription state and instance before the prompt. Confirm matching init and correlate app calls and effects. Repeat native run opt-in for each eligible tool and a mixed selection. | Not run |
 | Tool exclusion | Extra app inventory blocks the prompt. An excluded tool has a denial witness. Built-ins and helpers outside the native allowlist stay absent, and read reach is measured with fixture data. | Not run |
 | Settings and auto memory | Positive controls load inherited instructions, settings, hooks, plugins, skills, a same-name server and an existing memory sentinel. The app launch excludes their effects, context and memory writes. | Not run |
-| Managed policy and active invalidation | Managed-file fixtures are refused before launch. Invalidation while an action is pending fails the core and fences the commit. | Not run |
-| App denial and server loss | Exercise startup crash, policy denial and mid-call crash with same-inventory replacement. Check outcomes and effect markers. | Not run |
-| Late and transient inventory change | An observed late tool stops the run. Mutation and reversal between polls cannot restore grant authority. | Not run |
+| Managed policy and active invalidation | Managed-file fixtures are refused before launch. Authenticated revocation while an action is pending produces `app_tools_revoked`, with zero post-fence prompts, dispatches, commits or successes, including under backpressure. | Not run |
+| App denial and server loss | Exercise startup crash, policy denial and mid-call crash with same-inventory replacement. Require typed revocation for replacement with zero post-fence effects. | Not run |
+| Late and transient inventory change | Observe the mutation and reversal, even within a poll interval. Require typed revocation and zero post-fence prompts, dispatches, commits or successes. | Not run |
 | Pending cancellation and timeout | Pause an action before commit on both routes. Confirm revocation or expiry prevents its commit. | Not run |
 | Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Not run |
 
@@ -1183,3 +1183,18 @@ The supervisor supplies the per-row broker grants, captures provider
 frame order and named controls, and revokes the grant before raising the
 `grant_revoked` witness used for cancellation. Ordinary test discovery
 skips the live suite when the manifest is absent.
+
+The one-shot harness covers the hardened evidence assertions above.
+Qualification also needs an interactive harness with these rows before app chat
+can be enabled:
+
+| Worker | Additional live evidence |
+| --- | --- |
+| Linux Claude, per architecture | Verify admitted upstream argv, empty inherited environment, cgroup membership and exclusive shim authentication. Exercise wrong-peer, wrong-token and reconnect refusals. Record turn-open acknowledgement before the prompt, token and sequence correlation, withheld stale requests, the ordered end marker and broker seal before the next send. Verify that instruction-like results cannot authorize another tool. Repeat system-text checks on each app route with positive and no-text controls and inherited instruction exclusion. Record inventory delivery independently. |
+| macOS Claude | Establish Keychain enrollment, equivalent containment and shim peer identity before repeating the Linux app rows. |
+| Windows Claude | Establish independent enrollment, handle allowlisting and containment before repeating the app rows. |
+| macOS and Linux, Claude and Codex | Fresh ephemeral `ask` interactive `user_cli` with `auto_deny`: capture a manual positive control, an automatic denial with zero effects, and a successful next turn. Use Claude Haiku and Codex gpt-6-luna low. |
+
+Run each app row with explicit Claude Haiku and record CLI help, version,
+ordered control frames, effect counters and cleanup. Production remains
+closed pending the relay handoff, supervisor fence and these receipts.

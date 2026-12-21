@@ -981,18 +981,16 @@ A managed local policy file, an unresolved policy source or missing
 enrollment causes refusal. Server-managed policy, MDM
 and registry exclusion are also part of supervisor enrollment.
 
-The core sends control frames first. A successful `initialize` and a
-correlated `mcp_status` reply must attest exactly the connected dynamic
-`app` server and exactly the requested app tools before the writer starts
+The core sends control frames first. A correlated `initialize` must attest the
+full tool inventory, `dontAsk` mode, workspace and subscription authentication.
+A correlated `mcp_status` reply must attest exactly the connected dynamic
+`app` server, its instance and the requested app tools before the writer starts
 the user frame. The writer also checks cancellation. On `system/init`,
 the core checks the complete tool inventory, server, `dontAsk` mode,
 workspace, subscription authentication, model, session ID and any reported
 explicit effort. Assistant output and tool events require a valid init.
-The spike observed an interval of
-roughly 30 ms between prompt submission and init. This is an observation,
-and timing can vary. During that interval the CLI has the prompt and
-native tool exposure depends on its handling of `--tools`. A CLI that
-misapplies the flag can act before the core learns of the mismatch.
+The earlier spike observed `system/init` roughly 30 ms after prompt submission.
+Qualification still needs evidence for the pre-prompt handshake.
 
 The app owns authorization for every call and must validate the caller,
 the tool and its arguments before effects. Bind the grant once to the
@@ -1018,7 +1016,7 @@ Read `RunEvent.tool_inventory` on a `tool_inventory` event and
 `ToolInventory` contains native tool names and typed `McpServer` entries
 with name, status, source and tool names. `None` means unavailable. An
 empty tuple means the provider reported an empty list. Claude `app_tools`
-runs report MCP inventory from `mcp_status` before the prompt, with
-`native_tools=None` until init. Other Claude runs use the inventory in
+runs require the complete native and MCP inventory before the prompt.
+Other Claude runs use the inventory in
 `system/init` for reporting only, just after the prompt. An MCP server can
 also have unknown provenance or tool names.

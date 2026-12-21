@@ -88,7 +88,8 @@ class ProtocolTablesTest(unittest.TestCase):
         self.assertEqual(_protocol_tables.SDK_NOTICE_REASONS, {"stream_truncated"})
         self.assertEqual(_protocol_tables.SDK_ERROR_CODES, {"consumer_stalled"})
         self.assertIn("workspace_untrusted", _protocol_tables.ERROR_REASONS)
-        self.assertEqual(_protocol_tables.ERROR_REASONS_BY_CODE["permission_denied"], {"unrestricted_ack_required"})
+        self.assertEqual(_protocol_tables.ERROR_REASONS_BY_CODE["permission_denied"],
+                         {"unrestricted_ack_required", "app_tools_revoked"})
         self.assertEqual(_protocol_tables.DROPPABLE, {
             ("answer_delta", None), ("tool_call", "updated"), ("approval_review_started", None),
         })

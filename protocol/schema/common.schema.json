@@ -3,7 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/common.schema.json",
   "title": "Shared protocol definitions",
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
-  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "max_turns"],
+  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "max_turns", "tool_inventory", "app_tools_system_prompt"],
   "x-persistent-session-commands": ["set_mode", "set_title"],
   "x-native-tool-rules": {
     "tools": {
@@ -140,7 +140,8 @@
             ]}}},
             {"properties": {"code": {"const": "provider_error"}, "reason": {"enum": [
               "app_server_startup", "app_server_lost", "app_mcp_timeout"
-            ]}}}
+            ]}}},
+            {"properties": {"code": {"const": "permission_denied"}, "reason": {"enum": ["app_tools_revoked"]}}}
           ]}
         }
       }
@@ -210,7 +211,7 @@
           "then": {"properties": {"code": {"const": "cancelled"}}}
         },
         {
-          "if": {"properties": {"reason": {"const": "unrestricted_ack_required"}}, "required": ["reason"]},
+          "if": {"properties": {"reason": {"enum": ["unrestricted_ack_required", "app_tools_revoked"]}}, "required": ["reason"]},
           "then": {"properties": {"code": {"const": "permission_denied"}}}
         },
         {
@@ -632,6 +633,7 @@
         "field_not_allowed",
         "event_backlog_full",
         "unrestricted_ack_required",
+        "app_tools_revoked",
         "configured",
         "invalid"
       ]

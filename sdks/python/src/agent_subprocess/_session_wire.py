@@ -1,12 +1,12 @@
 """Private protocol codec for an interactive session."""
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from . import _protocol_tables as tables
-from ._models import MAX_PROMPT_BYTES, Provider, SessionRequest
+from ._models import MAX_PROMPT_BYTES, Provider, SessionRequest, _SessionOption
 from ._wire import (
     CANCEL_FRAME as _CANCEL_FRAME,
     ByMember,
@@ -50,6 +50,7 @@ _REVIEW_ID = _matches(re.compile(rf"{_REVIEW_ID_PREFIX}[A-Za-z0-9._:-]{{1,121}}"
 _REQUEST_ID = Field(lambda value: _ID(value) and not value.startswith(_REVIEW_ID_PREFIX))
 PERMISSION_MODES_FEATURE = "interactive_permission_modes"
 EPHEMERAL_SESSIONS_FEATURE = "interactive_ephemeral"
+APP_SESSION_FEATURE = "interactive_app_tools"
 
 
 def check_permission_modes(mode: str, features: tuple[str, ...]) -> None:
@@ -89,6 +90,14 @@ def encode_open_session(
     from ._models import RunSettingError
     from ._run_rules import native_tool_failure, native_tool_selection
 
+    if not _ID(session_ref):
+        raise _bad_request("The session reference must be 1 to 128 safe characters.")
+    if request.permissions == "app_tools":
+        return _encode(_app_open(session_ref, request, executable))
+    if (request.app_tools is not None or request.host_policy_attested is not False
+            or request.system_prompt is not None or request.tool_inventory is not False
+            or request.app_tool_events is not False):
+        raise _bad_request("App session settings require the app_tools profile.")
     try:
         tools = native_tool_selection(request.native_tools)
     except RunSettingError as error:
@@ -97,8 +106,6 @@ def encode_open_session(
         failed = native_tool_failure(request.provider, tools[0], configured=True, resume=False)
         assert failed is not None
         raise WireError(*failed)
-    if not _ID(session_ref):
-        raise _bad_request("The session reference must be 1 to 128 safe characters.")
     if request.permissions != "user_cli":
         raise _bad_request("An interactive session requires the user_cli permission profile.")
     if not _is_bool(request.workspace_trusted) or (
@@ -159,6 +166,50 @@ def encode_open_session(
         frame["session"] = request.session
     frame.update(mode_acknowledgement(request.approval_mode, request.acknowledge_unrestricted))
     return _encode(frame)
+
+
+def _app_open(session_ref: str, request: SessionRequest, executable: object) -> dict[str, Any]:
+    from ._models import RunSettingError
+    from ._run_rules import app_server_config
+
+    if (request.session != "ephemeral" or request.host_policy_attested is not True
+            or request.workspace_trusted is not _SessionOption.OMITTED
+            or request.approval_mode is not _SessionOption.OMITTED
+            or request.acknowledge_unrestricted is not False or request.native_tools != ()
+            or any(value is not None for value in (request.resume_session_id, request.title,
+                   request.approval_timeout_seconds, request.approval_policy,
+                   request.env_passthrough, request.trust_workspace))):
+        raise WireError("unsupported_setting", "Interactive app_tools requires a fresh ephemeral session and host attestation.")
+    if not isinstance(request.app_tools, Mapping) or len(request.app_tools) != 1:
+        raise _bad_request("Supply exactly one named app MCP server.")
+    name, config = next(iter(request.app_tools.items()))
+    if type(name) is not str:
+        raise _bad_request("Supply a valid app MCP server name.")
+    try:
+        app_tools = {name: app_server_config(config, name, app_only=True)}
+    except RunSettingError as error:
+        raise WireError(error.code, error.message, error.reason, error.tool, error.remedy) from None
+    fields = {
+        "type": "open_session", "session_ref": session_ref, "provider": _provider(request.provider, launch=True),
+        "permissions": "app_tools", "session": "ephemeral", "host_policy_attested": True,
+        "cwd": _working_directory(request.cwd), "app_tools": app_tools, **_model_fields(request),
+    }
+    for key in ("startup_timeout_seconds", "turn_deadline_seconds", "idle_close_seconds"):
+        if (value := getattr(request, key)) is not None:
+            fields[key] = _deadline(value)
+    if executable is not None:
+        fields["executable"] = _argv(executable)
+    for key in ("tool_inventory", "app_tool_events"):
+        value = getattr(request, key)
+        if type(value) is not bool:
+            raise _bad_request(f"{key} must be a boolean.")
+        if value:
+            fields[key] = True
+    if request.system_prompt is not None:
+        if not _send_text(request.system_prompt):
+            raise _bad_request("Supply a nonempty, bounded system prompt.")
+        fields["system_prompt"] = request.system_prompt
+    return fields
 
 
 def _send_text(value: object) -> bool:
@@ -489,11 +540,16 @@ def _validate_event(frame: dict[str, Any]) -> None:
 class SessionFrames:
     """Decode hello and one session's ordered, identity-checked frames."""
 
-    def __init__(self, session_ref: str, provider: Provider, *, approval_mode: str = "ask", ephemeral: bool = False, policy: bool = False):
+    def __init__(self, session_ref: str, provider: Provider, *, approval_mode: str = "ask", ephemeral: bool = False,
+                 policy: bool = False, app_session: bool = False, system_prompt: bool = False,
+                 inventory: bool = False):
         self._identity = session_ref, provider
         self._approval_mode = approval_mode
         self._ephemeral = ephemeral
         self._policy = policy
+        self._app_session = app_session
+        self._system_prompt = system_prompt
+        self._inventory = inventory
         self._greeted = False
         self._finished = False
         self._sequence = 0
@@ -532,6 +588,12 @@ class SessionFrames:
             hello = _decode_hello(frame)
             if "interactive" not in hello.features:
                 raise WireError("unsupported_setting", "The core does not support interactive sessions.")
+            if self._app_session and APP_SESSION_FEATURE not in hello.features:
+                raise WireError("unsupported_setting", "Interactive app_tools is pending live qualification on this worker.")
+            if self._system_prompt and "app_tools_system_prompt" not in hello.features:
+                raise WireError("unsupported_setting", "App tools system prompts are pending live qualification.")
+            if self._inventory and "interactive_tool_inventory" not in hello.features:
+                raise WireError("unsupported_setting", "Interactive tool inventory is pending live qualification.")
             if self._policy and "approval_policy" not in hello.features:
                 raise WireError("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
             check_permission_modes(self._approval_mode, hello.features)
@@ -560,9 +622,17 @@ class SessionFrames:
                 or (record["error"]["code"] if record["error"] else None) != self.barrier["error_code"]):
                 raise _bad_frame("The terminal outcome does not match the command barrier.")
             _validate_error_presence(record, record["status"] != "closed")
+            if not self._app_session and record["error"] and record["error"].get("reason") == "app_tools_revoked":
+                raise _bad_frame("The core sent an app tools error on a different profile.")
             self._finished = True
         else:
             _validate_event(frame)
+            if self._app_session and (
+                frame["kind"] in {"tool_call", "approval_request", "approval_resolved",
+                                  "approval_review_started", "approval_review_completed"}
+                or frame["kind"] == "notice" and ("message" in frame["data"] or "method" in frame["data"])
+            ):
+                raise _bad_frame("The core sent a content-bearing event for the app tools profile.")
             if self.credited and frame["kind"] == "command_result":
                 command_id = frame["data"]["command_id"]
                 if (len(line) + 1 > tables.RECEIPT_BYTES or self.barrier is not None or command_id in self._receipts

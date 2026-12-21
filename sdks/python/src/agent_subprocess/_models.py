@@ -2,6 +2,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import datetime
 from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
@@ -19,6 +20,9 @@ EventKind = Literal[
     "started", "activity", "answer_delta", "answer_snapshot", "report", "usage", "tool_inventory", "app_tool", "finished"
 ]
 ReportFieldType = Literal["string", "number", "integer", "boolean"]
+
+class _SessionOption(Enum):
+    OMITTED = "omitted"
 
 
 def _restore_slots(instance: object, state: list[object]) -> None:
@@ -205,6 +209,7 @@ class RunRequest(_ModelSelection, _RunInput):
 
     app_tools: AppToolsConfig | None = field(default=None, repr=False, kw_only=True)
     host_policy_attested: bool = field(default=False, kw_only=True)
+    system_prompt: str | None = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -216,9 +221,9 @@ class RunRequest(_ModelSelection, _RunInput):
 class SessionRequest(_ModelSelection, _ProviderTarget):
     """Settings for opening or resuming an interactive session."""
 
-    workspace_trusted: bool
-    permissions: Literal["user_cli"] = "user_cli"
-    approval_mode: str = "ask"
+    workspace_trusted: bool | _SessionOption = _SessionOption.OMITTED
+    permissions: Literal["user_cli", "app_tools"] = "user_cli"
+    approval_mode: str | _SessionOption = _SessionOption.OMITTED
     resume_session_id: str | None = field(default=None, repr=False)
     title: str | None = field(default=None, repr=False)
     startup_timeout_seconds: float | None = None
@@ -231,9 +236,21 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     session: SessionMode = "persistent"
     approval_policy: Literal["auto_approve", "auto_deny"] | None = None
     native_tools: tuple[str, ...] | list[str] = ()
+    app_tools: Mapping[str, AppToolsConfig] | None = field(default=None, repr=False)
+    host_policy_attested: bool = False
+    system_prompt: str | None = field(default=None, repr=False)
+    tool_inventory: bool = False
+    app_tool_events: bool = False
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
+        if self.permissions == "user_cli":
+            if self.workspace_trusted is _SessionOption.OMITTED:
+                raise TypeError("workspace_trusted is required for user_cli sessions")
+            if self.approval_mode is _SessionOption.OMITTED:
+                object.__setattr__(self, "approval_mode", "ask")
+        if isinstance(self.app_tools, Mapping):
+            object.__setattr__(self, "app_tools", MappingProxyType(dict(self.app_tools)))
 
     __setstate__ = _restore_slots
 

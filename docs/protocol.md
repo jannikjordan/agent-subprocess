@@ -1167,7 +1167,9 @@ Configured Codex runs also return `workspace_untrusted` with
 The `unsupported_setting` code can carry `workspace_untrusted`,
 `session_retention_mismatch` or `effort_mismatch`. Other reasons include
 `unrestricted_ack_required` (`permission_denied`, an available `full_access`
-request omitted the acknowledgement or supplied `false`), `event_backlog_full`
+request omitted the acknowledgement or supplied `false`), `app_tools_revoked`
+(`permission_denied`, supervisor revocation or loss of the control channel),
+`event_backlog_full`
 (`cancelled`, a turn the core ended because the SDK did not read its
 events), and for a rejected
 `approval_reply` `request_not_pending`, `wrong_kind`, `field_not_allowed`
@@ -1780,8 +1782,10 @@ names respectively. `args` and the native list default to empty. The
 profile accepts ephemeral Claude runs only. Both app config fields are
 exclusive to this profile and are forbidden on `open_session`.
 
-The core assigns the MCP server `app` and checks same-process
-`initialize` and `mcp_status` replies before writing the user frame.
+The core assigns the MCP server `app` and requires same-process
+`initialize` and `mcp_status` replies with complete tools, permission mode,
+workspace, subscription authentication and server instance before writing
+the user frame.
 The profile opts into `event(kind="app_tool")` with
 `app_tool: {name, call_id, phase, is_error?}`. Result phases include
 `is_error`. Call and denial phases omit it.
@@ -1793,7 +1797,15 @@ object carries `native_tools` and `mcp_servers`. Each server has
 tool list or unknown source is `null`. The latest usable observation is
 available on the result when known and requested. An absent result member means
 unavailable. The SDK can use an older core with the inventory unavailable.
-Claude `app_tools` runs report MCP inventory from `mcp_status` before the
-prompt. Other Claude runs use the inventory in `system/init` for
+Claude `app_tools` runs require complete inventory before the prompt.
+Other Claude runs use the inventory in `system/init` for
 reporting only, just after the prompt.
 Both event kinds use the ordinary run event sequence and truncation rules.
+
+The reserved app-only `open_session` shape uses `permissions: "app_tools"`,
+`session: "ephemeral"`, `host_policy_attested: true`, and an `app_tools`
+object with one server name and a `{command, args?, allowed_tools}` value.
+The app omits workspace trust and approval settings. The receiver rejects
+duplicate keys. App-only admission, `system_prompt`, and typed interactive
+inventory are gated separately. Current cores reject app-only admission
+before provider launch.

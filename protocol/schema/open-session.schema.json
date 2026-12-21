@@ -9,12 +9,50 @@
     "session_ref",
     "provider",
     "cwd",
-    "permissions",
-    "workspace_trusted",
-    "approval_mode"
+    "permissions"
   ],
-  "not": {"anyOf": [{"required": ["app_tools"]}, {"required": ["host_policy_attested"]}]},
+  "if": {"properties": {"permissions": {"const": "app_tools"}}},
+  "then": {
+    "required": ["app_tools", "host_policy_attested", "session"],
+    "properties": {
+      "provider": {"const": "claude"},
+      "host_policy_attested": {"const": true},
+      "session": {"const": "ephemeral"},
+      "native_tools": {"maxItems": 0}
+    },
+    "not": {"anyOf": [
+      {"required": ["workspace_trusted"]}, {"required": ["approval_mode"]},
+      {"required": ["approval_policy"]}, {"required": ["approval_timeout_seconds"]},
+      {"required": ["acknowledge_unrestricted"]}, {"required": ["trust_workspace"]},
+      {"required": ["env_passthrough"]}, {"required": ["resume_session_id"]},
+      {"required": ["title"]}
+    ]}
+  },
+  "else": {
+    "required": ["workspace_trusted", "approval_mode"],
+    "not": {"anyOf": [
+      {"required": ["app_tools"]}, {"required": ["host_policy_attested"]},
+      {"required": ["system_prompt"]}, {"required": ["tool_inventory"]},
+      {"required": ["app_tool_events"]}
+    ]}
+  },
   "properties": {
+    "app_tools": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "propertyNames": {"pattern": "^[a-z][a-z0-9_]{0,63}$"},
+      "additionalProperties": {
+        "allOf": [
+          {"$ref": "run.schema.json#/$defs/app_tools_config"},
+          {"not": {"required": ["native_tools"]}}
+        ]
+      }
+    },
+    "host_policy_attested": {"type": "boolean"},
+    "tool_inventory": {"const": true},
+    "app_tool_events": {"const": true},
+    "system_prompt": {"type": "string", "minLength": 1, "maxLength": 1048576},
     "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
     "approval_policy": {
       "type": "string",
@@ -38,8 +76,8 @@
       "type": "string"
     },
     "permissions": {
-      "description": "The access profile. user_cli is the only profile an interactive session accepts.",
-      "const": "user_cli"
+      "description": "The access profile. app_tools is reserved for qualified app-only Claude sessions.",
+      "enum": ["user_cli", "app_tools"]
     },
     "workspace_trusted": {
       "description": "The app's acknowledgement that the user trusts this workspace. Anything but true is invalid_request.",

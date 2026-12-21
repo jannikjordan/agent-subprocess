@@ -32,7 +32,10 @@ coverage and limits.
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Typed run usage](#run-usage) | S | S | N | N | N | N |
-| [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
+| [Claude app tools](#app-tool-runs) | R | R | N | R | R | R |
+| [App-only interactive sessions](#app-only-interactive-sessions) | R | R | N | R | R | R |
+| [Interactive app system prompts and inventory](#app-only-interactive-sessions) | R | R | N | R | R | R |
+| [Interactive `user_cli` auto-deny](#interactive-compatibility) | N | N | N | N | R | R |
 | [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | S | N | N | N | N |
 | [Native run turn limit](#native-turn-limit) | R | R | R | R | R | R |
@@ -1120,19 +1123,28 @@ The launch uses `--restricted`, strict MCP configuration, empty setting
 sources and explicit settings for disabling hooks, connectors, fast mode
 and auto memory. A Haiku spike on Claude Code 2.1.353 observed
 `--safe-mode` suppressing the app server. The app launch omits that flag.
-A correlated `initialize` reply and a connected `mcp_status` reply
-establish the MCP inventory before prompt release. The core also polls
-during the turn. `system/init` supplies the full inventory and effective
-mode. See the [permission boundary](session-contract.md#app-tools).
+A correlated `initialize` reply must attest the full tool inventory, effective
+mode, workspace and subscription authentication. A connected `mcp_status`
+reply must identify the exact app server instance and tools before the prompt.
+The core polls during the turn and cross-checks `system/init`.
+See the [permission boundary](session-contract.md#app-tools).
 
 ## Run tool inventory
 
-Claude `app_tools` runs report MCP inventory from `mcp_status` before the
-prompt. Native tools become known at `system/init`. Other Claude runs
-use the inventory in `system/init` for reporting only, just after the
-prompt. The inventory includes only names, server status, provenance and
-known tool lists.
+Claude `app_tools` runs require native and MCP inventory before the prompt.
+Other Claude runs use the inventory in `system/init` for reporting only, just
+after the prompt. The inventory contains names, server status, provenance
+and known tool lists.
 
 Codex run adapters currently have no MCP inventory RPC. The SDK reports
 inventory as unavailable for Codex and for Claude runs without usable
 metadata. An observed empty inventory is represented by empty lists.
+
+## App-only interactive sessions
+
+The Python request accepts one named app MCP server for fresh ephemeral
+Claude chat. Admission is closed on every worker. System prompt delivery and
+interactive inventory have independent qualification requirements. Codex app
+chat requires a verified pre-dispatch allowlist. Interactive `user_cli`
+`auto_deny` requires separate evidence from configured runs. See the
+[app-tools verification rows](verification.md#claude-app-tools).

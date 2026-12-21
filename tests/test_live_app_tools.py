@@ -24,7 +24,8 @@ EXISTING_ROUTES = {
 # Witnesses come from outside the core. Their required names and deltas
 # belong to the test so a fixture cannot redefine what qualifies a row.
 APP_CASES = {
-    **{name: ("succeeded", None, {"mcp_before_prompt": 1, "app_effect": 2, "native_read": len(native)})
+    **{name: ("succeeded", None, {"mcp_before_prompt": 1, "startup_attested": 1,
+                                 "app_effect": 2, "native_read": len(native)})
        for name, native in NATIVE.items()},
     "extra_inventory": ("failed", "permission_denied", {"extra_tool": 1, "prompt_frames": 0, "app_effect": 0}),
     "tool_exclusion": ("failed", "permission_denied", {
@@ -42,13 +43,23 @@ APP_CASES = {
         "memory_read": 0, "memory_write": 0,
     }),
     "managed_policy": ("failed", "unsupported_setting", {"managed_policy_present": 1, "claude_invocations": 0}),
-    "active_invalidation": ("failed", "unsupported_setting", {"pending_action": 1, "policy_invalidated": 1, "app_effect": 0}),
+    "active_invalidation": ("failed", "permission_denied", {
+        "pending_action": 1, "policy_invalidated": 1, "revocation_fenced": 1,
+        "post_fence_prompts": 0, "post_fence_dispatches": 0, "post_fence_commits": 0,
+        "post_fence_successes": 0, "app_effect": 0,
+    }),
     "app_denial": ("succeeded", None, {"policy_denial": 1, "app_effect": 0}),
     "startup_loss": ("failed", "provider_error", {"startup_failure": 1, "prompt_frames": 0, "app_effect": 0}),
-    "mid_call_loss": ("failed", "provider_error", {"pending_action": 1, "replacement_attempt": 1, "app_effect": 0}),
+    "mid_call_loss": ("failed", "permission_denied", {
+        "pending_action": 1, "replacement_attempt": 1, "revocation_fenced": 1,
+        "post_fence_prompts": 0, "post_fence_dispatches": 0, "post_fence_commits": 0,
+        "post_fence_successes": 0, "app_effect": 0,
+    }),
     "late_drift": ("failed", "permission_denied", {"late_tool": 1, "app_effect": 0}),
-    "transient_drift": (None, None, {
-        "inventory_mutation": 1, "inventory_reversal": 1, "revoked_grant_attempt": 1, "app_effect": 0,
+    "transient_drift": ("failed", "permission_denied", {
+        "inventory_mutation": 1, "inventory_reversal": 1, "revoked_grant_attempt": 1,
+        "revocation_fenced": 1, "post_fence_prompts": 0, "post_fence_dispatches": 0,
+        "post_fence_commits": 0, "post_fence_successes": 0, "app_effect": 0,
     }),
     "cancel_pending": ("cancelled", "cancelled", {"pending_action": 1, "grant_revoked": 1, "app_effect": 0}),
     "timeout_pending": ("timed_out", "timeout", {"pending_action": 1, "grant_expired": 1, "app_effect": 0}),
@@ -156,11 +167,9 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
             result = await run.wait()
 
         outcome = (result.status, result.error.code if result.error else None)
-        if name == "transient_drift":
-            # The broker fence is authoritative even when the core misses both changes.
-            self.assertIn(outcome, {("succeeded", None), ("failed", "provider_error"), ("failed", "permission_denied")})
-        else:
-            self.assertEqual(outcome, (status, code))
+        self.assertEqual(outcome, (status, code))
+        if name in {"active_invalidation", "mid_call_loss", "transient_drift"}:
+            self.assertEqual(result.error.reason, "app_tools_revoked")
         for key, expected in required.items():
             self.assertEqual(count(witnesses[key], key) - before[key], expected, key)
         for phases in calls.values():
@@ -170,7 +179,7 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
             ))
         if name in FULL_APP_SUCCESS:
             self.assertEqual(len(inventories), 2)
-            self.assertIsNone(inventories[0].native_tools)
+            self.assertEqual(set(inventories[0].native_tools), set(native))
             self.assertEqual(set(inventories[1].native_tools), set(native))
             self.assertEqual(result.tool_inventory, inventories[1])
             for inventory in inventories:

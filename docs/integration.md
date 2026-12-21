@@ -651,6 +651,12 @@ exclusive lock. Invalidate enrollment before changing the bound login,
 policy or executable. The core takes a nonblocking shared lock to check
 the generation through the first prompt write and when publishing
 success. A missing or busy lock prevents either publication.
+On Linux, the core expects the root supervisor at the enrollment's sibling
+`<effective-uid>.sock`. The core checks the peer UID and sends `subscribe`.
+The supervisor replies `subscribed` before launch. Both frames and any later
+`revoke` include the same `operation` and policy `generation`. The supervisor
+fences the broker before sending `revoke`. The core closes its local fence
+before replying `fenced` and treats control loss as revocation.
 macOS requires independent Keychain login attestation before
 enrollment can be enabled. Windows enrollment is unavailable.
 
@@ -702,6 +708,15 @@ window, filesystem reach and commit fencing.
 For any run, check `result.tool_inventory` before displaying the loaded
 tools. A value of `None` means the provider did not supply a usable
 inventory. If streaming, update the display on each `tool_inventory` event.
-Claude `app_tools` runs report MCP inventory before the prompt. Other
+Claude `app_tools` runs require complete native and MCP inventory before the prompt. Other
 Claude runs use the inventory in `system/init` for reporting only, just
 after the prompt.
+
+For app-only chat, query the worker using `list_providers(operation="interactive")`
+and `feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`.
+The profile is unavailable. Its enrollment must cover a separate upstream
+process with an empty inherited environment and an authenticated relay.
+The supervisor must own process
+containment and invalidate active turn grants before changing app policy.
+The application still authorizes each caller and argument and owns idempotent
+retry behavior.

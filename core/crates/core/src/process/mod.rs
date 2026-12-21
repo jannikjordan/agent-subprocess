@@ -8,6 +8,7 @@
 
 use crate::failure::{Error, Failure, Result};
 use crate::hooks;
+use crate::providers::claude_session::app_tools;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
@@ -255,9 +256,23 @@ enum Admission {
 
 #[derive(Clone)]
 struct PolicyAdmission {
-    policy: Arc<crate::providers::claude_session::app_tools::Policy>,
-    environment: Vec<(OsString, OsString)>,
+    policy: SpawnPolicy,
     state: Arc<AtomicU8>,
+}
+
+#[derive(Clone)]
+enum SpawnPolicy {
+    Claude(Arc<app_tools::Policy>, Vec<(OsString, OsString)>),
+    Upstream(Arc<app_tools::upstream::LaunchAdmission>),
+}
+
+impl SpawnPolicy {
+    fn check(&self, spec: &Spec) -> std::result::Result<(), Failure> {
+        match self {
+            Self::Claude(policy, environment) => policy.check_spec(spec, environment),
+            Self::Upstream(policy) => policy.check(spec),
+        }
+    }
 }
 
 impl PolicyAdmission {
@@ -305,7 +320,7 @@ fn spawn_thread(
                         if reply.is_closed() || admission.state.load(Ordering::Acquire) != Admission::Checking as u8 {
                             return Err(Failure::cancelled().into());
                         }
-                        admission.policy.check_spec(&spec, &admission.environment)?;
+                        admission.policy.check(&spec)?;
                         check_deadline(deadline)?;
                         // A timeout may withdraw admission while filesystem I/O is blocked.
                         // After admission, the caller retains the usual obligation to reap.
@@ -594,7 +609,19 @@ async fn start_child_in_mode(
     let mut child = spawn_contained_with_status(spec, stop, deadline, mode, None).await?;
     let started = async {
         #[cfg(unix)]
-        if let Some(policy) = crate::providers::claude_session::app_tools::spawn_policy() {
+        if let Ok(policy) = app_tools::upstream::ACTIVE.try_with(Arc::clone) {
+            return child.tree.start_with(Some(Box::pin(async {
+                bounded_fs(hook_label!("app-upstream-exec"), deadline, "The upstream MCP executable could not be verified.", move || {
+                    policy.check_executable()
+                }).await?;
+                if stop.is_set() {
+                    return Err(Failure::cancelled().into());
+                }
+                check_deadline(deadline).map_err(Into::into)
+            }))).await;
+        }
+        #[cfg(unix)]
+        if let Some(policy) = app_tools::spawn_policy() {
             return child.tree.start_with(Some(Box::pin(async {
                 #[cfg(test)]
                 crate::run_test_hooks::before_provider_exec();
@@ -926,9 +953,10 @@ async fn spawn_contained_with_status(
             StartFailure::after_spawn(io::Error::other("the spawner stopped"))
         }
     };
-    let admission = crate::providers::claude_session::app_tools::spawn_policy().map(|policy| PolicyAdmission {
+    let policy = app_tools::upstream::ACTIVE.try_with(Arc::clone).ok().map(SpawnPolicy::Upstream)
+        .or_else(|| app_tools::spawn_policy().map(|policy| SpawnPolicy::Claude(policy, restricted_environment())));
+    let admission = policy.map(|policy| PolicyAdmission {
         policy,
-        environment: restricted_environment(),
         state: Arc::new(AtomicU8::new(Admission::Checking as u8)),
     });
     let mut spawn = request_spawn(spec, mode, stop.clone(), deadline, admission.clone())

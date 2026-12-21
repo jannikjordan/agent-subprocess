@@ -240,11 +240,10 @@ def validate_max_turns(value: object) -> None:
 
 def app_tools_config(request):
     """Validate the app profile before preparing its wire fields."""
-    from ._models import AppToolsConfig, RunSettingError
-    from ._wire import WireError, _path_text
+    from ._models import RunSettingError
 
     if request.permissions != "app_tools":
-        if request.app_tools is not None or request.host_policy_attested is not False:
+        if request.app_tools is not None or request.host_policy_attested is not False or request.system_prompt is not None:
             raise RunSettingError("unsupported_setting", 'App tools settings require permissions="app_tools".')
         return None
     if request.max_turns is not None:
@@ -263,9 +262,22 @@ def app_tools_config(request):
             or request.approval_timeout_seconds is not None or request.output_schema is not None
             or request.reports is not None or request.answer_deltas is not False):
         raise RunSettingError("unsupported_setting", "Claude app_tools requires a fresh ephemeral run and its own tool allowlists.")
-    config = request.app_tools
+    if request.system_prompt is not None:
+        from ._session_wire import _send_text
+
+        if not _send_text(request.system_prompt):
+            raise RunSettingError("invalid_request", "Supply a nonempty, bounded system prompt.")
+        raise RunSettingError("unsupported_setting", "Claude app_tools system prompts are pending live qualification.")
+    return app_server_config(request.app_tools, "app")
+
+
+def app_server_config(config, server: str, *, app_only: bool = False):
+    """Validate an app-owned stdio server with its exact qualified tool names."""
+    from ._models import AppToolsConfig, RunSettingError
+    from ._wire import WireError, _path_text
+
     bad = ("invalid_request", "Supply a valid app_tools config with an absolute command and distinct app tool names.")
-    if not isinstance(config, AppToolsConfig):
+    if not isinstance(config, AppToolsConfig) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", server):
         raise RunSettingError(*bad)
     try:
         command = _path_text(config.command, "app tools command")
@@ -282,14 +294,19 @@ def app_tools_config(request):
             or any(type(name) is not str or name not in _tables.APP_TOOLS_NATIVE for name in native)
             or len(set(native)) != len(native)):
         raise RunSettingError("unsupported_setting", "Claude app_tools native tools must be distinct names from Read, Grep and Glob.")
-    mcp = {"mcpServers": {"app": {"type": "stdio", "command": command, "args": args}}}
+    if app_only and native:
+        raise RunSettingError("unsupported_setting", "Interactive app_tools excludes native tools.")
+    mcp = {"mcpServers": {server: {"type": "stdio", "command": command, "args": args}}}
     try:
         config_size = len(json.dumps(mcp, ensure_ascii=False, separators=(",", ":")).encode())
     except UnicodeEncodeError:
         raise RunSettingError(*bad) from None
-    if config_size + len(",".join(f"mcp__app__{name}" for name in allowed)) > 8192:
+    if config_size + len(",".join(f"mcp__{server}__{name}" for name in allowed)) > 8192:
         raise RunSettingError(*bad)
-    return dict(command=command, args=args, allowed_tools=allowed, native_tools=native)
+    fields = dict(command=command, args=args, allowed_tools=allowed)
+    if not app_only:
+        fields["native_tools"] = native
+    return fields
 
 
 def preflight(request, *, eligible: Eligible = verified, os: str | None = None) -> None:
@@ -537,10 +554,29 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     retention = "resume" if resume else session
 
     if permissions == "app_tools":
+        if operation == "interactive":
+            reason = "unqualified_platform"
+            profile = "App-only chat is pending live qualification."
+            if info.provider != "claude":
+                reason, profile = "unsupported_route", "App-only chat requires a qualified Claude worker."
+            elif retention != "ephemeral" or native_tools or approval_mode != "ask":
+                reason = "unsupported_combination"
+                profile = "Choose a fresh ephemeral app session without native tools or mode overrides."
+            return tuple(
+                FeatureStatus(name, False, "unsupported_setting", message, reason=reason)
+                for name, message in (
+                    ("app_tools", profile),
+                    ("tool_inventory", "Interactive app tool inventory is pending live qualification."),
+                    ("app_tools_system_prompt", "Interactive app system prompts are pending live qualification."),
+                )
+            )
         problem, minimum = facts.get("app_tools", (None, None))
         reason = "unqualified_platform"
-        if info.provider != "claude" or operation != "run":
+        if info.provider != "claude":
             problem, reason = "The app_tools profile requires a Claude run.", "unsupported_route"
+        elif selected == ("app_tools_system_prompt",):
+            return (FeatureStatus("app_tools_system_prompt", False, "unsupported_setting",
+                                  "App tools system prompts are pending live qualification."),)
         elif retention != "ephemeral" or selected or native_tools or approval_mode != "ask":
             problem, reason = "Choose a fresh ephemeral Claude app_tools run with its own tool allowlists.", "unsupported_combination"
         elif "app_tools" not in hello:
@@ -564,6 +600,13 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         opts = tuple(x for x in FEATURES if x in names)
         usage = tuple(x for x in _tables.RUN_USAGE_FEATURES if x in names)
         limit = "max_turns" in names
+        if "app_tools_system_prompt" in names:
+            return "unsupported_setting", "App tools system prompts require a qualified app_tools profile."
+        if "tool_inventory" in names and operation == "interactive":
+            return "unsupported_setting", "Interactive tool inventory is pending live qualification."
+        if "tool_inventory" in names and operation == "run":
+            if info.provider != "claude" or "tool_inventory" not in hello:
+                return "unsupported_setting", "Typed run tool inventory requires a Claude core with inventory support."
         if limit:
             if (operation != "run" or info.provider != "claude" or host_os() != "darwin"
                     or profile != "workspace_read" or keep != "ephemeral" or opts or tools

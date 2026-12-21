@@ -1397,7 +1397,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | None = None, host_policy_attested: bool = False) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | None = None, host_policy_attested: bool = False, system_prompt: str | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -1545,6 +1545,13 @@
             "default": "False",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "system_prompt",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
@@ -2754,7 +2761,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool, permissions: Literal['user_cli'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = ()) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool | agent_subprocess._SessionOption = <_SessionOption.OMITTED: 'omitted'>, permissions: Literal['user_cli', 'app_tools'] = 'user_cli', approval_mode: str | agent_subprocess._SessionOption = <_SessionOption.OMITTED: 'omitted'>, resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = (), app_tools: collections.abc.Mapping[str, agent_subprocess.AppToolsConfig] | None = None, host_policy_attested: bool = False, system_prompt: str | None = None, tool_inventory: bool = False, app_tool_events: bool = False) -> None",
         "fields": [
           {
             "name": "provider",
@@ -2786,22 +2793,22 @@
           },
           {
             "name": "workspace_trusted",
-            "type": "bool",
-            "default": null,
+            "type": "bool | agent_subprocess._SessionOption",
+            "default": "<_SessionOption.OMITTED: 'omitted'>",
             "default_factory": false,
             "repr": true
           },
           {
             "name": "permissions",
-            "type": "Literal['user_cli']",
+            "type": "Literal['user_cli', 'app_tools']",
             "default": "'user_cli'",
             "default_factory": false,
             "repr": true
           },
           {
             "name": "approval_mode",
-            "type": "str",
-            "default": "'ask'",
+            "type": "str | agent_subprocess._SessionOption",
+            "default": "<_SessionOption.OMITTED: 'omitted'>",
             "default_factory": false,
             "repr": true
           },
@@ -2886,6 +2893,41 @@
             "name": "native_tools",
             "type": "tuple[str, ...] | list[str]",
             "default": "()",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "app_tools",
+            "type": "collections.abc.Mapping[str, agent_subprocess.AppToolsConfig] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "host_policy_attested",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "system_prompt",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "tool_inventory",
+            "type": "bool",
+            "default": "False",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "app_tool_events",
+            "type": "bool",
+            "default": "False",
             "default_factory": false,
             "repr": true
           }

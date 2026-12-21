@@ -2,6 +2,11 @@
 
 mod calls;
 mod policy;
+#[cfg(any(test, target_os = "linux"))]
+mod supervisor;
+#[cfg(test)]
+mod turn_gate;
+pub(crate) mod upstream;
 
 use calls::Calls;
 pub(crate) use calls::ToolEvent;
@@ -22,10 +27,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::future::poll_fn;
+use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::time::{Instant, sleep_until};
 
 const POLL: Duration = Duration::from_millis(250);
@@ -36,6 +44,9 @@ tokio::task_local! { static TEST_GENERATION_HOLD: Arc<transport::ApprovalHold>; 
 
 #[cfg(test)]
 tokio::task_local! { static TEST_STARTUP_BUDGET: Duration; }
+
+#[cfg(test)]
+tokio::task_local! { static TEST_SUPERVISOR_FENCE: tokio::sync::watch::Sender<bool>; }
 
 fn startup_budget() -> Duration {
     #[cfg(test)]
@@ -59,20 +70,41 @@ pub(crate) struct Config {
 
 impl Config {
     fn mcp_config(&self) -> String {
-        json!({"mcpServers":{"app":{"type":"stdio","command":self.command,"args":self.args}}})
+        self.mcp_config_for("app")
+    }
+
+    fn mcp_config_for(&self, name: &str) -> String {
+        json!({"mcpServers":{(name):{"type":"stdio","command":self.command,"args":self.args}}})
             .to_string()
     }
 
     fn qualified(&self) -> impl Iterator<Item = String> + '_ {
+        self.qualified_for("app")
+    }
+
+    fn qualified_for<'a>(&'a self, server: &'a str) -> impl Iterator<Item = String> + 'a {
         self.allowed_tools
             .iter()
-            .map(|name| format!("{APP_PREFIX}{name}"))
+            .map(move |name| format!("mcp__{server}__{name}"))
     }
 
     fn all_tools(&self) -> Vec<String> {
         self.qualified()
             .chain(self.native_tools.iter().cloned())
             .collect()
+    }
+
+    fn validate(&self, server: &str) -> std::result::Result<(), Failure> {
+        upstream::validate_selection(&self.command, &self.args)?;
+        if !(1..=32).contains(&self.allowed_tools.len())
+            || !self.allowed_tools.iter().all(|name| app_name(name))
+            || !distinct(&self.allowed_tools)
+            || self.mcp_config_for(server).len()
+                + self.qualified_for(server).collect::<Vec<_>>().join(",").len() > 8192
+        {
+            return Err(bad_config());
+        }
+        Ok(())
     }
 }
 
@@ -86,6 +118,11 @@ fn app_name(name: &str) -> bool {
 
 pub(crate) fn unsupported(message: &'static str) -> Failure {
     Failure::new("unsupported_setting", message)
+}
+
+pub(crate) fn revoked() -> Failure {
+    Failure::new("permission_denied", "The supervisor revoked the app tools operation.")
+        .with_reason("app_tools_revoked")
 }
 
 fn policy_failure(reason: &'static str, message: &'static str) -> Failure {
@@ -113,12 +150,6 @@ fn server_error(active: bool) -> Failure {
 }
 
 pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<Config>, Failure> {
-    let bad_config = || {
-        Failure::new(
-            "invalid_request",
-            "Supply a valid app_tools config with an absolute command and distinct app tool names.",
-        )
-    };
     if frame.get("permissions").and_then(Value::as_str) != Some("app_tools") {
         return if frame.contains_key("app_tools") || frame.contains_key("host_policy_attested") {
             Err(unsupported(
@@ -179,17 +210,7 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
         return Err(bad_config());
     }
     let config: Config = serde_json::from_str(raw).map_err(|_| bad_config())?;
-    if !Path::new(&config.command).is_absolute()
-        || config.args.len() > 64
-        || std::iter::once(&config.command)
-            .chain(&config.args)
-            .any(|s| s.contains('\0') || s.contains("${"))
-        || !(1..=32).contains(&config.allowed_tools.len())
-        || !config.allowed_tools.iter().all(|name| app_name(name))
-        || !distinct(&config.allowed_tools)
-    {
-        return Err(bad_config());
-    }
+    config.validate("app")?;
     if !config
         .native_tools
         .iter()
@@ -200,10 +221,55 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
             "Claude app_tools native tools must be distinct names from Read, Grep and Glob.",
         ));
     }
-    if config.mcp_config().len() + config.qualified().collect::<Vec<_>>().join(",").len() > 8192 {
+    Ok(Some(config))
+}
+
+fn bad_config() -> Failure {
+    Failure::new(
+        "invalid_request",
+        "Supply a valid app_tools config with an absolute command and distinct app tool names.",
+    )
+}
+
+/// Validate the new wire profile separately from user-configured interactive chat.
+pub(crate) fn session_preflight(
+    provider: Provider,
+    frame: &Map<String, Value>,
+) -> std::result::Result<(), Failure> {
+    if provider != Provider::Claude {
+        return Err(unsupported("Interactive app_tools requires a qualified Claude worker."));
+    }
+    let incompatible = [
+        "workspace_trusted", "trust_workspace", "approval_mode", "approval_policy",
+        "approval_timeout_seconds", "acknowledge_unrestricted", "env_passthrough",
+        "resume_session_id", "title",
+    ];
+    if frame.get("host_policy_attested") != Some(&Value::Bool(true))
+        || frame.get("session").and_then(Value::as_str) != Some("ephemeral")
+        || incompatible.iter().any(|key| frame.contains_key(*key))
+        || frame.get("native_tools").is_some_and(|tools| tools.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return Err(unsupported("Interactive app_tools requires a fresh ephemeral session and host attestation."));
+    }
+    if ["tool_inventory", "app_tool_events"].iter().any(|key| {
+        frame.get(*key).is_some_and(|value| value != &Value::Bool(true))
+    }) || frame.get("system_prompt").is_some_and(|value| {
+        !value.as_str().is_some_and(|text| !text.is_empty()
+            && text.len() <= process::MAX_RECORD && !text.contains('\0'))
+    }) {
+        return Err(Failure::invalid_frame());
+    }
+    let raw = frame.get("app_tools").and_then(Value::as_str).ok_or_else(bad_config)?;
+    let parsed = crate::exact_json::Payload::read(raw.as_bytes(), 32 * 1024).map_err(|_| bad_config())?;
+    let servers: Map<String, Value> = serde_json::from_str(&parsed.into_compact()).map_err(|_| bad_config())?;
+    let mut servers = servers.into_iter();
+    let (server, config) = servers.next().ok_or_else(bad_config)?;
+    if !app_name(&server) || servers.next().is_some() || config.get("native_tools").is_some() {
         return Err(bad_config());
     }
-    Ok(Some(config))
+    let config: Config = serde_json::from_value(config).map_err(|_| bad_config())?;
+    config.validate(&server)?;
+    Ok(())
 }
 
 fn distinct(items: &[String]) -> bool {
@@ -365,12 +431,13 @@ pub(crate) async fn run(
         deadline,
     )
     .await?;
+    policy.supervise(&request.run_id, stop, deadline.min(Instant::now() + startup_budget())).await?;
     let model = request.selection.model.as_deref();
     let effort = request.selection.effort.as_deref();
     crate::providers::validate_model_effort(model, effort)?;
     let run = launch(config, model, effort);
     let env = policy.environment(process::restricted_environment());
-    ACTIVE_POLICY
+    let outcome = ACTIVE_POLICY
         .scope(
             Arc::clone(&policy),
             process::CHILD_ENVIRONMENT.scope(env.clone(), async {
@@ -426,7 +493,11 @@ pub(crate) async fn run(
                 Ok::<_, crate::failure::Error>(())
             }),
         )
-        .await?;
+        .await;
+    if policy.while_live(|| ()).is_none() {
+        return Err(revoked().into());
+    }
+    outcome?;
     Ok(policy)
 }
 
@@ -470,6 +541,43 @@ struct Turn<'a> {
     deadline: Instant,
     startup: Instant,
     policy: Arc<Policy>,
+}
+
+struct PolicyInput<I> {
+    inner: I,
+    policy: Arc<Policy>,
+}
+
+impl<I: transport::Input> AsyncWrite for PolicyInput<I> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.policy.while_live(|| Pin::new(&mut this.inner).poll_write(cx, bytes))
+            .unwrap_or_else(|| Poll::Ready(Err(io::Error::new(io::ErrorKind::PermissionDenied, "app tools revoked"))))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl<I: transport::Input> transport::Input for PolicyInput<I> {
+    const OVERLAPPED: bool = I::OVERLAPPED;
+
+    fn poll_write_completion(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_write_completion(cx)
+    }
+
+    fn cancel_write(&mut self) {
+        self.inner.cancel_write()
+    }
+
+    fn abandon_write(&self) {
+        self.inner.abandon_write()
+    }
 }
 
 struct Control {
@@ -539,7 +647,7 @@ impl Turn<'_> {
         stdout: impl AsyncRead + Unpin,
     ) -> Result<()> {
         let mut input = Some(transport::Writer::new(
-            stdin,
+            PolicyInput { inner: stdin, policy: Arc::clone(&self.policy) },
             CONTROL_QUEUE,
             "Claude",
             "claude-approval-write",
@@ -625,6 +733,7 @@ impl Turn<'_> {
             .min(self.deadline);
             tokio::select! {
                 biased;
+                () = self.policy.wait_revoked() => return Err(revoked().into()),
                 () = self.stop.wait() => return Err(Failure::cancelled().into()),
                 () = sleep_until(self.deadline) => return Err(Failure::timeout().into()),
                 () = sleep_until(wake) => continue,
@@ -662,6 +771,7 @@ impl Turn<'_> {
                         let (subtype, body) = control.reply(&frame)?;
                         check_mode(body)?;
                         if subtype == "initialize" {
+                            self.attest_startup(body)?;
                             initialized_model = match body.get("model") {
                                 Some(model) => Some(tool_inventory::label(model).ok_or_else(codec::invalid)?.to_owned()),
                                 None => None,
@@ -669,7 +779,7 @@ impl Turn<'_> {
                             next_status = Some(Instant::now());
                             continue;
                         }
-                        let inventory = ToolInventory::from_status(body).ok_or_else(|| Failure::protocol("Claude sent malformed MCP inventory."))?;
+                        let mut inventory = ToolInventory::from_status(body).ok_or_else(|| Failure::protocol("Claude sent malformed MCP inventory."))?;
                         let ready = status_matches(&inventory, self.config, sent || receipt.is_some())?;
                         if ready {
                             let server = &body["mcpServers"][0];
@@ -685,9 +795,13 @@ impl Turn<'_> {
                             {
                                 return Err(mismatch("Claude reported different app MCP launch metadata.").into());
                             }
-                            let identity = server.get("serverInfo").cloned().unwrap_or(Value::Null);
+                            let instance = tool_inventory::label(&server["instanceId"]).ok_or_else(|| {
+                                unsupported("Claude did not attest the app MCP server instance.")
+                            })?;
+                            let identity = (instance.to_owned(), server.get("serverInfo").cloned());
                             if server_identity.as_ref().is_some_and(|observed| *observed != identity) {
-                                return Err(mismatch("Claude reported changed app MCP server metadata.").into());
+                                self.policy.fence();
+                                return Err(revoked().into());
                             }
                             server_identity = Some(identity);
                         }
@@ -698,6 +812,7 @@ impl Turn<'_> {
                             next_status = Some(Instant::now() + POLL);
                         }
                         if ready && !sent && receipt.is_none() {
+                            inventory.native_tools = Some(self.config.native_tools.clone());
                             if self.request.inventory_events {
                                 self.writer.event(RunEvent::ToolInventory(inventory.clone()));
                             }
@@ -803,6 +918,22 @@ impl Turn<'_> {
             return Err(
                 mismatch("Claude reported a contradictory app_tools model or effort.").into(),
             );
+        }
+        Ok(())
+    }
+
+    fn attest_startup(&self, frame: &Value) -> Result<()> {
+        let Some(tools) = tool_inventory::names(&frame["tools"], tool_inventory::label) else {
+            return Err(unsupported("Claude did not attest its complete tool inventory before the prompt.").into());
+        };
+        if !same_names(&tools, &self.config.all_tools())
+            || frame["permissionMode"] != "dontAsk"
+            || frame["cwd"].as_str().is_none_or(|cwd| platform::simplify(cwd.into()) != self.cwd)
+        {
+            return Err(mismatch("Claude app_tools startup contradicts the selected tools, mode or workspace.").into());
+        }
+        if frame["apiKeySource"] != "none" {
+            return Err(Failure::new("subscription_required", "Claude app_tools requires subscription authentication.").into());
         }
         Ok(())
     }

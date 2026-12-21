@@ -1029,7 +1029,7 @@ impl RunOutcome {
             Some(_) => "failed",
         };
         let decoder = self.decoder;
-        writer.finish_run(RunResult {
+        writer.finish_run_with_policy(RunResult {
             run_id: self.run_id,
             provider: self.provider.name(),
             status,
@@ -1044,7 +1044,7 @@ impl RunOutcome {
             }),
             tool_inventory: decoder.tool_inventory.filter(|_| self.inventory_events),
             structured_output: self.structured_output.filter(|_| error.is_none()),
-        });
+        }, self.app_policy);
     }
 }
 

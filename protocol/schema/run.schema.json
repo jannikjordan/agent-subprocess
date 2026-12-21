@@ -81,6 +81,7 @@
   ],
   "properties": {
     "app_tools": {"$ref": "#/$defs/app_tools_config"},
+    "system_prompt": {"type": "string", "minLength": 1, "maxLength": 1048576},
     "host_policy_attested": {"const": true, "description": "Explicit attestation from an app using a supervisor-enrolled worker."},
     "tool_inventory": {"const": true, "description": "Enable typed inventory events when the core advertises tool_inventory."},
     "run_usage": {"const": true, "description": "Opt in to typed run usage when advertised in hello."},
@@ -195,7 +196,7 @@
           {"required": ["trust_workspace"]}, {"required": ["max_turns"]}
         ]}
       },
-      "else": {"not": {"anyOf": [{"required": ["app_tools"]}, {"required": ["host_policy_attested"]}]}}
+      "else": {"not": {"anyOf": [{"required": ["app_tools"]}, {"required": ["host_policy_attested"]}, {"required": ["system_prompt"]}]}}
     }
   ],
   "$defs": {

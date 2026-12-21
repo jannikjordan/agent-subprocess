@@ -207,6 +207,17 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     if deadline(frame).is_err() {
         return Some(crate::run_rules::validation_failure("deadline"));
     }
+    if let Some(prompt) = frame.get("system_prompt") {
+        if frame.get("permissions").and_then(Value::as_str) != Some("app_tools") {
+            return Some(Failure::new("unsupported_setting", "System prompts require the app_tools profile."));
+        }
+        if !prompt.as_str().is_some_and(|s| {
+            !s.is_empty() && s.len() <= crate::process::MAX_RECORD && !s.contains('\0')
+        }) {
+            return Some(Failure::invalid_frame());
+        }
+        return Some(Failure::new("unsupported_setting", "App tools system prompts are pending live qualification."));
+    }
     if frame.get("permissions").and_then(Value::as_str) == Some("app_tools")
         || frame.contains_key("app_tools")
         || frame.contains_key("host_policy_attested")
@@ -708,8 +719,11 @@ const OPEN_SESSION: &[Field] = &[
     plain("approval_timeout_seconds"),
     consent("approval_policy"),
     payload("native_tools"),
-    payload("app_tools"),
+    raw_payload("app_tools"),
     payload("host_policy_attested"),
+    payload("system_prompt"),
+    payload("tool_inventory"),
+    payload("app_tool_events"),
     plain("executable"),
     plain("env_passthrough"),
     consent("trust_workspace"),
@@ -825,6 +839,7 @@ const RUN: &[Field] = &[
     payload("native_tools"),
     payload("tool_inventory"),
     raw_payload("app_tools"),
+    payload("system_prompt"),
     consent("host_policy_attested"),
     payload("approval_mode"),
     payload("acknowledge_unrestricted"),
@@ -935,7 +950,13 @@ fn parse_operation_frame(line: &[u8], first: bool, session: bool) -> Inbound {
         (Some("open_session"), true) => members(text, SESSION_IDENTITY)
             .and_then(|header| identity(&header, "session_ref"))
             .map_or(Inbound::Invalid, |id| {
-                Inbound::OpenSession(id, members(text, OPEN_SESSION))
+                let mut repeated = false;
+                let frame = Members {
+                    fields: OPEN_SESSION,
+                    repeated: Some(&mut repeated),
+                    presence_only: false,
+                }.read(text);
+                Inbound::OpenSession(id, frame.filter(|_| !repeated))
             }),
         (Some("cancel"), false) => Inbound::Cancel,
         _ => Inbound::Invalid,
@@ -1286,6 +1307,7 @@ enum Finished {
     Run {
         result: Box<RunResult>,
         truncated: bool,
+        app_policy: Option<Arc<crate::providers::claude_session::app_tools::Policy>>,
     },
     Other(Value),
 }
@@ -1293,7 +1315,7 @@ enum Finished {
 impl Serialize for Finished {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Run { result, truncated } => {
+            Self::Run { result, truncated, .. } => {
                 let mut frame = serializer.serialize_map(None)?;
                 frame.serialize_entry("result", result)?;
                 if *truncated {
@@ -1737,12 +1759,21 @@ impl Writer {
 
     /// Queue the run's `finished` frame. `truncated` is added on write.
     pub fn finish_run(&self, result: RunResult) {
+        self.finish_run_with_policy(result, None);
+    }
+
+    pub(crate) fn finish_run_with_policy(
+        &self,
+        result: RunResult,
+        app_policy: Option<Arc<crate::providers::claude_session::app_tools::Policy>>,
+    ) {
         #[cfg(test)]
         let _ = crate::run_test_hooks::BEFORE_FINISHED.try_with(|check| check());
         self.with_queue(|queue| {
             queue.finished = Some(Finished::Run {
                 result: Box::new(result),
                 truncated: false,
+                app_policy,
             });
         });
     }
@@ -2062,6 +2093,15 @@ fn write_frames(
                 continue;
             }
             (None, Some(mut finished)) => {
+                if let Finished::Run { result, app_policy: Some(policy), .. } = &mut finished
+                    && result.status == "succeeded"
+                    && policy.while_live(|| ()).is_none()
+                {
+                    result.status = "failed";
+                    result.text = None;
+                    result.error = Some(crate::providers::claude_session::app_tools::revoked().to_json());
+                    result.structured_output = None;
+                }
                 if let (Some(error), Finished::Other(frame)) = (undelivered_auth, &mut finished)
                     && frame["auth"]["outcome"] == "succeeded"
                 {
