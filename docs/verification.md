@@ -1201,8 +1201,9 @@ remains unverified.
 
 Use the installed Claude Code with Haiku selected explicitly. Use a
 synthetic file and a prompt that invokes an allowed read tool. Record the
-CLI version, value-taking print option, native result, exit status, usage
-and process cleanup before adding a receipt to `protocol/run-evidence.json`.
+CLI version, whether print help lists `--max-turns`, native result, exit
+status, usage and process cleanup before adding a receipt to
+`protocol/run-evidence.json`.
 Check the accepted native range and record `native_min` and `native_max`
 in the route receipt. The core and SDK refuse out-of-range values before
 launch after the route is qualified.
@@ -1210,10 +1211,12 @@ The protocol's positive signed 32-bit range is a wire limit. Both cutoff
 rows and the bounds check are pending, so every production route refuses
 the option.
 
-After qualification, the selected CLI's help is the runtime check before
-inference. A CLI may still advertise the flag and ignore it on this route.
-The core returns `protocol_error` when the result reports an overrun, after
-the extra turns may already have run.
+Discovery and inventory require Claude Code 2.1.353 or later and validate
+the other scoped options in help before inference. Verify that Claude honors
+the cap even when help omits it. Check result attribution, the exact cutoff
+count, complete output drain and exit status. The core returns
+`protocol_error` when the result reports an overrun, after the extra turns
+may already have run.
 
 | Provider and route | Case | Status |
 | --- | --- | --- |
