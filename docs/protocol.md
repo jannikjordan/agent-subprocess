@@ -293,6 +293,9 @@ counts toward the deadline. The field is absent on failure and on
 ordinary runs. An invalid schema gives `invalid_request`. An invalid,
 missing or ambiguous final object after otherwise successful completion
 gives `output_invalid`. Native framing defects retain `protocol_error`.
+A resumed Claude launch preserves `session_not_found` when its startup
+diagnostic identifies the exact requested session. A structured result
+must come from the current primary invocation.
 A malformed or unsolicited structured result from the core gives
 `core_error`. [Provider handling](providers.md#structured-output)
 
@@ -308,15 +311,17 @@ the route's live evidence and returns `unsupported_setting` with the
 remedy before validating the spec, the workspace or the CLI. On an
 eligible route an invalid spec is `invalid_request`, and a CLI whose
 help lacks the instruction option is `unsupported_setting` naming it.
-Only fresh ephemeral `prompt_only` Codex runs on macOS have live
-evidence; release cores refuse every other reports request before any
-CLI starts.
+Fresh ephemeral `prompt_only` Codex runs have live evidence on macOS,
+Linux x64 and Windows 11. Claude requires the full fresh ephemeral,
+fresh persistent and resume sequence to qualify on a platform.
 
 The core adds one fixed instruction built from the declared names and
 types. The model may then put a line `@@report {"name":...,"fields":{...}}`
 in its primary answer. The core turns each accepted line into a `report`
 event and strips it from answer text and the result. Malformed, quoted,
-undeclared or nested lines stay text. A `report` event carries `report`
+undeclared or nested lines in the current answer stay text. Claude's
+foreign-session, nested and replayed records cannot mutate answer or result
+state. Tool-profile checks still apply to those records. A `report` event carries `report`
 with `name` and exactly the declared `fields`, and `text` and `activity`
 are null. Strings hold at most 1024 UTF-8 bytes and numbers keep their
 exact decimal value. Reports are provisional display data: a model can

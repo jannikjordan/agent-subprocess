@@ -971,6 +971,18 @@ class RunTest(unittest.TestCase):
             self.assertEqual((provider.stdout.read(), provider.stderr.read()), (b"", b""))
             self.assertEqual(provider.wait(timeout=10), 127)
 
+    def test_close_diagnostic_passes_the_opt_in_to_the_core(self):
+        run = self.create()
+        core = self.path / "diagnostic-core"
+        core.write_text('#!/bin/sh\nprintf "%s\\n" "$1"\n', encoding="utf-8")
+        core.chmod(0o700)
+        with run.launch(self.path, self.env) as launch:
+            with self.assertRaisesRegex(live_run.HarnessError, "one debug core"):
+                launch.start([str(core)], self.path, codex_close_diagnostic="unknown")
+            provider = launch.start([str(core)], self.path, codex_close_diagnostic="native")
+            self.assertEqual(provider.wait(timeout=10), 0)
+            self.assertEqual(provider.stdout.read(), b"--observe-codex-close=native\n")
+
     def test_a_provider_still_running_at_the_end_of_its_launch_is_killed(self):
         run = self.create()
         with run.launch(self.path, self.env) as launch:

@@ -33,6 +33,10 @@ integral values and `decimal.Decimal` for fractions. Schemas accept finite
 and `Decimal` within the wire limits. Request and result reprs omit both
 payloads. [Schema subset and numeric limits](protocol.md#structured-output)
 
+Pass the schema on every invocation that needs a validated object. Use
+`feature_status` with the selected retention and resume settings. Fresh
+persistent and resume candidates require live qualification.
+
 The result has `structured_output=None` when the run fails or the caller
 omits the schema. A supported request that lacks a conforming final
 object fails with `output_invalid`. A core that lacks the wire feature
@@ -76,8 +80,8 @@ other live events when a queue overflows; the result stays
 authoritative. Excluded selections raise `RunSettingError` at operation
 entry as described above. Only fresh ephemeral `prompt_only` Codex
 runs on macOS, Linux x64 and Windows 11 are verified.
-Claude Code task reports do not work and remain refused on every route
-([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
+Claude reports remain gated on a passing fresh ephemeral, fresh persistent
+and resume sequence. [Qualification](https://github.com/jannikjordan/agent-subprocess/issues/142)
 [Provider evidence](providers.md#task-reports) and
 [inventory exception](providers.md#list-providers-and-usage).
 [Wire rules](protocol.md#task-reports)

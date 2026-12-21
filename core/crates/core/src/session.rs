@@ -278,6 +278,7 @@ pub(crate) enum ProviderEvent {
     FinishedAfterInterrupt(u64, &'static str),
     Interrupted(u64),
     InputClosed,
+    RunCloseConfirmed(Instant),
     Failed(Failure),
 }
 
@@ -1126,6 +1127,13 @@ async fn run_open(
                     stop,
                 )
                 .await;
+            let now = Instant::now();
+            let drain_deadline = if outcome.is_ok() && !stop.is_set() {
+                one_turn::diagnostic_drain_deadline(now).unwrap_or(now + CLOSE_GRACE)
+            } else {
+                now + CLOSE_GRACE
+            };
+            one_turn::set_close_verdict_deadline(drain_deadline);
             let outcome = session
                 .drain(
                     outcome,
@@ -1133,9 +1141,10 @@ async fn run_open(
                     &close,
                     &mut events,
                     stop,
-                    Instant::now() + CLOSE_GRACE,
+                    drain_deadline,
                 )
                 .await;
+            one_turn::record_close_verdict(None);
             for task in transport.tasks.into_iter().chain([timer]) {
                 task.abort();
                 let _ = task.await;
@@ -1859,7 +1868,8 @@ impl<'a> Session<'a> {
         stop: &Stop,
         until: Instant,
     ) -> Result<()> {
-        let close_input_by = until - CLOSE_GRACE / 2;
+        let diagnostic = one_turn::close_diagnostic().is_some();
+        let close_input_by = (until - CLOSE_GRACE / 2).min(Instant::now() + CLOSE_GRACE / 2);
         if stop.reason() == Some(StopReason::Cancel)
             && outcome
                 .as_ref()
@@ -1883,6 +1893,10 @@ impl<'a> Session<'a> {
         self.deny("draining", |_| true);
         let control = self.control.clone();
         loop {
+            let observing_close = diagnostic && self.gate.lock().unwrap().input_closed;
+            if observing_close && stop.is_set() {
+                return outcome.and(Err(cancelled()));
+            }
             let eof = self.turn.is_none() || self.interrupt_ack || Instant::now() >= close_input_by;
             let polled = self.pump(events, close, eof);
             // The first drain pump settles acknowledgements already published under the gate.
@@ -1910,7 +1924,7 @@ impl<'a> Session<'a> {
                 biased;
                 () = sleep_until(until) => break,
                 () = sleep_until(close_input_by), if !eof => {},
-                () = stop.wait(), if accept_commands => accept_commands = false,
+                () = stop.wait(), if accept_commands || observing_close => accept_commands = false,
                 event = events.recv() => self.staged_provider_event = event,
                 _ = control.reserve(), if !control.is_closed()
                     && (self.control_pending() || eof && !self.input_closing) => {},
@@ -2248,6 +2262,7 @@ impl<'a> Session<'a> {
                 self.turn.as_mut().unwrap().end.get_or_insert(end);
             }
             ProviderEvent::InputClosed => self.input_closed = true,
+            ProviderEvent::RunCloseConfirmed(at) => one_turn::record_close_verdict(Some(at)),
             ProviderEvent::Failed(error) => {
                 one_turn::complete(Some(&error));
                 // A native result may still arrive while the failed connection drains.

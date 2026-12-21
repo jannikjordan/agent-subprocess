@@ -21,7 +21,10 @@ from _process_fixture import eventually
 from _scenarios import install_fake, workspace_directory
 from agent_subprocess import Client, Prompt, RunRequest, _client
 from agent_subprocess._core import CORE_PATH_VARIABLE
-from test_conformance import fixture_preflight, CONFINE_HOOK, FIXTURE_ACCOUNTS, HOOK_PREFIX, report_scenario, report_spec
+from test_conformance import (
+    CONFINE_HOOK, FIXTURE_ACCOUNTS, FIXTURE_SESSION_ID, HOOK_PREFIX,
+    fixture_preflight, report_scenario, report_spec,
+)
 
 MARKER = '@@report {"name":"checks_finished","fields":{"passed":true,"count":2}}'
 SPEC = report_spec({"reports": [{"name": "checks_finished", "fields": {"passed": "boolean", "count": "integer"}}]})
@@ -75,6 +78,21 @@ class VerdictTest(unittest.TestCase):
         self.assertIsNone(unknown.delta(delta))
         item = {"type": "item.completed", "item": {"type": "agent_message", "id": "a"}}
         self.assertEqual([messages.completion(item), messages.completion(item)], [2, None])
+
+    def test_claude_completion_requires_the_primary_current_session(self):
+        messages = _report_timing.Messages()
+        init = {"type": "system", "subtype": "init", "session_id": FIXTURE_SESSION_ID}
+        start = {"type": "stream_event", "session_id": FIXTURE_SESSION_ID,
+                 "event": {"type": "message_start", "message": {"id": "current"}}}
+        stop = start | {"event": {"type": "message_stop"}}
+        self.assertIsNone(messages.completion(init))
+        self.assertIsNone(messages.completion(start))
+        for marker in ({"session_id": "foreign"}, {"isReplay": True}, {"agent_id": "nested"}):
+            self.assertIsNone(messages.completion(stop | marker))
+        self.assertEqual(messages.completion(stop), 1)
+        replay = start | {"event": {"type": "message_start", "message": {"id": "stale"}}, "isReplay": True}
+        self.assertIsNone(messages.completion(replay))
+        self.assertIsNone(messages.completion(stop | {"isReplay": True}))
 
 
 class LauncherTest(unittest.TestCase):
@@ -221,6 +239,8 @@ class BarrierCalibrationTest(unittest.IsolatedAsyncioTestCase):
                     {"emit": {"type": "assistant", "message": {"id": "primary", "content": [{"type": "thinking", "thinking": "Synthetic."}]}}},
                     {"emit": {"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}}},
                 ]
+                for step in steps[2:5]:
+                    step["emit"]["session_id"] = FIXTURE_SESSION_ID
             if final_only:
                 steps[:2] = [{"emit": {"type": "item.completed", "item": {
                     "id": "final", "type": "agent_message", "text": MARKER + "\nDone."}}}]

@@ -95,9 +95,16 @@ class Messages:
         self._completed: set[int] = set()
         self._current: int | None = None
         self._open_items: set[tuple[str, str, str]] = set()
+        self._claude_session: str | None = None
 
     def _ordinal(self, key: str) -> int:
         return self._ordinals.setdefault(key, len(self._ordinals) + 1)
+
+    def _claude_primary(self, record: dict) -> bool:
+        return (record.get("parent_tool_use_id") is None
+                and record.get("agent_id") is None
+                and record.get("isReplay", False) is False
+                and (self._claude_session is None or record.get("session_id") == self._claude_session))
 
     def completion(self, record: dict) -> int | None:
         """The ordinal this record completes for the first time, if any."""
@@ -115,7 +122,12 @@ class Messages:
         kind = record.get("type")
         if kind == "item.completed" and (record.get("item") or {}).get("type") == "agent_message":
             ordinal = self._ordinal("codex:" + str(record["item"].get("id")))
-        elif kind == "stream_event" and record.get("parent_tool_use_id") is None:
+        elif kind == "system" and record.get("subtype") == "init" and self._claude_primary(record):
+            session = record.get("session_id")
+            if self._claude_session is None and isinstance(session, str) and session:
+                self._claude_session = session
+                self._current = None
+        elif kind == "stream_event" and self._claude_primary(record):
             event = record.get("event") or {}
             if event.get("type") == "message_start":
                 identity = (event.get("message") or {}).get("id")
@@ -140,7 +152,7 @@ class Messages:
                 return self._ordinal("app:" + str(key))
             return None
         event = record.get("event") or {}
-        if (record.get("type") == "stream_event" and record.get("parent_tool_use_id") is None
+        if (record.get("type") == "stream_event" and self._claude_primary(record)
                 and event.get("type") == "content_block_delta"
                 and (event.get("delta") or {}).get("type") == "text_delta"
                 and self._current not in self._completed):

@@ -1078,13 +1078,39 @@ counters were separate from regular input.
 | Codex configured successive late updates | Unqualified | No successive late updates were observed. |
 | Codex direct App Server fresh and resumed | Pre-completion evidence only | An empty fresh thread emitted cumulative input, cached input and output of `20182 / 11520 / 6` before completion. The resume response contained the prior completed turn. The prior usage sample replayed after that response and before the resumed turn started. The resumed sample had cumulative `41545 / 31666 / 12` and native last-turn counts of `21363 / 20146 / 6`, before completion. The cumulative difference matched the last-turn counts. `totalTokens` equaled input plus output with nonzero cached input, confirming cached input is included. Reasoning and cache writes were zero, leaving nonzero reasoning inclusion unverified. Neither turn delivered a distinct post-completion update during the observation window. |
 
+### Configured Codex close diagnostic
+
+For the configured text and controlled tool cases, first measure close with
+the current production budget. If the close times out, repeat in a guarded
+scratch workspace with the debug core's `--observe-codex-close=native`
+argument and the same configured run request. The ordinary `scripts/live-run`
+launcher accepts `codex_close_diagnostic="native"` for this launch.
+Use the core's stdio protocol and keep stdin open for cancellation until the
+terminal result. Drain stderr
+and retain only `codex-close` timing records. Use the `=wrapped` variant if
+the configured executable is a wrapper. In a direct launch the wrapper
+stage is absent. In a wrapped launch the core measures the wrapper and
+leaves native exit unobserved unless the harness can witness it independently.
+
+Retain timings and status for stdin EOF, validated stdout EOF, native exit,
+wrapper exit and tree settlement. The `close_verdict` status is zero for a
+validated clean close. `tree_reaped` also records cleanup after failures.
+The diagnostic extends the observation window to at most 60 seconds after
+the close starts, within the caller's deadline. The core retains process
+containment and reaps on cancellation or expiry. The diagnostic returns
+no successful run result. Use it on macOS, Linux and Windows.
+Inconclusive timing leaves the usage row unavailable and the production
+budget unchanged. Raise only the measured slow stage's budget.
+
 ## Native turn limit qualification
 
 Use the installed Claude Code with Haiku selected explicitly. Use a
 synthetic file and a prompt that invokes an allowed read tool. Record the
 CLI version, value-taking print option, native result, exit status, usage
 and process cleanup before adding a receipt to `protocol/run-evidence.json`.
-Check which values the native option accepts and record the verified bounds.
+Check the accepted native range and record `native_min` and `native_max`
+in the route receipt. The core and SDK refuse out-of-range values before
+launch after the route is qualified.
 The protocol's positive signed 32-bit range is a wire limit. Both cutoff
 rows and the bounds check are pending, so every production route refuses
 the option.
@@ -1101,6 +1127,40 @@ the extra turns may already have run.
 | Claude Haiku, macOS fresh ephemeral `workspace_read` | Verify the native accepted range and use a supported value above one on a controlled run. | Not yet run |
 | Claude Haiku, Linux and Windows | Tool-using cutoff awaits an eligible restricted tool route. | Unqualified |
 | Codex, all platforms | Native enforcement awaits a verified control. | Unqualified |
+
+## Persistent and resumed structured output
+
+On macOS, Linux x86-64 and Windows, run a fresh persistent `prompt_only`
+request and resume the returned ID. Supply different schemas on the two
+turns and choose distinct synthetic marker values, so prior output cannot
+satisfy the resumed schema. Capture the selected CLI's help, flag scope,
+native event order, session continuity, validated result and cleanup. For
+Codex, also verify plain persistent/resume on Linux x86-64 and confirm the
+macOS receipt. Check private schema-file cleanup after success and failure.
+
+For Claude, select Haiku and capture primary init and result session IDs,
+the absence or position of replay/nested records, and the terminal object's
+validation. Check that the exact unknown ID before init gives
+`session_not_found` with the schema option installed.
+
+Codex exec's documented output may omit turn IDs. Capture `thread.started`,
+one `turn.started`, the current final assistant item's `item.completed`
+and `turn.completed` in order, followed by clean exit. Verify the resumed
+thread ID and record whether a prior-turn assistant item replayed. A visible
+replay needs an unambiguous distinction from current-turn completions.
+Leave the route unqualified if its ordered records cannot account for
+which invocation produced the final item.
+[Codex exec event reference](https://learn.chatgpt.com/docs/non-interactive-mode#make-output-machine-readable)
+
+## Claude task-report qualification
+
+Run the macOS Haiku R2c.2 fresh ephemeral, fresh persistent and resume
+sequence on an unpublished candidate. Use ordinary prompts that request
+the task without spelling out the marker line. With the causal observer,
+capture current primary session attribution, public marker delivery before
+native message completion, the valid declared payload and normal final
+prose. Check that the persistent ID is reused on resume. Enable all three
+routes together only after the full sequence passes.
 
 ## Claude app tools
 

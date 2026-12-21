@@ -69,6 +69,13 @@ const INVALID_FRAME_EXIT: i32 = 2;
 /// Exit status when the core cannot set up its own runtime.
 const STARTUP_EXIT: i32 = 70;
 
+/// Run a harness-only Codex close diagnostic on stdio.
+#[cfg(debug_assertions)]
+pub fn observe_codex_close(wrapped: bool) -> ! {
+    session::one_turn::enable_close_diagnostic(wrapped);
+    main_entry()
+}
+
 /// Serve one operation on stdin and stdout, then exit.
 pub fn main_entry() -> ! {
     process::lead_own_group();

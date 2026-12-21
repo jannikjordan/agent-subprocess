@@ -1582,6 +1582,81 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
 }
 
 #[tokio::test]
+async fn configured_codex_requires_confirmation_before_outer_drain_expires() {
+    let codex = Codex::new();
+    codex.script(codex.turn(answer("Answer")));
+    let hold = crate::process::test_cleanup::Scope::new(&codex.case.cwd);
+    let (result, _) = codex.case.run_controlled(
+        codex.request(), codex.case.fixture(), vec![],
+        |_, _, _| async {
+            hold.gate.entered.notified().await;
+            tokio::time::pause();
+            tokio::time::advance(CLOSE_GRACE + Duration::from_millis(100)).await;
+            tokio::time::resume();
+            hold.gate.release.notify_one();
+        },
+    ).await;
+    assert_eq!(result["result"]["error"]["code"], "protocol_error", "{result}");
+    assert_eq!(result["result"]["error"]["message"], "Codex did not confirm a clean configured close.");
+    assert!(result["result"]["text"].is_null());
+}
+
+#[tokio::test]
+async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
+    for (case, expected) in [
+        ("clean", "protocol_error"), ("cancel", "cancelled"),
+        ("drop", "cancelled"), ("deadline", "timeout"), ("expired", "protocol_error"),
+    ] {
+        let codex = Codex::new();
+        let mut steps = codex.turn(answer("Answer"));
+        steps.extend([
+            json!({"touch":"stdin-was-closed"}),
+            json!({"wait_for_file":"finish-close","timeout_ms":15000}),
+            json!({"exit":0}),
+        ]);
+        codex.script(steps);
+        let mut request = codex.request();
+        if case == "deadline" {
+            request.deadline_seconds = 8.0;
+        }
+        let base = codex.base.clone();
+        let (result, _) = TEST_CLOSE_DIAGNOSTIC.scope(false, codex.case.run_controlled(
+            request, codex.case.fixture(), vec![],
+            |writer, stop, _| async move {
+                wait_file(&base.join("stdin-was-closed")).await.unwrap();
+                if case == "cancel" {
+                    stop.request(StopReason::Cancel);
+                    return;
+                }
+                if case == "drop" {
+                    stop.request(StopReason::Eof);
+                    return;
+                }
+                tokio::time::pause();
+                tokio::time::advance(match case {
+                    "clean" => CLOSE_GRACE + Duration::from_millis(100),
+                    "deadline" => Duration::from_secs(8),
+                    _ => crate::process::CODEX_CLOSE_OBSERVATION + Duration::from_millis(100),
+                }).await;
+                tokio::time::resume();
+                if case == "clean" {
+                    assert!(writer.take_finished_for_test().is_none());
+                    fs::write(base.join("finish-close"), []).unwrap();
+                }
+            },
+        )).await;
+        assert_eq!(result["result"]["error"]["code"], expected, "{case}: {result}");
+        if case == "clean" {
+            assert!(result["result"]["error"]["message"].as_str().unwrap().contains("diagnostic finished"));
+        }
+        assert!(result["result"]["text"].is_null());
+        codex.script(codex.turn(answer("Again")));
+        let (again, _) = codex.run().await;
+        assert_eq!(again["result"]["text"], "Again", "{case}: {again}");
+    }
+}
+
+#[tokio::test]
 async fn configured_codex_fails_closed_on_account_changes_before_the_prompt() {
     let login = notify(
         "account/login/completed",

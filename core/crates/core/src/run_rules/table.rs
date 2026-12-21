@@ -189,3 +189,4 @@ pub(crate) const EVIDENCE: &[Route] = &[
     ("run_usage", "claude", "darwin", "prompt_only", "resume"),
     ("run_usage", "claude", "darwin", "workspace_read", "ephemeral"),
 ];
+pub(crate) const NATIVE_TURN_BOUNDS: Option<(i32, i32)> = None;

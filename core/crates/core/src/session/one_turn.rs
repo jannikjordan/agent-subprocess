@@ -27,7 +27,50 @@ pub(crate) struct Fixture {
 tokio::task_local! {
     #[cfg(test)]
     pub(crate) static FIXTURE: Fixture;
+    #[cfg(test)]
+    pub(crate) static TEST_CLOSE_DIAGNOSTIC: bool;
     static STATE: RefCell<State>;
+}
+
+static CLOSE_DIAGNOSTIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(debug_assertions)]
+pub(crate) fn enable_close_diagnostic(wrapped: bool) {
+    let _ = CLOSE_DIAGNOSTIC.set(wrapped);
+}
+
+pub(crate) fn close_diagnostic() -> Option<bool> {
+    if !configured_codex() {
+        return None;
+    }
+    #[cfg(test)]
+    if let Ok(wrapped) = TEST_CLOSE_DIAGNOSTIC.try_with(|wrapped| *wrapped) {
+        return Some(wrapped);
+    }
+    CLOSE_DIAGNOSTIC.get().copied()
+}
+
+pub(super) fn set_close_verdict_deadline(until: Instant) {
+    let _ = STATE.try_with(|state| {
+        state.borrow_mut().close_verdict_by = Some(until);
+    });
+}
+
+pub(super) fn record_close_verdict(observed: Option<Instant>) {
+    let _ = STATE.try_with(|state| {
+        let mut state = state.borrow_mut();
+        let confirmed = observed.zip(state.close_verdict_by).is_some_and(|(at, until)| at <= until);
+        state.close_confirmed.get_or_insert(confirmed);
+    });
+}
+
+pub(super) fn diagnostic_drain_deadline(now: Instant) -> Option<Instant> {
+    close_diagnostic()?;
+    // Let the worker publish its verdict before the session's drain ends.
+    Some(STATE.with(|state| {
+        (now + crate::process::CODEX_CLOSE_OBSERVATION + CLOSE_GRACE)
+            .min(state.borrow().deadline)
+    }))
 }
 
 struct State {
@@ -38,13 +81,14 @@ struct State {
     tool_inventory: Option<crate::tool_inventory::ToolInventory>,
     usage: Option<UsageObservation>,
     prompt: Option<String>,
-    #[cfg(test)]
     deadline: Instant,
     screen: Option<Arc<Screen>>,
     text: String,
     model: Option<String>,
     bytes: usize,
     completed: bool,
+    close_verdict_by: Option<Instant>,
+    close_confirmed: Option<bool>,
     interrupted: bool,
     failure: Option<Failure>,
     environment: crate::platform::Environment,
@@ -52,7 +96,7 @@ struct State {
 }
 
 impl State {
-    fn new(provider: Provider, prompt: Option<String>, _deadline: Instant) -> Self {
+    fn new(provider: Provider, prompt: Option<String>, deadline: Instant) -> Self {
         Self {
             provider,
             answer_deltas: false,
@@ -61,13 +105,14 @@ impl State {
             tool_inventory: None,
             usage: None,
             prompt,
-            #[cfg(test)]
-            deadline: _deadline,
+            deadline,
             screen: None,
             text: String::new(),
             model: None,
             bytes: 0,
             completed: false,
+            close_verdict_by: None,
+            close_confirmed: None,
             interrupted: false,
             failure: None,
             policy: None,
@@ -515,6 +560,7 @@ pub(crate) async fn run(
         deadline,
     ));
     let result = STATE.scope(state, async {
+        let diagnostic = close_diagnostic().is_some();
         let execution = async {
             crate::process::check_deadline(deadline)?;
             if stop.is_set() { return Err(cancelled()); }
@@ -598,8 +644,16 @@ pub(crate) async fn run(
                 Some(cancelled())
             } else {
                 execution.err().or_else(|| state.failure.take()).or_else(|| {
-                    if state.interrupted { Some(cancelled()) } else {
-                        (!state.completed).then(|| Failure::protocol("The CLI ended without a completed turn."))
+                    if state.interrupted {
+                        Some(cancelled())
+                    } else if !state.completed {
+                        Some(Failure::protocol("The CLI ended without a completed turn."))
+                    } else if state.provider == Provider::Codex && state.close_confirmed != Some(true) {
+                        Some(Failure::protocol("Codex did not confirm a clean configured close."))
+                    } else if state.provider == Provider::Codex && diagnostic {
+                        Some(Failure::protocol("The Codex close diagnostic finished. See core stderr for timing."))
+                    } else {
+                        None
                     }
                 })
             };

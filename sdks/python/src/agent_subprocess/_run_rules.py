@@ -306,6 +306,8 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
     tools = native_tool_selection(request.native_tools)
     if request.max_turns is not None:
         validate_max_turns(request.max_turns)
+        if request.permissions == "user_cli" and (failed := _configured_inputs_failure(request)):
+            raise RunSettingError(*failed)
         if failed := selection(request.permissions, request.session, request.resume_session_id, request.answer_deltas):
             raise RunSettingError(*failed)
         if type(request.workspace_trusted) is not bool:
@@ -329,9 +331,15 @@ def preflight(request, *, eligible: Eligible = verified, os: str | None = None) 
                 or features or tools or request.artifact_dir is not None
                 or request.workspace_trusted or request.answer_deltas is not False
                 or request.approval_policy is not None or request.approval_timeout_seconds is not None
-                or not eligible("max_turns", mode)):
+                or not eligible("max_turns", mode) or _tables.NATIVE_TURN_BOUNDS is None):
             raise RunSettingError(
                 "limit_unsupported", "Native turn limits (max_turns) are unverified for this run.",
+                remedy=TURN_LIMIT_REMEDY,
+            )
+        low, high = _tables.NATIVE_TURN_BOUNDS
+        if not low <= request.max_turns <= high:
+            raise RunSettingError(
+                "limit_unsupported", f"This route supports max_turns from {low} to {high}.",
                 remedy=TURN_LIMIT_REMEDY,
             )
     if tools or request.artifact_dir is not None:
@@ -731,8 +739,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 CONFIGURED_UNAVAILABLE = _tables.CONFIGURED_RUN["unavailable"]
 
 
-def configured_failure(request):
-    """The configured manual route is distinct from clean feature evidence."""
+def _configured_inputs_failure(request):
     from ._wire import WireError, _deadline, _provider, _working_directory
     try:
         _provider(request.provider)
@@ -749,6 +756,13 @@ def configured_failure(request):
                 raise ValueError()
         except (WireError, ValueError):
             return "invalid_request", _tables.CONFIGURED_RUN["timeout"]
+    return None
+
+
+def configured_failure(request):
+    """The configured manual route is distinct from clean feature evidence."""
+    if failed := _configured_inputs_failure(request):
+        return failed
     if request.approval_policy is not None:
         from ._approval_policy import check
         failed = check(request.approval_policy, operation="run", provider=request.provider, mode="ask", retention=request.session)

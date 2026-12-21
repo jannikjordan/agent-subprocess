@@ -16,9 +16,17 @@ fn main() {
 
 /// Serve a command line. The SDKs start the core without arguments, so a
 /// release build refuses any before it says hello, reads stdin or starts a
-/// provider; only a debug build knows the discovery probe.
+/// provider. Discovery and close diagnostics are debug harness modes.
 #[cfg_attr(not(debug_assertions), allow(unused_variables))]
 fn command_line(arguments: &[OsString]) -> i32 {
+    #[cfg(debug_assertions)]
+    if let [flag] = arguments {
+        match flag.to_str() {
+            Some("--observe-codex-close=native") => agent_subprocess_core::observe_codex_close(false),
+            Some("--observe-codex-close=wrapped") => agent_subprocess_core::observe_codex_close(true),
+            _ => {}
+        }
+    }
     #[cfg(debug_assertions)]
     if let [flag, provider] = arguments
         && flag == "--test-discover"

@@ -51,6 +51,48 @@ pub const GRACE: Duration = Duration::from_millis(250);
 /// Allow scheduling delay after an answer without spending the full session close
 /// grace. EOF, zero exit and descendant settlement must still finish in this bound.
 pub(crate) const ONE_TURN_CLOSE: Duration = Duration::from_secs(2);
+pub(crate) const CODEX_CLOSE_OBSERVATION: Duration = Duration::from_secs(60);
+
+/// Timing-only observation of the child the core already owns.
+pub(crate) struct CloseDiagnostic {
+    started: Instant,
+    wrapped: bool,
+    timings: Mutex<Vec<(&'static str, u128, Option<i32>)>>,
+}
+
+impl CloseDiagnostic {
+    pub(crate) fn new(wrapped: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            wrapped,
+            timings: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn record(&self, stage: &'static str, status: Option<i32>) {
+        self.timings.lock().unwrap().push((stage, self.started.elapsed().as_millis(), status));
+    }
+
+    fn child_exited(&self, code: i32) {
+        self.record(if self.wrapped { "wrapper_exit" } else { "native_exit" }, Some(code));
+    }
+}
+
+impl Drop for CloseDiagnostic {
+    fn drop(&mut self) {
+        // Writing to the observer's pipe must not block child containment.
+        use std::io::Write;
+        if let Ok(timings) = self.timings.get_mut() {
+            let mut stderr = std::io::stderr().lock();
+            for &(stage, elapsed_ms, status) in timings.iter() {
+                let frame = serde_json::json!({
+                    "stage": stage, "elapsed_ms": elapsed_ms, "status": status, "wrapped": self.wrapped,
+                });
+                let _ = writeln!(stderr, "codex-close {frame}");
+            }
+        }
+    }
+}
 /// After this long without confirmation, cleanup retries less often.
 const BACKOFF_AFTER: Duration = Duration::from_secs(2);
 const SLOW_POLL: Duration = Duration::from_millis(100);
@@ -629,14 +671,13 @@ pub(crate) async fn with_session_child<T, F, Fut>(
     startup: Instant,
     exchange: F,
     close_deadline: impl FnOnce(&T) -> Option<Instant>,
+    diagnostic: Option<&CloseDiagnostic>,
 ) -> Result<T>
 where
     F: FnOnce(ChildInput, ChildOutput) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    with_session_child_diagnostics(spec, stop, startup, exchange, close_deadline, |error, _| {
-        error
-    })
+    with_session_child_diagnostics(spec, stop, startup, exchange, close_deadline, diagnostic, |error, _| error)
     .await
 }
 
@@ -753,6 +794,7 @@ pub(crate) async fn with_session_child_diagnostics<T, F, Fut>(
     startup: Instant,
     exchange: F,
     close_deadline: impl FnOnce(&T) -> Option<Instant>,
+    diagnostic: Option<&CloseDiagnostic>,
     classify: impl FnOnce(Error, &str) -> Error,
 ) -> Result<T>
 where
@@ -770,10 +812,21 @@ where
         read_stderr(stderr, &mut sample, None, None).await;
         sample
     });
-    let outcome = tokio::select! {
-        biased;
-        () = stop.wait() => Err(Failure::cancelled().into()),
-        result = exchange(input, output) => result,
+    let mut child_exit = None;
+    let outcome = {
+        let exchange = exchange(input, output);
+        tokio::pin!(exchange);
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.wait() => break Err(Failure::cancelled().into()),
+                code = child.tree.wait(), if diagnostic.is_some() && child_exit.is_none() => {
+                    child_exit = Some(code);
+                    diagnostic.expect("diagnostic child").child_exited(code);
+                }
+                result = &mut exchange => break result,
+            }
+        }
     };
     let tree = &mut child.tree;
     let observe_exit = ONE_TURN_EXIT.try_with(|_| ()).is_ok();
@@ -783,7 +836,15 @@ where
         |limit| async move {
             if observe_exit {
                 let until = Instant::now() + limit;
-                if let Ok(code) = timeout_at(until, tree.wait()).await {
+                let code = match child_exit {
+                    Some(code) => Some(code),
+                    None => timeout_at(until, tree.wait()).await.ok().inspect(|&code| {
+                        if let Some(trace) = diagnostic {
+                            trace.child_exited(code);
+                        }
+                    }),
+                };
+                if let Some(code) = code {
                     let _ = ONE_TURN_EXIT.try_with(|exit| exit.set(Some(code)));
                 }
                 return tree
@@ -795,6 +856,9 @@ where
     )
     .await;
     let _ = ONE_TURN_SETTLED.try_with(|exit| exit.set(settled));
+    if settled && let Some(trace) = diagnostic {
+        trace.record("tree_settled", None);
+    }
 
     // Native EOF tests must observe publication before destructive cleanup can kill its writer.
     #[cfg(test)]
@@ -802,6 +866,9 @@ where
         gate.wait().await;
     }
     cleanup(&mut child).await;
+    if let Some(trace) = diagnostic {
+        trace.record("tree_reaped", None);
+    }
     let sample = match timeout(GRACE, &mut drain).await {
         Ok(result) => result.unwrap_or_default(),
         Err(_) => {
@@ -849,6 +916,7 @@ where
         deadline,
         |input, output| async move { before_stop(exchange(input, output), stop, deadline).await? },
         |_| Some(deadline.min(Instant::now() + ONE_TURN_CLOSE)),
+        None,
         classify,
     );
     let (value, verdict) = one_turn_exit(stop, session).await?;
