@@ -43,6 +43,7 @@ struct State {
     screen: Option<Arc<Screen>>,
     text: String,
     model: Option<String>,
+    family: Option<FamilySelection>,
     bytes: usize,
     completed: bool,
     interrupted: bool,
@@ -66,6 +67,7 @@ impl State {
             screen: None,
             text: String::new(),
             model: None,
+            family: None,
             bytes: 0,
             completed: false,
             interrupted: false,
@@ -97,6 +99,16 @@ pub(crate) fn fixture_enabled() -> bool {
     }
     false
 }
+#[derive(Clone)]
+pub(crate) struct FamilySelection {
+    pub(crate) name: String,
+    pub(crate) resolved: Arc<std::sync::OnceLock<String>>,
+}
+
+pub(crate) fn family_selection() -> Option<FamilySelection> {
+    STATE.try_with(|state| state.borrow().family.clone()).ok().flatten()
+}
+
 /// The immutable configured run selector, independent of chat's native stream.
 pub(crate) fn answer_deltas() -> bool {
     STATE
@@ -551,6 +563,9 @@ pub(crate) async fn run(
             let screen = Arc::new(screen);
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
+                state.family = request.model_family.clone().map(|name| FamilySelection {
+                    name, resolved: Arc::new(std::sync::OnceLock::new()),
+                });
                 state.answer_deltas = request.answer_deltas;
                 state.collect_usage = request.run_usage;
                 state.inventory_events = request.inventory_events;
@@ -611,7 +626,7 @@ pub(crate) async fn run(
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
                 text: failure.is_none().then(|| std::mem::take(&mut state.text)),
                 error: failure.map(|f| {
-                    if f.code == "limit_unsupported" {
+                    if f.code == "limit_unsupported" || crate::model_catalog::is_error(f.code) {
                         return f.to_json();
                     }
                     let mut error = json!({"code": f.code, "message": f.message});
@@ -624,6 +639,9 @@ pub(crate) async fn run(
                     error
                 }), native_session_id: None,
                 actual_model: state.model.take(), usage: None,
+                resolved_model: request.selection.model.or_else(|| {
+                    state.family.as_ref()?.resolved.get().cloned()
+                }),
                 usage_summary,
                 tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
                 structured_output: None,

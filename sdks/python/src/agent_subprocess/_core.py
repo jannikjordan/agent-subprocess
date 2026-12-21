@@ -241,21 +241,26 @@ class InventoryOperation:
     deadline_seconds: float
     executables: Mapping | None = None
     operation: str | None = None
+    include_models: bool = False
 
     @property
     def budget(self) -> object:
         return self.deadline_seconds
 
     def frame(self, seconds: float) -> bytes:
-        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation)
+        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation, self.include_models)
 
     def inbound(self) -> InboundFrames:
-        return InboundFrames(opt_ins=frozenset({"auth"}) if self.operation == "auth" else frozenset())
+        features = {"auth"} if self.operation == "auth" else set()
+        if self.include_models:
+            features.add("model_catalog")
+        return InboundFrames(opt_ins=frozenset(features))
 
     def failure(self, error: RunError) -> Finished:
         usage = "unavailable" if self.include_usage is True else "not_requested"
         return Finished(
-            tuple(ProviderInfo(name, usage_status=usage, error=error) for name in _PROVIDERS)
+            tuple(ProviderInfo(name, usage_status=usage, error=error,
+                               model_catalog_error=error if self.include_models else None) for name in _PROVIDERS)
         )
 
 

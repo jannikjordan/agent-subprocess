@@ -491,6 +491,88 @@ async fn run_control_probe(
     }
 }
 
+struct CatalogProbe {
+    provider: Provider,
+    bytes: usize,
+    request_id: u64,
+    catalog: crate::model_catalog::CodexCatalog,
+    models: Option<Vec<crate::model_catalog::Model>>,
+}
+
+impl ControlProbe for CatalogProbe {
+    fn initial(&self) -> Vec<u8> {
+        match self.provider {
+            Provider::Codex => rpc(&[initialize_request(1)]),
+            Provider::Claude => control("catalog", json!({"subtype": "initialize"})),
+        }
+    }
+
+    fn handle(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
+        use crate::model_catalog::{CodexCatalog, claude_models, unavailable};
+        self.bytes += record.len();
+        if self.bytes > 2 * 1024 * 1024 {
+            return Err(unavailable());
+        }
+        let message: Value = serde_json::from_slice(record).map_err(|_| unavailable())?;
+        if self.models.is_some() {
+            return Ok(Reply::Nothing);
+        }
+        if self.provider == Provider::Claude {
+            if message["type"] != "control_response" {
+                return Ok(Reply::Nothing);
+            }
+            let response = &message["response"];
+            if response["request_id"] != "catalog" || response["subtype"] != "success" {
+                return Err(unavailable());
+            }
+            self.models = Some(claude_models(&response["response"])?);
+            return Ok(Reply::Close);
+        }
+        if message.get("id").is_none() && message["method"].is_string() {
+            return Ok(Reply::Nothing);
+        }
+        if message["id"].as_u64() != Some(self.request_id)
+            || message.get("error").is_some() || !message["result"].is_object()
+        {
+            return Err(unavailable());
+        }
+        let mut frames = Vec::new();
+        let cursor = if self.request_id == 1 {
+            frames.push(initialized_notification());
+            None
+        } else if let Some(cursor) = self.catalog.page(&message["result"])? {
+            Some(cursor)
+        } else {
+            self.models = Some(std::mem::take(&mut self.catalog).inventory());
+            return Ok(Reply::Close);
+        };
+        self.request_id += 1;
+        frames.push(json!({"id": self.request_id, "method": "model/list", "params": CodexCatalog::params(cursor.as_deref())}));
+        Ok(Reply::Send(rpc(&frames)))
+    }
+}
+
+pub(crate) async fn inventory_models(
+    provider: Provider,
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Vec<crate::model_catalog::Model>> {
+    let launch = match provider {
+        Provider::Codex => account_launch(provider, cwd)?,
+        Provider::Claude => claude_usage_launch(),
+    };
+    let argv = command(argv, launch.argv());
+    let mut probe = CatalogProbe { provider, bytes: 0, request_id: 1, catalog: Default::default(), models: None };
+    let budget = deadline.min(Instant::now() + std::time::Duration::from_secs(5));
+    match run_control_probe(&argv, cwd, &mut probe, hook_label!("account"), stop, budget).await {
+        Ok(0) => probe.models.ok_or_else(|| crate::model_catalog::unavailable().into()),
+        Err(error) if is_cancelled(&error) || (error.code() == Some("timeout") && budget == deadline) => Err(error),
+        _ => Err(crate::model_catalog::unavailable().into()),
+    }
+}
+
 fn is_cancelled(error: &Error) -> bool {
     error.code() == Some("cancelled")
 }
@@ -807,6 +889,42 @@ async fn check_claude(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn model_catalog_probes_close_without_a_prompt() {
+        for (provider, script, expected) in [
+            (Provider::Codex, vec![
+                json!({"expect":{"id":1,"method":"initialize"}}),
+                json!({"send":{"id":1,"result":{}}}),
+                json!({"expect":{"method":"initialized"}}),
+                json!({"expect":{"id":2,"method":"model/list","params":{"cursor":null}}}),
+                json!({"send":{"id":2,"result":{"data":[],"nextCursor":"next"}}}),
+                json!({"expect":{"id":3,"method":"model/list","params":{"cursor":"next"}}}),
+                json!({"send":{"id":3,"result":{"data":[{"id":"gpt-6.2-sol","model":"gpt-6.2-sol",
+                    "displayName":"Sol","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"}]}],"nextCursor":null}}}),
+                json!({"expect_eof": true}),
+            ], "gpt-6.2-sol"),
+            (Provider::Claude, vec![
+                json!({"expect":{"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}}}),
+                json!({"send":{"type":"control_response","response":{"request_id":"catalog","subtype":"success",
+                    "response":{"models":[{"value":"haiku","resolvedModel":"claude-haiku-test",
+                    "displayName":"Haiku","supportedEffortLevels":["low"]}]}}}}),
+                json!({"expect_eof": true}),
+            ], "claude-haiku-test"),
+        ] {
+            let directory = crate::operation::probe_directory(provider).unwrap();
+            let scenario = directory.path().join("catalog.json");
+            std::fs::write(&scenario, json!({"session":{"script":script}}).to_string()).unwrap();
+            let argv = [crate::evidence::schema_fake_cli().as_os_str().to_owned(), scenario.into_os_string()];
+            let (_cancel, stop) = crate::process::stop_channel();
+            let models = inventory_models(provider, &argv, directory.path(), &stop,
+                Instant::now() + std::time::Duration::from_secs(10)).await.unwrap();
+            let models = json!(models);
+            assert_eq!(models[0]["id"], expected);
+            assert_eq!(models[0]["effort_levels"], json!(["low"]));
+            assert!(models[0]["context_window"].is_null());
+        }
+    }
 
     #[test]
     fn account_probe_uses_the_stable_handshake_and_reads_without_refresh() {

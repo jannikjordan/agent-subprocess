@@ -134,7 +134,8 @@ class OperationDiscoveryTest(unittest.TestCase):
                           'run_usage', 'live_usage', 'max_turns')
         a = entry()
         run = statuses(a)
-        self.assertEqual(tuple(run), (*expected_names, 'usage_headroom', 'image_input', 'web_search', 'web_fetch', 'image_generation',
+        self.assertEqual(tuple(run), (*expected_names, 'usage_headroom', 'image_input', 'model_catalog', 'codex_model_aliases',
+                                     'web_search', 'web_fetch', 'image_generation',
                                      'sub_agents', 'codex_browser_use', 'codex_computer_use',
                                      'codex_memories', 'codex_view_image'))
         self.assertEqual({name for name, value in run.items() if value.available},

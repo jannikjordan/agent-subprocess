@@ -34,6 +34,7 @@ from ._models import (
     ToolInventory,
     Prompt,
     Provider,
+    ModelInfo,
     ProviderInfo,
     RateLimitWindow,
     ReportSpec,
@@ -83,6 +84,7 @@ _RFC_3339 = re.compile(
 _EVENT_KINDS = ("started", "activity", "answer_delta", "answer_snapshot")
 # Opt-in request fields and the feature `hello` must list for each.
 _OPT_IN_FIELDS = {
+    "model_selector": "codex_model_aliases",
     "run_usage": "run_usage",
     "max_turns": "max_turns",
     "max_used_percent": "usage_headroom",
@@ -123,6 +125,11 @@ def _reject(_value: object) -> bool:
 _OPT_IN_EVENT_KINDS = {"report": "reports", "usage": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"}
 _OPT_IN_EVENT_MEMBERS = {"report": "reports", "usage_summary": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"}
 _OPT_IN_ERROR_CODES = {
+    "model_catalog_unavailable": "model_selector",
+    "unknown_model_family": "model_selector",
+    "model_family_unverifiable": "model_selector",
+    "model_effort_unsupported": "model_selector",
+    "model_selection_mismatch": "model_selector",
     "output_invalid": "output_schema",
     "session_not_found": "resume_session_id",
     "session_busy": "resume_session_id",
@@ -332,13 +339,20 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
     opt_ins = run_opt_ins(request)
     if prompt.images:
         opt_ins["images"] = [{"data": base64.b64encode(image.data).decode("ascii")} for image in prompt.images]
+    model_fields = _model_fields(request)
+    if type(request.model_literal) is not bool:
+        raise _bad_request("model_literal must be a boolean.")
+    model = model_fields["model"]
+    if request.provider == "codex" and not request.model_literal and model and re.fullmatch(r"[a-z]+", model):
+        model_fields.pop("model")
+        opt_ins["model_selector"] = {"family": model}
     frame: dict[str, Any] = {
         "type": "run",
         "run_id": run_id,
         "provider": _provider(request.provider, launch=True),
         "cwd": _working_directory(request.cwd),
         "prompt": prompt.content,
-        **_model_fields(request),
+        **model_fields,
         "permissions": request.permissions,
         "deadline_seconds": _deadline(request.deadline_seconds),
         **opt_ins,
@@ -376,6 +390,7 @@ def encode_list_providers(
     deadline_seconds: float,
     executables: Mapping[Provider, object] | None = None,
     operation: str | None = None,
+    include_models: bool = False,
 ) -> bytes:
     """Encode the `list_providers` frame, with its trailing newline."""
     if not isinstance(include_usage, bool):
@@ -385,6 +400,9 @@ def encode_list_providers(
         "include_usage": include_usage,
         "deadline_seconds": _deadline(deadline_seconds),
     }
+    if include_models and operation in (None, "run"):
+        frame["include_models"] = True
+        operation = "run"
     if operation is not None:
         if operation not in ("run", "interactive", "auth"):
             raise _bad_request("operation must be run, interactive or auth.")
@@ -1243,6 +1261,7 @@ _RESULT = {
     "error": _OPTIONAL_ERROR,
     "native_session_id": Field(_is_optional_str, required=False),
     "actual_model": Field(_is_optional_str, required=False),
+    "resolved_model": Field(_is_str, required=False),
     "usage": Field(
         _is_optional_object, required=False, inner=_EveryMember(Field(_whole(0)))
     ),
@@ -1268,6 +1287,15 @@ _RESULT["usage_readings"] = Field(
     }),),
 )
 _PROVIDER_INFO = {
+    "models": Field(lambda value: _is_list(value) and len(value) <= 512, required=False, inner=(_ClosedMembers({
+        "id": Field(_is_nonempty_str),
+        "model": Field(_is_nonempty_str),
+        "display_name": Field(_is_nonempty_str),
+        "effort_levels": Field(lambda value: _is_list(value) and all(map(_is_nonempty_str, value)), inner=(None,)),
+        "context_window": Field(lambda value: value is None or _whole(1)(value)),
+        "aliases": Field(lambda value: _is_list(value) and all(map(_is_nonempty_str, value)), inner=(None,)),
+    }),)),
+    "model_catalog_error": Field(_is_object, required=False, inner=_ERROR),
     "provider": Field(_one_of(*_PROVIDERS)),
     "executable": Field(_is_optional_str),
     "version": Field(_is_optional_str),
@@ -1492,6 +1520,7 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider, readings=(
         error=_run_error(error),
         native_session_id=raw.get("native_session_id"),
         actual_model=raw.get("actual_model"),
+        resolved_model=raw.get("resolved_model"),
         usage=None if usage is None else {key: int(n) for key, n in usage.items()},
         structured_output=None if output is None else output.value(),
         artifacts=artifacts,
@@ -1614,6 +1643,11 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         usage_status=raw["usage_status"],
         error=error,
         features=tuple(raw.get("features", ())),
+        models=None if "models" not in raw else tuple(
+            ModelInfo(row["id"], row["model"], row["display_name"], tuple(row["effort_levels"]),
+                      row["context_window"], tuple(row["aliases"])) for row in raw["models"]
+        ),
+        model_catalog_error=_run_error(raw.get("model_catalog_error")),
     )
 
     object.__setattr__(result, "_feature_checks", _feature_checks(raw))
@@ -1734,6 +1768,8 @@ class InboundFrames:
         for field, bit, code in (
             ("max_used_percent", "usage_headroom", "limit_unsupported"),
             ("images", "image_input", "unsupported_input"),
+            ("model_selector", "codex_model_aliases", "model_catalog_unavailable"),
+            ("model_catalog", "model_catalog", "model_catalog_unavailable"),
         ):
             if field in self._opt_ins and bit not in hello.features:
                 raise MissingCoreFeature(code, f"The core does not support {bit}. Upgrade the SDK and core together.")
@@ -1894,6 +1930,10 @@ class InboundFrames:
             providers = frame["providers"]
             if any(("operation_facts_v1" in entry) != self._operation_facts for entry in providers):
                 raise _bad_frame("The core sent an invalid operation facts presence.")
+            for entry in providers:
+                reported = entry.keys() & {"models", "model_catalog_error"}
+                if len(reported) != int("model_catalog" in self._opt_ins):
+                    raise _bad_frame("The core sent inconsistent model catalog facts.")
             finished = Finished(_inventory(providers))
         self._finished = True
         return finished

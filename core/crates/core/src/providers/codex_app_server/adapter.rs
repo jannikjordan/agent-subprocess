@@ -130,6 +130,7 @@ const CONFIGURED_FEATURE: &str = "user configuration (permissions=\"user_cli\")"
 struct NativeSession {
     cwd: PathBuf,
     selection: ModelSelection,
+    family: Option<crate::session::one_turn::FamilySelection>,
     generation: u64,
     trust_workspace: bool,
     mode: String,
@@ -167,6 +168,7 @@ impl Adapter for AppServer {
         let requested = NativeSession {
             cwd: PathBuf::from(&request.cwd),
             selection: request.selection.clone(),
+            family: self.configured.then(crate::session::one_turn::family_selection).flatten(),
             generation: 1,
             trust_workspace: request.trust_workspace,
             mode: request.mode.clone(),
@@ -527,6 +529,11 @@ impl<'a> Connection<'a> {
         })
         .await?;
 
+        if let Some(family) = &request.family {
+            let model = connection.resolve_family(&family.name, request.selection.effort.as_deref(), startup).await?;
+            let _ = family.resolved.set(model.clone());
+            request.selection.model = Some(model);
+        }
         let (method, mut params) = connection.settings.request(
             request.selection.model.as_deref(),
             request.selection.effort.as_deref(),
@@ -602,6 +609,11 @@ impl<'a> Connection<'a> {
             model: opened["model"].as_str().map(str::to_owned),
             effort: opened["reasoningEffort"].as_str().map(str::to_owned),
         };
+        if request.family.is_some() && (request.selection.model != effective.model
+            || request.selection.effort.as_ref().is_some_and(|effort| Some(effort) != effective.effort.as_ref()))
+        {
+            return Err(Failure::new(crate::model_catalog::MISMATCH, "Codex did not attest the resolved model and requested effort.").into());
+        }
         if effective.model.as_deref().is_none_or(str::is_empty) {
             return Err(Failure::protocol("Codex returned an invalid effective model.").into());
         }
@@ -763,6 +775,24 @@ impl<'a> Connection<'a> {
 
     fn name_params(&self, title: &str) -> Value {
         json!({"threadId":self.thread,"name":title})
+    }
+
+    async fn resolve_family(&mut self, family: &str, effort: Option<&str>, startup: Instant) -> Result<String> {
+        use crate::model_catalog::{CodexCatalog, unavailable};
+        let deadline = startup.min(Instant::now() + Duration::from_secs(5));
+        let mut catalog = CodexCatalog::default();
+        let mut cursor = None;
+        loop {
+            let page = self.call("model/list", CodexCatalog::params(cursor.as_deref()), deadline, None).await
+                .map_err(|error| {
+                    if error.code() == Some("cancelled") || Instant::now() >= startup { error }
+                    else { unavailable().into() }
+                })?;
+            cursor = catalog.page(&page)?;
+            if cursor.is_none() {
+                return Ok(catalog.resolve(family, effort)?);
+            }
+        }
     }
 
     async fn call(

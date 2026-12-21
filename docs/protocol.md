@@ -9,6 +9,22 @@ The JSON Schemas in [`protocol/schema`](../protocol/schema) are the
 normative message definitions. This page explains how the messages fit
 together. Where the two disagree, fix whichever is wrong in the same change.
 
+## Model catalog extensions
+
+A core advertising `model_catalog` accepts `include_models: true` on
+`list_providers` for run inventory. This defaults an omitted operation to
+`run`. Auth and interactive inventory ignore the flag. Each provider entry
+in a requested inventory carries either `models` (possibly empty) or
+`model_catalog_error`. Model entries include both picker `id` and launch
+selector `model`.
+
+A core advertising `codex_model_aliases` accepts a Codex run with
+`"model_selector": {"family": "luna"}` in place of `model`. The two fields
+are mutually exclusive. Plain `model` always selects a literal. Catalog
+refusal codes are carried in the terminal run error. The optional
+`resolved_model` reports the selected family ID or the supplied literal.
+An omitted field is valid for older cores and unresolved selections.
+
 ## Overview
 
 An SDK starts one core process per operation, by absolute path, with no

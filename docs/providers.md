@@ -20,6 +20,9 @@ coverage and limits.
 | Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
 | --- | --- | --- | --- | --- | --- | --- |
 | [Discovery, compatibility and sign-in checks](#compatibility-checks) [1] | S | S | N | N | N | N |
+| [Model catalog inventory](#model-catalog) | N | N | N | N | N | N |
+| [Codex family selectors in configured runs](#model-catalog) | R | N | R | N | R | N |
+| [Codex family selectors in restricted runs](#model-catalog) | R | R | R | R | R | R |
 | [One-shot runs with live events](#provider-compatibility) [2] | S | S | S | S | S | S |
 | [Restricted `workspace_read` runs](#compatibility-checks) [2] | S | S | R | R | R | R |
 | [Persistent interactive chat](#interactive-compatibility) | S | S | S | S | S | S |
@@ -90,6 +93,26 @@ provider inventory source is unavailable.
    explicit workspace consent. Codex requires existing native workspace trust.
    Claude auto-approve applies to eligible workspace `Read`, `Write` and
    `Edit` requests. Interactive approval policies remain unavailable.
+
+## Model catalog
+
+Run inventory can ask the installed CLIs for their picker entries without a
+prompt. Codex reports its picker ID and native launch selector separately.
+Claude reports the CLI's resolved ID when supplied and the CLI's own selector
+separately. The current catalog replies omit numeric context windows.
+
+Configured Codex runs can select a family with a bare lowercase word such as
+`luna`. The core reads the same App Server connection's catalog before opening
+the thread. It checks the newest numeric version against the CLI's order,
+validates any explicit effort, and verifies the effective thread model before
+sending the prompt. Catalog contents depend on the worker's CLI and account.
+
+Restricted Codex runs use `codex exec --json`, whose answer events are completed
+snapshots. Configured runs and [chat](#interactive-compatibility) can stream
+deltas. Restricted family selection requires a catalog read with the same
+config isolation as `exec` and an effective model to attest. Use a literal
+model ID with restricted runs while those checks are pending. See
+[configured runs](configured-runs.md) and the [integration guide](integration.md#model-catalog-and-family-selectors).
 
 ## Compatibility checks
 

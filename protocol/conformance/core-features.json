@@ -22,6 +22,8 @@
     "approval_policy",
     "native_tools",
     "tool_inventory",
+    "model_catalog",
+    "codex_model_aliases",
     "app_tools"
   ],
   "debug": [
@@ -46,6 +48,8 @@
     "approval_policy",
     "native_tools",
     "tool_inventory",
+    "model_catalog",
+    "codex_model_aliases",
     "app_tools",
     "x_test_interactive",
     "x_test_interactive_control"
