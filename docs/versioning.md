@@ -208,12 +208,14 @@ ref's workflow declares it. If the workflow lacks a `pr` input, the router
 asks for a push so CI can start on the new base.
 
 GitHub requires approval for matching PR runs created by `GITHUB_TOKEN`
-on opening, synchronizing or reopening a PR, and marking it ready also
-started such a run. The branch filters apply to the base, so the bot opens
-drafts against `ci/bot-pr-base`. It retargets a release PR before marking it
-ready, and marks a sync PR ready before retargeting it. The bot dispatches
-checks on the final head where needed. A maintainer push to an open release
-PR triggers normal PR checks.
+on opening, synchronizing or reopening a PR. The branch filters apply to
+the base, so the bot opens drafts against `ci/bot-pr-base` and retargets
+them. It retargets a release PR before marking it ready. For a sync PR it
+pushes the head and marks the PR ready first, waits for GitHub to handle
+those events and then retargets. This should keep approval prompts off the
+sync PR; no release has shown it yet. The bot dispatches checks on the final
+head where needed. A maintainer push to an open release PR triggers normal
+PR checks.
 The release approval workflow ignores legacy PR runs started by
 `github-actions[bot]`.
 [GitHub token rules](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs),
@@ -260,8 +262,8 @@ merge step is skipped and reconciliation still runs. When reconciliation
 fails after an eligible owner review, a recovery workflow dispatches
 **Release** on main. A maintainer can also dispatch **Release** on main
 to publish and sync. Use **Publish release** for a write-free rehearsal.
-Scheduled sync recovery runs separately and only prepares the sync PR,
-dispatches its checks and merges it.
+Scheduled sync recovery runs separately and only prepares the sync PR and
+merges it, on the release verdict or after dispatched checks.
 
 After main advances past the sync workflow update, recover a **Release**
 run started before that update by dispatching a fresh run on main. The old
@@ -397,18 +399,20 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   approval workflow lacks write access, the owner merges manually after
   approval and checks pass.
 - **Release** opens or updates the bot's draft sync PR against
-  `ci/bot-pr-base`, pushes its head, marks it ready and only then sets the
-  base to dev, so that no PR run waits for a maintainer's approval. The PR
-  head is a child of the selected main commit with the same tree.
-- When dev is an ancestor of that main commit, the head's tree equals the
-  tree of the release head merged by it, and that release PR's
-  `ci-ok (main)` verdict verifies as for an approval, the finishing job
-  publishes `ci-ok (dev)` for the sync head and merges without a new suite.
-  It rechecks the live PR right before publishing.
-- In every other case Release dispatches checks at that exact head. The
-  dispatch verifies the full CI
-  inventory, including packaging, even if the sampled dev diff would skip
-  it. It rechecks the live PR before publishing the `ci-ok (dev)` status
+  `ci/bot-pr-base`, pushes its head, marks it ready and then sets the base
+  to dev. The PR head is a child of the selected main commit with the same
+  tree.
+- The finishing job merges without a new suite when all of this holds: the
+  main commit merged a release head that contained the previous main tip,
+  the sync tree equals that head's tree, the release PR's `ci-ok (main)`
+  verdict verifies as for an approval, and dev and the PR's base are
+  ancestors of the main commit. It checks this again before each status post
+  and merge attempt and retries a refused merge for about three minutes.
+  Dev's required checks are not strict, so a commit that lands on dev in the
+  last seconds is merged as on every other PR.
+- In every other case the job dispatches checks at that exact head. The
+  dispatch verifies the full CI inventory, including packaging, even if the
+  sampled dev diff would skip it. It rechecks the live PR before publishing the `ci-ok (dev)` status
   for that head and destination branch.
 - After preparation, a job keyed to the sync PR recreates the expected
   child of the selected main snapshot and verifies its SHA. It uses a
