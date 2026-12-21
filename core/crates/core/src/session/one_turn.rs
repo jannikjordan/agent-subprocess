@@ -34,7 +34,7 @@ tokio::task_local! {
 
 static CLOSE_DIAGNOSTIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, unix))]
 pub(crate) fn enable_close_diagnostic(wrapped: bool) {
     let _ = CLOSE_DIAGNOSTIC.set(wrapped);
 }
@@ -56,12 +56,16 @@ pub(super) fn set_close_verdict_deadline(until: Instant) {
     });
 }
 
-pub(super) fn record_close_verdict(observed: Option<Instant>) {
+pub(super) fn record_close_verdict(observed: Instant) {
     let _ = STATE.try_with(|state| {
         let mut state = state.borrow_mut();
-        let confirmed = observed.zip(state.close_verdict_by).is_some_and(|(at, until)| at <= until);
-        state.close_confirmed.get_or_insert(confirmed);
+        state.close_confirmed |= state.close_verdict_by.is_some_and(|until| observed <= until);
     });
+}
+
+#[cfg(test)]
+pub(super) fn close_confirmed() -> bool {
+    STATE.with(|state| state.borrow().close_confirmed)
 }
 
 pub(super) fn diagnostic_drain_deadline(now: Instant) -> Option<Instant> {
@@ -88,7 +92,7 @@ struct State {
     bytes: usize,
     completed: bool,
     close_verdict_by: Option<Instant>,
-    close_confirmed: Option<bool>,
+    close_confirmed: bool,
     interrupted: bool,
     failure: Option<Failure>,
     environment: crate::platform::Environment,
@@ -112,7 +116,7 @@ impl State {
             bytes: 0,
             completed: false,
             close_verdict_by: None,
-            close_confirmed: None,
+            close_confirmed: false,
             interrupted: false,
             failure: None,
             policy: None,
@@ -648,7 +652,7 @@ pub(crate) async fn run(
                         Some(cancelled())
                     } else if !state.completed {
                         Some(Failure::protocol("The CLI ended without a completed turn."))
-                    } else if state.provider == Provider::Codex && state.close_confirmed != Some(true) {
+                    } else if state.provider == Provider::Codex && !state.close_confirmed {
                         Some(Failure::protocol("Codex did not confirm a clean configured close."))
                     } else if state.provider == Provider::Codex && diagnostic {
                         Some(Failure::protocol("The Codex close diagnostic finished. See core stderr for timing."))

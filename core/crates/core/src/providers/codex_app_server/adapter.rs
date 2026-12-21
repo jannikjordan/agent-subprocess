@@ -286,7 +286,7 @@ impl AppServer {
                         .send(ProviderEvent::Failed(error.into_failure()))
                         .await?;
                 } else if clean {
-                    events.send(ProviderEvent::RunCloseConfirmed(Instant::now())).await?;
+                    events.confirm_run_close().await?;
                 }
                 Ok(next)
             };

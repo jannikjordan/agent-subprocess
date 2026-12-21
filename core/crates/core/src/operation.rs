@@ -2758,6 +2758,48 @@ mod schema_tests {
     }
 
     #[tokio::test]
+    async fn capped_claude_reconciles_a_late_singleton_without_closing_the_next_message() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let native = |event| emit(json!({"type":"stream_event","session_id":"fixture","event":event}));
+        for explicit_stop in [false, true] {
+            let mut steps = vec![
+                emit(json!({"type":"system","subtype":"init",
+                    "session_id":"fixture","tools":["Read"],"mcp_servers":[]})),
+                native(json!({"type":"message_start","message":{"id":"first"}})),
+                native(json!({"type":"content_block_start","index":1,
+                    "content_block":{"type":"text","text":"Draft. "}})),
+                native(json!({"type":"content_block_stop","index":1})),
+            ];
+            if explicit_stop {
+                steps.push(native(json!({"type":"message_stop"})));
+            }
+            steps.extend([
+                native(json!({"type":"message_start","message":{"id":"second"}})),
+                native(json!({"type":"content_block_start","index":0,
+                    "content_block":{"type":"text","text":"Second"}})),
+                emit(json!({"type":"assistant","uuid":"00000000-0000-7000-8000-000000000001",
+                    "session_id":"fixture","message":{"id":"first","content":[
+                        {"type":"text","text":"First. "}
+                    ]}})),
+                native(json!({"type":"content_block_delta","index":0,
+                    "delta":{"type":"text_delta","text":" continues."}})),
+                native(json!({"type":"content_block_stop","index":0})),
+                native(json!({"type":"message_stop"})),
+                emit(json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                    "session_id":"fixture","num_turns":1})),
+                json!({"exit":1}),
+            ]);
+            let bytes = WIRE_MAX_TURNS.scope("  --max-turns <count>  Synthetic limit.\n",
+                wire(Provider::Claude, None, steps)).await;
+            let result = terminal(&bytes);
+            assert_error(&result, "limit_turns");
+            assert_eq!(result["partial_text"], "First. Second continues.");
+        }
+    }
+
+    #[tokio::test]
     async fn capped_claude_checks_native_bounds_before_any_cli_launch() {
         if platform::current() != Some(Platform::Darwin) {
             return;
@@ -3163,9 +3205,17 @@ mod schema_tests {
                 r#"{"type":"object","properties":{"n":{"type":"string"}},"required":["n"],"additionalProperties":false}"#,
                 json!("new")),
         ] {
-            for case in ["ordered", "old before turn", "wrong thread", "second turn", "missing thread", "invalid object"] {
-                let completed = emit(codex_item("same-id", Some("final_answer"),
-                    &json!({"n":if case == "invalid object" { json!(false) } else { value.clone() }}).to_string()));
+            for case in ["ordered", "scoped start", "old before turn", "wrong thread", "second turn",
+                "missing thread", "invalid object", "root turn ID", "item turn ID", "terminal turn ID"] {
+                let mut item = codex_item("same-id", Some("final_answer"),
+                    &json!({"n":if case == "invalid object" { json!(false) } else { value.clone() }}).to_string());
+                if matches!(case, "scoped start" | "root turn ID") {
+                    item["turn_id"] = json!("item-turn");
+                }
+                if case == "item turn ID" {
+                    item["item"]["turn_id"] = json!("item-turn");
+                }
+                let completed = emit(item);
                 let mut steps = vec![];
                 if case != "missing thread" {
                     steps.push(emit(json!({"type":"thread.started","thread_id":
@@ -3176,11 +3226,19 @@ mod schema_tests {
                 if case == "old before turn" {
                     steps.push(completed.clone());
                 }
-                steps.push(emit(json!({"type":"turn.started"})));
+                steps.push(emit(if case == "scoped start" {
+                    json!({"type":"turn.started","turn_id":"item-turn"})
+                } else {
+                    json!({"type":"turn.started"})
+                }));
                 if case == "second turn" {
                     steps.push(emit(json!({"type":"turn.started"})));
                 }
-                steps.extend([completed.clone(), completed, emit(json!({"type":"turn.completed"}))]);
+                let mut done = json!({"type":"turn.completed"});
+                if case == "terminal turn ID" {
+                    done["turn_id"] = json!("item-turn");
+                }
+                steps.extend([completed.clone(), completed, emit(done)]);
                 let suffix = if matches!(session, Session::Resume(_)) {
                     json!(["resume", SCHEMA_SESSION, "-"])
                 } else {
@@ -3208,12 +3266,36 @@ mod schema_tests {
                 )).await;
                 let result = terminal(&bytes);
                 match case {
-                    "ordered" => assert_eq!(result["structured_output"], json!({"n":value}), "{result}"),
+                    "ordered" | "scoped start" => assert_eq!(result["structured_output"], json!({"n":value}), "{result}"),
                     "wrong thread" if session == Session::Persistent =>
                         assert_eq!(result["structured_output"], json!({"n":value}), "{result}"),
                     "invalid object" => assert_error(&result, "output_invalid"),
                     _ => assert_error(&result, "protocol_error"),
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_schema_requires_a_resumable_canonical_uuid() {
+        for id in ["synthetic-session", &SCHEMA_SESSION.to_ascii_uppercase()] {
+            let claude = vec![
+                emit(json!({"type":"system","subtype":"init","session_id":id,
+                    "tools":["StructuredOutput"],"mcp_servers":[]})),
+                emit(json!({"type":"result","subtype":"success","session_id":id,
+                    "is_error":false,"result":"Done","structured_output":{"n":1}})),
+            ];
+            let codex = vec![
+                emit(json!({"type":"thread.started","thread_id":id})),
+                emit(json!({"type":"turn.started"})),
+                emit(codex_item("answer", Some("final_answer"), r#"{"n":1}"#)),
+                emit(json!({"type":"turn.completed"})),
+            ];
+            for (provider, steps) in [(Provider::Claude, claude), (Provider::Codex, codex)] {
+                let bytes = WIRE_SESSION.scope(Session::Persistent, wire(provider, Some(SCHEMA), steps)).await;
+                let result = terminal(&bytes);
+                assert_error(&result, "protocol_error");
+                assert!(result["native_session_id"].is_null(), "{result}");
             }
         }
     }

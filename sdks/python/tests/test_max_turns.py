@@ -103,13 +103,13 @@ class TurnLimitWireTest(unittest.TestCase):
                     inbound.accept(json.dumps({"type": "finished", "result": result}).encode())
 
     def test_unqualified_requests_and_invalid_counts_are_refused_statically(self):
-        candidate = RunRequest("claude", ".", Prompt.text("Synthetic."), permissions="workspace_read", max_turns=1)
+        candidate = RunRequest("claude", Path.cwd(), Prompt.text("Synthetic."), permissions="workspace_read", max_turns=1)
         with self.assertRaises(RunSettingError) as refused:
             _run_rules.preflight(candidate, os="darwin")
         self.assertEqual(refused.exception.code, "limit_unsupported")
         self.assertTrue(refused.exception.remedy)
         for options in ({"provider": "codex"}, {"permissions": "prompt_only"},
-                        {"permissions": "user_cli"}, {"answer_deltas": True},
+                        {"permissions": "user_cli", "workspace_trusted": True}, {"answer_deltas": True},
                         {"output_schema": {}}, {"session": "persistent"}):
             with self.subTest(options=options), self.assertRaises(RunSettingError) as refused:
                 _run_rules.preflight(replace(candidate, **options), eligible=lambda *_: True, os="darwin")
@@ -140,6 +140,7 @@ class TurnLimitTransportTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCa
         with (patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}),
               patch.object(_client.uuid, "uuid4", return_value=SimpleNamespace(hex=RUN_ID)),
               patch.object(_run_rules, "host_os", return_value="darwin"),
+              patch.object(_run_rules._tables, "NATIVE_TURN_BOUNDS", (1, 3)),
               patch.object(_run_rules._tables, "RUN_EVIDENCE", evidence)):
             async with Client().start(request) as run:
                 events = [event async for event in run.events()]

@@ -1014,6 +1014,9 @@ The fake CLI cases use synthetic status and do not open a browser.
 Live Linux checks covered fresh install, no-change, upgrade, proxy use and
 cancellation. On Windows and macOS, `install_cli()` reports `manual_install`
 by default and `update_override` for an explicit executable override.
+The macOS lab passed fresh install, no-change and cancellation with the
+official installer recipes. The SDK installer remains unqualified on macOS
+and returned `installer_unavailable` with reason `unqualified_platform`.
 [Installer details](providers.md#official-cli-installers)
 
 ### Restricted Claude runs on Windows
@@ -1078,19 +1081,32 @@ counters were separate from regular input.
 | Codex configured successive late updates | Unqualified | No successive late updates were observed. |
 | Codex direct App Server fresh and resumed | Pre-completion evidence only | An empty fresh thread emitted cumulative input, cached input and output of `20182 / 11520 / 6` before completion. The resume response contained the prior completed turn. The prior usage sample replayed after that response and before the resumed turn started. The resumed sample had cumulative `41545 / 31666 / 12` and native last-turn counts of `21363 / 20146 / 6`, before completion. The cumulative difference matched the last-turn counts. `totalTokens` equaled input plus output with nonzero cached input, confirming cached input is included. Reasoning and cache writes were zero, leaving nonzero reasoning inclusion unverified. Neither turn delivered a distinct post-completion update during the observation window. |
 
+In the macOS lab follow-up with Codex CLI 0.179.0, the default launch
+refused an untrusted workspace. With process-local workspace trust, the
+guarded configured ephemeral rerun observed usage at 2.400 s and native
+completion at 2.401 s. Close started at 2.402 s and settled at 2.422 s,
+about 20 ms later. The slow close did not reproduce, so the production
+budget and configured usage qualification stay unchanged. Restricted
+resume reported 10 cumulative output tokens after an earlier 5,
+leaving turn-local usage unavailable. Direct App Server resume replayed
+prior usage before the turn started and sent no post-completion usage
+update within two seconds.
+
 ### Configured Codex close diagnostic
 
 For the configured text and controlled tool cases, first measure close with
 the current production budget. If the close times out, repeat in a guarded
 scratch workspace with the debug core's `--observe-codex-close=native`
-argument and the same configured run request. The ordinary `scripts/live-run`
-launcher accepts `codex_close_diagnostic="native"` for this launch.
+argument and the same configured run request. The guarded macOS
+`scripts/live-run` launcher accepts `codex_close_diagnostic="native"` for
+this launch. On Linux, supply an equivalent guarded launcher. The Windows
+core refuses diagnostic arguments before starting any provider.
 Use the core's stdio protocol and keep stdin open for cancellation until the
-terminal result. Drain stderr
-and retain only `codex-close` timing records. Use the `=wrapped` variant if
-the configured executable is a wrapper. In a direct launch the wrapper
-stage is absent. In a wrapped launch the core measures the wrapper and
-leaves native exit unobserved unless the harness can witness it independently.
+terminal result. Drain stderr and retain only `codex-close` timing records.
+Use the `=wrapped` variant if the configured executable is a wrapper.
+In a direct launch the wrapper stage is absent. In a wrapped launch
+the core measures the wrapper and leaves native exit unobserved unless
+the harness can witness it independently.
 
 Retain timings and status for stdin EOF, validated stdout EOF, native exit,
 wrapper exit and tree settlement. The `close_verdict` status is zero for a
@@ -1098,7 +1114,7 @@ validated clean close. `tree_reaped` also records cleanup after failures.
 The diagnostic extends the observation window to at most 60 seconds after
 the close starts, within the caller's deadline. The core retains process
 containment and reaps on cancellation or expiry. The diagnostic returns
-no successful run result. Use it on macOS, Linux and Windows.
+no successful run result.
 Inconclusive timing leaves the usage row unavailable and the production
 budget unchanged. Raise only the measured slow stage's budget.
 
@@ -1145,9 +1161,12 @@ validation. Check that the exact unknown ID before init gives
 
 Codex exec's documented output may omit turn IDs. Capture `thread.started`,
 one `turn.started`, the current final assistant item's `item.completed`
-and `turn.completed` in order, followed by clean exit. Verify the resumed
-thread ID and record whether a prior-turn assistant item replayed. A visible
-replay needs an unambiguous distinction from current-turn completions.
+and `turn.completed` in order, followed by clean exit. Verify the ID in
+`thread.started` is a canonical lowercase UUID and matches the requested
+resume ID on resume. Any turn ID seen after the start must agree with the
+ID established by `turn.started`. Record whether a prior-turn assistant item
+replayed. A visible replay needs an unambiguous distinction from
+current-turn completions.
 Leave the route unqualified if its ordered records cannot account for
 which invocation produced the final item.
 [Codex exec event reference](https://learn.chatgpt.com/docs/non-interactive-mode#make-output-machine-readable)
@@ -1157,10 +1176,11 @@ which invocation produced the final item.
 Run the macOS Haiku R2c.2 fresh ephemeral, fresh persistent and resume
 sequence on an unpublished candidate. Use ordinary prompts that request
 the task without spelling out the marker line. With the causal observer,
-capture current primary session attribution, public marker delivery before
-native message completion, the valid declared payload and normal final
-prose. Check that the persistent ID is reused on resume. Enable all three
-routes together only after the full sequence passes.
+capture primary init and native result attribution, public marker delivery
+before the final message's `message_stop`, the valid declared payload and
+normal final prose. Check that the observer binds resume to the requested
+persistent ID and anchors final completion to that invocation's result.
+Enable all three routes together only after the full sequence passes.
 
 ## Claude app tools
 

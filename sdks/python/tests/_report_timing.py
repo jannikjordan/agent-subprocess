@@ -90,18 +90,22 @@ def record_delivery(log: Path, message: int | None = None) -> Observation:
 class Messages:
     """Number primary messages; Claude message_stop and Codex item.completed end them."""
 
-    def __init__(self) -> None:
+    def __init__(self, resume: str | None = None) -> None:
         self._ordinals: dict[str, int] = {}
         self._completed: set[int] = set()
         self._current: int | None = None
         self._open_items: set[tuple[str, str, str]] = set()
+        self._claude_resume = resume
         self._claude_session: str | None = None
+        self._claude_last_completed: int | None = None
+        self._claude_finished = False
 
     def _ordinal(self, key: str) -> int:
         return self._ordinals.setdefault(key, len(self._ordinals) + 1)
 
     def _claude_primary(self, record: dict) -> bool:
-        return (record.get("parent_tool_use_id") is None
+        return (not self._claude_finished
+                and record.get("parent_tool_use_id") is None
                 and record.get("agent_id") is None
                 and record.get("isReplay", False) is False
                 and (self._claude_session is None or record.get("session_id") == self._claude_session))
@@ -124,17 +128,22 @@ class Messages:
             ordinal = self._ordinal("codex:" + str(record["item"].get("id")))
         elif kind == "system" and record.get("subtype") == "init" and self._claude_primary(record):
             session = record.get("session_id")
-            if self._claude_session is None and isinstance(session, str) and session:
+            if (self._claude_session is None and isinstance(session, str) and session
+                    and self._claude_resume in (None, session)):
                 self._claude_session = session
                 self._current = None
-        elif kind == "stream_event" and self._claude_primary(record):
+                self._claude_last_completed = None
+        elif kind == "stream_event" and self._claude_stream(record):
             event = record.get("event") or {}
             if event.get("type") == "message_start":
                 identity = (event.get("message") or {}).get("id")
                 self._current = self._ordinal("claude:" + identity) if isinstance(identity, str) and identity else None
+                self._claude_last_completed = None
             elif event.get("type") == "message_stop":
                 ordinal = self._current
                 self._current = None
+                if ordinal is not None and ordinal not in self._completed:
+                    self._claude_last_completed = ordinal
         # Claude assistant snapshots complete individual blocks, even when they
         # share a message ID. Only message_stop proves that all blocks ended.
         if ordinal is None or ordinal in self._completed:
@@ -142,6 +151,18 @@ class Messages:
         self._completed.add(ordinal)
         return ordinal
 
+    def claude_result(self, record: dict) -> int | None:
+        """Bind the final message to the primary invocation's native result."""
+        if (record.get("type") != "result" or self._claude_session is None
+                or not self._claude_primary(record)):
+            return None
+        self._claude_finished = True
+        if record.get("subtype") == "success" and record.get("is_error") is False:
+            return self._claude_last_completed
+        return None
+
+    def _claude_stream(self, record: dict) -> bool:
+        return (self._claude_resume is None or self._claude_session is not None) and self._claude_primary(record)
 
     def delta(self, record: dict) -> int | None:
         """The primary message ordinal of a native text delta, when associated."""
@@ -152,7 +173,7 @@ class Messages:
                 return self._ordinal("app:" + str(key))
             return None
         event = record.get("event") or {}
-        if (record.get("type") == "stream_event" and self._claude_primary(record)
+        if (record.get("type") == "stream_event" and self._claude_stream(record)
                 and event.get("type") == "content_block_delta"
                 and (event.get("delta") or {}).get("type") == "text_delta"
                 and self._current not in self._completed):
@@ -164,7 +185,9 @@ def proxy(config_path: str, args: list[str]) -> int:
     """Forward native output only after its causal observation is committed."""
     config = json.loads(Path(config_path).read_text("utf-8"))
     log = Path(config["log"])
-    messages = Messages()
+    # The core passes a resume ID as a separate argument to the observed CLI.
+    resume = next((value for flag, value in zip(args, args[1:]) if flag == "--resume"), None)
+    messages = Messages(resume)
     child = subprocess.Popen([*config["argv"], *args], stdout=subprocess.PIPE)
     out = sys.stdout.buffer
     for line in child.stdout:
@@ -172,11 +195,12 @@ def proxy(config_path: str, args: list[str]) -> int:
             record = json.loads(line)
         except ValueError:
             record = None
-        completion = messages.completion(record) if isinstance(record, dict) else None
-        delta = messages.delta(record) if isinstance(record, dict) else None
-        for kind, message in (("completion", completion), ("delta", delta)):
-            if message is not None:
-                _record(log, kind, message)
+        if isinstance(record, dict):
+            for kind, observe in (("completion", messages.completion), ("delta", messages.delta),
+                                  ("result", messages.claude_result)):
+                message = observe(record)
+                if message is not None:
+                    _record(log, kind, message)
         out.write(line)
         out.flush()
     return child.wait()
@@ -216,7 +240,21 @@ def precedes(first: Observation, second: Observation) -> bool:
     return _same_run((first, second)) and first.order < second.order
 
 
-def verdict(provider: str, completions: list[tuple[int, Observation]], reports: list[Observation]) -> str:
+def verdict(provider: str, log: Path, reports: list[Observation]) -> str:
+    """Qualify public report delivery for a completed run."""
+    if provider == "claude":
+        results = _read_log(log, "result")
+        if len(results) != 1:
+            return FAIL
+        final, result = results[0]
+        completions = [(message, stamp) for message, stamp in read_completions(log)
+                       if message == final and precedes(stamp, result)]
+    else:
+        completions = read_completions(log)
+    return _verdict(provider, completions, reports)
+
+
+def _verdict(provider: str, completions: list[tuple[int, Observation]], reports: list[Observation]) -> str:
     """Qualify causal report delivery before final completion, never from time alone."""
     if not completions or not reports:
         return FAIL

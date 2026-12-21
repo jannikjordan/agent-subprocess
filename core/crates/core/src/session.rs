@@ -446,6 +446,12 @@ impl ProviderEvents {
             .await
     }
 
+    pub(crate) async fn confirm_run_close(&self) -> Result<()> {
+        let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
+        permit.send(ProviderEvent::RunCloseConfirmed(Instant::now()));
+        Ok(())
+    }
+
     pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
         if matches!(event, ProviderEvent::Failed(_)) {
             // Stop provider writes even when the event queue delays delivery.
@@ -1144,7 +1150,6 @@ async fn run_open(
                     drain_deadline,
                 )
                 .await;
-            one_turn::record_close_verdict(None);
             for task in transport.tasks.into_iter().chain([timer]) {
                 task.abort();
                 let _ = task.await;
@@ -1868,7 +1873,10 @@ impl<'a> Session<'a> {
         stop: &Stop,
         until: Instant,
     ) -> Result<()> {
-        let diagnostic = one_turn::close_diagnostic().is_some();
+        // A stop that ended an active turn still needs the regular interrupt
+        // exchange. A stop during close can go straight to containment cleanup.
+        let interrupt_close_on_stop = one_turn::configured_codex()
+            && (self.closing || !stop.is_set());
         let close_input_by = (until - CLOSE_GRACE / 2).min(Instant::now() + CLOSE_GRACE / 2);
         if stop.reason() == Some(StopReason::Cancel)
             && outcome
@@ -1893,8 +1901,7 @@ impl<'a> Session<'a> {
         self.deny("draining", |_| true);
         let control = self.control.clone();
         loop {
-            let observing_close = diagnostic && self.gate.lock().unwrap().input_closed;
-            if observing_close && stop.is_set() {
+            if interrupt_close_on_stop && stop.is_set() {
                 return outcome.and(Err(cancelled()));
             }
             let eof = self.turn.is_none() || self.interrupt_ack || Instant::now() >= close_input_by;
@@ -1924,7 +1931,7 @@ impl<'a> Session<'a> {
                 biased;
                 () = sleep_until(until) => break,
                 () = sleep_until(close_input_by), if !eof => {},
-                () = stop.wait(), if accept_commands || observing_close => accept_commands = false,
+                () = stop.wait(), if accept_commands || interrupt_close_on_stop => accept_commands = false,
                 event = events.recv() => self.staged_provider_event = event,
                 _ = control.reserve(), if !control.is_closed()
                     && (self.control_pending() || eof && !self.input_closing) => {},
@@ -2262,7 +2269,7 @@ impl<'a> Session<'a> {
                 self.turn.as_mut().unwrap().end.get_or_insert(end);
             }
             ProviderEvent::InputClosed => self.input_closed = true,
-            ProviderEvent::RunCloseConfirmed(at) => one_turn::record_close_verdict(Some(at)),
+            ProviderEvent::RunCloseConfirmed(at) => one_turn::record_close_verdict(at),
             ProviderEvent::Failed(error) => {
                 one_turn::complete(Some(&error));
                 // A native result may still arrive while the failed connection drains.
@@ -3794,6 +3801,80 @@ mod tests {
                 assert_eq!(resolution["data"]["decision"], "deny");
             });
         });
+    }
+
+    #[test]
+    fn drain_cutoff_preserves_only_a_timely_close_confirmation() {
+        for offset in [0, 1] {
+            with_turn(|mut session, _controls, provider, mut events, _| {
+                runtime().block_on(one_turn::selection_scope(Provider::Codex, async {
+                    let (_frames, mut frames) = mpsc::channel(1);
+                    let (_close, close) = watch::channel(None);
+                    let until = Instant::now() - Duration::from_secs(1);
+                    one_turn::set_close_verdict_deadline(until);
+                    let send = provider.events.clone();
+                    session.before_drain_wait = Some(Box::new(move || {
+                        send.try_send(ProviderEvent::RunCloseConfirmed(until + Duration::from_millis(offset)))
+                            .unwrap();
+                    }));
+                    session
+                        .drain(Ok(()), &mut frames, &close, &mut events, session.stop, until)
+                        .await
+                        .unwrap();
+                    assert_eq!(events.len(), 1, "the timer should win the select");
+                    assert!(!one_turn::close_confirmed());
+                    session.finish_provider(&mut events).unwrap();
+                    assert_eq!(one_turn::close_confirmed(), offset == 0);
+                }));
+            });
+        }
+    }
+
+    #[test]
+    fn cancel_interrupts_every_close_mode_before_and_after_stdin_cutoff() {
+        for mode in [None, Some(false), Some(true)] {
+            for (input_closed, already_cancelled) in [(false, false), (true, false), (false, true)] {
+                with_turn(|mut session, _controls, provider, mut events, stop| {
+                    runtime().block_on(one_turn::selection_scope(Provider::Codex, async {
+                        tokio::time::pause();
+                        let (_frames, mut frames) = mpsc::channel(1);
+                        let (_close, close) = watch::channel(None);
+                        if !input_closed {
+                            provider
+                                .send(ProviderEvent::Approval(request("refusal")))
+                                .await
+                                .unwrap();
+                            session.pump(&mut events, &close, false).unwrap();
+                        }
+                        session.gate.lock().unwrap().input_closed = input_closed;
+                        session.closing = true;
+                        if already_cancelled {
+                            stop.request(StopReason::Cancel);
+                        } else {
+                            session.before_drain_wait = Some(Box::new(move || stop.request(StopReason::Cancel)));
+                        }
+                        let drain = async {
+                            tokio::time::timeout(
+                                Duration::from_millis(100),
+                                session.drain(
+                                    Ok(()), &mut frames, &close, &mut events, session.stop,
+                                    Instant::now() + CLOSE_GRACE,
+                                ),
+                            )
+                            .await
+                            .expect("cancel must wake close")
+                            .unwrap_err()
+                        };
+                        let error = if let Some(wrapped) = mode {
+                            one_turn::TEST_CLOSE_DIAGNOSTIC.scope(wrapped, drain).await
+                        } else {
+                            drain.await
+                        };
+                        assert_eq!(error.code, "cancelled");
+                    }));
+                });
+            }
+        }
     }
 
     #[test]

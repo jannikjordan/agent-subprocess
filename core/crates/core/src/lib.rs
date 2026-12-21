@@ -70,7 +70,7 @@ const INVALID_FRAME_EXIT: i32 = 2;
 const STARTUP_EXIT: i32 = 70;
 
 /// Run a harness-only Codex close diagnostic on stdio.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, unix))]
 pub fn observe_codex_close(wrapped: bool) -> ! {
     session::one_turn::enable_close_diagnostic(wrapped);
     main_entry()

@@ -1604,7 +1604,7 @@ async fn configured_codex_requires_confirmation_before_outer_drain_expires() {
 #[tokio::test]
 async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
     for (case, expected) in [
-        ("clean", "protocol_error"), ("cancel", "cancelled"),
+        ("clean", "protocol_error"), ("cancel", "cancelled"), ("production cancel", "cancelled"),
         ("drop", "cancelled"), ("deadline", "timeout"), ("expired", "protocol_error"),
     ] {
         let codex = Codex::new();
@@ -1620,11 +1620,11 @@ async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
             request.deadline_seconds = 8.0;
         }
         let base = codex.base.clone();
-        let (result, _) = TEST_CLOSE_DIAGNOSTIC.scope(false, codex.case.run_controlled(
+        let run = codex.case.run_controlled(
             request, codex.case.fixture(), vec![],
             |writer, stop, _| async move {
                 wait_file(&base.join("stdin-was-closed")).await.unwrap();
-                if case == "cancel" {
+                if matches!(case, "cancel" | "production cancel") {
                     stop.request(StopReason::Cancel);
                     return;
                 }
@@ -1644,7 +1644,12 @@ async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
                     fs::write(base.join("finish-close"), []).unwrap();
                 }
             },
-        )).await;
+        );
+        let (result, _) = if case == "production cancel" {
+            run.await
+        } else {
+            TEST_CLOSE_DIAGNOSTIC.scope(false, run).await
+        };
         assert_eq!(result["result"]["error"]["code"], expected, "{case}: {result}");
         if case == "clean" {
             assert!(result["result"]["error"]["message"].as_str().unwrap().contains("diagnostic finished"));

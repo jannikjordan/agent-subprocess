@@ -89,7 +89,7 @@ fn probe_keeps_the_candidate_inside_the_confinement_and_drops_the_other() {
 const REFUSAL: &str = "agent-subprocess-core takes no arguments; the SDK starts it.\n";
 
 #[test]
-fn codex_close_diagnostic_uses_debug_stdio_only() {
+fn codex_close_diagnostic_uses_unix_debug_stdio_only() {
     let root = TempDir::new("probe-close-diagnostic");
     for mode in ["--observe-codex-close=native", "--observe-codex-close=wrapped"] {
         let output = confined(&root.path, &[&root.path])
@@ -97,7 +97,7 @@ fn codex_close_diagnostic_uses_debug_stdio_only() {
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        if cfg!(debug_assertions) {
+        if cfg!(all(debug_assertions, unix)) {
             let first = output.stdout.split(|&byte| byte == b'\n').next().unwrap();
             let hello: serde_json::Value = serde_json::from_slice(first).unwrap();
             assert_eq!(hello["type"], "hello");

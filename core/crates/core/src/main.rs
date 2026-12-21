@@ -19,7 +19,7 @@ fn main() {
 /// provider. Discovery and close diagnostics are debug harness modes.
 #[cfg_attr(not(debug_assertions), allow(unused_variables))]
 fn command_line(arguments: &[OsString]) -> i32 {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, unix))]
     if let [flag] = arguments {
         match flag.to_str() {
             Some("--observe-codex-close=native") => agent_subprocess_core::observe_codex_close(false),

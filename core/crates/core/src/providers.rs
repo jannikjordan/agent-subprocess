@@ -1526,6 +1526,7 @@ fn observe_codex_exec(
     kind: &str,
     event: &Map<String, Value>,
     terminal: bool,
+    turn_scope_from_start: bool,
 ) -> Result<bool, Failure> {
     let mut scope = CodexScope::read(event)?;
     let observation = match kind {
@@ -1563,6 +1564,13 @@ fn observe_codex_exec(
         }
         _ => CodexObservation::Other,
     };
+    if turn_scope_from_start && kind != "turn.started"
+        && scope.turn.is_some() && authority.turn.is_none()
+    {
+        return Err(Failure::protocol(
+            "Codex supplied a turn ID that was absent from turn.started.",
+        ));
+    }
     authority.observe(scope, observation, terminal)
 }
 
@@ -2021,26 +2029,37 @@ impl ClaudeReports {
             self.publish(edit, record);
             return Ok(());
         }
-        let mut native_index = self
+        let native_index = self
             .open
             .as_ref()
             .filter(|open| open.slot.is_some())
             .and_then(|open| open.index);
         let singleton = blocks.len() == 1;
-        if close_unmatched && singleton && complete_text && uuid.is_some() && self.message.is_none()
-            && let Some(group) = id.and_then(|id| self.messages.get(id).copied())
+        if close_unmatched && singleton && uuid.is_some() && id != self.message.as_deref()
+            && let Some((group, (_, text))) = id.and_then(|id| self.messages.get(id).copied())
+                .zip(text_blocks().next())
         {
             let mut candidates = self.blocks.range((group, 0)..=(group, usize::MAX))
                 .filter(|(_, block)| block.streamed && !block.completed);
-            native_index = candidates.next().map(|((_, index), _)| *index);
+            let candidate = candidates.next().map(|(&slot, block)| (slot, block.source.len()));
             if candidates.next().is_some() {
                 // There is no native block index on this singleton.
                 return Ok(());
             }
+            if let Some((slot, previous_bytes)) = candidate {
+                // This snapshot completes a closed message. Keep the active
+                // message's parser and draft open for its next stream record.
+                self.charge_source(text.len(), previous_bytes)?;
+                let block = self.blocks.get_mut(&slot).expect("known block");
+                block.source = text.to_owned();
+                block.completed = true;
+                self.apply(slot, vec![ReportOutput::Snapshot(text.to_owned())], &mut edit);
+                self.publish(edit, record);
+                return Ok(());
+            }
         }
         let singleton_index_known = native_index.is_some()
-            && (self.message.as_deref() == id || close_unmatched && self.message.is_none()
-                && id.is_some_and(|id| self.messages.contains_key(id)));
+            && self.message.as_deref() == id;
         let associated = complete_text
             && id.is_some()
             && self
@@ -2590,14 +2609,15 @@ impl Decoder {
             None
         };
         // A scope or replay defect must not defer an enforceable tool refusal.
-        if self.output_schema && (self.persistent || self.resume.is_some())
+        let persistent_schema = self.output_schema && (self.persistent || self.resume.is_some());
+        if persistent_schema
             && let Some(authority) = &self.codex_authority
         {
             let ordered = match kind {
                 "thread.started" => self.native_session_id.is_none()
                     && !authority.turn_started && !self.terminal
                     && token(event.get("thread_id")).is_some_and(|id| {
-                        self.resume.as_ref().is_none_or(|resume| id == *resume)
+                        is_session_id(&id) && self.resume.as_ref().is_none_or(|resume| id == *resume)
                     }),
                 "turn.started" | "turn.completed" => self.native_session_id.is_some()
                     && (kind == "turn.started" || authority.turn_started),
@@ -2613,7 +2633,7 @@ impl Decoder {
             }
         }
         if let Some(authority) = &mut self.codex_authority
-            && observe_codex_exec(authority, kind, event, self.terminal)?
+            && observe_codex_exec(authority, kind, event, self.terminal, persistent_schema)?
         {
             return Ok(None);
         }
@@ -2880,14 +2900,16 @@ impl Decoder {
 
     fn claude_init(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         let attributed_run = self.output_schema || self.reports.is_some();
+        let persistent_schema = self.output_schema && (self.persistent || self.resume.is_some());
         let id = token(event.get("session_id"));
+        let valid_id = id.as_deref().is_some_and(|id| !persistent_schema || is_session_id(id));
         let primary = !attributed_run || run_usage::claude_invocation(event)
             && self.resume.as_ref().is_none_or(|resume| id.as_ref() == Some(resume))
             && self.native_session_id.as_ref().is_none_or(|current| id.as_ref() == Some(current));
         if primary && !attributed_run {
             self.start();
         }
-        if primary && self.persistent && !self.claude_initialized {
+        if primary && self.persistent && !self.claude_initialized && (!persistent_schema || valid_id) {
             // A persistent session exists even when this launch is refused,
             // so the caller gets its ID with the refusal.
             self.native_session_id = id.clone();
@@ -2942,7 +2964,7 @@ impl Decoder {
         if !primary {
             return Ok(None);
         }
-        if self.claude_initialized || attributed_run && id.is_none() {
+        if self.claude_initialized || attributed_run && !valid_id {
             return Err(invalid_capabilities());
         }
         self.start();

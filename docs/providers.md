@@ -555,7 +555,8 @@ OS before enabling any of the three routes. The debug fixture bypass
 The observer and public iterator share one run's sequence journal, protected
 by a cross-process lock. The proxy records completion before forwarding its
 native line. At public delivery call `_report_timing.record_delivery(log)`.
-Pass those observations and `read_completions(log)` to `verdict`. For deltas,
+After the run finishes, pass the journal and delivery observations to
+`verdict(provider, log, reports)`. For deltas,
 retain the associated native message ordinal and call `delta_verdict`. Use `precedes` for order
 checks. Diagnostic clock samples can tie, including across processes.
 Deadlines still bound timeliness. Raw timestamp-only evidence or observations
@@ -567,7 +568,9 @@ ID and records completion only at `stream_event.event.type=message_stop`.
 An `assistant` record completes one content block. Thinking, text and tool
 blocks can share a message ID, so none of those snapshots ends the message.
 Missing start/stop events cannot qualify that message. Codex still completes
-at `item.completed`. This follows the official
+at `item.completed`. On resume, the observer binds Claude init to the requested
+session ID. For every Claude report row, the same primary invocation's
+successful result must follow the final message stop. This follows the official
 [streaming message flow](https://code.claude.com/docs/en/agent-sdk/streaming-output#message-flow).
 Checked December 16, 2026 with Claude Code 2.1.347, `claude --version` and
 `claude --help` (`--output-format stream-json`, `--include-partial-messages`).
