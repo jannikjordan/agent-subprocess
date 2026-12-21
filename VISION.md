@@ -149,8 +149,9 @@ belong to the consuming orchestrator.
    Version 0.11.0 adds Claude GUI sign-in in macOS Aqua sessions.
    [Claude Code sign-in](docs/integration.md#claude-code-sign-in)
    macOS now supports Claude reports on fresh ephemeral, fresh persistent
-   and resumed `prompt_only` runs. Both providers support schemas on those
-   routes on macOS and Linux x64. [Provider guide](docs/providers.md#structured-output)
+   and resumed `prompt_only` runs. Schemas are supported on those routes
+   with either provider on macOS and with Claude on Linux x64.
+   [Provider guide](docs/providers.md#structured-output)
    Prove the same package can drive an app's streamed assistant and a
    background worker. Keep the web transport and rendering in the app.
 4. **More languages.** Add the C# SDK, then the Node.js SDK. The first

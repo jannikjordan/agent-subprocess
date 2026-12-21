@@ -252,10 +252,10 @@ validation and authorization before acting on that object. Use
 `RunRequest.reports` for model-reported milestones, which remain unverified
 claims. Codex reports are verified on fresh ephemeral `prompt_only`.
 Both providers support schemas for fresh ephemeral `prompt_only` runs on
-macOS, Linux and Windows. On macOS and Linux x64, they also support schemas
-for fresh persistent and resumed `prompt_only` runs. Claude reports are supported on
-all three `prompt_only` routes on macOS and await live qualification on
-Linux and Windows.
+macOS, Linux and Windows. Fresh persistent and resumed `prompt_only` runs
+support schemas with either provider on macOS and with Claude on Linux x64.
+Claude reports are supported on all three `prompt_only` routes on macOS and
+await live qualification on Linux and Windows.
 On a supported route, supply the schema on each invocation that needs validation.
 
 Catch `RunSettingError` around operation entry for schema, report and
