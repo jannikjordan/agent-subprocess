@@ -134,7 +134,7 @@ class ApprovalTest(unittest.TestCase):
         approval = {"id": 8, "state": "APPROVED", "author_association": "OWNER",
                     "commit_id": MAIN, "user": {"login": ci.OWNER}}
         pr = {**release_pr(), "user": {"login": ci.BOT}}
-        dispatch = suite(1, 1, event="workflow_dispatch", pull_requests=[])
+        dispatch = dispatched_suite(1, 1)
         for title in ("Release checks / PR 17 / main", "Release checks / PR 17 / main / dispatched separately"):
             for status, conclusion in (("completed", "action_required"), ("in_progress", None),
                                        ("completed", "success"), ("completed", "cancelled")):
@@ -144,7 +144,9 @@ class ApprovalTest(unittest.TestCase):
                                      triggering_actor={"login": ci.OWNER})
                     with (
                         patch.object(ci, "release_pr", return_value=pr),
-                        patch.object(ci, "paged", side_effect=[[approval], [dispatch, pr_event], [dispatch, pr_event]]),
+                        patch.object(ci, "paged", side_effect=[
+                            [approval], [dispatch, pr_event], [commit_status()], [dispatch, pr_event],
+                        ]),
                         patch.object(ci, "attempt_verdict", return_value="success") as verdict,
                     ):
                         self.assertEqual(ci.approval_state(REPO, 17, MAIN, 8), "success")
@@ -178,7 +180,7 @@ class ApprovalTest(unittest.TestCase):
         for status in ("queued", "pending", "waiting", "in_progress", "requested"):
             with self.subTest(status=status), patch.object(ci, "attempt_verdict") as verdict:
                 runs = [suite(1, 1), suite(2, 2, status=status)]
-                self.assertEqual(ci.verdict_state(REPO, runs, MAIN), "pending")
+                self.assertEqual(ci.verdict_state(REPO, runs, MAIN)[0], "pending")
                 verdict.assert_not_called()
 
     def test_latest_start_uses_its_own_verdict_even_with_an_earlier_green(self):
@@ -192,20 +194,20 @@ class ApprovalTest(unittest.TestCase):
                 "check_suite": {"id": 101}, "conclusion": "failure",
             }) as api,
         ):
-            self.assertEqual(ci.verdict_state(REPO, [earlier_green, latest_red], MAIN), "failure")
+            self.assertEqual(ci.verdict_state(REPO, [earlier_green, latest_red], MAIN)[0], "failure")
         paged.assert_called_once_with(REPO, "actions/runs/1/attempts/1/jobs", "jobs")
         api.assert_called_once_with(REPO, "check-runs/57")
 
     def test_missing_completed_verdict_never_uses_an_earlier_green(self):
         with patch.object(ci, "attempt_verdict", side_effect=[None, "success"]) as verdict:
-            self.assertEqual(ci.verdict_state(REPO, [suite(1, 1), suite(2, 2)], MAIN), "missing")
+            self.assertEqual(ci.verdict_state(REPO, [suite(1, 1), suite(2, 2)], MAIN)[0], "missing")
             self.assertEqual(verdict.call_count, 1)
 
     def test_cancelled_first_attempt_blocks_an_earlier_green_suite(self):
         cancelled = suite(2, 2, conclusion="cancelled")
         earlier = suite(1, 1)
         with patch.object(ci, "attempt_verdict", side_effect=[None, "success"]) as verdict:
-            self.assertEqual(ci.verdict_state(REPO, [earlier, cancelled], MAIN), "cancelled")
+            self.assertEqual(ci.verdict_state(REPO, [earlier, cancelled], MAIN)[0], "cancelled")
         verdict.assert_called_once_with(REPO, cancelled, MAIN)
 
     def test_cancelled_rerun_without_any_prior_verdict_blocks(self):
@@ -215,7 +217,7 @@ class ApprovalTest(unittest.TestCase):
             patch.object(ci, "attempt_verdict", side_effect=[None, None, "success"]) as verdict,
             patch.object(ci, "api", return_value=first),
         ):
-            self.assertEqual(ci.verdict_state(REPO, [suite(2, 2), rerun], MAIN), "cancelled")
+            self.assertEqual(ci.verdict_state(REPO, [suite(2, 2), rerun], MAIN)[0], "cancelled")
         self.assertEqual(verdict.call_count, 2)
 
     def test_cancelled_rerun_without_a_verdict_can_use_the_previous_green(self):
@@ -225,7 +227,7 @@ class ApprovalTest(unittest.TestCase):
             patch.object(ci, "attempt_verdict", side_effect=[None, "success"]) as verdict,
             patch.object(ci, "api", return_value=previous) as api,
         ):
-            self.assertEqual(ci.verdict_state(REPO, [cancelled], MAIN), "success")
+            self.assertEqual(ci.verdict_state(REPO, [cancelled], MAIN)[0], "success")
         api.assert_called_once_with(REPO, "actions/runs/1/attempts/1")
         self.assertEqual([call.args[1] for call in verdict.call_args_list], [cancelled, previous])
 
@@ -235,7 +237,7 @@ class ApprovalTest(unittest.TestCase):
             patch.object(ci, "attempt_verdict", side_effect=[None, "success", "failure"]) as verdict,
             patch.object(ci, "api", return_value=suite(1, 1)),
         ):
-            self.assertEqual(ci.verdict_state(REPO, [cancelled, suite(2, 2)], MAIN), "failure")
+            self.assertEqual(ci.verdict_state(REPO, [cancelled, suite(2, 2)], MAIN)[0], "failure")
         self.assertEqual(verdict.call_args.args[1]["id"], 2)
 
     def test_approval_rechecks_the_suite_after_reading_green_verdict(self):
@@ -432,49 +434,174 @@ class OpenReleaseTest(unittest.TestCase):
                     self.assertIn(f"Could not verify the required staging branch {ci.STAGING_BASE}.", result.stderr)
 
 
-@unittest.skipIf(os.name != "posix", "The publisher shell test requires POSIX Bash")
-@unittest.skipUnless(all(shutil.which(tool) for tool in ("bash", "jq", "ruby")), "publisher test uses Bash, jq, and Ruby")
-class SyncPublisherTest(unittest.TestCase):
-    def test_publisher_posts_only_for_the_open_bot_pr_at_the_tested_head(self):
-        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/release-checks.yml"
-        publisher = json.loads(subprocess.check_output([
-            "ruby", "-rpsych", "-rjson", "-e",
-            'puts JSON.generate(Psych.safe_load(File.read(ARGV[0]), aliases: true)["jobs"]["publish-sync-status"])',
-            str(workflow),
-        ], text=True))
-        self.assertEqual(publisher["permissions"], {"pull-requests": "read", "statuses": "write"})
-        self.assertEqual(len(publisher["steps"]), 1)
-        self.assertIn("needs.verdict.result == 'success'", publisher["if"])
-        shell = '''
-          gh() {
-            case "$*" in
-              "api repos/$GITHUB_REPOSITORY/pulls/$PR") printf '%s\\n' "$LIVE" ;;
-              "api --method POST repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA "*) printf '%s\\n' "$*" ;;
-              *) return 1 ;;
-            esac
-          }
-        ''' + publisher["steps"][0]["run"]
-        live = sync_pr(CHILD)
-        env = {**os.environ, "PR": "7", "GITHUB_REPOSITORY": REPO, "HEAD_SHA": CHILD,
-               "GITHUB_SHA": CHILD, "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "50",
-               "GITHUB_RUN_ATTEMPT": "2"}
-        for pr, success in (
-            (live, True), (sync_pr(OLDER), False), (sync_pr(CHILD, merged=True), False),
-            (sync_pr(CHILD, draft=True), False),
-            ({**live, "base": {"ref": "main"}}, False),
-            ({**live, "user": {"login": "human"}}, False),
-            ({**live, "head": {**live["head"], "repo": {"full_name": "other/repo"}}}, False),
+def commit_status(state="success", *, run_id=1, context="ci-ok (main)", creator=ci.BOT):
+    return {"context": context, "state": state, "creator": {"login": creator},
+            "target_url": f"https://github.com/{REPO}/actions/runs/{run_id}/attempts/1"}
+
+
+def dispatched_suite(run_id, start):
+    return suite(run_id, start, event="workflow_dispatch", pull_requests=[],
+                 html_url=f"https://github.com/{REPO}/actions/runs/{run_id}")
+
+
+class RequiredStatusTest(unittest.TestCase):
+    def state(self, run, statuses):
+        with patch.object(ci, "paged", return_value=statuses):
+            return ci.required_status_state(REPO, MAIN, run)
+
+    def test_dispatched_verdict_needs_the_newest_status_of_its_run(self):
+        run = dispatched_suite(1, 1)
+        self.assertEqual(self.state(run, [commit_status(), commit_status("pending")]), "success")
+        for statuses in (
+            [], [commit_status(context="ci-ok (dev)")], [commit_status(run_id=2)], [commit_status(creator="human")],
+            [commit_status("pending"), commit_status()], [commit_status("failure"), commit_status()],
         ):
-            with self.subTest(pr=pr):
-                result = subprocess.run(["bash", "-c", shell], env={**env, "LIVE": json.dumps(pr)},
-                                        text=True, capture_output=True)
-                if success:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn(f"statuses/{CHILD} -f context=ci-ok (dev) -f state=success", result.stdout)
-                    self.assertIn(f"https://github.com/{REPO}/actions/runs/50/attempts/2", result.stdout)
-                else:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual(result.stdout, "")
+            with self.subTest(statuses=statuses):
+                self.assertEqual(self.state(run, statuses), ci.MISSING_STATUS)
+
+    def test_pr_event_verdict_only_refuses_a_leftover_that_is_not_success(self):
+        for statuses in ([], [commit_status(run_id=9)], [commit_status("failure", context="ci-ok (dev)")]):
+            with self.subTest(statuses=statuses):
+                self.assertEqual(self.state(suite(2, 2), statuses), "success")
+        for leftover in ("pending", "failure", "error"):
+            with self.subTest(leftover=leftover):
+                self.assertIn(f"blocked by a {leftover} commit status", self.state(suite(2, 2), [commit_status(leftover)]))
+
+    def approval(self, runs, statuses, rechecked=None):
+        with (
+            patch.object(ci, "release_pr", return_value={**release_pr(), "user": {"login": ci.BOT}}),
+            patch.object(ci, "paged", side_effect=[[{
+                "id": 8, "state": "APPROVED", "author_association": "OWNER",
+                "commit_id": MAIN, "user": {"login": ci.OWNER},
+            }], statuses]),
+            patch.object(ci, "relevant_runs", side_effect=[runs, rechecked or runs]),
+            patch.object(ci, "attempt_verdict", return_value="success"),
+        ):
+            return ci.approval_state(REPO, 17, MAIN, 8)
+
+    def test_bot_release_approval_applies_the_status_to_the_newest_verdict(self):
+        dispatch = dispatched_suite(1, 1)
+        self.assertEqual(self.approval([dispatch], []), ci.MISSING_STATUS)
+        self.assertEqual(self.approval([dispatch], [commit_status()]), "success")
+        # A maintainer's reopen is newer than the dispatch and needs no status.
+        self.assertEqual(self.approval([dispatch, suite(2, 2)], []), "success")
+        self.assertEqual(self.approval([dispatch], [], [dispatch, suite(2, 2)]), "pending")
+
+    def test_missing_status_waits_until_the_timeout_names_it(self):
+        with (
+            patch.object(ci, "approval_state", return_value=ci.MISSING_STATUS),
+            patch.object(ci.time, "monotonic", side_effect=[0, 0, 3600]),
+            patch.object(ci.time, "sleep"),
+            self.assertRaisesRegex(ValueError, f"Timed out.*{ci.MISSING_STATUS}"),
+        ):
+            ci.wait_for_approval(REPO, 17, MAIN, 8)
+
+
+class PublishStatusTest(unittest.TestCase):
+    ENV = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_SHA": CHILD,
+           "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "50", "GITHUB_RUN_ATTEMPT": "2"}
+
+    def publish(self, live, base, state="success", post_failures=0, **env):
+        """Return the posted fields, one list per attempt."""
+        posts = []
+
+        def api(repo, path, *args):
+            if path == "pulls/7":
+                return live
+            self.assertEqual((path, args[:2]), (f"statuses/{CHILD}", ("--method", "POST")))
+            posts.append(list(args[3::2]))
+            if len(posts) <= post_failures:
+                raise subprocess.CalledProcessError(1, "gh")
+            return {}
+
+        ref = "refs/heads/release/1.2.3" if base == "main" else ci.SYNC_REF
+        environ = {**self.ENV, "GITHUB_REF": ref, "SYNC_HEAD": "" if base == "main" else CHILD, **env}
+        with patch.dict(os.environ, environ), patch.object(ci, "api", side_effect=api), patch.object(ci.time, "sleep"):
+            ci.publish_status(REPO, 7, base, CHILD, state)
+        return posts
+
+    def live(self, base):
+        pr = sync_pr(CHILD, base=base)
+        if base == "main":
+            pr["head"]["ref"] = "release/1.2.3"
+        return pr
+
+    def test_posts_the_context_of_the_verified_ref_and_base(self):
+        target = f"target_url=https://github.com/{REPO}/actions/runs/50/attempts/2"
+        for base, state, kind in (
+            ("dev", "success", "Sync"), ("main", "pending", "Release"),
+            ("main", "success", "Release"), ("main", "failure", "Release"),
+        ):
+            with self.subTest(base=base, state=state):
+                self.assertEqual(self.publish(self.live(base), base, state), [[
+                    f"context=ci-ok ({base})", f"state={state}", f"description={kind} PR #7", target,
+                ]])
+
+    def test_refuses_stale_or_foreign_prs(self):
+        for base in ("dev", "main"):
+            live = self.live(base)
+            changes = [
+                {"head": {**live["head"], "sha": OLDER}}, {"state": "closed"}, {"draft": True},
+                {"base": {"ref": "other"}}, {"head": {**live["head"], "repo": {"full_name": "other/repo"}}},
+                {"head": {**live["head"], "ref": "other"}},
+            ]
+            if base == "dev":
+                changes.append({"user": {"login": "human"}})
+            for change in changes:
+                with self.subTest(base=base, change=change), self.assertRaisesRegex(ValueError, "not the open bot PR"):
+                    self.publish({**live, **change}, base)
+
+    def test_a_maintainers_release_pr_gets_no_status(self):
+        self.assertEqual(self.publish({**self.live("main"), "user": {"login": "human"}}, "main"), [])
+
+    def test_a_run_cannot_post_the_other_branchs_status(self):
+        for base, state, env in (
+            ("main", "success", {"GITHUB_REF": ci.SYNC_REF, "SYNC_HEAD": CHILD}),
+            ("dev", "success", {"GITHUB_REF": "refs/heads/release/1.2.3"}),
+            ("dev", "success", {"SYNC_HEAD": OLDER}),
+            ("dev", "failure", {}),
+            ("main", "success", {"GITHUB_EVENT_NAME": "pull_request"}),
+        ):
+            with self.subTest(base=base, state=state, env=env), self.assertRaisesRegex(ValueError, "cannot post"):
+                self.publish(self.live(base), base, state, **env)
+        with self.assertRaisesRegex(ValueError, "Dispatch tested"):
+            self.publish(self.live("main"), "main", GITHUB_SHA=OLDER)
+
+    def test_retries_the_post_a_bounded_number_of_times(self):
+        self.assertEqual(len(self.publish(self.live("main"), "main", post_failures=2)), ci.STATUS_ATTEMPTS)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish(self.live("main"), "main", post_failures=ci.STATUS_ATTEMPTS)
+
+
+@unittest.skipUnless(shutil.which("ruby"), "workflow YAML inspection uses Ruby")
+class StatusWorkflowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        cls.checks, cls.release = (json.loads(subprocess.check_output([
+            "ruby", "-rpsych", "-rjson", "-e", "puts JSON.generate(Psych.safe_load(File.read(ARGV[0])))",
+            str(workflows / name),
+        ], text=True))["jobs"] for name in ("release-checks.yml", "release.yml"))
+
+    def test_both_status_jobs_share_one_step_and_minimal_permissions(self):
+        pending, publish = self.checks["mark-status-pending"], self.checks["publish-status"]
+        for job in (pending, publish):
+            self.assertEqual(job["permissions"],
+                             {"contents": "read", "pull-requests": "read", "statuses": "write"})
+            self.assertIn("github.event_name == 'workflow_dispatch'", job["if"])
+        self.assertEqual(
+            [{**step, "env": {**step.get("env", {}), "STATE": None}} for step in pending["steps"]],
+            [{**step, "env": {**step.get("env", {}), "STATE": None}} for step in publish["steps"]],
+        )
+        self.assertIn("!cancelled()", publish["if"])
+        self.assertIn("needs.verdict.result == 'success'", publish["if"])
+        self.assertIn("mark-status-pending", publish["needs"])
+        writers = {name for name, job in self.checks.items() if "write" in job.get("permissions", {}).values()}
+        self.assertEqual(writers, {"mark-status-pending", "publish-status"})
+
+    def test_approval_jobs_can_read_statuses(self):
+        for name in ("approval", "merge"):
+            self.assertEqual(self.release[name]["permissions"]["statuses"], "read")
 
 
 @unittest.skipUnless(shutil.which("ruby"), "workflow YAML inspection uses Ruby")
