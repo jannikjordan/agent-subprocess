@@ -30,8 +30,11 @@ jobs:
       pr: ${{ steps.prepare.outputs.pr }}
       head_sha: ${{ steps.prepare.outputs.head_sha }}
     permissions:
+      actions: read
+      checks: read
       contents: write
       pull-requests: write
+      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
