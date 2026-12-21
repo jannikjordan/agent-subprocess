@@ -106,8 +106,8 @@ before adding them.
 - Use the identity of the agent that did the work, set per commit. Claude
   uses `Claude <noreply@anthropic.com>` and Codex uses
   `Codex <codex@openai.com>`.
-- Open a draft PR into `dev` when a remote exists. Include the scope, checks,
-  remaining gaps and issue link where applicable. The Orchestrator can mark
+- Open a draft PR into `dev` when a remote exists. Use the
+  [PR template](.github/pull_request_template.md). The Orchestrator can mark
   it ready and integrate it after independent review and green required
   checks. The owner's approval on the final release head starts **Release**.
   GitHub enforces main's approval and check requirements at merge. **Release**

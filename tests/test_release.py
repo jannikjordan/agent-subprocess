@@ -22,8 +22,82 @@ NEW_METADATA = "sdks/python/pyproject.toml"
 OLD_METADATA = "pyproject.toml"
 TAG = "v0.2.1"
 REPO = "example/agent-subprocess"
-NOTES = "### Added\n\n- Café release notes.\n"
-CHANGELOG = f"# Changelog\n\n## 0.2.10\n\nOther notes\n\n## 0.2.1\n\n{NOTES}\n## 0.2.0\n\nOlder notes"
+TREE = f"https://github.com/{REPO}/blob"
+SHORT_NOTES = "### Added\n\n- Café release notes.\n"
+NOTES = f"{SHORT_NOTES}\n[Full changelog]({TREE}/{AFTER}/CHANGELOG.md#021)\n"
+CHANGELOG = f"""# Changelog
+
+## 0.2.10
+
+Other notes
+
+## 0.2.1
+
+### Added
+
+- Café release notes. Detail stays in the changelog.
+
+## 0.2.0
+
+Older notes
+"""
+
+
+class ReleaseNotesTest(unittest.TestCase):
+    def test_summarizes_wrapped_bullets_under_the_four_release_headings(self):
+        changelog = """## 0.2.1
+
+Released 2026-12-20.
+
+- Also changed outside a heading.
+
+### Verification
+
+- Verified on Linux! More evidence.
+
+### Added
+
+- Added `call("Ready? Yes.")` in 0.2.1
+  for [SDK v2. Stable](docs/sdk_(stable).md). (#12)
+  More details here.
+  - Nested evidence stays in the changelog.
+
+### Changes for consumers
+
+Use the upgrade guide.
+
+- Rebuild the SDK.
+
+### Fixed
+
+- Fixed startup
+"""
+        self.assertEqual(
+            release.release_notes(changelog, "0.2.1", REPO, AFTER),
+            f"""### Added
+
+- Added `call("Ready? Yes.")` in 0.2.1 for [SDK v2. Stable]({TREE}/{AFTER}/docs/sdk_(stable).md).
+
+### Fixed
+
+- Fixed startup
+
+### Changed
+
+- Also changed outside a heading.
+- Rebuild the SDK.
+
+### Maintenance
+
+- Verified on Linux!
+
+[Full changelog]({TREE}/{AFTER}/CHANGELOG.md#021)
+""",
+        )
+
+    def test_rejects_a_section_without_change_bullets(self):
+        with self.assertRaisesRegex(ValueError, "needs a change bullet"):
+            release.release_notes("## 0.2.1\n\nReleased today.", "0.2.1", REPO, AFTER)
 
 
 class ReleaseTest(unittest.TestCase):
@@ -452,6 +526,7 @@ class ReleaseTest(unittest.TestCase):
         with redirect_stdout(output):
             release.publish(self.plan, self.assets, dry_run=True)
         self.assertIn("SHA256SUMS", output.getvalue())
+        self.assertTrue(output.getvalue().endswith(NOTES))
         with self.assertRaisesRegex(ValueError, "dry runs"):
             release.publish(self.plan, self.assets, main_sha=AFTER)
         self.github.assert_not_called()
@@ -477,7 +552,11 @@ class ReleaseTest(unittest.TestCase):
         )
         release.prepare(self.plan, self.output, dry_run=True)
         plan = json.loads(self.plan.read_text(encoding="utf-8"))
-        self.assertEqual((plan["tag"], plan["notes"]), ("v0.2.2", "- Next.\n"))
+        self.assertEqual(plan["tag"], "v0.2.2")
+        self.assertEqual(
+            plan["notes"],
+            f"### Changed\n\n- Next.\n\n[Full changelog]({TREE}/{AFTER}/CHANGELOG.md#unreleased)\n",
+        )
 
     def test_a_version_neutral_main_tip_publishes_once_after_a_dropped_bump(self):
         # The workflow selects the latest main tip after the bump event was
@@ -545,6 +624,10 @@ class RevisionVersionTest(unittest.TestCase):
         ):
             self.assertEqual(
                 release.release_metadata(tip, REPO),
-                {"tag": TAG, "commit": tip, "notes": NOTES},
+                {
+                    "tag": TAG,
+                    "commit": tip,
+                    "notes": f"{SHORT_NOTES}\n[Full changelog]({TREE}/{tip}/CHANGELOG.md#021)\n",
+                },
             )
             self.assertIsNone(release.release_metadata(tip, REPO))

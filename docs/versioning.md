@@ -97,20 +97,17 @@ compatibility checks.
 ## Report bugs and request changes
 
 If you are an agent integrating this library and need a feature, want to
-extend its public API or encounter a bug, search the existing issues and
-open an issue in the library repository. Link it from your consuming
-project so both projects can track the work. [Open an issue](https://github.com/jannikjordan/agent-subprocess/issues/new)
-
-Include the package version or commit, provider CLI version, OS, installer,
-expected behavior and a small reproduction using synthetic data. For feature
-requests, describe the API behavior you need and the consuming workflow.
-Share safe error codes. Keep credentials, account identifiers and private
-prompts out of issues.
+extend its public API or encounter a bug, search the existing issues and choose
+the feature or bug template. Link it from your consuming project so both
+projects can track the work. Keep credentials, account identifiers and private
+prompts out of issues. [Open an issue](https://github.com/jannikjordan/agent-subprocess/issues/new/choose)
 
 ## Release notes
 
 - Add public changes to the [changelog](../CHANGELOG.md) with the change.
-  Use `Unreleased` between release preparations.
+  Use `Unreleased` between release preparations. Write a top-level bullet
+  for each change under Added, Fixed, Changed, or Maintenance. Put the
+  summary in the first sentence and keep the details in the same entry.
 - Choose the next version in `sdks/python/pyproject.toml` and the changelog in the
   release PR. During `0.x`, use a minor version for new API behavior or
   breaking changes and a patch for compatible fixes. Call out changes that
@@ -163,11 +160,15 @@ prompts out of issues.
 - **Publish release** pins the current first-parent tip of `main` when it
   starts. It skips a version that equals the highest published release and
   fails if the package version is lower. It builds, tags and publishes
-  an unpublished newer version with its changelog notes. A later run can
-  catch up if Actions replaces a pending run or if a version-neutral merge
-  follows a bump. A tag without a completed release still needs publication.
+  an unpublished newer version. It takes the first sentence of each change
+  from the pinned changelog, skips empty groups, and links to the full
+  entry. Documentation and Verification entries appear under Maintenance.
+  Ungrouped bullets and legacy headings such as Changes for consumers appear
+  under Changed. A later run can catch up if Actions replaces a pending run
+  or if a version-neutral merge follows a bump. A tag without a completed
+  release still needs publication.
 - Run **Publish release** manually on any branch to rehearse a release. It
-  checks the assets and prints what it would publish with a read-only token.
+  checks the assets and prints the notes and asset list with a read-only token.
 
 ## Branch checks
 

@@ -18,6 +18,18 @@ SUMMARY = __doc__
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
+UPSTREAM = "jannikjordan/agent-subprocess"
+NOTE_GROUPS = ("Added", "Fixed", "Changed", "Maintenance")
+NOTE_SECTIONS = re.compile(r"^### +([^\n]+)\n", re.MULTILINE)
+NOTE_BULLETS = re.compile(
+    r"^[-*+] (\S[^\n]*(?:\n(?![ \t]+[-*+] ) {2,}\S[^\n]*)*)",
+    re.MULTILINE,
+)
+# Skip punctuation inside inline Markdown when looking for sentence endings.
+NOTE_TOKENS = re.compile(
+    r"`+[^`]+`+|(?P<label>\[[^\]]+\])\((?P<target>(?:[^()\s]|\([^()\s]*\))+)\)"
+    r"|(?P<end>[.!?](?=\s|$))"
+)
 # The account that creates releases with the workflow token.
 RELEASE_AUTHOR = "github-actions[bot]"
 RECOVERY = "See 'Recover a failed release' in docs/versioning.md."
@@ -48,8 +60,26 @@ def package_version(metadata: str) -> str:
     return version
 
 
-def release_notes(changelog: str, version: str) -> str:
-    """Select one nonempty changelog entry matching the package version."""
+def note_summary(bullet: str, tree_url: str) -> str:
+    """Keep the first sentence and resolve any links it uses."""
+    summary = " ".join(line.strip() for line in bullet.splitlines())
+    for token in NOTE_TOKENS.finditer(summary):
+        if token.group("end"):
+            summary = summary[:token.end()]
+            break
+
+    def resolve_link(token: re.Match[str]) -> str:
+        target = token.group("target")
+        if not target or re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:|/", target):
+            return token[0]
+        path = f"CHANGELOG.md{target}" if target.startswith("#") else target
+        return f"{token.group('label')}({tree_url}/{path})"
+
+    return NOTE_TOKENS.sub(resolve_link, summary)
+
+
+def release_notes(changelog: str, version: str, repository: str, commit: str) -> str:
+    """Generate notes from the matching changelog section at the pinned commit."""
     sections = re.split(r"^## +([^\n]+)(?:\n|$)", changelog, flags=re.MULTILINE)
     entries = [
         notes.strip()
@@ -60,7 +90,29 @@ def release_notes(changelog: str, version: str) -> str:
         raise ValueError(
             f"CHANGELOG.md needs exactly one nonempty '## {version}' entry."
         )
-    return entries[0] + "\n"
+    tree_url = f"https://github.com/{repository}/blob/{commit}"
+    groups: dict[str, list[str]] = {group: [] for group in NOTE_GROUPS}
+    preamble, *sections = NOTE_SECTIONS.split(entries[0])
+    headings = ["Changed", *sections[::2]]
+    bodies = [preamble, *sections[1::2]]
+    for heading, body in zip(headings, bodies, strict=True):
+        heading = heading.strip()
+        group = heading if heading in groups else "Changed"
+        if heading in {"Documentation", "Verification"}:
+            group = "Maintenance"
+        groups[group].extend(
+            note_summary(bullet, tree_url) for bullet in NOTE_BULLETS.findall(body)
+        )
+    blocks = [
+        f"### {group}\n\n" + "\n".join(f"- {summary}" for summary in summaries)
+        for group, summaries in groups.items()
+        if summaries
+    ]
+    if not blocks:
+        raise ValueError(f"CHANGELOG.md entry '## {version}' needs a change bullet.")
+    anchor = version.lower().replace(".", "")
+    blocks.append(f"[Full changelog]({tree_url}/CHANGELOG.md#{anchor})")
+    return "\n\n".join(blocks) + "\n"
 
 
 def version_key(version: str) -> tuple[int, ...]:
@@ -86,7 +138,7 @@ def release_metadata(main_sha: str, repository: str) -> dict[str, str] | None:
             return None
         if version_key(current) < version_key(highest):
             raise ValueError(f"Main version {current} is below published version {highest}.")
-    notes = release_notes(git("show", f"{main_sha}:CHANGELOG.md"), current)
+    notes = release_notes(git("show", f"{main_sha}:CHANGELOG.md"), current, repository, main_sha)
     return {"tag": f"v{current}", "commit": main_sha, "notes": notes}
 
 
@@ -96,12 +148,16 @@ def rehearsal_metadata() -> dict[str, str]:
     Uses the version's changelog entry, or `Unreleased` before one exists.
     """
     version = revision_version("HEAD")
+    commit = git("rev-parse", "HEAD")
+    repository = os.environ.get("GITHUB_REPOSITORY", UPSTREAM)
+    if not REPOSITORY.fullmatch(repository):
+        raise ValueError("The event repository name is invalid.")
     changelog = git("show", "HEAD:CHANGELOG.md")
     try:
-        notes = release_notes(changelog, version)
+        notes = release_notes(changelog, version, repository, commit)
     except ValueError:
-        notes = release_notes(changelog, "Unreleased")
-    return {"tag": f"v{version}", "commit": git("rev-parse", "HEAD"), "notes": notes}
+        notes = release_notes(changelog, "Unreleased", repository, commit)
+    return {"tag": f"v{version}", "commit": commit, "notes": notes}
 
 
 def current_metadata(dry_run: bool, main_sha: str | None) -> dict[str, str] | None:
@@ -328,6 +384,7 @@ def publish(
     if dry_run:
         print(f"Would publish {tag} at {commit} with:")
         print("\n".join(f"  {path.name}" for path in files))
+        print(f"\n{notes}", end="")
         return
 
     repository = os.environ["GITHUB_REPOSITORY"]
