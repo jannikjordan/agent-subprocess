@@ -118,6 +118,13 @@ class ConfiguredPolicyTest(unittest.TestCase):
                 path.write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
                     generator.policy_evidence()
+                for route in data['configured_routes']:
+                    # A configured usage receipt needs its ordinary configured route.
+                    if route['feature'] == 'run_user_cli' and any(
+                        usage['permissions'] == 'user_cli' and (usage['provider'], usage['os']) == (route['provider'], route['os'])
+                        for usage in data['usage_routes']
+                    ):
+                        route.update(enabled=True, status='PASS')
                 manual.update(enabled=True, status='PASS')
                 path.write_text(json.dumps(data))
                 self.assertEqual(generator.policy_evidence(), (('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_approve'),))

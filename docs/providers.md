@@ -34,15 +34,15 @@ coverage and limits.
 | [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
-| [Typed run usage](#run-usage) | S | S | S | S | N | N |
+| [Typed run usage](#run-usage) | S | S | S | S | S | S |
 | [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
 | [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
-| [Pre-terminal run usage](#run-usage) | N | S | N | S | N | N |
+| [Pre-terminal run usage](#run-usage) | N | S | N | S | N | S |
 | [Subscription usage guard](#subscription-usage-guard) [11] | P | P | P | P | P | P |
 | [Image input](#image-input) [12] | P | R | P | R | P | R |
 | [Native run turn limit](#native-turn-limit) | P | R | R | R | R | R |
 | [Structured output in fresh ephemeral runs](#structured-output) [6] | S | S | S | S | S | S |
-| [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | S | P | P | P |
+| [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | S | P | S | S |
 | [Task reports](#task-reports) [6] | S | S | R | S | R | S |
 | [SDK to native CLI and back](#interactive-compatibility) [7] | S | S | S | S | S | S |
 | [Interactive `ask`, `accept_edits`, `plan`](#interactive-compatibility) | S | S | S | S | S | S |
@@ -72,9 +72,9 @@ provider inventory source is unavailable.
    its own delta events; the run selector does not govern chat.
 6. Verified schemas and Codex reports cover fresh ephemeral `prompt_only`.
    Both providers also support schemas on fresh persistent and resumed
-   `prompt_only` runs on macOS. On Linux x64, Claude supports those schema
-   routes and Codex awaits qualification. Both providers await evidence on
-   Windows for those routes. Claude reports are supported on all three
+   `prompt_only` runs on macOS and Windows 11. On Linux x64, Claude supports
+   those schema routes and Codex awaits qualification. Claude reports are
+   supported on all three
    `prompt_only` routes on macOS and await evidence on Linux and Windows.
    Schema, report and explicit delta selectors cannot be combined.
    Check mode eligibility with [feature_status](#static-run-feature-checks).
@@ -468,7 +468,8 @@ Claude Code 2.1.348 (`haiku`) and codex-cli 0.177.4. On December 16,
 2026, the same routes passed on Windows 11 with Claude Code 2.1.348 and
 codex-cli 0.177.4. On December 21, 2026, fresh persistent and explicit
 resume `prompt_only` runs qualified on macOS arm64 with Claude Code 2.1.353
-(`haiku`) and Codex CLI 0.179.0 (`gpt-6-luna`, low effort). Claude also
+(`haiku`) and Codex CLI 0.179.0 (`gpt-6-luna`, low effort), and on
+Windows 11 with Claude Code 2.1.353 and codex-cli 0.178.0. Claude also
 qualified on Linux x64. Linux Codex awaits an ordered native witness and
 replay observation for both routes. Each qualified run validates the
 schema supplied for that invocation. Requests for
@@ -674,22 +675,22 @@ Linux x86-64. [Installer verification](verification.md#official-installer-qualif
 `RunResult.usage_summary` and the run `usage` event use the fields in the
 [session contract](session-contract.md#run-usage-and-tags). Claude terminal
 usage is qualified for default `prompt_only` options on fresh ephemeral,
-fresh persistent and resumed runs on macOS and Linux, and for fresh
+fresh persistent and resumed runs on macOS, Linux and Windows, and for fresh
 ephemeral `workspace_read` runs on macOS. Codex terminal usage is qualified
 for default `prompt_only` options on fresh ephemeral and fresh persistent
-runs on macOS and Linux. Configured ephemeral Codex runs on both platforms
-support pre-terminal usage. Codex restricted resume reported cumulative
-output on both platforms, so it has no usage receipt. Configured runs
-still need a post-completion update for terminal token accounting. Windows
-usage and configured Claude usage remain unqualified. The macOS configured
-Claude checks recorded a native failure result with zero counts.
+runs on macOS, Linux and Windows. Configured ephemeral Codex runs on all
+three platforms support pre-terminal usage. Codex restricted resume reported
+cumulative output on all three platforms, so it has no usage receipt.
+Configured runs still need a post-completion update for terminal token
+accounting. Configured Claude usage remains unqualified: the macOS and
+Windows checks recorded a native failure result with zero counts.
 
 | Provider and route | Native counts and scope | Timing |
 | --- | --- | --- |
 | Claude restricted print, fresh ephemeral, fresh persistent and resume | `result.usage` and `result.num_turns` for the invocation. Cache reads and writes are separate from regular input. | At the attributable result. |
 | Claude configured ephemeral | Same counts for an attested, prompt-attributed top-level result, including a reported failure with counts. | At the attributable result. |
 | Codex restricted exec, fresh ephemeral and fresh persistent | `turn.completed.usage`. Cached input is included in input. Nonzero reasoning remains unverified. | At native turn completion. |
-| Codex restricted exec, resume | The macOS and Linux runs reported cumulative output in `turn.completed.usage`. Turn-local accounting remains unqualified. | At native turn completion. |
+| Codex restricted exec, resume | The macOS, Linux and Windows runs reported cumulative output in `turn.completed.usage`. Turn-local accounting remains unqualified. | At native turn completion. |
 | Codex configured ephemeral | `thread/tokenUsage/updated` cumulative totals, less a same-thread pre-turn baseline. | Live readings before completion. Terminal token counts require a distinct correlated update after completion within the close window. |
 | Codex App Server native resume | Requires a same-thread pre-turn baseline with a matching prior completion followed by a distinct cumulative update. | Provider-only qualification. Public configured runs accept fresh ephemeral requests. |
 
