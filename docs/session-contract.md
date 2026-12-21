@@ -36,8 +36,8 @@ payloads. [Schema subset and numeric limits](protocol.md#structured-output)
 Pass the schema on every invocation that needs a validated object. Use
 `feature_status` with the selected retention and resume settings. Both
 providers support schemas for fresh ephemeral `prompt_only` runs on macOS,
-Linux x64 and Windows 11. macOS also supports fresh persistent and resumed
-`prompt_only` runs with either provider.
+Linux x64 and Windows 11. Both providers also support schemas for fresh
+persistent and resumed `prompt_only` runs on macOS and Linux x64.
 
 The result has `structured_output=None` when the run fails or the caller
 omits the schema. A supported request that lacks a conforming final
@@ -962,6 +962,8 @@ routes are currently closed.
 
 ### App tools
 
+The Claude app tools profile is unavailable in this release.
+
 `permissions="app_tools"` selects a fresh ephemeral Claude run with one
 app-owned stdio MCP server. Supply an `AppToolsConfig` and explicitly set
 `host_policy_attested=True` for a supervisor-enrolled worker. The core
@@ -1032,6 +1034,8 @@ also have unknown provenance or tool names.
 
 ## Subscription usage guard
 
+The subscription usage guard is unavailable in this release.
+
 Pass `max_used_percent={"session": 80, "weekly": 90}` on a fresh
 ephemeral restricted `prompt_only` run to check subscription headroom
 before inference. A value strictly above its threshold returns
@@ -1061,6 +1065,8 @@ processes. Two concurrent runs can act on the same reading. The library
 makes no quota reservation. See [provider status](providers.md#subscription-usage-guard).
 
 ## Image input
+
+Image input is unavailable in this release.
 
 Attach an ordered sequence of `ImageInput` objects to a nonempty
 `Prompt.text` or `Prompt.from_file`. `ImageInput.from_bytes` copies

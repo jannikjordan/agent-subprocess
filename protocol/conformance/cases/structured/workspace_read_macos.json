@@ -2,7 +2,7 @@
   "$schema": "../../../schema/conformance-case.schema.json",
   "description": "An excluded schema route is refused before persistent-session evidence, schema validation or workspace policy.",
   "operation": "run",
-  "run_evidence": [{"feature": "output_schema", "provider": "codex", "permissions": "prompt_only", "retention": "persistent", "present": true}, {"feature": "output_schema", "provider": "codex", "permissions": "workspace_read", "retention": "persistent", "present": false}],
+  "run_evidence": [{"feature": "output_schema", "provider": "codex", "permissions": "prompt_only", "retention": "persistent", "present": true}, {"feature": "output_schema", "provider": "codex", "permissions": "workspace_read", "retention": "persistent", "present": false}, {"feature": "answer_deltas", "provider": "claude", "permissions": "workspace_read", "retention": "ephemeral", "present": true}],
   "requires": ["output_schema", "session"],
   "setup": {
     "codex_config_in_parent": true,

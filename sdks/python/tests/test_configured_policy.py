@@ -100,6 +100,8 @@ class ConfiguredPolicyTest(unittest.TestCase):
             row.update(status='PROVISIONAL', enabled=False)
             if row.get('policy') == 'auto_approve' and row['provider'] == 'claude':
                 row['qualified_reason'] = 'file-tool scope qualification incomplete'
+        # Configured usage rows need their ordinary route, which this test disables.
+        data['usage_routes'] = [row for row in data['usage_routes'] if row['permissions'] != 'user_cli']
         disabled = next(row for row in rows if row['provider'] == 'codex' and row['policy'] == 'auto_approve')
         manual = next(row for row in data['configured_routes'] if row['provider'] == 'codex' and row['os'] == disabled['os'])
         with tempfile.TemporaryDirectory() as directory:

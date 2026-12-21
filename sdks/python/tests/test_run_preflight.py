@@ -50,11 +50,12 @@ def packaged_cases():
     label = {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}[os]
     schema = expected_alternative("output_schema", "claude", os, SCHEMA_FRESH)
     reports = expected_alternative("reports", "codex", os, REPORTS_FRESH)
-    # macOS qualified the persistent prompt_only schema and Claude reports, so use workspace_read there.
     profile = "workspace_read" if os == "darwin" else "prompt_only"
-    yield {"output_schema": {"type": "string"}, "session": "persistent", "permissions": profile}, (
-        f'Claude structured output (output_schema) is unverified for permissions="{profile}" '
-        f"with fresh persistent on {label} in this build. " + schema)
+    # On Linux, reject workspace_read below because persistent prompt_only schemas are qualified.
+    if os != "linux":
+        yield {"output_schema": {"type": "string"}, "session": "persistent", "permissions": profile}, (
+            f'Claude structured output (output_schema) is unverified for permissions="{profile}" '
+            f"with fresh persistent on {label} in this build. " + schema)
     yield {"provider": "codex", "reports": {}, "session": "persistent"}, (
         "Codex task reports (reports) require fresh ephemeral exec instructions. " + reports)
     claude_reports = "" if os == "darwin" else (
