@@ -1381,8 +1381,8 @@ its own schema. Each resume used a different schema and a distinct marker
 and returned an object matching only the new schema in the same session.
 An unknown resume ID returned `session_not_found` with the schema option
 installed, for both providers. The temporary directory had no new entries
-after the runs. The SDK does not expose the native event order, so the
-Codex thread and turn record checks rest on the core's validation.
+after the runs. The Codex native event order is recorded in a separate
+Windows section below.
 
 For Claude, select Haiku and capture primary init and result session IDs,
 the absence or position of replay/nested records, and the terminal object's
@@ -1439,6 +1439,28 @@ with one session ID, one usage event and `finished` each. A plain persistent
 run followed by a resume without a schema showed the same record order and
 recalled the earlier marker. The two receipts are in the registry. The
 Claude rows and the unknown-ID and failure cases were not repeated here.
+
+### Lab Windows host x64, Codex persistent and resume, 2026-12-21
+
+Codex 0.178.0 (`gpt-6-luna`, low effort) through the Python SDK, with a
+pass-through `codex.exe` first on `PATH` that recorded each invocation's flags,
+native stdout and exit status. Transcripts stay outside Git. The help of `exec`
+and `exec resume` listed `--output-schema`. A fresh persistent `prompt_only`
+run with schema `alpha` was followed by a resume of the returned ID with schema
+`beta` and a different marker. Both argv lists carried `--json` and
+`--output-schema <private file>`, and the resume argv had `resume <id>` after
+the schema flag. Each schema file was gone after its run and both processes
+exited 0.
+
+Native records, in order, for both runs: `thread.started`, `turn.started`, one
+`item.completed` of type `agent_message`, `turn.completed`. Neither run carried
+a turn ID. The fresh `thread_id` was a canonical lowercase UUID and the resume
+run's `thread.started` carried the same ID. The resumed stream held exactly one
+assistant item, the current turn's `beta` object, so no prior-turn assistant
+item replayed. The SDK returned the validated `alpha` then `beta` objects with
+one session ID, one usage event and `finished` each. A plain persistent run
+followed by a resume without a schema showed the same record order and recalled
+the earlier marker. The unknown-ID and failure cases were not repeated here.
 
 ## Claude task-report qualification
 
