@@ -35,6 +35,7 @@ coverage and limits.
 | [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
 | [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | N | N | N | N | N |
+| [Native run turn limit](#native-turn-limit) | R | R | R | R | R | R |
 | [Structured output](#structured-output) [6] | S | S | S | S | S | S |
 | [Task reports](#task-reports) [6] | R | S | R | S | R | S |
 | [SDK to native CLI and back](#interactive-compatibility) [7] | S | S | S | S | S | S |
@@ -626,6 +627,12 @@ the adapter paths awaiting live verification.
 | Codex configured ephemeral | `thread/tokenUsage/updated` cumulative totals, less a same-thread pre-turn baseline. | Live readings before completion. Terminal token counts require a distinct correlated update after completion within the close window. |
 | Codex App Server native resume | Requires a same-thread pre-turn baseline with a matching prior completion followed by a distinct cumulative update. | Provider-only qualification. Public configured runs accept fresh ephemeral requests. |
 
+Each accepted Codex App Server update replaces the previous reading.
+Fields omitted by a late update become unknown, including in the partial
+summary of a run that fails after native completion. A cleared field needs
+a higher cumulative count to appear in a later reading. A failed run with
+no accepted late update can retain its last live reading.
+
 Use `list_providers(operation="run")` and
 `feature_status(operation="run", ...)` to check `run_usage` for terminal
 accounting and `live_usage` for pre-terminal samples. Each receipt covers
@@ -633,6 +640,18 @@ default options for its profile and retention. Schema, reports, explicit
 deltas, native tool selections and approval policies need separate evidence.
 Missing evidence leaves counts opportunistic. The `workspace_read` profile
 is limited to macOS. [Live verification matrix](verification.md#run-usage-qualification)
+
+## Native turn limit
+
+All routes currently return `limit_unsupported`. The first candidate is a
+fresh ephemeral Claude print run with `permissions="workspace_read"` on
+macOS and default options. It requires a passing live Haiku receipt.
+Installation discovery checks for the value-taking option in print help.
+A newer Claude CLI may advertise the option and ignore it during a run.
+The core returns `protocol_error` if Claude reports an overrun. That check
+occurs after inference, so extra turns may already have run.
+Claude `app_tools` with `max_turns` returns `limit_unsupported` before launch.
+[Verification](verification.md#native-turn-limit-qualification)
 
 ## List providers and usage
 

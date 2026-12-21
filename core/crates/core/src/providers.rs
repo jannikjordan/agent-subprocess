@@ -909,7 +909,7 @@ const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
     ],
 );
 
-const REPORT_CLAUDE_BLOCK: Shape = Shape::Extended(&CLAUDE_BLOCK, &[("text", Shape::Leaf)]);
+const CLAUDE_TEXT_BLOCK: Shape = Shape::Extended(&CLAUDE_BLOCK, &[("text", Shape::Leaf)]);
 
 const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
     &CLAUDE_EVENT,
@@ -923,7 +923,7 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
                 &[
                     ("index", Shape::Leaf),
                     ("message", Shape::Object(&[("id", Shape::Identity)])),
-                    ("content_block", REPORT_CLAUDE_BLOCK),
+                    ("content_block", CLAUDE_TEXT_BLOCK),
                 ],
             ),
         ),
@@ -931,7 +931,8 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
             "message",
             Shape::Object(&[
                 ("id", Shape::Identity),
-                ("content", Shape::Array(&REPORT_CLAUDE_BLOCK)),
+                ("model", Shape::Leaf),
+                ("content", Shape::Array(&CLAUDE_TEXT_BLOCK)),
             ]),
         ),
     ],
@@ -1912,6 +1913,7 @@ impl ClaudeReports {
         event: &Map<String, Value>,
         record: &mut ReportRecord,
         remaining: usize,
+        close_unmatched: bool,
     ) -> Result<(), Failure> {
         let mut edit = ClaudeEdit::default();
         let message = event.get("message").unwrap_or(&Value::Null);
@@ -1996,6 +1998,10 @@ impl ClaudeReports {
                 || native_index.is_none_or(|index| text_blocks().any(|(i, _)| i == index)));
         if !associated {
             self.freeze(&mut edit);
+            if close_unmatched {
+                // Later deltas cannot amend a block preceding this snapshot.
+                self.close(&mut edit);
+            }
         }
         let mut completion = None;
         for (index, text) in text_blocks() {
@@ -2086,6 +2092,9 @@ pub struct Decoder {
     pub hint: Option<Failure>,
     pub terminal: bool,
     claude_initialized: bool,
+    max_turns: Option<i32>,
+    capped_answer: Option<Box<ClaudeReports>>,
+    pub(crate) turn_cutoff: bool,
     app_tool_names: Option<Vec<String>>,
     native_web_search: bool,
     output_schema: bool,
@@ -2135,6 +2144,9 @@ impl Decoder {
             hint: None,
             terminal: false,
             claude_initialized: false,
+            max_turns: None,
+            capped_answer: None,
+            turn_cutoff: false,
             app_tool_names: None,
             native_web_search: false,
             output_schema: false,
@@ -2160,6 +2172,16 @@ impl Decoder {
 
     pub(crate) fn collect_usage(mut self, enabled: bool) -> Self {
         self.collect_usage = enabled;
+        self
+    }
+
+    pub(crate) fn expect_max_turns(mut self, limit: Option<i32>) -> Self {
+        self.max_turns = limit;
+        // Capped print runs need the same native message/block reconciliation
+        // as reports. A parser without a spec keeps all answer text as prose.
+        self.capped_answer = limit.map(|_| Box::new(ClaudeReports::new(
+            ReportParser::new(None, crate::operation::MAX_ANSWER_BYTES),
+        )));
         self
     }
 
@@ -2305,9 +2327,15 @@ impl Decoder {
         } else {
             shape
         };
-        let strict = self.provider == Provider::Claude && self.native_web_search;
-        let shape = if strict { &NATIVE_CLAUDE_EVENT } else { shape };
-        let accounting: &[(_, _)] = match (self.collect_usage, self.provider) {
+        let native_tools = self.provider == Provider::Claude && self.native_web_search;
+        let shape = if native_tools {
+            &NATIVE_CLAUDE_EVENT
+        } else if self.capped_answer.is_some() {
+            &REPORT_CLAUDE_EVENT
+        } else {
+            shape
+        };
+        let accounting: &[(_, _)] = match (self.collect_usage || self.max_turns.is_some(), self.provider) {
             (false, _) => &[],
             (true, Provider::Codex) if self.codex_authority.is_none() =>
                 &[("turn_id", Shape::AccountingId), ("item", ACCOUNTED_CODEX_ITEM)],
@@ -2316,6 +2344,7 @@ impl Decoder {
                 ("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf), ("num_turns", Shape::Count),
             ],
         };
+        let strict = native_tools || self.max_turns.is_some();
         let Some(Value::Object(event)) = parse_projection(text, Projection { shape, accounting, strict })
         else {
             return Err(invalid_record());
@@ -2332,7 +2361,7 @@ impl Decoder {
         {
             return Ok(None);
         }
-        if strict
+        if native_tools
             && !matches!(
                 kind.as_str(),
                 "system"
@@ -2357,7 +2386,42 @@ impl Decoder {
         if self.reports.is_some() {
             return self.report_event(&kind, &event, decoded, remaining);
         }
+        if self.capped_answer.is_some() {
+            self.capped_claude_answer(&kind, &event, remaining)?;
+        }
         Ok(decoded)
+    }
+
+    fn capped_claude_answer(
+        &mut self,
+        kind: &str,
+        event: &Map<String, Value>,
+        remaining: usize,
+    ) -> Result<(), Failure> {
+        if !self.claude_invocation_record(event, event.get("session_id").and_then(Value::as_str)) {
+            return Ok(());
+        }
+        let answer = self.capped_answer.as_mut().expect("capped Claude run");
+        let record = &mut self.report_record;
+        if self.terminal {
+            if kind == "result" && self.turn_cutoff {
+                record.events.extend(answer.interrupt());
+            }
+            return Ok(());
+        }
+        if event.get("error").is_some_and(|error| !error.is_null()) {
+            return Ok(());
+        }
+        match kind {
+            "stream_event" if let Some(stream) = event.get("event").and_then(Value::as_object) => {
+                answer.stream(stream, record, remaining)?;
+            }
+            "assistant" if event.get("message").is_some_and(|message| message["model"] != "<synthetic>") => {
+                answer.assistant(event, record, remaining, true)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn report_event(
@@ -2404,7 +2468,7 @@ impl Decoder {
                         {
                             claude.stream(stream, record, remaining)?
                         }
-                        "assistant" => claude.assistant(event, record, remaining)?,
+                        "assistant" => claude.assistant(event, record, remaining, false)?,
                         _ => {}
                     }
                 }
@@ -2691,7 +2755,7 @@ impl Decoder {
                     "unexpected_tool",
                 ));
             }
-            if primary
+            if primary && self.capped_answer.is_none()
                 && stream_type == Some("content_block_delta")
                 && let Some(delta) = stream.get("delta").and_then(Value::as_object)
                 && delta.get("type").and_then(Value::as_str) == Some("text_delta")
@@ -2790,6 +2854,14 @@ impl Decoder {
         Failure::protocol("Claude sent invalid tool capability metadata.")
     }
 
+    fn claude_invocation_record(&self, event: &Map<String, Value>, session: Option<&str>) -> bool {
+        self.claude_initialized
+            && session.is_some()
+            && session == self.native_session_id.as_deref()
+            && self.resume.as_deref().is_none_or(|resume| Some(resume) == session)
+            && run_usage::claude_invocation(event)
+    }
+
     fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
         let schema_failure = if self.output_schema {
             self.claude_schema_failure(event)?
@@ -2800,12 +2872,9 @@ impl Decoder {
         // The print invocation submits one text input and does not request
         // replay. Correlate with the init before updating the legacy identity.
         let result_id = token(event.get("session_id"));
+        let attributable = self.claude_invocation_record(event, result_id.as_deref());
         if self.collect_usage
-            && self.claude_initialized
-            && result_id.is_some()
-            && result_id == self.native_session_id
-            && self.resume.as_ref().is_none_or(|resume| Some(resume) == result_id.as_ref())
-            && run_usage::claude_invocation(event)
+            && attributable
             && event.get("subtype").and_then(Value::as_str).is_some()
             && event.get("is_error").and_then(Value::as_bool).is_some()
         {
@@ -2824,6 +2893,30 @@ impl Decoder {
         let text = event.get("result");
         let subtype = event.get("subtype");
         let is_error = event.get("is_error");
+        if let Some(max_turns) = self.max_turns {
+            let turns = event.get("num_turns").and_then(Value::as_u64);
+            let bound = max_turns as u64;
+            if turns.is_some_and(|turns| turns > bound) {
+                return Err(Failure::protocol("Claude reported more turns than the requested limit."));
+            }
+            match subtype.and_then(Value::as_str) {
+                Some("error_max_turns") => {
+                    if !attributable || is_error != Some(&Value::Bool(true))
+                        || turns != Some(bound)
+                    {
+                        return Err(Failure::protocol("Claude emitted an invalid native turn cutoff."));
+                    }
+                    self.turn_cutoff = true;
+                    return Ok(None);
+                }
+                Some("success") if is_error == Some(&Value::Bool(false))
+                    && (!attributable || !turns.is_some_and(|turns| turns > 0)) =>
+                {
+                    return Err(Failure::protocol("Claude did not confirm the requested turn limit."));
+                }
+                _ => {}
+            }
+        }
         let failed_subtype = subtype
             .and_then(Value::as_str)
             .is_some_and(|subtype| subtype != "success");

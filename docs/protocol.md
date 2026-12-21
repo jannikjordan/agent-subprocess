@@ -99,6 +99,18 @@ run members.
   and omits `text`, `activity` and `report`. Other event kinds cannot carry
   the summary. Both payloads use the same seven nullable unsigned 64-bit counts.
   Requests without the opt-in receive legacy frames.
+- A positive `max_turns` integer requires `max_turns` in hello. The core
+  accepts exact integral JSON numbers such as `1.0`. The number token uses
+  the [shared exact decimal limits](#structured-output), including a 64-byte
+  limit on its spelling. Omit the
+  field by default. An older core receives no request when a cap is set.
+  A core that refuses the cap sends `limit_unsupported` with a remedy.
+  A verified cutoff sends `failed` with `limit_turns`, `limits_hit` set
+  to `["max_turns"]` and `partial_text` set to the bounded answer earned
+  before cutoff. Both fields are required for that outcome. The wire schema
+  caps `partial_text` at 4,194,304 Unicode characters. The core enforces a
+  4 MiB UTF-8 answer budget when building the text. These codes
+  and fields require the request opt-in and do not change protocol major 1.
 - `answer_deltas=true` requires the `answer_deltas` hello bit. SDKs omit false;
   the core treats an explicit false as absent and rejects non-booleans.
   This bit adds a run selector, with no new event kind. Default Claude
@@ -229,7 +241,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.11.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
+{"type":"hello","protocol":1,"core_version":"0.11.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -679,7 +691,7 @@ A peer advertising `interactive_event_credit` also supports the optional
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.11.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
+{"type":"hello","protocol":1,"core_version":"0.11.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}

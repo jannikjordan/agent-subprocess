@@ -1392,12 +1392,12 @@
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nThe app_tools profile takes an AppToolsConfig and requires explicit\nhost_policy_attested=True on a supervisor-enrolled worker.\nAn excluded schema, report or delta selection raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
+      "doc": "Instructions and launch settings for one provider run.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nPass `max_turns` to require native turn enforcement on a qualified route.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nThe app_tools profile takes an AppToolsConfig and requires explicit\nhost_policy_attested=True on a supervisor-enrolled worker.\nAn excluded schema, report, delta or turn limit raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, app_tools: agent_subprocess.AppToolsConfig | None = None, host_policy_attested: bool = False) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | None = None, host_policy_attested: bool = False) -> None",
         "fields": [
           {
             "name": "provider",
@@ -1526,6 +1526,13 @@
             "repr": false
           },
           {
+            "name": "max_turns",
+            "type": "int | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
             "name": "app_tools",
             "type": "agent_subprocess.AppToolsConfig | None",
             "default": "None",
@@ -1544,12 +1551,12 @@
     },
     "RunResult": {
       "kind": "class",
-      "doc": "The terminal outcome, with a structured object after opted-in success.",
+      "doc": "The terminal outcome, including partial text on a verified turn cutoff.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = (), usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None, tool_inventory: agent_subprocess.ToolInventory | None = None) -> None",
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = (), usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None, limits_hit: tuple[Literal['max_turns'], ...] = (), partial_text: str | None = None, tool_inventory: agent_subprocess.ToolInventory | None = None) -> None",
         "fields": [
           {
             "name": "run_id",
@@ -1631,6 +1638,20 @@
           {
             "name": "tags",
             "type": "collections.abc.Mapping[str, str] | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "limits_hit",
+            "type": "tuple[Literal['max_turns'], ...]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "partial_text",
+            "type": "str | None",
             "default": "None",
             "default_factory": false,
             "repr": false

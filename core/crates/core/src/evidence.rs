@@ -234,21 +234,8 @@ pub(crate) fn supports_route(
         return true;
     }
     #[cfg(test)]
-    if let Ok(allowed) = TEST_RUN_ROUTES.try_with(|rows| rows.contains(&route)) {
-        return allowed
-            && crate::operation::TEST_DISCOVERY_CANDIDATES
-                .try_with(|candidates| {
-                    _executable.is_none_or(|argv| {
-                        candidates
-                            .iter()
-                            .any(|path| path == std::path::Path::new(&argv[0]))
-                    })
-                })
-                .unwrap_or_else(|_| {
-                    _executable
-                        .and_then(|argv| argv.first())
-                        .is_some_and(|path| std::path::Path::new(path) == schema_fake_cli())
-                });
+    if let Some(allowed) = test_run_route(route, _executable) {
+        return allowed;
     }
     // Each row has a passing receipt from the reviewed core and SDK
     // (protocol/run-evidence.json); the SDKs read the same generated rows.
@@ -259,6 +246,34 @@ pub(crate) fn supports_route(
         route.permission.name(),
         route.retention.name(),
     ))
+}
+
+pub(crate) fn supports_turn_limit(route: RunRoute, _executable: Option<&[String]>) -> bool {
+    let feature = crate::turn_limit::FEATURE;
+    if hooks::evidence_off(route.provider.name(), feature) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(allowed) = test_run_route(route, _executable) {
+        return allowed;
+    }
+    run_rules::EVIDENCE.contains(&(
+        feature, route.provider.name(), route.platform.name(),
+        route.permission.name(), route.retention.name(),
+    ))
+}
+
+#[cfg(test)]
+fn test_run_route(route: RunRoute, executable: Option<&[String]>) -> Option<bool> {
+    TEST_RUN_ROUTES.try_with(|rows| rows.contains(&route)
+        && crate::operation::TEST_DISCOVERY_CANDIDATES
+            .try_with(|candidates| {
+                executable.is_none_or(|argv| candidates.iter()
+                    .any(|path| path == std::path::Path::new(&argv[0])))
+            })
+            .unwrap_or_else(|_| executable.and_then(|argv| argv.first())
+                .is_some_and(|path| std::path::Path::new(path) == schema_fake_cli()))
+    ).ok()
 }
 
 #[cfg(test)]

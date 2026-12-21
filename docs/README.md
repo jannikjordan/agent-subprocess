@@ -16,6 +16,7 @@ your Python SDK and core setup before signing in to a provider.
 | Request a validated final object | [Structured output](session-contract.md#structured-output) |
 | Display model-reported milestones | [Task reports and route limits](session-contract.md#task-reports) |
 | Read one-shot run accounting or carry local job metadata | [Run usage and tags](session-contract.md#run-usage-and-tags) |
+| Request a native run turn limit | [Native turn limit](session-contract.md#native-turn-limit) |
 | Continue a chat in the native CLI | [Handoff contract](session-contract.md#closing-titles-and-resume) |
 | Check one-shot native tool eligibility | [Native tools](providers.md#native-tools) |
 | Configure app-owned tools and observe loaded tools | [App-owned tools](integration.md#run-with-app-owned-tools) |

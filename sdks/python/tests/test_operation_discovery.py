@@ -131,7 +131,7 @@ class OperationDiscoveryTest(unittest.TestCase):
                           'answer_deltas', 'persistent', 'resume', 'approval_forwarding', 'timeout',
                           'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan',
                           'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage',
-                          'run_usage', 'live_usage')
+                          'run_usage', 'live_usage', 'max_turns')
         a = entry()
         run = statuses(a)
         self.assertEqual(tuple(run), (*expected_names, 'web_search', 'web_fetch', 'image_generation',
@@ -145,7 +145,7 @@ class OperationDiscoveryTest(unittest.TestCase):
         self.assertEqual({x.name for x in chat if x.available},
                          set(expected_names) - {'workspace_read', 'output_schema', 'reports',
                                                 'answer_deltas', 'auto_approve', 'auto_deny', 'set_mode', 'set_title',
-                                                'run_usage', 'live_usage'})
+                                                'run_usage', 'live_usage', 'max_turns'})
 
     def test_previous_provider_pickle_layout_restores_auth_inventory(self):
         previous_state = [

@@ -128,6 +128,11 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
             Ok(None)
         };
     }
+    if frame.contains_key(crate::turn_limit::FEATURE) {
+        return Err(crate::turn_limit::unsupported(
+            "Claude app_tools cannot be combined with max_turns.",
+        ));
+    }
     if frame.get("provider").and_then(Value::as_str) != Some("claude") {
         return Err(unsupported(
             "The app_tools permission profile is available only with Claude.",

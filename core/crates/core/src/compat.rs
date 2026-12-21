@@ -38,34 +38,32 @@ fn declaration(provider: Provider, line: &str) -> Option<&str> {
 
 /// The option names declared in the `Options:` block of a help text.
 pub fn declared_options(provider: Provider, text: &str) -> BTreeSet<String> {
-    let mut options = BTreeSet::new();
+    declared_columns(provider, text)
+        .filter_map(|declaration| declaration.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn declared_columns(provider: Provider, text: &str) -> impl Iterator<Item = &str> {
     let mut inside = false;
-    for line in text.split('\n').map(str::trim_end) {
+    text.split('\n').map(str::trim_end).filter_map(move |line| {
         if line.is_empty() {
-            continue;
+            return None;
         }
         if !line.starts_with(' ') {
             inside = line == "Options:";
-            continue;
+            return None;
         }
-        let Some(column) = declaration(provider, line).filter(|_| inside) else {
-            continue;
-        };
-        let column = column.split("  ").next().unwrap_or_default();
-        options.extend(
-            column
-                .split(", ")
-                .take_while(|alias| alias.starts_with('-'))
-                .filter_map(|alias| alias.split_whitespace().next())
-                .map(str::to_owned),
-        );
-    }
-    options
+        declaration(provider, line).filter(|_| inside)
+            .and_then(|column| column.split("  ").next())
+    }).flat_map(|column| column.split(", ").take_while(|alias| alias.starts_with('-')))
 }
 
 /// What a help text declares.
 struct Help {
     options: BTreeSet<String>,
+    max_turns_operand: bool,
+    has_usage: bool,
     /// The words of the first `Usage:` line after the program name.
     usage: Vec<String>,
 }
@@ -75,11 +73,21 @@ impl Help {
         let usage = text
             .lines()
             .find_map(|line| line.trim().strip_prefix("Usage:"))
-            .map(|rest| rest.split_whitespace().skip(1).map(str::to_owned).collect())
-            .unwrap_or_default();
+            .filter(|rest| !rest.trim().is_empty());
         Self {
             options: declared_options(provider, text),
-            usage,
+            has_usage: usage.is_some(),
+            max_turns_operand: declared_columns(provider, text).any(|column| {
+                let mut words = column.split_whitespace();
+                words.next() == Some(crate::turn_limit::FLAG)
+                    && words.next().is_some_and(|operand| {
+                        operand.strip_prefix('<').and_then(|operand| operand.strip_suffix('>'))
+                            .is_some_and(|name| !name.is_empty())
+                    })
+            }),
+            usage: usage.into_iter().flat_map(|rest| {
+                rest.split_whitespace().skip(1).map(str::to_owned)
+            }).collect(),
         }
     }
 
@@ -398,6 +406,15 @@ impl<'a> Installation<'a> {
                 .is_some_and(|positionals| !help.names(scope, positionals))
             {
                 return Ok(Some("The CLI lacks a required subcommand.".to_owned()));
+            }
+            if required.options.contains(&crate::turn_limit::FLAG)
+                && !(help.has_usage && help.options.contains("--print")
+                    && help.max_turns_operand && help.names(scope, &[]))
+            {
+                return Ok(Some(
+                    "The Claude CLI does not declare a value for --max-turns on its print launch."
+                        .to_owned(),
+                ));
             }
             absent.extend(
                 required

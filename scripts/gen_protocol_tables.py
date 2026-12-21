@@ -304,10 +304,12 @@ def run_mode() -> dict:
         key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
         if (
             set(route) != {"feature", *ROUTE_KEYS, "receipt"}
-            or route["feature"] not in features
+            or route["feature"] not in (*features, "max_turns")
             or any(route[name] not in domains[name] for name in ROUTE_KEYS)
             or not route["receipt"].strip()
             or key in keys
+            or (route["feature"] == "max_turns"
+                and key != ("max_turns", "claude", "darwin", "workspace_read", "ephemeral"))
         ):
             raise ValueError(f"run evidence row {key} is unknown, duplicated or has no receipt")
         keys.add(key)
@@ -340,7 +342,7 @@ def run_mode() -> dict:
             raise ValueError("Invalid run usage evidence row")
         keys.add(key)
     order = {name: {value: index for index, value in enumerate(domains[name])} for name in ROUTE_KEYS}
-    order["feature"] = {name: index for index, name in enumerate((*features, "run_user_cli", *usage_features))}
+    order["feature"] = {name: index for index, name in enumerate((*features, "run_user_cli", *usage_features, "max_turns"))}
     evidence = sorted(keys, key=lambda key: tuple(
         order[name][value] for name, value in zip(("feature", *ROUTE_KEYS), key)
     ))
@@ -406,7 +408,7 @@ def render_python(data: dict) -> str:
     lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
     lines.append(f"NATIVE_TOOL_RULES = {native_tool_rules()!r}")
     lines.append(f"APP_TOOLS_NATIVE = {tuple(load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
-    app_reasons = load("common")["$defs"]["run_error"]["else"]["then"]["oneOf"]
+    app_reasons = load("common")["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
     app_codes = {
         reason: branch["properties"]["code"]["const"]
         for branch in app_reasons for reason in branch["properties"]["reason"]["enum"]
@@ -424,6 +426,7 @@ def render_python(data: dict) -> str:
     lines.append(f"RUN_VALIDATION_MESSAGES = {run['validation_messages']!r}")
     lines.append(f"RUN_FEATURES = {tuple(run['features'])!r}")
     lines.append(f"RUN_USAGE_FEATURES = {run['usage_features']!r}")
+    lines.append(f"MAX_TURNS = {load('run')['properties']['max_turns']['maximum']}")
     lines.append("RUN_RULES = (")
     lines.extend(f"    {rule!r}," for rule in run["rules"])
     lines.append(")")

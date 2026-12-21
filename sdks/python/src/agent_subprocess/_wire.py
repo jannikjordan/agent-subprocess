@@ -83,6 +83,7 @@ _EVENT_KINDS = ("started", "activity", "answer_delta", "answer_snapshot")
 # Opt-in request fields and the feature `hello` must list for each.
 _OPT_IN_FIELDS = {
     "run_usage": "run_usage",
+    "max_turns": "max_turns",
     "app_tools": "app_tools",
     "host_policy_attested": "app_tools",
     "tool_inventory": "tool_inventory",
@@ -121,8 +122,14 @@ _OPT_IN_ERROR_CODES = {
     "output_invalid": "output_schema",
     "session_not_found": "resume_session_id",
     "session_busy": "resume_session_id",
+    "limit_turns": "max_turns",
+    "limit_unsupported": "max_turns",
 }
-_OPT_IN_RESULT_FIELDS = {"structured_output": "output_schema", "artifacts": "artifact_dir", "usage_summary": "run_usage", "tool_inventory": "tool_inventory"}
+_OPT_IN_RESULT_FIELDS = {
+    "structured_output": "output_schema", "artifacts": "artifact_dir", "usage_summary": "run_usage",
+    "limits_hit": "max_turns", "partial_text": "max_turns",
+    "tool_inventory": "tool_inventory",
+}
 _FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
 # How the core derives a status from the error code (docs/protocol.md).
@@ -219,16 +226,20 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
     from ._models import RunSettingError
-    from ._run_rules import app_tools_config, native_artifact_dir, native_tool_selection
+    from ._run_rules import app_tools_config, native_artifact_dir, native_tool_selection, validate_max_turns
 
     try:
         if (app_tools := app_tools_config(request)) is not None:
             return {"app_tools": app_tools, "host_policy_attested": True}
         tools = native_tool_selection(request.native_tools)
         artifact_dir = native_artifact_dir(request.artifact_dir, tools)
+        if request.max_turns is not None:
+            validate_max_turns(request.max_turns)
     except RunSettingError as error:
         raise WireError(error.code, error.message, error.reason, error.tool, error.remedy) from None
     fields: dict[str, Any] = {}
+    if request.max_turns is not None:
+        fields["max_turns"] = request.max_turns
     if tools:
         fields["native_tools"] = list(tools)
     if artifact_dir is not None:
@@ -1200,6 +1211,11 @@ _APP_TOOL = Field(_is_object, required=False, inner=_ClosedMembers({
 _RESULT = {
     "tool_inventory": _TOOL_INVENTORY,
     "usage_summary": _USAGE_SUMMARY,
+    "limits_hit": Field(lambda value: value == ["max_turns"], required=False, inner=(None,), unique=True),
+    "partial_text": Field(
+        lambda value: isinstance(value, str) and len(value) <= 4 * 1024 * 1024,
+        required=False, unique=True,
+    ),
     "run_id": Field(_matches(_RUN_ID)),
     "provider": Field(_one_of(*_PROVIDERS)),
     "status": Field(_one_of(*_RUN_STATUSES)),
@@ -1419,6 +1435,11 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
     )
     if raw["status"] != expected or (error is None) != (raw["text"] is not None):
         raise _bad_frame("The core sent a result that contradicts its status.")
+    cutoff = error is not None and error["code"] == "limit_turns"
+    expected_limit_fields = {"limits_hit", "partial_text"} if cutoff else set()
+    if (expected_limit_fields != raw.keys() & {"limits_hit", "partial_text"}
+            or cutoff and provider != "claude"):
+        raise _bad_frame("The core sent an inconsistent native turn cutoff.")
     usage = raw.get("usage")
     summary = _run_usage(raw["usage_summary"]) if "usage_summary" in raw else None
     if summary == RunUsage():
@@ -1444,6 +1465,8 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
         structured_output=None if output is None else output.value(),
         artifacts=artifacts,
         usage_summary=summary,
+        limits_hit=tuple(raw.get("limits_hit", ())),
+        partial_text=raw.get("partial_text"),
         tool_inventory=_tool_inventory(raw["tool_inventory"]) if "tool_inventory" in raw else None,
     )
 
@@ -1668,6 +1691,12 @@ class InboundFrames:
 
     def _hello(self, frame: dict[str, Any]) -> Hello:
         hello = _decode_hello(frame)
+        if "max_turns" in self._opt_ins and "max_turns" not in hello.features:
+            from ._run_rules import TURN_LIMIT_UPGRADE
+
+            raise MissingCoreFeature(
+                "limit_unsupported", "The core does not support max_turns.", remedy=TURN_LIMIT_UPGRADE,
+            )
         if "approval_policy" in self._opt_ins and "approval_policy" not in hello.features:
             raise MissingCoreFeature("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
         if "native_tools" in self._opt_ins and "native_tools" not in hello.features:
@@ -1688,6 +1717,10 @@ class InboundFrames:
         if error is not None:
             self._solicited(_OPT_IN_ERROR_CODES.get(error["code"]))
             details = error.keys() & {"reason", "tool", "remedy"}
+            if error["code"] == "limit_unsupported":
+                if details != {"remedy"}:
+                    raise _bad_frame("The core sent an invalid turn-limit remedy.")
+                return
             if details == {"reason"}:
                 code = _protocol_tables.APP_TOOLS_ERROR_REASONS.get(error["reason"])
                 if code is not None:

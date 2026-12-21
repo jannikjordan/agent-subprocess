@@ -112,6 +112,10 @@
       "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "run_usage"}}}}
     },
     {
+      "if": {"required": ["request"], "properties": {"request": {"required": ["max_turns"]}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "max_turns"}}}}
+    },
+    {
       "if": {
         "properties": {
           "operation": {
@@ -715,6 +719,7 @@
         },
         "answer_deltas": {"$ref": "run.schema.json#/properties/answer_deltas"},
         "run_usage": {"$ref": "run.schema.json#/properties/run_usage"},
+        "max_turns": {"$ref": "run.schema.json#/properties/max_turns"},
         "tool_inventory": {"$ref": "run.schema.json#/properties/tool_inventory"},
         "app_tools": {"$ref": "run.schema.json#/properties/app_tools"},
         "host_policy_attested": {"$ref": "run.schema.json#/properties/host_policy_attested"},
@@ -1252,6 +1257,7 @@
         "install_cli",
         "run_user_cli",
         "run_usage",
+        "max_turns",
         "session",
         "interactive",
         "interactive_event_credit",

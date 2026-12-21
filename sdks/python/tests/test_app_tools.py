@@ -60,6 +60,15 @@ class AppToolsTest(unittest.TestCase):
                 preflight(replace(self.request, app_tools=replace(self.request.app_tools, **changes)))
             self.assertEqual(caught.exception.code, "invalid_request")
 
+    def test_refuses_app_tools_with_max_turns_before_encoding(self):
+        request = replace(self.request, max_turns=1)
+        with self.assertRaises(RunSettingError) as preflight_error:
+            preflight(request)
+        self.assertEqual(preflight_error.exception.code, "limit_unsupported")
+        with self.assertRaises(WireError) as wire_error:
+            prepare_run("run", request, None)
+        self.assertEqual(wire_error.exception.code, "limit_unsupported")
+
     def test_older_core_refuses_before_sending_app_config(self):
         _, opt_ins = prepare_run("run", self.request, None)
         inbound = InboundFrames("run", "claude", opt_ins)

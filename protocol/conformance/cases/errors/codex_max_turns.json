@@ -1,0 +1,16 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Codex refuses a native turn limit before help, account or inference.",
+  "operation": "run",
+  "requires": ["max_turns"],
+  "request": {"provider": "codex", "prompt": {"text": "Synthetic."}, "max_turns": 1},
+  "expect": {
+    "result": {
+      "status": "failed",
+      "text": null,
+      "error": {"code": "limit_unsupported", "remedy": "Omit max_turns or use a worker and Claude CLI with verified native turn limits for fresh ephemeral workspace_read runs on macOS."}
+    },
+    "events": {"kinds": ["finished"]},
+    "observed": {"codex": {"invocations": []}}
+  }
+}

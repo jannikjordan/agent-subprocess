@@ -31,6 +31,7 @@ pub const FEATURES: &[&str] = &[
     "install_cli",
     "run_user_cli",
     RUN_USAGE,
+    crate::turn_limit::FEATURE,
     "session",
     "interactive",
     "interactive_event_credit",
@@ -82,6 +83,7 @@ pub struct RunFrame {
     pub(crate) reports: Option<Box<RawValue>>,
     pub(crate) answer_deltas: bool,
     pub(crate) run_usage: bool,
+    pub(crate) max_turns: Option<i32>,
     pub(crate) inventory_events: bool,
     pub(crate) app_tools: Option<crate::providers::claude_session::app_tools::Config>,
     pub(crate) native_web_search: bool,
@@ -217,7 +219,12 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     ) {
         return Some(invalid("permissions"));
     }
-    if let Some(failure) = crate::run_rules::native_tool_failure(
+    if frame.contains_key(crate::turn_limit::FEATURE)
+        && frame.get("workspace_trusted").is_some_and(|value| !value.is_boolean())
+    {
+        return Some(Failure::new("invalid_request", "Invalid workspace_trusted. Expected a boolean."));
+    }
+    let native_tool_failure = crate::run_rules::native_tool_failure(
         frame.get("native_tools"),
         frame.get("artifact_dir"),
         frame
@@ -239,8 +246,9 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
         frame.contains_key("output_schema")
             || frame.contains_key("reports")
             || frame.get("answer_deltas") == Some(&Value::Bool(true)),
-    ) {
-        return Some(failure);
+    );
+    if native_tool_failure.as_ref().is_some_and(|failure| failure.code == "invalid_request") {
+        return native_tool_failure;
     }
     if frame.get("permissions").and_then(Value::as_str) == Some("user_cli") {
         if frame.get("workspace_trusted") != Some(&Value::Bool(true)) {
@@ -274,7 +282,7 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     {
         return Some(invalid("answer_deltas"));
     }
-    if let Some(policy) = frame.get("approval_policy") {
+    let approval_failure = if let Some(policy) = frame.get("approval_policy") {
         let provider = frame
             .get("provider")
             .and_then(Value::as_str)
@@ -286,39 +294,39 @@ fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
         } else {
             "ephemeral"
         };
-        if let Err(failure) =
-            crate::session::approval::check_policy(Some(policy), "run", provider, "ask", retention)
-        {
-            return Some(failure);
-        }
-        if frame.get("permissions").and_then(Value::as_str) != Some("user_cli") {
-            return Some(Failure::new(
-                "unsupported_setting",
-                crate::run_rules::CONFIGURED_POLICY_ROUTE,
-            ));
-        }
+        crate::session::approval::check_policy(Some(policy), "run", provider, "ask", retention)
+            .err()
+            .or_else(|| {
+                (frame.get("permissions").and_then(Value::as_str) != Some("user_cli")).then(|| {
+                    Failure::new("unsupported_setting", crate::run_rules::CONFIGURED_POLICY_ROUTE)
+                })
+            })
+    } else {
+        None
+    };
+    if approval_failure.as_ref().is_some_and(|failure| failure.code == "invalid_request") {
+        return approval_failure;
     }
-    if let Some(timeout) = frame.get("approval_timeout_seconds")
+    let bounds_failure = if let Some(timeout) = frame.get("approval_timeout_seconds")
         && frame.get("permissions").and_then(Value::as_str) != Some("user_cli")
     {
-        return Some(
-            if !timeout.as_f64().is_some_and(|x| x.is_finite() && x > 0.0) {
-                Failure::new(
-                    "invalid_request",
-                    "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero.",
-                )
-            } else {
-                Failure::new(
-                    "unsupported_setting",
-                    "Run approval bounds require a configured manual route. Omit approval_timeout_seconds.",
-                )
-            },
-        );
-    }
+        if !timeout.as_f64().is_some_and(|x| x.is_finite() && x > 0.0) {
+            return Some(Failure::new(
+                "invalid_request",
+                "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero.",
+            ));
+        }
+        Some(Failure::new(
+            "unsupported_setting",
+            "Run approval bounds require a configured manual route. Omit approval_timeout_seconds.",
+        ))
+    } else {
+        None
+    };
     if frame.contains_key("resume_session_id") && persistent(frame) == Ok(false) {
         return Some(crate::run_rules::validation_failure("retention_pair"));
     }
-    None
+    native_tool_failure.or(approval_failure).or(bounds_failure)
 }
 
 fn parse_run(frame: &Map<String, Value>) -> Inbound {
@@ -327,6 +335,7 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
     };
     let scoped = matches!(frame.get("permissions").and_then(Value::as_str), Some("user_cli" | "app_tools"))
         || frame.contains_key("app_tools") || frame.contains_key("host_policy_attested")
+        || frame.contains_key(crate::turn_limit::FEATURE)
         || frame
             .get("native_tools")
             .is_some_and(|tools| !tools.as_array().is_some_and(Vec::is_empty))
@@ -413,6 +422,12 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
                 Some(Value::Bool(true)) => true,
                 _ => return Err(()),
             },
+            max_turns: frame.get(crate::turn_limit::FEATURE).map(|value| {
+                value.as_str().and_then(crate::exact_json::Decimal::read)
+                    .and_then(crate::exact_json::Decimal::as_i64)
+                    .and_then(|turns| i32::try_from(turns).ok())
+                    .filter(|&turns| turns > 0).ok_or(())
+            }).transpose()?,
             native_web_search: frame
                 .get("native_tools")
                 .and_then(Value::as_array)
@@ -806,6 +821,7 @@ const RUN: &[Field] = &[
     raw_payload("reports"),
     payload("answer_deltas"),
     payload(RUN_USAGE),
+    raw_payload(crate::turn_limit::FEATURE),
     payload("native_tools"),
     payload("tool_inventory"),
     raw_payload("app_tools"),
@@ -841,6 +857,7 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
         scoped: presence.contains_key("app_tools")
             || presence.contains_key("host_policy_attested")
             || presence.contains_key("workspace_trusted")
+            || presence.contains_key(crate::turn_limit::FEATURE)
             || presence.contains_key("native_tools")
             || presence.contains_key("artifact_dir")
             || presence.contains_key("approval_policy")
@@ -1231,6 +1248,7 @@ pub(crate) struct RunResult {
     pub(crate) actual_model: Option<String>,
     pub(crate) usage: Option<Map<String, Value>>,
     pub(crate) usage_summary: Option<RunUsage>,
+    pub(crate) partial_text: Option<String>,
     pub(crate) tool_inventory: Option<ToolInventory>,
     // Keep exact decimals out of serde_json::Value through the final write.
     pub(crate) structured_output: Option<Box<RawValue>>,
@@ -1252,6 +1270,10 @@ impl Serialize for RunResult {
         result.serialize_entry("usage", &self.usage)?;
         if let Some(summary) = self.usage_summary {
             result.serialize_entry("usage_summary", &summary)?;
+        }
+        if let Some(partial_text) = &self.partial_text {
+            result.serialize_entry("limits_hit", &[crate::turn_limit::FEATURE])?;
+            result.serialize_entry("partial_text", partial_text)?;
         }
         if let Some(inventory) = &self.tool_inventory {
             result.serialize_entry("tool_inventory", inventory)?;
@@ -2097,6 +2119,7 @@ pub fn failed_result(run_id: &str, provider: Provider, failure: &Failure) -> Run
         actual_model: None,
         usage: None,
         usage_summary: None,
+        partial_text: None,
         tool_inventory: None,
         structured_output: None,
     }
@@ -2796,6 +2819,7 @@ mod tests {
             actual_model: None,
             usage: None,
             usage_summary: None,
+            partial_text: None,
             tool_inventory: None,
             structured_output: None,
         });

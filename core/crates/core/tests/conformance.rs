@@ -84,7 +84,7 @@ const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// Opt-in request fields, which the harness sends as given.
-const OPT_IN_FIELDS: [&str; 11] = [
+const OPT_IN_FIELDS: [&str; 12] = [
     "output_schema",
     "session",
     "resume_session_id",
@@ -93,6 +93,7 @@ const OPT_IN_FIELDS: [&str; 11] = [
     "native_tools",
     "artifact_dir",
     "run_usage",
+    "max_turns",
     "tool_inventory",
     "app_tools",
     "host_policy_attested",
@@ -103,11 +104,16 @@ const OPT_IN_FIELDS: [&str; 11] = [
 const OPT_IN_EVENT_KINDS: [(&str, &str); 4] = [
     ("report", "reports"), ("usage", "run_usage"), ("tool_inventory", "tool_inventory"), ("app_tool", "app_tools"),
 ];
-const OPT_IN_RESULT_FIELDS: [(&str, &str); 3] = [("structured_output", "output_schema"), ("usage_summary", "run_usage"), ("tool_inventory", "tool_inventory")];
-const OPT_IN_ERROR_CODES: [(&str, &str); 3] = [
+const OPT_IN_RESULT_FIELDS: [(&str, &str); 5] = [
+    ("structured_output", "output_schema"), ("usage_summary", "run_usage"), ("tool_inventory", "tool_inventory"),
+    ("limits_hit", "max_turns"), ("partial_text", "max_turns"),
+];
+const OPT_IN_ERROR_CODES: [(&str, &str); 5] = [
     ("output_invalid", "output_schema"),
     ("session_not_found", "resume_session_id"),
     ("session_busy", "resume_session_id"),
+    ("limit_turns", "max_turns"),
+    ("limit_unsupported", "max_turns"),
 ];
 /// The pseudo field for an interactive session: its operation frame opts
 /// into every interactive value at once.
@@ -442,7 +448,14 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
             .map(|entry| &entry["error"]),
     );
     for error in &errors {
-        if ["reason", "tool", "remedy"]
+        let code = error["code"].as_str().unwrap_or_default();
+        if code == "limit_unsupported" {
+            ensure!(
+                error["remedy"].as_str().is_some_and(|text| !text.is_empty())
+                    && error.get("tool").is_none() && error.get("reason").is_none(),
+                "inconsistent turn-limit error details: {error}"
+            );
+        } else if ["reason", "tool", "remedy"]
             .iter()
             .any(|key| error.get(key).is_some())
         {
@@ -456,7 +469,6 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
                 "unsolicited or incomplete native tool error: {error}"
             );
         }
-        let code = error["code"].as_str().unwrap_or_default();
         ensure!(
             !session_only_codes().iter().any(|only| only == code),
             "a run or inventory error with the session code {code}"
@@ -3565,6 +3577,58 @@ fn explicit_null_resume_id_is_refused_before_discovery() {
         .wait_exit(Duration::from_secs(10))
         .expect("the core exits after finished");
     assert!(status.success(), "the core exited with {status}");
+    let observed = observations(&root.path.join("codex.observations.jsonl")).unwrap();
+    assert!(observed.is_empty(), "the CLI was probed: {observed:?}");
+}
+
+#[test]
+fn raw_max_turns_checks_exact_numbers_and_refuses_combinations_before_launch() {
+    let root = TempDir::new("max-turns-raw");
+    let workspace = root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let scenario = json!({"run":{"steps":[]}});
+    let executable = fake_override(&root.path, "codex", &scenario);
+    let max_token = format!("1.{}", "0".repeat(62));
+    let oversized_token = format!("{max_token}0");
+    for (number, timeout, policy, expected) in [
+        ("1", 2, None, "limit_unsupported"),
+        ("1.0", 2, None, "limit_unsupported"),
+        ("1e0", 2, None, "limit_unsupported"),
+        ("1", -1, None, "invalid_request"),
+        ("1", -1, Some("auto_approve"), "invalid_request"),
+        ("1", 2, Some("malformed"), "invalid_request"),
+        (&max_token, 2, None, "limit_unsupported"),
+        (&oversized_token, 2, None, "invalid_request"),
+        ("1.0000000000000000001", 2, None, "invalid_request"),
+        ("null", 2, None, "invalid_request"),
+        ("2147483648", 2, None, "invalid_request"),
+    ] {
+        let mut core = Core::start(Launch {
+            env: confined_env(&root.path, None, &[]),
+            native_env: Vec::new(), gate: None, inherit: None,
+        });
+        core.hello();
+        let mut request = json!({
+            "type":"run", "run_id":run_id(), "provider":"codex", "cwd":workspace,
+            "prompt":"Synthetic.", "permissions":"prompt_only", "deadline_seconds":run_deadline(),
+            "approval_timeout_seconds":timeout, "executable":executable,
+        });
+        if let Some(policy) = policy {
+            request["approval_policy"] = json!(policy);
+        }
+        let request = request.to_string();
+        let request = request.strip_suffix('}').unwrap();
+        core.send_raw(format!("{request},\"max_turns\":{number}}}\n").as_bytes()).unwrap();
+        let Some(Line::Frame(frame)) = core.next_line(GIVE_UP) else {
+            panic!("expected terminal result");
+        };
+        assert_eq!(frame["type"], "finished", "{frame}");
+        assert_eq!(frame["result"]["error"]["code"], expected, "{frame}");
+        if expected == "limit_unsupported" {
+            assert!(frame["result"]["error"]["remedy"].is_string(), "{frame}");
+        }
+        assert!(core.wait_exit(Duration::from_secs(10)).unwrap().success());
+    }
     let observed = observations(&root.path.join("codex.observations.jsonl")).unwrap();
     assert!(observed.is_empty(), "the CLI was probed: {observed:?}");
 }

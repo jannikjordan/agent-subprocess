@@ -174,6 +174,7 @@ class RunRequest(_ModelSelection, _RunInput):
     Pass `output_schema` to request a final object validated against a
     supported JSON Schema, or `reports` to receive typed milestone events.
     Use `answer_deltas=True` to require verified native live text.
+    Pass `max_turns` to require native turn enforcement on a qualified route.
     Configured ordinary text uses `permissions="user_cli"` with keyword-only
     `workspace_trusted=True`, acknowledging the workspace and native CLI setup.
     Only qualified ephemeral routes can launch. Optional approval policies and
@@ -181,7 +182,7 @@ class RunRequest(_ModelSelection, _RunInput):
     answer_deltas=True. Use events and reply for manual cards.
     The app_tools profile takes an AppToolsConfig and requires explicit
     host_policy_attested=True on a supervisor-enrolled worker.
-    An excluded schema, report or delta selection raises `RunSettingError` when the operation
+    An excluded schema, report, delta or turn limit raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
     """
@@ -200,6 +201,7 @@ class RunRequest(_ModelSelection, _RunInput):
     native_tools: tuple[str, ...] | list[str] = field(default=(), kw_only=True)
     artifact_dir: str | Path | None = field(default=None, repr=False, kw_only=True)
     tags: Mapping[str, str] | None = field(default=None, repr=False, kw_only=True)
+    max_turns: int | None = field(default=None, kw_only=True)
 
     app_tools: AppToolsConfig | None = field(default=None, repr=False, kw_only=True)
     host_policy_attested: bool = field(default=False, kw_only=True)
@@ -429,7 +431,7 @@ class AppToolEvent:
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
-    """The terminal outcome, with a structured object after opted-in success."""
+    """The terminal outcome, including partial text on a verified turn cutoff."""
 
     run_id: str
     provider: Provider
@@ -443,6 +445,8 @@ class RunResult:
     artifacts: tuple[RunArtifact, ...] = ()
     usage_summary: RunUsage | None = None
     tags: Mapping[str, str] | None = field(default=None, repr=False)
+    limits_hit: tuple[Literal["max_turns"], ...] = ()
+    partial_text: str | None = field(default=None, repr=False)
 
     tool_inventory: ToolInventory | None = None
 
