@@ -92,6 +92,7 @@ async fn stalled(provider: Provider) {
         environment.push((key.into(), home.as_os_str().into()));
     }
     let request = OpenSession {
+        app: None,
         cwd: cwd.to_str().unwrap().into(),
         executable: Some(vec![
             executable.to_str().unwrap().into(),

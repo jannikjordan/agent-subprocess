@@ -11,7 +11,7 @@ fn malformed() -> Failure {
     Failure::protocol("The app MCP relay received an unexpected startup message.")
 }
 
-async fn send(output: &mut (impl AsyncWrite + Unpin), frame: &Value) -> Result<()> {
+pub(super) async fn send(output: &mut (impl AsyncWrite + Unpin), frame: &Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(frame).map_err(|_| malformed())?;
     bytes.push(b'\n');
     if bytes.len() > MAX_RECORD {
@@ -19,6 +19,18 @@ async fn send(output: &mut (impl AsyncWrite + Unpin), frame: &Value) -> Result<(
     }
     output.write_all(&bytes).await?;
     Ok(())
+}
+
+async fn reply(
+    out: &mut (impl AsyncWrite + Unpin),
+    frame: &Value,
+    policy: Option<&std::sync::Arc<super::Policy>>,
+) -> Result<()> {
+    if let Some(policy) = policy {
+        send(&mut super::PolicyInput::new(out, policy.clone()), frame).await
+    } else {
+        send(out, frame).await
+    }
 }
 
 pub(super) async fn startup(
@@ -32,18 +44,30 @@ pub(super) async fn startup(
     let (shim_in, mut shim_out) = tokio::io::split(shim);
     let mut shim = Reader::<_, Value>::with_limit(BufReader::new(shim_in), MAX_RECORD);
     let mut upstream = Reader::<_, Value>::with_limit(BufReader::new(upstream_out), MAX_RECORD);
-    async fn reply(
-        out: &mut (impl AsyncWrite + Unpin),
-        frame: &Value,
-        policy: Option<&std::sync::Arc<super::Policy>>,
-    ) -> Result<()> {
-        if let Some(policy) = policy {
-            send(&mut super::PolicyInput::new(out, policy.clone()), frame).await
-        } else {
-            send(out, frame).await
+    bootstrap(&mut shim, &mut shim_out, &mut upstream, &mut upstream_in, config, policy, None).await?;
+    if policy.is_some() {
+        tokio::select! {
+            biased;
+            _ = shim.next() => Err(malformed().into()),
+            _ = upstream.next() => Err(malformed().into()),
+            result = ready => result,
         }
+    } else {
+        ready.await
     }
+}
+
+pub(super) async fn bootstrap(
+    shim: &mut Reader<impl tokio::io::AsyncBufRead + Unpin, Value>,
+    shim_out: &mut (impl AsyncWrite + Unpin),
+    upstream: &mut Reader<impl tokio::io::AsyncBufRead + Unpin, Value>,
+    upstream_in: &mut (impl AsyncWrite + Unpin),
+    config: &Config,
+    policy: Option<&std::sync::Arc<super::Policy>>,
+    identity: Option<&str>,
+) -> Result<Value> {
     let mut negotiated = None;
+    let mut server_info = Value::Null;
     for method in ["initialize", "notifications/initialized", "tools/list"] {
         let request = shim
             .next()
@@ -86,12 +110,12 @@ pub(super) async fn startup(
             // Claude's roots or elicitation support to the upstream.
             let mut request = frame.clone();
             request["params"]["capabilities"] = json!({});
-            send(&mut upstream_in, &request).await?;
+            send(upstream_in, &request).await?;
         } else {
-            send(&mut upstream_in, frame).await?;
+            send(upstream_in, frame).await?;
         }
         let Some(id) = id else { continue };
-        let response = upstream
+        let mut response = upstream
             .next()
             .await
             .map_err(|_| malformed())?
@@ -117,6 +141,10 @@ pub(super) async fn startup(
                 return Err(malformed().into());
             }
             negotiated = Some(id.clone());
+            if let Some(identity) = identity {
+                response["result"]["serverInfo"]["name"] = json!(identity);
+            }
+            server_info = response["result"]["serverInfo"].clone();
         } else {
             if negotiated.as_ref() == Some(id) {
                 return Err(malformed().into());
@@ -135,23 +163,13 @@ pub(super) async fn startup(
             }
         }
         reply(
-            &mut shim_out,
+            shim_out,
             &json!({"type":"mcp_reply","frame":response}),
             policy,
         )
         .await?;
     }
-    // Keep both transports open while Claude confirms the server inventory.
-    if policy.is_some() {
-        tokio::select! {
-            biased;
-            _ = shim.next() => Err(malformed().into()),
-            _ = upstream.next() => Err(malformed().into()),
-            result = ready => result,
-        }
-    } else {
-        ready.await
-    }
+    Ok(server_info)
 }
 
 fn identified(value: &Value) -> bool {

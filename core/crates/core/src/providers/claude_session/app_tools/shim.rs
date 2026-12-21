@@ -30,23 +30,40 @@ pub(super) struct Endpoint {
 }
 
 impl Endpoint {
-    pub(super) fn reserve() -> Result<Self> {
-        let directory = TemporaryDirectory::new_unicode()?;
-        let path = directory.path().join("relay.sock");
-        let mut token = [0; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut token)?;
+    pub(super) fn for_operation(operation: &str) -> Result<Self> {
+        if !crate::protocol::is_wire_id(operation) || matches!(operation, "." | "..") {
+            return Err(handoff_failure().into());
+        }
         Ok(Self {
-            directory: Some(directory),
-            path,
-            token,
+            directory: None,
+            path: PathBuf::from("/run/agent-subprocess/app-tools").join(operation).join("relay.sock"),
+            token: random()?,
         })
     }
 
-    pub(super) fn path(&self) -> &std::path::Path {
-        &self.path
+    #[cfg(test)]
+    pub(super) fn reserve() -> Result<Self> {
+        let directory = TemporaryDirectory::new_unicode()?;
+        let path = directory.path().join("relay.sock");
+        Ok(Self {
+            directory: Some(directory),
+            path,
+            token: random()?,
+        })
     }
 
     pub(super) fn listen(&self) -> Result<std::os::unix::net::UnixListener> {
+        if self.directory.is_none() {
+            let directory = self.path.parent().ok_or_else(handoff_failure)?;
+            let root = directory.parent().ok_or_else(handoff_failure)?;
+            let root = std::fs::symlink_metadata(root)?;
+            let directory = std::fs::symlink_metadata(directory)?;
+            if !root.is_dir() || root.uid() != 0 || root.mode() & 0o022 != 0
+                || !directory.is_dir() || directory.uid() != unsafe { libc::geteuid() }
+                || directory.mode() & 0o777 != 0o700 {
+                return Err(handoff_failure().into());
+            }
+        }
         let listener = std::os::unix::net::UnixListener::bind(&self.path)?;
         listener.set_nonblocking(true)?;
         Ok(listener)
@@ -105,6 +122,9 @@ impl Endpoint {
             deadline,
             "The app MCP endpoint could not be retired.",
             move || {
+                if directory.is_none() {
+                    std::fs::remove_file(&self.path).map_err(|_| handoff_failure())?;
+                }
                 drop(directory);
                 if self
                     .path
@@ -122,6 +142,12 @@ impl Endpoint {
         process::before_stop(link.write_all(READY), stop, deadline).await??;
         Ok(link.inner)
     }
+}
+
+pub(super) fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 impl Drop for Endpoint {
@@ -302,7 +328,7 @@ async fn authenticated_peer_needs_the_operation_token_and_cannot_reconnect() {
     for correct in [false, true] {
         let endpoint = Endpoint::reserve().unwrap();
         let listener = UnixListener::from_std(endpoint.listen().unwrap()).unwrap();
-        let path = endpoint.path().to_owned();
+        let path = endpoint.path.clone();
         let config = endpoint.config("fixture").unwrap();
         assert_eq!(config["fixture"]["args"], json!([ARGUMENT]));
         let mut token = decode_token(config["fixture"]["env"][TOKEN].as_str().unwrap()).unwrap();

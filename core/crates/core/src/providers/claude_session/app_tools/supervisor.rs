@@ -16,9 +16,10 @@ pub(super) struct Control {
     pub(super) cgroup: String,
     task: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
-    seal: mpsc::Sender<oneshot::Sender<()>>,
+    commands: mpsc::Sender<Command>,
     fenced: watch::Receiver<Option<bool>>,
 }
+type Command = (&'static str, &'static str, Option<String>, oneshot::Sender<()>);
 
 impl Drop for Control {
     fn drop(&mut self) {
@@ -33,10 +34,19 @@ impl Control {
     }
 
     pub(super) async fn seal(&self, stop: &Stop, deadline: Instant) -> Result<()> {
+        self.request("seal", "sealed", None, stop, deadline).await
+    }
+
+    pub(super) async fn turn(&self, opening: bool, token: &str, stop: &Stop, deadline: Instant) -> Result<()> {
+        let (send, receive) = if opening { ("open_turn", "turn_opened") } else { ("seal_turn", "turn_sealed") };
+        self.request(send, receive, Some(token.to_owned()), stop, deadline).await
+    }
+
+    async fn request(&self, send: &'static str, receive: &'static str, turn: Option<String>, stop: &Stop, deadline: Instant) -> Result<()> {
         let (ack, sealed) = oneshot::channel();
         process::before_stop(
             async {
-                self.seal.send(ack).await.map_err(|_| super::revoked())?;
+                self.commands.send((send, receive, turn, ack)).await.map_err(|_| super::revoked())?;
                 sealed.await.map_err(|_| super::revoked())
             },
             stop,
@@ -53,26 +63,26 @@ pub(super) async fn attach(
     operation: &str,
     generation: &str,
     lock: (u64, u64),
-    endpoint: Option<&str>,
+    relay: bool,
     fence: watch::Sender<bool>,
     stop: &Stop,
     deadline: Instant,
 ) -> Result<Control> {
     let (read, mut write) = tokio::io::split(stream);
     let mut read = Reader::<_, Value>::with_limit(BufReader::new(read), 4096);
-    let message = |kind| json!({"type":kind,"operation":operation,"generation":generation,"generation_lock":lock});
+    let operation = operation.to_owned();
+    let generation = generation.to_owned();
+    let message = move |kind: &str| json!({"type":kind,"operation":operation,"generation":generation,"generation_lock":lock});
     let subscription = |kind| {
         let mut frame = message(kind);
-        if let Some(endpoint) = endpoint {
-            frame["shim_endpoint"] = json!(endpoint);
+        if relay {
+            frame["relay"] = json!(true);
         }
         frame
     };
     let request = subscription("subscribe");
     let ready = subscription("subscribed");
     let revoke = message("revoke");
-    let seal_request = message("seal");
-    let sealed = message("sealed");
     let cgroup = process::before_stop(
         async {
             write
@@ -94,7 +104,7 @@ pub(super) async fn attach(
         deadline,
     )
     .await??;
-    let (seal, mut commands) = mpsc::channel::<oneshot::Sender<()>>(1);
+    let (requests, mut commands) = mpsc::channel::<Command>(1);
     type Write = (Vec<u8>, Option<oneshot::Sender<bool>>);
     let (outbound, mut writes) = mpsc::channel::<Write>(2);
     let (fenced, fenced_state) = watch::channel(None);
@@ -112,27 +122,31 @@ pub(super) async fn attach(
         }
     });
     let task = tokio::spawn(async move {
-        let mut pending: Option<oneshot::Sender<()>> = None;
-        let mut seal_requested = false;
+        let mut pending: Option<(Value, oneshot::Sender<()>)> = None;
         let valid_revoke = loop {
             tokio::select! {
                 biased;
                 reply = read.next() => match reply.ok().flatten() {
                     Some(frame) if frame == revoke => break true,
-                    Some(frame) if frame == sealed && pending.is_some() => {
-                        if let Some(ack) = pending.take() {
+                    Some(frame) if pending.as_ref().is_some_and(|(expected, _)| frame == *expected) => {
+                        if let Some((_, ack)) = pending.take() {
                             let _ = ack.send(());
                         }
                     }
                     _ => break false,
                 },
                 command = commands.recv(), if pending.is_none() => {
-                    let Some(ack) = command else { break false };
-                    if seal_requested || outbound.try_send((format!("{seal_request}\n").into_bytes(), None)).is_err() {
+                    let Some((send, receive, turn, ack)) = command else { break false };
+                    let mut request = message(send);
+                    let mut expected = message(receive);
+                    if let Some(turn) = turn {
+                        request["turn_token"] = json!(turn);
+                        expected["turn_token"] = json!(turn);
+                    }
+                    if outbound.try_send((format!("{request}\n").into_bytes(), None)).is_err() {
                         break false;
                     }
-                    seal_requested = true;
-                    pending = Some(ack);
+                    pending = Some((expected, ack));
                 }
             }
         };
@@ -156,7 +170,7 @@ pub(super) async fn attach(
         cgroup,
         task,
         writer,
-        seal,
+        commands: requests,
         fenced: fenced_state,
     })
 }
@@ -198,15 +212,10 @@ async fn operation_bound_revocation_and_control_loss_close_the_fence() {
             assert_eq!(
                 serde_json::from_str::<Value>(&line).unwrap(),
                 json!({"type":"subscribe","operation":"app","generation":"fixture","generation_lock":[1,2],
-                    "shim_endpoint":"/private/operation/relay.sock"})
+                    "relay":true})
             );
-            let endpoint = if mode == "endpoint-mismatch" {
-                "/other/relay.sock"
-            } else {
-                "/private/operation/relay.sock"
-            };
             let reply = json!({"type":"subscribed","operation":"app","generation":"fixture","generation_lock":[1,2],
-                "shim_endpoint":endpoint,"cgroup":"/op"});
+                "relay":mode != "endpoint-mismatch","cgroup":"/op"});
             supervisor
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
@@ -251,7 +260,7 @@ async fn operation_bound_revocation_and_control_loss_close_the_fence() {
                 "app",
                 "fixture",
                 (1, 2),
-                Some("/private/operation/relay.sock"),
+                true,
                 fence,
                 &stop,
                 Instant::now() + std::time::Duration::from_secs(2),

@@ -14,8 +14,10 @@ pub(crate) mod shim;
 mod shim_turn;
 #[cfg(any(test, target_os = "linux"))]
 mod supervisor;
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 mod turn_gate;
+#[cfg(target_os = "linux")]
+pub(crate) mod chat;
 pub(crate) mod upstream;
 
 use calls::Calls;
@@ -247,7 +249,7 @@ fn bad_config() -> Failure {
 pub(crate) fn session_preflight(
     provider: Provider,
     frame: &Map<String, Value>,
-) -> std::result::Result<(), Failure> {
+) -> std::result::Result<(String, Config), Failure> {
     if provider != Provider::Claude {
         return Err(unsupported("Interactive app_tools requires a qualified Claude worker."));
     }
@@ -281,7 +283,10 @@ pub(crate) fn session_preflight(
     }
     let config: Config = serde_json::from_value(config).map_err(|_| bad_config())?;
     config.validate(&server)?;
-    Ok(())
+    if ["system_prompt", "tool_inventory", "app_tool_events"].iter().any(|key| frame.contains_key(*key)) {
+        return Err(unsupported("This app chat option requires separate live evidence."));
+    }
+    Ok((server, config))
 }
 
 fn distinct(items: &[String]) -> bool {
@@ -299,6 +304,10 @@ fn launch(config: &Config, model: Option<&str>, effort: Option<&str>) -> Launch 
 }
 
 fn launch_with_mcp(config: &Config, model: Option<&str>, effort: Option<&str>, mcp: String) -> Launch {
+    launch_named(config, "app", model, effort, mcp)
+}
+
+fn launch_named(config: &Config, server: &str, model: Option<&str>, effort: Option<&str>, mcp: String) -> Launch {
     let base = crate::providers::claude_launch(
         Permission::PromptOnly,
         model,
@@ -327,7 +336,7 @@ fn launch_with_mcp(config: &Config, model: Option<&str>, effort: Option<&str>, m
                 if tools {
                     args.extend([
                         "--allowedTools".into(),
-                        config.qualified().collect::<Vec<_>>().join(","),
+                        config.qualified_for(server).collect::<Vec<_>>().join(","),
                     ]);
                 }
             }
@@ -343,6 +352,16 @@ pub(crate) fn minimum(provider: Provider, platform: platform::Platform) -> Optio
     (provider == Provider::Claude)
         .then(|| crate::evidence::app_tools_minimum(platform, platform::machine()))
         .flatten()
+}
+
+pub(crate) fn chat_minimum(provider: Provider) -> Option<[u32; 3]> {
+    if !cfg!(target_os = "linux") || provider != Provider::Claude
+        || crate::hooks::evidence_off(provider.name(), "interactive_app_tools")
+    {
+        return None;
+    }
+    crate::run_rules::table::APP_CHAT_ROUTES.iter().find_map(|&(os, arch, version)|
+        (os == "linux" && arch == platform::machine()).then_some(version))
 }
 
 pub(crate) fn default_candidate(platform: platform::Platform) -> Option<std::path::PathBuf> {
@@ -395,7 +414,7 @@ pub(crate) async fn discovery(
             return Err(unsupported("Select the enrolled Claude executable explicitly to check app_tools on that candidate.").into());
         }
         let operation = format!("discovery-{}", std::process::id());
-        policy.supervise(&operation, None, stop, deadline).await?;
+        policy.supervise(&operation, false, stop, deadline).await?;
         let profiles = crate::platform::schema_file::profile_directory::ProfileDirectory::new()?;
         let env = policy.environment(crate::operation::isolated_claude_environment(&profiles));
         let result = ACTIVE_POLICY
@@ -462,17 +481,20 @@ pub(crate) async fn run(
         Some(process::before_stop(
             process::bounded_fs("app-shim-reserve", deadline,
                 "The app MCP endpoint could not be reserved.",
-                || shim::Endpoint::reserve().map_err(crate::failure::Error::into_failure)),
+                {
+                    let operation = request.run_id.clone();
+                    move || shim::Endpoint::for_operation(&operation).map_err(crate::failure::Error::into_failure)
+                }),
             stop, deadline,
         ).await??)
     } else {
         None
     };
     #[cfg(target_os = "linux")]
-    let endpoint_path = endpoint.as_ref().map(shim::Endpoint::path);
+    let relay = endpoint.is_some();
     #[cfg(not(target_os = "linux"))]
-    let endpoint_path = None;
-    policy.supervise(&request.run_id, endpoint_path, stop, deadline.min(Instant::now() + startup_budget())).await?;
+    let relay = false;
+    policy.supervise(&request.run_id, relay, stop, deadline.min(Instant::now() + startup_budget())).await?;
     #[cfg(target_os = "linux")]
     let run = match &endpoint {
         Some(_) => launch_with_mcp(config, model, effort, r#"{"mcpServers":{}}"#.to_owned()),

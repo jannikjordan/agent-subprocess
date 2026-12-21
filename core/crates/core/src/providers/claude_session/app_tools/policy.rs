@@ -203,6 +203,13 @@ impl Policy {
         stop: &Stop,
         deadline: Instant,
     ) -> CoreResult<Arc<Self>> {
+        Self::acquire_for(platform, executable, cwd, stop, deadline, false).await
+    }
+
+    pub(super) async fn acquire_for(
+        platform: Platform, executable: Option<&[String]>, cwd: Option<&Path>,
+        stop: &Stop, deadline: Instant, chat: bool,
+    ) -> CoreResult<Arc<Self>> {
         let source = Sources::host(platform).ok_or_else(|| {
             unsupported("Claude app_tools cannot resolve this worker's managed policy.")
         })?;
@@ -216,6 +223,7 @@ impl Policy {
                     executable.as_deref(),
                     cwd.as_deref(),
                     deadline,
+                    chat,
                 )
             })
             .await?;
@@ -234,10 +242,18 @@ impl Policy {
         executable: Option<&[String]>,
         cwd: Option<&Path>,
         deadline: Instant,
+        chat: bool,
     ) -> Result<Self, Failure> {
         let (permit, lock_id) = source.lock_current()?;
         let record = source.read(deadline)?;
         drop(permit);
+        let deadline = if chat {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| unverified())?;
+            let remaining = Duration::from_secs(record.expires_at).saturating_sub(now);
+            Instant::now().checked_add(remaining.saturating_sub(Duration::from_secs(2))).ok_or_else(unverified)?
+        } else {
+            deadline
+        };
         let policy = Self {
             source,
             record,
@@ -269,6 +285,11 @@ impl Policy {
         Ok(policy)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
     pub(super) fn argv(&self) -> Vec<OsString> {
         process::command(
             &[self.record.executable.as_os_str().into()],
@@ -298,7 +319,7 @@ impl Policy {
         Ok(())
     }
 
-    pub(super) async fn supervise(&self, operation: &str, endpoint: Option<&Path>, stop: &Stop, deadline: Instant) -> CoreResult<()> {
+    pub(super) async fn supervise(&self, operation: &str, relay: bool, stop: &Stop, deadline: Instant) -> CoreResult<()> {
         #[cfg(test)]
         if self.source.fixture {
             return Ok(());
@@ -307,9 +328,8 @@ impl Policy {
         {
             let socket = self.source.record.with_extension("sock");
             let stream = super::supervisor::connect(&socket, stop, deadline).await?;
-            let endpoint = endpoint.map(|path| path.to_str().ok_or_else(unverified)).transpose()?;
             let control = super::supervisor::attach(
-                stream, operation, &self.record.policy_generation, self.lock_id, endpoint, self.revoked.clone(), stop, deadline,
+                stream, operation, &self.record.policy_generation, self.lock_id, relay, self.revoked.clone(), stop, deadline,
             ).await?;
             let path = control.cgroup.clone();
             let containment = process::bounded_fs("app-cgroup-enrollment", deadline,
@@ -319,9 +339,20 @@ impl Policy {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (operation, endpoint, stop, deadline);
+            let _ = (operation, relay, stop, deadline);
             Err(unsupported("This platform has no qualified app tools supervisor channel.").into())
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn turn(&self, opening: bool, token: &str, stop: &Stop, deadline: Instant) -> CoreResult<()> {
+        #[cfg(test)]
+        if self.source.fixture {
+            return self.while_live(|| ()).ok_or_else(|| super::revoked().into());
+        }
+        let control = self.supervisor.lock().unwrap().as_ref()
+            .map(|state| Arc::clone(&state.control)).ok_or_else(unverified)?;
+        control.turn(opening, token, stop, deadline).await
     }
 
     #[cfg(target_os = "linux")]

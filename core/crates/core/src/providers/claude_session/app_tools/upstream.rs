@@ -30,6 +30,8 @@ pub(crate) struct LaunchAdmission {
     cwd: PathBuf,
     #[cfg(target_os = "linux")]
     executable: std::fs::File,
+    #[cfg(target_os = "linux")]
+    source_identity: (u64, u64),
 }
 
 impl LaunchAdmission {
@@ -40,8 +42,8 @@ impl LaunchAdmission {
     ) -> Result<(Arc<Self>, Spec), Failure> {
         validate_selection(&config.command, &config.args)?;
         #[cfg(target_os = "linux")]
-        let (command, executable) = {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let (command, executable, source_identity) = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
             let command =
                 std::fs::canonicalize(&config.command).map_err(|_| invalid_executable())?;
             let executable = std::fs::OpenOptions::new()
@@ -53,7 +55,7 @@ impl LaunchAdmission {
             if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
                 return Err(invalid_executable());
             }
-            (command.into_os_string(), executable)
+            (command.into_os_string(), sealed_copy(&executable)?, (meta.dev(), meta.ino()))
         };
         #[cfg(not(target_os = "linux"))]
         let command = OsString::from(&config.command);
@@ -64,6 +66,8 @@ impl LaunchAdmission {
             cwd: cwd.to_owned(),
             #[cfg(target_os = "linux")]
             executable,
+            #[cfg(target_os = "linux")]
+            source_identity,
         });
         admission.check_executable()?;
         let spec = Spec {
@@ -94,13 +98,10 @@ impl LaunchAdmission {
         {
             use std::os::unix::fs::MetadataExt;
             let identity = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
-            let pinned = self
-                .executable
-                .metadata()
-                .map_err(|_| invalid_executable())?;
+            let pinned = self.source_identity;
             let current =
                 std::fs::symlink_metadata(executable).map_err(|_| invalid_executable())?;
-            if !current.is_file() || identity(pinned) != identity(current) {
+            if !current.is_file() || pinned != identity(current) {
                 return Err(invalid_executable());
             }
         }
@@ -115,6 +116,30 @@ impl LaunchAdmission {
     pub(crate) fn executable(&self) -> &std::fs::File {
         &self.executable
     }
+}
+
+#[cfg(target_os = "linux")]
+fn sealed_copy(mut source: &std::fs::File) -> Result<std::fs::File, Failure> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    const LIMIT: u64 = 256 * 1024 * 1024;
+    // SAFETY: the name is NUL terminated and the returned fd is owned here.
+    let fd = unsafe { libc::memfd_create(c"agent-upstream".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if fd < 0 {
+        return Err(invalid_executable());
+    }
+    let mut snapshot = unsafe { std::fs::File::from_raw_fd(fd) };
+    let bytes = std::io::copy(&mut source.by_ref().take(LIMIT + 1), &mut snapshot)
+        .map_err(|_| invalid_executable())?;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    // SAFETY: both calls operate on the open snapshot descriptor only.
+    if bytes == 0 || bytes > LIMIT || unsafe {
+        libc::fchmod(snapshot.as_raw_fd(), 0o500) != 0
+            || libc::fcntl(snapshot.as_raw_fd(), libc::F_ADD_SEALS, seals) != 0
+    } {
+        return Err(invalid_executable());
+    }
+    Ok(snapshot)
 }
 
 fn invalid_executable() -> Failure {

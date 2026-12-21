@@ -1359,6 +1359,7 @@ struct EventCredit {
 
 #[derive(Default)]
 struct Queue {
+    app_policy: Option<Arc<app_tools::Policy>>,
     credit: Option<EventCredit>,
     ordinary_count: usize,
     close_id: Option<String>,
@@ -1543,6 +1544,10 @@ pub struct Writer {
 }
 
 impl Writer {
+    pub(crate) fn fence_app_session(&self, policy: Arc<app_tools::Policy>) {
+        self.with_queue(|queue| queue.app_policy = Some(policy));
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())),
@@ -1965,11 +1970,15 @@ impl Writer {
 }
 
 fn hello() -> Value {
+    let mut features = FEATURES.to_vec();
+    if app_tools::chat_minimum(Provider::Claude).is_some() {
+        features.push("interactive_app_tools");
+    }
     json!({
         "type": "hello",
         "protocol": PROTOCOL,
         "core_version": env!("CARGO_PKG_VERSION"),
-        "features": FEATURES,
+        "features": features,
     })
 }
 
@@ -2069,6 +2078,30 @@ fn write_frames(
                 };
                 sequence = next_sequence;
                 frame["sequence"] = json!(sequence);
+                let app = lock.lock().unwrap().app_policy.clone();
+                let completed = frame["kind"] == "turn_finished" && frame["data"]["outcome"] == "completed";
+                if let Some(policy) = app
+                    && (completed || frame["kind"] == "answer_delta")
+                {
+                    if output.flush().is_err() {
+                        return;
+                    }
+                    let mut bytes = serde_json::to_vec(&frame).expect("serializable app session frame");
+                    bytes.push(b'\n');
+                    let result = publication
+                        .ok_or_else(|| app_tools::unsupported("App chat requires an atomic output pipe."))
+                        .and_then(|publish| publish(&policy, &bytes));
+                    match result {
+                        Ok(()) => continue,
+                        Err(error) if completed => {
+                            frame["data"] = json!({"outcome":"failed","error":error.to_json()});
+                        }
+                        Err(_) => {
+                            sequence -= 1;
+                            continue;
+                        }
+                    }
+                }
                 if frame["kind"] == "command_result" {
                     let negotiated = shared.0.lock().unwrap().credit.is_some();
                     if negotiated
@@ -2110,6 +2143,25 @@ fn write_frames(
                 continue;
             }
             (None, Some(mut finished)) => {
+                let app = lock.lock().unwrap().app_policy.clone();
+                if let Finished::Other(frame) = &mut finished
+                    && frame["session"]["status"] == "closed"
+                    && let Some(policy) = app
+                {
+                    if output.flush().is_err() {
+                        return;
+                    }
+                    let mut bytes = serde_json::to_vec(&frame).expect("serializable app session completion");
+                    bytes.push(b'\n');
+                    let result = publication
+                        .ok_or_else(|| app_tools::unsupported("App chat requires an atomic output pipe."))
+                        .and_then(|publish| publish(&policy, &bytes));
+                    match result {
+                        Ok(()) => return,
+                        Err(error) => frame["session"]["error"] = error.to_json(),
+                    }
+                    frame["session"]["status"] = json!("failed");
+                }
                 if let (Some(error), Finished::Other(frame)) = (undelivered_auth, &mut finished)
                     && frame["auth"]["outcome"] == "succeeded"
                 {

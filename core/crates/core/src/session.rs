@@ -42,6 +42,7 @@ pub(crate) const CONTROL_QUEUE: usize = protocol::WRITER_QUEUE + 2;
 type Result<T> = std::result::Result<T, Failure>;
 
 pub(crate) struct OpenSession {
+    pub(crate) app: Option<(String, claude_session::app_tools::Config)>,
     pub(crate) cwd: String,
     pub(crate) executable: Option<Vec<String>>,
     pub(crate) mode: String,
@@ -141,12 +142,12 @@ fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
 
 impl OpenSession {
     fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
-        if frame.get("permissions").and_then(Value::as_str) == Some("app_tools") {
-            claude_session::app_tools::session_preflight(provider, &frame)?;
-            return Err(claude_session::app_tools::unsupported(
-                "Interactive app_tools is pending live qualification on this worker.",
-            ));
-        }
+        let app = if frame.get("permissions").and_then(Value::as_str) == Some("app_tools") {
+            claude_session::app_tools::chat_minimum(provider).ok_or_else(||
+                claude_session::app_tools::unsupported("Interactive app_tools is pending live qualification on this worker."))?;
+            Some(claude_session::app_tools::session_preflight(provider, &frame)?)
+        } else { None };
+        if app.is_none() {
         if ["app_tools", "host_policy_attested", "system_prompt", "tool_inventory", "app_tool_events"]
             .iter().any(|key| frame.contains_key(*key))
         {
@@ -170,7 +171,8 @@ impl OpenSession {
         {
             return Err(invalid());
         }
-        let (mode, acknowledged) = mode_request(&frame)?;
+        }
+        let (mode, acknowledged) = if app.is_some() { ("ask", false) } else { mode_request(&frame)? };
         validate_mode(provider, mode, acknowledged)?;
         let optional = |key| protocol::string_if_present(&frame, key).map_err(|()| invalid());
         let title = optional("title")?;
@@ -240,6 +242,7 @@ impl OpenSession {
                 Failure::new("invalid_request", "Choose an existing working directory.")
             })?;
         Ok(Self {
+            app,
             cwd: cwd.into_os_string().into_string().map_err(|_| invalid())?,
             executable,
             mode: mode.to_owned(),
@@ -897,6 +900,10 @@ impl Drop for ProviderEvents {
 }
 
 pub(crate) trait Adapter {
+    fn app_policy(&self) -> Option<Arc<claude_session::app_tools::Policy>> {
+        None
+    }
+
     /// The store used by this adapter's provider process.
     fn store(&self, provider: Provider, cwd: &Path) -> Store;
 
@@ -977,11 +984,20 @@ impl Transport {
 }
 
 async fn adapter(
+    operation: &str,
     provider: Provider,
     request: &OpenSession,
     stop: &Stop,
     startup: Instant,
 ) -> Result<Box<dyn Adapter>> {
+    if request.app.is_some() {
+        #[cfg(target_os = "linux")]
+        return Ok(Box::new(claude_session::app_tools::chat::prepare(operation, request, stop, startup).await
+            .map_err(crate::failure::Error::into_failure)?));
+        #[cfg(not(target_os = "linux"))]
+        return Err(unsupported());
+    }
+    let _ = operation;
     #[cfg(test)]
     if let Some(path) = one_turn::adapter_path() {
         return Ok(Box::new(scripted::load(&path)?));
@@ -1053,7 +1069,7 @@ async fn run_open(
         let (adapter, claim, modes) = {
             let (cancel, prep_stop) = crate::process::stop_channel();
             let prep = async {
-                let adapter = adapter(id.provider, &request, &prep_stop, startup).await?;
+                let adapter = adapter(&id.run_id, id.provider, &request, &prep_stop, startup).await?;
                 let modes = adapter.permission_modes();
                 require_mode_mapping(&request.mode, modes)?;
                 let store = adapter.store(id.provider, Path::new(&request.cwd));
@@ -1095,6 +1111,9 @@ async fn run_open(
     .await;
     let (outcome, native_id) = match prepared {
         Ok(Some((adapter, request, startup, claim, modes))) => {
+            if let Some(policy) = adapter.app_policy() {
+                writer.fence_app_session(policy);
+            }
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState {
                 policy: request.approval_policy.clone(),
@@ -1686,6 +1705,7 @@ impl<'a> Session<'a> {
         let mode = (kind == "set_mode").then(|| mode_request(&frame));
         let rejection = match kind {
             _ if self.closing => session_closing(),
+            "set_mode" | "set_title" | "approval_reply" if self.request.app.is_some() => unsupported(),
             kind if self.request.ephemeral
                 && crate::run_rules::PERSISTENT_SESSION_COMMANDS.contains(&kind) =>
             {
@@ -2679,6 +2699,7 @@ mod tests {
             provider: Provider::Codex,
         };
         let request = OpenSession {
+            app: None,
             cwd: ".".into(),
             executable: None,
             mode: "ask".into(),

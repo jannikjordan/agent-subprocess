@@ -438,9 +438,9 @@ def render_python(data: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def app_tools_routes() -> tuple:
+def app_tools_routes(key: str = "app_tools_routes") -> tuple:
     """Passing Claude app_tools cells and their minimum stable versions."""
-    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["app_tools_routes"]
+    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))[key]
     result = {}
     for row in rows:
         key = (row["os"], row["arch"])
@@ -576,6 +576,9 @@ def render_rust(data: dict) -> str:
     app_routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
                            for os, arch, version in app_tools_routes())
     lines.append(f"pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[{app_routes}];")
+    chat_routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
+                            for os, arch, version in app_tools_routes("app_chat_routes"))
+    lines.append(f"pub(crate) const APP_CHAT_ROUTES: &[(&str, &str, [u32; 3])] = &[{chat_routes}];")
     native = native_tool_rules()
     tools = ", ".join(f"({rust_str(name)}, {rust_strs(providers)})" for name, providers in native["tools"].items())
     lines.append(f"pub(super) const NATIVE_TOOLS: &[(&str, &[&str])] = &[{tools}];")
