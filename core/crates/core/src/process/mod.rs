@@ -16,9 +16,7 @@ use std::pin::Pin;
 use std::sync::mpsc as sync_mpsc;
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicU8, Ordering}};
 use std::time::Duration;
-#[cfg(unix)]
-use tokio::io::AsyncWrite;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
