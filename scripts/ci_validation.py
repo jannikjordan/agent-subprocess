@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -22,6 +23,11 @@ STAGING_BASE = "ci/bot-pr-base"
 SYNC_RUN_WAIT = 95 * 60
 SYNC_RECEIPT_WAIT = 120
 SYNC_POLL = 30
+# GitHub handles a PR event a few seconds after its cause and filters it by the
+# base the PR has by then, so a retarget waits for the pending events.
+SYNC_EVENT_SETTLE = 30
+SYNC_MERGE_WAIT = 3 * 60
+SYNC_MERGE_PAUSE = 10
 STATUS_ATTEMPTS = 3
 STATUS_RETRY_DELAY = 5
 MISSING_STATUS = "missing the commit status of its dispatched run"
@@ -122,9 +128,15 @@ def status_target(run: dict) -> str:
     return f"{url}/attempts/{run['run_attempt']}"
 
 
-def post_status(repo: str, sha: str, base: str, state: str, description: str, target: str) -> None:
-    """Post a required commit status, retrying a bounded number of times."""
+def post_status(
+    repo: str, sha: str, base: str, state: str, description: str, verify: Callable[[], str],
+) -> None:
+    """Post a required commit status, retrying a bounded number of times.
+
+    `verify` runs before every attempt and returns the status's target URL.
+    """
     for attempt in range(1, STATUS_ATTEMPTS + 1):
+        target = verify()
         try:
             api(
                 repo, f"statuses/{sha}", "--method", "POST",
@@ -166,7 +178,7 @@ def publish_status(repo: str, number: int, base: str, sha: str, state: str) -> N
         "html_url": f"{server}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
         "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
     })
-    post_status(repo, sha, base, state, f"{'Release' if release else 'Sync'} PR #{number}", target)
+    post_status(repo, sha, base, state, f"{'Release' if release else 'Sync'} PR #{number}", lambda: target)
 
 
 def matches_head(pr: dict, base: str, sha: str) -> bool:
@@ -505,7 +517,10 @@ def update_sync_pr(repo: str, main: str) -> tuple[int, str, str]:
     if not sync_ref_is_owned(repo, old, main, pr):
         raise ValueError(f"Refusing to overwrite {SYNC_BRANCH} without main history or a matching bot PR.")
     head = sync_commit(main, pr["number"]) if pr is not None else ""
-    if (pr is None or old != head) and not git("ls-remote", "--refs", "origin", f"refs/heads/{STAGING_BASE}"):
+    # Marking a draft ready on dev would start PR runs that wait for approval.
+    parked_draft = pr is not None and bool(pr.get("draft")) and pr["base"]["ref"] == "dev"
+    staging = pr is None or old != head or parked_draft
+    if staging and not git("ls-remote", "--refs", "origin", f"refs/heads/{STAGING_BASE}"):
         raise ValueError(f"Create the required staging branch {STAGING_BASE} before preparing a sync PR.")
     if pr is None:
         # Start at a known commit until GitHub assigns the PR number. A retry
@@ -525,7 +540,7 @@ def update_sync_pr(repo: str, main: str) -> tuple[int, str, str]:
     head = head or sync_commit(main, number)
     path = f"pulls/{number}"
     try:
-        if old != head:
+        if old != head or parked_draft:
             if pr["base"]["ref"] == "dev":
                 # GitHub must see the synchronize event on the staging base.
                 if not pr.get("draft"):
@@ -540,12 +555,14 @@ def update_sync_pr(repo: str, main: str) -> tuple[int, str, str]:
                 if not (is_sync_pr(pr, repo, base=STAGING_BASE) and matches_head(pr, STAGING_BASE, old)
                         and pr.get("draft") and pr["state"] == "open"):
                     raise ValueError("The sync PR changed while staging it.")
+        if old != head:
             git("push", f"--force-with-lease={SYNC_REF}:{old}", "origin", f"{head}:{SYNC_REF}")
-        # A bot's PR event on dev waits for a maintainer's approval. Marking
-        # ready on the staging base and retargeting afterwards starts no run.
+        # A bot's PR event on dev waits for a maintainer's approval, so push
+        # and mark ready on the staging base, then retarget.
         if pr.get("draft"):
             github("pr", "ready", str(number), "--repo", repo)
         if pr["base"]["ref"] == STAGING_BASE:
+            time.sleep(SYNC_EVENT_SETTLE)
             pr = api(repo, path, "--method", "PATCH", "-f", "base=dev")
             if not (is_sync_pr(pr, repo) and pr["state"] == "open"):
                 raise ValueError("The sync PR changed while targeting dev.")
@@ -658,47 +675,66 @@ def wait_for_sync_status(repo: str, number: int, main: str, head: str) -> str:
     raise ValueError(f"Sync PR #{number} at {head} did not publish ci-ok (dev) after two attempts ({verdict}).")
 
 
-def reuse_release_verdict(repo: str, number: int, main: str, head: str) -> dict | None:
-    """Publish ci-ok (dev) from the release verdict when the sync tree already passed it.
+def release_evidence(repo: str, number: int, main: str, head: str) -> tuple[dict, str]:
+    """Prove live that the release already tested the sync tree.
 
-    Return the verified live sync PR, or None when the sync suite has to run.
+    Return the open sync PR and the link of the release verdict's run.
     """
+    parents = git("show", "-s", "--format=%P", main).split()
+    if len(parents) != 2:
+        raise ValueError("The selected main commit is not a release merge.")
+    before, released = parents
+    # A PR run tests the head merged into the main tip of its time. Main only
+    # moves forward, so a head containing the last tip was tested as its own tree.
+    if not is_ancestor(before, released):
+        raise ValueError("The released head was not up to date with main.")
+    if git("rev-parse", f"{head}^{{tree}}") != git("rev-parse", f"{released}^{{tree}}"):
+        raise ValueError("The sync tree differs from the released head's tree.")
+    merged = [
+        pr for pr in paged(repo, f"commits/{released}/pulls")
+        if pr["merged_at"] and pr["merge_commit_sha"] == main and matches_head(pr, "main", released)
+        and same_repo(pr, repo) and pr["head"]["ref"].startswith("release/")
+    ]
+    if len(merged) != 1:
+        raise ValueError(f"No single release PR merged {released} as {main}.")
+    state, run = head_verdict(repo, merged[0], released)
+    if state != "success":
+        raise ValueError(f"{status_context('main')} of release PR #{merged[0]['number']} is {state}.")
+    live = api(repo, f"pulls/{number}")
+    if sync_pr_state(live, repo, main, head) != "open" or live["mergeable"] is False:
+        raise ValueError(f"Sync PR #{number} is merged or conflicting.")
+    git("fetch", "origin", "refs/heads/dev")
+    if not (is_ancestor("FETCH_HEAD", main) and is_ancestor(live["base"]["sha"], main)):
+        raise ValueError("Dev has commits that the release did not test.")
+    return live, status_target(run)
+
+
+def merge_on_release_verdict(repo: str, number: int, main: str, head: str) -> str | None:
+    """Publish ci-ok (dev) from the release verdict and merge, or return None to run the suite."""
+    def evidence() -> tuple[dict, str]:
+        return release_evidence(repo, number, main, head)
+
     try:
-        parents = git("show", "-s", "--format=%P", main).split()
-        if len(parents) != 2:
-            raise ValueError("The selected main commit is not a release merge.")
-        released = parents[1]
-        if git("rev-parse", f"{head}^{{tree}}") != git("rev-parse", f"{released}^{{tree}}"):
-            raise ValueError("The sync tree differs from the released head's tree.")
-        merged = [
-            pr for pr in paged(repo, f"commits/{released}/pulls")
-            if pr["merged_at"] and pr["merge_commit_sha"] == main and matches_head(pr, "main", released)
-            and same_repo(pr, repo) and pr["head"]["ref"].startswith("release/")
-        ]
-        if len(merged) != 1:
-            raise ValueError(f"No single release PR merged {released} as {main}.")
-        state, run = head_verdict(repo, merged[0], released)
-        if state != "success":
-            raise ValueError(f"{status_context('main')} of release PR #{merged[0]['number']} is {state}.")
-        git("fetch", "origin", "refs/heads/dev")
-        if not is_ancestor("FETCH_HEAD", main):
-            raise ValueError("Dev has commits that the release did not test.")
-        live = api(repo, f"pulls/{number}")
-        if sync_pr_state(live, repo, main, head) != "open" or live["mergeable"] is False:
-            raise ValueError(f"Sync PR #{number} is merged or conflicting.")
-        post_status(repo, head, "dev", "success", f"Sync PR #{number}", status_target(run))
+        post_status(repo, head, "dev", "success", f"Sync PR #{number}", lambda: evidence()[1])
+        deadline = time.monotonic() + SYNC_MERGE_WAIT
+        while True:
+            try:
+                live, _ = evidence()
+                return merge_sync_pr(repo, number, main, head, live)
+            except subprocess.CalledProcessError:
+                # GitHub can refuse the merge until it has seen the new status.
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(SYNC_MERGE_PAUSE)
     except (ValueError, KeyError, subprocess.CalledProcessError) as error:
         print(f"Running the sync suite. {error}", flush=True)
         return None
-    return live
 
 
 def finish_sync(repo: str, number: int, main: str, head: str) -> str:
     """Merge the sync PR on the release verdict, or after its own dispatched suite."""
-    live = reuse_release_verdict(repo, number, main, head)
-    if live is not None:
-        return merge_sync_pr(repo, number, main, head, live)
-    return wait_for_sync_status(repo, number, main, head)
+    state = merge_on_release_verdict(repo, number, main, head)
+    return state if state is not None else wait_for_sync_status(repo, number, main, head)
 
 
 def sync_dev(repo: str) -> tuple[str, int, str] | None:
