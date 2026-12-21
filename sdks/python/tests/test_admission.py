@@ -153,7 +153,8 @@ class ImageConstructors(unittest.TestCase):
             output[3] = 0xEF53
             return 0
 
-        with (patch.object(_image_input.os, "uname", return_value=type("Host", (), {"machine": "aarch64"})()),
+        with (patch.object(_image_input.os, "uname", create=True,
+                           return_value=type("Host", (), {"machine": "aarch64"})()),
               patch.object(_image_input.ctypes, "CDLL") as libc):
             libc.return_value.syscall.side_effect = syscall
             self.assertTrue(_image_input._local(90))
