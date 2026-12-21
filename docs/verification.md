@@ -1148,7 +1148,7 @@ during qualification.
 | --- | --- | --- | --- |
 | macOS | Pending | Pending | Pending |
 | Linux | Pending | Pending | Pending |
-| Windows | Pending | Pending | Pending |
+| Windows | Pending | Pending | Closed pending delivery proof |
 
 Use synthetic files to witness one PNG, one JPEG, repeated attachments,
 and a portrait 1080x1920 still. Confirm the effective canonical Haiku ID
@@ -1165,6 +1165,8 @@ The synthetic receipt parser is compiled only into unit tests.
 Production requires a live-qualified native acceptance adapter and a
 matching route receipt. The combined witness must also verify that expiry
 prevents delivery while the inference trigger is blocked on stdin.
+Windows needs proof that the quota deadline holds through completion of
+the overlapped pipe write before the combined route can qualify.
 
 The contained JPEG validator uses `zune-jpeg` 0.5.17 with strict mode and
 platform SIMD disabled. It adds `zune-core` 0.5.5. The previous

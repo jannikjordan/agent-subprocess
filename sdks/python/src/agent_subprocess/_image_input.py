@@ -24,19 +24,29 @@ def _copy(data: object) -> bytes:
 
 
 def _filesystem(fd: int) -> int:
+    # statmount reads the VFS mount and superblock without calling filesystem
+    # operations on the pinned inode. STATMOUNT_BY_FD needs Linux 7.0 or later.
+    if os.uname().machine not in {"x86_64", "aarch64"} or ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise ValueError("Safe image path opens are unavailable. Use ImageInput.from_bytes.")
+    statmount_syscall = 457
+    superblock_basic = 1
+    by_fd = 1
+    # Linux UAPI mnt_id_req and the leading statmount output fields.
+    request = (ctypes.c_uint64 * 4)()
+    request_fields = (ctypes.c_uint32 * 2).from_buffer(request)
+    request_fields[:] = (ctypes.sizeof(request), fd)
+    request[2] = superblock_basic
+    result = (ctypes.c_uint64 * 64)()
     libc = ctypes.CDLL(None, use_errno=True)
-    # Linux statfs starts with a native long containing the filesystem type.
-    buffer = (ctypes.c_long * 256)()
-    if libc.fstatfs(fd, ctypes.byref(buffer)) != 0:
-        raise OSError()
-    return buffer[0] & 0xFFFFFFFF
+    if (libc.syscall(ctypes.c_long(statmount_syscall), ctypes.byref(request), ctypes.byref(result),
+                     ctypes.c_size_t(ctypes.sizeof(result)), by_fd) != 0
+            or not result[1] & superblock_basic):
+        raise ValueError("Safe image path opens are unavailable. Use ImageInput.from_bytes.")
+    return result[3]
 
 
-def _local(fd: int, *, ancestor: bool = False) -> bool:
-    magic = _filesystem(fd)
-    return magic in {0xEF53, 0x58465342, 0x9123683E, 0x01021994} or (
-        ancestor and magic == 0x794C7630
-    )
+def _local(fd: int) -> bool:
+    return _filesystem(fd) in {0xEF53, 0x58465342, 0x9123683E, 0x01021994}
 
 
 def _stamp(info: os.stat_result) -> tuple:
@@ -55,14 +65,16 @@ def _read_linux(parts: tuple[str, ...]) -> bytes:
 
         parent = pin("/")
         pinned = []
-        if not _local(parent, ancestor=True):
+        if not _local(parent):
             raise ValueError("The image source must be on a local filesystem.")
         for index, name in enumerate(parts):
             leaf = index == len(parts) - 1
             handle = pin(name, parent)
+            if not _local(handle):
+                raise ValueError("The image source must be on a local filesystem.")
             current = os.fstat(handle)
             kind = stat.S_ISREG if leaf else stat.S_ISDIR
-            if not kind(current.st_mode) or not _local(handle, ancestor=not leaf):
+            if not kind(current.st_mode):
                 raise ValueError("The image source could not be verified as a local regular file.")
             pinned.append((parent, name, current))
             parent = handle
@@ -78,13 +90,16 @@ def _read_linux(parts: tuple[str, ...]) -> bytes:
         # Reopen the already pinned inode through this process's procfs handle.
         fd = os.open(str(parent), os.O_RDONLY | os.O_NONBLOCK, dir_fd=proc)
         with os.fdopen(fd, "rb") as source:
-            if _stamp(os.fstat(source.fileno())) != _stamp(current):
+            if not _local(source.fileno()) or _stamp(os.fstat(source.fileno())) != _stamp(current):
                 raise ValueError("The image source changed during the read.")
             data = source.read(MAX_IMAGE_BYTES + 1)
             if len(data) != current.st_size or _stamp(os.fstat(source.fileno())) != _stamp(current):
                 raise ValueError("The image source changed during the read.")
         for directory, name, before in reversed(pinned):
-            after = os.fstat(pin(name, directory))
+            handle = pin(name, directory)
+            if not _local(handle):
+                raise ValueError("The image source changed during the read.")
+            after = os.fstat(handle)
             if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
                 raise ValueError("The image source changed during the read.")
         return data

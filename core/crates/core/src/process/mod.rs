@@ -418,7 +418,7 @@ pub enum Output {
 }
 
 /// How a provider process ended.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Exit {
     /// The CLI's exit code, observed within the budget.
     pub code: i32,
@@ -501,7 +501,7 @@ pub async fn run_child(
     .await
 }
 
-type CleanupNotice<'a> = dyn Fn(Option<&Failure>, Option<i32>) + Sync + 'a;
+type CleanupNotice<'a> = dyn Fn(Option<&Failure>, Option<&Exit>) + Sync + 'a;
 
 /// Report delayed cleanup while still holding the process tree.
 pub(crate) async fn run_child_with_settlement(
@@ -510,26 +510,18 @@ pub(crate) async fn run_child_with_settlement(
     stop: &Stop,
     deadline: Instant,
     on_started: Option<&mut dyn FnMut()>,
-    notice: Option<&CleanupNotice<'_>>,
-) -> (Result<Exit>, bool) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let unconfirmed = AtomicBool::new(false);
-    let notify = |primary: Option<&Failure>, code: Option<i32>| {
-        unconfirmed.store(true, Ordering::Release);
-        if let Some(notice) = notice {
-            notice(primary, code);
-        }
-    };
-    let outcome = run_child_observed(
+    notice: &CleanupNotice<'_>,
+) -> Result<Exit> {
+    run_child_observed(
         invocation, on_record, stop, deadline, on_started,
-        restricted_environment(), std::convert::identity, Some(&notify),
-    ).await;
-    (outcome, unconfirmed.load(Ordering::Acquire))
+        restricted_environment(), std::convert::identity, Some(notice),
+    ).await
 }
 
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_UNCONFIRMED_CLEANUP: (&'static str, std::sync::Arc<Notify>);
+    pub(crate) static TEST_SPAWN_REPLY_DELAY: (&'static str, Arc<Notify>, Arc<Notify>);
 }
 
 /// Snapshot used by both the restricted process and its native store lookup.
@@ -593,14 +585,11 @@ async fn run_child_observed<T>(
         (*label == invocation.label).then(|| permit.clone())
     }).ok().flatten();
     let result = interact(&mut child, invocation, on_record, stop, deadline).await;
-    let primary = match &result {
-        Err(Error::Fail(failure)) => Some(failure.clone()),
-        Err(Error::Os(_)) => Some(Failure::protocol("The provider process could not finish.")),
-        Ok(exit) => exit.incomplete().or_else(|| {
-            (exit.code != 0).then(|| Failure::new("provider_error", "The provider process exited unsuccessfully."))
-        }),
-    };
-    let exit_code = result.as_ref().ok().map(|exit| exit.code);
+    let primary = result.as_ref().err().map(|error| match error {
+        Error::Fail(failure) => failure.clone(),
+        Error::Os(error) => crate::failure::os_failure(error),
+    });
+    let exit = notice.and_then(|_| result.as_ref().ok().cloned());
     let outcome = on_exit(result);
     #[cfg(debug_assertions)]
     if hooks::enabled(hooks::EXIT_GATE) {
@@ -608,13 +597,12 @@ async fn run_child_observed<T>(
     }
     let report = || {
         if let Some(notice) = notice {
-            notice(primary.as_ref(), exit_code);
+            notice(primary.as_ref(), exit.as_ref());
         }
     };
     #[cfg(test)]
     if let Some(permit) = delayed_cleanup {
-        report();
-        permit.notified().await;
+        observe_settlement(permit.notified(), Some(&report)).await;
     }
     cleanup_with_notice(&mut child, notice.map(|_| &report as &(dyn Fn() + Sync))).await;
     outcome
@@ -703,8 +691,11 @@ async fn start_child_with_notice(
     if let Err(error) = started {
         let report = || {
             if let Some(notice) = notice {
-                let primary = match &error { Error::Fail(failure) => Some(failure), _ => None };
-                notice(primary, None);
+                let primary = match &error {
+                    Error::Fail(failure) => failure.clone(),
+                    Error::Os(error) => crate::failure::os_failure(error),
+                };
+                notice(Some(&primary), None);
             }
         };
         cleanup_with_notice(&mut child, notice.map(|_| &report as &(dyn Fn() + Sync))).await;
@@ -862,7 +853,7 @@ where
     let stderr = child.stderr.take();
     let mut drain = tokio::spawn(async move {
         let mut sample = Vec::new();
-        read_stderr(stderr, &mut sample, None, None).await;
+        let _ = read_stderr(stderr, &mut sample, None, None, false).await;
         sample
     });
     let outcome = tokio::select! {
@@ -1026,8 +1017,22 @@ async fn spawn_contained_with_status(
         environment: restricted_environment(),
         state: Arc::new(AtomicU8::new(Admission::Checking as u8)),
     });
-    let mut spawn = request_spawn(spec, mode, stop.clone(), deadline, admission.clone())
+    #[cfg(test)]
+    let delay = TEST_SPAWN_REPLY_DELAY.try_with(|(label, ready, permit)| {
+        (*label == spec.label).then(|| (ready.clone(), permit.clone()))
+    }).ok().flatten();
+    let reply = request_spawn(spec, mode, stop.clone(), deadline, admission.clone())
         .map_err(StartFailure::before_spawn)?;
+    let spawn = async {
+        let result = reply.await;
+        #[cfg(test)]
+        if let Some((ready, permit)) = delay {
+            ready.notify_one();
+            permit.notified().await;
+        }
+        result
+    };
+    tokio::pin!(spawn);
     match before_stop(&mut spawn, stop, deadline).await {
         Ok(Ok(Ok(child))) => Ok(child),
         Ok(Ok(Err(error))) => Err(StartFailure::before_spawn(error)),
@@ -1047,9 +1052,20 @@ async fn spawn_contained_with_status(
                     }
                 }
             }
-            // The OS may still be creating the process. Keep the handle so
-            // the tree is reaped before the failure is reported.
-            match spawn.await {
+            // The spawner still owns a possible child. Report the bound while
+            // retaining its reply and taking ownership once it arrives.
+            let spawned = if let Some(notice) = unconfirmed {
+                match tokio::time::timeout(GRACE, &mut spawn).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        notice();
+                        spawn.await
+                    }
+                }
+            } else {
+                spawn.await
+            };
+            match spawned {
                 Ok(Ok(mut child)) => {
                     cleanup_with_notice(&mut child, unconfirmed).await;
                     Err(StartFailure::after_spawn(failure))
@@ -1441,8 +1457,9 @@ async fn interact(
                         &mut sample,
                         Some(deadline),
                         Some(&progress),
+                        matches!(invocation.records, RecordMode::BoundedJson(_)),
                     )
-                    .await)
+                    .await?)
                 },
             )?;
             Ok(stdout_cut || stderr_cut)
@@ -1753,19 +1770,20 @@ async fn read_stderr(
     sample: &mut Vec<u8>,
     deadline: Option<Instant>,
     progress: Option<&ReadProgress>,
-) -> bool {
+    strict: bool,
+) -> io::Result<bool> {
     let Some(mut stderr) = stderr else {
-        return false;
+        return Ok(false);
     };
     let mut chunk = vec![0; 16_384];
     loop {
-        // A read error on a closed pipe is the end of the stream.
-        let size = stderr.read(&mut chunk).await.unwrap_or(0);
+        let read = stderr.read(&mut chunk).await;
         if deadline.is_some_and(|deadline| check_deadline(deadline).is_err()) {
-            return true;
+            return Ok(true);
         }
+        let size = if strict { read? } else { read.unwrap_or(0) };
         if size == 0 {
-            return false;
+            return Ok(false);
         }
         let room = STDERR_SAMPLE.saturating_sub(sample.len());
         sample.extend_from_slice(&chunk[..size.min(room)]);
@@ -1786,18 +1804,28 @@ async fn cleanup(child: &mut Child) {
     cleanup_with_notice(child, None).await;
 }
 
-async fn cleanup_with_notice(child: &mut Child, mut unconfirmed: Option<&(dyn Fn() + Sync)>) {
+async fn cleanup_with_notice(child: &mut Child, unconfirmed: Option<&(dyn Fn() + Sync)>) {
+    observe_settlement(settle_child(child), unconfirmed).await;
+}
+
+async fn observe_settlement(settlement: impl Future<Output = ()>, unconfirmed: Option<&(dyn Fn() + Sync)>) {
+    tokio::pin!(settlement);
+    if let Some(notice) = unconfirmed {
+        if tokio::time::timeout(GRACE + GRACE, &mut settlement).await.is_ok() {
+            return;
+        }
+        notice();
+    }
+    settlement.await;
+}
+
+async fn settle_child(child: &mut Child) {
     if !child.tree.wait_settled(Duration::ZERO).await && child.tree.stop(false).await {
         child.tree.wait_settled(GRACE).await;
     }
     drop((child.stdin.take(), child.stdout.take(), child.stderr.take()));
     let started = Instant::now();
     while !child.tree.kill_and_confirm().await {
-        if started.elapsed() >= GRACE
-            && let Some(notify) = unconfirmed.take()
-        {
-            notify();
-        }
         let pause = if started.elapsed() < BACKOFF_AFTER {
             POLL
         } else {
@@ -2312,9 +2340,11 @@ mod tests {
                         Some(Box::new(data)),
                         &mut sample,
                         Some(Instant::now()),
-                        None
+                        None,
+                        false,
                     )
                     .await
+                    .unwrap()
                 );
                 assert!(sample.is_empty());
             }
@@ -2393,6 +2423,16 @@ mod admission_io_tests {
         assert!(read_records(Some(FailedRead(true)), &mut callback, None,
             RecordMode::BoundedJson(8), deadline, None).await.is_err());
         assert_eq!(replies, 1);
+    }
+
+    #[tokio::test]
+    async fn strict_stderr_rejects_a_read_failure_after_output() {
+        for strict in [false, true] {
+            let mut sample = Vec::new();
+            let result = read_stderr(Some(FailedRead(true)), &mut sample, None, None, strict).await;
+            assert_eq!(result.is_err(), strict);
+            assert_eq!(sample, b"{}\n");
+        }
     }
 
     #[tokio::test(start_paused = true)]

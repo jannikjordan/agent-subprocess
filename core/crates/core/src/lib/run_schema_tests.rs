@@ -1327,6 +1327,7 @@ async fn guard_threshold_refusal_at_run_entry_prevents_inference() {
     assert!(!fake.observations().iter().any(|row| row["kind"] == "run"));
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn combined_image_guard_rechecks_expired_usage_before_release() {
     use crate::auth::{LimitKind, Window, guard::TEST_PROVEN_USAGE};
@@ -1374,4 +1375,105 @@ async fn image_run_keeps_the_run_deadline_when_validation_is_interrupted() {
     assert!(root.join("helper-ready").exists());
     assert_eq!(result["error"]["code"], "timeout");
     assert!(!fake.observations().iter().any(|row| row["kind"] == "session"));
+}
+
+async fn result_during_cleanup(
+    request: RunFrame,
+    label: &'static str,
+    pending_spawn: bool,
+) -> Value {
+    process::start_test_spawner();
+    let writer = Writer::new();
+    let permit = std::sync::Arc::new(tokio::sync::Notify::new());
+    let reply_ready = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (sender, opened) = oneshot::channel();
+    let serve = super::serve(|_, input, _, _| {
+        input.try_send(Inbound::Run(request)).unwrap();
+        sender.send(input).unwrap();
+        Ok((writer.clone(), || {}))
+    });
+    let controller = async {
+        let input = opened.await.unwrap();
+        if pending_spawn {
+            reply_ready.notified().await;
+            input.send(Inbound::Cancel).await.unwrap();
+        }
+        let frame = loop {
+            if let Some(frame) = writer.take_finished_for_test() {
+                break frame;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        permit.notify_one();
+        (frame["result"].clone(), input)
+    };
+    let (code, (result, _input)) = tokio::time::timeout(Duration::from_secs(8), async {
+        if pending_spawn {
+            tokio::join!(process::TEST_SPAWN_REPLY_DELAY.scope((label, reply_ready.clone(), permit.clone()), serve), controller)
+        } else {
+            tokio::join!(process::TEST_UNCONFIRMED_CLEANUP.scope((label, permit.clone()), serve), controller)
+        }
+    }).await.expect("the terminal frame must arrive while cleanup still owns the child");
+    assert_eq!(code, 0);
+    assert!(writer.take_finished_for_test().is_none());
+    result
+}
+
+#[tokio::test]
+async fn delayed_image_cleanup_preserves_validation_and_native_errors() {
+    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::operation::TEST_IMAGE_ROUTE;
+    for (label, expected) in [("image-validator", "image_validation_failed"), ("run", "auth_required")] {
+        let (fake, request) = image_fixture(false);
+        let root = fake.root.path();
+        let helper = if label == "image-validator" {
+            vec![json!({"read_stdin":{}})]
+        } else {
+            let path = root.join("scenario.json");
+            let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            scenario["session"]["script"][6] = json!({"send":{"type":"result", "subtype":"error_during_execution",
+                "is_error":true, "result":"Please log in."}});
+            scenario["session"]["exit_code"] = json!(1);
+            fs::write(path, scenario.to_string()).unwrap();
+            helper_success()
+        };
+        let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(root, helper),
+            TEST_IMAGE_ROUTE.scope((), result_during_cleanup(request, label, false))).await;
+        assert_eq!(result["error"]["code"], expected, "{result}");
+        assert_eq!(result["image_cleanup_error"]["reason"], "process_unsettled");
+    }
+}
+
+#[tokio::test]
+async fn guarded_account_probe_reports_unsettled_before_releasing_ownership() {
+    let fake = Fake::new(Provider::Claude, true, Vec::new(), Vec::new());
+    let mut request = fake.request(None, Permission::PromptOnly);
+    request.usage_guard = crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
+    let result = result_during_cleanup(request, "account", false).await;
+    assert_eq!(result["error"]["code"], "usage_probe_failed", "{result}");
+    assert!(result.get("image_cleanup_error").is_none());
+    assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
+}
+
+#[tokio::test]
+async fn image_run_reports_stalled_spawn_before_receiving_the_handle() {
+    use crate::image_input::validator::TEST_VALIDATOR_ARGV;
+    use crate::operation::TEST_IMAGE_ROUTE;
+    let (fake, request) = image_fixture(false);
+    let root = fake.root.path();
+    let helper = validator_fixture(root, vec![json!({"touch":"helper-ready"}), json!({"sleep_ms":10000})]);
+    let result = TEST_VALIDATOR_ARGV.scope(helper, TEST_IMAGE_ROUTE.scope((),
+        result_during_cleanup(request, "image-validator", true))).await;
+    assert_eq!(result["error"]["code"], "cancelled", "{result}");
+    assert_eq!(result["image_cleanup_error"]["reason"], "process_unsettled");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_refuses_combined_run_before_any_provider_launch() {
+    let (fake, mut request) = image_fixture(false);
+    request.usage_guard = crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
+    let result = crate::operation::TEST_IMAGE_ROUTE.scope((), drive(request, vec![], |_, _| ready(()))).await;
+    assert_eq!(result["error"]["code"], "unsupported_input");
+    assert!(fake.observations().is_empty());
 }

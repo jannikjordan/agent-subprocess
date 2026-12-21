@@ -620,6 +620,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                 or native_tools or combination.difference(("text", *admission_names))
                 or name == "image_input" and info.provider != "claude"):
             return pending
+        if combined and host_os() == "win32":
+            return replace(pending, message="Windows trigger delivery has no verified quota deadline bound.")
         if name not in hello:
             return replace(pending, message=f"Upgrade the SDK and bundled core together for {name}.")
         evidence_names = ("usage_headroom_with_images", *admission_names) if combined else (name,)

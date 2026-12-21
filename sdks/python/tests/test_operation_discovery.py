@@ -162,6 +162,27 @@ class OperationDiscoveryTest(unittest.TestCase):
         self.assertFalse(statuses(candidate, selected=("image_input",))["usage_headroom"].available)
         self.assertEqual(statuses(candidate, permissions="user_cli")["usage_headroom"].code, "limit_unsupported")
 
+    def test_windows_combined_route_requires_trigger_delivery_proof(self):
+        from agent_subprocess import _run_rules
+
+        candidate = entry('claude', bits=(*BITS, 'usage_headroom', 'image_input'))
+        facts = dict(candidate._feature_checks)
+        run = dict(facts['run'])
+        names = ('usage_headroom', 'image_input')
+        run['route_checks'] = (*run['route_checks'], *(
+            (f'prompt_only/ephemeral/{name}', None) for name in names
+        ))
+        facts['run'] = tuple(run.items())
+        object.__setattr__(candidate, '_feature_checks', tuple(facts.items()))
+        rows = tuple((name, 'claude', 'win32', 'prompt_only', 'ephemeral', window, (0, 100, 0), 'haiku')
+                     for name, window in [('usage_headroom', 'session'), ('usage_headroom', 'weekly'),
+                                          ('image_input', ''), ('usage_headroom_with_images', '')])
+        with patch.object(_run_rules, 'host_os', return_value='win32'), patch.object(_run_rules._tables, 'ADMISSION_ROUTES', rows):
+            self.assertTrue(statuses(candidate)['image_input'].available)
+            combined = statuses(candidate, selected=('usage_headroom',))['image_input']
+        self.assertFalse(combined.available)
+        self.assertEqual(combined.code, 'unsupported_input')
+
     def test_previous_provider_pickle_layout_restores_auth_inventory(self):
         previous_state = [
             "claude", None, None, False, "unknown", None, (), "not_requested", None, (),

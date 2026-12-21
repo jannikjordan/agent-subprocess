@@ -7,6 +7,7 @@ use crate::process::{
     RecordMode, restricted_environment, run_child_with_settlement, settle_orphans,
 };
 use crate::usage_headroom::{Clock, Guard, Snapshot};
+#[cfg(test)]
 use std::time::Duration;
 
 pub(crate) fn probe_failed() -> Failure {
@@ -30,6 +31,7 @@ async fn settle_probe(
     probe: &mut dyn ControlProbe,
     stop: &Stop,
     deadline: Instant,
+    cleanup: &crate::operation::RunCleanup<'_>,
 ) -> Result<()> {
     let initial = probe.initial();
     let mut reply = |record: &[u8]| probe.handle(record);
@@ -41,35 +43,67 @@ async fn settle_probe(
         records: RecordMode::BoundedJson(MAX_STATUS_BYTES),
         label: hook_label!("usage-guard"),
     };
-    let (outcome, unconfirmed) =
-        run_child_with_settlement(invocation, &mut reply, stop, deadline, None, None).await;
-    let outcome = outcome.and_then(|exit| exit.complete());
-    let settled = settle_orphans(deadline.min(Instant::now() + Duration::from_secs(1))).await;
-    settled_probe_result(outcome, unconfirmed || settled.is_err(), stop, deadline)
+    let exit = run_probe(invocation, &mut reply, stop, deadline, cleanup).await?;
+    if exit.code != 0 {
+        return Err(probe_failed().into());
+    }
+    Ok(())
 }
 
-pub(super) fn settled_probe_result(
+pub(super) async fn run_probe(
+    invocation: Invocation<'_>,
+    collect: &mut dyn FnMut(&[u8]) -> std::result::Result<Reply, Failure>,
+    stop: &Stop,
+    deadline: Instant,
+    cleanup: &crate::operation::RunCleanup<'_>,
+) -> Result<crate::process::Exit> {
+    let report = |primary: Option<&Failure>| {
+        let failure = if let Some(primary) = primary.filter(|failure| {
+            matches!(failure.code, "cancelled" | "timeout" | "auth_required" | "subscription_required" | "auth_check_failed")
+        }) {
+            primary.clone()
+        } else if stop.is_set() {
+            Failure::cancelled()
+        } else {
+            crate::process::check_deadline(deadline).err().unwrap_or_else(probe_failed)
+        };
+        cleanup.probe_unsettled(failure);
+    };
+    let outcome = run_child_with_settlement(
+        invocation, collect, stop, deadline, None,
+        &|primary, exit| {
+            let incomplete = exit.and_then(crate::process::Exit::incomplete);
+            report(primary.or(incomplete.as_ref()));
+        },
+    ).await;
+    let outcome = outcome.and_then(|exit| exit.complete());
+    let primary = match &outcome { Err(Error::Fail(failure)) => Some(failure), _ => None };
+    while settle_orphans(deadline.min(Instant::now())).await.is_err() {
+        report(primary);
+    }
+    settled_probe_result(outcome, cleanup.reported(), stop, deadline)
+}
+
+fn settled_probe_result(
     outcome: Result<crate::process::Exit>,
     unconfirmed: bool,
     stop: &Stop,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<crate::process::Exit> {
     if stop.is_set() {
         return Err(Failure::cancelled().into());
     }
     crate::process::check_deadline(deadline)?;
     match outcome {
-        Err(error) if matches!(error.code(), Some("timeout" | "cancelled")) => Err(error),
-        _ if unconfirmed => Err(probe_failed().into()),
-        Ok(exit) if exit.code == 0 => Ok(()),
         Err(error)
             if matches!(
                 error.code(),
-                Some("auth_required" | "subscription_required" | "auth_check_failed")
+                Some("timeout" | "cancelled" | "auth_required" | "subscription_required" | "auth_check_failed")
             ) =>
         {
             Err(error)
         }
+        Ok(exit) if !unconfirmed => Ok(exit),
         _ => Err(probe_failed().into()),
     }
 }
@@ -490,6 +524,7 @@ pub(crate) async fn preflight(
     guard: &Guard,
     stop: &Stop,
     deadline: Instant,
+    cleanup: &crate::operation::RunCleanup<'_>,
 ) -> Result<Snapshot> {
     #[cfg(test)]
     if let Ok((readings, lifetime)) = TEST_PROVEN_USAGE.try_with(Clone::clone) {
@@ -503,7 +538,7 @@ pub(crate) async fn preflight(
                 ..Default::default()
             };
             let argv = command(argv, account_launch(provider, probe_cwd)?.argv());
-            settle_probe(&argv, probe_cwd, &mut probe, stop, deadline).await?;
+            settle_probe(&argv, probe_cwd, &mut probe, stop, deadline, cleanup).await?;
             if !matches!(probe.step, CodexStep::Finished) {
                 return Err(probe_failed().into());
             }
@@ -517,14 +552,14 @@ pub(crate) async fn preflight(
                 provider.store(&restricted_environment(), task_cwd),
             );
             let original =
-                claude_account_with(argv, task_cwd, stop, deadline, Some(&store), true).await?;
+                claude_account_with(argv, task_cwd, stop, deadline, Some(&store), Some(cleanup)).await?;
             claude_subscription_plan(original)?;
             if store.bound_path().is_none() {
                 return Err(unverified().into());
             }
             let probe_argv = command(argv, claude_usage_launch().argv());
             let mut probe = ClaudeProbe::default();
-            settle_probe(&probe_argv, task_cwd, &mut probe, stop, deadline).await?;
+            settle_probe(&probe_argv, task_cwd, &mut probe, stop, deadline, cleanup).await?;
             let (received, windows) = probe.sample.take().ok_or_else(probe_failed)?;
             let sent = probe.sent.ok_or_else(probe_failed)?;
             // get_usage currently supplies neither generation binding nor

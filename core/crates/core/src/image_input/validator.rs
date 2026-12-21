@@ -1,10 +1,8 @@
 //! The validator runs in a separate contained invocation of the core.
 
 use super::{Image, MAX_ENCODED, digit, parse};
-use crate::failure::{Error, Failure, Result};
-use crate::process::{
-    Invocation, RecordMode, Reply, Stop, run_child_with_settlement, settle_orphans,
-};
+use crate::failure::{Failure, Result};
+use crate::process::{Exit, Invocation, RecordMode, Reply, Stop, run_child_with_settlement, settle_orphans};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Cursor, Read};
@@ -58,14 +56,15 @@ pub(crate) async fn validate(
     cwd: &Path,
     stop: &Stop,
     deadline: Instant,
-    cleanup: &super::CleanupReport<'_>,
+    cleanup: &crate::operation::RunCleanup<'_>,
 ) -> Result<Vec<Media>> {
     let executable = std::env::current_exe().map_err(|_| failed())?;
     let argv = vec![executable.into_os_string(), FLAG.into()];
     #[cfg(test)]
     let argv = TEST_VALIDATOR_ARGV.try_with(Clone::clone).unwrap_or(argv);
-    let mut reply = None;
+    let reply = std::sync::Mutex::new(None);
     let mut collect = |record: &[u8]| {
+        let mut reply = reply.lock().unwrap();
         if record.len() > 100 || reply.is_some() {
             return Err(failed());
         }
@@ -73,11 +72,11 @@ pub(crate) async fn validate(
         if media.len() != images.len() {
             return Err(failed());
         }
-        reply = Some(media);
+        *reply = Some(media);
         Ok(Reply::Nothing)
     };
     let batch = (Instant::now() + BATCH_LIMIT).min(deadline);
-    let (exit, unconfirmed) = run_child_with_settlement(
+    let exit = run_child_with_settlement(
         Invocation {
             argv: &argv,
             cwd,
@@ -90,43 +89,44 @@ pub(crate) async fn validate(
         stop,
         batch,
         None,
-        Some(&|primary, code| {
-            let failure = match (primary, code) {
-                (Some(error), _)
-                    if error.code == "cancelled"
-                        || (error.code == "timeout" && batch == deadline) =>
-                {
-                    Some(error.clone())
-                }
-                (_, Some(INVALID_MEDIA)) => Some(invalid_media()),
-                (None, Some(0) | None) => None,
-                _ => Some(failed()),
-            };
-            cleanup.process_unsettled(failure.as_ref());
-        }),
+        &|primary, exit| {
+            let failure = validation_failure(primary, exit, reply.lock().unwrap().is_some(), batch == deadline);
+            cleanup.image_unsettled(failure.as_ref());
+        },
     )
     .await;
-    let exit = exit.and_then(|exit| exit.complete()).map_err(|error| {
-        if error.code() == Some("cancelled")
-            || (error.code() == Some("timeout") && batch == deadline)
-        {
-            error
-        } else {
-            Error::from(failed())
-        }
-    })?;
-    let validated = match (exit.code, reply) {
-        (0, Some(media)) => Ok(media),
-        (INVALID_MEDIA, None) => Err(invalid_media()),
-        _ => Err(failed()),
+    let reply = reply.into_inner().unwrap();
+    let validated = match exit {
+        Ok(exit) => match validation_failure(None, Some(&exit), reply.is_some(), batch == deadline) {
+            Some(failure) => Err(failure),
+            None => reply.ok_or_else(failed),
+        },
+        Err(error) => Err(validation_failure(Some(&error.into_failure()), None, false, batch == deadline)
+            .unwrap_or_else(failed)),
     };
     while settle_orphans(batch.min(Instant::now())).await.is_err() {
-        cleanup.process_unsettled(validated.as_ref().err());
+        cleanup.image_unsettled(validated.as_ref().err());
     }
-    if unconfirmed || cleanup.reported() {
+    if cleanup.reported() {
         return Err(validated.err().unwrap_or_else(super::cleanup_failed).into());
     }
     validated.map_err(Into::into)
+}
+
+fn validation_failure(primary: Option<&Failure>, exit: Option<&Exit>, received: bool, run_deadline: bool) -> Option<Failure> {
+    let failure = primary.cloned().or_else(|| exit.and_then(Exit::incomplete));
+    if let Some(failure) = failure {
+        return Some(match failure.code {
+            "cancelled" => failure,
+            "timeout" if run_deadline => failure,
+            _ => failed(),
+        });
+    }
+    match (exit.map(|exit| exit.code), received) {
+        (Some(0), true) => None,
+        (Some(INVALID_MEDIA), false) => Some(invalid_media()),
+        _ => Some(failed()),
+    }
 }
 
 /// Read the private validator request. Only the MIME types leave this process.

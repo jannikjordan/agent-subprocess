@@ -607,7 +607,7 @@ pub(crate) async fn claude_account(
     deadline: Instant,
     bound_store: Option<&crate::claims::Store>,
 ) -> Result<ClaudeAccount> {
-    claude_account_with(argv, cwd, stop, deadline, bound_store, false).await
+    claude_account_with(argv, cwd, stop, deadline, bound_store, None).await
 }
 
 async fn claude_account_with(
@@ -616,8 +616,9 @@ async fn claude_account_with(
     stop: &Stop,
     deadline: Instant,
     bound_store: Option<&crate::claims::Store>,
-    usage_guard: bool,
+    cleanup: Option<&crate::operation::RunCleanup<'_>>,
 ) -> Result<ClaudeAccount> {
+    let usage_guard = cleanup.is_some();
     let mut status = Vec::new();
     let mut collect = |record: &[u8]| {
         if status.len() + record.len() > MAX_STATUS_BYTES {
@@ -647,20 +648,8 @@ async fn claude_account_with(
         records: if usage_guard { crate::process::RecordMode::BoundedJson(MAX_STATUS_BYTES) } else { crate::process::RecordMode::Json },
         label: hook_label!("account"),
     };
-    let exit_code = if usage_guard {
-        let (exit, unconfirmed) = crate::process::run_child_with_settlement(invocation, &mut collect, stop, deadline, None, None).await;
-        let exit = exit.and_then(|exit| exit.complete());
-        let settled = crate::process::settle_orphans(deadline.min(Instant::now() + std::time::Duration::from_secs(1))).await;
-        if stop.is_set() {
-            return Err(Failure::cancelled().into());
-        }
-        crate::process::check_deadline(deadline)?;
-        if unconfirmed || settled.is_err() {
-            return Err(guard::probe_failed().into());
-        }
-        exit.map_err(|error| {
-            if matches!(error.code(), Some("timeout" | "cancelled")) { error } else { guard::probe_failed().into() }
-        })?.code
+    let exit_code = if let Some(cleanup) = cleanup {
+        guard::run_probe(invocation, &mut collect, stop, deadline, cleanup).await?.code
     } else {
         run_child(invocation, &mut collect, stop, deadline, None).await?.complete()?.code
     };

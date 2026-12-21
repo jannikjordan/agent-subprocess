@@ -50,6 +50,20 @@ def finished(code=None, **extra):
 
 
 class ImageConstructors(unittest.TestCase):
+    def qualified_linux_path(self, path):
+        from agent_subprocess._image_input import _local
+
+        for component in (*reversed(path.parents), path):
+            fd = os.open(component, os.O_PATH | os.O_NOFOLLOW)
+            try:
+                if not _local(fd):
+                    return False
+            except ValueError:
+                return False
+            finally:
+                os.close(fd)
+        return True
+
     def test_snapshot_bounds_old_prompt_and_payload_repr(self):
         buffer = bytearray(b"secret")
         image = ImageInput.from_bytes(buffer)
@@ -86,10 +100,7 @@ class ImageConstructors(unittest.TestCase):
             path = Path(temp, "source")
             path.write_bytes(b"synthetic path")
             if sys.platform == "linux":
-                from agent_subprocess._image_input import _local
-
-                with path.open("rb") as source:
-                    qualified = _local(source.fileno())
+                qualified = self.qualified_linux_path(path)
             else:
                 qualified = sys.platform == "win32"
             if qualified:
@@ -114,26 +125,71 @@ class ImageConstructors(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         ImageInput.from_path(unsafe)
 
+    def test_linux_rejects_remote_mount_before_inode_metadata(self):
+        from agent_subprocess import _image_input
+
+        with (patch.object(_image_input.os, "O_PATH", 0x200000, create=True),
+              patch.object(_image_input.os, "O_NOFOLLOW", 0x20000, create=True),
+              patch.object(_image_input.os, "open", side_effect=[100, 101]) as pin,
+              patch.object(_image_input.os, "close"),
+              patch.object(_image_input.os, "fstat") as metadata,
+              patch.object(_image_input, "_filesystem", side_effect=[0xEF53, 0x6969]) as mount):
+            with self.assertRaisesRegex(ValueError, "local filesystem"):
+                _image_input._read_linux(("remote", "image"))
+        self.assertEqual(pin.call_count, 2)
+        self.assertEqual(mount.call_count, 2)
+        metadata.assert_not_called()
+
+    def test_linux_mount_query_uses_the_pinned_descriptor(self):
+        import ctypes
+        from agent_subprocess import _image_input
+
+        def syscall(number, request, result, size, flags):
+            fields = ctypes.cast(request, ctypes.POINTER(ctypes.c_uint32))
+            output = ctypes.cast(result, ctypes.POINTER(ctypes.c_uint64))
+            self.assertEqual((number.value, fields[0], fields[1], fields[4], size.value, flags),
+                             (457, 32, 90, 1, 512, 1))
+            output[1] = 1
+            output[3] = 0xEF53
+            return 0
+
+        with (patch.object(_image_input.os, "uname", return_value=type("Host", (), {"machine": "aarch64"})()),
+              patch.object(_image_input.ctypes, "CDLL") as libc):
+            libc.return_value.syscall.side_effect = syscall
+            self.assertTrue(_image_input._local(90))
+            libc.return_value.syscall.side_effect = None
+            libc.return_value.syscall.return_value = -1
+            with self.assertRaisesRegex(ValueError, "Use ImageInput.from_bytes"):
+                _image_input._local(90)
+
     @unittest.skipUnless(sys.platform == "linux", "Linux metadata-only traversal")
     def test_strict_path_rejects_replaced_or_growing_leaf(self):
         from agent_subprocess import _image_input
 
-        local = _image_input._local
+        fstat = os.fstat
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
             path = Path(temp, "source")
             path.write_bytes(b"synthetic path")
+            if not self.qualified_linux_path(path):
+                self.skipTest("The worktree lacks qualified descriptor-based statmount support")
             for replace_file in (True, False):
-                def change_leaf(fd, *, ancestor=False):
-                    if not ancestor:
+                inode = path.stat().st_ino
+                changed = False
+
+                def change_leaf(fd):
+                    nonlocal changed
+                    opened = fstat(fd)
+                    if opened.st_ino == inode and not changed:
+                        changed = True
                         if replace_file:
                             path.rename(path.with_name("old"))
                             path.write_bytes(b"synthetic path")
                         else:
                             with path.open("ab") as target:
                                 target.write(bytes(1_048_576))
-                    return local(fd, ancestor=ancestor)
+                    return opened
 
-                with patch.object(_image_input, "_local", change_leaf), self.assertRaises(ValueError):
+                with patch.object(_image_input.os, "fstat", change_leaf), self.assertRaises(ValueError):
                     ImageInput.from_path(path)
 
 

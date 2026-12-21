@@ -1039,8 +1039,10 @@ requested window is unavailable and no verified reading exceeds its
 threshold. Explicit `"allow"` still requires independent proof of the
 inference account, credential backend and endpoint. Both providers
 currently return `auth_check_failed` when that proof is unavailable.
-A failed or unsettled probe returns `usage_probe_failed`. Login failure,
-invalid routing, timeout, and cancellation still stop the run. A guard on
+A failed or unsettled probe returns `usage_probe_failed`. The core can
+report unconfirmed cleanup while retaining the probe process and its
+resources. Login failure, invalid routing, timeout, and cancellation still
+stop the run. A guard on
 an excluded route raises `RunSettingError` with `limit_unsupported` at entry. An
 older core without the hello bit returns the same code as a terminal
 result before receiving request data.
@@ -1058,8 +1060,9 @@ the bytes at construction. `ImageInput.from_path` reads a regular file
 once with the application's access, refuses links, special files and
 unqualified filesystems, and retains only bytes. The SDK keeps source
 paths and image data out of representations. Linux requires metadata-only
-file handles and a trusted procfs reopen. Use `from_bytes` on macOS and
-where safe path opens are unavailable.
+file handles, a trusted procfs reopen, and descriptor-based `statmount`
+support to verify locality before filesystem metadata calls. Use
+`from_bytes` on macOS and wherever these checks are unavailable.
 
 Each run accepts up to four attachments, at most 1 MiB decoded per image
 and 1.5 MiB total base64. The validator accepts single PNG and supported
@@ -1075,6 +1078,8 @@ resolved canonical model before sending any user content. An omitted or
 different explicit model, or a `haiku` alias that resolves to another
 model, returns `unsupported_input`. All Codex routes return that code.
 Image input has separate qualification from native image generation.
+On Windows, the usage guard and image input cannot be combined until
+the trigger write has a verified delivery deadline.
 
 An unsettled image process or verified private residue produces
 `image_cleanup_error`. If cleanup is the only failure,

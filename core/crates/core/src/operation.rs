@@ -669,7 +669,7 @@ async fn execute(
     stop: &Stop,
     deadline: Instant,
     image_route: Option<ImageRoute>,
-    image_cleanup: &image_input::CleanupReport<'_>,
+    cleanup: &RunCleanup<'_>,
 ) -> Result<()> {
     // A late frame times out before anything else is checked, so it never
     // reports a settings or path error.
@@ -758,7 +758,7 @@ async fn execute(
     };
     let (_, session) = selection;
     let media = if image_route.is_some() {
-        Some(validator::validate(&request.images, &cwd, stop, deadline, image_cleanup).await?)
+        Some(validator::validate(&request.images, &cwd, stop, deadline, cleanup).await?)
     } else {
         None
     };
@@ -871,7 +871,7 @@ async fn execute(
     };
     let guard = if let Some(guard) = &request.usage_guard {
         let admission = crate::auth::guard::preflight(
-            request.provider, &argv, probe_directory.path(), &cwd, guard, stop, deadline,
+            request.provider, &argv, probe_directory.path(), &cwd, guard, stop, deadline, cleanup,
         ).await?;
         state.usage_readings = admission.readings(guard, usage_headroom::Clock::now());
         guard.admit(&state.usage_readings)?;
@@ -882,13 +882,7 @@ async fn execute(
     let admitted_readings = Arc::new(std::sync::Mutex::new(std::mem::take(&mut state.usage_readings)));
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
-    let mut on_record = |record: &[u8]| {
-        if state.schema.is_some() {
-            return state.record_schema(record, stop, deadline);
-        }
-        state.record(record)
-    };
-    let mut held = image_route.zip(media.as_deref()).map(|(route, media)| {
+    let held = image_route.zip(media.as_deref()).map(|(route, media)| {
         claude_session::images::HeldTurn::new(route.model, route.proof, prompt, &request.images, media)
     }).transpose()?;
     let invocation = Invocation {
@@ -903,8 +897,11 @@ async fn execute(
         },
         label: hook_label!("run"),
     };
-    let mut guarded_record = |record: &[u8]| match held.as_mut() {
-        Some(held) => {
+    if let Some(held) = held {
+        let turn = std::sync::Mutex::new((held, &mut *state));
+        let mut on_record = |record: &[u8]| {
+            let mut turn = turn.lock().unwrap();
+            let (held, state) = &mut *turn;
             let guard = guard.clone();
             let readings = Arc::clone(&admitted_readings);
             let stop_at_delivery = stop.clone();
@@ -919,25 +916,30 @@ async fn execute(
                     guard.admit(&readings)?;
                 }
                 Ok(())
-            }, &mut on_record)
-        }
-        None => on_record(record),
-    };
-    let exit = if image_route.is_some() {
-        let (exit, unconfirmed) = crate::process::run_child_with_settlement(
-            invocation, &mut guarded_record, stop, deadline, Some(&mut started),
-            Some(&|primary, _| image_cleanup.process_unsettled(primary)),
+            }, |record| state.record(record))
+        };
+        let exit = crate::process::run_child_with_settlement(
+            invocation, &mut on_record, stop, deadline, Some(&mut started),
+            &|primary, exit| {
+                let turn = turn.lock().unwrap();
+                let classified = exit.and_then(|exit| image_run_result(&turn.1.decoder, turn.0.released(), exit).err());
+                cleanup.image_unsettled(primary.or(classified.as_ref()));
+            },
         ).await;
-        debug_assert_eq!(unconfirmed, image_cleanup.reported());
-        exit
-    } else {
-        run_child(invocation, &mut guarded_record, stop, deadline, Some(&mut started)).await
+        let (held, state) = turn.into_inner().unwrap();
+        state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
+        return image_run_result(&state.decoder, held.released(), &exit?).map_err(Into::into);
+    }
+    let mut on_record = |record: &[u8]| {
+        if state.schema.is_some() {
+            state.record_schema(record, stop, deadline)
+        } else {
+            state.record(record)
+        }
     };
+    let exit = run_child(invocation, &mut on_record, stop, deadline, Some(&mut started)).await;
     state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
     let exit = exit?;
-    if held.as_ref().is_some_and(|held| !held.released()) {
-        return Err(image_input::unsupported().into());
-    }
     let decoder = &state.decoder;
     if let Some(schema) = &mut state.schema {
         state.structured_output = Some(
@@ -951,7 +953,7 @@ async fn execute(
     // drain ended on legacy routes. A monitored run needs complete output
     // because a later record can still report a forbidden tool.
     if let Some(failure) = exit.incomplete()
-        && (request.native_web_search || request.max_turns.is_some() || image_route.is_some() || !decoder.terminal)
+        && (request.native_web_search || request.max_turns.is_some() || !decoder.terminal)
     {
         return Err(failure.into());
     }
@@ -970,6 +972,16 @@ async fn execute(
         FailureOrder::Plain,
     )?;
     Ok(())
+}
+
+fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::process::Exit) -> std::result::Result<(), Failure> {
+    if !released {
+        return Err(image_input::unsupported());
+    }
+    if let Some(failure) = exit.incomplete() {
+        return Err(failure);
+    }
+    settle_provider(decoder, exit, None, usable_run_answer(decoder), FailureOrder::Plain)
 }
 
 fn usable_run_answer(decoder: &Decoder) -> std::result::Result<(), Failure> {
@@ -1038,6 +1050,65 @@ fn unsuccessful_exit() -> Failure {
     )
 }
 
+pub(crate) struct RunCleanup<'a> {
+    writer: &'a crate::protocol::Writer,
+    run_id: &'a str,
+    provider: crate::providers::Provider,
+    stop: &'a crate::process::Stop,
+    reported: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> RunCleanup<'a> {
+    pub(crate) fn new(
+        writer: &'a crate::protocol::Writer,
+        run_id: &'a str,
+        provider: crate::providers::Provider,
+        stop: &'a crate::process::Stop,
+    ) -> Self {
+        Self {
+            writer,
+            run_id,
+            provider,
+            stop,
+            reported: false.into(),
+        }
+    }
+
+    pub(crate) fn reported(&self) -> bool {
+        self.reported.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn image_unsettled(&self, primary: Option<&Failure>) {
+        self.publish(primary.cloned().unwrap_or_else(image_input::cleanup_failed), true);
+    }
+
+    pub(crate) fn probe_unsettled(&self, failure: Failure) {
+        self.publish(failure, false);
+    }
+
+    fn publish(&self, failure: Failure, image: bool) {
+        if self
+            .reported
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let failure = if self.stop.reason() == Some(crate::process::StopReason::Invalid) {
+            Failure::invalid_frame()
+        } else {
+            failure
+        };
+        let mut result = crate::protocol::failed_result(self.run_id, self.provider, &failure);
+        result.status = match failure.code {
+            "cancelled" => "cancelled",
+            "timeout" => "timed_out",
+            _ => "failed",
+        };
+        result.image_cleanup_error = image.then_some("process_unsettled");
+        self.writer.finish_run(result);
+    }
+}
+
 /// A run's outcome before the core settles its orphans.
 pub struct RunOutcome {
     run_id: String,
@@ -1052,7 +1123,7 @@ pub struct RunOutcome {
     structured_output: Option<Box<RawValue>>,
     partial_text: Option<String>,
     image_run: bool,
-    image_reported: bool,
+    early_reported: bool,
     usage_readings: Vec<Window>,
 }
 
@@ -1062,10 +1133,10 @@ impl RunOutcome {
             return crate::process::settle_orphans(deadline).await.err();
         }
         while crate::process::settle_orphans(deadline.min(Instant::now())).await.is_err() {
-            if !self.image_reported {
-                let report = image_input::CleanupReport::new(writer, &self.run_id, self.provider, stop);
-                report.process_unsettled(self.error.as_ref());
-                self.image_reported = true;
+            if !self.early_reported {
+                let report = RunCleanup::new(writer, &self.run_id, self.provider, stop);
+                report.image_unsettled(self.error.as_ref());
+                self.early_reported = true;
             }
         }
         None
@@ -1085,7 +1156,7 @@ impl RunOutcome {
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
         let release_error = Claim::release(self.claim).err();
-        if self.image_reported {
+        if self.early_reported {
             return;
         }
         let image_cleanup_error = if self.image_run && profile_cleanup.is_some() {
@@ -1187,6 +1258,7 @@ fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
     }
     if request.provider != Provider::Claude || !Guard::eligible(request)
         || request.selection.model.as_deref() != Some("haiku")
+        || (cfg!(windows) && request.usage_guard.is_some())
     {
         return Err(image_input::unsupported().into());
     }
@@ -1248,12 +1320,12 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
             || request.app_tools.is_some()
             || request.usage_guard.is_some() || !request.images.is_empty();
     let mut claude_profile_directory = None;
-    let image_cleanup = image_input::CleanupReport::new(writer, &request.run_id, request.provider, stop);
+    let cleanup = RunCleanup::new(writer, &request.run_id, request.provider, stop);
     let execution = async {
         check_deadline(deadline)?;
         let image_route = new_admission(&request)?;
         if request.provider != Provider::Claude {
-            return Box::pin(execute(&request, &mut state, stop, deadline, image_route, &image_cleanup)).await;
+            return Box::pin(execute(&request, &mut state, stop, deadline, image_route, &cleanup)).await;
         }
         check_deadline(deadline)?;
         // Claude can load Anthropic profiles even with --safe-mode --restricted.
@@ -1261,7 +1333,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
         let env = isolated_claude_environment(profiles);
         crate::process::CHILD_ENVIRONMENT
-            .scope(env, Box::pin(execute(&request, &mut state, stop, deadline, image_route, &image_cleanup)))
+            .scope(env, Box::pin(execute(&request, &mut state, stop, deadline, image_route, &cleanup)))
             .await
     };
     let outcome = if guarded {
@@ -1275,7 +1347,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         let pending = state.decoder.interrupt_reports();
         state.publish_report_updates(pending);
     }
-    let image_reported = image_cleanup.reported();
+    let early_reported = cleanup.reported();
     RunOutcome {
         run_id: request.run_id,
         provider: request.provider,
@@ -1289,7 +1361,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         structured_output: state.structured_output,
         partial_text: state.partial_text,
         image_run: !request.images.is_empty(),
-        image_reported,
+        early_reported,
         usage_readings: state.usage_readings,
     }
 }
