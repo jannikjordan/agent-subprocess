@@ -1282,15 +1282,23 @@ Codex counts list input, cached input, cache writes, output and reasoning.
 | Route | Result | Witness |
 | --- | --- | --- |
 | Claude restricted ephemeral prompt | Pass | `2 / 649 / 2305 / 4`, one turn, zero tool calls. One usage event preceded `finished` and matched the summary. |
-| Claude restricted persistent prompt | Pass | `2 / 2954 / 0 / 4`, one turn, zero tool calls. |
-| Claude restricted resume | Pass | Same session. A resumed `OK` reply reported `2 / 2953 / 43 / 4`, equal to the prior invocation's output of four. A resumed `AGAIN` reply reported seven output tokens, so the counts were per invocation. |
-| Codex restricted ephemeral and persistent prompt | Pass | `11582 / 6656 / 0 / 5 / 0`, one turn, zero tool calls, with one usage event before `finished`. |
+| Claude restricted persistent prompt | Pass | `2 / 649 / 2204 / 4`, one turn, zero tool calls. Exactly one usage event preceded `finished`, equal to the summary in every field and to native `result.usage` and `num_turns`. |
+| Claude restricted resume | Pass | Same session. A resumed `OK` reply reported `2 / 2953 / 43 / 4`, equal to the prior invocation's output of four. A resumed `AGAIN` reply reported seven output tokens, so the counts were per invocation. In a follow-up run, `2 / 2852 / 42 / 7` after a prior output of four came with exactly one usage event before `finished`, equal to the summary and to native `result.usage` and `num_turns`. |
+| Codex restricted ephemeral and persistent prompt | Pass | `11578 / 6656 / 0 / 5 / 0`, one turn, zero tool calls. Exactly one usage event preceded `finished`, equal to the summary and to native `turn.completed.usage`. |
 | Codex restricted resume | Fail for usage attribution | Same thread, `23182 / 18235 / 0 / 11 / 0`. The output total included the previous turn's five tokens. Usage discovery stays unavailable for resume. |
 | Claude configured ephemeral text and file read | Incomplete | Both succeeded with matching usage events and summaries. The file read returned the fixture marker and reported `4 / 45506 / 16630 / 154` and two turns. Tool counts stayed unknown. |
 | Claude configured failure | Partial | An unknown model produced an attributable native failure result with `provider_error`, zero token counts and one turn. A failure with nonzero counts was not obtained. |
-| Codex configured ephemeral text | Pass for pre-terminal usage | The default launch needed a native trust grant, applied and revoked through the SDK. A native sample `16383 / 10112 / 0 / 5 / 0` arrived 3 ms before a turn-only usage event. The run succeeded with one turn and unknown terminal token counts. |
+| Codex configured ephemeral text | Pass for native pre-terminal usage | The default launch needed a native trust grant, applied and revoked through the SDK. Native `thread/tokenUsage/updated` with `16379 / 10112 / 0 / 5 / 0` preceded native `turn/completed` by 1.5 ms. The caller received the live event 0.5 ms after that completion was read, so delivery to the caller before completion is not shown. A turn-only usage event followed, and terminal token counts stayed unknown. |
 | Codex configured tool turn | Fail | Two attempts completed without a file read. Codex reported that its command runner timed out inside the ssh session, after 20 to 24 s. Live samples arrived but the controlled tool witness is missing. |
 | Codex configured successive late updates | Unqualified | No successive late updates were observed. |
+
+A follow-up run at `30a18a5` used pass-through `claude.exe` and `codex.exe`
+wrappers first on `PATH` that timestamped native stdout on the same system
+clock as the SDK driver. It recorded the Claude persistent and resume and the
+Codex restricted counts in the table. In the configured Codex run, trust was
+granted and revoked through the SDK. The native usage sample arrived before
+native turn completion, but the SDK caller received the live event after it.
+Configuration file hashes matched before and after.
 
 The debug core overflowed its 1 MiB main thread stack on every configured
 Claude run (`thread 'main' has overflowed its stack`), which the SDK
@@ -1348,9 +1356,9 @@ run.
 
 | Provider and route | Case | Status |
 | --- | --- | --- |
-| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and answer text before cutoff. Verify `limit_turns` and the partial answer. | Passed December 21, 2026 (macOS arm64, Claude Code 2.1.353, SDK entry point): `limit_turns` with the partial answer, reported count 2, one tool call, one usage event before `finished`. |
-| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and no answer text before cutoff. Verify `limit_turns` and empty partial text. | Passed in the same session: `limit_turns` with empty partial text, reported count 2, one tool call, one usage event before `finished`. |
-| Claude Haiku, macOS fresh ephemeral `workspace_read` | Verify `limit_turns` on controlled cutoff runs with caps of 2 and 3. Record the reported counts. As a control, a cap above the need must finish normally. | Passed in the same session: caps 2 and 3 on a longer read chain returned `limit_turns` with empty partial text, reported counts 3 and 4, after two and three tool calls. A cap of 6 succeeded with the expected answer, reported count 2. |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and answer text before cutoff. Verify `limit_turns` and the partial answer. | Passed December 21, 2026 (macOS arm64, Claude Code 2.1.353, SDK entry point through a pass-through recorder): native `error_max_turns`, `is_error: true`, terminal reason `max_turns`, `num_turns: 2`, exit status 1, stdout drained and no provider process left. The SDK returned `limit_turns` with the partial answer after one tool call, with one usage event before `finished`. |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | `max_turns=1` with an allowed tool call and no answer text before cutoff. Verify `limit_turns` and empty partial text. | Passed in the same session: the same native cutoff record, `num_turns: 2`, exit status 1, stdout drained and no provider process left. The SDK returned `limit_turns` with empty partial text after one tool call. |
+| Claude Haiku, macOS fresh ephemeral `workspace_read` | Verify `limit_turns` on controlled cutoff runs with caps of 2 and 3. Record the reported counts. As a control, a cap above the need must finish normally. | Passed in the same session: caps 2 and 3 returned native `error_max_turns`, `is_error: true`, terminal reason `max_turns`, `num_turns` 3 and 4 and exit status 1; the SDK returned `limit_turns` with empty partial text after two and three tool calls. A control with cap 6 ended with `success`, `is_error: false`, `num_turns: 2`, exit status 0 and the expected answer. Stdout drained and no provider process was left in each run. |
 | Claude Haiku, Linux and Windows | Tool-using cutoff awaits an eligible restricted tool route. On the lab Linux host (December 21, 2026), a `max_turns=2` request on Claude and Codex `prompt_only` returned `limit_unsupported` before launch, so no cutoff row could run. | Unqualified |
 | Codex, all platforms | Native enforcement awaits a verified control. | Unqualified |
 
