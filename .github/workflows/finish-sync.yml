@@ -1,0 +1,47 @@
+name: Finish main-to-dev sync
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        type: string
+        required: true
+      main_sha:
+        type: string
+        required: true
+      head_sha:
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  DO_NOT_TRACK: '1'
+  GH_PROMPT_DISABLED: '1'
+
+jobs:
+  finish:
+    name: Wait for sync status and merge
+    concurrency:
+      group: release-sync-pr-${{ inputs.pr }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 195
+    permissions:
+      actions: write
+      statuses: read
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the generated sync head, wait for checks and merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          MAIN_SHA: ${{ inputs.main_sha }}
+        run: python3 scripts/ci_validation.py finish-sync --pr "$PR" --sha "$HEAD_SHA" --main-sha "$MAIN_SHA"

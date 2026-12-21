@@ -1146,6 +1146,105 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn configured_claude_usage_requires_exact_attribution_and_keeps_failures() {
+        for case_name in ["exact", "failure", "unattributed", "wrong_prompt", "wrong_session",
+                          "missing_result_id", "nested", "unattributed_first", "replay"] {
+            let (case, mut request, fixture) = setup(None, None);
+            request.run_usage = true;
+            edit(&case, |value| {
+                let steps = value["session"]["script"].as_array_mut().unwrap();
+                steps[2]["capture"] = json!({"prompt":"/uuid"});
+                let frame = &mut steps[5]["send"];
+                frame["user_message_uuid"] = json!({"$var":"prompt"});
+                frame["usage"] = json!({"input_tokens":8,"cache_read_input_tokens":0,
+                    "cache_creation_input_tokens":"bad","output_tokens":5});
+                frame["num_turns"] = json!(2);
+                match case_name {
+                    "failure" => {
+                        frame["is_error"] = json!(true);
+                        frame["subtype"] = json!("error_during_execution");
+                        frame["errors"] = json!(["rate limit"]);
+                    }
+                    "unattributed" => { frame.as_object_mut().unwrap().remove("user_message_uuid"); }
+                    "missing_result_id" => { frame.as_object_mut().unwrap().remove("uuid"); }
+                    "wrong_prompt" => frame["user_message_uuid"] = json!("other"),
+                    "wrong_session" => frame["session_id"] = json!("other"),
+                    "nested" => {
+                        let top = steps[5].clone();
+                        steps[5]["send"]["parent_tool_use_id"] = json!("parent");
+                        steps[5]["send"]["is_error"] = json!(true);
+                        steps[5]["send"]["subtype"] = json!("error_during_execution");
+                        steps[5]["send"]["errors"] = json!(["rate limit"]);
+                        steps[5]["send"]["usage"]["input_tokens"] = json!(99);
+                        steps.push(top);
+                    }
+                    "unattributed_first" => {
+                        let top = steps[5].clone();
+                        let first = steps[5]["send"].as_object_mut().unwrap();
+                        first.remove("user_message_uuid");
+                        first.insert("uuid".into(), json!("earlier"));
+                        steps.push(json!({"expect_eof":true}));
+                        steps.push(top);
+                    }
+                    "replay" => frame["isReplay"] = json!(true),
+                    _ => {}
+                }
+            });
+            let (result, frames) = case.run(request, fixture).await;
+            let summary = &result["result"]["usage_summary"];
+            if matches!(case_name, "exact" | "failure" | "nested" | "unattributed_first") {
+                assert_eq!(summary["input_tokens"], 8, "{case_name}: {result}");
+                assert_eq!(summary["cached_input_tokens"], 0);
+                assert!(summary["cache_write_input_tokens"].is_null());
+                assert_eq!(summary["turns"], 2);
+                assert!(frames.iter().any(|frame| frame["usage_summary"] == *summary));
+            } else {
+                assert!(summary.is_null(), "{case_name}: {result}");
+                assert!(frames.iter().all(|frame| frame["kind"] != "usage"));
+            }
+            if case_name == "failure" {
+                assert_eq!(result["result"]["error"]["code"], "quota_exceeded");
+            } else if case_name == "unattributed_first" {
+                assert_eq!(result["result"]["error"]["code"], "protocol_error");
+            } else if case_name == "nested" {
+                assert_eq!(result["result"]["status"], "succeeded", "{result}");
+                assert_eq!(frames.iter().filter(|frame| frame["kind"] == "usage").count(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_claude_inventory_at_init_is_negotiated_and_fail_closed() {
+        for (requested, malformed) in [(true, false), (false, false), (true, true)] {
+            let (case, mut request, fixture) = setup(None, None);
+            request.inventory_events = requested;
+            edit(&case, |scenario| {
+                let script = scenario["session"]["script"].as_array_mut().unwrap();
+                let init = script.iter_mut().filter_map(|step| step.get_mut("send"))
+                    .find(|frame| frame["type"] == "system" && frame["subtype"] == "init").unwrap();
+                init["tools"] = if malformed { json!(["Read", "Read"]) } else { json!(["Read", "mcp__fixture__lookup"]) };
+                init["mcp_servers"] = json!([{"name":"fixture","status":"connected","source":"project"}]);
+            });
+            let (result, frames) = case.run(request, fixture).await;
+            let events: Vec<_> = frames.iter().filter(|frame| frame["kind"] == "tool_inventory").collect();
+            let inventory = result["result"].get("tool_inventory");
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+            if requested && !malformed {
+                let expected = json!({
+                    "native_tools":["Read"],
+                    "mcp_servers":[{"name":"fixture","status":"connected","source":"project","tools":["lookup"]}]
+                });
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0]["tool_inventory"], expected);
+                assert_eq!(inventory, Some(&expected));
+            } else {
+                assert!(inventory.is_none());
+                assert!(events.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn configured_claude_completes_a_tool_only_turn_with_empty_text() {
         for result_text in [None, Some("")] {
             let (case, request, fixture) = setup(None, None);
@@ -1316,6 +1415,30 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn claude_context_alias_ignores_other_family_effort_cap() {
+        let (case, mut request, fixture) = setup(Some("sonnet[1m]"), None);
+        request.selection.effort = Some("high".into());
+        let settings = json!({"modelSettings":{"opus":{"maxEffortLevel":"low"}}});
+        fs::write(case.home.join(".claude/settings.json"), settings.to_string()).unwrap();
+        let reported = "claude-sonnet-5[1m]";
+        edit(&case, |value| {
+            let steps = value["session"]["script"].as_array_mut().unwrap();
+            steps[3]["send"]["model"] = json!(reported);
+            steps[3]["send"]["effort"] = json!("high");
+            steps[4]["send"]["message"]["model"] = json!(reported);
+        });
+
+        let (result, _) = case.run(request, fixture).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert_eq!(result["result"]["actual_model"], reported);
+        assert!(records(&case).iter().any(|record| {
+            record["argv"].as_array().is_some_and(|argv| {
+                argv.windows(2).any(|pair| pair == ["--model", "sonnet[1m]"])
+            })
+        }));
+    }
+
+    #[tokio::test]
     async fn uc_early_init_remains_supported() {
         let (case, request, fixture) = setup(None, None);
         edit(&case, |v| {
@@ -1323,6 +1446,56 @@ mod claude_configured {
         });
         let (result, _) = case.run(request, fixture).await;
         assert_eq!(result["result"]["text"], "Answer", "{result}");
+    }
+
+    #[tokio::test]
+    async fn uc_reads_early_init_during_the_final_policy_check() {
+        let (case, request, fixture) = setup(None, None);
+        edit(&case, |value| {
+            let steps = value["session"]["script"].as_array_mut().unwrap();
+            let mut bad_init = steps[3].clone();
+            bad_init["send"]["permissionMode"] = json!("auto");
+            steps.truncate(2);
+            steps.extend([
+                json!({"wait_for_file":"send-policy-probe"}),
+                json!({"send":{"type":"control_request","request_id":"probe",
+                    "request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"tool-1"}}}),
+                json!({"expect":{"type":"control_response","response":{"request_id":"probe",
+                    "response":{"behavior":"deny"}}}}),
+                bad_init,
+                json!({"touch":"bad-init-sent"}),
+            ]);
+        });
+        let hold = Arc::new(transport::ApprovalHold::default());
+        let (result, _) = crate::providers::claude_session::configured::TEST_PROMPT_CHECK
+            .scope(
+                hold.clone(),
+                case.run_controlled(request, fixture, vec![], |_, _, _| {
+                    let case = &case;
+                    async move {
+                        hold.entered.notified().await;
+                        fs::write(case.root.path().join("send-policy-probe"), "").unwrap();
+                        tokio::time::timeout(
+                            CONTROL_TIMEOUT,
+                            wait_file(&case.root.path().join("bad-init-sent")),
+                        )
+                        .await
+                        .expect("stdout and control writes must progress during the policy check")
+                        .unwrap();
+                        hold.resume.notify_one();
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            result["result"]["error"]["code"], "unsupported_setting",
+            "{result}"
+        );
+        assert!(
+            !records(&case)
+                .iter()
+                .any(|entry| entry["received"]["type"] == "user")
+        );
     }
 
     #[tokio::test]

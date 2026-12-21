@@ -70,16 +70,23 @@ class EvaluatorTest(unittest.TestCase):
         evidence = _protocol_tables.RUN_EVIDENCE
         for row in evidence:
             feature, provider, os_name, permissions, retention = row
-            if feature == "run_user_cli":
-                continue  # Manual route gating is checked by configured preflight tests.
+            if feature in ("run_user_cli", "max_turns"):
+                continue  # Their own preflight tests check the route gating.
             mode = RunMode(provider, os_name, permissions, retention, (feature,))
             with self.subTest(mode=mode), patch.object(_protocol_tables, "RUN_EVIDENCE", evidence - {row}):
                 code, message = refusal(mode)
                 self.assertEqual(code, "unsupported_setting")
                 self.assertIn("is unverified", message)
 
+    def test_missing_usage_receipts_have_one_reason_per_feature(self):
+        mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("run_usage", "live_usage"))
+        code, message = refusal(mode, lambda *_: False)
+        self.assertEqual(code, "unsupported_setting")
+        self.assertIn("Claude run_usage is unverified", message)
+        self.assertIn("Claude live_usage is unverified", message)
+
     def test_a_combination_names_every_feature_and_one_alternative_each(self):
-        mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("reports", "output_schema"))
+        mode = RunMode("claude", "linux", "prompt_only", "ephemeral", ("reports", "output_schema"))
         self.assertEqual(refusal(mode), (
             "unsupported_setting",
             "Claude cannot combine structured output (output_schema), task reports (reports) in one run. "
@@ -110,11 +117,11 @@ class EvaluatorTest(unittest.TestCase):
             f"with persistent resume on macOS in this build. {SCHEMA_FRESH}",
         ))
         # A plural feature label still reads as one subject with "is".
-        mode = RunMode("claude", "darwin", "prompt_only", "ephemeral", ("reports",))
+        mode = RunMode("claude", "linux", "prompt_only", "ephemeral", ("reports",))
         self.assertEqual(refusal(mode), (
             "unsupported_setting",
             'Claude task reporting (reports) is unverified for permissions="prompt_only" with fresh ephemeral '
-            "on macOS in this build. Requires a Claude build and worker advertising reports for prompt_only and "
+            "on Linux in this build. Requires a Claude build and worker advertising reports for prompt_only and "
             f"fresh ephemeral. {REPORTS_FRESH}",
         ))
 
@@ -192,7 +199,9 @@ class EvaluatorTest(unittest.TestCase):
         self.assertEqual(FEATURES, ("output_schema", "reports", "answer_deltas"))
         self.assertEqual({key: tuple(labels) for key, labels in _protocol_tables.RUN_LABELS.items()}, DOMAINS)
         data = json.loads(generator.RUN_EVIDENCE.read_text(encoding="utf-8"))
-        routes = data["routes"] + [row for row in data["configured_routes"] if row["enabled"]]
+        routes = data["routes"] + data["usage_routes"] + [
+            row for row in data["configured_routes"] if row["enabled"]
+        ]
         self.assertEqual(_protocol_tables.RUN_EVIDENCE, {
             tuple(row[key] for key in ("feature", *DOMAINS)) for row in routes
         })
@@ -271,15 +280,39 @@ class GeneratorTest(unittest.TestCase):
                 self.generate(edit_routes=edit)
 
     def test_evidence_is_ordered_by_table_order_not_file_order(self):
-        row = {"feature": "reports", "provider": "claude", "os": "darwin", "permissions": "prompt_only",
+        row = {"feature": "reports", "provider": "claude", "os": "linux", "permissions": "prompt_only",
                "retention": "ephemeral", "receipt": "synthetic receipt"}
-        forward = self.generate(edit_routes=lambda rows: rows.append(row))["evidence"]
-        backward = self.generate(edit_routes=lambda rows: (rows.append(row), rows.reverse()))["evidence"]
+        sequence = [row | {"retention": retention} for retention in ("ephemeral", "persistent", "resume")]
+        forward = self.generate(edit_routes=lambda rows: rows.extend(sequence))["evidence"]
+        backward = self.generate(edit_routes=lambda rows: (rows.extend(sequence), rows.reverse()))["evidence"]
         self.assertEqual(forward, backward)
-        self.assertEqual([row for row in forward if row[0] == "reports" and row[2] == "darwin"], [
-            ("reports", "claude", "darwin", "prompt_only", "ephemeral"),
-            ("reports", "codex", "darwin", "prompt_only", "ephemeral"),
+        self.assertEqual([row for row in forward if row[0] == "reports" and row[2] == "linux"], [
+            ("reports", "claude", "linux", "prompt_only", "ephemeral"),
+            ("reports", "claude", "linux", "prompt_only", "persistent"),
+            ("reports", "claude", "linux", "prompt_only", "resume"),
+            ("reports", "codex", "linux", "prompt_only", "ephemeral"),
         ])
+
+    def test_claude_reports_require_the_whole_sequence(self):
+        row = {"feature": "reports", "provider": "claude", "os": "linux", "permissions": "prompt_only",
+               "retention": "resume", "receipt": "synthetic receipt"}
+        with self.assertRaisesRegex(ValueError, "all three"):
+            self.generate(edit_routes=lambda rows: rows.append(row))
+
+    def test_max_turns_receipt_enables_the_qualified_route(self):
+        row = {"feature": "max_turns", "provider": "claude", "os": "darwin", "permissions": "workspace_read",
+               "retention": "ephemeral", "receipt": "synthetic receipt"}
+        key = ("max_turns", "claude", "darwin", "workspace_read", "ephemeral")
+
+        def drop(rows):
+            rows[:] = [entry for entry in rows if entry["feature"] != "max_turns"]
+
+        def replace_row(rows):
+            drop(rows)
+            rows.append(row)
+
+        self.assertNotIn(key, self.generate(edit_routes=drop)["evidence"])
+        self.assertIn(key, self.generate(edit_routes=replace_row)["evidence"])
 
     def test_validation_templates_are_generated_and_consumed(self):
         from agent_subprocess import _wire
@@ -315,6 +348,34 @@ class GeneratorTest(unittest.TestCase):
             self.assertIn(json.dumps(message), rust)
         for route in _protocol_tables.RUN_EVIDENCE:
             self.assertIn("(" + ", ".join(json.dumps(value) for value in route) + ")", rust)
+
+
+class CappedRunPreflightTest(unittest.TestCase):
+    def test_invalid_configured_inputs_take_precedence_over_the_cap(self):
+        for consent, timeout, message in (
+            (False, None, "consent"), (True, 315360001, "timeout"),
+        ):
+            request = RunRequest(provider="claude", cwd=Path.cwd(), prompt=Prompt.text("Synthetic"),
+                                 permissions="user_cli", max_turns=1, workspace_trusted=consent,
+                                 approval_timeout_seconds=timeout)
+            with self.subTest(message=message), self.assertRaises(RunSettingError) as raised:
+                preflight(request)
+            self.assertEqual(raised.exception.code, "invalid_request")
+            self.assertEqual(str(raised.exception), _protocol_tables.CONFIGURED_RUN[message])
+
+    def test_qualified_max_turns_uses_the_wire_range(self):
+        for value, code in (
+            (0, "invalid_request"), (1, None), (2**31 - 1, None), (2**31, "invalid_request"),
+        ):
+            request = RunRequest(provider="claude", cwd=Path.cwd(), prompt=Prompt.text("Synthetic"),
+                                 permissions="workspace_read", max_turns=value)
+            with self.subTest(value=value):
+                if code is None:
+                    preflight(request, os="darwin", eligible=lambda *_: True)
+                else:
+                    with self.assertRaises(RunSettingError) as raised:
+                        preflight(request, os="darwin", eligible=lambda *_: True)
+                    self.assertEqual(raised.exception.code, code)
 
 
 if __name__ == "__main__":

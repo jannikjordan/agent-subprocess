@@ -6,7 +6,7 @@
 //! starts. Evaluation reads only the selection and an evidence predicate: no
 //! probe, flag, path or login.
 #[rustfmt::skip]
-mod table;
+pub(crate) mod table;
 
 use crate::failure::Failure;
 pub(crate) use table::{
@@ -148,7 +148,21 @@ pub(crate) fn native_tool_failure(
 }
 
 /// (feature, provider, os, permissions, retention) of one verified route.
-pub(crate) type Route = (
+pub(crate) type AdmissionRoute = (
+    &'static str, &'static str, &'static str, &'static str, &'static str, &'static str,
+    Option<[u32; 3]>, Option<&'static str>,
+);
+
+pub(crate) fn admission_evidence(
+    feature: &str, provider: &str, os: &str, window: &str,
+) -> Option<([u32; 3], Option<&'static str>)> {
+    table::ADMISSION_ROUTES.iter().find_map(|&(name, candidate, host, permissions, retention, kind, floor, model)| {
+        (name == feature && candidate == provider && host == os && permissions == "prompt_only"
+            && retention == "ephemeral" && kind == window).then_some((floor?, model))
+    })
+}
+
+type Route = (
     &'static str,
     &'static str,
     &'static str,
@@ -249,9 +263,17 @@ fn reasons(mode: RunMode<'_>, eligible: Eligible<'_>) -> Vec<(&'static str, Stri
             if !found.is_empty() {
                 break;
             }
-            mode.requested()
-                .filter(|feature| !eligible(feature, mode))
-                .collect()
+            let missing = mode.requested()
+                // Usage receipts qualify discovery without adding a run option or remedy.
+                .chain(
+                    table::RUN_USAGE_FEATURES
+                        .iter()
+                        .copied()
+                        .filter(|name| mode.features.contains(name)),
+                )
+                .filter(|feature| !eligible(feature, mode));
+            found.extend(missing.map(|feature| (rule.code, render(rule.reason, mode, &[feature]))));
+            break;
         } else if mode.requested().count() >= rule.min_features
             && selects(rule.provider, mode.provider)
             && selects(rule.os, mode.os)
@@ -347,7 +369,16 @@ fn alternative(feature: &str, mode: RunMode<'_>, eligible: Eligible<'_>) -> Stri
 
 fn render(template: &str, mode: RunMode<'_>, features: &[&str]) -> String {
     let join = |part: fn(&Feature) -> &'static str| -> String {
-        let parts: Vec<&str> = features.iter().map(|name| part(wording(name))).collect();
+        let parts: Vec<&str> = features
+            .iter()
+            .map(|name| {
+                if table::RUN_USAGE_FEATURES.contains(name) {
+                    *name
+                } else {
+                    part(wording(name))
+                }
+            })
+            .collect();
         parts.join(", ")
     };
     template
@@ -441,8 +472,8 @@ mod tests {
     #[test]
     fn verified_routes_and_plain_runs_pass() {
         for &(feature, provider, os, permissions, retention) in EVIDENCE {
-            if feature == "run_user_cli" {
-                continue; // Manual route gating has its own configured evidence tests.
+            if matches!(feature, "run_user_cli" | "max_turns") {
+                continue; // Gated by configured evidence and by turn_limit::check, not this evaluator.
             }
             let features = [feature];
             let selection = mode(provider, os, permissions, retention, &features);
@@ -470,10 +501,25 @@ mod tests {
     }
 
     #[test]
+    fn missing_usage_receipts_have_one_reason_per_feature() {
+        let selection = mode(
+            "claude",
+            "darwin",
+            "prompt_only",
+            "ephemeral",
+            &["run_usage", "live_usage"],
+        );
+        let (code, message) = check(selection, &|_, _| false).unwrap();
+        assert_eq!(code, "unsupported_setting");
+        assert!(message.contains("Claude run_usage is unverified"));
+        assert!(message.contains("Claude live_usage is unverified"));
+    }
+
+    #[test]
     fn a_combination_names_every_feature_and_one_alternative_each() {
         let both = mode(
             "claude",
-            "darwin",
+            "linux",
             "prompt_only",
             "ephemeral",
             &["reports", "output_schema"],
@@ -536,9 +582,9 @@ mod tests {
             Some(("unsupported_setting", expected))
         );
         // A plural feature label still reads as one subject with "is".
-        let reports = mode("claude", "darwin", "prompt_only", "ephemeral", &["reports"]);
+        let reports = mode("claude", "linux", "prompt_only", "ephemeral", &["reports"]);
         let expected = format!(
-            "Claude task reporting (reports) is unverified for permissions=\"prompt_only\" with fresh ephemeral on macOS in this build. Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. {REPORTS_FRESH}"
+            "Claude task reporting (reports) is unverified for permissions=\"prompt_only\" with fresh ephemeral on Linux in this build. Requires a Claude build and worker advertising reports for prompt_only and fresh ephemeral. {REPORTS_FRESH}"
         );
         assert_eq!(
             check(reports, &packaged),

@@ -329,6 +329,228 @@ fn answer(text: &str) -> Vec<Value> {
     ]
 }
 
+fn token_usage(thread: &str, turn: &str, total: Value) -> Value {
+    notify("thread/tokenUsage/updated", json!({
+        "threadId":thread, "turnId":turn,
+        "tokenUsage":{"total":total,"last":{"inputTokens":9999}},
+    }))
+}
+
+#[tokio::test]
+async fn configured_codex_usage_correlates_early_and_late_snapshots() {
+    for baseline_known in [false, true] {
+        let codex = Codex::new();
+        let sample = |input: u64, output: Value| {
+            token_usage(ID, TURN, json!({"inputTokens":input,"outputTokens":output}))
+        };
+        let mut traffic = answer("Answer");
+        traffic.insert(0, token_usage(OTHER, TURN, json!({"inputTokens":99})));
+        traffic.insert(1, token_usage(ID, "wrong-turn", json!({"inputTokens":99})));
+        traffic.insert(2, sample(6, json!(null)));
+        traffic.insert(3, sample(6, json!(null)));
+        traffic.insert(4, sample(3, json!(0)));
+        let mut steps = codex.turn(traffic);
+        if baseline_known {
+            steps.iter_mut().find(|step| step["send"]["result"]["thread"]["id"] == ID)
+                .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
+        }
+        let start = steps.iter().position(|step| step["send"]["result"]["turn"]["id"] == TURN).unwrap();
+        steps.insert(start, sample(5, json!(0)));
+        steps.push(sample(7, json!(2)));
+        steps.push(token_usage(ID, "wrong-turn", json!({"inputTokens":99})));
+        codex.script(steps);
+        let mut request = codex.request();
+        request.run_usage = true;
+        let (result, frames) = codex.case.run(request, codex.case.fixture()).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert_eq!(result["result"]["usage"], Value::Null);
+        let usage = &result["result"]["usage_summary"];
+        assert_eq!(usage["turns"], 1);
+        assert_eq!(usage["input_tokens"], if baseline_known { json!(7) } else { Value::Null });
+        assert_eq!(usage["output_tokens"], if baseline_known { json!(2) } else { Value::Null });
+        let readings: Vec<_> = frames.iter().filter(|frame| frame["kind"] == "usage")
+            .map(|frame| &frame["usage_summary"]).collect();
+        if baseline_known {
+            assert_eq!(readings.iter().map(|sample| sample["input_tokens"].as_u64()).collect::<Vec<_>>(),
+                       [Some(5), Some(6), None, None, Some(7)], "{frames:?}");
+            assert_eq!(readings[0]["output_tokens"], 0);
+            assert!(readings[1]["output_tokens"].is_null());
+        } else {
+            assert_eq!(readings.len(), 1);
+        }
+        codex.assert_no_failed_assertions();
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_completion_without_a_final_increment_clears_live_counts() {
+    for replay in [false, true] {
+        let codex = Codex::new();
+        let sample = token_usage(ID, TURN, json!({"inputTokens":8, "outputTokens":0}));
+        let mut traffic = answer("Answer");
+        traffic.insert(0, sample.clone());
+        let mut steps = codex.turn(traffic);
+        steps.iter_mut().find(|step| step["send"]["result"]["thread"]["id"] == ID)
+            .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
+        if replay {
+            steps.push(sample);
+        }
+        codex.script(steps);
+        let mut request = codex.request();
+        request.run_usage = true;
+        let (result, frames) = codex.case.run(request, codex.case.fixture()).await;
+        assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        let summary = &result["result"]["usage_summary"];
+        assert_eq!(summary["turns"], 1);
+        assert!(summary["input_tokens"].is_null());
+        assert!(summary["output_tokens"].is_null());
+        assert!(frames.iter().any(|frame| frame["usage_summary"]["input_tokens"] == 8));
+        assert_eq!(frames.iter().filter(|frame| frame["kind"] == "usage").last().unwrap()["usage_summary"], *summary);
+        codex.assert_no_failed_assertions();
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_only_finalizes_fields_with_evidence_after_completion() {
+    let codex = Codex::new();
+    let sample = |input, output| {
+        token_usage(ID, TURN, json!({"inputTokens":input, "outputTokens":output}))
+    };
+    let mut traffic = answer("Answer");
+    traffic.insert(0, sample(8, 2));
+    let mut steps = codex.turn(traffic);
+    steps.iter_mut().find(|step| step["send"]["result"]["thread"]["id"] == ID)
+        .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
+    steps.extend([sample(8, 1), sample(8, 3)]);
+    codex.script(steps);
+    let mut request = codex.request();
+    request.run_usage = true;
+    let (result, frames) = codex.case.run(request, codex.case.fixture()).await;
+    assert_eq!(result["result"]["status"], "succeeded", "{result}");
+    let summary = &result["result"]["usage_summary"];
+    assert_eq!(summary["turns"], 1);
+    assert!(summary["input_tokens"].is_null());
+    assert_eq!(summary["output_tokens"], 3);
+    let final_readings: Vec<_> = frames.iter()
+        .filter_map(|frame| frame.get("usage_summary"))
+        .filter(|reading| reading["turns"] == 1)
+        .collect();
+    assert_eq!(final_readings.len(), 2, "{frames:?}");
+    assert!(final_readings[0]["output_tokens"].is_null());
+    assert_eq!(final_readings[1], summary);
+    codex.assert_no_failed_assertions();
+}
+
+#[tokio::test]
+async fn configured_codex_late_sample_replaces_omitted_fields() {
+    for (failed, late) in [(false, true), (true, true), (true, false)] {
+        let codex = Codex::new();
+        let mut traffic = answer("Answer");
+        traffic.insert(0, token_usage(ID, TURN, json!({"inputTokens":8, "outputTokens":2})));
+        let mut steps = codex.turn(traffic);
+        steps.iter_mut().find(|step| step["send"]["result"]["thread"]["id"] == ID)
+            .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
+        if late {
+            steps.extend([
+                token_usage(ID, TURN, json!({"outputTokens":3})),
+                token_usage(ID, TURN, json!({"inputTokens":9, "outputTokens":3})),
+            ]);
+            steps.extend((10..=50).map(|input| {
+                token_usage(ID, TURN, json!({"inputTokens":input, "outputTokens":3}))
+            }));
+            steps.extend([
+                token_usage(ID, TURN, json!({"outputTokens":3})),
+                token_usage(ID, TURN, json!({"inputTokens":51})),
+                token_usage(ID, TURN, json!({"outputTokens":3})),
+                token_usage(ID, TURN, json!({"inputTokens":50, "outputTokens":4})),
+            ]);
+        }
+        if failed {
+            steps.push(completed("failed"));
+        }
+        codex.script(steps);
+        let mut request = codex.request();
+        request.run_usage = true;
+        let (result, frames) = codex.case.run(request, codex.case.fixture()).await;
+        if failed {
+            assert_eq!(result["result"]["status"], "failed", "{result}");
+            assert_eq!(result["result"]["error"]["code"], "protocol_error");
+        } else {
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        }
+        let summary = &result["result"]["usage_summary"];
+        assert_eq!(summary["turns"], 1);
+        let readings: Vec<_> = frames.iter()
+            .filter(|frame| frame["kind"] == "usage")
+            .map(|frame| &frame["usage_summary"])
+            .collect();
+        if late {
+            assert_eq!(summary["input_tokens"], 51);
+            assert!(summary["output_tokens"].is_null());
+            let output_only = readings.iter().filter(|sample| {
+                sample["input_tokens"].is_null() && sample["output_tokens"] == 3
+            }).count();
+            assert_eq!(output_only, 1, "{readings:?}");
+            assert_eq!(readings.last().copied(), Some(summary));
+        } else {
+            assert_eq!(summary["input_tokens"], 8);
+            assert_eq!(summary["output_tokens"], 2);
+        }
+        codex.assert_no_failed_assertions();
+    }
+}
+
+#[tokio::test]
+async fn configured_codex_usage_survives_failure_cancel_and_deadline() {
+    for expected in ["failed", "cancelled", "timed_out"] {
+        let codex = Codex::new();
+        let mut traffic = vec![token_usage(ID, TURN, json!({"inputTokens":8}))];
+        if expected == "failed" {
+            traffic.push(completed("failed"));
+        } else {
+            traffic.extend([
+                json!({
+                    "expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},
+                    "timeout_ms":FIXTURE_BUDGET.as_millis(),
+                }),
+                json!({"send":{"id":9,"result":{}}}),
+                completed("interrupted"),
+            ]);
+        }
+        let mut steps = codex.turn(traffic);
+        steps.iter_mut().find(|step| step["send"]["result"]["thread"]["id"] == ID)
+            .unwrap()["send"]["result"]["thread"]["turns"] = json!([]);
+        codex.script(steps);
+        let mut request = codex.request();
+        request.run_usage = true;
+        let (result, _) = codex.case.run_controlled(request, codex.case.fixture(), vec![],
+            |writer, stop, _| async move {
+                if expected == "failed" {
+                    return;
+                }
+                poll_fixture(|| {
+                    writer.take_event_for_one_turn_test()
+                        .filter(|frame| frame["kind"] == "usage")
+                })
+                .await
+                .expect("usage recorded before stopping the run");
+                if expected == "timed_out" {
+                    // Expire the run only after accounting, without racing the
+                    // fake's wall-clock timeout while it awaits the interrupt.
+                    tokio::time::pause();
+                    tokio::time::advance(FIXTURE_BUDGET).await;
+                    tokio::time::resume();
+                } else {
+                    stop.request(StopReason::Cancel);
+                }
+            }).await;
+        assert_eq!(result["result"]["status"], expected, "{result}");
+        assert_eq!(result["result"]["usage_summary"]["input_tokens"], 8);
+        assert!(result["result"]["usage_summary"]["turns"].is_null());
+        codex.assert_no_failed_assertions();
+    }
+}
+
 #[tokio::test]
 async fn configured_discovery_launches_only_the_qualified_candidate() {
     let codex = Codex::new();
@@ -1360,6 +1582,169 @@ async fn configured_codex_requires_a_zero_exit_and_settled_children_after_the_an
 }
 
 #[tokio::test]
+async fn configured_codex_requires_confirmation_before_outer_drain_expires() {
+    let codex = Codex::new();
+    codex.script(codex.turn(answer("Answer")));
+    let hold = crate::process::test_cleanup::Scope::new(&codex.case.cwd);
+    let (result, _) = codex.case.run_controlled(
+        codex.request(), codex.case.fixture(), vec![],
+        |_, _, _| async {
+            hold.gate.entered.notified().await;
+            tokio::time::pause();
+            tokio::time::advance(CLOSE_GRACE + Duration::from_millis(100)).await;
+            tokio::time::resume();
+            hold.gate.release.notify_one();
+        },
+    ).await;
+    assert_eq!(result["result"]["error"]["code"], "protocol_error", "{result}");
+    assert_eq!(result["result"]["error"]["message"], "Codex did not confirm a clean configured close.");
+    assert!(result["result"]["text"].is_null());
+}
+
+#[tokio::test]
+async fn configured_codex_diagnostic_observes_late_exit_and_respects_stop() {
+    for (case, expected) in [
+        ("clean", "protocol_error"), ("cancel", "cancelled"), ("production cancel", "cancelled"),
+        ("drop", "cancelled"), ("deadline", "timeout"), ("expired", "protocol_error"),
+    ] {
+        let codex = Codex::new();
+        let mut steps = codex.turn(answer("Answer"));
+        steps.extend([
+            json!({"touch":"stdin-was-closed"}),
+            json!({"wait_for_file":"finish-close","timeout_ms":15000}),
+            json!({"exit":0}),
+        ]);
+        codex.script(steps);
+        let mut request = codex.request();
+        if case == "deadline" {
+            request.deadline_seconds = 8.0;
+        }
+        let base = codex.base.clone();
+        let run = codex.case.run_controlled(
+            request, codex.case.fixture(), vec![],
+            |writer, stop, _| async move {
+                wait_file(&base.join("stdin-was-closed")).await.unwrap();
+                if matches!(case, "cancel" | "production cancel") {
+                    stop.request(StopReason::Cancel);
+                    return;
+                }
+                if case == "drop" {
+                    stop.request(StopReason::Eof);
+                    return;
+                }
+                tokio::time::pause();
+                tokio::time::advance(match case {
+                    "clean" => CLOSE_GRACE + Duration::from_millis(100),
+                    "deadline" => Duration::from_secs(8),
+                    _ => crate::process::CODEX_CLOSE_OBSERVATION + Duration::from_millis(100),
+                }).await;
+                tokio::time::resume();
+                if case == "clean" {
+                    assert!(writer.take_finished_for_test().is_none());
+                    fs::write(base.join("finish-close"), []).unwrap();
+                }
+            },
+        );
+        let (result, _) = if case == "production cancel" {
+            run.await
+        } else {
+            TEST_CLOSE_DIAGNOSTIC.scope(false, run).await
+        };
+        assert_eq!(result["result"]["error"]["code"], expected, "{case}: {result}");
+        if case == "clean" {
+            assert!(result["result"]["error"]["message"].as_str().unwrap().contains("diagnostic finished"));
+        }
+        assert!(result["result"]["text"].is_null());
+        codex.script(codex.turn(answer("Again")));
+        let (again, _) = codex.run().await;
+        assert_eq!(again["result"]["text"], "Again", "{case}: {again}");
+    }
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[tokio::test]
+async fn configured_codex_diagnostic_contains_detached_linux_children() {
+    const WORKER: &str = "AGENT_SUBPROCESS_TEST_CODEX_CLOSE_LINUX";
+    let Some(verified) = std::env::var_os(WORKER) else {
+        // The orphan drain belongs to the whole core process.
+        let root = crate::platform::TemporaryDirectory::for_test();
+        let verified = root.path().join("diagnostic-verified");
+        let mut worker = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session::one_turn::tests::codex::configured_codex_diagnostic_contains_detached_linux_children"])
+            .env(WORKER, &verified)
+            .spawn()
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(status) = worker.try_wait().unwrap() {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| {
+            let _ = worker.kill();
+            let _ = worker.wait();
+            panic!("the isolated diagnostic did not finish");
+        });
+        assert!(status.success());
+        assert!(verified.is_file(), "the isolated test did not execute");
+        return;
+    };
+    crate::process::lead_own_group();
+    assert!(crate::process::diagnostic_adoption_available());
+    for (case, expected) in [
+        ("clean", "protocol_error"), ("cancel", "cancelled"),
+        ("drop", "cancelled"), ("deadline", "timeout"),
+    ] {
+        let codex = Codex::new();
+        let mut traffic = vec![
+            json!({"spawn":{"steps":[
+                {"setsid":true}, {"close_stdio":true}, {"write_pid":"detached.pid"},
+                {"wait_for_file":"release-detached","timeout_ms":15000}, {"touch":"detached-exited"}
+            ]}}),
+            json!({"wait_for_file":"detached.pid"}),
+        ];
+        traffic.extend(answer("Answer"));
+        let mut steps = codex.turn(traffic);
+        steps.extend([json!({"write_pid":"leader.pid"}), json!({"exit":0})]);
+        codex.script(steps);
+        let mut request = codex.request();
+        if case == "deadline" {
+            request.deadline_seconds = 8.0;
+        }
+        let base = codex.base.clone();
+        let (result, _) = TEST_CLOSE_DIAGNOSTIC.scope(false, codex.case.run_controlled(
+            request, codex.case.fixture(), vec![],
+            |writer, stop, _| async move {
+                let leader = poll_fixture(|| fs::read_to_string(base.join("leader.pid"))
+                    .ok().and_then(|pid| pid.parse::<u32>().ok())).await.unwrap();
+                let proc_entry = PathBuf::from("/proc").join(leader.to_string());
+                poll_fixture(|| (!proc_entry.exists()).then_some(())).await.unwrap();
+                assert!(writer.take_finished_for_test().is_none());
+                match case {
+                    "clean" => fs::write(base.join("release-detached"), []).unwrap(),
+                    "cancel" => stop.request(StopReason::Cancel),
+                    "drop" => stop.request(StopReason::Eof),
+                    _ => {
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_secs(8)).await;
+                        tokio::time::resume();
+                    }
+                }
+            },
+        )).await;
+        assert_eq!(result["result"]["error"]["code"], expected, "{case}: {result}");
+        let pid = fs::read_to_string(codex.base.join("detached.pid")).unwrap();
+        assert!(!PathBuf::from("/proc").join(pid).exists(), "{case}: child survived finished");
+        assert_eq!(codex.base.join("detached-exited").exists(), case == "clean");
+        if case == "clean" {
+            assert!(result["result"]["error"]["message"].as_str().unwrap().contains("diagnostic finished"));
+        }
+    }
+    fs::write(verified, []).unwrap();
+}
+
+#[tokio::test]
 async fn configured_codex_fails_closed_on_account_changes_before_the_prompt() {
     let login = notify(
         "account/login/completed",
@@ -2230,4 +2615,68 @@ pub(super) fn delta_case() -> (Case, RunFrame, Fixture) {
     let request = codex.request();
     let fixture = codex.case.fixture();
     (codex.case, request, fixture)
+}
+
+#[tokio::test]
+async fn model_family_resolves_with_same_server_and_attests_before_prompt() {
+    for mismatch in [false, true] {
+        let codex = Codex::new();
+        let mut steps = codex.turn(answer("Answer"));
+        let start = steps.iter().position(|step| step["expect"]["method"] == "thread/start").unwrap();
+        if mismatch {
+            steps[start + 1]["send"]["result"]["model"] = json!("gpt-5.6-luna");
+            // The adapter rechecks trust, then compares the opened model.
+            steps.truncate(start + 4);
+            steps.push(json!({"expect_eof": true}));
+        }
+        let row = |id| json!({"id":id,"model":id,"displayName":"Luna","hidden":false,
+            "supportedReasoningEfforts":[{"reasoningEffort":"low"}]});
+        let catalog = [
+            json!({"expect":{"id":5,"method":"model/list","params":{"limit":50,"cursor":null,"includeHidden":false}},"exact":true}),
+            json!({"send":{"id":5,"result":{"data":[row(MODEL),row("gpt-5.6-luna")],"nextCursor":null}}}),
+        ];
+        for step in &mut steps[start..] {
+            for kind in ["expect", "send"] {
+                if let Some(id) = step[kind]["id"].as_u64() {
+                    step[kind]["id"] = json!(id + 1);
+                }
+            }
+        }
+        steps.splice(start..start, catalog);
+        codex.script(steps);
+        let mut request = codex.request();
+        request.selection.model = None;
+        request.model_family = Some("luna".into());
+        let (result, _) = codex.case.run(request, codex.case.fixture()).await;
+        assert_eq!(result["result"]["resolved_model"], MODEL, "{result}");
+        if mismatch {
+            assert_eq!(result["result"]["error"]["code"], "model_selection_mismatch", "{result}");
+            assert!(codex.methods().iter().all(|method| method != "turn/start"));
+        } else {
+            assert_eq!(result["result"]["status"], "succeeded", "{result}");
+            assert_eq!(result["result"]["actual_model"], MODEL);
+        }
+        assert_eq!(codex.sessions(), 1);
+        codex.assert_no_failed_assertions();
+    }
+}
+
+#[tokio::test]
+async fn model_family_refuses_unknown_family_before_thread() {
+    let codex = Codex::new();
+    let mut steps = codex.preflight(Codex::account(), Value::Null, codex.trusted());
+    steps.extend([
+        json!({"expect":{"id":5,"method":"model/list"}}),
+        json!({"send":{"id":5,"result":{"data":[],"nextCursor":null}}}),
+        json!({"expect_eof":true}),
+    ]);
+    codex.script(steps);
+    let mut request = codex.request();
+    request.selection.model = None;
+    request.model_family = Some("luna".into());
+    let (result, _) = codex.case.run(request, codex.case.fixture()).await;
+    assert_eq!(result["result"]["error"]["code"], "unknown_model_family", "{result}");
+    assert!(result["result"].get("resolved_model").is_none());
+    assert_eq!(codex.methods().last().unwrap(), "model/list");
+    codex.assert_no_failed_assertions();
 }

@@ -1,6 +1,7 @@
 //! Configured Claude model attestation and informational init metadata checks.
 
 use super::*;
+use crate::providers::claude_context_selector;
 use crate::user_cli::screen::Screen;
 
 const UNRESOLVED: &str = "Claude user configuration could not establish the administrator-managed model before launch. Use a worker that can resolve the applicable managed policy; no CLI was launched.";
@@ -9,8 +10,17 @@ const CONFLICT: &str = "Claude user configuration selects an administrator-manag
 /// The CLI resolves aliases itself and reports the canonical ID in system/init.
 /// Full IDs require equality; bare lowercase aliases match only their own family.
 pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
+    let valid = |model| super::super::is_model_token(crate::providers::Provider::Claude, model);
+    if !valid(requested) || !valid(reported) {
+        return false;
+    }
+    let (requested, requested_context) = claude_context_selector(requested);
+    let (reported, reported_context) = claude_context_selector(reported);
+    if requested_context != reported_context {
+        return false;
+    }
     if let Some(id) = requested.strip_prefix("claude-") {
-        return !id.is_empty() && super::super::is_token(requested) && requested == reported;
+        return !id.is_empty() && requested == reported;
     }
     let Some((family, rest)) = reported
         .strip_prefix("claude-")
@@ -22,7 +32,6 @@ pub(super) fn model_matches(requested: &str, reported: &str) -> bool {
         && requested.bytes().all(|c| c.is_ascii_lowercase())
         && requested == family
         && !rest.is_empty()
-        && super::super::is_token(reported)
 }
 
 /// Model identifiers are bounded and quoted so diagnostics cannot inject log lines.
@@ -114,6 +123,13 @@ pub(crate) struct Policy {
     pub model: Option<String>,
     pub screen: Arc<Screen>,
     environment: Vec<(OsString, OsString)>,
+    #[cfg(test)]
+    prompt_check: Option<Arc<crate::session::transport::ApprovalHold>>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_PROMPT_CHECK: Arc<crate::session::transport::ApprovalHold>;
 }
 
 impl Policy {
@@ -154,7 +170,7 @@ impl Policy {
                     model = Some(
                         value
                             .as_str()
-                            .filter(|s| super::super::is_token(s))
+                            .filter(|s| super::super::is_model_token(crate::providers::Provider::Claude, s))
                             .ok_or_else(unresolved)?
                             .to_owned(),
                     );
@@ -182,6 +198,8 @@ impl Policy {
             model,
             screen,
             environment: environment.clone().into_iter().collect(),
+            #[cfg(test)]
+            prompt_check: TEST_PROMPT_CHECK.try_with(Clone::clone).ok(),
         }
     }
     pub(crate) async fn check(&self) -> Result<()> {
@@ -189,6 +207,15 @@ impl Policy {
             .check_async(self.environment.clone().into_iter().collect())
             .await?;
         Ok(())
+    }
+
+    pub(super) async fn check_prompt(&self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(hold) = &self.prompt_check {
+            hold.entered.notify_one();
+            hold.resume.notified().await;
+        }
+        self.check().await
     }
     pub(crate) fn selection(&self, caller: &ModelSelection) -> ModelSelection {
         ModelSelection {
@@ -230,6 +257,57 @@ pub(super) struct Turn {
     snapshot: Option<String>,
     final_assistant: Option<String>,
     pub answer_update: Option<String>,
+    usage_observed: bool,
+}
+
+pub(super) struct UsageAuthority<'a> {
+    native: &'a str,
+    events: &'a ProviderEvents,
+    result_ids: &'a HashSet<String>,
+}
+
+impl<'a> UsageAuthority<'a> {
+    pub fn new(
+        attested: bool,
+        native: Option<&'a str>,
+        events: &'a ProviderEvents,
+        result_ids: &'a HashSet<String>,
+    ) -> Option<Self> {
+        if attested && events.collect_usage {
+            native.map(|native| Self {
+                native,
+                events,
+                result_ids,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// The submitted prompt keeps its accounting authority through close,
+    /// even after native outcome handling has retired the active turn.
+    pub(super) async fn observe(&self, turn: &mut Turn, frame: &Value) -> Result<()> {
+        if !turn.usage_observed
+            && frame["type"] == "result"
+            && frame["session_id"] == self.native
+            && codec::id(&frame["uuid"]).is_ok_and(|id| !self.result_ids.contains(id))
+            && turn
+                .prompt
+                .as_deref()
+                .is_some_and(|id| codec::prompt_match(frame, id) == Some(true))
+            && let Some(result) = frame
+                .as_object()
+                .filter(|result| crate::run_usage::claude_invocation(result))
+            && result.get("subtype").and_then(Value::as_str).is_some()
+            && result.get("is_error").and_then(Value::as_bool).is_some()
+        {
+            turn.usage_observed = true;
+            self.events
+                .send(ProviderEvent::RunUsage(crate::run_usage::RunUsage::claude(result).into()))
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 /// Structured assistant errors outrank later prose or a nominal successful result.
@@ -265,7 +343,7 @@ impl Turn {
         if !matches!(frame["type"].as_str(), Some("assistant" | "result")) {
             return Ok(false);
         }
-        if !frame["parent_tool_use_id"].is_null() || !frame["agent_id"].is_null() {
+        if frame.as_object().is_some_and(|record| !crate::run_usage::claude_top_level(record)) {
             return Ok(true);
         }
         if frame["type"] == "result" {
@@ -381,6 +459,7 @@ pub(super) async fn drain(
     state: &mut Turn,
     native: Option<&str>,
     model: Option<&str>,
+    usage: Option<UsageAuthority<'_>>,
     deadline: Instant,
 ) -> Result<()> {
     let mut bytes = 0;
@@ -391,6 +470,9 @@ pub(super) async fn drain(
             frames += 1;
             if frames > CONTROL_QUEUE || bytes > 4 * 1024 * 1024 {
                 return Err(codec::invalid().into());
+            }
+            if let Some(usage) = &usage {
+                usage.observe(state, &frame).await?;
             }
             state.observe(&frame, native, model)?;
         }

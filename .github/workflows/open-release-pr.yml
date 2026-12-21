@@ -26,6 +26,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       BRANCH: ${{ inputs.branch }}
       CODE_OWNER: jannikjordan
+      STAGING_BASE: ci/bot-pr-base
     steps:
       - name: Open or reuse the release PR
         run: |
@@ -44,21 +45,39 @@ jobs:
             -f state=open -f "head=${GITHUB_REPOSITORY_OWNER}:$BRANCH")
           reused=false
           if [[ $(jq length <<< "$prs") == 0 ]]; then
-            # GitHub requests the code owner when the PR opens.
+            if ! git ls-remote --exit-code --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/heads/$STAGING_BASE" > /dev/null; then
+              echo "Could not verify the required staging branch $STAGING_BASE." >&2
+              exit 1
+            fi
+            # Opening and synchronizing against this base trigger no PR checks.
             number=$(gh api --method POST "repos/$GITHUB_REPOSITORY/pulls" \
-              -f base=main -f head="$BRANCH" -f "title=Release ${BRANCH#release/}" \
+              -f "base=$STAGING_BASE" -F draft=true -f head="$BRANCH" -f "title=Release ${BRANCH#release/}" \
               -f body='Promote the reviewed release branch into main.' --jq .number)
           else
-            number=$(jq -er --arg repo "$GITHUB_REPOSITORY" '
-              select(length == 1) | .[] | select(.base.ref == "main" and
+            number=$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg staging "$STAGING_BASE" '
+              select(length == 1) | .[] | select((.base.ref == "main" or (.base.ref == $staging and .draft)) and
                 .head.repo.full_name == $repo and .user.login == "github-actions[bot]") | .number
             ' <<< "$prs") || { echo "A conflicting PR already exists for $BRANCH." >&2; exit 1; }
             reused=true
           fi
+          pr_api="repos/$GITHUB_REPOSITORY/pulls/$number"
+          live=$(gh api "$pr_api")
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "$BRANCH" --arg head "$head" --arg staging "$STAGING_BASE" '
+            .state == "open" and .user.login == "github-actions[bot]" and
+            .head.repo.full_name == $repo and .head.ref == $branch and .head.sha == $head and
+            (.base.ref == "main" or (.base.ref == $staging and .draft))
+          ' <<< "$live" > /dev/null
+          if [[ $(jq -r '.base.ref' <<< "$live") == "$STAGING_BASE" ]]; then
+            live=$(gh api --method PATCH "$pr_api" -f base=main)
+            jq -e '.state == "open" and .base.ref == "main" and .draft' <<< "$live" > /dev/null
+          fi
+          if jq -e '.draft' <<< "$live" > /dev/null; then
+            # GitHub requests the code owner on the real base at this point.
+            gh pr ready "$number" --repo "$GITHUB_REPOSITORY"
+          fi
           gh workflow run release-checks.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f pr="$number" -f base=main
 
           [[ "$reused" == true ]] || exit 0
-          pr_api="repos/$GITHUB_REPOSITORY/pulls/$number"
           if ! live=$(gh api "$pr_api") || ! head=$(jq -er '
             select(.state == "open" and .base.ref == "main")
             | .head.sha | select(test("^[0-9a-f]{40}$"))

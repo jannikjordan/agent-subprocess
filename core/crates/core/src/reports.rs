@@ -29,8 +29,7 @@ impl ReportSpec {
         })
     }
 
-    /// Render only the validated identifiers and field types into the fixed instruction.
-    pub(crate) fn instruction(&self) -> String {
+    fn definitions(&self) -> String {
         let definitions: BTreeMap<_, BTreeMap<_, _>> = self
             .0
             .iter()
@@ -53,6 +52,11 @@ impl ReportSpec {
                 (name, fields)
             })
             .collect();
+        serde_json::to_string(&definitions).expect("serializable report definitions")
+    }
+
+    /// Render only the validated identifiers and field types into the fixed instruction.
+    pub(crate) fn instruction(&self) -> String {
         format!(
             "You may report a completed milestone in your primary answer. Put each report on \
              its own line outside code fences, starting in column one with {PREFIX}followed by \
@@ -60,7 +64,32 @@ impl ReportSpec {
              required fields and types. Use JSON numbers for number and integer, JSON booleans \
              for boolean, and strings of at most 1024 UTF-8 bytes for string. Keep the line within \
              4096 UTF-8 bytes. Also provide a normal prose answer. Declared names and fields: {}",
-            serde_json::to_string(&definitions).expect("serializable report definitions"),
+            self.definitions(),
+        )
+    }
+
+    /// Show Claude the exact line shape and place it before the final answer.
+    pub(crate) fn claude_instruction(&self) -> String {
+        let (name, fields) = self.0.first_key_value().expect("checked report types");
+        let fields: BTreeMap<_, _> = fields.iter().map(|(key, kind)| {
+            let value = match kind {
+                ScalarKind::String => serde_json::json!("example"),
+                ScalarKind::Number => serde_json::json!(1.5),
+                ScalarKind::Integer => serde_json::json!(1),
+                ScalarKind::Boolean => serde_json::json!(true),
+                ScalarKind::Null => unreachable!("checked report field type"),
+            };
+            (key, value)
+        }).collect();
+        let example = serde_json::json!({"name": name, "fields": fields});
+        format!(
+            "As soon as you complete a declared milestone, emit its report before the final \
+             answer. Put it on a separate line outside code fences, starting in column one. \
+             Follow this example's format using the actual field values:\n{PREFIX}{example}\n\
+             Use exactly name and fields with the declared types. Keep strings within 1024 \
+             UTF-8 bytes and the line within 4096 UTF-8 bytes. Report completed milestones \
+             and give a normal prose answer. Declared names and fields: {}",
+            self.definitions(),
         )
     }
 

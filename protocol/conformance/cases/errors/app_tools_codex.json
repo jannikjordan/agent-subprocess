@@ -1,0 +1,16 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Codex refuses the Claude-only profile before any provider invocation.",
+  "operation": "run",
+  "requires": ["app_tools"],
+  "request": {
+    "provider": "codex", "prompt": {"text": "Synthetic."}, "permissions": "app_tools",
+    "app_tools": {"command": "/synthetic/app-server", "allowed_tools": ["ping"]},
+    "host_policy_attested": true
+  },
+  "expect": {
+    "events": {"kinds": ["finished"]},
+    "result": {"status": "failed", "error": {"code": "unsupported_setting"}},
+    "observed": {"codex": {"invocations": []}, "claude": {"invocations": []}}
+  }
+}

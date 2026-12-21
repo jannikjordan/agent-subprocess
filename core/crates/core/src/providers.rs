@@ -5,6 +5,7 @@ use crate::evidence::{self, RunOptIn};
 use crate::failure::Failure;
 use crate::operation::check_answer_bytes;
 use crate::platform::{self, Platform};
+use crate::run_usage::{self, ExecScope, RunUsage};
 use crate::reports::{BlockId, Output as ReportOutput, Parser as ReportParser, ReportSpec};
 pub use crate::user_cli::child_environment;
 use serde::Deserialize;
@@ -253,10 +254,9 @@ impl Launch {
     /// Add the instruction to the already restricted launch without changing its tools.
     pub(crate) fn add_reports(&mut self, provider: Provider, spec: &crate::reports::ReportSpec) {
         self.run_feature = Some(RunOptIn::Reports);
-        let instruction = spec.instruction();
         let value = match provider {
-            Provider::Claude => instruction,
-            Provider::Codex => format!("developer_instructions={}", json_string(&instruction)),
+            Provider::Claude => spec.claude_instruction(),
+            Provider::Codex => format!("developer_instructions={}", json_string(&spec.instruction())),
         };
         self.add_run_option(RunOptIn::Reports.flag(provider), value);
     }
@@ -304,7 +304,7 @@ pub fn is_session_id(value: &str) -> bool {
         })
 }
 
-const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
+pub(crate) const CLAUDE_READ_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 
 const CODEX_COMMON_CONFIG: [&str; 7] = [
     "analytics.enabled=false",
@@ -369,6 +369,19 @@ pub fn is_token(value: &str) -> bool {
         && rest
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:/+-".contains(byte))
+}
+
+/// Split a Claude selector into its model and extended-context flag.
+pub(crate) fn claude_context_selector(value: &str) -> (&str, bool) {
+    value.strip_suffix("[1m]").map_or((value, false), |base| (base, true))
+}
+
+pub(crate) fn is_model_token(provider: Provider, value: &str) -> bool {
+    let base = match provider {
+        Provider::Claude => claude_context_selector(value).0,
+        Provider::Codex => value,
+    };
+    value.len() <= 200 && is_token(base)
 }
 
 fn workspace_has_codex_config(cwd: &Path) -> bool {
@@ -591,16 +604,17 @@ pub fn codex_run_launch(
 }
 
 pub(crate) fn validate_model_effort(
+    provider: Provider,
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<(), Failure> {
-    for value in [model, effort].into_iter().flatten() {
-        if !is_token(value) {
-            return Err(Failure::new(
-                "invalid_request",
-                "Model or effort is not a valid identifier.",
-            ));
-        }
+    if model.is_some_and(|model| !is_model_token(provider, model))
+        || effort.is_some_and(|effort| !is_token(effort))
+    {
+        return Err(Failure::new(
+            "invalid_request",
+            "Model or effort is not a valid identifier.",
+        ));
     }
     Ok(())
 }
@@ -611,7 +625,7 @@ pub(crate) fn select_run<'a>(
     schema: bool,
 ) -> Result<(Permission, Session<'a>), Failure> {
     if !schema {
-        validate_model_effort(settings.model, settings.effort)?;
+        validate_model_effort(settings.provider, settings.model, settings.effort)?;
     }
     let permissions = match settings.permissions {
         "prompt_only" => Permission::PromptOnly,
@@ -818,6 +832,8 @@ pub enum Shape {
     /// Keep a payload as raw JSON text and reject repeated occurrences.
     Raw,
     Identity,
+    /// A string identity whose malformed value can only affect accounting.
+    AccountingId,
     Array(&'static Shape),
     Object(&'static [(&'static str, Shape)]),
     Extended(&'static Shape, &'static [(&'static str, Shape)]),
@@ -834,6 +850,13 @@ const USAGE_SHAPE: Shape = Shape::Object(&[
 ]);
 
 const CODEX_ITEM: Shape = Shape::Object(&[("type", Shape::Leaf), ("text", Shape::Leaf)]);
+const ACCOUNTED_CODEX_ITEM: Shape = Shape::Object(&[
+    ("type", Shape::Leaf),
+    ("text", Shape::Leaf),
+    ("id", Shape::AccountingId),
+    ("thread_id", Shape::AccountingId),
+    ("turn_id", Shape::AccountingId),
+]);
 const CODEX_EVENT: Shape = Shape::Object(&[
     ("type", Shape::Leaf),
     ("thread_id", Shape::Leaf),
@@ -891,18 +914,23 @@ const CLAUDE_EVENT: Shape = Shape::Object(&[
     ),
 ]);
 
-const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
+const ATTRIBUTED_CLAUDE_EVENT: Shape = Shape::Extended(
     &CLAUDE_EVENT,
+    &[("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf)],
+);
+
+const SCHEMA_CLAUDE_EVENT: Shape = Shape::Extended(
+    &ATTRIBUTED_CLAUDE_EVENT,
     &[
         ("structured_output", Shape::Raw),
         ("api_error_status", Shape::Leaf),
     ],
 );
 
-const REPORT_CLAUDE_BLOCK: Shape = Shape::Extended(&CLAUDE_BLOCK, &[("text", Shape::Leaf)]);
+const CLAUDE_TEXT_BLOCK: Shape = Shape::Extended(&CLAUDE_BLOCK, &[("text", Shape::Leaf)]);
 
 const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
-    &CLAUDE_EVENT,
+    &ATTRIBUTED_CLAUDE_EVENT,
     &[
         ("error", Shape::Leaf),
         ("uuid", Shape::Identity),
@@ -913,7 +941,7 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
                 &[
                     ("index", Shape::Leaf),
                     ("message", Shape::Object(&[("id", Shape::Identity)])),
-                    ("content_block", REPORT_CLAUDE_BLOCK),
+                    ("content_block", CLAUDE_TEXT_BLOCK),
                 ],
             ),
         ),
@@ -921,11 +949,15 @@ const REPORT_CLAUDE_EVENT: Shape = Shape::Extended(
             "message",
             Shape::Object(&[
                 ("id", Shape::Identity),
-                ("content", Shape::Array(&REPORT_CLAUDE_BLOCK)),
+                ("model", Shape::Leaf),
+                ("content", Shape::Array(&CLAUDE_TEXT_BLOCK)),
             ]),
         ),
     ],
 );
+
+const CAPPED_CLAUDE_EVENT: Shape =
+    Shape::Extended(&REPORT_CLAUDE_EVENT, &[("terminal_reason", Shape::Leaf)]);
 
 const NATIVE_CLAUDE_EVENT: Shape = Shape::Extended(
     &CLAUDE_EVENT,
@@ -998,6 +1030,7 @@ impl Shape {
 #[derive(Clone, Copy)]
 struct Projection {
     shape: &'static Shape,
+    accounting: &'static [(&'static str, Shape)],
     strict: bool,
 }
 
@@ -1008,6 +1041,9 @@ impl<'de> DeserializeSeed<'de> for Projection {
         match self.shape {
             Shape::Count => Box::<RawValue>::deserialize(deserializer).map(|raw| count(raw.get())),
             Shape::Raw => <&RawValue>::deserialize(deserializer).map(crate::exact_json::raw_text),
+            Shape::AccountingId => <&RawValue>::deserialize(deserializer).map(|raw| {
+                serde_json::from_str::<String>(raw.get()).map_or(Value::Null, Value::String)
+            }),
             _ => deserializer.deserialize_any(self),
         }
     }
@@ -1068,23 +1104,32 @@ impl<'de> Visitor<'de> for Projection {
     fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Value, A::Error> {
         let mut kept = Map::new();
         while let Some(name) = members.next_key::<String>()? {
-            match self.shape.member(&name) {
+            let observed = self.accounting.iter()
+                .find(|(member, _)| *member == name)
+                .map(|(_, shape)| shape);
+            match observed.or_else(|| self.shape.member(&name)) {
                 Some(shape) => {
                     if kept.contains_key(&name) {
+                        if observed.is_some() && self.shape.member(&name).is_none() {
+                            members.next_value::<IgnoredAny>()?;
+                            let ambiguous = if name == "num_turns" { Value::Null } else { Value::Bool(true) };
+                            kept.insert(name, ambiguous);
+                            continue;
+                        }
                         if self.strict
-                            || (!matches!(shape, Shape::Identity)
+                            || (!matches!(shape, Shape::Identity | Shape::AccountingId)
                                 && (matches!(self.shape, Shape::Unique | Shape::Extended(..))
                                     || matches!(shape, Shape::Raw)))
                         {
                             return Err(serde::de::Error::custom("duplicate JSON field"));
                         }
-                        if matches!(shape, Shape::Identity) {
+                        if matches!(shape, Shape::Identity | Shape::AccountingId) {
                             members.next_value::<IgnoredAny>()?;
                             kept.insert(name, Value::Null);
                             continue;
                         }
                     }
-                    kept.insert(name, members.next_value_seed(Self { shape, ..self })?);
+                    kept.insert(name, members.next_value_seed(Self { shape, accounting: &[], ..self })?);
                 }
                 None => {
                     members.next_value::<IgnoredAny>()?;
@@ -1118,6 +1163,7 @@ fn parse_value(text: &str, shape: &'static Shape) -> Option<Value> {
         text,
         Projection {
             shape,
+            accounting: &[],
             strict: false,
         },
     )
@@ -1497,6 +1543,7 @@ fn observe_codex_exec(
     kind: &str,
     event: &Map<String, Value>,
     terminal: bool,
+    turn_scope_from_start: bool,
 ) -> Result<bool, Failure> {
     let mut scope = CodexScope::read(event)?;
     let observation = match kind {
@@ -1534,6 +1581,13 @@ fn observe_codex_exec(
         }
         _ => CodexObservation::Other,
     };
+    if turn_scope_from_start && kind != "turn.started"
+        && scope.turn.is_some() && authority.turn.is_none()
+    {
+        return Err(Failure::protocol(
+            "Codex supplied a turn ID that was absent from turn.started.",
+        ));
+    }
     authority.observe(scope, observation, terminal)
 }
 
@@ -1558,6 +1612,8 @@ struct ClaudeText {
     id: Option<BlockId>,
     source: String,
     shown: String,
+    streamed: bool,
+    completed: bool,
 }
 
 struct ClaudeOpen {
@@ -1580,12 +1636,20 @@ struct ClaudeCompletion {
     text_count: usize,
 }
 
+struct CappedClaudeCompletion {
+    message: Option<String>,
+    width: usize,
+    complete_text: bool,
+    text: Vec<(usize, String)>,
+}
+
 struct ClaudeReports {
     parser: ReportParser,
     message: Option<String>,
     open: Option<ClaudeOpen>,
     messages: HashMap<String, usize>,
     completions: HashMap<[u8; 36], Option<ClaudeCompletion>>,
+    capped_completions: HashMap<[u8; 36], CappedClaudeCompletion>,
     blocks: BTreeMap<ClaudeSlot, ClaudeText>,
     next_group: usize,
     frozen: bool,
@@ -1601,6 +1665,7 @@ impl ClaudeReports {
             open: None,
             messages: HashMap::new(),
             completions: HashMap::new(),
+            capped_completions: HashMap::new(),
             blocks: BTreeMap::new(),
             next_group: 0,
             frozen: false,
@@ -1782,6 +1847,7 @@ impl ClaudeReports {
                 self.freeze(edit);
             }
             let slot = self.slot(id.clone())?;
+            self.blocks.get_mut(&slot).expect("known block").streamed = true;
             if !self.frozen {
                 if self.blocks[&slot].source.is_empty() {
                     self.parser.begin(id);
@@ -1888,6 +1954,7 @@ impl ClaudeReports {
         event: &Map<String, Value>,
         record: &mut ReportRecord,
         remaining: usize,
+        close_unmatched: bool,
     ) -> Result<(), Failure> {
         let mut edit = ClaudeEdit::default();
         let message = event.get("message").unwrap_or(&Value::Null);
@@ -1910,18 +1977,44 @@ impl ClaudeReports {
             .filter(|block| block["type"] == "text")
             .count()
             == text_count;
-        let bytes = text_blocks().map(|(_, text)| text.len()).sum();
-        check_answer_bytes(bytes, remaining)?;
-        edit.record.original_answer_bytes = bytes;
-        if !complete_text {
-            self.freeze(&mut edit);
-        }
         let id = message_id(message);
         let uuid = event
             .get("uuid")
             .and_then(Value::as_str)
             .filter(|uuid| is_session_id(uuid))
             .and_then(|uuid| <[u8; 36]>::try_from(uuid.as_bytes()).ok());
+        let bytes = text_blocks().map(|(_, text)| text.len()).sum();
+        if close_unmatched && let Some(uuid) = uuid {
+            if let Some(prior) = self.capped_completions.get(&uuid) {
+                if prior.complete_text == complete_text
+                    && prior.message.as_deref() == id && prior.width == blocks.len()
+                    && prior.text.len() == text_count
+                    && prior.text.iter().zip(text_blocks()).all(|((stored_index, stored), (index, text))| {
+                        *stored_index == index && stored == text
+                    })
+                {
+                    return Ok(());
+                }
+                return Err(Failure::protocol("Claude changed a completed assistant record."));
+            }
+            check_answer_bytes(bytes, remaining)?;
+            self.charge_metadata(
+                std::mem::size_of::<([u8; 36], CappedClaudeCompletion)>()
+                    + id.map_or(0, str::len) + bytes
+                    + text_count * std::mem::size_of::<(usize, String)>(),
+            )?;
+            self.capped_completions.insert(uuid, CappedClaudeCompletion {
+                message: id.map(str::to_owned),
+                width: blocks.len(),
+                complete_text,
+                text: text_blocks().map(|(index, text)| (index, text.to_owned())).collect(),
+            });
+        }
+        check_answer_bytes(bytes, remaining)?;
+        edit.record.original_answer_bytes = bytes;
+        if !complete_text {
+            self.freeze(&mut edit);
+        }
         let prior = uuid.and_then(|uuid| self.completions.get(&uuid).copied());
         if let Some(prior) = prior {
             let replay = prior.is_some_and(|prior| {
@@ -1945,7 +2038,7 @@ impl ClaudeReports {
                 self.publish(edit, record);
                 return Ok(());
             }
-        } else if let Some(uuid) = uuid {
+        } else if !close_unmatched && let Some(uuid) = uuid {
             self.charge_metadata(std::mem::size_of::<([u8; 36], Option<ClaudeCompletion>)>())?;
             self.completions.insert(uuid, None);
         }
@@ -1959,6 +2052,31 @@ impl ClaudeReports {
             .filter(|open| open.slot.is_some())
             .and_then(|open| open.index);
         let singleton = blocks.len() == 1;
+        if close_unmatched && singleton && uuid.is_some() && id != self.message.as_deref()
+            && let Some((group, (_, text))) = id.and_then(|id| self.messages.get(id).copied())
+                .zip(text_blocks().next())
+        {
+            let mut candidates = self.blocks.range((group, 0)..=(group, usize::MAX))
+                .filter(|(_, block)| block.streamed && !block.completed);
+            let candidate = candidates.next().map(|(&slot, block)| (slot, block.source.len()));
+            if candidates.next().is_some() {
+                // There is no native block index on this singleton.
+                return Ok(());
+            }
+            if let Some((slot, previous_bytes)) = candidate {
+                // This snapshot completes a closed message. Keep the active
+                // message's parser and draft open for its next stream record.
+                self.charge_source(text.len(), previous_bytes)?;
+                let block = self.blocks.get_mut(&slot).expect("known block");
+                block.source = text.to_owned();
+                block.completed = true;
+                self.apply(slot, vec![ReportOutput::Snapshot(text.to_owned())], &mut edit);
+                self.publish(edit, record);
+                return Ok(());
+            }
+        }
+        let singleton_index_known = native_index.is_some()
+            && self.message.as_deref() == id;
         let associated = complete_text
             && id.is_some()
             && self
@@ -1967,11 +2085,15 @@ impl ClaudeReports {
                 .is_none_or(|active| Some(active) == id)
             && uuid.is_some()
             && prior.is_none()
-            && (!singleton || self.message.as_deref() == id && native_index.is_some())
+            && (!singleton || singleton_index_known)
             && (singleton
                 || native_index.is_none_or(|index| text_blocks().any(|(i, _)| i == index)));
         if !associated {
             self.freeze(&mut edit);
+            if close_unmatched {
+                // Later deltas cannot amend a block preceding this snapshot.
+                self.close(&mut edit);
+            }
         }
         let mut completion = None;
         for (index, text) in text_blocks() {
@@ -1998,12 +2120,14 @@ impl ClaudeReports {
             } else {
                 vec![ReportOutput::Snapshot(text.to_owned())]
             };
-            self.blocks.get_mut(&slot).expect("known block").source = text.to_owned();
+            let block = self.blocks.get_mut(&slot).expect("known block");
+            block.source = text.to_owned();
+            block.completed = true;
             self.apply(slot, parts, &mut edit);
             completion.get_or_insert(slot);
         }
         if associated {
-            if let Some((uuid, slot)) = uuid.zip(completion) {
+            if !close_unmatched && let Some((uuid, slot)) = uuid.zip(completion) {
                 self.completions.insert(
                     uuid,
                     Some(ClaudeCompletion {
@@ -2048,6 +2172,10 @@ pub(crate) struct ReportRecord {
 const CLAUDE_WEB_SEARCH: &str = "WebSearch";
 
 pub struct Decoder {
+    collect_usage: bool,
+    exec_scope: ExecScope,
+    pub(crate) usage_summary: Option<RunUsage>,
+    pub(crate) tool_inventory: Option<crate::tool_inventory::ToolInventory>,
     provider: Provider,
     permissions: Permission,
     pub text: Option<String>,
@@ -2058,6 +2186,10 @@ pub struct Decoder {
     pub hint: Option<Failure>,
     pub terminal: bool,
     claude_initialized: bool,
+    max_turns: Option<i32>,
+    capped_answer: Option<Box<ClaudeReports>>,
+    pub(crate) turn_cutoff: bool,
+    app_tool_names: Option<Vec<String>>,
     native_web_search: bool,
     output_schema: bool,
     codex_authority: Option<CodexAuthority>,
@@ -2094,6 +2226,10 @@ impl Decoder {
         Self {
             provider,
             permissions,
+            collect_usage: false,
+            exec_scope: ExecScope::default(),
+            usage_summary: None,
+            tool_inventory: None,
             text: None,
             native_session_id: None,
             actual_model: None,
@@ -2102,6 +2238,10 @@ impl Decoder {
             hint: None,
             terminal: false,
             claude_initialized: false,
+            max_turns: None,
+            capped_answer: None,
+            turn_cutoff: false,
+            app_tool_names: None,
             native_web_search: false,
             output_schema: false,
             codex_authority: None,
@@ -2122,6 +2262,21 @@ impl Decoder {
             resume: resume.map(str::to_owned),
             ..self
         }
+    }
+
+    pub(crate) fn collect_usage(mut self, enabled: bool) -> Self {
+        self.collect_usage = enabled;
+        self
+    }
+
+    pub(crate) fn expect_max_turns(mut self, limit: Option<i32>) -> Self {
+        self.max_turns = limit;
+        // Capped print runs need the same native message/block reconciliation
+        // as reports. A parser without a spec keeps all answer text as prose.
+        self.capped_answer = limit.map(|_| Box::new(ClaudeReports::new(
+            ReportParser::new(None, crate::operation::MAX_ANSWER_BYTES),
+        )));
+        self
     }
 
     /// Accept Claude's synthetic result tool only on a schema launch.
@@ -2165,16 +2320,21 @@ impl Decoder {
     /// provider's own report, before the session started, that it found no
     /// session with the requested ID ends `session_not_found`.
     pub fn recognize(&self, diagnostic: &str) -> Option<Failure> {
+        self.recognize_missing_session(diagnostic)
+            .or_else(|| recognized_error(diagnostic))
+    }
+
+    fn recognize_missing_session(&self, diagnostic: &str) -> Option<Failure> {
         self.resume
             .as_deref()
             .filter(|_| !self.started)
             .and_then(|id| missing_session_failure(self.provider, diagnostic, id))
-            .or_else(|| recognized_error(diagnostic))
     }
 
     pub(crate) fn recognize_run_stderr(&self, diagnostic: &str) -> Option<Failure> {
         if self.provider == Provider::Claude && self.output_schema {
-            return claude_api_diagnostic(diagnostic);
+            return self.recognize_missing_session(diagnostic)
+                .or_else(|| claude_api_diagnostic(diagnostic));
         }
         self.recognize(diagnostic)
     }
@@ -2209,7 +2369,18 @@ impl Decoder {
         )
     }
 
+    pub(crate) fn attest_app_init(&mut self, id: &str, model: &str, tools: Vec<String>) {
+        self.start();
+        self.claude_initialized = true;
+        self.native_session_id = Some(id.to_owned());
+        self.actual_model = Some(model.to_owned());
+        self.app_tool_names = Some(tools);
+    }
+
     fn allows_claude_tool(&self, name: &str) -> bool {
+        if let Some(tools) = &self.app_tool_names {
+            return tools.iter().any(|tool| tool == name);
+        }
         if self.output_schema && name == "StructuredOutput" {
             return true;
         }
@@ -2255,25 +2426,32 @@ impl Decoder {
         } else {
             shape
         };
-        let strict = self.provider == Provider::Claude && self.native_web_search;
-        let shape = if strict { &NATIVE_CLAUDE_EVENT } else { shape };
-        let Some(Value::Object(event)) = parse_projection(text, Projection { shape, strict })
+        let native_tools = self.provider == Provider::Claude && self.native_web_search;
+        let shape = if native_tools {
+            &NATIVE_CLAUDE_EVENT
+        } else if self.capped_answer.is_some() {
+            &CAPPED_CLAUDE_EVENT
+        } else {
+            shape
+        };
+        let accounting: &[(_, _)] = match (self.collect_usage || self.max_turns.is_some(), self.provider) {
+            (false, _) => &[],
+            (true, Provider::Codex) if self.codex_authority.is_none() =>
+                &[("turn_id", Shape::AccountingId), ("item", ACCOUNTED_CODEX_ITEM)],
+            (true, Provider::Codex) => &[],
+            (true, Provider::Claude) => &[
+                ("agent_id", Shape::Leaf), ("isReplay", Shape::Leaf), ("num_turns", Shape::Count),
+            ],
+        };
+        let strict = native_tools || self.max_turns.is_some();
+        let Some(Value::Object(event)) = parse_projection(text, Projection { shape, accounting, strict })
         else {
             return Err(invalid_record());
         };
         let Some(kind) = event.get("type").and_then(Value::as_str).map(str::to_owned) else {
             return Err(invalid_record());
         };
-        if self.provider == Provider::Claude
-            && self.reports.is_some()
-            && matches!(kind.as_str(), "system" | "result")
-            && event
-                .get("parent_tool_use_id")
-                .is_some_and(|id| !id.is_null())
-        {
-            return Ok(None);
-        }
-        if strict
+        if native_tools
             && !matches!(
                 kind.as_str(),
                 "system"
@@ -2291,14 +2469,52 @@ impl Decoder {
                 "unexpected_tool",
             ));
         }
+        let attributed = self.provider != Provider::Claude
+            || !(self.output_schema || self.reports.is_some())
+            || self.claude_invocation_record(&event, event.get("session_id").and_then(Value::as_str));
         let decoded = match self.provider {
             Provider::Codex => self.codex(&kind, &event),
-            Provider::Claude => self.claude(&kind, &event),
+            Provider::Claude => self.claude(&kind, &event, attributed),
         }?;
-        if self.reports.is_some() {
+        if self.reports.is_some() && attributed {
             return self.report_event(&kind, &event, decoded, remaining);
         }
+        if self.capped_answer.is_some() {
+            self.capped_claude_answer(&kind, &event, remaining)?;
+        }
         Ok(decoded)
+    }
+
+    fn capped_claude_answer(
+        &mut self,
+        kind: &str,
+        event: &Map<String, Value>,
+        remaining: usize,
+    ) -> Result<(), Failure> {
+        if !self.claude_invocation_record(event, event.get("session_id").and_then(Value::as_str)) {
+            return Ok(());
+        }
+        let answer = self.capped_answer.as_mut().expect("capped Claude run");
+        let record = &mut self.report_record;
+        if self.terminal {
+            if kind == "result" && self.turn_cutoff {
+                record.events.extend(answer.interrupt());
+            }
+            return Ok(());
+        }
+        if event.get("error").is_some_and(|error| !error.is_null()) {
+            return Ok(());
+        }
+        match kind {
+            "stream_event" if let Some(stream) = event.get("event").and_then(Value::as_object) => {
+                answer.stream(stream, record, remaining)?;
+            }
+            "assistant" if event.get("message").is_some_and(|message| message["model"] != "<synthetic>") => {
+                answer.assistant(event, record, remaining, true)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn report_event(
@@ -2334,18 +2550,14 @@ impl Decoder {
                     }
                     return Ok(None);
                 }
-                if !self.terminal
-                    && self.claude_initialized
-                    && event.get("parent_tool_use_id").is_none_or(Value::is_null)
-                    && event.get("error").is_none_or(Value::is_null)
-                {
+                if !self.terminal && event.get("error").is_none_or(Value::is_null) {
                     match kind {
                         "stream_event"
                             if let Some(stream) = event.get("event").and_then(Value::as_object) =>
                         {
                             claude.stream(stream, record, remaining)?
                         }
-                        "assistant" => claude.assistant(event, record, remaining)?,
+                        "assistant" => claude.assistant(event, record, remaining, false)?,
                         _ => {}
                     }
                 }
@@ -2414,23 +2626,60 @@ impl Decoder {
             None
         };
         // A scope or replay defect must not defer an enforceable tool refusal.
+        let persistent_schema = self.output_schema && (self.persistent || self.resume.is_some());
+        if persistent_schema
+            && let Some(authority) = &self.codex_authority
+        {
+            let ordered = match kind {
+                "thread.started" => self.native_session_id.is_none()
+                    && !authority.turn_started && !self.terminal
+                    && token(event.get("thread_id")).is_some_and(|id| {
+                        is_session_id(&id) && self.resume.as_ref().is_none_or(|resume| id == *resume)
+                    }),
+                "turn.started" | "turn.completed" => self.native_session_id.is_some()
+                    && (kind == "turn.started" || authority.turn_started),
+                "item.started" | "item.updated" | "item.completed"
+                    if item_type == Some("agent_message") =>
+                    authority.turn_started && !self.terminal,
+                _ => true,
+            };
+            if !ordered {
+                return Err(Failure::protocol(
+                    "Codex did not establish the current structured-output turn.",
+                ));
+            }
+        }
         if let Some(authority) = &mut self.codex_authority
-            && observe_codex_exec(authority, kind, event, self.terminal)?
+            && observe_codex_exec(authority, kind, event, self.terminal, persistent_schema)?
         {
             return Ok(None);
+        }
+        if self.collect_usage && !self.terminal
+            && matches!(kind, "item.started" | "item.updated" | "item.completed")
+        {
+            self.exec_scope.item(kind, event);
         }
         match kind {
             "thread.started" => {
                 self.start();
                 self.native_session_id = token(event.get("thread_id"));
+                if self.collect_usage {
+                    self.exec_scope.thread(self.native_session_id.as_deref(), self.resume.as_deref());
+                }
             }
             "turn.started" => {
+                if self.collect_usage {
+                    self.exec_scope.start(event);
+                }
                 self.start();
                 return Ok(Some((EventKind::Activity, "turn_started".to_owned())));
             }
             "turn.completed" => {
                 self.complete()?;
                 self.usage = usage(event.get("usage"));
+                if self.collect_usage {
+                    self.usage_summary = self.exec_scope.completed(event);
+                }
                 if let Some(authority) = &self.codex_authority {
                     if self.output_schema {
                         self.text = authority.final_text().map(str::to_owned);
@@ -2534,7 +2783,7 @@ impl Decoder {
         }
     }
 
-    fn claude(&mut self, kind: &str, event: &Map<String, Value>) -> Result<Decoded, Failure> {
+    fn claude(&mut self, kind: &str, event: &Map<String, Value>, attributed: bool) -> Result<Decoded, Failure> {
         if kind == "system" && event.get("subtype").and_then(Value::as_str) == Some("init") {
             return self.claude_init(event);
         }
@@ -2572,6 +2821,18 @@ impl Decoder {
             ));
         }
         if kind == "result" {
+            // Before init the CLI can still report a primary startup failure.
+            if !attributed {
+                let reported_session = event.get("session_id").and_then(Value::as_str);
+                let foreign = self.resume.as_deref().zip(reported_session)
+                    .is_some_and(|(requested, reported)| requested != reported);
+                if self.claude_initialized || foreign || !run_usage::claude_invocation(event) {
+                    return Ok(None);
+                }
+                if event.get("is_error") == Some(&Value::Bool(false)) {
+                    return Err(invalid_record());
+                }
+            }
             return self.claude_result(event);
         }
         // A plain legacy run only checks tool records after the registry arrives.
@@ -2582,8 +2843,10 @@ impl Decoder {
         {
             return Ok(None);
         }
-        let primary =
-            self.claude_initialized && event.get("parent_tool_use_id").is_none_or(Value::is_null);
+        // Scope controls what we publish. Tool checks below apply even to
+        // nested, foreign-session and replayed records.
+        let primary = attributed
+            && self.claude_initialized && event.get("parent_tool_use_id").is_none_or(Value::is_null);
         if kind == "stream_event" {
             let Some(stream) = event.get("event").and_then(Value::as_object) else {
                 return if self.native_web_search {
@@ -2618,7 +2881,7 @@ impl Decoder {
                     "unexpected_tool",
                 ));
             }
-            if primary
+            if primary && self.capped_answer.is_none()
                 && stream_type == Some("content_block_delta")
                 && let Some(delta) = stream.get("delta").and_then(Value::as_object)
                 && delta.get("type").and_then(Value::as_str) == Some("text_delta")
@@ -2653,11 +2916,20 @@ impl Decoder {
     }
 
     fn claude_init(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
-        self.start();
-        if self.persistent && !self.claude_initialized {
+        let attributed_run = self.output_schema || self.reports.is_some();
+        let persistent_schema = self.output_schema && (self.persistent || self.resume.is_some());
+        let id = token(event.get("session_id"));
+        let valid_id = id.as_deref().is_some_and(|id| !persistent_schema || is_session_id(id));
+        let primary = !attributed_run || run_usage::claude_invocation(event)
+            && self.resume.as_ref().is_none_or(|resume| id.as_ref() == Some(resume))
+            && self.native_session_id.as_ref().is_none_or(|current| id.as_ref() == Some(current));
+        if primary && !attributed_run {
+            self.start();
+        }
+        if primary && self.persistent && !self.claude_initialized && (!persistent_schema || valid_id) {
             // A persistent session exists even when this launch is refused,
             // so the caller gets its ID with the refusal.
-            self.native_session_id = token(event.get("session_id"));
+            self.native_session_id = id.clone();
         }
         let tools = event.get("tools").and_then(Value::as_array);
         let servers = event.get("mcp_servers").and_then(Value::as_array);
@@ -2675,7 +2947,7 @@ impl Decoder {
         let (Some(tools), Some(servers)) = (tools, servers) else {
             return Err(invalid_capabilities());
         };
-        if self.claude_initialized || !tools.iter().all(Value::is_string) {
+        if !tools.iter().all(Value::is_string) {
             return Err(invalid_capabilities());
         }
         if let Some(tool) = tools
@@ -2706,14 +2978,34 @@ impl Decoder {
         {
             return Err(invalid_capabilities());
         }
-        self.native_session_id = token(event.get("session_id"));
-        self.actual_model = token(event.get("model"));
+        if !primary {
+            return Ok(None);
+        }
+        if self.claude_initialized || attributed_run && !valid_id {
+            return Err(invalid_capabilities());
+        }
+        self.start();
+        self.native_session_id = id;
+        self.actual_model = event
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| is_model_token(Provider::Claude, model))
+            .map(str::to_owned);
+        self.tool_inventory = crate::tool_inventory::ToolInventory::from_init(&Value::Object(event.clone()));
         self.claude_initialized = true;
         Ok(Some((EventKind::Activity, "turn_started".to_owned())))
     }
 
     fn invalid_capabilities() -> Failure {
         Failure::protocol("Claude sent invalid tool capability metadata.")
+    }
+
+    fn claude_invocation_record(&self, event: &Map<String, Value>, session: Option<&str>) -> bool {
+        self.claude_initialized
+            && session.is_some()
+            && session == self.native_session_id.as_deref()
+            && self.resume.as_deref().is_none_or(|resume| Some(resume) == session)
+            && run_usage::claude_invocation(event)
     }
 
     fn claude_result(&mut self, event: &Map<String, Value>) -> Result<Decoded, Failure> {
@@ -2723,7 +3015,24 @@ impl Decoder {
             None
         };
         self.complete()?;
-        self.native_session_id = token(event.get("session_id")).or(self.native_session_id.take());
+        // The print invocation submits one text input and does not request
+        // replay. Correlate with the init before updating the legacy identity.
+        let result_id = token(event.get("session_id"));
+        let attributable = self.claude_invocation_record(event, result_id.as_deref());
+        if self.collect_usage
+            && attributable
+            && event.get("subtype").and_then(Value::as_str).is_some()
+            && event.get("is_error").and_then(Value::as_bool).is_some()
+        {
+            let mut summary = RunUsage::claude(event);
+            if self.permissions == Permission::PromptOnly && !self.native_web_search && !self.output_schema && self.app_tool_names.is_none() {
+                summary.tool_calls = Some(0);
+            }
+            self.usage_summary = Some(summary);
+        }
+        if !(self.output_schema || self.reports.is_some()) {
+            self.native_session_id = result_id.or(self.native_session_id.take());
+        }
         self.usage = usage(event.get("usage"));
         if let Some(failure) = schema_failure {
             self.error = Some(failure);
@@ -2732,6 +3041,35 @@ impl Decoder {
         let text = event.get("result");
         let subtype = event.get("subtype");
         let is_error = event.get("is_error");
+        if let Some(max_turns) = self.max_turns {
+            let turns = event.get("num_turns").and_then(Value::as_u64);
+            let bound = max_turns as u64;
+            let subtype = subtype.and_then(Value::as_str);
+            // Claude can count one extra turn in the terminal cutoff record.
+            let cutoff_count = subtype == Some("error_max_turns")
+                && event.get("terminal_reason").and_then(Value::as_str) == Some("max_turns")
+                && turns == Some(bound + 1);
+            if turns.is_some_and(|turns| turns > bound) && !cutoff_count {
+                return Err(Failure::protocol("Claude reported more turns than the requested limit."));
+            }
+            match subtype {
+                Some("error_max_turns") => {
+                    if !attributable || is_error != Some(&Value::Bool(true))
+                        || (turns != Some(bound) && !cutoff_count)
+                    {
+                        return Err(Failure::protocol("Claude emitted an invalid native turn cutoff."));
+                    }
+                    self.turn_cutoff = true;
+                    return Ok(None);
+                }
+                Some("success") if is_error == Some(&Value::Bool(false))
+                    && (!attributable || !turns.is_some_and(|turns| turns > 0)) =>
+                {
+                    return Err(Failure::protocol("Claude did not confirm the requested turn limit."));
+                }
+                _ => {}
+            }
+        }
         let failed_subtype = subtype
             .and_then(Value::as_str)
             .is_some_and(|subtype| subtype != "success");
@@ -2794,8 +3132,8 @@ impl Decoder {
             let text = text.and_then(Value::as_str).ok_or_else(invalid_record)?;
             if is_error {
                 return Ok(Some(
-                    status
-                        .and_then(claude_api_status)
+                    self.recognize_missing_session(text)
+                        .or_else(|| status.and_then(claude_api_status))
                         .or_else(|| claude_api_diagnostic(text))
                         .unwrap_or_else(claude_turn_failed),
                 ));
@@ -2815,13 +3153,12 @@ impl Decoder {
             None if !retry => &[],
             _ => return Err(invalid_record()),
         };
-        let failure = status.and_then(claude_api_status).or_else(|| {
-            text.filter(|_| !retry)
-                .and_then(Value::as_str)
-                .into_iter()
-                .chain(errors.iter().filter_map(Value::as_str))
-                .find_map(claude_api_diagnostic)
-        });
+        let error_lines = || errors.iter().filter_map(Value::as_str);
+        let failure = text.and_then(Value::as_str).into_iter().chain(error_lines())
+            .find_map(|text| self.recognize_missing_session(text))
+            .or_else(|| status.and_then(claude_api_status))
+            .or_else(|| text.filter(|_| !retry).and_then(Value::as_str).into_iter()
+                .chain(error_lines()).find_map(claude_api_diagnostic));
         Ok(Some(failure.unwrap_or_else(|| {
             if retry {
                 output_invalid()
@@ -2925,6 +3262,40 @@ mod tests {
         assert_eq!(claude.slot(None), Ok((0, 0)));
         assert_eq!(claude.slot(None).unwrap_err().code, "protocol_error");
         assert_eq!(claude.blocks.len(), 1);
+    }
+
+    #[test]
+    fn plain_codex_usage_identity_does_not_change_legacy_decoding() {
+        for collect_usage in [false, true] {
+            let mut decoder = Decoder::new(Provider::Codex, Permission::PromptOnly)
+                .collect_usage(collect_usage);
+            decoder.decode(br#"{"type":"thread.started","thread_id":"thread"}"#).unwrap();
+            decoder.decode(br#"{"type":"turn.started"}"#).unwrap();
+            decoder.decode(br#"{"type":"item.completed","item":{"type":"agent_message","text":"Ready.","id":1e1000,"thread_id":1e1000,"turn_id":1e1000}}"#).unwrap();
+            decoder.decode(br#"{"type":"turn.completed","usage":{"input_tokens":2}}"#).unwrap();
+            assert!(decoder.terminal);
+            assert_eq!(decoder.text.as_deref(), Some("Ready."));
+            assert_eq!(decoder.usage.unwrap()["input_tokens"], 2);
+            assert_eq!(decoder.usage_summary.is_some(), collect_usage);
+        }
+    }
+
+    #[test]
+    fn codex_tool_update_without_completion_leaves_tool_count_unknown() {
+        for complete in [false, true] {
+            let mut decoder = Decoder::new(Provider::Codex, Permission::WorkspaceRead)
+                .collect_usage(true);
+            decoder.decode(br#"{"type":"thread.started","thread_id":"thread"}"#).unwrap();
+            decoder.decode(br#"{"type":"turn.started","turn_id":"turn"}"#).unwrap();
+            decoder.decode(br#"{"type":"item.updated","thread_id":"thread","turn_id":"turn","item":{"type":"command_execution","id":"read"}}"#).unwrap();
+            if complete {
+                decoder.decode(br#"{"type":"item.completed","thread_id":"thread","turn_id":"turn","item":{"type":"command_execution","id":"read"}}"#).unwrap();
+            }
+            decoder.decode(br#"{"type":"turn.completed","thread_id":"thread","turn_id":"turn","usage":{"input_tokens":2}}"#).unwrap();
+            let summary = decoder.usage_summary.unwrap();
+            assert_eq!(summary.input_tokens, Some(2));
+            assert_eq!(summary.tool_calls, complete.then_some(1));
+        }
     }
 
     #[test]
@@ -3365,6 +3736,7 @@ impl<'a> RunLaunch<'a> {
             ));
         }
         validate_model_effort(
+            request.provider,
             request.selection.model.as_deref(),
             request.selection.effort.as_deref(),
         )?;

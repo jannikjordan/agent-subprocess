@@ -48,6 +48,9 @@
         }
       ]
     },
+    "tool_inventory": {"$ref": "common.schema.json#/$defs/tool_inventory"},
+    "app_tool": {"$ref": "common.schema.json#/$defs/app_tool"},
+    "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
     "report": {
       "description": "Opt-in feature reports. A provisional milestone of a declared type, with exactly its declared fields. Strings hold at most 1024 UTF-8 bytes; numbers keep their exact decimal value.",
       "type": "object",
@@ -63,6 +66,30 @@
     }
   },
   "allOf": [
+    {
+      "if": {"properties": {"kind": {"const": "app_tool"}}},
+      "then": {
+        "required": ["app_tool"],
+        "not": {"anyOf": [{"required": ["text"]}, {"required": ["activity"]}, {"required": ["report"]}, {"required": ["usage_summary"]}]}
+      },
+      "else": {"not": {"required": ["app_tool"]}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "tool_inventory"}}},
+      "then": {
+        "required": ["tool_inventory"],
+        "not": {"anyOf": [{"required": ["text"]}, {"required": ["activity"]}, {"required": ["report"]}, {"required": ["usage_summary"]}]}
+      },
+      "else": {"not": {"required": ["tool_inventory"]}}
+    },
+    {
+      "if": {"properties": {"kind": {"const": "usage"}}},
+      "then": {
+        "required": ["usage_summary"],
+        "not": {"anyOf": [{"required": ["text"]}, {"required": ["activity"]}, {"required": ["report"]}]}
+      },
+      "else": {"not": {"required": ["usage_summary"]}}
+    },
     {
       "if": {
         "properties": {

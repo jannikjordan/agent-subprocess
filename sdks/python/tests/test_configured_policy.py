@@ -100,6 +100,8 @@ class ConfiguredPolicyTest(unittest.TestCase):
             row.update(status='PROVISIONAL', enabled=False)
             if row.get('policy') == 'auto_approve' and row['provider'] == 'claude':
                 row['qualified_reason'] = 'file-tool scope qualification incomplete'
+        # Configured usage rows need their ordinary route, which this test disables.
+        data['usage_routes'] = [row for row in data['usage_routes'] if row['permissions'] != 'user_cli']
         disabled = next(row for row in rows if row['provider'] == 'codex' and row['policy'] == 'auto_approve')
         manual = next(row for row in data['configured_routes'] if row['provider'] == 'codex' and row['os'] == disabled['os'])
         with tempfile.TemporaryDirectory() as directory:
@@ -116,6 +118,13 @@ class ConfiguredPolicyTest(unittest.TestCase):
                 path.write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
                     generator.policy_evidence()
+                for route in data['configured_routes']:
+                    # A configured usage receipt needs its ordinary configured route.
+                    if route['feature'] == 'run_user_cli' and any(
+                        usage['permissions'] == 'user_cli' and (usage['provider'], usage['os']) == (route['provider'], route['os'])
+                        for usage in data['usage_routes']
+                    ):
+                        route.update(enabled=True, status='PASS')
                 manual.update(enabled=True, status='PASS')
                 path.write_text(json.dumps(data))
                 self.assertEqual(generator.policy_evidence(), (('run', 'codex', 'darwin', 'ask', 'ephemeral', 'auto_approve'),))

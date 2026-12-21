@@ -76,7 +76,7 @@ SHELL_RAN = "shell-ran"
 # Operations only the Rust harness runs: no public API can produce them.
 RUST_ONLY = frozenset(RUNNER["rust_only_operations"])
 # Request fields that opt into a feature, passed to RunRequest as given.
-OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports", "answer_deltas", "native_tools", "artifact_dir")
+OPT_IN_FIELDS = ("output_schema", "session", "resume_session_id", "reports", "answer_deltas", "native_tools", "artifact_dir", "max_turns")
 OUTCOMES = _case_outcomes.Outcomes("process conformance")
 SESSION_SEAMS = {"x_test_interactive", "x_test_interactive_control"}
 # The Rust driver sends the malformed identifier to the core. The public
@@ -103,6 +103,14 @@ def opt_in_fields(spec: dict) -> dict:
     fields = {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
     if "reports" in fields:
         fields["reports"] = report_spec(fields["reports"])
+    for field in ("max_used_percent", "on_unavailable"):
+        if field in spec:
+            fields[field] = spec[field]
+    if "app_tools" in spec:
+        from agent_subprocess import AppToolsConfig
+        fields["app_tools"] = AppToolsConfig(**spec["app_tools"])
+    if "host_policy_attested" in spec:
+        fields["host_policy_attested"] = spec["host_policy_attested"]
     return {**fields, **exact_schema_fields(spec)}
 
 
@@ -289,6 +297,7 @@ FIXTURE_ACCOUNTS = {
     "codex": {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": True},
     "claude": {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"},
 }
+FIXTURE_SESSION_ID = "01234567-89ab-cdef-0123-456789abcdef"
 
 
 def report_scenario(provider: str, marker: str) -> dict:
@@ -315,23 +324,35 @@ def report_scenario(provider: str, marker: str) -> dict:
         stream({"type": "message_stop"}),
         {"emit": {"type": "result", "subtype": "success", "is_error": False, "result": text}},
     ]
+    for step in steps:
+        step["emit"]["session_id"] = FIXTURE_SESSION_ID
     return {"expect_argv": {"contains": ["--append-system-prompt", "--no-session-persistence"]}, "steps": steps}
+
+
+def inventory_view(value):
+    return None if value is None else json.loads(json.dumps(asdict(value)))
 
 
 def event_view(event) -> dict:
     # getattr: opt-in members exist only once their feature is supported.
     report = getattr(event, "report", None)
+    summary = getattr(event, "usage_summary", None)
+    app_tool = getattr(event, "app_tool", None)
     return {
         "sequence": event.sequence,
         "kind": event.kind,
         "text": event.text,
         "activity": event.activity,
         "report": None if report is None else {"name": report.name, "fields": dict(report.fields)},
+        "usage_summary": None if summary is None else asdict(summary),
+        "tool_inventory": inventory_view(getattr(event, "tool_inventory", None)),
+        "app_tool": None if app_tool is None else asdict(app_tool),
     }
 
 
 def result_view(result) -> dict:
     error = result.error
+    summary = getattr(result, "usage_summary", None)
     return {
         "status": result.status,
         "text": result.text,
@@ -341,7 +362,9 @@ def result_view(result) -> dict:
         "native_session_id": result.native_session_id,
         "actual_model": result.actual_model,
         "usage": result.usage,
+        "usage_summary": None if summary is None else asdict(summary),
         "structured_output": getattr(result, "structured_output", None),
+        "tool_inventory": inventory_view(getattr(result, "tool_inventory", None)),
     }
 
 
@@ -459,7 +482,7 @@ class _CaseMixin(ScopedCoreTestMixin):
         self.assertEqual(view["status"], expected["status"], context)
         if "error" in expected:
             self.assert_error(view["error"], expected["error"], context)
-        for key in ("text", "native_session_id", "actual_model", "usage", "structured_output"):
+        for key in ("text", "native_session_id", "actual_model", "usage", "usage_summary", "structured_output", "tool_inventory"):
             if key in expected:
                 self.assert_json(view[key], expected[key], key)
         if "structured_output_json" in expected:
@@ -628,8 +651,10 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         else:
             account = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}
             run = {"steps": [
-                {"emit": {"type": "system", "subtype": "init", "tools": ["StructuredOutput"], "mcp_servers": []}},
-                {"emit_raw": '{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":' + raw + '}'},
+                {"emit": {"type": "system", "subtype": "init", "session_id": FIXTURE_SESSION_ID,
+                          "tools": ["StructuredOutput"], "mcp_servers": []}},
+                {"emit_raw": '{"type":"result","subtype":"success","is_error":false,"result":"",'
+                             f'"session_id":"{FIXTURE_SESSION_ID}","structured_output":' + raw + '}'},
             ]}
         run["steps"].insert(0, {"read_stdin": {"expect": "Return the synthetic value."}})
         literal = _wire._snapshot_exact_object(schema, _wire.MAX_SCHEMA_BYTES).compact().decode()
@@ -811,12 +836,16 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         if "recorded_file" in spec:
             self.assert_recorded_file(name, entries, spec["recorded_file"])
 
-    def prompt(self, spec):
+    def prompt(self, spec, images=()):
+        from base64 import b64decode
+        from agent_subprocess import ImageInput
+
+        attachments = tuple(ImageInput.from_bytes(b64decode(image["data"], validate=True)) for image in images)
         if "file" in spec:
             path = self.root / "task.md"
             path.write_bytes(spec["file"].encode("utf-8"))
-            return Prompt.from_file(path)
-        return Prompt.text(spec["text"])
+            return Prompt.from_file(path, images=attachments)
+        return Prompt.text(spec["text"], images=attachments)
 
     async def drive(self, client, request, control, on_terminal):
         """Consume the run as `control` says; call `on_terminal` once, when the result arrives."""
@@ -866,7 +895,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         request = RunRequest(
             spec["provider"],
             workspace,
-            self.prompt(spec["prompt"]),
+            self.prompt(spec["prompt"], spec.get("images", ())),
             model=spec.get("model"),
             effort=spec.get("effort"),
             permissions=spec.get("permissions", "prompt_only"),
@@ -888,6 +917,12 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assert_observed(case, workspace)
         self.assertFalse((self.root / SHELL_RAN).exists(), "a batch shim or script ran through a shell")
         if not refused:
+            if "run_usage" not in spec:
+                # The raw-core cases without the opt-in still describe the
+                # legacy presentation. Public usage is checked by its cases.
+                events = [event for event in events if event.kind != "usage"]
+            if "tool_inventory" not in spec:
+                events = [event for event in events if event.kind != "tool_inventory"]
             self.assert_events(expect.get("events", {}), events)
         self.assert_result(expect["result"], result)
         self.assert_redacted(
@@ -954,7 +989,10 @@ class RunnerSelfTest(_CaseMixin, unittest.TestCase):
             if case.get("run_evidence"):
                 self.assertFalse(set(case.get("tags", ())) & {"macos_only", "non_macos"}, path)
                 if all(condition["present"] for condition in case["run_evidence"]):
-                    self.assertTrue(evidence_allows(case, os_name="linux"), path)
+                    self.assertTrue(
+                        any(evidence_allows(case, os_name=host) for host in ("darwin", "linux", "win32")),
+                        path,
+                    )
 
     def test_a_case_is_skipped_exactly_for_unsupported_features(self):
         case = {"operation": "run", "requires": ["reports", "output_schema"]}

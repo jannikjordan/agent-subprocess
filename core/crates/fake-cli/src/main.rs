@@ -734,9 +734,6 @@ fn run_step(context: &Context, step: &Map<String, Value>) -> StepResult {
             "descriptor": descriptor,
             "open": descriptor_open(descriptor),
         }))?;
-    } else if let Some(path) = step.get("write_pid").and_then(Value::as_str) {
-        fs::write(context.path(path)?, process::id().to_string())
-            .map_err(|error| format!("write_pid {path}: {error}"))?;
     } else if step.contains_key("remove_executable") {
         // Only a copy laid out for discovery, never the shared fake binary.
         if scenario::sidecar().is_none() {

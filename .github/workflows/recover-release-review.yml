@@ -4,6 +4,8 @@ on:
   workflow_run:
     workflows: [Release]
     types: [completed]
+  schedule:
+    - cron: '17,47 * * * *'
 
 permissions: {}
 
@@ -14,7 +16,7 @@ env:
 jobs:
   recover:
     if: >-
-      github.event.workflow_run.event == 'pull_request_review' &&
+      github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request_review' &&
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.actor.login == 'jannikjordan'
@@ -38,3 +40,26 @@ jobs:
             any(.[]; (.name | startswith("Reconcile main / ")) and .conclusion == "failure")
           ' <<< "$jobs" > /dev/null || exit 0
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+  prepare-sync:
+    name: Prepare an unfinished main-to-dev sync
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/prepare-sync.yml
+
+  recover-sync:
+    name: Recover an unfinished main-to-dev sync
+    needs: prepare-sync
+    if: github.event_name == 'schedule' && needs.prepare-sync.outputs.pr != ''
+    permissions:
+      actions: write
+      statuses: read
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/finish-sync.yml
+    with:
+      pr: ${{ needs.prepare-sync.outputs.pr }}
+      main_sha: ${{ needs.prepare-sync.outputs.main_sha }}
+      head_sha: ${{ needs.prepare-sync.outputs.head_sha }}

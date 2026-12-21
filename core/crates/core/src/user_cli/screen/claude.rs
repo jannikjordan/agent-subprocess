@@ -1,6 +1,7 @@
 //! Claude ordinary sources. Managed policy is deliberately never opened.
 
 use super::*;
+use crate::providers::claude_context_selector;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -301,7 +302,7 @@ fn effort_rank(value: &Value, cap: bool) -> Option<usize> {
 // Native model settings match canonical IDs, aliases, context suffixes and dated
 // snapshots. Distinct known families/versions cannot impose caps on each other.
 fn model_key(model: &str) -> &str {
-    let base = model.strip_suffix("[1m]").unwrap_or(model);
+    let (base, _) = claude_context_selector(model);
     if let Some((base, date)) = base
         .rsplit_once('-')
         .filter(|_| base.starts_with("claude-"))
@@ -313,6 +314,7 @@ fn model_key(model: &str) -> &str {
     base
 }
 fn family(model: &str) -> Option<&str> {
+    let (model, _) = claude_context_selector(model);
     if let Some(id) = model.strip_prefix("claude-") {
         return id.split('-').next();
     }

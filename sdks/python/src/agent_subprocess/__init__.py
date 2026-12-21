@@ -7,13 +7,19 @@ from ._auth import (
 )
 from . import _core
 from ._client import Client, Session
+from ._image_input import ImageInput
 from ._install import InstalledCli, InstallerAvailability, InstallResult
 from ._models import (
     AuthStatus,
     EventKind,
+    AppToolsConfig,
+    AppToolEvent,
+    McpServer,
+    ToolInventory,
     Permission,
     Prompt,
     Provider,
+    ModelInfo,
     ProviderInfo,
     FeatureStatus,
     RateLimitKind,
@@ -27,6 +33,7 @@ from ._models import (
     RunResult,
     RunSettingError,
     RunStatus,
+    RunUsage,
     SessionMode,
     SessionRequest,
     TaskReport,
@@ -71,9 +78,15 @@ __all__ = [
     "AuthStatus",
     "Client",
     "EventKind",
+    "AppToolsConfig",
+    "AppToolEvent",
+    "McpServer",
+    "ToolInventory",
     "Permission",
+    "ImageInput",
     "Prompt",
     "Provider",
+    "ModelInfo",
     "ProviderInfo",
     "FeatureStatus",
     "RateLimitKind",
@@ -87,6 +100,7 @@ __all__ = [
     "RunResult",
     "RunSettingError",
     "RunStatus",
+    "RunUsage",
     "Session",
     "SessionMode",
     "TaskReport",

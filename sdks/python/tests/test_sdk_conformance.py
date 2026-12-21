@@ -96,7 +96,9 @@ SUPPORTED = {
         operation=one_of("run", "list_providers"),
         request=keys(
             "provider", "deadline_seconds", "include_usage", "opt_in", "session", "resume_session_id", "output_schema_json",
-            "reports", "answer_deltas", "native_tools", prompt=keys("text", repeat=keys("text", "count")),
+            "reports", "answer_deltas", "native_tools", "on_unavailable",
+            max_used_percent=keys("session", "weekly"), images=keys("data"),
+            prompt=keys("text", repeat=keys("text", "count")),
         ),
         core=keys("scenario", "missing", "not_executable"),
         fake=keys("codex", "claude"),
@@ -616,10 +618,15 @@ class _TransportCase(_CoreCase):
         prompt = request["prompt"]
         text = prompt["text"] if "text" in prompt else prompt["repeat"]["text"] * prompt["repeat"]["count"]
         provider = request["provider"]
+        from base64 import b64decode
+        from agent_subprocess import ImageInput
+
+        images = tuple(ImageInput.from_bytes(b64decode(item["data"], validate=True))
+                       for item in request.get("images", ()))
         run = RunRequest(
             provider,
             self.root,
-            Prompt.text(text),
+            Prompt.text(text, images=images),
             deadline_seconds=request.get("deadline_seconds", RUN_DEADLINE),
             **opt_in_fields(request),
         )

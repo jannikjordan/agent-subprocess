@@ -25,7 +25,7 @@ SDK and build the core from that same checkout with a
 ```sh
 git clone https://github.com/jannikjordan/agent-subprocess.git
 cd agent-subprocess
-git checkout v0.11.0
+git checkout v0.12.0
 python -m pip install ./sdks/python
 cargo build --release --locked --manifest-path core/Cargo.toml -p agent-subprocess-core
 ```
@@ -97,41 +97,67 @@ compatibility checks.
 ## Report bugs and request changes
 
 If you are an agent integrating this library and need a feature, want to
-extend its public API or encounter a bug, search the existing issues and
-open an issue in the library repository. Link it from your consuming
-project so both projects can track the work. [Open an issue](https://github.com/jannikjordan/agent-subprocess/issues/new)
-
-Include the package version or commit, provider CLI version, OS, installer,
-expected behavior and a small reproduction using synthetic data. For feature
-requests, describe the API behavior you need and the consuming workflow.
-Share safe error codes. Keep credentials, account identifiers and private
-prompts out of issues.
+extend its public API or encounter a bug, search the existing issues and choose
+the feature or bug template. Link it from your consuming project so both
+projects can track the work. Keep credentials, account identifiers and private
+prompts out of issues. [Open an issue](https://github.com/jannikjordan/agent-subprocess/issues/new/choose)
 
 ## Release notes
 
-- Add public changes to the [changelog](../CHANGELOG.md) with the change.
-  Use `Unreleased` between release preparations.
-- Choose the next version in `sdks/python/pyproject.toml` and the changelog in the
+- Add one fragment per PR, or use the `no-changelog` label if the PR has no
+  release note. Name the fragment
+  `changes/<issue-or-slug>.<group>.md`, using lowercase letters, digits,
+  and hyphens for the issue or slug. Groups are `added`, `fixed`, `changed`,
+  `security`, and `maintenance`. Write one short line of Markdown without
+  a bullet marker. An issue link is optional. Record verification in the
+  relevant docs or PR checks. Run `python scripts/release.py changelog --dry-run`
+  from the repository root to preview the pending notes.
+- Choose the next version in `sdks/python/pyproject.toml` in the
   release PR. During `0.x`, use a minor version for new API behavior or
   breaking changes and a patch for compatible fixes. Call out changes that
   require a consuming project to adapt.
-- Cut a short-lived release branch from tested `dev`. Before opening the
-  release PR into `main`, check `README.md`, the status sections of
+- Cut a short-lived release branch from tested `dev`. After bumping the
+  version, run `python scripts/release.py changelog` from the repository
+  root. Commit the new [changelog](../CHANGELOG.md) section and the consumed
+  fragment deletions with the version bump. Release checks compare the result
+  with the fragments at the release branch's shared ancestor with `dev`.
+  Only `release/*` PRs into `main` can collect fragments. PRs without a
+  version bump must leave `CHANGELOG.md` byte-identical apart from CRLF
+  normalization. Add or edit release notes in `changes/`. Fragment deletions
+  from a release reach `dev` through the verified sync workflow.
+  If collection is interrupted,
+  restore the changelog and fragments from the pre-collection revision
+  before retrying. Before opening the release PR into `main`, check
+  `README.md`, the status sections of
   `VISION.md`, the docs in `docs/`, the example READMEs and
   `sdks/python/README.md` against the new version's changelog entry. Update
   anything stale. The release reviewer checks the same files against the
   entry before approval.
+- Before the first staged release, a maintainer creates the shared
+  `ci/bot-pr-base` branch at a common ancestor of `main` and `dev` that
+  precedes the release head. Keep this branch available as a temporary
+  destination for draft PRs. Creating a bot PR or staging a new sync head
+  requires this branch. An existing ready release PR can be reused while
+  the staging branch is absent.
+
+  ```sh
+  git fetch origin main dev
+  staging_commit=$(git merge-base origin/main origin/dev)
+  git push origin "$staging_commit:refs/heads/ci/bot-pr-base"
+  ```
+
 - Run **Open release PR** with the existing `release/*` branch. The bot
-  opens or reuses the PR into `main` and dispatches **Release checks** for
-  its head. GitHub requests the code owner when the PR opens. On reuse,
+  opens a draft against `ci/bot-pr-base`, changes the base to `main`,
+  marks the PR ready and dispatches **Release checks** for its head.
+  GitHub requests the code owner when the PR is marked ready. On reuse,
   the bot restores the request if the owner has neither a pending request
   nor an approval on the current head.
   Wait for `ci-ok (main)` on the final head before asking the owner to
   approve it.
 
   The command runs the workflow file from the release branch. If that
-  branch predates the reviewer request fix, merge current `dev` into it
-  or recut it from `dev` before running the command.
+  branch predates staged PR opening, merge current `dev` into it or
+  recut it from `dev` before running the command.
 
   ```sh
   gh workflow run open-release-pr.yml --ref release/X.Y.Z -f branch=release/X.Y.Z
@@ -149,11 +175,14 @@ prompts out of issues.
 - **Publish release** pins the current first-parent tip of `main` when it
   starts. It skips a version that equals the highest published release and
   fails if the package version is lower. It builds, tags and publishes
-  an unpublished newer version with its changelog notes. A later run can
-  catch up if Actions replaces a pending run or if a version-neutral merge
-  follows a bump. A tag without a completed release still needs publication.
+  an unpublished newer version. It uses the generated lines from the pinned
+  changelog and links to the full version entry. A later run can catch up if
+  Actions replaces a pending run or if a version-neutral merge follows a
+  bump. A tag without a completed release still needs publication.
 - Run **Publish release** manually on any branch to rehearse a release. It
-  checks the assets and prints what it would publish with a read-only token.
+  checks the assets and prints the notes and asset list with a read-only token.
+  Rehearsals use pending fragments when present, including before collection
+  on a release branch.
 
 ## Branch checks
 
@@ -170,15 +199,26 @@ packaging. The base revision's classifier decides whether a dev change
 needs packaging.
 
 Changing a PR's base dispatches CI for its new target. Title and body edits
-leave the suite alone. CI deduplicates runs for the same PR, head and base.
+leave the suite alone. CI deduplicates runs for the same event, PR, head and base.
+Each sync dispatch runs independently so it can finish alongside a manual run.
 If a fork or its token prevents routing, a maintainer can dispatch from a
 same-repo ref at the exact PR head. Send `pr` and include `base` if that
 ref's workflow declares it. If the workflow lacks a `pr` input, the router
 asks for a push so CI can start on the new base.
 
+GitHub requires approval for matching PR runs created by `GITHUB_TOKEN`
+on opening, synchronizing or reopening a PR. The branch filters apply to
+the base, so the bot opens drafts against `ci/bot-pr-base` and retargets
+them before marking them ready. The bot dispatches checks on the final
+head. A maintainer push to an open release PR triggers normal PR checks.
+The release approval workflow ignores legacy PR runs started by
+`github-actions[bot]`.
+[GitHub token rules](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs),
+[Branch filters](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#using-filters-to-target-specific-branches-for-pull-request-events)
+
 Only maintainers start reruns. Release waits for active checks for the
-approved PR into main and reads the verdict from its latest suite. For
-older runs that lack the PR and base in their name, Release requires the
+approved PR into main and reads the verdict from its latest eligible suite.
+For older runs that lack the PR and base in their name, Release requires the
 GitHub API to associate the run with that PR, base and head SHA. If that
 association is unavailable, push a commit to the PR branch to start
 fresh CI, then approve the new head.
@@ -196,13 +236,14 @@ gh workflow run release-checks.yml --ref release/X.Y.Z -f pr=NUMBER -f base=main
 
 ## Recover a failed release
 
-Rerun the failed **Release** run to reconcile main and dev after an
+Rerun the failed **Release** run to reconcile publication after an
 interrupted merge. If the approved head has already merged into main, the
-merge step is skipped and reconciliation still runs. When an eligible
-owner review fails to complete publication or sync, a recovery workflow
-dispatches **Release** on main. A maintainer can also dispatch **Release**
-on main to reconcile it. This dispatch can publish and sync. Use
-**Publish release** for a write-free rehearsal.
+merge step is skipped and reconciliation still runs. When reconciliation
+fails after an eligible owner review, a recovery workflow dispatches
+**Release** on main. A maintainer can also dispatch **Release** on main
+to publish and sync. Use **Publish release** for a write-free rehearsal.
+Scheduled sync recovery runs separately and only prepares the sync PR,
+dispatches its checks and merges it.
 
 After main advances past the sync workflow update, recover a **Release**
 run started before that update by dispatching a fresh run on main. The old
@@ -337,21 +378,33 @@ build backend (`sdks/python`, `scripts`) and GitHub Actions every week.
   approve. A changed head needs fresh CI and a new approval. If the
   approval workflow lacks write access, the owner merges manually after
   approval and checks pass.
-- **Release** opens or reuses the bot PR from `sync/main` into dev. The
-  PR head is a child of the selected main commit with the same tree. Release
+- **Release** opens or updates the bot's draft sync PR against
+  `ci/bot-pr-base`, sets the base to dev and marks it ready. The PR head
+  is a child of the selected main commit with the same tree. Release
   dispatches checks at that exact head. The dispatch verifies the full CI
   inventory, including packaging, even if the sampled dev diff would skip
   it. It rechecks the live PR before publishing `ci-ok (dev)` for that head
-  and destination branch. GitHub evaluates dev's required source and current
-  mergeability when merging.
-- After publication and sync branch preparation release the lock, a job
-  keyed to the sync PR waits for the status before requesting auto-merge.
-  It uses the pinned main snapshot and retries once if the dispatch reaches
-  a terminal failure or finishes without publishing the status. The observer
-  waits up to 95 minutes per attempt. If an active run exceeds that limit,
-  the observer reports it overdue and leaves the dispatch running. Inspect
-  failed dispatch logs or wait for an overdue run to finish, then rerun
-  **Release** to recover.
+  and destination branch.
+- After preparation, a job keyed to the sync PR recreates the expected
+  child of the selected main snapshot and verifies its SHA. It uses a
+  verified passing dispatch or waits for an active dispatch for that PR
+  and head, even if a newer dispatch was cancelled. It retries once after a
+  terminal failure or if a passing dispatch yields no status. It waits up
+  to 95 minutes per attempt and leaves overdue runs active.
+- Twice an hour, scheduled recovery checks whether dev contains the
+  current main tip. If dev still needs main, recovery uses the same
+  preparation lock as **Release** to create a missing sync PR or finish
+  preparing an existing one. The same observer then picks up the checks
+  and merges the PR without an owner review or manual merge. If a
+  retargeted sync PR was closed or merged elsewhere, recovery opens a
+  fresh PR for the current main tip.
+- The merge request pins the tested head SHA and GitHub applies dev's
+  branch rules. GitHub's merge API has no atomic destination precondition.
+  A maintainer can retarget the PR in the short window between the final
+  dev base check and the merge. On main, branch rules require owner
+  approval and `ci-ok (main)`, which a sync dispatch cannot provide.
+  The workflow rechecks the PR immediately after the request and fails
+  with the observed base if it changed.
 - If sync conflicts, **Release** comments and leaves the PR open. The
   Orchestrator checks open sync PRs daily for conflicts that appear later.
 - The `OSV scan` workflow scans `core/Cargo.lock` and

@@ -84,7 +84,7 @@ const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
 /// up: a harness-local budget against hangs, not the S7 timing slack.
 const GIVE_UP: Duration = Duration::from_secs(30);
 /// Opt-in request fields, which the harness sends as given.
-const OPT_IN_FIELDS: [&str; 7] = [
+const OPT_IN_FIELDS: [&str; 15] = [
     "output_schema",
     "session",
     "resume_session_id",
@@ -92,16 +92,37 @@ const OPT_IN_FIELDS: [&str; 7] = [
     "answer_deltas",
     "native_tools",
     "artifact_dir",
+    "run_usage",
+    "max_turns",
+    "max_used_percent",
+    "on_unavailable",
+    "images",
+    "tool_inventory",
+    "app_tools",
+    "host_policy_attested",
 ];
 /// Values a core sends only for a request that carried the opt-in field
 /// named here (docs/protocol.md, Versioning): event kinds, result fields,
 /// error codes.
-const OPT_IN_EVENT_KINDS: [(&str, &str); 1] = [("report", "reports")];
-const OPT_IN_RESULT_FIELDS: [(&str, &str); 1] = [("structured_output", "output_schema")];
-const OPT_IN_ERROR_CODES: [(&str, &str); 3] = [
+const OPT_IN_EVENT_KINDS: [(&str, &str); 4] = [
+    ("report", "reports"), ("usage", "run_usage"), ("tool_inventory", "tool_inventory"), ("app_tool", "app_tools"),
+];
+const OPT_IN_RESULT_FIELDS: [(&str, &str); 7] = [
+    ("structured_output", "output_schema"), ("usage_summary", "run_usage"), ("tool_inventory", "tool_inventory"),
+    ("limits_hit", "max_turns"), ("partial_text", "max_turns"),
+    ("usage_readings", "max_used_percent"), ("image_cleanup_error", "images"),
+];
+const OPT_IN_ERROR_CODES: [(&str, &str); 10] = [
     ("output_invalid", "output_schema"),
     ("session_not_found", "resume_session_id"),
     ("session_busy", "resume_session_id"),
+    ("limit_turns", "max_turns"),
+    ("usage_headroom", "max_used_percent"),
+    ("usage_unavailable", "max_used_percent"),
+    ("usage_probe_failed", "max_used_percent"),
+    ("unsupported_input", "images"),
+    ("image_validation_failed", "images"),
+    ("image_cleanup_failed", "images"),
 ];
 /// The pseudo field for an interactive session: its operation frame opts
 /// into every interactive value at once.
@@ -272,8 +293,10 @@ fn evidence_allows(case: &Value, os: &str, rows: &[Value]) -> bool {
 
 fn expected_inventory_features(provider: &str, run_capable: bool, interactive: &[&str]) -> Value {
     let os = platform::current().unwrap().name();
-    let features: Vec<_> = ["output_schema", "answer_deltas"]
+    let features: Vec<_> = ["output_schema", "reports", "answer_deltas"]
         .into_iter()
+        // Only Claude lists reports: Codex inventory cannot establish them without inference.
+        .filter(|feature| *feature != "reports" || provider == "claude")
         .filter(|feature| {
             let condition = json!({"feature":feature,"provider":provider,
                 "permissions":"prompt_only","retention":"ephemeral"});
@@ -380,6 +403,9 @@ struct Event {
     text: Value,
     activity: Value,
     report: Value,
+    usage_summary: Value,
+    tool_inventory: Value,
+    app_tool: Value,
 }
 
 impl Event {
@@ -389,13 +415,17 @@ impl Event {
             text,
             activity,
             report: Value::Null,
+            usage_summary: Value::Null,
+            tool_inventory: Value::Null,
+            app_tool: Value::Null,
         }
     }
 
     fn view(&self, sequence: usize) -> Value {
         json!({
             "sequence": sequence, "kind": self.kind, "text": self.text,
-            "activity": self.activity, "report": self.report,
+            "activity": self.activity, "report": self.report, "usage_summary": self.usage_summary,
+            "tool_inventory": self.tool_inventory, "app_tool": self.app_tool,
         })
     }
 }
@@ -429,12 +459,21 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
             .map(|entry| &entry["error"]),
     );
     for error in &errors {
-        if ["reason", "tool", "remedy"]
+        let code = error["code"].as_str().unwrap_or_default();
+        if code == "limit_unsupported" {
+            ensure!(opted.contains(&"max_turns") || opted.contains(&"max_used_percent"),
+                "unsolicited limit refusal");
+            ensure!(
+                error["remedy"].as_str().is_some_and(|text| !text.is_empty())
+                    && error.get("tool").is_none() && error.get("reason").is_none(),
+                "inconsistent turn-limit error details: {error}"
+            );
+        } else if ["reason", "tool", "remedy"]
             .iter()
             .any(|key| error.get(key).is_some())
         {
             ensure!(
-                ["native_tools", "artifact_dir"]
+                (opted.contains(&"app_tools") && error["reason"].is_string() && error.get("tool").is_none() && error.get("remedy").is_none()) || ["native_tools", "artifact_dir"]
                     .iter()
                     .any(|key| opted.contains(key))
                     && ["reason", "tool", "remedy"]
@@ -443,7 +482,6 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
                 "unsolicited or incomplete native tool error: {error}"
             );
         }
-        let code = error["code"].as_str().unwrap_or_default();
         ensure!(
             !session_only_codes().iter().any(|only| only == code),
             "a run or inventory error with the session code {code}"
@@ -456,8 +494,11 @@ fn check_solicited(frame: &Value, opted: &[&str]) -> Outcome {
     if frame["type"] == "event" {
         used.extend(
             find(&OPT_IN_EVENT_KINDS, frame["kind"].as_str())
-                .map(|f| ("kind report".to_owned(), f)),
+                .map(|f| (format!("event kind {}", frame["kind"]), f)),
         );
+        if frame.get("usage_summary").is_some() {
+            used.push(("an event usage summary".to_owned(), "run_usage"));
+        }
         if frame.get("report").is_some() {
             used.push(("an event report".to_owned(), "reports"));
         }
@@ -870,6 +911,9 @@ impl Case<'_> {
                         frame["activity"].clone(),
                     );
                     event.report = frame["report"].clone();
+                    event.usage_summary = frame["usage_summary"].clone();
+                    event.tool_inventory = frame["tool_inventory"].clone();
+                    event.app_tool = frame["app_tool"].clone();
                     events.push(event);
                     if let Some(barrier) = barrier.as_deref_mut() {
                         barrier.observe(&frame, received)?;
@@ -988,6 +1032,8 @@ impl Case<'_> {
             "native_session_id",
             "actual_model",
             "usage",
+            "usage_summary",
+            "tool_inventory",
             "structured_output",
         ] {
             if let Some(value) = expected.get(key) {
@@ -3544,6 +3590,58 @@ fn explicit_null_resume_id_is_refused_before_discovery() {
         .wait_exit(Duration::from_secs(10))
         .expect("the core exits after finished");
     assert!(status.success(), "the core exited with {status}");
+    let observed = observations(&root.path.join("codex.observations.jsonl")).unwrap();
+    assert!(observed.is_empty(), "the CLI was probed: {observed:?}");
+}
+
+#[test]
+fn raw_max_turns_checks_exact_numbers_and_refuses_combinations_before_launch() {
+    let root = TempDir::new("max-turns-raw");
+    let workspace = root.path.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let scenario = json!({"run":{"steps":[]}});
+    let executable = fake_override(&root.path, "codex", &scenario);
+    let max_token = format!("1.{}", "0".repeat(62));
+    let oversized_token = format!("{max_token}0");
+    for (number, timeout, policy, expected) in [
+        ("1", 2, None, "limit_unsupported"),
+        ("1.0", 2, None, "limit_unsupported"),
+        ("1e0", 2, None, "limit_unsupported"),
+        ("1", -1, None, "invalid_request"),
+        ("1", -1, Some("auto_approve"), "invalid_request"),
+        ("1", 2, Some("malformed"), "invalid_request"),
+        (&max_token, 2, None, "limit_unsupported"),
+        (&oversized_token, 2, None, "invalid_request"),
+        ("1.0000000000000000001", 2, None, "invalid_request"),
+        ("null", 2, None, "invalid_request"),
+        ("2147483648", 2, None, "invalid_request"),
+    ] {
+        let mut core = Core::start(Launch {
+            env: confined_env(&root.path, None, &[]),
+            native_env: Vec::new(), gate: None, inherit: None,
+        });
+        core.hello();
+        let mut request = json!({
+            "type":"run", "run_id":run_id(), "provider":"codex", "cwd":workspace,
+            "prompt":"Synthetic.", "permissions":"prompt_only", "deadline_seconds":run_deadline(),
+            "approval_timeout_seconds":timeout, "executable":executable,
+        });
+        if let Some(policy) = policy {
+            request["approval_policy"] = json!(policy);
+        }
+        let request = request.to_string();
+        let request = request.strip_suffix('}').unwrap();
+        core.send_raw(format!("{request},\"max_turns\":{number}}}\n").as_bytes()).unwrap();
+        let Some(Line::Frame(frame)) = core.next_line(GIVE_UP) else {
+            panic!("expected terminal result");
+        };
+        assert_eq!(frame["type"], "finished", "{frame}");
+        assert_eq!(frame["result"]["error"]["code"], expected, "{frame}");
+        if expected == "limit_unsupported" {
+            assert!(frame["result"]["error"]["remedy"].is_string(), "{frame}");
+        }
+        assert!(core.wait_exit(Duration::from_secs(10)).unwrap().success());
+    }
     let observed = observations(&root.path.join("codex.observations.jsonl")).unwrap();
     assert!(observed.is_empty(), "the CLI was probed: {observed:?}");
 }

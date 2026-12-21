@@ -10,8 +10,8 @@
     "account": {"result": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}},
     "run": {"expect_argv": {"contains": ["--json-schema", "--no-session-persistence"]}, "steps": [
       {"read_stdin": {"expect": "Return the synthetic count."}},
-      {"emit": {"type": "system", "subtype": "init", "tools": ["StructuredOutput"], "mcp_servers": []}},
-      {"emit_raw": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{\"n\":9007199254740993.0}}"}
+      {"emit": {"type": "system", "subtype": "init", "session_id": "01234567-89ab-cdef-0123-456789abcdef", "tools": ["StructuredOutput"], "mcp_servers": []}},
+      {"emit_raw": "{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"01234567-89ab-cdef-0123-456789abcdef\",\"is_error\":false,\"result\":\"\",\"structured_output\":{\"n\":9007199254740993.0}}"}
     ]}
   }},
   "expect": {"result": {"status": "succeeded", "error": null, "text": "", "structured_output_json": "{\"n\":9007199254740993}"}}

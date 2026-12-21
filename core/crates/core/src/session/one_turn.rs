@@ -3,6 +3,7 @@
 use super::*;
 use crate::protocol::{RunEvent, RunFrame, RunResult};
 use crate::providers::EventKind;
+use crate::run_usage::UsageObservation;
 use crate::user_cli::screen::{self, Screen};
 use std::cell::RefCell;
 #[cfg(test)]
@@ -26,20 +27,73 @@ pub(crate) struct Fixture {
 tokio::task_local! {
     #[cfg(test)]
     pub(crate) static FIXTURE: Fixture;
+    #[cfg(test)]
+    pub(crate) static TEST_CLOSE_DIAGNOSTIC: bool;
     static STATE: RefCell<State>;
+}
+
+static CLOSE_DIAGNOSTIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(all(debug_assertions, unix))]
+pub(crate) fn enable_close_diagnostic(wrapped: bool) {
+    let _ = CLOSE_DIAGNOSTIC.set(wrapped);
+}
+
+pub(crate) fn close_diagnostic() -> Option<bool> {
+    if !configured_codex() {
+        return None;
+    }
+    #[cfg(test)]
+    if let Ok(wrapped) = TEST_CLOSE_DIAGNOSTIC.try_with(|wrapped| *wrapped) {
+        return Some(wrapped);
+    }
+    CLOSE_DIAGNOSTIC.get().copied()
+}
+
+pub(super) fn set_close_verdict_deadline(until: Instant) {
+    let _ = STATE.try_with(|state| {
+        state.borrow_mut().close_verdict_by = Some(until);
+    });
+}
+
+pub(super) fn record_close_verdict(observed: Instant) {
+    let _ = STATE.try_with(|state| {
+        let mut state = state.borrow_mut();
+        state.close_confirmed |= state.close_verdict_by.is_some_and(|until| observed <= until);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn close_confirmed() -> bool {
+    STATE.with(|state| state.borrow().close_confirmed)
+}
+
+pub(super) fn diagnostic_drain_deadline(now: Instant) -> Option<Instant> {
+    close_diagnostic()?;
+    // Let the worker publish its verdict before the session's drain ends.
+    Some(STATE.with(|state| {
+        (now + crate::process::CODEX_CLOSE_OBSERVATION + CLOSE_GRACE)
+            .min(state.borrow().deadline)
+    }))
 }
 
 struct State {
     provider: Provider,
     answer_deltas: bool,
+    collect_usage: bool,
+    inventory_events: bool,
+    tool_inventory: Option<crate::tool_inventory::ToolInventory>,
+    usage: Option<UsageObservation>,
     prompt: Option<String>,
-    #[cfg(test)]
     deadline: Instant,
     screen: Option<Arc<Screen>>,
     text: String,
     model: Option<String>,
+    family: Option<FamilySelection>,
     bytes: usize,
     completed: bool,
+    close_verdict_by: Option<Instant>,
+    close_confirmed: bool,
     interrupted: bool,
     failure: Option<Failure>,
     environment: crate::platform::Environment,
@@ -47,18 +101,24 @@ struct State {
 }
 
 impl State {
-    fn new(provider: Provider, prompt: Option<String>, _deadline: Instant) -> Self {
+    fn new(provider: Provider, prompt: Option<String>, deadline: Instant) -> Self {
         Self {
             provider,
             answer_deltas: false,
+            collect_usage: false,
+            inventory_events: false,
+            tool_inventory: None,
+            usage: None,
             prompt,
-            #[cfg(test)]
-            deadline: _deadline,
+            deadline,
             screen: None,
             text: String::new(),
             model: None,
+            family: None,
             bytes: 0,
             completed: false,
+            close_verdict_by: None,
+            close_confirmed: false,
             interrupted: false,
             failure: None,
             policy: None,
@@ -88,11 +148,24 @@ pub(crate) fn fixture_enabled() -> bool {
     }
     false
 }
+#[derive(Clone)]
+pub(crate) struct FamilySelection {
+    pub(crate) name: String,
+    pub(crate) resolved: Arc<std::sync::OnceLock<String>>,
+}
+
+pub(crate) fn family_selection() -> Option<FamilySelection> {
+    STATE.try_with(|state| state.borrow().family.clone()).ok().flatten()
+}
+
 /// The immutable configured run selector, independent of chat's native stream.
 pub(crate) fn answer_deltas() -> bool {
     STATE
         .try_with(|state| state.borrow().answer_deltas)
         .unwrap_or(false)
+}
+pub(super) fn collect_usage() -> bool {
+    STATE.try_with(|state| state.borrow().collect_usage).unwrap_or(false)
 }
 pub(crate) fn active() -> bool {
     STATE.try_with(|_| ()).is_ok()
@@ -155,6 +228,29 @@ pub(super) fn initial_send(writer: &Writer) -> Option<(Command, String)> {
         })
         .ok()
         .flatten()
+}
+
+/// Retain the native reading even when presentation frames overflow.
+pub(super) fn tool_inventory(writer: &Writer, inventory: crate::tool_inventory::ToolInventory) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.inventory_events && state.tool_inventory.as_ref() != Some(&inventory) {
+            writer.event(RunEvent::ToolInventory(inventory.clone()));
+        }
+        state.tool_inventory = Some(inventory);
+    });
+}
+
+pub(super) fn usage(writer: &Writer, observation: UsageObservation) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.collect_usage
+            && state.usage.replace(observation).map(|previous| previous.current)
+                != Some(observation.current)
+        {
+            writer.event(RunEvent::Usage(observation.current));
+        }
+    });
 }
 
 pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) -> bool {
@@ -480,13 +576,21 @@ pub(crate) async fn run(
         deadline,
     ));
     let result = STATE.scope(state, async {
+        let diagnostic = close_diagnostic().is_some();
         let execution = async {
             crate::process::check_deadline(deadline)?;
             if stop.is_set() { return Err(cancelled()); }
             let consent = request.workspace_trusted;
             #[cfg(test)]
             let consent = FIXTURE.try_with(|fixture| fixture.workspace_trusted).unwrap_or(consent);
-            if let Some(failure) = &request.selector_failure { return Err((**failure).clone()); }
+            if let Some(failure) = &request.selector_failure
+                && (request.max_turns.is_none() || failure.code != "unsupported_setting")
+            {
+                return Err((**failure).clone());
+            }
+            if request.max_turns.is_some() {
+                return Err(crate::turn_limit::unsupported("Configured runs cannot enforce max_turns."));
+            }
             let route = crate::providers::RunLaunch::select(&request, consent)?;
             if !crate::evidence::configured(request.provider, crate::operation::check_platform()?) {
                 return Err(Failure::new("unsupported_setting", crate::evidence::CONFIGURED_UNAVAILABLE));
@@ -509,7 +613,12 @@ pub(crate) async fn run(
             let screen = Arc::new(screen);
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
+                state.family = request.model_family.clone().map(|name| FamilySelection {
+                    name, resolved: Arc::new(std::sync::OnceLock::new()),
+                });
                 state.answer_deltas = request.answer_deltas;
+                state.collect_usage = request.run_usage;
+                state.inventory_events = request.inventory_events;
                 state.environment = environment.clone();
                 state.screen = Some(screen.clone());
                 state.policy = policy.map(|model| crate::providers::claude_session::configured::Policy::new(model, screen.clone(), &environment));
@@ -554,16 +663,30 @@ pub(crate) async fn run(
                 Some(cancelled())
             } else {
                 execution.err().or_else(|| state.failure.take()).or_else(|| {
-                    if state.interrupted { Some(cancelled()) } else {
-                        (!state.completed).then(|| Failure::protocol("The CLI ended without a completed turn."))
+                    if state.interrupted {
+                        Some(cancelled())
+                    } else if !state.completed {
+                        Some(Failure::protocol("The CLI ended without a completed turn."))
+                    } else if state.provider == Provider::Codex && !state.close_confirmed {
+                        Some(Failure::protocol("Codex did not confirm a clean configured close."))
+                    } else if state.provider == Provider::Codex && diagnostic {
+                        Some(Failure::protocol("The Codex close diagnostic finished. See core stderr for timing."))
+                    } else {
+                        None
                     }
                 })
             };
+            let usage_summary = state.usage.and_then(|usage| {
+                if failure.is_some() { usage.on_failure } else { usage.current }.known()
+            });
             RunResult {
                 run_id: request.run_id, provider: request.provider.name(),
                 status: match failure.as_ref().map(|f| f.code) { None => "succeeded", Some("timeout") => "timed_out", Some("cancelled") => "cancelled", _ => "failed" },
                 text: failure.is_none().then(|| std::mem::take(&mut state.text)),
                 error: failure.map(|f| {
+                    if f.code == "limit_unsupported" || crate::model_catalog::is_error(f.code) {
+                        return f.to_json();
+                    }
                     let mut error = json!({"code": f.code, "message": f.message});
                     if request.provider == Provider::Codex
                         && f.code == "unsupported_setting"
@@ -573,7 +696,16 @@ pub(crate) async fn run(
                     }
                     error
                 }), native_session_id: None,
-                actual_model: state.model.take(), usage: None, structured_output: None,
+                actual_model: state.model.take(), usage: None,
+                resolved_model: request.selection.model.or_else(|| {
+                    state.family.as_ref()?.resolved.get().cloned()
+                }),
+                usage_summary,
+                tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
+                structured_output: None,
+                partial_text: None,
+                usage_readings: Vec::new(),
+                image_cleanup_error: None,
             }
         })
     }).await;

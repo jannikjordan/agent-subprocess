@@ -6,17 +6,19 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
+from ._image_input import ImageInput, snapshot_images
+
 MAX_PROMPT_BYTES = 1_048_576
 
 Provider = Literal["codex", "claude"]
 AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknown"]
 UsageStatus = Literal["not_requested", "available", "unavailable"]
 RateLimitKind = Literal["session", "weekly"]
-Permission = Literal["prompt_only", "workspace_read", "user_cli"]
+Permission = Literal["prompt_only", "workspace_read", "user_cli", "app_tools"]
 SessionMode = Literal["ephemeral", "persistent"]
 RunStatus = Literal["succeeded", "failed", "timed_out", "cancelled"]
 EventKind = Literal[
-    "started", "activity", "answer_delta", "answer_snapshot", "report", "finished"
+    "started", "activity", "answer_delta", "answer_snapshot", "report", "usage", "tool_inventory", "app_tool", "finished"
 ]
 ReportFieldType = Literal["string", "number", "integer", "boolean"]
 
@@ -35,17 +37,27 @@ def _freeze_native_tools(request: "RunRequest | SessionRequest") -> None:
 
 @dataclass(frozen=True, slots=True)
 class Prompt:
-    """A starting prompt to send as UTF-8 text on stdin."""
+    """Starting UTF-8 text and optional ordered image attachments."""
 
     content: str = field(repr=False)
 
-    @classmethod
-    def text(cls, content: str) -> "Prompt":
-        """Use inline instructions as the starting prompt."""
-        return cls(content)
+    images: tuple[ImageInput, ...] = field(default=(), kw_only=True, repr=False)
+
+    def __post_init__(self) -> None:
+        images = snapshot_images(self.images)
+        if images and (not isinstance(self.content, str) or not self.content.strip() or "\0" in self.content):
+            raise ValueError("Supply nonempty text without NUL characters with images.")
+        object.__setattr__(self, "images", images)
+
+    __setstate__ = _restore_slots
 
     @classmethod
-    def from_file(cls, path: str | Path) -> "Prompt":
+    def text(cls, content: str, *, images: Sequence[ImageInput] = ()) -> "Prompt":
+        """Use inline instructions as the starting prompt."""
+        return cls(content, images=images)
+
+    @classmethod
+    def from_file(cls, path: str | Path, *, images: Sequence[ImageInput] = ()) -> "Prompt":
         """Load a trusted UTF-8 prompt file with the application's access."""
         path = Path(path)
         if not path.is_file():
@@ -54,7 +66,7 @@ class Prompt:
             content = source.read(MAX_PROMPT_BYTES + 1)
         if len(content) > MAX_PROMPT_BYTES:
             raise ValueError("The prompt exceeds the 1 MiB limit.")
-        return cls(content.decode("utf-8"))
+        return cls(content.decode("utf-8"), images=images)
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,8 +160,26 @@ class _RunInput(_ProviderTarget):
 
 
 @dataclass(frozen=True, slots=True)
+class AppToolsConfig:
+    """One app-owned stdio server and its exact per-run tool allowlists."""
+
+    command: str | Path = field(repr=False)
+    args: tuple[str, ...] | list[str] = field(default=(), repr=False)
+    allowed_tools: tuple[str, ...] | list[str] = field(kw_only=True)
+    native_tools: tuple[str, ...] | list[str] = field(default=(), kw_only=True)
+
+    def __post_init__(self) -> None:
+        for name in ("args", "allowed_tools", "native_tools"):
+            value = getattr(self, name)
+            if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+                object.__setattr__(self, name, tuple(value))
+
+
+@dataclass(frozen=True, slots=True)
 class RunRequest(_ModelSelection, _RunInput):
     """Instructions and launch settings for one provider run.
+
+    Use `model_literal=True` to send a bare Codex model ID without family selection.
 
     `session="persistent"` lets the CLI keep the session; the result's
     `native_session_id` names it. `resume_session_id` continues such a
@@ -158,12 +188,19 @@ class RunRequest(_ModelSelection, _RunInput):
     Pass `output_schema` to request a final object validated against a
     supported JSON Schema, or `reports` to receive typed milestone events.
     Use `answer_deltas=True` to require verified native live text.
+    Pass `max_turns` to require native turn enforcement on a qualified route.
+    Use `max_used_percent` to request thresholds for the session or weekly
+    subscription windows. Unavailable readings refuse by default. Choose
+    `on_unavailable="allow"` to permit independently verified inference
+    with missing readings.
     Configured ordinary text uses `permissions="user_cli"` with keyword-only
     `workspace_trusted=True`, acknowledging the workspace and native CLI setup.
     Only qualified ephemeral routes can launch. Optional approval policies and
     native deltas require their own qualification; request deltas explicitly with
     answer_deltas=True. Use events and reply for manual cards.
-    An excluded schema, report or delta selection raises `RunSettingError` when the operation
+    The app_tools profile takes an AppToolsConfig and requires explicit
+    host_policy_attested=True on a supervisor-enrolled worker.
+    An excluded schema, report, delta or turn limit raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
     """
@@ -181,6 +218,15 @@ class RunRequest(_ModelSelection, _RunInput):
     workspace_trusted: bool = field(default=False, kw_only=True)
     native_tools: tuple[str, ...] | list[str] = field(default=(), kw_only=True)
     artifact_dir: str | Path | None = field(default=None, repr=False, kw_only=True)
+    tags: Mapping[str, str] | None = field(default=None, repr=False, kw_only=True)
+    max_turns: int | None = field(default=None, kw_only=True)
+
+    app_tools: AppToolsConfig | None = field(default=None, repr=False, kw_only=True)
+    host_policy_attested: bool = field(default=False, kw_only=True)
+
+    max_used_percent: Mapping[RateLimitKind, float] | None = field(default=None, kw_only=True)
+    on_unavailable: Literal["refuse", "allow"] = field(default="refuse", kw_only=True)
+    model_literal: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
@@ -278,12 +324,27 @@ class FeatureStatus:
     reason: str | None = None
     remedy: str | None = None
     live_verified: bool | None = None
+    eligible_native_tools: tuple[str, ...] = ()
 
     __setstate__ = _restore_slots
 
 
 if TYPE_CHECKING:
     from ._install import InstallerAvailability
+
+
+@dataclass(frozen=True, slots=True)
+class ModelInfo:
+    """A CLI catalog entry with its model ID and native launch selector."""
+
+    id: str
+    model: str
+    display_name: str
+    effort_levels: tuple[str, ...] = ()
+    context_window: int | None = None
+    aliases: tuple[str, ...] = ()
+
+    __setstate__ = _restore_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +368,8 @@ class ProviderInfo:
     _auth_detection: tuple[str | None, str] | None = field(default=None, repr=False, compare=False, init=False)
     installer: "InstallerAvailability | None" = field(default=None, compare=False, init=False)
     _gui_auth: FeatureStatus | None = field(default=None, repr=False, compare=False, init=False)
+    models: tuple[ModelInfo, ...] | None = None
+    model_catalog_error: RunError | None = None
 
     __setstate__ = _restore_slots
 
@@ -364,8 +427,49 @@ class RunArtifact:
 
 
 @dataclass(frozen=True, slots=True)
+class RunUsage:
+    """Provider-reported counts attributable to one run."""
+
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    cache_write_input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    turns: int | None = None
+    tool_calls: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class McpServer:
+    """One reported MCP server. Unknown tools or provenance are None."""
+
+    name: str
+    status: str
+    source: str | None
+    tools: tuple[str, ...] | None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolInventory:
+    """Provider-reported tool inventory. Native tools may be unknown before init."""
+
+    native_tools: tuple[str, ...] | None
+    mcp_servers: tuple[McpServer, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AppToolEvent:
+    """Status of one app tool call, without arguments or results."""
+
+    name: str
+    call_id: str
+    phase: Literal["call", "result", "denied"]
+    is_error: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RunResult:
-    """The terminal outcome, with a structured object after opted-in success."""
+    """The terminal outcome and any opt-in quota readings or image cleanup error."""
 
     run_id: str
     provider: Provider
@@ -377,6 +481,15 @@ class RunResult:
     usage: dict[str, int] | None = None
     structured_output: dict[str, object] | None = field(default=None, repr=False)
     artifacts: tuple[RunArtifact, ...] = ()
+    usage_summary: RunUsage | None = None
+    tags: Mapping[str, str] | None = field(default=None, repr=False)
+    limits_hit: tuple[Literal["max_turns"], ...] = ()
+    partial_text: str | None = field(default=None, repr=False)
+
+    tool_inventory: ToolInventory | None = None
+    usage_readings: tuple[RateLimitWindow, ...] = ()
+    image_cleanup_error: RunError | None = None
+    resolved_model: str | None = None
 
     __setstate__ = _restore_slots
 
@@ -393,5 +506,10 @@ class RunEvent:
     activity: str | None = None
     result: RunResult | None = None
     report: TaskReport | None = field(default=None, repr=False)
+    usage_summary: RunUsage | None = None
+    tags: Mapping[str, str] | None = field(default=None, repr=False)
+
+    tool_inventory: ToolInventory | None = None
+    app_tool: AppToolEvent | None = None
 
     __setstate__ = _restore_slots

@@ -8,7 +8,7 @@ Import the public types from `agent_subprocess`. See the
 | Field | Meaning |
 | --- | --- |
 | `provider` | `codex` or `claude`; any other value is `unsupported_setting` |
-| `model`, `effort` | Provider-specific values. Omission delegates the choice to that provider. The wrapper forwards explicit values and surfaces provider errors. Compare the reported actual model when the provider resolves an alias. |
+| `model`, `effort` | Provider-specific values. Omission delegates the choice to that provider. The wrapper forwards explicit values and surfaces provider errors, except that a bare lowercase Codex run model selects a [family](integration.md#model-catalog-and-family-selectors) unless `model_literal=True`. Compare the reported actual model when the provider resolves an alias. |
 | `cwd` | An existing host directory selected by the caller, a `str` or `os.PathLike` whose text is valid UTF-8 (otherwise `invalid_request`). It is sent as given: a relative path resolves against the host's working directory, which the core inherits, and an empty path means that directory. Relative paths inside the task resolve from this workspace. |
 | `permissions` | `prompt_only` is the default and disables host tools. On macOS, `workspace_read` permits read-only task access within the approved workspace. Consult the provider guide for runtime filesystem exceptions. Linux and Windows refuse `workspace_read` ("Workspace reads require macOS."). Unsupported profiles and non-text values fail before inference with `unsupported_setting`. |
 | `prompt` | One starting prompt, up to 1 MiB encoded as UTF-8. `Prompt.text(...)` carries text. `Prompt.from_file(...)` loads a regular UTF-8 file using the application's access before starting a provider process. |
@@ -17,7 +17,7 @@ Import the public types from `agent_subprocess`. See the
 | `output_schema` | Optional mapping for a validated final object. See [structured output](#structured-output). |
 | `answer_deltas` | Boolean, default `False`. Set `True` to require verified native live text. See [answer deltas](#answer-deltas). |
 | `reports` | Optional `ReportSpec` of `ReportType` milestones. See [task reports](#task-reports). |
-| `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Terminal completion follows cleanup. |
+| `deadline_seconds` | Positive time limit for the run, including startup and the core's handshake. A request still being written to the core when it ends is aborted and the run times out. A result the core produced within it counts even when read later. Image runs can report unconfirmed cleanup while the core continues settlement. |
 
 Pass an instruction like `Read task.md and follow its instructions.` as text
 when the provider should open the file itself. The application approves the
@@ -32,6 +32,12 @@ integral values and `decimal.Decimal` for fractions. Schemas accept finite
 `float` values via their shortest decimal spelling, as well as `int`
 and `Decimal` within the wire limits. Request and result reprs omit both
 payloads. [Schema subset and numeric limits](protocol.md#structured-output)
+
+Pass the schema on every invocation that needs a validated object. Use
+`feature_status` with the selected retention and resume settings. Both
+providers support schemas for fresh ephemeral `prompt_only` runs on macOS,
+Linux x64 and Windows 11. Fresh persistent and resumed `prompt_only` runs
+support schemas with either provider on the same platforms.
 
 The result has `structured_output=None` when the run fails or the caller
 omits the schema. A supported request that lacks a conforming final
@@ -74,10 +80,11 @@ payloads. Each report is a claim by the model, so display it as
 unverified and never act on it without your own check. Reports drop with
 other live events when a queue overflows; the result stays
 authoritative. Excluded selections raise `RunSettingError` at operation
-entry as described above. Only fresh ephemeral `prompt_only` Codex
-runs on macOS, Linux x64 and Windows 11 are verified.
-Claude Code task reports do not work and remain refused on every route
-([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
+entry as described above. Codex
+reports are verified only on fresh ephemeral `prompt_only` runs on macOS,
+Linux x64 and Windows 11.
+Claude reports are supported on macOS for fresh ephemeral, fresh persistent
+and resumed `prompt_only` runs. Linux and Windows await live qualification.
 [Provider evidence](providers.md#task-reports) and
 [inventory exception](providers.md#list-providers-and-usage).
 [Wire rules](protocol.md#task-reports)
@@ -108,6 +115,63 @@ selector needs `answer_deltas` in the core's hello; an eligible request to
 an older core fails with `core_error` before the SDK writes any request.
 The bit describes wire vocabulary and does not establish a provider's live
 support. [Negotiation](protocol.md#versioning)
+
+## Run usage and tags
+
+`RunUsage` is a frozen, slotted value with seven optional integer fields.
+
+| Field | Meaning |
+| --- | --- |
+| `input_tokens` | Input tokens as counted by the provider |
+| `cached_input_tokens` | Input tokens read from cache |
+| `cache_write_input_tokens` | Input tokens written to cache |
+| `output_tokens` | Output tokens as counted by the provider |
+| `reasoning_tokens` | Reasoning output tokens, when reported |
+| `turns` | Native turns attributable to the run |
+| `tool_calls` | Tool invocations on routes with complete accounting |
+
+A zero is a reading and `None` is unknown. Follow the
+[provider accounting rules](providers.md#run-usage) before combining fields.
+A `usage` event carries a replacement reading in `event.usage_summary`.
+An unknown field clears the previous value for that field.
+Use `result.usage_summary` for the terminal reading. The SDK keeps received
+usage events in delivery order even if the ordinary event queue overflows.
+If the dedicated reserve fills, the SDK coalesces the newest pending usage
+event into the latest snapshot. The terminal result has its own slot. Counts
+on failed, cancelled or timed-out runs may be partial. Older cores return `None` for
+the summary. The legacy `RunResult.usage` dictionary remains available.
+
+Pass `tags={"job": job_id}` to `RunRequest` to carry caller metadata through
+a run. The SDK snapshots the mapping when the session starts and exposes it
+on each event, direct approval reply receipt and the shared result. Up to
+16 entries are accepted. Keys use 1-64 UTF-8 bytes, each value uses up to 256,
+and keys and values together use up to 2,048. Invalid tags settle as
+`invalid_request` before startup. The immutable snapshot survives pickling.
+`dataclasses.asdict()` returns a detached dictionary. Tags stay local and
+are hidden from representations.
+
+## Native turn limit
+
+`RunRequest.max_turns` is a keyword-only integer. The library accepts
+values from 1 to 2,147,483,647 and returns `invalid_request` for integers
+outside that range.
+The default `None` leaves the provider's turn behavior in effect. The core
+requires native enforcement on a qualified route with a compatible Claude
+installation. An ineligible request raises `RunSettingError` with code
+`limit_unsupported` and a remedy before creating a run handle. An older core
+or an incompatible CLI settles the handle with the same code.
+[Provider eligibility](providers.md#native-turn-limit)
+Claude `app_tools` also rejects `max_turns` with `limit_unsupported`.
+
+The cutoff contract applies on a qualified route. Claude can report
+the requested count in an `error_max_turns` result or report one more if
+the terminal reason is `max_turns`. When Claude confirms the cutoff and
+exits as expected,
+the result has `status="failed"`, `error.code="limit_turns"` and
+`limits_hit=("max_turns",)`. The core builds `partial_text` from answer
+snapshots and deltas within its 4 MiB answer budget. An empty string means
+the cutoff arrived before any answer text. Other outcomes leave
+`partial_text` unset and `limits_hit` empty.
 
 ## Sessions
 
@@ -279,11 +343,27 @@ or in an elevated mode. A fresh session in a legacy mode may proceed
 without that report. The core checks the workspace, mode, and native
 session ID against Claude's `system/init`. If Claude reports an effort that
 conflicts with the caller's explicit choice, the session fails attestation
-with `unsupported_setting`. When Claude sends `system/init` during the
-first turn, the prompt and hooks can run before that check even when
-the early mode matched. The core holds approvals until attestation and
-denies pending requests if attestation fails. Call
-`set_approval_mode(mode, *, acknowledge_unrestricted=False)` between
+with `unsupported_setting`.
+
+If the reader has observed `system/init` and attestation is still pending,
+the core blocks new prompt writes based on that state. The writer uses the
+reader's latest snapshot when deciding whether to start a write. An init
+emitted after that snapshot can race the write. If stdin has already accepted
+part of the prompt frame, the writer finishes the frame even if attestation
+fails in the meantime. On a mismatch, the core rejects the session and stops
+the CLI. A prompt or hooks can still run before the core detects the mismatch,
+even when the early mode matched. The core holds approvals until attestation
+and denies pending requests if attestation fails.
+
+In a live check on 2026-12-21 with Claude Code 2.1.353 and Haiku, Claude
+emitted no `system/init` before the first prompt, either with stdin idle or
+after the `initialize` control request. The check ran no inference. The
+early-init gate handles init defensively when it arrives early. Waiting for
+init before every first prompt would deadlock startup on the tested version.
+The version is test evidence only. The core checks the installed CLI's
+behavior at runtime.
+
+Call `set_approval_mode(mode, *, acknowledge_unrestricted=False)` between
 turns. A successful switch reopens the CLI on the same native ID, ends
 process-scoped grants and repeats attestation. The core carries the resolved
 model and any explicit or reported effort to the new process. If the caller
@@ -806,6 +886,8 @@ one `finished` event carrying a `RunResult`, including when startup fails.
 | `activity` | Available user-visible work status from the runtime, such as a tool starting or completing. |
 | `answer_delta` | Append this text to the current response. Produced by a transport that exposes text deltas. |
 | `answer_snapshot` | Replace the current response with this complete text. Used for completed messages or to reconcile the displayed answer. |
+| `tool_inventory` | Provider-reported native tools and MCP servers when the inventory becomes known. |
+| `app_tool` | Call, result or explicit Claude denial for an allowlisted app tool. |
 | `finished` | Terminal result. The successful final text in the result is authoritative. |
 
 `RunResult` includes the run ID, provider and a `status` of `succeeded`,
@@ -881,3 +963,146 @@ An image selection requires `artifact_dir`. The result contract exposes
 `RunResult.artifacts`, a tuple of `RunArtifact` records with an absolute
 `path`, `media_type` and `byte_count` for each published file. All image
 routes are currently closed.
+
+### App tools
+
+The Claude app tools profile is unavailable in this release.
+
+`permissions="app_tools"` selects a fresh ephemeral Claude run with one
+app-owned stdio MCP server. Supply an `AppToolsConfig` and explicitly set
+`host_policy_attested=True` for a supervisor-enrolled worker. The core
+assigns the server name `app`. Supply an absolute worker-local executable,
+literal argv and 1-32 unique app tool names matching
+`[a-z][a-z0-9_]{0,63}`. The config accepts at most 64 arguments and 8 KiB
+across the compact MCP config and qualified app allowlist. The optional
+native allowlist accepts only distinct `Read`, `Grep` and `Glob`. These
+tools can read paths accessible to the worker, including absolute paths
+and symlink targets. Apply OS-level confinement where the app needs a
+filesystem boundary. The profile supports usage and SDK-local tags.
+
+Before Claude starts, the core checks the supervisor enrollment against
+the worker, candidate executable and launcher prefix, and its dedicated
+credential store. Enrollment is required through the run deadline. The
+supervisor owns the login and policy generations and invalidates the
+record before changes. The spawner checks enrollment before creating
+the process, and the core checks it again before the native exec gate
+opens. The writer reads the current generation under the supervisor's
+shared lock and holds it through the first user-frame write. After
+subprocess settlement the core uses the same lock to check the current
+generation and publish success. See the [supervisor setup](integration.md#run-with-app-owned-tools).
+A managed local policy file, an unresolved policy source or missing
+enrollment causes refusal. Server-managed policy, MDM
+and registry exclusion are also part of supervisor enrollment.
+
+The core sends control frames first. A successful `initialize` and a
+correlated `mcp_status` reply must attest exactly the connected dynamic
+`app` server and exactly the requested app tools before the writer starts
+the user frame. The writer also checks cancellation. On `system/init`,
+the core checks the complete tool inventory, server, `dontAsk` mode,
+workspace, subscription authentication, model, session ID and any reported
+explicit effort. Assistant output and tool events require a valid init.
+The spike observed an interval of
+roughly 30 ms between prompt submission and init. This is an observation,
+and timing can vary. During that interval the CLI has the prompt and
+native tool exposure depends on its handling of `--tools`. A CLI that
+misapplies the flag can act before the core learns of the mismatch.
+
+The app owns authorization for every call and must validate the caller,
+the tool and its arguments before effects. Bind the grant once to the
+authenticated first server instance. Keep the tool inventory immutable
+for the run. Revoke the grant on attempted mutation, disconnect,
+completion, cancellation, timeout, policy invalidation or expiry. Fence
+commits on both the grant and the supervisor policy generation, including
+work already handed to the app. A short change between core polls or a
+same-inventory replacement can evade observation. The broker still
+enforces effect authority. A failed run can have committed an action.
+Use app-owned idempotency before retrying.
+
+App calls emit `app_tool` events with the unqualified name, call ID and
+`call`, `result` or `denied` phase. A native error result has
+`is_error=True`. A later explicit Claude denial can follow an error
+result. Native read calls use ordinary activity events. Events carry
+no tool arguments, results or provider diagnostics.
+
+### Tool inventory
+
+Read `RunEvent.tool_inventory` on a `tool_inventory` event and
+`RunResult.tool_inventory` for the latest usable observation. The
+`ToolInventory` contains native tool names and typed `McpServer` entries
+with name, status, source and tool names. `None` means unavailable. An
+empty tuple means the provider reported an empty list. Claude `app_tools`
+runs report MCP inventory from `mcp_status` before the prompt, with
+`native_tools=None` until init. Other Claude runs use the inventory in
+`system/init` for reporting only, just after the prompt. An MCP server can
+also have unknown provenance or tool names.
+
+## Subscription usage guard
+
+The subscription usage guard is unavailable in this release.
+
+Pass `max_used_percent={"session": 80, "weekly": 90}` on a fresh
+ephemeral restricted `prompt_only` run to check subscription headroom
+before inference. A value strictly above its threshold returns
+`usage_headroom`. Equality passes. The five-hour and seven-day windows
+are account-wide. The terminal `usage_readings` tuple includes only
+verified, requested windows, in session then weekly order. These
+snapshots measure quota utilization. Token and tool counts remain in
+`usage_summary`.
+
+The default `on_unavailable="refuse"` returns `usage_unavailable` if a
+requested window is unavailable and no verified reading exceeds its
+threshold. Explicit `"allow"` still requires independent proof of the
+inference account, credential backend and endpoint. Both providers
+currently return `auth_check_failed` when that proof is unavailable.
+A failed or unsettled probe without a specific diagnosis returns
+`usage_probe_failed`. A complete Claude auth status reply can report
+`auth_required` or `subscription_required` while the core still owns
+the probe process and its resources. Login failure, invalid routing,
+timeout, and cancellation stop the run. A guard on
+an excluded route raises `RunSettingError` with `limit_unsupported` at entry. An
+older core without the hello bit returns the same code as a terminal
+result before receiving request data.
+
+The worker owner must keep the executable, credential store and routing
+stable across admission. A residual race exists between separate native
+processes. Two concurrent runs can act on the same reading. The library
+makes no quota reservation. See [provider status](providers.md#subscription-usage-guard).
+
+## Image input
+
+Image input is unavailable in this release.
+
+Attach an ordered sequence of `ImageInput` objects to a nonempty
+`Prompt.text` or `Prompt.from_file`. `ImageInput.from_bytes` copies
+the bytes at construction. `ImageInput.from_path` reads a regular file
+once with the application's access, refuses links, special files and
+unqualified filesystems, and retains only bytes. The SDK keeps source
+paths and image data out of representations. Linux requires metadata-only
+file handles, a trusted procfs reopen, and descriptor-based `statmount`
+support to verify locality before filesystem metadata calls. Use
+`from_bytes` on macOS and wherever these checks are unavailable.
+
+Each run accepts up to four attachments, at most 1 MiB decoded per image
+and 1.5 MiB total base64. The validator accepts single PNG and supported
+JPEG rasters within 4,096 pixels on either axis and 4,194,304 pixels
+overall. The PNG validator accepts only critical raster chunks. A malformed
+envelope fails with `invalid_request`. Closed routes and cores without
+`image_input` return `unsupported_input`
+before provider launch. A qualified route rejects malformed media as
+`invalid_request` and validator failures as `image_validation_failed`.
+
+The Claude candidate requires explicit `model="haiku"` and verifies the
+resolved canonical model before sending any user content. An omitted or
+different explicit model, or a `haiku` alias that resolves to another
+model, returns `unsupported_input`. All Codex routes return that code.
+Image input has separate qualification from native image generation.
+On Windows, the usage guard and image input cannot be combined until
+the trigger write has a verified delivery deadline.
+
+An unsettled image process or verified private residue produces
+`image_cleanup_error`. If cleanup is the only failure,
+`RunResult.error.code` is also `image_cleanup_failed`. Existing primary
+errors such as timeout or cancellation are preserved. The core reports
+unconfirmed cleanup after its bounded grace period and keeps ownership
+of the process tree and its resources while it continues settlement.
+A forced core exit can prevent the cleanup field from reaching the SDK.

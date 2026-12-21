@@ -155,6 +155,7 @@ pub(crate) fn inventory_interactive(provider: Provider) -> Vec<&'static str> {
 }
 
 /// Content-free worker evidence for operation-aware inventory, including revocations.
+/// Usage receipts qualify default options and do not authorize any launch.
 pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
     let Some(platform) = crate::platform::current() else {
         return Vec::new();
@@ -165,7 +166,9 @@ pub(crate) fn inventory_routes(provider: Provider) -> Vec<Vec<&'static str>> {
             row.1 == provider.name()
                 && row.2 == platform.name()
                 && !hooks::evidence_off(provider.name(), row.0)
-                && (row.3 != "user_cli" || configured(provider, platform))
+                && (row.3 != "user_cli" || configured(provider, platform)
+                    && (!matches!(row.0, crate::run_usage::RUN_USAGE | crate::run_usage::LIVE_USAGE)
+                        || row.4 == "ephemeral"))
         })
         .map(|row| vec![row.0, row.3, row.4])
         .collect();
@@ -231,21 +234,8 @@ pub(crate) fn supports_route(
         return true;
     }
     #[cfg(test)]
-    if let Ok(allowed) = TEST_RUN_ROUTES.try_with(|rows| rows.contains(&route)) {
-        return allowed
-            && crate::operation::TEST_DISCOVERY_CANDIDATES
-                .try_with(|candidates| {
-                    _executable.is_none_or(|argv| {
-                        candidates
-                            .iter()
-                            .any(|path| path == std::path::Path::new(&argv[0]))
-                    })
-                })
-                .unwrap_or_else(|_| {
-                    _executable
-                        .and_then(|argv| argv.first())
-                        .is_some_and(|path| std::path::Path::new(path) == schema_fake_cli())
-                });
+    if let Some(allowed) = test_run_route(route, _executable) {
+        return allowed;
     }
     // Each row has a passing receipt from the reviewed core and SDK
     // (protocol/run-evidence.json); the SDKs read the same generated rows.
@@ -256,6 +246,34 @@ pub(crate) fn supports_route(
         route.permission.name(),
         route.retention.name(),
     ))
+}
+
+pub(crate) fn supports_turn_limit(route: RunRoute, _executable: Option<&[String]>) -> bool {
+    let feature = crate::turn_limit::FEATURE;
+    if hooks::evidence_off(route.provider.name(), feature) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(allowed) = test_run_route(route, _executable) {
+        return allowed;
+    }
+    run_rules::EVIDENCE.contains(&(
+        feature, route.provider.name(), route.platform.name(),
+        route.permission.name(), route.retention.name(),
+    ))
+}
+
+#[cfg(test)]
+fn test_run_route(route: RunRoute, executable: Option<&[String]>) -> Option<bool> {
+    TEST_RUN_ROUTES.try_with(|rows| rows.contains(&route)
+        && crate::operation::TEST_DISCOVERY_CANDIDATES
+            .try_with(|candidates| {
+                executable.is_none_or(|argv| candidates.iter()
+                    .any(|path| path == std::path::Path::new(&argv[0])))
+            })
+            .unwrap_or_else(|_| executable.and_then(|argv| argv.first())
+                .is_some_and(|path| std::path::Path::new(path) == schema_fake_cli()))
+    ).ok()
 }
 
 #[cfg(test)]
@@ -381,3 +399,17 @@ fn configured_delta_row(provider: Provider, platform: Platform) -> bool {
         "ephemeral",
     ))
 }
+
+/// Minimum versions are added per OS and architecture after full live qualification.
+pub(crate) fn app_tools_minimum(platform: Platform, machine: &str) -> Option<[u32; 3]> {
+    #[cfg(test)]
+    if let Ok(minimum) = APP_TOOLS_TEST_MINIMUM.try_with(|minimum| *minimum) {
+        return Some(minimum);
+    }
+    run_rules::table::APP_TOOLS_ROUTES.iter().find_map(|&(os, arch, version)| {
+        (os == platform.name() && arch == machine).then_some(version)
+    })
+}
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static APP_TOOLS_TEST_MINIMUM: [u32; 3]; }

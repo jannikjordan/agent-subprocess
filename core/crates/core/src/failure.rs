@@ -12,7 +12,7 @@ pub struct Failure {
     pub code: &'static str,
     pub message: String,
     reason: Option<&'static str>,
-    native_tool: Option<Box<(String, &'static str)>>,
+    setting: Option<Box<(Option<String>, &'static str)>>,
 }
 
 impl Failure {
@@ -21,7 +21,7 @@ impl Failure {
             code,
             message: message.into(),
             reason: None,
-            native_tool: None,
+            setting: None,
         }
     }
 
@@ -58,7 +58,12 @@ impl Failure {
         remedy: &'static str,
     ) -> Self {
         self.reason = Some(reason);
-        self.native_tool = Some(Box::new((tool.into(), remedy)));
+        self.setting = Some(Box::new((Some(tool.into()), remedy)));
+        self
+    }
+
+    pub(crate) fn with_remedy(mut self, remedy: &'static str) -> Self {
+        self.setting = Some(Box::new((None, remedy)));
         self
     }
 
@@ -67,8 +72,10 @@ impl Failure {
         if let Some(reason) = self.reason {
             frame["reason"] = json!(reason);
         }
-        if let Some((tool, remedy)) = self.native_tool.as_deref() {
-            frame["tool"] = json!(tool);
+        if let Some((tool, remedy)) = self.setting.as_deref() {
+            if let Some(tool) = tool {
+                frame["tool"] = json!(tool);
+            }
             frame["remedy"] = json!(remedy);
         }
         frame

@@ -40,6 +40,29 @@ class SessionWireTest(unittest.TestCase):
             )
         self.assertEqual(error.exception.code, "core_error")
 
+    def test_configured_barrier_only_allows_configured_run_errors(self):
+        for configured_run, code, accepted in (
+            (True, "unknown_model_family", True),
+            (True, "limit_unsupported", True),
+            (True, "output_invalid", False),
+            (True, "turn_active", False),
+            (False, "unknown_model_family", False),
+        ):
+            with self.subTest(configured_run=configured_run, code=code):
+                decoder = SessionFrames("s1", "claude", configured_run=configured_run)
+                decoder.accept(_HELLO)
+                decoder.select_credit(True)
+                frame = json.dumps({
+                    "type": "commands_done", "session_ref": "s1", "provider": "claude",
+                    "last_sequence": 0, "ordinary_count": 0, "close_id": None,
+                    "status": "failed", "error_code": code,
+                }).encode()
+                if accepted:
+                    self.assertEqual(decoder.accept(frame)["error_code"], code)
+                else:
+                    with self.assertRaises(WireError):
+                        decoder.accept(frame)
+
     def test_session_modules_have_no_provider_literals(self):
         names = "|".join(sorted(_protocol_tables.PROVIDERS))
         modules = sorted(_MODULES.glob("_session*.py"))

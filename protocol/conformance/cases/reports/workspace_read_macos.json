@@ -1,0 +1,10 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A reports request on a route without live evidence is refused before any CLI launch, naming the feature and the remedy.",
+  "operation": "run",
+  "run_evidence": [{"feature": "reports", "provider": "claude", "permissions": "prompt_only", "retention": "ephemeral", "present": true}, {"feature": "reports", "provider": "claude", "permissions": "workspace_read", "retention": "ephemeral", "present": false}],
+  "requires": ["reports"],
+  "request": {"provider": "claude", "permissions": "workspace_read", "prompt": {"text": "Report the synthetic milestone."}, "reports": {"reports": [{"name": "checks_finished", "fields": {"passed": "boolean"}}]}},
+  "fake": {"claude": {"account": {"result": {"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}}}},
+  "expect": {"events": {"kinds": ["finished"]}, "result": {"status": "failed", "error": {"code": "unsupported_setting", "message_contains": "Claude task reporting (reports) is unverified for permissions=\"workspace_read\" with fresh ephemeral on macOS in this build."}, "text": null}, "observed": {"claude": {"invocations": []}}}
+}

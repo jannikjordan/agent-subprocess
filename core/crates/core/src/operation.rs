@@ -9,6 +9,8 @@ use crate::evidence::Retention;
 use crate::evidence::{self, RunOptIn, RunRoute};
 use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
+use crate::image_input::{self, validator};
+use crate::usage_headroom::{self, Guard};
 use crate::platform::schema_file::{SchemaFile, profile_directory::ProfileDirectory};
 use crate::platform::{self, Platform};
 use crate::process::{
@@ -259,6 +261,12 @@ fn run_mode_refusal(
 
 /// Refuse configured feature selections before decoding their payloads.
 pub(crate) fn configured_feature_refusal(request: &RunFrame) -> Option<Failure> {
+    if !request.images.is_empty() {
+        return Some(image_input::unsupported());
+    }
+    if request.usage_guard.is_some() {
+        return Some(usage_headroom::unsupported());
+    }
     let features: Vec<_> = [
         (request.output_schema.is_some(), "output_schema"),
         (request.reports.is_some(), "reports"),
@@ -353,11 +361,15 @@ impl OptIn {
 struct RunState<'a> {
     decoder: Decoder,
     answer_bytes: usize,
+    partial_text: Option<String>,
+    inventory_events: bool,
+    app_policy: Option<Arc<claude_session::app_tools::Policy>>,
     writer: &'a Writer,
     claim: Option<Claim>,
     schema: Option<SchemaRun>,
     schema_file: Option<SchemaFile>,
     structured_output: Option<Box<RawValue>>,
+    usage_readings: Vec<Window>,
 }
 
 struct SchemaRun {
@@ -529,9 +541,12 @@ fn validate_output(
 
 impl RunState<'_> {
     fn record(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
-        let event = self
-            .decoder
-            .decode_with_report_budget(record, MAX_ANSWER_BYTES - self.answer_bytes)?;
+        let before = self.decoder.usage_summary;
+        let had_inventory = self.decoder.tool_inventory.is_some();
+        let event = self.decoder.decode_with_report_budget(record, MAX_ANSWER_BYTES - self.answer_bytes);
+        self.publish_usage(before);
+        let event = event?;
+        self.publish_inventory(had_inventory);
         self.publish(event, true)?;
         let record = self.decoder.take_report_record();
         // The adapter accepted the original native bytes before editing
@@ -541,11 +556,15 @@ impl RunState<'_> {
         Ok(Reply::Nothing)
     }
 
-    fn publish_report_updates(&self, updates: Vec<ReportOutput>) {
+    fn publish_report_updates(&mut self, updates: Vec<ReportOutput>) {
         for update in updates {
             let event = match update {
-                ReportOutput::Delta(text) => RunEvent::Plain(EventKind::AnswerDelta, Some(text)),
+                ReportOutput::Delta(text) => {
+                    self.remember_partial(EventKind::AnswerDelta, &text);
+                    RunEvent::Plain(EventKind::AnswerDelta, Some(text))
+                }
                 ReportOutput::Snapshot(text) => {
+                    self.remember_partial(EventKind::AnswerSnapshot, &text);
                     RunEvent::Plain(EventKind::AnswerSnapshot, Some(text))
                 }
                 ReportOutput::Report(report) => RunEvent::Report(report),
@@ -560,12 +579,17 @@ impl RunState<'_> {
         stop: &Stop,
         deadline: Instant,
     ) -> std::result::Result<Reply, Failure> {
+        let terminal = self.decoder.terminal;
+        let before = self.decoder.usage_summary;
+        let had_inventory = self.decoder.tool_inventory.is_some();
+        let decoded = self.decoder.decode(record);
+        self.publish_usage(before);
         let schema = self.schema.as_mut().expect("schema route");
         schema.saw_record = true;
-        let terminal = self.decoder.terminal;
-        match self.decoder.decode(record) {
+        match decoded {
             Ok(event) => {
                 let visible = schema.malformed.is_none();
+                self.publish_inventory(had_inventory);
                 self.publish(event, visible)?;
                 if !terminal && self.decoder.terminal {
                     self.schema.as_mut().expect("schema route").terminal(
@@ -585,6 +609,22 @@ impl RunState<'_> {
         Ok(Reply::Nothing)
     }
 
+    fn publish_inventory(&self, had_inventory: bool) {
+        if self.inventory_events && !had_inventory
+            && let Some(inventory) = &self.decoder.tool_inventory
+        {
+            self.writer.event(RunEvent::ToolInventory(inventory.clone()));
+        }
+    }
+
+    fn publish_usage(&self, before: Option<crate::run_usage::RunUsage>) {
+        if let Some(summary) = self.decoder.usage_summary
+            && Some(summary) != before
+        {
+            self.writer.event(RunEvent::Usage(summary));
+        }
+    }
+
     fn publish(
         &mut self,
         event: crate::providers::Decoded,
@@ -599,11 +639,21 @@ impl RunState<'_> {
         }
         if matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta) {
             self.charge_answer(value.len())?;
+            self.remember_partial(kind, &value);
         }
         if visible {
             self.writer.event(RunEvent::Plain(kind, Some(value)));
         }
         Ok(())
+    }
+
+    fn remember_partial(&mut self, kind: EventKind, value: &str) {
+        if let Some(text) = &mut self.partial_text {
+            if kind == EventKind::AnswerSnapshot {
+                text.clear();
+            }
+            text.push_str(value);
+        }
     }
 
     fn charge_answer(&mut self, bytes: usize) -> std::result::Result<(), Failure> {
@@ -618,6 +668,8 @@ async fn execute(
     state: &mut RunState<'_>,
     stop: &Stop,
     deadline: Instant,
+    image_route: Option<ImageRoute>,
+    cleanup: &RunCleanup<'_>,
 ) -> Result<()> {
     // A late frame times out before anything else is checked, so it never
     // reports a settings or path error.
@@ -629,10 +681,24 @@ async fn execute(
             .await
             .map_err(Into::into);
     }
-    if let Some(failure) = &request.selector_failure {
+    if let Some(failure) = &request.selector_failure
+        && (request.max_turns.is_none() || failure.code != "unsupported_setting")
+    {
         return Err(failure.as_ref().clone().into());
     }
+    if request.model_family.is_some() {
+        return Err(Failure::new(
+            crate::model_catalog::UNAVAILABLE,
+            "Codex family selectors require a configured ephemeral run. Use a literal model ID for restricted runs.",
+        ).into());
+    }
     let platform = check_platform()?;
+    if request.max_turns.is_some() {
+        crate::turn_limit::check(request, platform)?;
+        if let Some(failure) = &request.selector_failure {
+            return Err(crate::turn_limit::unsupported(failure.message.clone()).into());
+        }
+    }
     let settings = Settings {
         provider: request.provider,
         model: request.selection.model.as_deref(),
@@ -649,7 +715,7 @@ async fn execute(
     .into_iter()
     .filter_map(|(present, name)| present.then_some(name))
     .collect();
-    let opt_in = if features.is_empty() {
+    let opt_in = if features.is_empty() || request.app_tools.is_some() {
         None
     } else {
         let selection = select_run(&settings, true)?;
@@ -663,7 +729,7 @@ async fn execute(
             return Err(failure.into());
         }
         let compiled = OptIn::compile(request)?;
-        crate::providers::validate_model_effort(settings.model, settings.effort)?;
+        crate::providers::validate_model_effort(settings.provider, settings.model, settings.effort)?;
         Some((selection, compiled))
     };
     let cwd = platform::resolve(Path::new(&request.cwd))
@@ -682,6 +748,13 @@ async fn execute(
         .into());
     }
     check_executable(request.executable.as_deref())?;
+    if let Some(config) = &request.app_tools {
+        // Keep the control-stream driver off the legacy run futures' stack.
+        state.app_policy = Some(Box::pin(claude_session::app_tools::run(
+            request, config, &cwd, &mut state.decoder, state.writer, stop, deadline,
+        )).await?);
+        return Ok(());
+    }
     let selection = match &opt_in {
         Some((selection, _)) => *selection,
         None => match crate::providers::RunLaunch::select(request, false)? {
@@ -690,7 +763,19 @@ async fn execute(
         },
     };
     let (_, session) = selection;
-    let mut run = run_launch(&settings, &cwd, selection)?;
+    let media = if image_route.is_some() {
+        Some(validator::validate(&request.images, &cwd, stop, deadline, cleanup).await?)
+    } else {
+        None
+    };
+    let mut run = if image_route.is_some() {
+        claude_launch(selection.0, settings.model, settings.effort, "stream-json", selection.1)
+    } else {
+        run_launch(&settings, &cwd, selection)?
+    };
+    if let Some(max_turns) = request.max_turns {
+        crate::turn_limit::add_to_launch(&mut run, max_turns);
+    }
     if request.native_web_search {
         run.enable_claude_web_search(selection.0);
         state.decoder.require_web_search();
@@ -715,17 +800,30 @@ async fn execute(
     let argv = {
         let check = probe_directory(request.provider)?;
         let account = account_launch(request.provider, check.path())?;
+        let usage = if request.usage_guard.is_some() { usage_launches(request.provider) } else { Vec::new() };
+        let launches: Vec<_> = [&account, &run].into_iter().chain(&usage).collect();
         let installation = find_installation(
             request.provider,
             platform,
             request.executable.as_deref(),
-            &[&account, &run],
+            &launches,
             check.path(),
             stop,
             deadline,
         )
-        .await?;
-        if let Some(problem) = installation.problem {
+        .await
+        .map_err(|error| {
+            if request.max_turns.is_some()
+                && matches!(error.code(), Some("unsupported_setting" | "protocol_error"))
+            {
+                return crate::turn_limit::unsupported(error.into_failure().message).into();
+            }
+            error
+        })?;
+        if let Some(problem) = &installation.problem {
+            if request.max_turns.is_some() {
+                return Err(crate::turn_limit::unsupported(problem.clone()).into());
+            }
             let failure = Failure::new("unsupported_setting", problem);
             return Err(if request.native_web_search {
                 failure.with_native_tool(
@@ -738,17 +836,23 @@ async fn execute(
             }
             .into());
         }
-        check_subscription(
-            request.provider,
-            &installation.argv,
-            check.path(),
-            stop,
-            deadline,
-            false,
-        )
-        .await?;
-        installation.argv
+        if let Some(route) = image_route {
+            installation.require_image_version(route.minimum).await?;
+        }
+        if request.usage_guard.is_none() {
+            check_subscription(
+                request.provider,
+                &installation.argv,
+                check.path(),
+                stop,
+                deadline,
+                false,
+            )
+            .await?;
+        }
+        (installation.argv, check)
     };
+    let (argv, probe_directory) = argv;
     if let Session::Resume(id) = session {
         let provider = request.provider;
         // run_child uses the same cached restricted launch environment.
@@ -771,34 +875,77 @@ async fn execute(
         }
         command
     };
+    let guard = if let Some(guard) = &request.usage_guard {
+        let admission = crate::auth::guard::preflight(
+            request.provider, &argv, probe_directory.path(), &cwd, guard, stop, deadline, cleanup,
+        ).await?;
+        state.usage_readings = admission.readings(guard, usage_headroom::Clock::now());
+        guard.admit(&state.usage_readings)?;
+        Some((guard.clone(), Arc::new(admission)))
+    } else {
+        None
+    };
+    let admitted_readings = Arc::new(std::sync::Mutex::new(std::mem::take(&mut state.usage_readings)));
     let writer = state.writer;
     let mut started = || writer.event(RunEvent::Plain(EventKind::Started, None));
-    let mut on_record = |record: &[u8]| {
-        if state.schema.is_some() {
-            return state.record_schema(record, stop, deadline);
-        }
-        state.record(record)
-    };
+    let held = image_route.zip(media.as_deref()).map(|(route, media)| {
+        claude_session::images::HeldTurn::new(route.model, route.proof, prompt, &request.images, media)
+    }).transpose()?;
     let invocation = Invocation {
         argv: &run_command,
         cwd: &cwd,
-        input: prompt.as_bytes().to_vec(),
-        interactive: false,
-        records: if request.native_web_search {
+        input: if held.is_some() { claude_session::images::HeldTurn::start() } else { prompt.as_bytes().to_vec() },
+        interactive: held.is_some(),
+        records: if request.native_web_search || held.is_some() {
             crate::process::RecordMode::StrictJson
         } else {
             crate::process::RecordMode::Json
         },
         label: hook_label!("run"),
     };
-    let exit = run_child(
-        invocation,
-        &mut on_record,
-        stop,
-        deadline,
-        Some(&mut started),
-    )
-    .await?;
+    if let Some(held) = held {
+        let turn = std::sync::Mutex::new((held, &mut *state));
+        let mut on_record = |record: &[u8]| {
+            let mut turn = turn.lock().unwrap();
+            let (held, state) = &mut *turn;
+            let guard = guard.clone();
+            let readings = Arc::clone(&admitted_readings);
+            let stop_at_delivery = stop.clone();
+            held.record(record, stop, deadline, move || {
+                if stop_at_delivery.is_set() {
+                    return Err(Failure::cancelled());
+                }
+                check_deadline(deadline)?;
+                if let Some((guard, admission)) = &guard {
+                    let mut readings = readings.lock().unwrap();
+                    *readings = admission.readings(guard, usage_headroom::Clock::now());
+                    guard.admit(&readings)?;
+                }
+                Ok(())
+            }, |record| state.record(record))
+        };
+        let exit = crate::process::run_child_with_settlement(
+            invocation, &mut on_record, stop, deadline, Some(&mut started),
+            &|primary, exit| {
+                let turn = turn.lock().unwrap();
+                let classified = exit.and_then(|exit| image_run_result(&turn.1.decoder, turn.0.released(), exit).err());
+                cleanup.image_unsettled(primary.or(classified.as_ref()));
+            },
+        ).await;
+        let (held, state) = turn.into_inner().unwrap();
+        state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
+        return image_run_result(&state.decoder, held.released(), &exit?).map_err(Into::into);
+    }
+    let mut on_record = |record: &[u8]| {
+        if state.schema.is_some() {
+            state.record_schema(record, stop, deadline)
+        } else {
+            state.record(record)
+        }
+    };
+    let exit = run_child(invocation, &mut on_record, stop, deadline, Some(&mut started)).await;
+    state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
+    let exit = exit?;
     let decoder = &state.decoder;
     if let Some(schema) = &mut state.schema {
         state.structured_output = Some(
@@ -812,9 +959,16 @@ async fn execute(
     // drain ended on legacy routes. A monitored run needs complete output
     // because a later record can still report a forbidden tool.
     if let Some(failure) = exit.incomplete()
-        && (request.native_web_search || !decoder.terminal)
+        && (request.native_web_search || request.max_turns.is_some() || !decoder.terminal)
     {
         return Err(failure.into());
+    }
+    if decoder.turn_cutoff {
+        return Err(if exit.code == 1 {
+            Failure::new("limit_turns", "Claude reached the requested turn limit.")
+        } else {
+            Failure::protocol("Claude reported a turn cutoff with an unexpected exit status.")
+        }.into());
     }
     settle_provider(
         decoder,
@@ -824,6 +978,16 @@ async fn execute(
         FailureOrder::Plain,
     )?;
     Ok(())
+}
+
+fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::process::Exit) -> std::result::Result<(), Failure> {
+    if !released {
+        return Err(image_input::unsupported());
+    }
+    if let Some(failure) = exit.incomplete() {
+        return Err(failure);
+    }
+    settle_provider(decoder, exit, None, usable_run_answer(decoder), FailureOrder::Plain)
 }
 
 fn usable_run_answer(decoder: &Decoder) -> std::result::Result<(), Failure> {
@@ -892,32 +1056,146 @@ fn unsuccessful_exit() -> Failure {
     )
 }
 
+pub(crate) struct RunCleanup<'a> {
+    writer: &'a crate::protocol::Writer,
+    run_id: &'a str,
+    provider: crate::providers::Provider,
+    stop: &'a crate::process::Stop,
+    reported: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> RunCleanup<'a> {
+    pub(crate) fn new(
+        writer: &'a crate::protocol::Writer,
+        run_id: &'a str,
+        provider: crate::providers::Provider,
+        stop: &'a crate::process::Stop,
+    ) -> Self {
+        Self {
+            writer,
+            run_id,
+            provider,
+            stop,
+            reported: false.into(),
+        }
+    }
+
+    pub(crate) fn reported(&self) -> bool {
+        self.reported.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn image_unsettled(&self, primary: Option<&Failure>) {
+        self.publish(primary.cloned().unwrap_or_else(image_input::cleanup_failed), true);
+    }
+
+    pub(crate) fn probe_unsettled(&self, failure: Failure) {
+        self.publish(failure, false);
+    }
+
+    fn publish(&self, failure: Failure, image: bool) {
+        if self
+            .reported
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let failure = if self.stop.reason() == Some(crate::process::StopReason::Invalid) {
+            Failure::invalid_frame()
+        } else {
+            failure
+        };
+        let mut result = crate::protocol::failed_result(self.run_id, self.provider, &failure);
+        result.status = match failure.code {
+            "cancelled" => "cancelled",
+            "timeout" => "timed_out",
+            _ => "failed",
+        };
+        result.image_cleanup_error = image.then_some("process_unsettled");
+        self.writer.finish_run(result);
+    }
+}
+
 /// A run's outcome before the core settles its orphans.
 pub struct RunOutcome {
     run_id: String,
+    resolved_model: Option<String>,
     provider: Provider,
     error: Option<Failure>,
     decoder: Decoder,
     claim: Option<Claim>,
     schema_file: Option<SchemaFile>,
     claude_profile_directory: Option<ProfileDirectory>,
+    app_policy: Option<Arc<claude_session::app_tools::Policy>>,
+    inventory_events: bool,
     structured_output: Option<Box<RawValue>>,
+    partial_text: Option<String>,
+    image_run: bool,
+    early_reported: bool,
+    usage_readings: Vec<Window>,
 }
 
 impl RunOutcome {
-    /// Build the `finished` result after cleanup settles or reaches its bound.
+    pub(crate) async fn settle(&mut self, writer: &Writer, stop: &Stop, deadline: Instant) -> Option<Failure> {
+        if !self.image_run {
+            return crate::process::settle_orphans(deadline).await.err();
+        }
+        while crate::process::settle_orphans(deadline.min(Instant::now())).await.is_err() {
+            if !self.early_reported {
+                let report = RunCleanup::new(writer, &self.run_id, self.provider, stop);
+                report.image_unsettled(self.error.as_ref());
+                self.early_reported = true;
+            }
+        }
+        None
+    }
+
+    /// Publish the `finished` result after cleanup settles or reaches its bound.
     /// An invalid frame received during cleanup still wins.
-    pub fn finish(self, stop: &Stop, cleanup: Option<Failure>) -> RunResult {
+    pub async fn finish(
+        self,
+        writer: &Writer,
+        stop: &Stop,
+        cleanup: Option<Failure>,
+        deadline: Instant,
+    ) {
         drop(self.schema_file);
         let profile_cleanup = self
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
         let release_error = Claim::release(self.claim).err();
-        let error = if stop.reason() == Some(StopReason::Invalid) {
-            Some(Failure::invalid_frame())
+        if self.early_reported {
+            return;
+        }
+        let image_cleanup_error = if self.image_run && profile_cleanup.is_some() {
+            Some("private_residue")
         } else {
-            self.error.or(cleanup).or(profile_cleanup).or(release_error)
+            None
         };
+        let mut error = self.error
+            .or_else(|| image_cleanup_error.map(|_| image_input::cleanup_failed()))
+            .or(cleanup).or(profile_cleanup).or(release_error);
+        let _permit = if error.is_none() && let Some(policy) = &self.app_policy {
+            let permit = match policy.admit(stop, deadline).await {
+                Ok(permit) => Some(permit),
+                Err(failure) => {
+                    error = Some(failure.into_failure());
+                    None
+                }
+            };
+            if error.is_none() {
+                error = if stop.is_set() {
+                    Some(Failure::cancelled())
+                } else {
+                    check_deadline(deadline).err()
+                };
+            }
+            permit
+        } else {
+            None
+        };
+        if stop.reason() == Some(StopReason::Invalid) {
+            error = Some(Failure::invalid_frame());
+        }
         let status = match error.as_ref().map(|failure| failure.code) {
             None => "succeeded",
             Some("timeout") => "timed_out",
@@ -925,7 +1203,7 @@ impl RunOutcome {
             Some(_) => "failed",
         };
         let decoder = self.decoder;
-        RunResult {
+        writer.finish_run(RunResult {
             run_id: self.run_id,
             provider: self.provider.name(),
             status,
@@ -933,10 +1211,92 @@ impl RunOutcome {
             error: error.as_ref().map(Failure::to_json),
             native_session_id: decoder.native_session_id,
             actual_model: decoder.actual_model,
+            resolved_model: self.resolved_model,
             usage: decoder.usage,
+            usage_summary: decoder.usage_summary.and_then(crate::run_usage::RunUsage::known),
+            partial_text: self.partial_text.filter(|_| {
+                error.as_ref().is_some_and(|failure| failure.code == "limit_turns")
+            }),
+            tool_inventory: decoder.tool_inventory.filter(|_| self.inventory_events),
             structured_output: self.structured_output.filter(|_| error.is_none()),
-        }
+            usage_readings: if stop.reason() == Some(StopReason::Invalid) {
+                Vec::new()
+            } else {
+                self.usage_readings
+            },
+            image_cleanup_error,
+        });
     }
+}
+
+pub(crate) fn isolated_claude_environment(profiles: &ProfileDirectory) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env = restricted_environment();
+    env.retain(|(key, _)| {
+        !key.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR")
+            && !key.eq_ignore_ascii_case("ANTHROPIC_PROFILE")
+    });
+    env.push(("ANTHROPIC_CONFIG_DIR".into(), profiles.path().as_os_str().into()));
+    env
+}
+
+#[derive(Clone, Copy)]
+struct ImageRoute {
+    minimum: [u32; 3],
+    model: &'static str,
+    proof: &'static dyn claude_session::images::ImageProof,
+}
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_IMAGE_ROUTE: (); }
+
+fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
+    if request.images.is_empty() {
+        if request.usage_guard.is_some() && !Guard::eligible(request) {
+            return Err(usage_headroom::unsupported().into());
+        }
+        return Ok(None);
+    }
+    if request.prompt.len() > MAX_PROMPT_BYTES || request.prompt.contains('\0')
+        || request.prompt.chars().all(is_python_space)
+    {
+        return Err(Failure::invalid_frame().into());
+    }
+    if request.selector_failure.as_ref().is_some_and(|failure| failure.code == "invalid_request") {
+        return Err(Failure::invalid_frame().into());
+    }
+    if request.provider != Provider::Claude || !Guard::eligible(request)
+        || request.selection.model.as_deref() != Some("haiku")
+        || (cfg!(windows) && request.usage_guard.is_some())
+    {
+        return Err(image_input::unsupported().into());
+    }
+    #[cfg(test)]
+    if TEST_IMAGE_ROUTE.try_with(|_| ()).is_ok() {
+        return Ok(Some(ImageRoute {
+            minimum: [2, 1, 0],
+            model: "claude-haiku-synthetic",
+            proof: &claude_session::images::TestProof,
+        }));
+    }
+    let proof = claude_session::images::native_proof().ok_or_else(image_input::unsupported)?;
+    let platform = platform::current().ok_or_else(image_input::unsupported)?;
+    let floor = crate::run_rules::admission_evidence(image_input::FEATURE, "claude", platform.name(), "")
+        .and_then(|(minimum, model)| Some((minimum, model?)))
+        .ok_or_else(image_input::unsupported)?;
+    if let Some(guard) = &request.usage_guard {
+        let combined = crate::run_rules::admission_evidence("usage_headroom_with_images", "claude", platform.name(), "")
+            .filter(|(_, model)| *model == Some(floor.1))
+            .ok_or_else(image_input::unsupported)?;
+        let mut minimum = floor.0.max(combined.0);
+        for kind in crate::auth::LimitKind::ALL.into_iter().filter(|kind| guard.threshold(*kind).is_some()) {
+            let (window_floor, _) = crate::run_rules::admission_evidence(
+                usage_headroom::FEATURE, "claude", platform.name(), kind.name(),
+            ).ok_or_else(image_input::unsupported)?;
+            minimum = minimum.max(window_floor);
+        }
+        return Ok(Some(ImageRoute { minimum, model: floor.1, proof }));
+    }
+    Ok(Some(ImageRoute { minimum: floor.0, model: floor.1, proof }))
 }
 
 /// Run one provider session and return its outcome.
@@ -948,36 +1308,40 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
     };
     let mut state = RunState {
         decoder: Decoder::new(request.provider, permissions)
-            .persistent(request.persistent, request.resume_session_id.as_deref()),
+            .persistent(request.persistent, request.resume_session_id.as_deref())
+            .collect_usage(request.run_usage)
+            .expect_max_turns(request.max_turns),
         answer_bytes: 0,
+        partial_text: request.max_turns.map(|_| String::new()),
+        inventory_events: request.inventory_events,
+        app_policy: None,
         writer,
         claim: None,
         schema: None,
         schema_file: None,
         structured_output: None,
+        usage_readings: Vec::new(),
     };
     let guarded =
-        request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas;
+        request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas
+            || request.max_turns.is_some()
+            || request.app_tools.is_some()
+            || request.usage_guard.is_some() || !request.images.is_empty();
     let mut claude_profile_directory = None;
+    let cleanup = RunCleanup::new(writer, &request.run_id, request.provider, stop);
     let execution = async {
+        check_deadline(deadline)?;
+        let image_route = new_admission(&request)?;
         if request.provider != Provider::Claude {
-            return execute(&request, &mut state, stop, deadline).await;
+            return Box::pin(execute(&request, &mut state, stop, deadline, image_route, &cleanup)).await;
         }
         check_deadline(deadline)?;
         // Claude can load Anthropic profiles even with --safe-mode --restricted.
         // Keep subscription credentials in their usual store and isolate profiles.
         let profiles = claude_profile_directory.insert(ProfileDirectory::new()?);
-        let mut env = restricted_environment();
-        env.retain(|(key, _)| {
-            !key.eq_ignore_ascii_case("ANTHROPIC_CONFIG_DIR")
-                && !key.eq_ignore_ascii_case("ANTHROPIC_PROFILE")
-        });
-        env.push((
-            "ANTHROPIC_CONFIG_DIR".into(),
-            profiles.path().as_os_str().into(),
-        ));
+        let env = isolated_claude_environment(profiles);
         crate::process::CHILD_ENVIRONMENT
-            .scope(env, execute(&request, &mut state, stop, deadline))
+            .scope(env, Box::pin(execute(&request, &mut state, stop, deadline, image_route, &cleanup)))
             .await
     };
     let outcome = if guarded {
@@ -991,15 +1355,23 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         let pending = state.decoder.interrupt_reports();
         state.publish_report_updates(pending);
     }
+    let early_reported = cleanup.reported();
     RunOutcome {
         run_id: request.run_id,
+        resolved_model: request.selection.model,
         provider: request.provider,
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
         claim: state.claim,
         schema_file: state.schema_file,
         claude_profile_directory,
+        app_policy: state.app_policy,
+        inventory_events: state.inventory_events,
         structured_output: state.structured_output,
+        partial_text: state.partial_text,
+        image_run: !request.images.is_empty(),
+        early_reported,
+        usage_readings: state.usage_readings,
     }
 }
 
@@ -1018,6 +1390,9 @@ pub struct ProviderInfo {
     pub(crate) plan: Option<String>,
     limits: Vec<Window>,
     usage_status: &'static str,
+    models: Option<Vec<crate::model_catalog::Model>>,
+    model_catalog_error: Option<Failure>,
+    model_aliases: bool,
     pub(crate) error: Option<Failure>,
 }
 
@@ -1035,6 +1410,16 @@ impl ProviderInfo {
             "error": self.error.as_ref().map(Failure::to_json),
         });
         let mut features = self.features.clone();
+        if let Some(models) = &self.models {
+            entry["models"] = json!(models);
+            features.push(crate::model_catalog::FEATURE);
+        }
+        if let Some(error) = &self.model_catalog_error {
+            entry["model_catalog_error"] = error.to_json();
+        }
+        if self.model_aliases {
+            features.push(crate::model_catalog::ALIASES);
+        }
         if self.interactive {
             features.push(evidence::INTERACTIVE);
             features.extend(
@@ -1070,6 +1455,7 @@ async fn probe_provider(
     info: &mut ProviderInfo,
     executable: Option<&[String]>,
     include_usage: bool,
+    include_models: bool,
     operation: Option<&str>,
     stop: &Stop,
     deadline: Instant,
@@ -1149,6 +1535,12 @@ async fn probe_provider(
                 deadline,
             )
             .await;
+            if include_models && outcome.is_ok() {
+                match crate::auth::inventory_models(provider, &installation.argv, check.path(), stop, deadline).await {
+                    Ok(models) => info.models = Some(models),
+                    Err(error) => info.model_catalog_error = Some(error.into_failure()),
+                }
+            }
             let version_facts = installation.version_facts().await?;
             info.version = version_facts.version();
             if operation != Some("run") {
@@ -1157,6 +1549,20 @@ async fn probe_provider(
             installation.limit_discovery_budget();
             let optional = async {
                 let mut route_checks = serde_json::Map::new();
+                let usage = usage_launches(provider);
+                let usage_check: Vec<_> = [&account, &run].into_iter().chain(&usage).collect();
+                route_checks.insert("prompt_only/ephemeral/usage_headroom".to_owned(),
+                    json!(installation.missing(&usage_check).await?));
+                if provider == Provider::Claude {
+                    let problem = if claude_session::images::native_proof().is_some() {
+                        let image = claude_launch(Permission::PromptOnly, Some("haiku"), None, "stream-json", Session::Ephemeral);
+                        installation.missing(&[&account, &image]).await?
+                    } else {
+                        Some(image_input::unsupported().message)
+                    };
+                    route_checks.insert("prompt_only/ephemeral/image_input".to_owned(), json!(problem));
+                }
+
                 for permission in [Permission::PromptOnly, Permission::WorkspaceRead] {
                     for (retention, session) in [
                         ("ephemeral", Session::Ephemeral),
@@ -1168,6 +1574,15 @@ async fn probe_provider(
                             format!("{}/{retention}", permission.name()),
                             json!(installation.missing(&[&account, &launch]).await?),
                         );
+                        let route = RunRoute::new(provider, platform, permission, session);
+                        if evidence::supports_turn_limit(route, executable) {
+                            let mut capped = base_run(permission, session)?;
+                            crate::turn_limit::add_to_launch(&mut capped, 1);
+                            route_checks.insert(
+                                format!("{}/{retention}/max_turns", permission.name()),
+                                json!(installation.missing(&[&account, &capped]).await?),
+                            );
+                        }
                         if crate::run_rules::native_tool_candidate(
                             "web_search",
                             provider.name(),
@@ -1212,14 +1627,18 @@ async fn probe_provider(
                     route_checks
                         .insert("user_cli/ephemeral/answer_deltas".into(), json!(configured));
                 }
+                info.model_aliases = provider == Provider::Codex && configured.is_none();
                 route_checks.insert("user_cli/ephemeral".into(), json!(configured));
                 Ok(json!({"route_checks": route_checks}))
             }
             .await;
+            // Observational usage receipts use the base route checks above.
+            // They add no provider flags or probe subprocesses.
+            let evidence = evidence::inventory_routes(provider);
             info.feature_checks = Some(json!({"run": optional_facts(json!({
                 "source": "base", "version": info.version, "compatible": info.compatible,
                 "problem": installation.problem, "capabilities": {},
-                "evidence": evidence::inventory_routes(provider),
+                "evidence": evidence,
                 "session": evidence::supports(provider, evidence::SESSION),
                 "deferred": ["account", "workspace", "runtime", "credentials"],
             }), optional)}));
@@ -1329,10 +1748,23 @@ async fn account_info(
     Ok(())
 }
 
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) async fn provider_info_for(
     provider: Provider,
     executable: Option<&[String]>,
     include_usage: bool,
+    operation: Option<&str>,
+    stop: &Stop,
+    deadline: Instant,
+) -> ProviderInfo {
+    provider_info_with_models(provider, executable, include_usage, false, operation, stop, deadline).await
+}
+
+async fn provider_info_with_models(
+    provider: Provider,
+    executable: Option<&[String]>,
+    include_usage: bool,
+    include_models: bool,
     operation: Option<&str>,
     stop: &Stop,
     deadline: Instant,
@@ -1349,6 +1781,9 @@ pub(crate) async fn provider_info_for(
         auth_status: "unknown",
         plan: None,
         limits: Vec::new(),
+        models: None,
+        model_catalog_error: None,
+        model_aliases: false,
         usage_status: if include_usage {
             "unavailable"
         } else {
@@ -1375,6 +1810,7 @@ pub(crate) async fn provider_info_for(
         &mut info,
         executable,
         include_usage,
+        include_models,
         operation,
         stop,
         deadline,
@@ -1391,6 +1827,9 @@ pub(crate) async fn provider_info_for(
             info.error = Some(failure);
         }
         Err(Error::Os(error)) => info.error = Some(os_failure(&error)),
+    }
+    if include_models && info.models.is_none() && info.model_catalog_error.is_none() {
+        info.model_catalog_error = Some(crate::model_catalog::unavailable());
     }
     if let Some(operation) = operation {
         if info.feature_checks.is_none() {
@@ -1411,6 +1850,13 @@ pub(crate) async fn provider_info_for(
             info.feature_checks = Some(json!({operation: facts}));
         }
     }
+    if operation == Some("run") && let Some(checks) = &mut info.feature_checks {
+        if let Some(platform) = platform::current() {
+            checks["run"]["app_tools"] = Box::pin(claude_session::app_tools::discovery(
+                provider, platform, executable, info.executable.as_deref(), stop, deadline,
+            )).await;
+        }
+    }
     info
 }
 
@@ -1418,18 +1864,20 @@ pub(crate) async fn provider_info_for(
 pub async fn inventory(request: InventoryFrame, stop: &Stop, start: Instant) -> Vec<ProviderInfo> {
     let deadline = deadline_after(request.deadline_seconds, start);
     let (codex, claude) = tokio::join!(
-        provider_info_for(
+        provider_info_with_models(
             Provider::Codex,
             request.codex.as_deref(),
             request.include_usage,
+            request.include_models,
             request.operation.as_deref(),
             stop,
             deadline
         ),
-        provider_info_for(
+        provider_info_with_models(
             Provider::Claude,
             request.claude.as_deref(),
             request.include_usage,
+            request.include_models,
             if request.operation_facts_v1 {
                 Some("auth_with_gui")
             } else {
@@ -1460,6 +1908,10 @@ pub fn finish_inventory(
             } else {
                 cleanup.clone()
             } {
+                if info.models.take().is_some() || info.model_catalog_error.is_some() {
+                    info.model_catalog_error = Some(failure.clone());
+                }
+                info.model_aliases = false;
                 info.error = Some(failure);
                 info.compatible = false;
                 info.auth_status = "unknown";
@@ -1551,6 +2003,46 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn max_turns_discovery_and_inventory_check_the_same_candidates() {
+        crate::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        // The default fake help has no --max-turns.
+        let old = inventory_candidate(root.path(), "old", "2.1.352+build.9 (Claude Code)", &[]);
+        let newer_version = "2.2.0+build.1 (Claude Code)";
+        let missing_print = inventory_candidate(root.path(), "missing-print", newer_version, &["--print"]);
+        let newer = inventory_candidate(root.path(), "newer", newer_version, &[]);
+        let mut launch = claude_launch(Permission::WorkspaceRead, None, None, "text", Session::Ephemeral);
+        crate::turn_limit::add_to_launch(&mut launch, 1);
+        let (_handle, stop) = crate::process::stop_channel();
+        let platform = platform::current().unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(8);
+        let route = RunRoute::new(Provider::Claude, platform, Permission::WorkspaceRead, Session::Ephemeral);
+        let candidates = vec![old.clone(), missing_print, newer.clone()];
+        TEST_DISCOVERY_CANDIDATES.scope(candidates, evidence::TEST_RUN_ROUTES.scope(vec![route], async {
+            let installation = find_installation(
+                Provider::Claude, platform, None, &[&launch], root.path(), &stop, deadline(),
+            ).await.unwrap();
+            assert!(installation.compatible(), "{:?}", installation.problem);
+            assert_eq!(installation.argv[0], newer.as_os_str());
+
+            for (path, accepted) in [(old, false), (newer, true)] {
+                let executable = [path.to_str().unwrap().to_owned()];
+                let info = provider_info(Provider::Claude, Some(&executable), false, &stop, deadline()).await;
+                assert!(info.compatible, "{}", info.to_json());
+                let json = info.to_json();
+                let checks = &json["feature_checks"]["run"]["route_checks"];
+                let problem = checks.get("workspace_read/ephemeral/max_turns").unwrap();
+                if accepted {
+                    assert_eq!(info.version.as_deref(), Some(newer_version));
+                    assert!(problem.is_null(), "{json}");
+                } else {
+                    assert!(problem.as_str().unwrap().contains("Detected 2.1.352."), "{json}");
+                }
+            }
+        })).await;
     }
 
     #[tokio::test]
@@ -1748,17 +2240,25 @@ mod tests {
         let platform = platform::current().unwrap();
         let binary = inventory_candidate(root.path(), "inventory", "2.1.351 (Claude Code)", &[]);
         let argv = [binary.to_str().unwrap().to_owned()];
+        // Inject the turn-limit route so every OS runs its version-gated check.
+        let route = RunRoute::new(Provider::Claude, platform, Permission::WorkspaceRead, Session::Ephemeral);
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let seen = calls.clone();
+        let inventory = async {
+            let info = provider_info_for(Provider::Claude, Some(&argv), false, Some("run"), &stop, Instant::now() + Duration::from_secs(15)).await;
+            assert!(info.version.is_none());
+            let json = info.to_json();
+            let checks = &json["feature_checks"]["run"]["route_checks"];
+            assert!(checks["user_cli/ephemeral"].is_string(), "{json}");
+            assert!(checks["workspace_read/ephemeral/max_turns"].is_string(), "{json}");
+            assert_eq!(calls.get(), 1, "inventory must not retry optional metadata as required qualification");
+        };
         crate::compat::VERSION_CAPTURE.scope(Box::new(move |_| {
             seen.set(seen.get() + 1);
             Err(Failure::timeout().into())
-        }), evidence::TEST_CONFIGURED_ROUTES.scope(vec![(Provider::Claude, platform)], async {
-            let info = provider_info_for(Provider::Claude, Some(&argv), false, Some("run"), &stop, Instant::now() + Duration::from_secs(15)).await;
-            assert!(info.version.is_none());
-            assert!(info.to_json()["feature_checks"]["run"]["route_checks"]["user_cli/ephemeral"].is_string());
-            assert_eq!(calls.get(), 1, "inventory must not retry optional metadata as required qualification");
-        })).await;
+        }), evidence::TEST_CONFIGURED_ROUTES.scope(vec![(Provider::Claude, platform)],
+            TEST_DISCOVERY_CANDIDATES.scope(vec![binary.clone()],
+                evidence::TEST_RUN_ROUTES.scope(vec![route], inventory)))).await;
     }
 
     struct PrivateSelector<'a> {
@@ -2142,6 +2642,10 @@ mod schema_tests {
         /// The report specification a wire test sends in its run frame.
         pub(super) static WIRE_REPORTS: Box<RawValue>;
         static WIRE_NATIVE_SEARCH: ();
+        static WIRE_TURN_VERSION: &'static str;
+        static WIRE_TURN_VALUE: i32;
+        pub(super) static WIRE_SESSION: Session<'static>;
+        static WIRE_RUN_EXPECT: Value;
     }
 
     pub(super) async fn run_wire_with<W: Write, F: Future<Output = Vec<u8>>>(
@@ -2156,6 +2660,14 @@ mod schema_tests {
         let root = platform::TemporaryDirectory::for_test();
         let cwd = root.path().join("workspace");
         std::fs::create_dir(&cwd).unwrap();
+        let native_store = root.path().join("native-store");
+        platform::create_private_directory(&native_store).unwrap();
+        let claims = root.path().join("claims");
+        platform::create_private_directory(&claims).unwrap();
+        let mut environment = restricted_environment();
+        environment.extend(["CODEX_HOME", "CLAUDE_CONFIG_DIR"].map(|variable| {
+            (variable.into(), native_store.as_os_str().to_owned())
+        }));
         let scenario_path = root.path().join("scenario.json");
         let (help, account) = match provider {
             Provider::Codex => (
@@ -2175,13 +2687,33 @@ mod schema_tests {
                 json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"pro"}),
             ),
         };
-        let scenario = json!({
+        let session = WIRE_SESSION.try_with(|session| *session).unwrap_or(Session::Ephemeral);
+        let max_turns = WIRE_TURN_VERSION.try_with(|_| WIRE_TURN_VALUE.try_with(|value| *value).unwrap_or(1)).ok();
+        let help = if provider == Provider::Codex && matches!(session, Session::Resume(_)) {
+            format!("{}\n{help}", include_str!("../../../../protocol/conformance/help/codex-exec-resume.txt"))
+        } else {
+            help.to_owned()
+        };
+        let mut scenario = json!({
             "help": {"raw": help},
             "account": {"result": account},
             "run": {"steps": steps},
         });
+        if let Some(value) = max_turns {
+            scenario["version"] = json!(WIRE_TURN_VERSION.with(|version| *version));
+            scenario["run"]["expect_argv"] = json!({"options":{"--max-turns":value.to_string()}});
+            scenario["observe"] = json!("observed.jsonl");
+        }
+        if let Ok(expect) = WIRE_RUN_EXPECT.try_with(Clone::clone) {
+            scenario["run"]["expect_argv"] = expect;
+            scenario["observe"] = json!("observed.jsonl");
+            if provider == Provider::Codex {
+                scenario["run"]["record_file_arg"] = json!("--output-schema");
+            }
+        }
         std::fs::write(&scenario_path, scenario.to_string()).unwrap();
         let request = RunFrame {
+            model_family: None,
             event_window: None,
             workspace_trusted: false,
             approval_timeout_seconds: None,
@@ -2194,19 +2726,25 @@ mod schema_tests {
                 model: None,
                 effort: None,
             },
-            permissions: "prompt_only".to_owned(),
+            permissions: if max_turns.is_some() { "workspace_read" } else { "prompt_only" }.to_owned(),
             deadline_seconds: budget.as_secs_f64(),
             executable: Some(vec![
                 evidence::schema_fake_cli().to_str().unwrap().to_owned(),
                 scenario_path.to_str().unwrap().to_owned(),
             ]),
-            persistent: false,
-            resume_session_id: None,
+            persistent: session != Session::Ephemeral,
+            resume_session_id: match session { Session::Resume(id) => Some(id.to_owned()), _ => None },
             selector_failure: None,
             native_web_search: WIRE_NATIVE_SEARCH.try_with(|_| ()).is_ok(),
             output_schema: schema.map(|schema| RawValue::from_string(schema.to_owned()).unwrap()),
             reports: WIRE_REPORTS.try_with(Clone::clone).ok(),
             answer_deltas: false,
+            run_usage: false,
+            usage_guard: None,
+            images: Vec::new(),
+            max_turns,
+            inventory_events: false,
+            app_tools: None,
         };
         let (output, sink) = io::pipe().unwrap();
         crate::process::start_test_spawner();
@@ -2224,8 +2762,12 @@ mod schema_tests {
         let routes = vec![RunRoute {
             provider,
             platform,
-            permission: Permission::PromptOnly,
-            retention: Retention::Ephemeral,
+            permission: if max_turns.is_some() { Permission::WorkspaceRead } else { Permission::PromptOnly },
+            retention: match session {
+                Session::Ephemeral => Retention::Ephemeral,
+                Session::Persistent => Retention::Persistent,
+                Session::Resume(_) => Retention::Resume,
+            },
         }];
         let control = async {
             // Hold stdin open after the controller returns so EOF cannot decide the run.
@@ -2233,9 +2775,11 @@ mod schema_tests {
             let bytes = control(input.clone(), root.path().to_path_buf(), output).await;
             (input, bytes)
         };
-        // The slow probe and filesystem bounds on Windows run under CI too.
+        let serve = Box::pin(crate::process::CHILD_ENVIRONMENT.scope(environment,
+            crate::claims::TEST_NAMESPACE.scope(claims,
+                evidence::TEST_RUN_ROUTES.scope(routes, Box::pin(serve)))));
         let (code, (_input, bytes)) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(evidence::TEST_RUN_ROUTES.scope(routes, serve), control)
+            tokio::join!(serve, control)
         })
         .await
         .expect("run or controller stalled");
@@ -2294,6 +2838,361 @@ mod schema_tests {
             ready(())
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn claude_max_turns_requires_a_native_cutoff_and_matching_exit() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let init = emit(json!({"type":"system","subtype":"init","session_id":"fixture",
+                              "tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk"}));
+        let delta = emit(json!({"type":"stream_event","session_id":"fixture","event":{
+            "type":"content_block_delta","delta":{"type":"text_delta","text":"Partial."}
+        }}));
+        for (subtype, session_id, turns, exit, show_text, expected) in [
+            ("error_max_turns", "fixture", Some(1), 1, true, "limit_turns"),
+            ("error_max_turns", "fixture", Some(1), 1, false, "limit_turns"),
+            ("error_max_turns", "fixture", Some(1), 0, true, "protocol_error"),
+            ("error_max_turns", "fixture", None, 1, false, "protocol_error"),
+            ("error_max_turns", "fixture", Some(2), 1, false, "protocol_error"),
+            ("error_max_turns", "other", Some(1), 1, false, "protocol_error"),
+            ("error_during_execution", "fixture", Some(1), 1, true, "provider_error"),
+            ("error_during_execution", "fixture", Some(2), 1, true, "protocol_error"),
+            ("success", "fixture", Some(2), 0, true, "protocol_error"),
+        ] {
+            let mut steps = vec![init.clone(), json!({"hold_lock":"running"})];
+            if show_text {
+                steps.extend(std::iter::repeat_n(delta.clone(), 300));
+            }
+            let mut result = json!({"type":"result","subtype":subtype,"is_error":subtype!="success",
+                                    "session_id":session_id,"result":"Synthetic."});
+            if let Some(turns) = turns {
+                result["num_turns"] = json!(turns);
+            }
+            steps.extend([emit(result), json!({"exit":exit})]);
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
+                run_wire_with(Provider::Claude, None, steps, Duration::from_secs(8), |sink| sink,
+                    |_, root, mut output| async move {
+                        tokio::task::spawn_blocking(move || {
+                            let mut bytes = Vec::new();
+                            output.read_to_end(&mut bytes).unwrap();
+                            std::fs::File::open(root.join("running")).unwrap().try_lock().unwrap();
+                            bytes
+                        }).await.unwrap()
+                    },
+                )
+            ).await;
+            let result = terminal(&bytes);
+            assert_error(&result, expected);
+            if expected == "limit_turns" {
+                assert_eq!(result["limits_hit"], json!(["max_turns"]));
+                assert_eq!(result["partial_text"], if show_text { "Partial.".repeat(300) } else { String::new() });
+            } else {
+                assert!(result.get("limits_hit").is_none());
+                assert!(result.get("partial_text").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_max_turns_keeps_only_attributed_answers_before_cutoff() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let delta = |session: &str, replay: bool, text: &str| emit(json!({
+            "type":"stream_event","session_id":session,"isReplay":replay,
+            "event":{"type":"content_block_delta","delta":{"type":"text_delta","text":text}},
+        }));
+        let snapshot = |session: &str, replay: bool, model: &str, text: &str| emit(json!({
+            "type":"assistant","session_id":session,"isReplay":replay,
+            "message":{"model":model,"content":[{"type":"text","text":text},{"type":"thinking","text":"Hidden"}]},
+        }));
+        let init = emit(json!({"type":"system","subtype":"init","session_id":"fixture",
+                              "tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk"}));
+        let cutoff = emit(json!({"type":"result","subtype":"error_max_turns",
+                                "is_error":true,"session_id":"fixture","num_turns":1}));
+        for with_delta in [false, true] {
+            let mut steps = vec![init.clone()];
+            if with_delta {
+                steps.push(delta("fixture", false, "Draft. "));
+            }
+            steps.extend([
+                snapshot("fixture", false, "claude-test", "Complete"),
+                snapshot("another", false, "claude-test", "Unrelated"),
+                snapshot("fixture", true, "claude-test", "Replay"),
+                snapshot("fixture", false, "<synthetic>", "Synthetic"),
+                delta("", false, "Unattributed"),
+                delta("another", false, "Unrelated"),
+                delta("fixture", true, "Replay"),
+            ]);
+            if with_delta {
+                steps.push(delta("fixture", false, " answer"));
+            }
+            steps.extend([
+                cutoff.clone(),
+                delta("fixture", false, "Late"),
+                snapshot("fixture", false, "claude-test", "Late"),
+                json!({"exit":1}),
+            ]);
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
+                run_wire(Provider::Claude, None, steps, Duration::from_secs(8), |_, _| ready(()))
+            ).await;
+            let result = terminal(&bytes);
+            assert_error(&result, "limit_turns");
+            let expected = if with_delta { "Draft. Complete answer" } else { "Complete" };
+            assert_eq!(result["partial_text"], expected);
+            let wire = String::from_utf8(bytes).unwrap();
+            for discarded in ["Unrelated", "Unattributed", "Replay", "Late", "Hidden", "Synthetic"] {
+                assert!(!wire.contains(discarded), "{wire}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_max_turns_reconciles_assistant_blocks_and_preserves_tool_start() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let native = |event| emit(json!({"type":"stream_event","session_id":"fixture","event":event}));
+        let assistant = |uuid, message, content| emit(json!({
+            "type":"assistant","session_id":"fixture","uuid":uuid,
+            "message":{"id":message,"model":"claude-test","content":content},
+        }));
+        for with_stream in [false, true] {
+            let mut steps = vec![emit(json!({
+                "type":"system","subtype":"init","session_id":"fixture",
+                "tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk",
+            }))];
+            if with_stream {
+                steps.push(native(json!({"type":"message_start","message":{"id":"msg-1"}})));
+            }
+            for (index, uuid, text) in [
+                (0, "00000000-0000-7000-8000-000000000001", "First. "),
+                (1, "00000000-0000-7000-8000-000000000002", "Second. "),
+            ] {
+                if with_stream {
+                    steps.extend([
+                        native(json!({"type":"content_block_start","index":index,
+                                      "content_block":{"type":"text","text":""}})),
+                        native(json!({"type":"content_block_delta","index":index,
+                                      "delta":{"type":"text_delta","text":"Draft. "}})),
+                        native(json!({"type":"content_block_stop","index":index})),
+                    ]);
+                }
+                steps.push(assistant(uuid, "msg-1", json!([{"type":"text","text":text}])));
+            }
+            if with_stream {
+                steps.push(native(json!({"type":"message_stop"})));
+            }
+            steps.extend([
+                assistant("00000000-0000-7000-8000-000000000003", "msg-2", json!([
+                    {"type":"text","text":"Reading."},{"type":"tool_use","name":"Read"},
+                ])),
+                emit(json!({"type":"user","session_id":"fixture",
+                            "message":{"content":[{"type":"tool_result"}]}})),
+                emit(json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                            "session_id":"fixture","num_turns":1})),
+                json!({"exit":1}),
+            ]);
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
+                run_wire(Provider::Claude, None, steps, Duration::from_secs(8), |_, _| ready(()))
+            ).await;
+            let result = terminal(&bytes);
+            assert_error(&result, "limit_turns");
+            assert_eq!(result["partial_text"], "First. Second. Reading.");
+            let wire = String::from_utf8(bytes).unwrap();
+            let started = wire.find("\"activity\":\"tool_started\"").expect("tool start");
+            let snapshot = wire.find("\"text\":\"First. Second. Reading.\"").expect("tool answer");
+            let completed = wire.find("\"activity\":\"tool_completed\"").expect("tool completion");
+            assert!(started < snapshot && snapshot < completed, "{wire}");
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_max_turns_refuses_unqualified_versions_before_inference() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        for version in ["2.1.352 (Claude Code)", ""] {
+            let bytes = WIRE_TURN_VERSION.scope(version, run_wire_with(
+                Provider::Claude, None, vec![], Duration::from_secs(8), |sink| sink,
+                |_, root, mut output| async move {
+                    tokio::task::spawn_blocking(move || {
+                        let mut bytes = Vec::new();
+                        output.read_to_end(&mut bytes).unwrap();
+                        let records = std::fs::read_to_string(root.join("observed.jsonl")).unwrap();
+                        assert!(!records.contains("--print"), "{records}");
+                        bytes
+                    }).await.unwrap()
+                },
+            )).await;
+            let result = terminal(&bytes);
+            assert_error(&result, "limit_unsupported");
+            assert_eq!(result["error"]["remedy"], crate::turn_limit::REMEDY);
+            assert!(!bytes.windows(b"\"kind\":\"started\"".len()).any(|part| part == b"\"kind\":\"started\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn capped_claude_reconciles_late_and_repeated_singletons() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let native = |event| emit(json!({"type":"stream_event","session_id":"fixture","event":event}));
+        let singleton = |uuid, message, text| emit(json!({
+            "type":"assistant","uuid":uuid,"session_id":"fixture",
+            "message":{"id":message,"content":[{"type":"text","text":text}]},
+        }));
+        let id = "00000000-0000-7000-8000-000000000001";
+        for (stream_blocks, conflict, expected) in [
+            (0, None, "Complete. Complete. "),
+            (1, None, "Complete. Complete. "),
+            (2, None, "Draft. Draft. Complete. "),
+            (0, Some(("m", "Changed")), ""),
+            (0, Some(("different", "Complete. ")), ""),
+        ] {
+            let mut steps = vec![emit(json!({"type":"system","subtype":"init",
+                "session_id":"fixture","tools":["Read"],"mcp_servers":[]}))];
+            if stream_blocks > 0 {
+                steps.push(native(json!({"type":"message_start","message":{"id":"m"}})));
+                for index in 0..stream_blocks {
+                    steps.extend([
+                        native(json!({"type":"content_block_start","index":index,
+                            "content_block":{"type":"text","text":"Draft. "}})),
+                        native(json!({"type":"content_block_stop","index":index})),
+                    ]);
+                }
+                steps.push(native(json!({"type":"message_stop"})));
+            }
+            steps.extend([
+                singleton(id, "m", "Complete. "),
+                singleton(id, "m", "Complete. "),
+                singleton("00000000-0000-7000-8000-000000000002", "other", "Complete. "),
+            ]);
+            if let Some((message, text)) = conflict {
+                steps.push(singleton(id, message, text));
+            }
+            steps.extend([
+                emit(json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                            "session_id":"fixture","num_turns":1})),
+                json!({"exit":1}),
+            ]);
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
+                wire(Provider::Claude, None, steps)).await;
+            let result = terminal(&bytes);
+            if conflict.is_some() {
+                assert_error(&result, "protocol_error");
+                assert!(result.get("partial_text").is_none());
+            } else {
+                assert_error(&result, "limit_turns");
+                assert_eq!(result["partial_text"], expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn capped_claude_reconciles_a_late_singleton_without_closing_the_next_message() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let native = |event| emit(json!({"type":"stream_event","session_id":"fixture","event":event}));
+        for explicit_stop in [false, true] {
+            let mut steps = vec![
+                emit(json!({"type":"system","subtype":"init",
+                    "session_id":"fixture","tools":["Read"],"mcp_servers":[]})),
+                native(json!({"type":"message_start","message":{"id":"first"}})),
+                native(json!({"type":"content_block_start","index":1,
+                    "content_block":{"type":"text","text":"Draft. "}})),
+                native(json!({"type":"content_block_stop","index":1})),
+            ];
+            if explicit_stop {
+                steps.push(native(json!({"type":"message_stop"})));
+            }
+            steps.extend([
+                native(json!({"type":"message_start","message":{"id":"second"}})),
+                native(json!({"type":"content_block_start","index":0,
+                    "content_block":{"type":"text","text":"Second"}})),
+                emit(json!({"type":"assistant","uuid":"00000000-0000-7000-8000-000000000001",
+                    "session_id":"fixture","message":{"id":"first","content":[
+                        {"type":"text","text":"First. "}
+                    ]}})),
+                native(json!({"type":"content_block_delta","index":0,
+                    "delta":{"type":"text_delta","text":" continues."}})),
+                native(json!({"type":"content_block_stop","index":0})),
+                native(json!({"type":"message_stop"})),
+                emit(json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                    "session_id":"fixture","num_turns":1})),
+                json!({"exit":1}),
+            ]);
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
+                wire(Provider::Claude, None, steps)).await;
+            let result = terminal(&bytes);
+            assert_error(&result, "limit_turns");
+            assert_eq!(result["partial_text"], "First. Second continues.");
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_max_turns_allows_one_extra_turn_only_with_cutoff_reason() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        for cap in [1, 2, 3, i32::MAX] {
+            for (subtype, extra, reason, expected) in [
+                ("error_max_turns", 0, Some("max_turns"), "limit_turns"),
+                ("error_max_turns", 1, Some("max_turns"), "limit_turns"),
+                ("error_max_turns", 2, Some("max_turns"), "protocol_error"),
+                ("error_max_turns", 1, None, "protocol_error"),
+                ("error_max_turns", 1, Some("aborted_tools"), "protocol_error"),
+                ("error_during_execution", 1, Some("max_turns"), "protocol_error"),
+            ] {
+                let mut result = json!({"type":"result","subtype":subtype,"is_error":true,
+                    "session_id":"fixture","num_turns":i64::from(cap) + extra});
+                if let Some(reason) = reason {
+                    result["terminal_reason"] = json!(reason);
+                }
+                let steps = vec![
+                    emit(json!({"type":"system","subtype":"init","session_id":"fixture","tools":["Read"],"mcp_servers":[]})),
+                    emit(result),
+                    json!({"exit":1}),
+                ];
+                let bytes = WIRE_TURN_VALUE.scope(cap, WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)",
+                    wire(Provider::Claude, None, steps))).await;
+                let result = terminal(&bytes);
+                assert_eq!(result["error"]["code"], expected, "subtype={subtype}, cap={cap}, extra={extra}, reason={reason:?}: {result}");
+                assert_error(&result, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn claude_max_turns_partial_text_replaces_snapshots_even_after_queue_overflow() {
+        let mut state = RunState {
+            decoder: Decoder::new(Provider::Claude, Permission::WorkspaceRead),
+            answer_bytes: 0,
+            partial_text: Some(String::new()),
+            inventory_events: false,
+            app_policy: None,
+            writer: &Writer::new(),
+            claim: None,
+            schema: None,
+            schema_file: None,
+            structured_output: None,
+            usage_readings: Vec::new(),
+        };
+        for _ in 0..crate::protocol::WRITER_QUEUE {
+            state.publish(Some((EventKind::AnswerDelta, "x".to_owned())), true).unwrap();
+        }
+        for (kind, text) in [
+            (EventKind::AnswerSnapshot, "Discard"),
+            (EventKind::AnswerDelta, " this"),
+            (EventKind::AnswerSnapshot, "Keep"),
+            (EventKind::AnswerDelta, " this"),
+        ] {
+            state.publish(Some((kind, text.to_owned())), true).unwrap();
+        }
+        assert_eq!(state.partial_text.as_deref(), Some("Keep this"));
     }
 
     #[tokio::test]
@@ -2536,27 +3435,217 @@ mod schema_tests {
         }
     }
 
+    const SCHEMA_SESSION: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
     fn claude_init() -> Value {
         emit(
-            json!({"type":"system","subtype":"init","tools":["StructuredOutput"],"mcp_servers":[]}),
+            json!({"type":"system","subtype":"init","session_id":SCHEMA_SESSION,"tools":["StructuredOutput"],"mcp_servers":[]}),
         )
     }
 
     fn claude_output(text: &str, raw: &str) -> Value {
         let text = json!(text);
         json!({"stdout": format!(
-            "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":{text}{raw}}}\n"
+            "{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"{SCHEMA_SESSION}\",\"is_error\":false,\"result\":{text}{raw}}}\n"
         )})
+    }
+
+    #[tokio::test]
+    async fn claude_schema_filters_unattributed_records_after_tool_checks() {
+        for (key, value) in [
+            ("isReplay", json!(true)),
+            ("agent_id", json!("nested")),
+            ("session_id", json!("different")),
+        ] {
+            let mut stale = json!({"type":"result","subtype":"success","session_id":SCHEMA_SESSION,
+                "is_error":false,"result":"Stale","structured_output":{"n":1}});
+            stale[key] = value.clone();
+            let mut tool = json!({"type":"assistant","session_id":SCHEMA_SESSION,"message":{"content":[
+                {"type":"tool_use","name":"Bash"}
+            ]}});
+            tool[key] = value;
+            for forbidden in [false, true] {
+                let mut steps = vec![claude_init(), emit(stale.clone())];
+                if forbidden {
+                    steps.push(emit(tool.clone()));
+                }
+                steps.push(claude_output("Current", r#","structured_output":{"n":2}"#));
+                let bytes = WIRE_SESSION.scope(Session::Resume(SCHEMA_SESSION),
+                    wire(Provider::Claude, Some(SCHEMA), steps)).await;
+                let result = terminal(&bytes);
+                assert!(!String::from_utf8_lossy(&bytes).contains("Stale"));
+                if forbidden {
+                    assert_error(&result, "permission_denied");
+                } else {
+                    assert_eq!(result["structured_output"], json!({"n":2}), "{result}");
+                    assert_eq!(result["native_session_id"], SCHEMA_SESSION);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_persistent_schema_is_supplied_again_on_resume() {
+        const NEXT_SCHEMA: &str =
+            r#"{"type":"object","properties":{"stage":{"type":"string"}},"required":["stage"],"additionalProperties":false}"#;
+        for (session, schema, output) in [
+            (Session::Persistent, SCHEMA, json!({"n":1})),
+            (Session::Resume(SCHEMA_SESSION), NEXT_SCHEMA, json!({"stage":"reviewed"})),
+        ] {
+            let mut options = json!({"--json-schema":schema, "--system-prompt-snapshot":"off"});
+            if matches!(session, Session::Resume(_)) {
+                options["--resume"] = json!(SCHEMA_SESSION);
+            }
+            let steps = vec![claude_init(), claude_output("Current", &format!(",\"structured_output\":{output}"))];
+            let bytes = WIRE_SESSION.scope(session, WIRE_RUN_EXPECT.scope(
+                json!({"options":options,"absent":["--no-session-persistence"]}),
+                wire(Provider::Claude, Some(schema), steps),
+            )).await;
+            let result = terminal(&bytes);
+            assert_eq!(result["structured_output"], output, "{result}");
+            assert_eq!(result["native_session_id"], SCHEMA_SESSION);
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_schema_preserves_exact_missing_session_before_init() {
+        for (id, initialized, code) in [
+            (SCHEMA_SESSION, false, "session_not_found"),
+            ("11234567-89ab-cdef-0123-456789abcdef", false, "provider_error"),
+            (SCHEMA_SESSION, true, "provider_error"),
+        ] {
+            for stderr in [false, true] {
+                let mut steps = vec![];
+                if initialized {
+                    steps.push(claude_init());
+                }
+                let diagnostic = format!("No conversation found with session ID: {id}");
+                steps.push(if stderr {
+                    json!({"stderr":diagnostic})
+                } else {
+                    emit(json!({"type":"result","subtype":"error_during_execution","is_error":true,
+                        "session_id":SCHEMA_SESSION,"errors":[diagnostic]}))
+                });
+                steps.push(json!({"exit":1}));
+                let bytes = WIRE_SESSION.scope(Session::Resume(SCHEMA_SESSION),
+                    wire(Provider::Claude, Some(SCHEMA), steps)).await;
+                let expected = if stderr && code == "provider_error" { "protocol_error" } else { code };
+                assert_error(&terminal(&bytes), expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_persistent_schema_uses_ordered_exec_without_item_turn_ids() {
+        for (session, schema, value) in [
+            (Session::Persistent, SCHEMA, json!(2)),
+            (Session::Resume(SCHEMA_SESSION),
+                r#"{"type":"object","properties":{"n":{"type":"string"}},"required":["n"],"additionalProperties":false}"#,
+                json!("new")),
+        ] {
+            for case in ["ordered", "scoped start", "old before turn", "wrong thread", "second turn",
+                "missing thread", "invalid object", "root turn ID", "item turn ID", "terminal turn ID"] {
+                let mut item = codex_item("same-id", Some("final_answer"),
+                    &json!({"n":if case == "invalid object" { json!(false) } else { value.clone() }}).to_string());
+                if matches!(case, "scoped start" | "root turn ID") {
+                    item["turn_id"] = json!("item-turn");
+                }
+                if case == "item turn ID" {
+                    item["item"]["turn_id"] = json!("item-turn");
+                }
+                let completed = emit(item);
+                let mut steps = vec![];
+                if case != "missing thread" {
+                    steps.push(emit(json!({"type":"thread.started","thread_id":
+                        if case == "wrong thread" && matches!(session, Session::Resume(_)) {
+                            "another"
+                        } else { SCHEMA_SESSION }})));
+                }
+                if case == "old before turn" {
+                    steps.push(completed.clone());
+                }
+                steps.push(emit(if case == "scoped start" {
+                    json!({"type":"turn.started","turn_id":"item-turn"})
+                } else {
+                    json!({"type":"turn.started"})
+                }));
+                if case == "second turn" {
+                    steps.push(emit(json!({"type":"turn.started"})));
+                }
+                let mut done = json!({"type":"turn.completed"});
+                if case == "terminal turn ID" {
+                    done["turn_id"] = json!("item-turn");
+                }
+                steps.extend([completed.clone(), completed, emit(done)]);
+                let suffix = if matches!(session, Session::Resume(_)) {
+                    json!(["resume", SCHEMA_SESSION, "-"])
+                } else {
+                    json!(["-"])
+                };
+                let bytes = WIRE_SESSION.scope(session, WIRE_RUN_EXPECT.scope(
+                    json!({"contains":["--output-schema","--sandbox","read-only"],
+                           "absent":["--ephemeral"],"suffix":suffix}),
+                    run_wire_with(Provider::Codex, Some(schema), steps, Duration::from_secs(8), |sink| sink,
+                        |_, root, mut output| async move {
+                            tokio::task::spawn_blocking(move || {
+                                let mut bytes = Vec::new();
+                                output.read_to_end(&mut bytes).unwrap();
+                                let records = std::fs::read_to_string(root.join("observed.jsonl")).unwrap();
+                                let file = records.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+                                    .find_map(|frame| frame.get("file_arg").cloned())
+                                    .unwrap_or_else(|| panic!("missing schema operand: {}", terminal(&bytes)));
+                                assert_eq!(serde_json::from_str::<Value>(file["content"].as_str().unwrap()).unwrap(),
+                                    serde_json::from_str::<Value>(schema).unwrap());
+                                assert!(!Path::new(file["path"].as_str().unwrap()).exists());
+                                bytes
+                            }).await.unwrap()
+                        },
+                    ),
+                )).await;
+                let result = terminal(&bytes);
+                match case {
+                    "ordered" | "scoped start" => assert_eq!(result["structured_output"], json!({"n":value}), "{result}"),
+                    "wrong thread" if session == Session::Persistent =>
+                        assert_eq!(result["structured_output"], json!({"n":value}), "{result}"),
+                    "invalid object" => assert_error(&result, "output_invalid"),
+                    _ => assert_error(&result, "protocol_error"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_schema_requires_a_resumable_canonical_uuid() {
+        for id in ["synthetic-session", &SCHEMA_SESSION.to_ascii_uppercase()] {
+            let claude = vec![
+                emit(json!({"type":"system","subtype":"init","session_id":id,
+                    "tools":["StructuredOutput"],"mcp_servers":[]})),
+                emit(json!({"type":"result","subtype":"success","session_id":id,
+                    "is_error":false,"result":"Done","structured_output":{"n":1}})),
+            ];
+            let codex = vec![
+                emit(json!({"type":"thread.started","thread_id":id})),
+                emit(json!({"type":"turn.started"})),
+                emit(codex_item("answer", Some("final_answer"), r#"{"n":1}"#)),
+                emit(json!({"type":"turn.completed"})),
+            ];
+            for (provider, steps) in [(Provider::Claude, claude), (Provider::Codex, codex)] {
+                let bytes = WIRE_SESSION.scope(Session::Persistent, wire(provider, Some(SCHEMA), steps)).await;
+                let result = terminal(&bytes);
+                assert_error(&result, "protocol_error");
+                assert!(result["native_session_id"].is_null(), "{result}");
+            }
+        }
     }
 
     #[tokio::test]
     async fn claude_schema_requires_terminal_object_after_tool_retry() {
         let tool = |id: &str, n: Value, failed: bool| {
             [
-                emit(json!({"type":"assistant","message":{"content":[{
+                emit(json!({"type":"assistant","session_id":SCHEMA_SESSION,"message":{"content":[{
                     "type":"tool_use","id":id,"name":"StructuredOutput","input":{"n":n}
                 }]}})),
-                emit(json!({"type":"user","message":{"content":[{
+                emit(json!({"type":"user","session_id":SCHEMA_SESSION,"message":{"content":[{
                     "type":"tool_result","tool_use_id":id,"is_error":failed,"content":"synthetic tool response"
                 }]}})),
             ]
@@ -3053,10 +4142,30 @@ mod schema_tests {
     #[cfg(debug_assertions)]
     #[test]
     fn native_tools_reject_a_trailing_record_held_across_drain_cutoff() {
+        assert_run_rejects_incomplete_drain(
+            "operation::schema_tests::native_tools_reject_a_trailing_record_held_across_drain_cutoff",
+            false,
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn claude_max_turns_rejects_incomplete_drain_after_matching_exit() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        assert_run_rejects_incomplete_drain(
+            "operation::schema_tests::claude_max_turns_rejects_incomplete_drain_after_matching_exit",
+            true,
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_run_rejects_incomplete_drain(test: &str, capped: bool) {
         let Some(gate) = crate::hooks::exit_gate_directory("run") else {
             let gate = platform::TemporaryDirectory::for_test();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "operation::schema_tests::native_tools_reject_a_trailing_record_held_across_drain_cutoff"])
+                .args(["--exact", test])
                 .env(crate::hooks::EXIT_GATE, format!("run:{}", gate.path().display()))
                 .output()
                 .unwrap();
@@ -3070,9 +4179,24 @@ mod schema_tests {
         use std::io::BufRead;
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let budget = Duration::from_secs(3);
-            let steps = vec![
-                json!({"emit":{"type":"system","subtype":"init","session_id":"fixture","tools":["WebSearch"],"mcp_servers":[],"permissionMode":"dontAsk"}}),
-                json!({"emit":{"type":"result","subtype":"success","is_error":false,"result":"Ready."}}),
+            let tool = if capped { "Read" } else { "WebSearch" };
+            let mut steps = vec![
+                emit(json!({"type":"system","subtype":"init","session_id":"fixture","tools":[tool],"mcp_servers":[],"permissionMode":"dontAsk"})),
+            ];
+            let exit = if capped {
+                let answer = json!({"type":"assistant","session_id":"fixture",
+                    "message":{"id":"answer","content":[{"type":"text","text":"Ready."}]}});
+                let cutoff = json!({"type":"result","subtype":"error_max_turns","is_error":true,
+                                    "session_id":"fixture","num_turns":1});
+                // Buffer the cutoff with the answer that tells the controller
+                // it can release the CLI to exit.
+                steps.push(json!({"stdout":format!("{answer}\n{cutoff}\n")}));
+                1
+            } else {
+                steps.push(emit(json!({"type":"result","subtype":"success","is_error":false,"result":"Ready."})));
+                0
+            };
+            steps.extend([
                 json!({"wait_for_file":"allow-exit","timeout_ms":4000}),
                 json!({"spawn":{"steps":[
                     {"stdout":r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash""#},
@@ -3081,8 +4205,9 @@ mod schema_tests {
                     {"stdout":"}]}}\n"}
                 ]}}),
                 json!({"wait_for_file":"partial-written","timeout_ms":4000}),
-            ];
-            let bytes = WIRE_NATIVE_SEARCH.scope((), run_wire_with(
+                json!({"exit":exit}),
+            ]);
+            let run = run_wire_with(
                 Provider::Claude, None, steps, budget, |sink| sink,
                 |_, fixture, output| async move {
                     tokio::task::spawn_blocking(move || {
@@ -3109,8 +4234,16 @@ mod schema_tests {
                         bytes
                     }).await.unwrap()
                 },
-            )).await;
-            assert_error(&terminal(&bytes), "timeout");
+            );
+            let bytes = if capped {
+                WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)", run).await
+            } else {
+                WIRE_NATIVE_SEARCH.scope((), run).await
+            };
+            let result = terminal(&bytes);
+            assert_error(&result, "timeout");
+            assert!(result.get("limits_hit").is_none());
+            assert!(result.get("partial_text").is_none());
         });
     }
 
@@ -3155,7 +4288,7 @@ mod schema_tests {
     #[tokio::test]
     async fn schema_run_enforces_existing_answer_budget() {
         let delta = json!({
-            "type":"stream_event","event":{
+            "type":"stream_event","session_id":SCHEMA_SESSION,"event":{
                 "type":"content_block_delta","delta":{"type":"text_delta","text":"x".repeat(MAX_ANSWER_BYTES / 8)}
             }
         });
@@ -3178,7 +4311,7 @@ mod schema_tests {
 #[cfg(test)]
 mod report_tests {
     use super::run_producer_barrier::RunProducerBarrier;
-    use super::schema_tests::{WIRE_REPORTS, codex_item, emit, run_wire_with, terminal, wire};
+    use super::schema_tests::{WIRE_REPORTS, WIRE_SESSION, codex_item, emit, run_wire_with, terminal, wire};
     use super::*;
     use crate::protocol::Inbound;
     use crate::reports::Output;
@@ -3636,11 +4769,11 @@ mod report_tests {
     }
 
     fn init() -> Value {
-        json!({"type":"system","subtype":"init","tools":[],"mcp_servers":[]})
+        json!({"type":"system","subtype":"init","session_id":ID,"tools":[],"mcp_servers":[]})
     }
 
     fn stream(event: Value) -> Value {
-        json!({"type":"stream_event","parent_tool_use_id":null,"event":event})
+        json!({"type":"stream_event","session_id":ID,"parent_tool_use_id":null,"event":event})
     }
 
     fn message_start(id: Option<&str>) -> Value {
@@ -3662,7 +4795,7 @@ mod report_tests {
     }
 
     fn assistant(id: Option<&str>, text: &str) -> Value {
-        json!({"type":"assistant","parent_tool_use_id":null,"message":{
+        json!({"type":"assistant","session_id":ID,"parent_tool_use_id":null,"message":{
             "id":id,"content":[{"type":"text","text":text}]
         }})
     }
@@ -3691,7 +4824,7 @@ mod report_tests {
     }
 
     fn result(text: &str) -> Value {
-        json!({"type":"result","subtype":"success","is_error":false,"result":text})
+        json!({"type":"result","subtype":"success","session_id":ID,"is_error":false,"result":text})
     }
 
     fn milestone(name: &str) -> Value {
@@ -4050,7 +5183,7 @@ mod report_tests {
                 assistant(Some("a"), "No completion identity"),
                 "No completion identity",
             ),
-            (json!({"type":"assistant"}), ""),
+            (json!({"type":"assistant","session_id":ID}), ""),
         ] {
             let mut decoder = decoder(Provider::Claude);
             let mut seen = Observed::default();
@@ -4203,10 +5336,10 @@ mod report_tests {
         diagnostic["error"] = json!("unknown");
         let mut nested_result = result(MARKER);
         nested_result["parent_tool_use_id"] = json!("tool");
-        let reasoning = json!({"type":"assistant","message":{"id":"primary","content":[
+        let reasoning = json!({"type":"assistant","session_id":ID,"message":{"id":"primary","content":[
             {"type":"thinking","text":MARKER}
         ]}});
-        let tool_result = json!({"type":"user","message":{"content":[
+        let tool_result = json!({"type":"user","session_id":ID,"message":{"content":[
             {"type":"tool_result","text":MARKER}
         ]}});
         seen.feed(
@@ -4380,6 +5513,7 @@ mod report_tests {
             assert_eq!(instructions.len(), usize::from(spec.is_some()));
             if let Some(pair) = instructions.first() {
                 assert!(pair[1].contains(&format!(r#""{expected}":{{"name":"string"}}"#)));
+                assert!(pair[1].lines().any(|line| line.starts_with("@@report ") && line.contains(expected)));
                 assert_eq!(pair[1].contains("\"checked\""), expected == "checked");
                 assert!(
                     launch
@@ -4387,6 +5521,42 @@ mod report_tests {
                         .any(|scope| scope.options.contains(&"--append-system-prompt"))
                 );
                 assert!(!argv.contains(&"--allowedTools"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_reports_ignore_stale_results_but_enforce_tool_profile() {
+        for (key, value) in [
+            ("isReplay", json!(true)),
+            ("parent_tool_use_id", json!("nested")),
+            ("session_id", json!("different")),
+        ] {
+            let mut stale = completed(Some("stale"), &[MARKER]);
+            stale[key] = value.clone();
+            let mut stale_result = result("Stale");
+            stale_result[key] = value.clone();
+            let mut forbidden = stream(json!({"type":"content_block_start","index":1,
+                "content_block":{"type":"tool_use","name":"Bash"}}));
+            forbidden[key] = value;
+            for use_tool in [false, true] {
+                let mut steps = vec![emit(init()), emit(stale.clone()), emit(stale_result.clone())];
+                if use_tool {
+                    steps.push(emit(forbidden.clone()));
+                }
+                steps.extend([emit(completed(Some("current"), &[MARKER, "Current"])), emit(result("Current"))]);
+                let bytes = WIRE_SESSION.scope(Session::Resume(ID),
+                    WIRE_REPORTS.scope(report_spec(SPEC), wire(Provider::Claude, None, steps))).await;
+                let result = terminal(&bytes);
+                assert!(!String::from_utf8_lossy(&bytes).contains("Stale"));
+                assert_eq!(String::from_utf8_lossy(&bytes).matches(r#""kind":"report""#).count(),
+                    usize::from(!use_tool));
+                if use_tool {
+                    assert_eq!(result["error"]["code"], "permission_denied", "{result}");
+                } else {
+                    assert_eq!(result["native_session_id"], ID);
+                    assert_eq!(result["text"], "Current");
+                }
             }
         }
     }

@@ -1,8 +1,8 @@
 //! Decide whether an installed CLI accepts the invocations an operation
 //! launches.
 //!
-//! The binary's help must declare the options of every launch. Ephemeral
-//! interactive sessions also require a minimum stable version.
+//! The binary's help must declare the options of every launch, except for
+//! hidden options with separate qualification.
 
 use crate::failure::{Error, Failure, Result};
 use crate::process::{Exit, Invocation, Reply, Stop, command, run_child};
@@ -38,34 +38,31 @@ fn declaration(provider: Provider, line: &str) -> Option<&str> {
 
 /// The option names declared in the `Options:` block of a help text.
 pub fn declared_options(provider: Provider, text: &str) -> BTreeSet<String> {
-    let mut options = BTreeSet::new();
+    declared_columns(provider, text)
+        .filter_map(|declaration| declaration.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn declared_columns(provider: Provider, text: &str) -> impl Iterator<Item = &str> {
     let mut inside = false;
-    for line in text.split('\n').map(str::trim_end) {
+    text.split('\n').map(str::trim_end).filter_map(move |line| {
         if line.is_empty() {
-            continue;
+            return None;
         }
         if !line.starts_with(' ') {
             inside = line == "Options:";
-            continue;
+            return None;
         }
-        let Some(column) = declaration(provider, line).filter(|_| inside) else {
-            continue;
-        };
-        let column = column.split("  ").next().unwrap_or_default();
-        options.extend(
-            column
-                .split(", ")
-                .take_while(|alias| alias.starts_with('-'))
-                .filter_map(|alias| alias.split_whitespace().next())
-                .map(str::to_owned),
-        );
-    }
-    options
+        declaration(provider, line).filter(|_| inside)
+            .and_then(|column| column.split("  ").next())
+    }).flat_map(|column| column.split(", ").take_while(|alias| alias.starts_with('-')))
 }
 
 /// What a help text declares.
 struct Help {
     options: BTreeSet<String>,
+    has_usage: bool,
     /// The words of the first `Usage:` line after the program name.
     usage: Vec<String>,
 }
@@ -75,11 +72,13 @@ impl Help {
         let usage = text
             .lines()
             .find_map(|line| line.trim().strip_prefix("Usage:"))
-            .map(|rest| rest.split_whitespace().skip(1).map(str::to_owned).collect())
-            .unwrap_or_default();
+            .filter(|rest| !rest.trim().is_empty());
         Self {
             options: declared_options(provider, text),
-            usage,
+            has_usage: usage.is_some(),
+            usage: usage.into_iter().flat_map(|rest| {
+                rest.split_whitespace().skip(1).map(str::to_owned)
+            }).collect(),
         }
     }
 
@@ -179,16 +178,39 @@ pub(crate) fn meets_ephemeral_minimum(
     output: &[u8],
     minimum: [u32; 3],
 ) -> bool {
+    meets_minimum(provider, output, minimum, BuildMetadata::Reject)
+}
+
+#[derive(Clone, Copy)]
+enum BuildMetadata {
+    Reject,
+    Allow,
+}
+
+fn release_version(
+    provider: Provider,
+    line: &[u8],
+    build_metadata: BuildMetadata,
+) -> Option<[u32; 3]> {
+    let version = parse_cli_version(provider, std::str::from_utf8(line).ok()?)?;
+    let eligible_suffix = match build_metadata {
+        BuildMetadata::Reject => version.suffix.is_none(),
+        BuildMetadata::Allow => version.suffix != Some('-'),
+    };
+    (eligible_suffix && !version.has_leading_zero).then_some(version.numbers)
+}
+
+fn meets_minimum(
+    provider: Provider,
+    output: &[u8],
+    minimum: [u32; 3],
+    build_metadata: BuildMetadata,
+) -> bool {
     let line = output
         .strip_suffix(b"\r\n")
         .or_else(|| output.strip_suffix(b"\n"))
         .unwrap_or(output);
-    std::str::from_utf8(line)
-        .ok()
-        .and_then(|line| parse_cli_version(provider, line))
-        .is_some_and(|version| {
-            version.suffix.is_none() && !version.has_leading_zero && version.numbers >= minimum
-        })
+    release_version(provider, line, build_metadata).is_some_and(|version| version >= minimum)
 }
 
 /// The first CLI release verified to support ephemeral interactive sessions.
@@ -212,6 +234,7 @@ fn ephemeral_version_failure(provider: Provider, output: &[u8]) -> Option<Failur
         output,
         minimum_ephemeral_version(provider),
         "ephemeral interactive session",
+        BuildMetadata::Reject,
     )
 }
 
@@ -224,13 +247,10 @@ fn version_failure(
     output: &[u8],
     minimum: [u32; 3],
     feature: &str,
+    build_metadata: BuildMetadata,
 ) -> Option<Failure> {
-    if !meets_ephemeral_minimum(provider, output, minimum) {
-        let detected = std::str::from_utf8(output.trim_ascii())
-            .ok()
-            .and_then(|line| parse_cli_version(provider, line))
-            .filter(|version| version.suffix.is_none() && !version.has_leading_zero)
-            .map(|version| version.numbers);
+    if !meets_minimum(provider, output, minimum, build_metadata) {
+        let detected = release_version(provider, output.trim_ascii(), build_metadata);
         return Some(minimum_failure(
             "unsupported_setting",
             provider,
@@ -274,7 +294,16 @@ fn metadata<T>(probe: Result<Option<T>>, stopped: bool) -> Result<Option<T>> {
 
 type HelpKey = (Vec<OsString>, Vec<String>);
 type HelpProbe = Arc<OnceCell<Option<Help>>>;
-type VersionProbe = Arc<tokio::sync::Mutex<Option<Vec<u8>>>>;
+type VersionProbe = Arc<tokio::sync::Mutex<VersionReply>>;
+
+/// What one operation already learned from `--version`.
+#[derive(Default)]
+enum VersionReply {
+    #[default]
+    Unread,
+    Failed,
+    Read(Vec<u8>),
+}
 
 /// Scoped to one operation. Searches reuse successful help probes by argv and scope.
 #[derive(Clone, Default)]
@@ -312,6 +341,7 @@ impl VersionFacts {
             &self.output,
             configured_minimum(self.provider),
             CONFIGURED_FEATURE,
+            BuildMetadata::Reject,
         )
     }
 }
@@ -328,6 +358,8 @@ pub(crate) fn configured_minimum(provider: Provider) -> [u32; 3] {
 #[derive(Clone, Copy)]
 enum VersionPolicy {
     Optional,
+    /// Optional, but a probe that already failed in this operation stays failed.
+    Remembered,
     Required,
 }
 
@@ -382,6 +414,7 @@ impl<'a> Installation<'a> {
     /// Describe why a launch is unsupported, or return None.
     pub async fn missing(&mut self, launches: &[&Launch]) -> Result<Option<String>> {
         let mut absent = BTreeSet::new();
+        let mut native_turn_limit = false;
         let feature = launches
             .iter()
             .find_map(|launch| launch.run_feature)
@@ -399,13 +432,36 @@ impl<'a> Installation<'a> {
             {
                 return Ok(Some("The CLI lacks a required subcommand.".to_owned()));
             }
+            let hidden_turn_limit = self.provider == Provider::Claude
+                && required.options.contains(&crate::turn_limit::FLAG);
+            if hidden_turn_limit
+                && !(help.has_usage && help.options.contains("--print") && help.names(scope, &[]))
+            {
+                return Ok(Some("The Claude CLI did not report scoped print help.".to_owned()));
+            }
+            native_turn_limit |= hidden_turn_limit;
             absent.extend(
                 required
                     .options
                     .into_iter()
-                    .filter(|&option| !help.options.contains(option))
+                    .filter(|&option| {
+                        !(help.options.contains(option)
+                            || hidden_turn_limit && option == crate::turn_limit::FLAG)
+                    })
                     .map(|option| (option.to_owned(), scope.join(" "), feature)),
             );
+        }
+        if absent.is_empty() && native_turn_limit {
+            // Claude accepts this option even when print help omits it.
+            let version = self.probe_version(VersionPolicy::Remembered).await?;
+            return Ok(version_failure(
+                self.provider,
+                &version,
+                crate::turn_limit::MINIMUM,
+                crate::turn_limit::FEATURE,
+                BuildMetadata::Allow,
+            )
+            .map(|failure| failure.message));
         }
         Ok((!absent.is_empty()).then(|| {
             let provider = match self.provider { Provider::Claude => "Claude", Provider::Codex => "Codex" };
@@ -482,25 +538,32 @@ impl<'a> Installation<'a> {
                 .or_default(),
         );
         let mut cached = probe.lock().await;
-        if let Some(output) = cached.as_ref() {
-            return Ok(output.clone());
+        match (&*cached, policy) {
+            (VersionReply::Read(output), _) => return Ok(output.clone()),
+            (VersionReply::Failed, VersionPolicy::Remembered) => return Ok(Vec::new()),
+            _ => {}
         }
         let deadline = match policy {
-            VersionPolicy::Optional => self.deadline.min(Instant::now() + VERSION_TIME),
+            VersionPolicy::Optional | VersionPolicy::Remembered => {
+                self.deadline.min(Instant::now() + VERSION_TIME)
+            }
             VersionPolicy::Required => self.deadline,
         };
         let capture = self
             .capture(&["--version".to_owned()], MAX_VERSION_BYTES, deadline)
             .await;
         let output = match policy {
-            VersionPolicy::Optional => metadata(capture, self.stop.is_set())?,
+            VersionPolicy::Optional | VersionPolicy::Remembered => {
+                metadata(capture, self.stop.is_set())?
+            }
             VersionPolicy::Required => capture?,
         };
         // A failed optional probe must not poison a later required qualification.
         if let Some(output) = output {
-            *cached = Some(output.clone());
+            *cached = VersionReply::Read(output.clone());
             Ok(output)
         } else {
+            *cached = VersionReply::Failed;
             Ok(Vec::new())
         }
     }
@@ -517,10 +580,24 @@ impl<'a> Installation<'a> {
     /// Require a stable installed version at or above a qualified floor.
     pub(crate) async fn require_version(&self, minimum: [u32; 3], feature: &str) -> Result<()> {
         let output = self.probe_version(VersionPolicy::Required).await?;
-        if let Some(failure) = version_failure(self.provider, &output, minimum, feature) {
+        if let Some(failure) = version_failure(
+            self.provider, &output, minimum, feature, BuildMetadata::Reject,
+        ) {
             return Err(failure.into());
         }
         Ok(())
+    }
+
+    /// Enforce the selected image route's floor without leaking an ordinary
+    /// compatibility error in place of its input refusal.
+    pub(crate) async fn require_image_version(&self, minimum: [u32; 3]) -> Result<()> {
+        self.require_version(minimum, crate::image_input::FEATURE).await.map_err(|error| {
+            if matches!(error.code(), Some("timeout" | "cancelled")) {
+                error
+            } else {
+                crate::image_input::unsupported().into()
+            }
+        })
     }
 
     /// Read commands declared in the named parent's Commands section.
@@ -567,7 +644,8 @@ impl<'a> Installation<'a> {
             Ok(_) => Ok(None),
             // Oversized or unreadable output rejects the candidate only.
             Err(Error::Fail(failure))
-                if matches!(failure.code, "unsupported_setting" | "protocol_error") =>
+                if matches!(failure.code, "unsupported_setting" | "protocol_error")
+                    && failure.reason().is_none() =>
             {
                 Ok(None)
             }
@@ -836,6 +914,28 @@ mod tests {
         }
         for banner in ["codex-cli 0.177.4", "codex-cli 1.0.0"] {
             assert!(ephemeral_version_failure(Provider::Codex, banner.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn max_turns_compares_release_versions_with_build_metadata() {
+        for (banner, allowed) in [
+            ("2.1.352+build.9 (Claude Code)", false),
+            ("2.1.353+build.1 (Claude Code)", true),
+            ("2.2.0+build.1 (Claude Code)", true),
+            ("2.2.0-rc.1+build.1 (Claude Code)", false),
+            ("2.2.0+build..1 (Claude Code)", false),
+        ] {
+            assert_eq!(
+                meets_minimum(
+                    Provider::Claude,
+                    banner.as_bytes(),
+                    crate::turn_limit::MINIMUM,
+                    BuildMetadata::Allow,
+                ),
+                allowed,
+                "{banner}",
+            );
         }
     }
 

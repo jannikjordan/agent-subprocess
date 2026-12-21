@@ -1,6 +1,14 @@
 name: Release checks
-# Dispatch run metadata may have no pull_requests entry.
-run-name: Release checks / PR ${{ github.event.pull_request.number || inputs.pr || 'none' }} / ${{ github.base_ref || inputs.base || 'unset' }}${{ inputs.sync_head && ' / sync' || '' }}
+# Main's approval workflow matches the exact dispatch title, including during
+# promotion from a version that still considers both event types.
+run-name: >-
+  Release checks / PR ${{ github.event.pull_request.number || inputs.pr || 'none' }} /
+  ${{ github.base_ref || inputs.base || 'unset' }}${{ inputs.sync_head && ' / sync' || '' }}${{
+  github.event_name == 'pull_request' && github.actor == 'github-actions[bot]' &&
+  github.event.pull_request.user.login == 'github-actions[bot]' &&
+  github.event.pull_request.head.repo.full_name == github.repository &&
+  ((github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) ||
+   (github.base_ref == 'dev' && github.head_ref == 'sync/main')) && ' / dispatched separately' || '' }}
 
 on:
   pull_request:
@@ -24,14 +32,24 @@ permissions:
   contents: read
 
 concurrency:
+  # GitHub can resume a bot's PR run when someone approves it. A PR event and
+  # a dispatch must never compete for the same concurrency slot.
+  # Each sync dispatch also gets its own slot so an observer's retry can finish.
   group: >-
-    release-checks-${{ github.event.pull_request.number || inputs.pr || github.ref }}-${{
-    github.event.pull_request.head.sha || github.sha }}-${{ github.base_ref || inputs.base || 'unset' }}${{ inputs.sync_head && '-sync' || '' }}
+    release-checks-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.pr || github.ref }}-${{
+    github.event.pull_request.head.sha || github.sha }}-${{ github.base_ref || inputs.base || 'unset' }}${{
+    inputs.sync_head && format('-sync-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
   candidate:
     name: Resolve release checks candidate
+    if: >-
+      !(github.event_name == 'pull_request' && github.actor == 'github-actions[bot]' &&
+      github.event.pull_request.user.login == 'github-actions[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) ||
+       (github.base_ref == 'dev' && github.head_ref == 'sync/main')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -41,6 +59,7 @@ jobs:
       base: ${{ steps.resolve.outputs.base }}
       base_sha: ${{ steps.resolve.outputs.base_sha }}
       head_sha: ${{ steps.resolve.outputs.head_sha }}
+      head_branch: ${{ steps.resolve.outputs.head_branch }}
     steps:
       - name: Resolve candidate
         id: resolve
@@ -73,11 +92,15 @@ jobs:
             jq -r '[.base.ref, .head.sha] | join(" ")' <<< "$live"
             exit 1
           fi
+          head_branch=$(jq -er '.head.ref' <<< "$live")
+          git check-ref-format "refs/heads/$head_branch"
+          printf 'head_branch=%s\n' "$head_branch" >> "$GITHUB_OUTPUT"
           if [[ -n "$SYNC_HEAD" ]]; then
             [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/sync/main &&
                "$base" == dev && "$SYNC_HEAD" == "$head_sha" ]]
             jq -e --arg repo "$GITHUB_REPOSITORY" '
-              .head.repo.full_name == $repo and .head.ref == "sync/main" and .user.login == "github-actions[bot]"
+              .head.repo.full_name == $repo and .head.ref == "sync/main" and
+              .user.login == "github-actions[bot]" and .draft == false
             ' <<< "$live" > /dev/null
             commit=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head_sha")
             parent=$(jq -er --arg msg "Sync main into dev (#$PR)" '
@@ -229,14 +252,17 @@ jobs:
       ref: ${{ github.sha }}
 
   verdict:
+    # A skipped job can count as a successful required check in GitHub.
+    # Give the skipped bot PR job a name outside the required contexts.
     name: >-
-      ${{ ((github.ref == 'refs/heads/sync/main' && inputs.base == 'dev') ||
-          (github.event.pull_request.head.ref == 'sync/main' &&
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           github.event.pull_request.user.login == 'github-actions[bot]' && github.base_ref == 'dev')) &&
-          'Validate sync CI' || format('ci-ok ({0})', needs.candidate.outputs.base || github.base_ref || inputs.base || 'unresolved') }}
+      ${{ needs.candidate.result == 'skipped' && 'Release checks handled by dispatch' ||
+          (((github.ref == 'refs/heads/sync/main' && inputs.base == 'dev') ||
+           (github.base_ref == 'dev' && github.head_ref == 'sync/main' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.user.login == 'github-actions[bot]')) && 'Validate sync CI') ||
+          format('ci-ok ({0})', needs.candidate.outputs.base || github.base_ref || inputs.base || 'unresolved') }}
     needs: [candidate, fixtures, classify, artifacts]
-    if: always()
+    if: always() && needs.candidate.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -246,10 +272,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      - name: Check changelog fragments
+        if: needs.candidate.result == 'success' && !inputs.sync_head
+        env:
+          BASE: ${{ needs.candidate.outputs.base }}
+          BASE_SHA: ${{ needs.candidate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
+          HEAD_BRANCH: ${{ needs.candidate.outputs.head_branch }}
+        run: >-
+          python scripts/release.py check-changelog --base "$BASE_SHA" --head "$HEAD_SHA"
+          --base-branch "$BASE" --head-branch "$HEAD_BRANCH" --release-source refs/remotes/origin/dev
       - name: Verify the live PR and required jobs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -289,7 +326,7 @@ jobs:
           [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" == "$GITHUB_SHA" ]]
           live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
           jq -e --arg repo "$GITHUB_REPOSITORY" --arg head "$HEAD_SHA" '
-            .state == "open" and .base.ref == "dev" and .head.sha == $head and
+            .state == "open" and .draft == false and .base.ref == "dev" and .head.sha == $head and
             .head.repo.full_name == $repo and .head.ref == "sync/main" and
             .user.login == "github-actions[bot]"
           ' <<< "$live" > /dev/null

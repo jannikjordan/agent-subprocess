@@ -1,0 +1,24 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Codex exec has no inventory signal. The result remains unavailable with no inventory event.",
+  "operation": "run",
+  "requires": ["tool_inventory"],
+  "request": {"provider": "codex", "prompt": {"text": "Synthetic."}, "tool_inventory": true},
+  "fake": {
+    "codex": {
+      "version": "codex-cli 0.180.0",
+      "account": {"result": {"account": {"type": "chatgpt", "planType": "plus"}, "requiresOpenaiAuth": true}},
+      "run": {
+        "steps": [
+          {"read_stdin": {"expect": "Synthetic."}},
+          {"emit": {"type": "item.completed", "item": {"id": "message", "type": "agent_message", "text": "Ready."}}},
+          {"emit": {"type": "turn.completed"}}
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {"kinds": ["started", "answer_snapshot", "finished"]},
+    "result": {"status": "succeeded", "text": "Ready.", "tool_inventory": null}
+  }
+}

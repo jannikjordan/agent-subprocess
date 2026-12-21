@@ -108,6 +108,14 @@
       "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "answer_deltas"}}}}
     },
     {
+      "if": {"required": ["request"], "properties": {"request": {"required": ["run_usage"]}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "run_usage"}}}}
+    },
+    {
+      "if": {"required": ["request"], "properties": {"request": {"required": ["max_turns"]}}},
+      "then": {"required": ["requires"], "properties": {"requires": {"contains": {"const": "max_turns"}}}}
+    },
+    {
       "if": {
         "properties": {
           "operation": {
@@ -675,7 +683,8 @@
         "permissions": {
           "enum": [
             "prompt_only",
-            "workspace_read"
+            "workspace_read",
+            "app_tools"
           ]
         },
         "deadline_seconds": {
@@ -709,6 +718,14 @@
           ]
         },
         "answer_deltas": {"$ref": "run.schema.json#/properties/answer_deltas"},
+        "run_usage": {"$ref": "run.schema.json#/properties/run_usage"},
+        "max_turns": {"$ref": "run.schema.json#/properties/max_turns"},
+        "max_used_percent": {"$ref": "run.schema.json#/properties/max_used_percent"},
+        "on_unavailable": {"$ref": "run.schema.json#/properties/on_unavailable"},
+        "images": {"$ref": "run.schema.json#/properties/images"},
+        "tool_inventory": {"$ref": "run.schema.json#/properties/tool_inventory"},
+        "app_tools": {"$ref": "run.schema.json#/properties/app_tools"},
+        "host_policy_attested": {"$ref": "run.schema.json#/properties/host_policy_attested"},
         "native_tools": {"type": "array", "items": {"type": "string"}},
         "artifact_dir": {"$ref": "run.schema.json#/properties/artifact_dir"},
         "reports": {
@@ -764,7 +781,10 @@
             "answer_delta",
             "answer_snapshot",
             "finished",
-            "report"
+            "report",
+            "usage",
+            "tool_inventory",
+            "app_tool"
           ]
         },
         "text": {
@@ -773,6 +793,9 @@
         "activity": {
           "type": "string"
         },
+        "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
+        "tool_inventory": {"$ref": "common.schema.json#/$defs/tool_inventory"},
+        "app_tool": {"$ref": "common.schema.json#/$defs/app_tool"},
         "report": {
           "description": "A report event's report: its name and typed fields.",
           "type": "object",
@@ -997,6 +1020,8 @@
             "usage": {
               "$ref": "common.schema.json#/$defs/usage"
             },
+            "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
+            "tool_inventory": {"anyOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/tool_inventory"}]},
             "structured_output": {
               "description": "Opt-in output_schema: the provider-validated object, or null.",
               "type": [
@@ -1234,6 +1259,10 @@
         "operation_facts_v1",
         "install_cli",
         "run_user_cli",
+        "run_usage",
+        "max_turns",
+        "usage_headroom",
+        "image_input",
         "session",
         "interactive",
         "interactive_event_credit",
@@ -1245,6 +1274,10 @@
         "workspace_trust",
         "approval_policy",
         "native_tools",
+        "tool_inventory",
+        "app_tools",
+        "model_catalog",
+        "codex_model_aliases",
         "x_test_interactive",
         "x_test_interactive_control"
       ],

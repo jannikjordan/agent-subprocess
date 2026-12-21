@@ -6,6 +6,36 @@ worker. These examples use the [public Python API](session-contract.md).
 Follow the [personal-use scope](#personal-use) for
 subscription-backed runs.
 
+## Model catalog and family selectors
+
+Call `await client.list_providers(operation="run", include_models=True)`
+to get the installed CLI's model list on each `ProviderInfo`. Omitting
+`operation` selects run inventory when `include_models=True`. Auth and
+interactive inventory ignore the flag.
+
+Each `ModelInfo` has an `id`, a native launch selector in `model`,
+a display name and the CLI's reported effort levels. `context_window` is
+`None` when the CLI omits it. `models=None` means unrequested or unavailable,
+and `models=()` means the CLI returned an empty catalog. A failed catalog
+probe sets `model_catalog_error` alongside the installation and account facts.
+Use `feature_status(operation="run", permissions="user_cli")` to check
+whether a configured run is eligible for Codex family selection. Each run
+checks its own catalog.
+
+In a configured Codex `RunRequest`, a bare lowercase word such as
+`model="luna"` selects the newest eligible ID for that family. Use
+`model_literal=True` to pass an alphabetic ID verbatim. Values with digits,
+dots or hyphens already pass through literally. An unreadable catalog,
+missing family, ambiguous order or unsupported effort produces a typed
+`RunResult.error` before the prompt is sent. Restricted runs accept literal
+IDs and refuse family selectors.
+
+`RunResult.resolved_model` reports the concrete ID selected for a Codex
+family, including if the run later fails. For literal Codex IDs and Claude
+names such as `haiku`, it echoes the supplied selector. `actual_model`
+reports the provider's observed model when available. `resolved_model`
+is `None` when omitted, unresolved or returned by an older core.
+
 ## Personal use
 
 The subscription-backed integration is for personal, non-commercial
@@ -48,8 +78,9 @@ available installer. An older core may omit installer availability.
 
 Show the provider and `installer.source` before asking the user to confirm.
 After confirmation, call `await client.install_cli(provider)`. The helper
-runs the official installer as the worker's OS user. On macOS and Windows,
-show `installer.setup_url` for manual setup. Update custom executable
+runs the official installer as the worker's OS user on Linux x86-64.
+SDK installation on macOS is unavailable in this release. On macOS and
+Windows, show `installer.setup_url` for manual setup. Update custom executable
 overrides externally or change the path in the client.
 
 On `installer_no_change`, the destination was absent or its binary content
@@ -195,6 +226,20 @@ and pass their paths in the instructions. A standalone script can call the
 coroutine with `asyncio.run(...)` at its entry point. Inside an async worker
 or web server, await it on the existing event loop.
 
+Read `result.usage_summary` for available per-run counters. When streaming,
+replace your current reading on each `usage` event, including fields that
+become unknown. Pass a job identifier in
+`RunRequest.tags` to correlate events, approvals and the result in your
+application. [Run usage and tags](session-contract.md#run-usage-and-tags)
+
+Only fresh ephemeral Claude `workspace_read` runs on macOS accept a native
+turn limit. Check `max_turns` in
+`ProviderInfo.feature_status(operation="run", permissions="workspace_read")`.
+Catch `RunSettingError` at operation entry and handle `limit_unsupported`
+in the terminal result as well. A `limit_turns` result includes any
+available partial answer in `result.partial_text`.
+[Native turn limit](session-contract.md#native-turn-limit)
+
 Set `session="persistent"` in `RunRequest` to let the provider save the
 conversation. To continue it, pass the saved `native_session_id` as
 `resume_session_id` on a new persistent request. Follow the
@@ -206,8 +251,13 @@ Use `RunRequest.output_schema` for a final object validated by the core,
 and check `result.structured_output` after success. Apply application
 validation and authorization before acting on that object. Use
 `RunRequest.reports` for model-reported milestones, which remain unverified
-claims. Claude task reports do not work and are refused on every route;
-Codex supports only the verified fresh ephemeral `prompt_only` routes.
+claims. Codex reports are verified on fresh ephemeral `prompt_only`.
+Both providers support schemas for fresh ephemeral `prompt_only` runs on
+macOS, Linux and Windows. Fresh persistent and resumed `prompt_only` runs
+support schemas with either provider on the same platforms.
+Claude reports are supported on all three `prompt_only` routes on macOS and
+await live qualification on Linux and Windows.
+On a supported route, supply the schema on each invocation that needs validation.
 
 Catch `RunSettingError` around operation entry for schema, report and
 explicit delta requests. Check `ProviderInfo.feature_status()` before
@@ -599,3 +649,149 @@ cancellation, caller loss or an uncertain result.
 The [core protocol](protocol.md#workspace-trust) describes the wire format.
 The [2026-12-18 live checks](verification.md#live-signed-in-checks-2026-12-18)
 record the tested CLI versions and results for each operating system.
+
+## Run with app-owned tools
+
+Check the selected worker before opening a run or granting app authority.
+Await `Client.list_providers(operation="run")` and inspect the Claude
+entry's `feature_status(operation="run", permissions="app_tools")`. The
+profile is unavailable in this release. The transport support in the
+core handshake is independent of route availability.
+
+After qualification, enroll a dedicated Linux worker with a supervisor that
+controls the executable, launcher prefix, credential store and Claude login
+under an unprivileged worker UID. The root-owned enrollment lives under
+`/etc/agent-subprocess/app-tools/<effective-uid>.json`. Provision a sibling
+`<effective-uid>.lock` file on a local filesystem. The parent directories
+and both files must be root-owned and unwritable by group and others.
+The lock file must be a regular file readable by the worker, with one
+link. Keep the store, lock and record outside the run workspace.
+
+The record carries the effective UID as a string in `worker`, absolute
+resolved `executable`, literal `prefix`, absolute `credential_store`,
+`login_generation`, `policy_generation` and an integer Unix timestamp
+`expires_at`. `executable_identity` and `credential_identity` each list
+the device, inode, size, mtime seconds and nanoseconds, and ctime seconds
+and nanoseconds. The second identity covers the store's
+`.credentials.json` file. The core compares its metadata without reading
+credential contents. Refresh or replacement of that file invalidates the
+run until the supervisor enrolls the new revision. The directory
+`credential_store_identity` lists device and inode.
+
+The supervisor verifies the launcher prefix, keeps its executable operands
+stable through settlement, and attests the absence of local, server-managed,
+MDM and organization policy. Use an exclusive `flock(2)` on the lock file
+to publish or revoke an enrollment. Keep the same lock inode while the
+worker can run and assign a new generation for each login or policy revision.
+When invalidating enrollment, revoke app grants before waiting for the
+exclusive lock. Invalidate enrollment before changing the bound login,
+policy or executable. The core takes a nonblocking shared lock to check
+the generation through the first prompt write and when publishing
+success. A missing or busy lock prevents either publication.
+macOS requires independent Keychain login attestation before
+enrollment can be enabled. Windows enrollment is unavailable.
+
+This example assumes the application has a broker and an enrolled worker.
+The reference passed in argv identifies a run. The server authenticates
+independently when binding the broker grant. Configure the broker to revoke
+on expiry, supervisor invalidation and server loss. The app also revokes
+before its run context exits as shown below.
+
+```python
+from agent_subprocess import AppToolsConfig, Prompt, RunRequest
+
+providers = await client.list_providers(operation="run")
+claude = next(info for info in providers if info.provider == "claude")
+profile, = claude.feature_status(operation="run", permissions="app_tools")
+if profile.available:
+    app_names = ("lookup",)
+    grant = await broker.reserve(
+        caller=caller, allowed_tools=app_names, policy_generation=worker.policy_generation,
+    )
+    try:
+        request = RunRequest(
+            "claude", worker.workspace, Prompt.text("Look up the requested record."),
+            permissions="app_tools", model="haiku", host_policy_attested=True,
+            app_tools=AppToolsConfig(
+                worker.server_executable, ("--run-ref", grant.reference),
+                allowed_tools=app_names, native_tools=("Read",),
+            ),
+        )
+        async with client.start(request) as run:
+            try:
+                async for event in run.events():
+                    if event.tool_inventory is not None:
+                        show_inventory(event.tool_inventory)
+                    if event.app_tool is not None:
+                        show_tool_status(event.app_tool)
+                result = await run.wait()
+            finally:
+                await broker.revoke(grant)
+    finally:
+        await broker.revoke(grant)  # Idempotent, including failed context entry.
+```
+
+The example opts into `Read`. Use the default empty native list for an
+app-only inventory. The app server authorizes each lookup before effects.
+See the [app tools contract](session-contract.md#app-tools) for the init
+window, filesystem reach and commit fencing.
+
+For any run, check `result.tool_inventory` before displaying the loaded
+tools. A value of `None` means the provider did not supply a usable
+inventory. If streaming, update the display on each `tool_inventory` event.
+Claude `app_tools` runs report MCP inventory before the prompt. Other
+Claude runs use the inventory in `system/init` for reporting only, just
+after the prompt.
+
+## Guard a subscription run
+
+The subscription usage guard is unavailable in this release.
+
+```python
+from agent_subprocess import Client, Prompt, RunRequest
+
+result = await Client().run(RunRequest(
+    "claude",
+    workspace,
+    Prompt.text("Summarize the supplied text."),
+    model="haiku",
+    max_used_percent={"session": 80, "weekly": 90},
+))
+if result.error:
+    print(result.error.code)
+for reading in result.usage_readings:
+    print(reading.kind, reading.used_percent, reading.resets_at)
+```
+
+All reading rows await live evidence. The default policy refuses a run
+when a requested reading is unavailable. On current Codex and Claude
+routes, `on_unavailable="allow"` still refuses with `auth_check_failed`
+until independent inference routing is verified. Run inventory reports
+route availability through `feature_status(operation="run")` and
+`live_verified=False`.
+[Subscription usage guard](session-contract.md#subscription-usage-guard)
+
+## Attach an image
+
+```python
+from agent_subprocess import Client, ImageInput, Prompt, RunRequest
+
+prompt = Prompt.text(
+    "Describe the large shape near the top.",
+    images=(ImageInput.from_bytes(upload_bytes),),
+)
+result = await Client().run(RunRequest(
+    "claude", workspace, prompt, model="haiku",
+))
+```
+
+Image input is unavailable in this release. The example returns
+`unsupported_input`.
+On a qualified worker the prompt and validated PNG or JPEG bytes go to
+the selected CLI, which may forward image metadata along with the image.
+The live gate covers any CLI-owned temporary storage or re-encoding and
+checks for private residue after forced termination. Use a fresh,
+ephemeral restricted `prompt_only` request. Image combinations with
+schema, reports, deltas, native tools and turn limits are excluded.
+Combining the subscription guard with images requires separate qualification.
+[Image input contract](session-contract.md#image-input)

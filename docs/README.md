@@ -7,6 +7,10 @@ Start with the [offline example](../examples/python/analysis_job/README.md).
 It loads a file, starts a fake CLI and prints the result. Use it to check
 your Python SDK and core setup before signing in to a provider.
 
+The subscription usage guard, image input, Claude app tools on Linux, and
+SDK-managed CLI installation on macOS are unavailable in this release.
+They are deferred to 0.13.0.
+
 | Task | Guide |
 | --- | --- |
 | Call the library from a script, personal assistant or job worker | [Integration guide](integration.md) |
@@ -15,8 +19,13 @@ your Python SDK and core setup before signing in to a provider.
 | Inspect or manage native workspace trust | [Workspace trust operations](session-contract.md#workspace-trust-operations) |
 | Request a validated final object | [Structured output](session-contract.md#structured-output) |
 | Display model-reported milestones | [Task reports and route limits](session-contract.md#task-reports) |
+| Read one-shot run accounting or carry local job metadata | [Run usage and tags](session-contract.md#run-usage-and-tags) |
+| Check subscription usage before inference | [Subscription usage guard](integration.md#guard-a-subscription-run) |
+| Attach PNG or JPEG input to a starting prompt | [Image input](integration.md#attach-an-image) |
+| Request a native run turn limit | [Native turn limit](session-contract.md#native-turn-limit) |
 | Continue a chat in the native CLI | [Handoff contract](session-contract.md#closing-titles-and-resume) |
 | Check one-shot native tool eligibility | [Native tools](providers.md#native-tools) |
+| Configure app-owned tools and observe loaded tools | [App-owned tools](integration.md#run-with-app-owned-tools) |
 | Require native live text | [Answer deltas and current refusals](session-contract.md#answer-deltas) |
 | Look up request fields, events and error codes | [Python session contract](session-contract.md) |
 | Check CLI versions, installation paths or permission modes | [Provider compatibility](providers.md) |

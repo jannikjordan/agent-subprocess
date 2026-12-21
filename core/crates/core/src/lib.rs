@@ -35,6 +35,10 @@ pub mod hooks;
 mod hooks;
 mod host_auth;
 mod host_install;
+mod image_input;
+#[doc(hidden)]
+pub use image_input::{DecoderAllocator, VALIDATOR_FLAG, validator_entry};
+mod model_catalog;
 mod operation;
 pub mod platform;
 mod process;
@@ -42,6 +46,8 @@ mod protocol;
 pub mod providers;
 mod reports;
 mod run_rules;
+mod run_usage;
+mod turn_limit;
 #[cfg(test)]
 #[path = "lib/run_schema_tests.rs"]
 mod run_schema_tests;
@@ -51,8 +57,10 @@ mod run_test_hooks;
 mod schema_subset;
 mod session;
 mod time;
+mod tool_inventory;
 mod trust;
 mod user_cli;
+mod usage_headroom;
 
 use process::{Stop, StopHandle, StopReason, stop_channel};
 use protocol::{Inbound, RunIdentity, Writer};
@@ -66,9 +74,26 @@ const INVALID_FRAME_EXIT: i32 = 2;
 /// Exit status when the core cannot set up its own runtime.
 const STARTUP_EXIT: i32 = 70;
 
+/// Run a harness-only Codex close diagnostic on stdio.
+#[cfg(all(debug_assertions, unix))]
+pub fn observe_codex_close(wrapped: bool) -> ! {
+    process::lead_own_group();
+    #[cfg(target_os = "linux")]
+    if !process::diagnostic_adoption_available() {
+        eprintln!("The Codex close diagnostic requires Linux child subreaping and readable child lists.");
+        std::process::exit(STARTUP_EXIT);
+    }
+    session::one_turn::enable_close_diagnostic(wrapped);
+    serve_stdio()
+}
+
 /// Serve one operation on stdin and stdout, then exit.
 pub fn main_entry() -> ! {
     process::lead_own_group();
+    serve_stdio()
+}
+
+fn serve_stdio() -> ! {
     process::install_panic_cleanup();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -157,6 +182,8 @@ async fn dispatch(
     }
     if let Inbound::Run(request) = &first
         && request.permissions == "user_cli"
+        && request.usage_guard.is_none()
+        && request.images.is_empty()
     {
         if let Inbound::Run(request) = first {
             session::one_turn::run(request, writer, frames, close, &stop, start).await;
@@ -178,10 +205,9 @@ async fn dispatch(
     match first {
         Inbound::Run(request) => {
             let deadline = operation::deadline_after(request.deadline_seconds, start);
-            let outcome = operation::run(request, writer, &stop, deadline).await;
-            // The run still owns resources the provider may be reading.
-            let cleanup = process::settle_orphans(deadline).await;
-            writer.finish_run(outcome.finish(&stop, cleanup.err()));
+            let mut outcome = operation::run(request, writer, &stop, deadline).await;
+            let cleanup = outcome.settle(writer, &stop, deadline).await;
+            outcome.finish(writer, &stop, cleanup, deadline).await;
         }
         Inbound::Auth(id, request) => host_auth::run(id, request, writer, &stop, start).await,
         Inbound::WorkspaceTrust(id, request) => {

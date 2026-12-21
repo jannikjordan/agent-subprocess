@@ -141,6 +141,9 @@ fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
 
 impl OpenSession {
     fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
+        if frame.contains_key("app_tools") || frame.contains_key("host_policy_attested") {
+            return Err(invalid());
+        }
         if let Some(failure) = crate::run_rules::native_tool_failure(
             frame.get("native_tools"),
             None,
@@ -219,7 +222,7 @@ impl OpenSession {
         };
         let environment = user_cli::launch_environment(&crate::platform::environment(), &names)?;
         let selection = ModelSelection::parse(&frame).map_err(|()| invalid())?;
-        validate_model_effort(selection.model.as_deref(), selection.effort.as_deref())?;
+        validate_model_effort(provider, selection.model.as_deref(), selection.effort.as_deref())?;
         let cwd = frame
             .get("cwd")
             .and_then(Value::as_str)
@@ -263,6 +266,8 @@ pub(crate) enum ProviderEvent {
     Ready(Value, Option<u64>),
     Attested(Value, Option<u64>),
     Event(u64, String, Value),
+    RunUsage(crate::run_usage::UsageObservation),
+    RunToolInventory(crate::tool_inventory::ToolInventory),
     DroppedRequiredEvent(u64, &'static str, bool),
     SessionEvent(&'static str, Value),
     TitleResult(std::result::Result<Value, Failure>),
@@ -273,6 +278,7 @@ pub(crate) enum ProviderEvent {
     FinishedAfterInterrupt(u64, &'static str),
     Interrupted(u64),
     InputClosed,
+    RunCloseConfirmed(Instant),
     Failed(Failure),
 }
 
@@ -400,6 +406,7 @@ impl WriterClaim {
 }
 
 pub(crate) struct ProviderEvents {
+    pub(crate) collect_usage: bool,
     #[cfg(test)]
     test_hold: Option<Arc<transport::ApprovalHold>>,
     claim: Arc<WriterClaim>,
@@ -421,6 +428,7 @@ impl ProviderEvents {
     pub(crate) fn for_test_with_store(store: Store) -> (Arc<Self>, mpsc::Receiver<ProviderEvent>) {
         let (events, rx) = mpsc::channel(protocol::WRITER_QUEUE);
         let provider = Self {
+            collect_usage: false,
             test_hold: None,
             claim: Arc::new(WriterClaim::new(store, None)),
             events,
@@ -436,6 +444,12 @@ impl ProviderEvents {
         self.claim
             .confirm(Some(id), &self.stop, Some(deadline))
             .await
+    }
+
+    pub(crate) async fn confirm_run_close(&self) -> Result<()> {
+        let permit = self.events.reserve().await.map_err(|_| provider_exit())?;
+        permit.send(ProviderEvent::RunCloseConfirmed(Instant::now()));
+        Ok(())
     }
 
     pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
@@ -814,17 +828,6 @@ impl ProviderEvents {
         });
     }
 
-    /// Recheck the turn before sending a prompt that waited on attestation or a claim.
-    pub(crate) fn send_if_active<E>(
-        &self,
-        turn: Option<u64>,
-        send: impl FnOnce() -> std::result::Result<(), E>,
-    ) -> std::result::Result<bool, E> {
-        self.while_active(turn, send)
-            .transpose()
-            .map(|sent| sent.is_some())
-    }
-
     /// Keep a synchronous provider write poll ordered with revocation.
     pub(crate) fn while_active<T>(&self, turn: Option<u64>, send: impl FnOnce() -> T) -> Option<T> {
         let state = self.gate.lock().unwrap();
@@ -1099,6 +1102,7 @@ async fn run_open(
             let mut transport = adapter.start(
                 &request,
                 ProviderEvents {
+                    collect_usage: one_turn::collect_usage(),
                     #[cfg(test)]
                     test_hold: transport::TEST_APPROVAL_HOLD.try_with(Clone::clone).ok(),
                     claim: Arc::clone(&claim),
@@ -1129,6 +1133,13 @@ async fn run_open(
                     stop,
                 )
                 .await;
+            let now = Instant::now();
+            let drain_deadline = if outcome.is_ok() && !stop.is_set() {
+                one_turn::diagnostic_drain_deadline(now).unwrap_or(now + CLOSE_GRACE)
+            } else {
+                now + CLOSE_GRACE
+            };
+            one_turn::set_close_verdict_deadline(drain_deadline);
             let outcome = session
                 .drain(
                     outcome,
@@ -1136,7 +1147,7 @@ async fn run_open(
                     &close,
                     &mut events,
                     stop,
-                    Instant::now() + CLOSE_GRACE,
+                    drain_deadline,
                 )
                 .await;
             for task in transport.tasks.into_iter().chain([timer]) {
@@ -1862,7 +1873,11 @@ impl<'a> Session<'a> {
         stop: &Stop,
         until: Instant,
     ) -> Result<()> {
-        let close_input_by = until - CLOSE_GRACE / 2;
+        // A stop that ended an active turn still needs the regular interrupt
+        // exchange. A stop during close can go straight to containment cleanup.
+        let interrupt_close_on_stop = one_turn::configured_codex()
+            && (self.closing || !stop.is_set());
+        let close_input_by = (until - CLOSE_GRACE / 2).min(Instant::now() + CLOSE_GRACE / 2);
         if stop.reason() == Some(StopReason::Cancel)
             && outcome
                 .as_ref()
@@ -1886,6 +1901,9 @@ impl<'a> Session<'a> {
         self.deny("draining", |_| true);
         let control = self.control.clone();
         loop {
+            if interrupt_close_on_stop && stop.is_set() {
+                return outcome.and(Err(cancelled()));
+            }
             let eof = self.turn.is_none() || self.interrupt_ack || Instant::now() >= close_input_by;
             let polled = self.pump(events, close, eof);
             // The first drain pump settles acknowledgements already published under the gate.
@@ -1913,7 +1931,7 @@ impl<'a> Session<'a> {
                 biased;
                 () = sleep_until(until) => break,
                 () = sleep_until(close_input_by), if !eof => {},
-                () = stop.wait(), if accept_commands => accept_commands = false,
+                () = stop.wait(), if accept_commands || interrupt_close_on_stop => accept_commands = false,
                 event = events.recv() => self.staged_provider_event = event,
                 _ = control.reserve(), if !control.is_closed()
                     && (self.control_pending() || eof && !self.input_closing) => {},
@@ -2078,6 +2096,9 @@ impl<'a> Session<'a> {
         let buffered = self.buffered_at_drain > 0;
         self.buffered_at_drain = self.buffered_at_drain.saturating_sub(1);
         match event {
+            ProviderEvent::RunToolInventory(inventory) if one_turn::active() => {
+                one_turn::tool_inventory(self.writer, inventory);
+            }
             ProviderEvent::StartupControl { id, pending } if self.startup.is_some() => {
                 if pending {
                     self.startup_controls
@@ -2119,6 +2140,9 @@ impl<'a> Session<'a> {
                     self.mode_changes_after = mode_changes_after;
                     self.emit("session", None, report, SessionCapacity::Report);
                 }
+            }
+            ProviderEvent::RunUsage(summary) if one_turn::active() => {
+                one_turn::usage(self.writer, summary);
             }
             ProviderEvent::Event(turn, kind, mut data) if self.is_active_turn(turn) => {
                 if is_review_event(&kind) {
@@ -2245,6 +2269,7 @@ impl<'a> Session<'a> {
                 self.turn.as_mut().unwrap().end.get_or_insert(end);
             }
             ProviderEvent::InputClosed => self.input_closed = true,
+            ProviderEvent::RunCloseConfirmed(at) => one_turn::record_close_verdict(at),
             ProviderEvent::Failed(error) => {
                 one_turn::complete(Some(&error));
                 // A native result may still arrive while the failed connection drains.
@@ -2701,6 +2726,7 @@ mod tests {
             ..ProviderState::default()
         }));
         let provider = ProviderEvents {
+            collect_usage: false,
             test_hold: None,
             claim: Arc::new(WriterClaim::new(Store::new(id.provider, None), None)),
             events,
@@ -3775,6 +3801,80 @@ mod tests {
                 assert_eq!(resolution["data"]["decision"], "deny");
             });
         });
+    }
+
+    #[test]
+    fn drain_cutoff_preserves_only_a_timely_close_confirmation() {
+        for offset in [0, 1] {
+            with_turn(|mut session, _controls, provider, mut events, _| {
+                runtime().block_on(one_turn::selection_scope(Provider::Codex, async {
+                    let (_frames, mut frames) = mpsc::channel(1);
+                    let (_close, close) = watch::channel(None);
+                    let until = Instant::now() - Duration::from_secs(1);
+                    one_turn::set_close_verdict_deadline(until);
+                    let send = provider.events.clone();
+                    session.before_drain_wait = Some(Box::new(move || {
+                        send.try_send(ProviderEvent::RunCloseConfirmed(until + Duration::from_millis(offset)))
+                            .unwrap();
+                    }));
+                    session
+                        .drain(Ok(()), &mut frames, &close, &mut events, session.stop, until)
+                        .await
+                        .unwrap();
+                    assert_eq!(events.len(), 1, "the timer should win the select");
+                    assert!(!one_turn::close_confirmed());
+                    session.finish_provider(&mut events).unwrap();
+                    assert_eq!(one_turn::close_confirmed(), offset == 0);
+                }));
+            });
+        }
+    }
+
+    #[test]
+    fn cancel_interrupts_every_close_mode_before_and_after_stdin_cutoff() {
+        for mode in [None, Some(false), Some(true)] {
+            for (input_closed, already_cancelled) in [(false, false), (true, false), (false, true)] {
+                with_turn(|mut session, _controls, provider, mut events, stop| {
+                    runtime().block_on(one_turn::selection_scope(Provider::Codex, async {
+                        tokio::time::pause();
+                        let (_frames, mut frames) = mpsc::channel(1);
+                        let (_close, close) = watch::channel(None);
+                        if !input_closed {
+                            provider
+                                .send(ProviderEvent::Approval(request("refusal")))
+                                .await
+                                .unwrap();
+                            session.pump(&mut events, &close, false).unwrap();
+                        }
+                        session.gate.lock().unwrap().input_closed = input_closed;
+                        session.closing = true;
+                        if already_cancelled {
+                            stop.request(StopReason::Cancel);
+                        } else {
+                            session.before_drain_wait = Some(Box::new(move || stop.request(StopReason::Cancel)));
+                        }
+                        let drain = async {
+                            tokio::time::timeout(
+                                Duration::from_millis(100),
+                                session.drain(
+                                    Ok(()), &mut frames, &close, &mut events, session.stop,
+                                    Instant::now() + CLOSE_GRACE,
+                                ),
+                            )
+                            .await
+                            .expect("cancel must wake close")
+                            .unwrap_err()
+                        };
+                        let error = if let Some(wrapped) = mode {
+                            one_turn::TEST_CLOSE_DIAGNOSTIC.scope(wrapped, drain).await
+                        } else {
+                            drain.await
+                        };
+                        assert_eq!(error.code, "cancelled");
+                    }));
+                });
+            }
+        }
     }
 
     #[test]

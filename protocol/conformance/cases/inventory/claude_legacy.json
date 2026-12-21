@@ -1,0 +1,63 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A legacy v1 caller does not receive a result inventory or unsolicited inventory event.",
+  "operation": "run",
+  "request": {
+    "provider": "claude",
+    "prompt": {
+      "text": "Synthetic."
+    }
+  },
+  "fake": {
+    "claude": {
+      "version": "2.1.400 (Claude Code)",
+      "account": {
+        "result": {
+          "loggedIn": true,
+          "authMethod": "claude.ai",
+          "apiProvider": "firstParty",
+          "subscriptionType": "pro"
+        }
+      },
+      "run": {
+        "steps": [
+          {
+            "read_stdin": {
+              "expect": "Synthetic."
+            }
+          },
+          {
+            "emit": {
+              "type": "system",
+              "subtype": "init",
+              "tools": [],
+              "mcp_servers": []
+            }
+          },
+          {
+            "emit": {
+              "type": "result",
+              "subtype": "success",
+              "is_error": false,
+              "result": "Ready."
+            }
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "events": {
+      "kinds": [
+        "started",
+        "activity",
+        "answer_snapshot",
+        "finished"
+      ]
+    },
+    "result": {
+      "status": "succeeded",
+      "text": "Ready."
+    }
+  }
+}

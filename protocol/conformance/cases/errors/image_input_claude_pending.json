@@ -1,0 +1,12 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "An explicit Haiku image request stays closed while its live receipt is pending.",
+  "operation": "run",
+  "requires": ["image_input"],
+  "request": {"provider": "claude", "model": "haiku", "prompt": {"text": "Synthetic."}, "images": [{"data": "AAAA"}]},
+  "fake": {"claude": {"version": "2.1.351 (Claude Code)"}},
+  "expect": {
+    "result": {"status": "failed", "error": {"code": "unsupported_input"}, "text": null},
+    "observed": {"claude": {"invocations": []}}
+  }
+}

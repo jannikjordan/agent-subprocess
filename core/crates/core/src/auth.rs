@@ -14,6 +14,8 @@ use std::ffi::OsString;
 use std::path::Path;
 use tokio::time::Instant;
 
+pub(crate) mod guard;
+
 const MAX_STATUS_BYTES: usize = 65_536;
 const CODEX_PLANS: [&str; 15] = [
     "go",
@@ -41,7 +43,7 @@ pub enum LimitKind {
 }
 
 impl LimitKind {
-    const ALL: [Self; 2] = [Self::Session, Self::Weekly];
+    pub(crate) const ALL: [Self; 2] = [Self::Session, Self::Weekly];
 
     fn minutes(self) -> u32 {
         match self {
@@ -50,7 +52,7 @@ impl LimitKind {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Session => "session",
             Self::Weekly => "weekly",
@@ -489,6 +491,88 @@ async fn run_control_probe(
     }
 }
 
+struct CatalogProbe {
+    provider: Provider,
+    bytes: usize,
+    request_id: u64,
+    catalog: crate::model_catalog::CodexCatalog,
+    models: Option<Vec<crate::model_catalog::Model>>,
+}
+
+impl ControlProbe for CatalogProbe {
+    fn initial(&self) -> Vec<u8> {
+        match self.provider {
+            Provider::Codex => rpc(&[initialize_request(1)]),
+            Provider::Claude => control("catalog", json!({"subtype": "initialize"})),
+        }
+    }
+
+    fn handle(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
+        use crate::model_catalog::{CodexCatalog, claude_models, unavailable};
+        self.bytes += record.len();
+        if self.bytes > crate::model_catalog::REPLY_BUDGET {
+            return Err(unavailable());
+        }
+        let message = object(record, &Shape::Unique).map_err(|_| unavailable())?;
+        if self.models.is_some() {
+            return Ok(Reply::Nothing);
+        }
+        if self.provider == Provider::Claude {
+            if message.get("type").and_then(Value::as_str) != Some("control_response") {
+                return Ok(Reply::Nothing);
+            }
+            let response = message.get("response").ok_or_else(unavailable)?;
+            if response["request_id"] != "catalog" || response["subtype"] != "success" {
+                return Err(unavailable());
+            }
+            self.models = Some(claude_models(&response["response"])?);
+            return Ok(Reply::Close);
+        }
+        if message.get("id").is_none() && message.get("method").is_some_and(Value::is_string) {
+            return Ok(Reply::Nothing);
+        }
+        if message.get("id").and_then(Value::as_u64) != Some(self.request_id)
+            || message.contains_key("error") || !message.get("result").is_some_and(Value::is_object)
+        {
+            return Err(unavailable());
+        }
+        let mut frames = Vec::new();
+        let cursor = if self.request_id == 1 {
+            frames.push(initialized_notification());
+            None
+        } else if let Some(cursor) = self.catalog.page(&message["result"])? {
+            Some(cursor)
+        } else {
+            self.models = Some(std::mem::take(&mut self.catalog).inventory());
+            return Ok(Reply::Close);
+        };
+        self.request_id += 1;
+        frames.push(json!({"id": self.request_id, "method": "model/list", "params": CodexCatalog::params(cursor.as_deref())}));
+        Ok(Reply::Send(rpc(&frames)))
+    }
+}
+
+pub(crate) async fn inventory_models(
+    provider: Provider,
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<Vec<crate::model_catalog::Model>> {
+    let launch = match provider {
+        Provider::Codex => account_launch(provider, cwd)?,
+        Provider::Claude => claude_usage_launch(),
+    };
+    let argv = command(argv, launch.argv());
+    let mut probe = CatalogProbe { provider, bytes: 0, request_id: 1, catalog: Default::default(), models: None };
+    let budget = deadline.min(Instant::now() + std::time::Duration::from_secs(5));
+    match run_control_probe(&argv, cwd, &mut probe, hook_label!("account"), stop, budget).await {
+        Ok(0) => probe.models.ok_or_else(|| crate::model_catalog::unavailable().into()),
+        Err(error) if is_cancelled(&error) || (error.code() == Some("timeout") && budget == deadline) => Err(error),
+        _ => Err(crate::model_catalog::unavailable().into()),
+    }
+}
+
 fn is_cancelled(error: &Error) -> bool {
     error.code() == Some("cancelled")
 }
@@ -605,8 +689,23 @@ pub(crate) async fn claude_account(
     deadline: Instant,
     bound_store: Option<&crate::claims::Store>,
 ) -> Result<ClaudeAccount> {
-    let mut status = Vec::new();
+    claude_account_with(argv, cwd, stop, deadline, bound_store, None).await
+}
+
+async fn claude_account_with(
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+    bound_store: Option<&crate::claims::Store>,
+    cleanup: Option<&crate::operation::RunCleanup<'_>>,
+) -> Result<ClaudeAccount> {
+    let usage_guard = cleanup.is_some();
+    // The record handler and the cleanup observer run in sequence, but both
+    // need access to the reply before the probe releases process ownership.
+    let status = std::sync::Mutex::new(Vec::new());
     let mut collect = |record: &[u8]| {
+        let mut status = status.lock().unwrap();
         if status.len() + record.len() > MAX_STATUS_BYTES {
             return Err(unverified());
         }
@@ -631,14 +730,35 @@ pub(crate) async fn claude_account(
         cwd,
         input: Vec::new(),
         interactive: false,
-        records: crate::process::RecordMode::Json,
+        records: if usage_guard { crate::process::RecordMode::BoundedJson(MAX_STATUS_BYTES) } else { crate::process::RecordMode::Json },
         label: hook_label!("account"),
     };
-    let exit_code = run_child(invocation, &mut collect, stop, deadline, None)
-        .await?
-        .complete()?
-        .code;
-    let data = object(&status, &CLAUDE_STATUS)?;
+    let exit_code = if let Some(cleanup) = cleanup {
+        let diagnose = |exit: &crate::process::Exit| {
+            let status = status.lock().unwrap();
+            match decode_guarded_claude_status(&status, exit.code) {
+                Ok((_, ClaudeAccount::Out)) => Some(signed_out(Provider::Claude)),
+                Ok((_, ClaudeAccount::Ineligible)) => Some(subscription_required()),
+                Ok((_, ClaudeAccount::Eligible(_))) => None,
+                Err(failure) => Some(failure),
+            }
+        };
+        guard::run_probe(invocation, &mut collect, stop, deadline, cleanup, diagnose)
+            .await?
+            .code
+    } else {
+        run_child(invocation, &mut collect, stop, deadline, None).await?.complete()?.code
+    };
+    let status = status.into_inner().unwrap();
+    let data = if usage_guard {
+        let (data, account) = decode_guarded_claude_status(&status, exit_code)?;
+        if !matches!(account, ClaudeAccount::Eligible(_)) {
+            return Ok(account);
+        }
+        data
+    } else {
+        object(&status, &CLAUDE_STATUS)?
+    };
     if let Some(store) = bound_store {
         let path = data
             .get("configDirectory")
@@ -659,6 +779,17 @@ pub(crate) async fn claude_account(
         .await??;
     }
     decode_claude_account(&data, exit_code, bound_store.is_some()).map_err(Into::into)
+}
+
+fn decode_guarded_claude_status(
+    status: &[u8],
+    code: i32,
+) -> std::result::Result<(Map<String, Value>, ClaudeAccount), Failure> {
+    let Value::Object(data) = guard::strict_record(status, MAX_STATUS_BYTES)? else {
+        return Err(guard::probe_failed());
+    };
+    let account = decode_claude_account(&data, code, true)?;
+    Ok((data, account))
 }
 
 fn decode_claude_account(
@@ -701,6 +832,25 @@ fn decode_claude_account(
     }
 }
 
+pub(crate) async fn check_app_tools_subscription(
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+    store: &crate::claims::Store,
+) -> Result<()> {
+    let account = claude_account(argv, cwd, stop, deadline, Some(store)).await?;
+    claude_subscription_plan(account).map(|_| ())
+}
+
+fn claude_subscription_plan(account: ClaudeAccount) -> Result<String> {
+    match account {
+        ClaudeAccount::Out => Err(signed_out(Provider::Claude).into()),
+        ClaudeAccount::Ineligible => Err(subscription_required().into()),
+        ClaudeAccount::Eligible(plan) => Ok(plan),
+    }
+}
+
 async fn check_claude(
     argv: &[OsString],
     cwd: &Path,
@@ -708,11 +858,7 @@ async fn check_claude(
     deadline: Instant,
     include_usage: bool,
 ) -> Result<Subscription> {
-    let plan = match claude_account(argv, cwd, stop, deadline, None).await? {
-        ClaudeAccount::Out => return Err(signed_out(Provider::Claude).into()),
-        ClaudeAccount::Ineligible => return Err(subscription_required().into()),
-        ClaudeAccount::Eligible(plan) => plan,
-    };
+    let plan = claude_subscription_plan(claude_account(argv, cwd, stop, deadline, None).await?)?;
     let mut limits = Vec::new();
     if include_usage {
         let mut probe = ClaudeUsageRead {
@@ -743,6 +889,58 @@ async fn check_claude(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_catalog_rejects_duplicate_members_in_native_replies() {
+        for (provider, id, record) in [
+            (Provider::Codex, 1, br#"{"id":2,"id":1,"result":{}}"#.as_slice()),
+            (Provider::Codex, 2, br#"{"id":2,"result":{"data":[],"nextCursor":"first","nextCursor":null}}"#.as_slice()),
+            (Provider::Codex, 2, br#"{"id":2,"result":{"data":[{"id":"one","id":"two"}],"nextCursor":null}}"#.as_slice()),
+            (Provider::Claude, 1, br#"{"type":"control_response","response":{"request_id":"other","request_id":"catalog","subtype":"success","response":{"models":[]}}}"#.as_slice()),
+        ] {
+            let mut probe = CatalogProbe {
+                provider, bytes: 0, request_id: id, catalog: Default::default(), models: None,
+            };
+            assert!(matches!(probe.handle(record), Err(error) if error.code == crate::model_catalog::UNAVAILABLE));
+        }
+    }
+
+    #[tokio::test]
+    async fn model_catalog_probes_close_without_a_prompt() {
+        crate::process::start_test_spawner();
+        for (provider, script, expected) in [
+            (Provider::Codex, vec![
+                json!({"expect":{"id":1,"method":"initialize"}}),
+                json!({"send":{"id":1,"result":{}}}),
+                json!({"expect":{"method":"initialized"}}),
+                json!({"expect":{"id":2,"method":"model/list","params":{"cursor":null}}}),
+                json!({"send":{"id":2,"result":{"data":[],"nextCursor":"next"}}}),
+                json!({"expect":{"id":3,"method":"model/list","params":{"cursor":"next"}}}),
+                json!({"send":{"id":3,"result":{"data":[{"id":"gpt-6.2-sol","model":"gpt-6.2-sol",
+                    "displayName":"Sol","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low"}]}],"nextCursor":null}}}),
+                json!({"expect_eof": true}),
+            ], "gpt-6.2-sol"),
+            (Provider::Claude, vec![
+                json!({"expect":{"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}}}),
+                json!({"send":{"type":"control_response","response":{"request_id":"catalog","subtype":"success",
+                    "response":{"models":[{"value":"sonnet[1m]","resolvedModel":"claude-sonnet-test[1m]",
+                    "displayName":"Haiku","supportedEffortLevels":["low"]}]}}}}),
+                json!({"expect_eof": true}),
+            ], "claude-sonnet-test[1m]"),
+        ] {
+            let directory = crate::operation::probe_directory(provider).unwrap();
+            let scenario = directory.path().join("catalog.json");
+            std::fs::write(&scenario, json!({"session":{"script":script}}).to_string()).unwrap();
+            let argv = [crate::evidence::schema_fake_cli().as_os_str().to_owned(), scenario.into_os_string()];
+            let (_cancel, stop) = crate::process::stop_channel();
+            let models = inventory_models(provider, &argv, directory.path(), &stop,
+                Instant::now() + std::time::Duration::from_secs(10)).await.unwrap();
+            let models = json!(models);
+            assert_eq!(models[0]["id"], expected);
+            assert_eq!(models[0]["effort_levels"], json!(["low"]));
+            assert!(models[0]["context_window"].is_null());
+        }
+    }
 
     #[test]
     fn account_probe_uses_the_stable_handshake_and_reads_without_refresh() {

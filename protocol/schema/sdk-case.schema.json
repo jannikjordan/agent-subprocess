@@ -278,6 +278,9 @@
         "resume_session_id": {"description": "RunRequest.resume_session_id.", "type": "string"},
         "output_schema_json": {"$ref": "conformance-case.schema.json#/$defs/output_schema_json"},
         "answer_deltas": {"$ref": "run.schema.json#/properties/answer_deltas"},
+        "max_used_percent": {"$ref": "run.schema.json#/properties/max_used_percent"},
+        "on_unavailable": {"$ref": "run.schema.json#/properties/on_unavailable"},
+        "images": {"$ref": "run.schema.json#/properties/images"},
         "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
         "reports": {"$ref": "conformance-case.schema.json#/$defs/run_request/properties/reports"},
         "opt_in": {
@@ -320,6 +323,7 @@
         "error": {"$ref": "#/$defs/error"},
         "text": {"$ref": "conformance-case.schema.json#/$defs/optional_string"},
         "structured_output_json": {"$ref": "conformance-case.schema.json#/$defs/structured_output_json"},
+        "usage_summary": {"$ref": "common.schema.json#/$defs/run_usage"},
         "text_repeat": {
           "description": "The expected text of a succeeded result as a repeated string, for an answer too large to write out. Excludes text.",
           "type": "object",

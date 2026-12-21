@@ -9,6 +9,22 @@ The JSON Schemas in [`protocol/schema`](../protocol/schema) are the
 normative message definitions. This page explains how the messages fit
 together. Where the two disagree, fix whichever is wrong in the same change.
 
+## Model catalog extensions
+
+A core advertising `model_catalog` accepts `include_models: true` on
+`list_providers` for run inventory. This defaults an omitted operation to
+`run`. Auth and interactive inventory ignore the flag. Each provider entry
+in a requested inventory carries either `models` (possibly empty) or
+`model_catalog_error`. Model entries include both picker `id` and launch
+selector `model`.
+
+A core advertising `codex_model_aliases` accepts a Codex run with
+`"model_selector": {"family": "luna"}` in place of `model`. The two fields
+are mutually exclusive. Plain `model` always selects a literal. Catalog
+refusal codes are carried in the terminal run error. The optional
+`resolved_model` reports the selected family ID or the supplied literal.
+An omitted field is valid for older cores and unresolved selections.
+
 ## Overview
 
 An SDK starts one core process per operation, by absolute path, with no
@@ -93,6 +109,24 @@ run members.
   opt-in. The core omits it when the entry has no verified features.
   Requests without opt-in fields see the same statuses, codes, events,
   result fields and provider arguments as before.
+- The SDK adds `run_usage:true` to a run request when `hello.features`
+  lists `run_usage`. The core then may send `event.kind="usage"` and
+  `finished.result.usage_summary`. The usage event requires `usage_summary`
+  and omits `text`, `activity` and `report`. Other event kinds cannot carry
+  the summary. Both payloads use the same seven nullable unsigned 64-bit counts.
+  Requests without the opt-in receive legacy frames.
+- A positive `max_turns` integer requires `max_turns` in hello. The core
+  accepts exact integral JSON numbers such as `1.0`. The number token uses
+  the [shared exact decimal limits](#structured-output), including a 64-byte
+  limit on its spelling. Omit the
+  field by default. An older core receives no request when a cap is set.
+  A core that refuses the cap sends `limit_unsupported` with a remedy.
+  A verified cutoff sends `failed` with `limit_turns`, `limits_hit` set
+  to `["max_turns"]` and `partial_text` set to the bounded answer earned
+  before cutoff. Both fields are required for that outcome. The wire schema
+  caps `partial_text` at 4,194,304 Unicode characters. The core enforces a
+  4 MiB UTF-8 answer budget when building the text. These codes
+  and fields require the request opt-in and do not change protocol major 1.
 - `answer_deltas=true` requires the `answer_deltas` hello bit. SDKs omit false;
   the core treats an explicit false as absent and rejects non-booleans.
   This bit adds a run selector, with no new event kind. Default Claude
@@ -120,6 +154,18 @@ run members.
   [opening](#opening) for retention checks. The release does not implement
   `reports` or `output_schema`. Later cores list both; see
   [structured output](#structured-output) and [task reports](#task-reports).
+
+A usage event replaces the previous reading. An all-null observation clears
+it. The core retains accepted accounting before trying to enqueue the event
+and omits the terminal summary if every count is unknown. A terminal result
+from the core is authoritative, including when it omits the summary. If the
+SDK must synthesize a terminal result, it uses the latest validated reading.
+The SDK keeps received usage events through ordinary queue overflow.
+A full usage reserve coalesces its newest pending event into the latest snapshot.
+The terminal frame bypasses this reserve.
+Discovery rows for `run_usage` and `live_usage` use the existing
+`[feature, profile, retention]` shape and qualify default options.
+Request tags are local to the SDK and have no wire representation.
 
 ## Handshake
 
@@ -211,7 +257,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.11.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
+{"type":"hello","protocol":1,"core_version":"0.12.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","model_catalog","codex_model_aliases"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -263,6 +309,9 @@ counts toward the deadline. The field is absent on failure and on
 ordinary runs. An invalid schema gives `invalid_request`. An invalid,
 missing or ambiguous final object after otherwise successful completion
 gives `output_invalid`. Native framing defects retain `protocol_error`.
+A resumed Claude launch preserves `session_not_found` when its startup
+diagnostic identifies the exact requested session. A structured result
+must come from the current primary invocation.
 A malformed or unsolicited structured result from the core gives
 `core_error`. [Provider handling](providers.md#structured-output)
 
@@ -278,15 +327,17 @@ the route's live evidence and returns `unsupported_setting` with the
 remedy before validating the spec, the workspace or the CLI. On an
 eligible route an invalid spec is `invalid_request`, and a CLI whose
 help lacks the instruction option is `unsupported_setting` naming it.
-Only fresh ephemeral `prompt_only` Codex runs on macOS have live
-evidence; release cores refuse every other reports request before any
-CLI starts.
+Fresh ephemeral `prompt_only` Codex runs have live evidence on macOS,
+Linux x64 and Windows 11. Claude requires the full fresh ephemeral,
+fresh persistent and resume sequence to qualify on a platform.
 
 The core adds one fixed instruction built from the declared names and
 types. The model may then put a line `@@report {"name":...,"fields":{...}}`
 in its primary answer. The core turns each accepted line into a `report`
 event and strips it from answer text and the result. Malformed, quoted,
-undeclared or nested lines stay text. A `report` event carries `report`
+undeclared or nested lines in the current answer stay text. Claude's
+foreign-session, nested and replayed records cannot mutate answer or result
+state. Tool-profile checks still apply to those records. A `report` event carries `report`
 with `name` and exactly the declared `fields`, and `text` and `activity`
 are null. Strings hold at most 1024 UTF-8 bytes and numbers keep their
 exact decimal value. Reports are provisional display data: a model can
@@ -661,7 +712,7 @@ A peer advertising `interactive_event_credit` also supports the optional
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id` |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.11.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools"]}
+{"type":"hello","protocol":1,"core_version":"0.12.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","model_catalog","codex_model_aliases"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -1690,8 +1741,10 @@ Ordinary run events retain their existing lossy 128-event SDK allowance.
 Configured runs seal commands with the same `commands_done` barrier before draining
 remaining events. A successful run uses `closed` in this control barrier and
 `succeeded` in its final run result; the SDK validates their equivalent outcomes.
-Failed run barriers carry the final error code. Older cores without the advertised
-credit capability keep the legacy configured control path.
+Failed run barriers carry the final error code. Configured run barriers accept
+the shared error codes, `limit_unsupported` and model selection errors.
+Older cores without the advertised credit capability keep the legacy configured
+control path.
 
 ## Native tool selections
 
@@ -1738,3 +1791,62 @@ Every terminal result carries independent states for mutation and helper
 teardown. Partial dispatch or loss of the terminal envelope may leave
 both states uncertain. See [the SDK workflow](integration.md#maintain-native-workspace-trust)
 for admission and recovery.
+
+## App tools and tool inventory
+
+A core that implements the app profile advertises `app_tools` in
+`hello.features`. Require it before sending a run with
+`permissions: "app_tools"`, `host_policy_attested: true` and
+`app_tools: {command, args, allowed_tools, native_tools}`. The latter two
+lists refer to the unqualified app MCP tool names and exact native tool
+names respectively. `args` and the native list default to empty. The
+profile accepts ephemeral Claude runs only. Both app config fields are
+exclusive to this profile and are forbidden on `open_session`.
+
+The core assigns the MCP server `app` and checks same-process
+`initialize` and `mcp_status` replies before writing the user frame.
+The profile opts into `event(kind="app_tool")` with
+`app_tool: {name, call_id, phase, is_error?}`. Result phases include
+`is_error`. Call and denial phases omit it.
+
+When hello lists `tool_inventory`, the SDK sends `tool_inventory: true`
+to receive `event(kind="tool_inventory")`. The event's `tool_inventory`
+object carries `native_tools` and `mcp_servers`. Each server has
+`name`, `status`, `source` and `tools`. An unknown native or server
+tool list or unknown source is `null`. The latest usable observation is
+available on the result when known and requested. An absent result member means
+unavailable. The SDK can use an older core with the inventory unavailable.
+Claude `app_tools` runs report MCP inventory from `mcp_status` before the
+prompt. Other Claude runs use the inventory in `system/init` for
+reporting only, just after the prompt.
+Both event kinds use the ordinary run event sequence and truncation rules.
+
+## Subscription headroom and image input
+
+`usage_headroom` and `image_input` are independent hello capabilities.
+A run that uses both requires both bits. The SDK writes no request when a
+required bit is missing. Both opt-ins keep `prompt` as a string and use
+the existing run lifecycle.
+
+- `max_used_percent` is an object containing `session`, `weekly`, or
+  both. Values are finite numbers from 0 to 100. `on_unavailable` is
+  `"refuse"` by default and may be `"allow"`. Empty, absent or null
+  thresholds disable the policy. When disabled, the SDK omits both fields.
+  The terminal `usage_readings` array uses rate-limit window objects.
+  It contains unique requested windows in session then weekly order,
+  with durations 300 and 10080 minutes and a verified reset. No readings
+  means the field is omitted. An over-threshold reading requires
+  `usage_headroom` and takes precedence over a missing window.
+- `images` is a nonempty ordered array of closed objects with a
+  `data` string containing canonical padded base64. The SDK omits an
+  empty tuple. Duplicate members and invalid envelopes fail before
+  routing. The frame limit includes the newline, deadline slot and any
+  negotiated extension.
+- `finished.result.image_cleanup_error` is a closed object containing
+  `code: "image_cleanup_failed"` and either `reason: "process_unsettled"`
+  or `reason: "private_residue"`. It is valid only on a failed,
+  timed-out or cancelled image request. The SDK rejects an unsolicited
+  or malformed reading, guard error or cleanup field.
+
+See [the session contract](session-contract.md#subscription-usage-guard)
+and [qualification ledger](verification.md#subscription-usage-guard).

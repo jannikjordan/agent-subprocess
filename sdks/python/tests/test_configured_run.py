@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from _binaries import fake_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar
-from agent_subprocess import Client, Prompt, RunRequest, RunSettingError
+from agent_subprocess import Client, Prompt, RunRequest, RunSettingError, RunUsage
 from agent_subprocess import _client, _core, _protocol_tables, _run_rules
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
 from test_operation_discovery import entry, statuses
@@ -102,6 +102,7 @@ class ConfiguredSelectionTest(unittest.TestCase):
         generator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(generator)
         rows = json.loads((root / 'protocol/run-evidence.json').read_text())
+        rows['usage_routes'] = []
         for row in rows['configured_routes']:
             row.update(status='PROVISIONAL', enabled=False)
         with tempfile.TemporaryDirectory() as directory:
@@ -145,19 +146,24 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
         await self.reply_case(False)
 
     async def test_configured_credit_reply_and_barrier(self):
-        await self.reply_case(True)
+        await self.reply_case(True, usage=True)
 
     async def test_configured_tool_only_result_preserves_the_approval_receipt(self):
         await self.reply_case(True, text='')
 
-    async def reply_case(self, credited, text='Answer'):
+    async def reply_case(self, credited, text='Answer', usage=False):
         for provider in ('claude', 'codex'):
             with self.subTest(provider=provider):
                 async with self.case_directory() as directory:
                     root = Path(directory).resolve()
                     binary = root / ('test-core.exe' if os.name == 'nt' else 'test-core')
+                    features = ['run_user_cli']
+                    if credited:
+                        features.append('interactive_event_credit')
+                    if usage:
+                        features.append('run_usage')
                     steps = [
-                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=['run_user_cli', *(['interactive_event_credit'] if credited else [])])},
+                        {'emit': dict(type='hello', protocol=1, core_version='0.6.0', features=features)},
                         {'read_stdin': {'lines': 1}},
                         {'emit': control(provider, 1, 'approval_request', request_id='a1', kind='tool', decisions=['allow', 'deny'], preview_complete=True, action={'tool': 'Write', 'input': {}, 'paths': []})},
                         {'read_stdin': {'lines': 1}},
@@ -169,25 +175,35 @@ class ConfiguredPublicRunTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestC
                         steps.append({'emit': dict(type='commands_done', session_ref=RUN, provider=provider, last_sequence=3, ordinary_count=1, close_id=None, status='closed', error_code=None)})
                     if text:
                         steps.append({'emit': dict(type='event', run_id=RUN, provider=provider, sequence=4, kind='answer_snapshot', text=text)})
-                    steps.append({'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider, status='succeeded', text=text, error=None))})
+                    summaries = {'usage_summary': {'turns': 1}} if usage else {}
+                    if usage:
+                        steps.append({'emit': dict(type='event', run_id=RUN, provider=provider,
+                                                   sequence=4 + bool(text), kind='usage', **summaries)})
+                    steps.append({'emit': dict(type='finished', result=dict(run_id=RUN, provider=provider,
+                                  status='succeeded', text=text, error=None, **summaries))})
                     install_sidecar(fake_core(), binary, {'stdin': 'on_demand', 'steps': steps}, 'observed.jsonl')
                     evidence = frozenset({('run_user_cli', provider, _run_rules.host_os(), 'user_cli', 'ephemeral')})
                     ids = iter([RUN, 'reply'])
                     with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(_protocol_tables, 'RUN_EVIDENCE', evidence), patch.object(_client.uuid, 'uuid4', side_effect=lambda: SimpleNamespace(hex=next(ids))):
-                        request = RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli', workspace_trusted=True)
+                        request = RunRequest(provider, root, Prompt.text('Synthetic'), permissions='user_cli',
+                                             workspace_trusted=True, tags={'job': 'approval-tag'})
                         async with Client().start(request) as run:
                             events = []
                             async with asyncio.timeout(15):
                                 async for event in run.events():
                                     events.append(event.kind)
+                                    self.assertEqual(event.tags, request.tags)
                                     if event.kind == 'approval_request':
                                         receipt = await run.reply(event.request_id, 'allow')
                                         self.assertEqual(receipt.outcome, 'accepted')
+                                        self.assertIs(receipt.tags, event.tags)
                                 result = await run.wait()
                             self.assertEqual(result.status, 'succeeded', result.error)
                             self.assertEqual(result.text, text)
+                            self.assertEqual(result.usage_summary, RunUsage(turns=1) if usage else None)
                             self.assertEqual(events, ['approval_request', 'approval_resolved', 'command_result',
-                                                      *(['answer_snapshot'] if text else []), 'finished'])
+                                                      *(['answer_snapshot'] if text else []),
+                                                      *(['usage'] if usage else []), 'finished'])
 
     async def test_configured_codex_workspace_untrusted_survives_sdk_transport(self):
         from _scenarios import install_fake, observations

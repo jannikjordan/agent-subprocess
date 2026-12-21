@@ -177,6 +177,17 @@ pub(super) fn orphan_adoption_available() -> bool {
 /// orphan adopted while a pass runs is caught by the next `waitid`.
 #[cfg(target_os = "linux")]
 pub fn orphans_gone() -> bool {
+    check_orphans(true)
+}
+
+/// Reap exited orphans while observing whether living ones exit on their own.
+#[cfg(target_os = "linux")]
+pub(super) fn orphans_settled() -> bool {
+    check_orphans(false)
+}
+
+#[cfg(target_os = "linux")]
+fn check_orphans(terminate: bool) -> bool {
     if !ADOPTS_ORPHANS.load(Ordering::SeqCst) {
         return true;
     }
@@ -201,7 +212,7 @@ pub fn orphans_gone() -> bool {
             break;
         }
     }
-    if let Ok(children) = own_children() {
+    if terminate && let Ok(children) = own_children() {
         for pid in children {
             // Confirm these are still direct children without reaping. The
             // held registry excludes other reapers until signalling is done.
@@ -1632,6 +1643,13 @@ impl Tree {
     /// the cleanup ends: by PID before the gate opened, as a confirmed group
     /// after.
     pub async fn start(&mut self) -> crate::failure::Result<()> {
+        self.start_with(None).await
+    }
+
+    pub(super) async fn start_with(
+        &mut self,
+        before_exec: Option<std::pin::Pin<Box<dyn std::future::Future<Output = crate::failure::Result<()>> + Send + '_>>>,
+    ) -> crate::failure::Result<()> {
         let Some(status) = self.status.as_mut() else {
             return Ok(());
         };
@@ -1656,6 +1674,9 @@ impl Tree {
             }
             if let Some(delay) = self.gate_delay {
                 tokio::time::sleep(delay).await;
+            }
+            if let Some(check) = before_exec {
+                check.await?;
             }
             if PANICKING.load(Ordering::SeqCst) {
                 return Err(io::Error::other("the core is stopping").into());

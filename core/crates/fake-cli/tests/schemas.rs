@@ -187,6 +187,36 @@ fn protocol_error_reference_lists_session_reasons() {
 }
 
 #[test]
+fn app_tools_rejects_configured_launch_fields_and_wrong_error_pairs() {
+    let registry = registry();
+    let run = validator(&registry, "run.schema.json");
+    let request = json!({
+        "type":"run", "run_id":"synthetic", "provider":"claude", "cwd":"/w", "prompt":"Fixture",
+        "permissions":"app_tools","deadline_seconds": 1, "host_policy_attested":true,
+        "app_tools":{"command":"/synthetic/server", "allowed_tools":["ping"]}
+    });
+    assert!(run.is_valid(&request));
+    for field in ["approval_mode", "acknowledge_unrestricted", "env_passthrough", "trust_workspace"] {
+        let mut frame = request.clone();
+        frame[field] = Value::Null;
+        assert!(!run.is_valid(&frame), "{field}");
+    }
+    let finished = validator(&registry, "finished.schema.json");
+    for (reason, correct, wrong) in [
+        ("enrollment_changed", "unsupported_setting", "provider_error"),
+        ("app_server_lost", "provider_error", "unsupported_setting"),
+    ] {
+        let mut result = json!({"type":"finished","result":{
+            "run_id":"synthetic","provider":"claude","status":"failed","text":null,
+            "error":{"code":correct,"reason":reason,"message":"Fixture"}
+        }});
+        assert!(finished.is_valid(&result));
+        result["result"]["error"]["code"] = json!(wrong);
+        assert!(!finished.is_valid(&result));
+    }
+}
+
+#[test]
 fn invalid_frames_are_rejected() {
     let registry = registry();
     let validator = validator(&registry, "message.schema.json");
@@ -1084,6 +1114,14 @@ impl ReferenceCodec<'_> {
         let credited = context["event_credit"] == true;
         match kind {
             "commands_done" if member == "session" && credited && identity(&frame) => {
+                let definitions = &self.common_schema["$defs"];
+                if definitions["configured_run_only_error_code"]["enum"]
+                    .as_array()
+                    .expect("configured run error codes")
+                    .contains(&frame["error_code"])
+                {
+                    return Err("configured run error code on an interactive barrier".into());
+                }
                 let count = frame["ordinary_count"]
                     .as_u64()
                     .ok_or("invalid receipt count")? as usize;
@@ -2060,5 +2098,21 @@ fn invalid_utf8_cases_fail_only_strict_decoding() {
             message.is_valid(&frame),
             "{name}: replacement decoding gives an invalid frame, so it would not be caught"
         );
+    }
+}
+
+#[test]
+fn image_schema_accepts_only_the_decoded_cap_at_the_final_encoded_length() {
+    let registry = registry();
+    let validator = validator(&registry, "message.schema.json");
+    let prefix = "A".repeat(1_398_100);
+    let mut frame = json!({
+        "type":"run", "run_id":"image", "provider":"claude", "cwd":"/workspace",
+        "prompt":"Synthetic.", "permissions":"prompt_only", "deadline_seconds":2,
+        "images":[{"data":""}],
+    });
+    for (ending, valid) in [("AA==", true), ("AAA=", false), ("AAAA", false), ("AQ==\n", false)] {
+        frame["images"][0]["data"] = json!(format!("{prefix}{ending}"));
+        assert_eq!(validator.is_valid(&frame), valid, "final quartet {ending:?}");
     }
 }

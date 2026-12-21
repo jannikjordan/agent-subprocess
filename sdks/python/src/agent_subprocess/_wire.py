@@ -14,6 +14,7 @@ underlying exception, so no traceback or exception chain carries them.
 from __future__ import annotations
 
 import decimal
+import base64
 import json
 import os
 import re
@@ -28,8 +29,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from . import _protocol_tables
 from ._run_rules import invalid_selector
 from ._models import (
+    AppToolEvent,
+    McpServer,
+    ToolInventory,
     Prompt,
     Provider,
+    ModelInfo,
     ProviderInfo,
     RateLimitWindow,
     ReportSpec,
@@ -39,6 +44,7 @@ from ._models import (
     RunEvent,
     RunRequest,
     RunResult,
+    RunUsage,
     TaskReport,
     _ModelSelection,
 )
@@ -78,6 +84,15 @@ _RFC_3339 = re.compile(
 _EVENT_KINDS = ("started", "activity", "answer_delta", "answer_snapshot")
 # Opt-in request fields and the feature `hello` must list for each.
 _OPT_IN_FIELDS = {
+    "model_selector": "codex_model_aliases",
+    "run_usage": "run_usage",
+    "max_turns": "max_turns",
+    "max_used_percent": "usage_headroom",
+    "on_unavailable": "usage_headroom",
+    "images": "image_input",
+    "app_tools": "app_tools",
+    "host_policy_attested": "app_tools",
+    "tool_inventory": "tool_inventory",
     "output_schema": "output_schema",
     "session": "session",
     "resume_session_id": "session",
@@ -107,14 +122,32 @@ def _reject(_value: object) -> bool:
 
 # Values a core sends only for a request that carried the opt-in field named
 # here (docs/protocol.md, Versioning). Unsolicited, each is a frame error.
-_OPT_IN_EVENT_KINDS = {"report": "reports"}
-_OPT_IN_EVENT_MEMBERS = {"report": "reports"}
+_OPT_IN_EVENT_KINDS = {"report": "reports", "usage": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"}
+_OPT_IN_EVENT_MEMBERS = {"report": "reports", "usage_summary": "run_usage", "tool_inventory": "tool_inventory", "app_tool": "app_tools"}
 _OPT_IN_ERROR_CODES = {
+    "model_catalog_unavailable": "model_selector",
+    "unknown_model_family": "model_selector",
+    "model_family_unverifiable": "model_selector",
+    "model_effort_unsupported": "model_selector",
+    "model_selection_mismatch": "model_selector",
     "output_invalid": "output_schema",
     "session_not_found": "resume_session_id",
     "session_busy": "resume_session_id",
+    "limit_turns": "max_turns",
+    "usage_headroom": "max_used_percent",
+    "usage_unavailable": "max_used_percent",
+    "usage_probe_failed": "max_used_percent",
+    "unsupported_input": "images",
+    "image_validation_failed": "images",
+    "image_cleanup_failed": "images",
 }
-_OPT_IN_RESULT_FIELDS = {"structured_output": "output_schema", "artifacts": "artifact_dir"}
+_OPT_IN_RESULT_FIELDS = {
+    "structured_output": "output_schema", "artifacts": "artifact_dir", "usage_summary": "run_usage",
+    "limits_hit": "max_turns", "partial_text": "max_turns",
+    "tool_inventory": "tool_inventory",
+    "usage_readings": "max_used_percent",
+    "image_cleanup_error": "images",
+}
 _FEATURE = re.compile(r"[a-z][a-z0-9_]*")
 _RUN_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
 # How the core derives a status from the error code (docs/protocol.md).
@@ -211,14 +244,23 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
     """The opt-in fields of a run frame: only those the request sets, so a
     request that uses no feature is the same frame as before."""
     from ._models import RunSettingError
-    from ._run_rules import native_artifact_dir, native_tool_selection
+    from ._run_rules import app_tools_config, native_artifact_dir, native_tool_selection, validate_max_turns
 
+    fields: dict[str, Any] = {}
+    if request.max_used_percent:
+        fields["max_used_percent"] = dict(request.max_used_percent)
+        fields["on_unavailable"] = request.on_unavailable
     try:
+        if (app_tools := app_tools_config(request)) is not None:
+            return {**fields, "app_tools": app_tools, "host_policy_attested": True}
         tools = native_tool_selection(request.native_tools)
         artifact_dir = native_artifact_dir(request.artifact_dir, tools)
+        if request.max_turns is not None:
+            validate_max_turns(request.max_turns)
     except RunSettingError as error:
         raise WireError(error.code, error.message, error.reason, error.tool, error.remedy) from None
-    fields: dict[str, Any] = {}
+    if request.max_turns is not None:
+        fields["max_turns"] = request.max_turns
     if tools:
         fields["native_tools"] = list(tools)
     if artifact_dir is not None:
@@ -295,13 +337,22 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
         code = "invalid_request" if schema is not None else "unsupported_setting"
         raise WireError(code, "Unknown permission profile.")
     opt_ins = run_opt_ins(request)
+    if prompt.images:
+        opt_ins["images"] = [{"data": base64.b64encode(image.data).decode("ascii")} for image in prompt.images]
+    model_fields = _model_fields(request)
+    if type(request.model_literal) is not bool:
+        raise _bad_request("model_literal must be a boolean.")
+    model = model_fields["model"]
+    if request.provider == "codex" and not request.model_literal and model and re.fullmatch(r"[a-z]+", model):
+        model_fields.pop("model")
+        opt_ins["model_selector"] = {"family": model}
     frame: dict[str, Any] = {
         "type": "run",
         "run_id": run_id,
         "provider": _provider(request.provider, launch=True),
         "cwd": _working_directory(request.cwd),
         "prompt": prompt.content,
-        **_model_fields(request),
+        **model_fields,
         "permissions": request.permissions,
         "deadline_seconds": _deadline(request.deadline_seconds),
         **opt_ins,
@@ -339,6 +390,7 @@ def encode_list_providers(
     deadline_seconds: float,
     executables: Mapping[Provider, object] | None = None,
     operation: str | None = None,
+    include_models: bool = False,
 ) -> bytes:
     """Encode the `list_providers` frame, with its trailing newline."""
     if not isinstance(include_usage, bool):
@@ -348,6 +400,9 @@ def encode_list_providers(
         "include_usage": include_usage,
         "deadline_seconds": _deadline(deadline_seconds),
     }
+    if include_models and operation in (None, "run"):
+        frame["include_models"] = True
+        operation = "run"
     if operation is not None:
         if operation not in ("run", "interactive", "auth"):
             raise _bad_request("operation must be run, interactive or auth.")
@@ -1152,9 +1207,53 @@ _ERROR = {
 _OPTIONAL_ERROR = Field(_is_optional_object, inner=_ERROR)
 _INVENTORY_ERROR = Field(
     _is_optional_object,
-    inner={**_ERROR, **{key: _FORBIDDEN for key in ("reason", "tool", "remedy")}, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - _OPT_IN_ERROR_CODES.keys())))},
+    inner={**_ERROR, **{key: _FORBIDDEN for key in ("reason", "tool", "remedy")}, "code": Field(_one_of(*(_protocol_tables.ERROR_CODES - (_OPT_IN_ERROR_CODES.keys() | {"limit_unsupported"}))))},
 )
+class _ClosedMembers(dict[str, Field]):
+    def get(self, key: str, default: Any = None) -> Field:  # type: ignore[override]
+        return super().get(key, _FORBIDDEN)
+
+
+_USAGE_COUNTS = tuple(RunUsage.__dataclass_fields__)
+_USAGE_COUNT = _whole(0)
+_USAGE_SUMMARY = Field(_is_object, required=False, inner=_ClosedMembers({
+    name: Field(lambda value: value is None or _USAGE_COUNT(value), required=False)
+    for name in _USAGE_COUNTS
+}))
+_INVENTORY_LABEL = Field(lambda value: isinstance(value, str) and 0 < len(value) <= 256
+                         and all(ord(c) >= 32 and not 127 <= ord(c) <= 159 for c in value))
+_INVENTORY_NAMES = Field(
+    lambda value: value is None or isinstance(value, list) and len(value) <= 1024
+    and all(_INVENTORY_LABEL.check(item) for item in value),
+    inner=(None,),
+)
+_TOOL_INVENTORY = Field(_is_object, required=False, inner=_ClosedMembers({
+    "native_tools": _INVENTORY_NAMES,
+    "mcp_servers": Field(lambda value: isinstance(value, list) and len(value) <= 128, inner=(_ClosedMembers({
+        "name": _INVENTORY_LABEL,
+        "status": _INVENTORY_LABEL,
+        "source": Field(lambda value: value is None or _INVENTORY_LABEL.check(value)),
+        "tools": _INVENTORY_NAMES,
+    }),)),
+}))
+_APP_TOOL = Field(_is_object, required=False, inner=_ClosedMembers({
+    "name": Field(_matches(re.compile(r"[a-z][a-z0-9_]{0,63}"))),
+    "call_id": _INVENTORY_LABEL,
+    "phase": Field(_one_of("call", "result", "denied")),
+    "is_error": Field(_is_bool, required=False),
+}))
 _RESULT = {
+    "tool_inventory": _TOOL_INVENTORY,
+    "usage_summary": _USAGE_SUMMARY,
+    "image_cleanup_error": Field(_is_object, required=False, unique=True, inner=_ClosedMembers({
+        "code": Field(_one_of("image_cleanup_failed"), unique=True),
+        "reason": Field(_one_of("process_unsettled", "private_residue"), unique=True),
+    })),
+    "limits_hit": Field(lambda value: value == ["max_turns"], required=False, inner=(None,), unique=True),
+    "partial_text": Field(
+        lambda value: isinstance(value, str) and len(value) <= 4 * 1024 * 1024,
+        required=False, unique=True,
+    ),
     "run_id": Field(_matches(_RUN_ID)),
     "provider": Field(_one_of(*_PROVIDERS)),
     "status": Field(_one_of(*_RUN_STATUSES)),
@@ -1162,6 +1261,7 @@ _RESULT = {
     "error": _OPTIONAL_ERROR,
     "native_session_id": Field(_is_optional_str, required=False),
     "actual_model": Field(_is_optional_str, required=False),
+    "resolved_model": Field(_is_str, required=False),
     "usage": Field(
         _is_optional_object, required=False, inner=_EveryMember(Field(_whole(0)))
     ),
@@ -1180,7 +1280,22 @@ _WINDOW = {
     "resets_at": Field(_is_optional_str),
     "window_minutes": Field(_whole(1)),
 }
+_RESULT["usage_readings"] = Field(
+    lambda value: _is_list(value) and 1 <= len(value) <= 2,
+    required=False, unique=True, inner=(_ClosedMembers({
+        name: Field(field.check, unique=True) for name, field in _WINDOW.items()
+    }),),
+)
 _PROVIDER_INFO = {
+    "models": Field(lambda value: _is_list(value) and len(value) <= 512, required=False, inner=(_ClosedMembers({
+        "id": Field(_is_nonempty_str),
+        "model": Field(_is_nonempty_str),
+        "display_name": Field(_is_nonempty_str),
+        "effort_levels": Field(lambda value: _is_list(value) and all(map(_is_nonempty_str, value)), inner=(None,)),
+        "context_window": Field(lambda value: value is None or _whole(1)(value)),
+        "aliases": Field(lambda value: _is_list(value) and all(map(_is_nonempty_str, value)), inner=(None,)),
+    }),)),
+    "model_catalog_error": Field(_is_object, required=False, inner=_ERROR),
     "provider": Field(_one_of(*_PROVIDERS)),
     "executable": Field(_is_optional_str),
     "version": Field(_is_optional_str),
@@ -1200,10 +1315,13 @@ _HELLO = {
     "features": _FEATURE_LIST,
 }
 _EVENT = {
+    "tool_inventory": _TOOL_INVENTORY,
+    "app_tool": _APP_TOOL,
     "run_id": Field(_matches(_RUN_ID)),
     "provider": Field(_one_of(*_PROVIDERS)),
     "sequence": Field(_whole(1)),
     "kind": Field(_one_of(*_EVENT_KINDS, *_OPT_IN_EVENT_KINDS)),
+    "usage_summary": _USAGE_SUMMARY,
     "text": Field(_is_optional_str, required=False),
     "activity": Field(_is_optional_str, required=False),
     "report": Field(_is_object, required=False, inner=ExactPayload(MAX_REPORT_BYTES)),
@@ -1319,6 +1437,7 @@ class Finished:
     result: RunResult | tuple[ProviderInfo, ...] | SessionResult | AuthResult | WorkspaceTrustResult | InstallResult
     truncated: bool = False
     opt_ins: frozenset[str] = frozenset()
+    synthesized: bool = False
 
 
 def _run_error(raw: dict[str, str] | None) -> RunError | None:
@@ -1342,7 +1461,24 @@ def _timestamp(raw: str | None) -> datetime | None:
     return moment
 
 
-def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResult:
+def _run_usage(raw: dict[str, Any]) -> RunUsage:
+    return RunUsage(**{name: int(value) for name, value in raw.items() if value is not None})
+
+
+def _tool_inventory(raw: dict[str, Any]) -> ToolInventory:
+    def names(value):
+        if value is not None and len(set(value)) != len(value):
+            raise _bad_frame("The core sent duplicate tool names.")
+        return None if value is None else tuple(value)
+
+    servers = tuple(McpServer(item["name"], item["status"], item["source"], names(item["tools"]))
+                    for item in raw["mcp_servers"])
+    if len({server.name for server in servers}) != len(servers):
+        raise _bad_frame("The core sent duplicate MCP servers.")
+    return ToolInventory(names(raw["native_tools"]), servers)
+
+
+def _run_result(raw: dict[str, Any], run_id: str, provider: Provider, readings=()) -> RunResult:
     if raw["run_id"] != run_id or raw["provider"] != provider:
         raise _bad_frame("The core answered for a different run.")
     # The schema ties the text to success and the error to every other
@@ -1353,7 +1489,20 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
     )
     if raw["status"] != expected or (error is None) != (raw["text"] is not None):
         raise _bad_frame("The core sent a result that contradicts its status.")
+    cutoff = error is not None and error["code"] == "limit_turns"
+    expected_limit_fields = {"limits_hit", "partial_text"} if cutoff else set()
+    if (expected_limit_fields != raw.keys() & {"limits_hit", "partial_text"}
+            or cutoff and provider != "claude"):
+        raise _bad_frame("The core sent an inconsistent native turn cutoff.")
+    cleanup = raw.get("image_cleanup_error")
+    if (cleanup is not None and error is None) or (
+        error is not None and error["code"] == "image_cleanup_failed" and cleanup is None
+    ):
+        raise _bad_frame("The core sent an inconsistent image cleanup outcome.")
     usage = raw.get("usage")
+    summary = _run_usage(raw["usage_summary"]) if "usage_summary" in raw else None
+    if summary == RunUsage():
+        raise _bad_frame("The core sent a terminal usage summary without a count.")
     output = raw.get("structured_output")
     artifacts = tuple(
         RunArtifact(Path(item["path"]), item["media_type"], int(item["byte_count"]))
@@ -1371,9 +1520,18 @@ def _run_result(raw: dict[str, Any], run_id: str, provider: Provider) -> RunResu
         error=_run_error(error),
         native_session_id=raw.get("native_session_id"),
         actual_model=raw.get("actual_model"),
+        resolved_model=raw.get("resolved_model"),
         usage=None if usage is None else {key: int(n) for key, n in usage.items()},
         structured_output=None if output is None else output.value(),
         artifacts=artifacts,
+        usage_summary=summary,
+        limits_hit=tuple(raw.get("limits_hit", ())),
+        partial_text=raw.get("partial_text"),
+        tool_inventory=_tool_inventory(raw["tool_inventory"]) if "tool_inventory" in raw else None,
+        usage_readings=readings,
+        image_cleanup_error=None if cleanup is None else RunError(
+            "image_cleanup_failed", "Image processing could not be fully cleaned up.", reason=cleanup["reason"],
+        ),
     )
 
 
@@ -1485,6 +1643,11 @@ def _provider_info(raw: dict[str, Any], provider: Provider) -> ProviderInfo:
         usage_status=raw["usage_status"],
         error=error,
         features=tuple(raw.get("features", ())),
+        models=None if "models" not in raw else tuple(
+            ModelInfo(row["id"], row["model"], row["display_name"], tuple(row["effort_levels"]),
+                      row["context_window"], tuple(row["aliases"])) for row in raw["models"]
+        ),
+        model_catalog_error=_run_error(raw.get("model_catalog_error")),
     )
 
     object.__setattr__(result, "_feature_checks", _feature_checks(raw))
@@ -1531,9 +1694,14 @@ class InboundFrames:
         provider: Provider | None = None,
         opt_ins: frozenset[str] = frozenset(),
         reports: ReportSpec | None = None,
+        *,
+        thresholds=None,
+        on_unavailable="refuse",
     ):
         self._run = None if run_id is None or provider is None else (run_id, provider)
         self._opt_ins = opt_ins
+        self._thresholds = thresholds or {}
+        self._on_unavailable = on_unavailable
         self._operation_facts = False
         # The request's frozen types, so every report is checked against them.
         self._reports = {} if reports is None else {
@@ -1545,15 +1713,23 @@ class InboundFrames:
         self._last_sequence = 0
         self._controls = None
         self._tables = _TABLES[self._operation]
-        if "workspace_trusted" in opt_ins:
+        if "workspace_trusted" in opt_ins and not {"images", "max_used_percent"} & opt_ins:
             from ._session_wire import SessionFrames, _TABLES as session_tables
             self._tables = {**self._tables, "session_event": session_tables["session_event"], "commands_done": session_tables["commands_done"]}
-            self._controls = SessionFrames(*self._run, ephemeral=True)
+            self._controls = SessionFrames(*self._run, ephemeral=True, configured_run=True)
             self._controls._greeted = True
 
     def select_operation_facts(self) -> None:
         """Require the extension on every entry after the request opts in."""
         self._operation_facts = True
+
+    def select_tool_inventory(self) -> None:
+        """Permit typed inventory updates after feature negotiation."""
+        self._opt_ins |= {"tool_inventory"}
+
+    def select_run_usage(self) -> None:
+        """Register the optional extension before sending the run request."""
+        self._opt_ins |= {"run_usage"}
 
     def select_credit(self, enabled: bool) -> None:
         """Use the shared command ledger for configured run controls."""
@@ -1589,6 +1765,20 @@ class InboundFrames:
 
     def _hello(self, frame: dict[str, Any]) -> Hello:
         hello = _decode_hello(frame)
+        for field, bit, code in (
+            ("max_used_percent", "usage_headroom", "limit_unsupported"),
+            ("images", "image_input", "unsupported_input"),
+            ("model_selector", "codex_model_aliases", "model_catalog_unavailable"),
+            ("model_catalog", "model_catalog", "model_catalog_unavailable"),
+        ):
+            if field in self._opt_ins and bit not in hello.features:
+                raise MissingCoreFeature(code, f"The core does not support {bit}. Upgrade the SDK and core together.")
+        if "max_turns" in self._opt_ins and "max_turns" not in hello.features:
+            from ._run_rules import TURN_LIMIT_UPGRADE
+
+            raise MissingCoreFeature(
+                "limit_unsupported", "The core does not support max_turns.", remedy=TURN_LIMIT_UPGRADE,
+            )
         if "approval_policy" in self._opt_ins and "approval_policy" not in hello.features:
             raise MissingCoreFeature("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
         if "native_tools" in self._opt_ins and "native_tools" not in hello.features:
@@ -1609,7 +1799,19 @@ class InboundFrames:
         if error is not None:
             self._solicited(_OPT_IN_ERROR_CODES.get(error["code"]))
             details = error.keys() & {"reason", "tool", "remedy"}
+            if error["code"] == "limit_unsupported":
+                if not {"max_turns", "max_used_percent"} & self._opt_ins:
+                    raise _bad_frame("The core sent an unsolicited limit refusal.")
+                if details != {"remedy"}:
+                    raise _bad_frame("The core sent an invalid turn-limit remedy.")
+                return
             if details == {"reason"}:
+                code = _protocol_tables.APP_TOOLS_ERROR_REASONS.get(error["reason"])
+                if code is not None:
+                    self._solicited("app_tools")
+                    if self._run is None or self._run[1] != "claude" or error["code"] != code:
+                        raise _bad_frame("The core sent an invalid app_tools error reason.")
+                    return
                 self._solicited("workspace_trusted")
                 if (self._run is None or self._run[1] != "codex"
                         or error["code"] != "unsupported_setting"
@@ -1644,8 +1846,28 @@ class InboundFrames:
         report = None
         if frame["kind"] == "report" or "report" in frame:
             report = self._report(frame, text, activity)
+        usage = None
+        if frame["kind"] == "usage":
+            if "usage_summary" not in frame or frame.keys() & {"text", "activity", "report"}:
+                raise _bad_frame("The core sent an invalid usage event.")
+            usage = _run_usage(frame["usage_summary"])
+        elif "usage_summary" in frame:
+            raise _bad_frame("The core sent usage on a different event kind.")
+        for name in ("tool_inventory", "app_tool"):
+            if (frame["kind"] == name) != (name in frame) or (
+                name in frame and frame.keys() & {"text", "activity", "report", "usage_summary"}
+            ):
+                raise _bad_frame("The core sent inconsistent app tool or inventory event fields.")
+        inventory = _tool_inventory(frame["tool_inventory"]) if "tool_inventory" in frame else None
+        call = None
+        if "app_tool" in frame:
+            item = frame["app_tool"]
+            if (item["phase"] == "result") != ("is_error" in item):
+                raise _bad_frame("The core sent an invalid app tool phase.")
+            call = AppToolEvent(**item)
         self._last_sequence = sequence
-        return RunEvent(run_id, provider, sequence, frame["kind"], text, activity, report=report)
+        return RunEvent(run_id, provider, sequence, frame["kind"], text, activity, report=report,
+                        usage_summary=usage, tool_inventory=inventory, app_tool=call)
 
     def _report(self, frame: dict[str, Any], text: str | None, activity: str | None) -> TaskReport:
         """Accept only a report of a declared type, alone on a report event."""
@@ -1662,6 +1884,26 @@ class InboundFrames:
         ):
             raise _bad_frame("The core sent a report the request did not declare.")
         return TaskReport(payload["name"], fields)
+
+    def _usage_readings(self, result: dict) -> tuple[RateLimitWindow, ...]:
+        readings = tuple(_rate_limit(item) for item in result.get("usage_readings", ()))
+        kinds = tuple(item.kind for item in readings)
+        durations = {"session": 300, "weekly": 10_080}
+        if kinds != tuple(kind for kind in durations if kind in kinds) or any(
+            item.kind not in self._thresholds or item.window_minutes != durations[item.kind]
+            or item.resets_at is None for item in readings
+        ):
+            raise _bad_frame("The core sent invalid subscription usage readings.")
+        code = (result["error"] or {}).get("code")
+        over = any(item.used_percent > self._thresholds[item.kind] for item in readings)
+        missing = len(readings) != len(self._thresholds)
+        if over != (code == "usage_headroom") or (code == "usage_unavailable" and (
+            not missing or self._on_unavailable != "refuse"
+        )) or (code is None and missing and self._on_unavailable == "refuse") or (
+            readings and code in ("usage_probe_failed", "limit_unsupported", "unsupported_input")
+        ):
+            raise _bad_frame("The core sent a result that contradicts the usage guard.")
+        return readings
 
     def _finish(self, frame: dict[str, Any]) -> Finished:
         if self._run is not None:
@@ -1682,12 +1924,16 @@ class InboundFrames:
             if expects_artifacts != ("artifacts" in result):
                 raise _bad_frame("The core sent a result with an invalid artifact presence.")
             finished = Finished(
-                _run_result(result, *self._run), frame.get("truncated") is True, self._opt_ins
+                _run_result(result, *self._run, self._usage_readings(result)), frame.get("truncated") is True, self._opt_ins
             )
         else:
             providers = frame["providers"]
             if any(("operation_facts_v1" in entry) != self._operation_facts for entry in providers):
                 raise _bad_frame("The core sent an invalid operation facts presence.")
+            for entry in providers:
+                reported = entry.keys() & {"models", "model_catalog_error"}
+                if len(reported) != int("model_catalog" in self._opt_ins):
+                    raise _bad_frame("The core sent inconsistent model catalog facts.")
             finished = Finished(_inventory(providers))
         self._finished = True
         return finished

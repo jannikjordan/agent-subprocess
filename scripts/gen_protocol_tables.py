@@ -52,6 +52,7 @@ ENUMS = (
     ("PROVIDERS", "common", "/$defs/provider"),
     ("ERROR_CODES", "common", "/$defs/error_code"),
     ("RUN_ONLY_ERROR_CODES", "common", "/$defs/run_error_code/anyOf/1"),
+    ("CONFIGURED_RUN_ONLY_ERROR_CODES", "common", "/$defs/configured_run_only_error_code"),
     ("SESSION_ERROR_CODES", "common", "/$defs/session_error_code/anyOf/1"),
     ("SDK_ERROR_CODES", "common", "/$defs/sdk_error_code"),
     ("ERROR_REASONS", "common", "/$defs/error_reason"),
@@ -135,6 +136,7 @@ def closed_enums(schema: str, path: str = "", seen: set | None = None) -> set[tu
 def tables() -> dict:
     """Every table, from the schema files."""
     result = {name: values(pointer(load(schema), path)) for name, schema, path in ENUMS}
+    result["RUN_ONLY_ERROR_CODES"].extend(result["CONFIGURED_RUN_ONLY_ERROR_CODES"])
     result["DROPPABLE"] = [
         (rule["kind"], rule.get("status")) for rule in load("session-event")["x-droppable"]
     ]
@@ -291,7 +293,12 @@ def run_mode() -> dict:
     selectors = table["selector_domains"]
     if set(selectors) != {"permissions", "session", "resume_session_id", "answer_deltas"} or not all(isinstance(value, str) and value for value in selectors.values()):
         raise ValueError("run-mode selector domains are incomplete")
-    routes = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["routes"]
+    evidence_file = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))
+    routes = evidence_file["routes"]
+    usage_features = tuple(evidence_file["usage_features"])
+    if (set(usage_features) != {"run_usage", "live_usage"}
+        or not set(usage_features) <= set(load("common")["x-discovery-features"])):
+        raise ValueError("Invalid run usage feature registry")
     keys = set()
     for route in routes:
         if route["feature"] == "approval_policy":
@@ -299,15 +306,22 @@ def run_mode() -> dict:
         key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
         if (
             set(route) != {"feature", *ROUTE_KEYS, "receipt"}
-            or route["feature"] not in features
+            or route["feature"] not in (*features, "max_turns")
             or any(route[name] not in domains[name] for name in ROUTE_KEYS)
             or not route["receipt"].strip()
             or key in keys
+            or (route["feature"] == "max_turns"
+                and key != ("max_turns", "claude", "darwin", "workspace_read", "ephemeral"))
         ):
             raise ValueError(f"run evidence row {key} is unknown, duplicated or has no receipt")
         keys.add(key)
+    for os_name in domains["os"]:
+        actual = {(profile, retention) for feature, provider, os_, profile, retention in keys
+                  if (feature, provider, os_) == ("reports", "claude", os_name)}
+        if actual and actual != {("prompt_only", retention) for retention in domains["retention"]}:
+            raise ValueError("Claude reports require all three prompt_only retention receipts on the same OS")
     configured_keys = set()
-    for route in json.loads(RUN_EVIDENCE.read_text()).get("configured_routes", []):
+    for route in evidence_file.get("configured_routes", []):
         key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
         if (set(route) != {"feature", *ROUTE_KEYS, "receipt", "enabled", "status"}
             or route["feature"] not in ("run_user_cli", "answer_deltas") or route["permissions"] != "user_cli"
@@ -324,9 +338,18 @@ def run_mode() -> dict:
             "run_user_cli", provider, os_name, permissions, retention
         ) not in keys:
             raise ValueError("Configured deltas require the ordinary configured route")
-    domains["permissions"].append("user_cli") if "user_cli" not in domains["permissions"] else None
+    for route in evidence_file["usage_routes"]:
+        key = (route["feature"], *(route[name] for name in ROUTE_KEYS))
+        if (set(route) != {"feature", *ROUTE_KEYS, "receipt"}
+            or route["feature"] not in usage_features
+            or any(route[name] not in domains[name] for name in ROUTE_KEYS)
+            or not route["receipt"].strip() or key in keys
+            or (route["permissions"] == "user_cli" and
+                ("run_user_cli", *key[1:]) not in keys)):
+            raise ValueError("Invalid run usage evidence row")
+        keys.add(key)
     order = {name: {value: index for index, value in enumerate(domains[name])} for name in ROUTE_KEYS}
-    order["feature"] = {name: index for index, name in enumerate((*features, "run_user_cli"))}
+    order["feature"] = {name: index for index, name in enumerate((*features, "run_user_cli", *usage_features, "max_turns"))}
     evidence = sorted(keys, key=lambda key: tuple(
         order[name][value] for name, value in zip(("feature", *ROUTE_KEYS), key)
     ))
@@ -349,6 +372,7 @@ def run_mode() -> dict:
         "rules": rules,
         "remedy": {**remedy, "settings": tuple(settings)},
         "evidence": evidence,
+        "usage_features": usage_features,
     }
 
 
@@ -390,6 +414,15 @@ def render_python(data: dict) -> str:
     lines.append(f"PERSISTENT_SESSION_COMMANDS = {tuple(load('common')['x-persistent-session-commands'])!r}")
     lines.append(f"DISCOVERY_FEATURES = {tuple(load('common')['x-discovery-features'])!r}")
     lines.append(f"NATIVE_TOOL_RULES = {native_tool_rules()!r}")
+    lines.append(f"APP_TOOLS_NATIVE = {tuple(load('run')['$defs']['app_tools_config']['properties']['native_tools']['items']['enum'])!r}")
+    app_reasons = load("common")["$defs"]["run_error"]["else"]["else"]["then"]["oneOf"]
+    app_codes = {
+        reason: branch["properties"]["code"]["const"]
+        for branch in app_reasons for reason in branch["properties"]["reason"]["enum"]
+        if reason != "workspace_untrusted"
+    }
+    lines.append(f"APP_TOOLS_ERROR_REASONS = {app_codes!r}")
+    lines.append(f"ADMISSION_ROUTES = {admission_routes()!r}")
     lines.append(f"NATIVE_TOOL_CANDIDATES = frozenset({native_tool_candidates()!r})")
     lines.append(f"APPROVAL_POLICY = {load('run')['x-approval-policy']!r}")
     lines.append(f"POLICY_EVIDENCE = {policy_evidence()!r}")
@@ -400,6 +433,8 @@ def render_python(data: dict) -> str:
     lines.append(f"RUN_SELECTOR_DOMAINS = {run['selectors']!r}")
     lines.append(f"RUN_VALIDATION_MESSAGES = {run['validation_messages']!r}")
     lines.append(f"RUN_FEATURES = {tuple(run['features'])!r}")
+    lines.append(f"RUN_USAGE_FEATURES = {run['usage_features']!r}")
+    lines.append(f"MAX_TURNS = {load('run')['properties']['max_turns']['maximum']}")
     lines.append("RUN_RULES = (")
     lines.extend(f"    {rule!r}," for rule in run["rules"])
     lines.append(")")
@@ -409,6 +444,46 @@ def render_python(data: dict) -> str:
     lines.extend(f"    {key!r}," for key in run["evidence"])
     lines.append("})")
     return "\n".join(lines) + "\n"
+
+
+def admission_routes() -> tuple:
+    """Independent guard, image, and combined receipts."""
+    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["admission_routes"]
+    result = {}
+    for row in rows:
+        key = tuple(row[name] for name in ("feature", *ROUTE_KEYS, "window"))
+        feature, provider, os, permissions, retention, window = key
+        minimum, model, receipt = row["minimum"], row["model"], row["receipt"]
+        if (key in result or provider not in ("codex", "claude") or os not in ("darwin", "linux", "win32")
+                or (permissions, retention) != ("prompt_only", "ephemeral")
+                or (feature == "usage_headroom" and window not in ("session", "weekly"))
+                or (feature != "usage_headroom" and (
+                    provider != "claude" or feature not in ("image_input", "usage_headroom_with_images") or window
+                ))
+                or (minimum is None) != (receipt is None)
+                or (model is not None) != (feature != "usage_headroom" and minimum is not None)
+                or model is not None and not re.fullmatch(r"claude-haiku-[a-zA-Z0-9.-]+", model)
+                or minimum is not None and (
+                    not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum) or not receipt.strip()
+                )):
+            raise ValueError(f"Invalid admission route {key}")
+        result[key] = (None if minimum is None else tuple(map(int, minimum.split("."))), model)
+    return tuple((*key, *proof) for key, proof in sorted(result.items()))
+
+
+def app_tools_routes() -> tuple:
+    """Passing Claude app_tools cells and their minimum stable versions."""
+    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["app_tools_routes"]
+    result = {}
+    for row in rows:
+        key = (row["os"], row["arch"])
+        minimum = row["minimum"]
+        if (key in result or key[0] not in ("darwin", "linux", "win32") or key[1] not in ("x64", "arm64")
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum)
+                or not row["receipt"]):
+            raise ValueError(f"invalid app_tools qualification: {key}")
+        result[key] = tuple(map(int, minimum.split(".")))
+    return tuple((os, arch, version) for (os, arch), version in sorted(result.items()))
 
 
 def native_tool_candidates() -> tuple:
@@ -531,6 +606,15 @@ def render_rust(data: dict) -> str:
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
     for name, message in load("run")["x-configured-run"].items():
         lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
+    app_routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
+                           for os, arch, version in app_tools_routes())
+    lines.append(f"pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[{app_routes}];")
+    lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")
+    for *key, minimum, model in admission_routes():
+        version = "None" if minimum is None else f"Some({list(minimum)})"
+        resolved = f"Some({rust_str(model)})" if model else "None"
+        lines.append(f"    ({', '.join(map(rust_str, key))}, {version}, {resolved}),")
+    lines.append("];")
     native = native_tool_rules()
     tools = ", ".join(f"({rust_str(name)}, {rust_strs(providers)})" for name, providers in native["tools"].items())
     lines.append(f"pub(super) const NATIVE_TOOLS: &[(&str, &[&str])] = &[{tools}];")
@@ -580,6 +664,7 @@ def render_rust(data: dict) -> str:
             lines.append(f"pub(super) const {name.upper()}: &[&str] = {rust_strs(value)};")
         else:
             lines.append(f"pub(super) const {name.upper()}: &str = {rust_str(value)};")
+    lines.append(f"pub(super) const RUN_USAGE_FEATURES: &[&str] = {rust_strs(run['usage_features'])};")
     lines.append("pub(crate) const EVIDENCE: &[Route] = &[")
     lines.extend(f"    ({', '.join(rust_str(item) for item in key)})," for key in run["evidence"])
     lines.append("];")

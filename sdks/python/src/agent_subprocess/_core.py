@@ -36,13 +36,13 @@ import time
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import copy_context
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
 from ._auth import AuthEvent, AuthFrames, AuthOperation
-from ._models import ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
+from ._models import Prompt, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_events import SessionFailure, SessionResult
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
@@ -164,6 +164,13 @@ class RunOperation:
     run_id: str
     request: RunRequest
     executable: object = None
+    startup_error: RunError | None = field(default=None, kw_only=True)
+
+    @property
+    def configured(self) -> bool:
+        """Only requests that reach the configured driver use its control lane."""
+        return (self.request.permissions == "user_cli" and not self.request.max_used_percent
+                and not (isinstance(self.request.prompt, Prompt) and self.request.prompt.images))
 
     @property
     def budget(self) -> object:
@@ -172,15 +179,20 @@ class RunOperation:
     def prepare(
         self, seconds: float, host_cwd: str | OSError | None = None,
     ) -> tuple[bytes, frozenset[str]]:
+        if self.startup_error is not None:
+            raise WireError(self.startup_error.code, self.startup_error.message)
         request = replace(self.request, deadline_seconds=seconds)
         return prepare_run(self.run_id, request, _host_relative(self.executable, host_cwd))
 
     def inbound(self, opt_ins: frozenset[str]) -> InboundFrames:
-        return InboundFrames(self.run_id, self.request.provider, opt_ins, self.request.reports)
+        return InboundFrames(
+            self.run_id, self.request.provider, opt_ins, self.request.reports,
+            thresholds=self.request.max_used_percent, on_unavailable=self.request.on_unavailable,
+        )
 
     def failure(self, error: RunError) -> Finished:
         status = _STATUS_OF_CODE.get(error.code, "failed")
-        return Finished(RunResult(self.run_id, self.request.provider, status, error=error))
+        return Finished(RunResult(self.run_id, self.request.provider, status, error=error), synthesized=True)
 
 
 def _host_relative(executable: object, host_cwd: str | OSError | None) -> object:
@@ -229,21 +241,26 @@ class InventoryOperation:
     deadline_seconds: float
     executables: Mapping | None = None
     operation: str | None = None
+    include_models: bool = False
 
     @property
     def budget(self) -> object:
         return self.deadline_seconds
 
     def frame(self, seconds: float) -> bytes:
-        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation)
+        return encode_list_providers(self.include_usage, seconds, self.executables, self.operation, self.include_models)
 
     def inbound(self) -> InboundFrames:
-        return InboundFrames(opt_ins=frozenset({"auth"}) if self.operation == "auth" else frozenset())
+        features = {"auth"} if self.operation == "auth" else set()
+        if self.include_models:
+            features.add("model_catalog")
+        return InboundFrames(opt_ins=frozenset(features))
 
     def failure(self, error: RunError) -> Finished:
         usage = "unavailable" if self.include_usage is True else "not_requested"
         return Finished(
-            tuple(ProviderInfo(name, usage_status=usage, error=error) for name in _PROVIDERS)
+            tuple(ProviderInfo(name, usage_status=usage, error=error,
+                               model_catalog_error=error if self.include_models else None) for name in _PROVIDERS)
         )
 
 
@@ -1765,7 +1782,18 @@ class CoreTransport:
             self._give_up_stdin()  # too late for a request; stdin EOF ends the core
             self._evaluate()
             return
-        if isinstance(self._operation, RunOperation) and self._operation.request.permissions == "user_cli":
+        if isinstance(self._operation, RunOperation):
+            assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
+            for feature, select in (("run_usage", self._inbound.select_run_usage),
+                                    ("tool_inventory", self._inbound.select_tool_inventory)):
+                if feature in hello.features:
+                    extension = f',"{feature}":true}}\n'.encode()
+                    if len(self._request) + len(extension) - 2 > MAX_OUTBOUND_FRAME_BYTES:
+                        self._frame_error(WireError("invalid_request", "The run request is too large."))
+                        return
+                    self._request.data[-2:] = extension
+                    select()
+        if isinstance(self._operation, RunOperation) and self._operation.configured:
             enabled = "interactive_event_credit" in hello.features
             assert isinstance(self._request, RequestFrame) and isinstance(self._inbound, InboundFrames)
             if enabled:
@@ -1911,7 +1939,7 @@ class CoreTransport:
                 return
             frame = self._operation.finished(frame)
         if (isinstance(frame, RunEvent) and frame.kind == "answer_delta"
-                and isinstance(self._operation, RunOperation) and self._operation.request.permissions == "user_cli"):
+                and isinstance(self._operation, RunOperation) and self._operation.configured):
             assert self._session_sink is not None
             self._evaluate()
             if not self._settled.done():

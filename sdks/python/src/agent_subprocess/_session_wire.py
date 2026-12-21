@@ -410,6 +410,9 @@ _DONE = {
     "error_code": Field(lambda value: value is None or _one_of(*tables.ERROR_CODES, *tables.SESSION_ERROR_CODES)(value)),
 }
 _DONE = {name: replace(field, unique=True) for name, field in _DONE.items()}
+_RUN_DONE = {**_DONE, "error_code": replace(
+    _DONE["error_code"], check=lambda value: value is None or _one_of(*tables.ERROR_CODES, *tables.CONFIGURED_RUN_ONLY_ERROR_CODES)(value),
+)}
 _TABLES = {"hello": _HELLO, "session_event": _EVENT, "finished": _FINISHED, "commands_done": _DONE}
 
 def _validate_approval(data: dict[str, Any]) -> None:
@@ -489,11 +492,12 @@ def _validate_event(frame: dict[str, Any]) -> None:
 class SessionFrames:
     """Decode hello and one session's ordered, identity-checked frames."""
 
-    def __init__(self, session_ref: str, provider: Provider, *, approval_mode: str = "ask", ephemeral: bool = False, policy: bool = False):
+    def __init__(self, session_ref: str, provider: Provider, *, approval_mode: str = "ask", ephemeral: bool = False, policy: bool = False, configured_run: bool = False):
         self._identity = session_ref, provider
         self._approval_mode = approval_mode
         self._ephemeral = ephemeral
         self._policy = policy
+        self._tables = {**_TABLES, "commands_done": _RUN_DONE} if configured_run else _TABLES
         self._greeted = False
         self._finished = False
         self._sequence = 0
@@ -522,12 +526,12 @@ class SessionFrames:
 
     def accept(self, line: bytes | bytearray) -> Hello | dict[str, Any]:
         """Accept a complete line without its newline and validate it."""
-        frame = parse_frame(line, tables=_TABLES)
+        frame = parse_frame(line, tables=self._tables)
         kind = frame["type"]
         expected = ("session_event", "finished", "commands_done") if self._greeted else ("hello",)
         if self._finished or kind not in expected:
             raise _bad_frame("The core sent an unexpected or out-of-order frame.")
-        _validate(frame, kind, _TABLES[kind])
+        _validate(frame, kind, self._tables[kind])
         if kind == "hello":
             hello = _decode_hello(frame)
             if "interactive" not in hello.features:

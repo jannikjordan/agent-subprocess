@@ -130,10 +130,12 @@ class OperationDiscoveryTest(unittest.TestCase):
         expected_names = ('text', 'workspace_read', 'user_cli', 'output_schema', 'reports',
                           'answer_deltas', 'persistent', 'resume', 'approval_forwarding', 'timeout',
                           'auto_approve', 'auto_deny', 'interactive', 'ask', 'accept_edits', 'plan',
-                          'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage')
+                          'auto_review', 'full_access', 'interrupt', 'set_mode', 'set_title', 'usage',
+                          'run_usage', 'live_usage', 'max_turns')
         a = entry()
         run = statuses(a)
-        self.assertEqual(tuple(run), (*expected_names, 'web_search', 'web_fetch', 'image_generation',
+        self.assertEqual(tuple(run), (*expected_names, 'usage_headroom', 'image_input', 'model_catalog', 'codex_model_aliases',
+                                     'web_search', 'web_fetch', 'image_generation',
                                      'sub_agents', 'codex_browser_use', 'codex_computer_use',
                                      'codex_memories', 'codex_view_image'))
         self.assertEqual({name for name, value in run.items() if value.available},
@@ -143,7 +145,44 @@ class OperationDiscoveryTest(unittest.TestCase):
         self.assertEqual(tuple(x.name for x in chat), expected_names)
         self.assertEqual({x.name for x in chat if x.available},
                          set(expected_names) - {'workspace_read', 'output_schema', 'reports',
-                                                'answer_deltas', 'auto_approve', 'auto_deny', 'set_mode', 'set_title'})
+                                                'answer_deltas', 'auto_approve', 'auto_deny', 'set_mode', 'set_title',
+                                                'run_usage', 'live_usage', 'max_turns'})
+
+    def test_admission_discovery_separates_policy_from_live_evidence(self):
+        candidate = entry(bits=(*BITS, "usage_headroom", "image_input"))
+        facts = dict(candidate._feature_checks)
+        run = dict(facts["run"])
+        run["route_checks"] = (*run["route_checks"], ("prompt_only/ephemeral/usage_headroom", None))
+        facts["run"] = tuple(run.items())
+        object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
+        options = statuses(candidate)
+        self.assertFalse(options["usage_headroom"].available)
+        self.assertFalse(options["usage_headroom"].live_verified)
+        self.assertIn("account", options["usage_headroom"].deferred_checks)
+        self.assertEqual(options["image_input"].code, "unsupported_input")
+        self.assertFalse(statuses(candidate, selected=("image_input",))["usage_headroom"].available)
+        self.assertEqual(statuses(candidate, permissions="user_cli")["usage_headroom"].code, "limit_unsupported")
+
+    def test_windows_combined_route_requires_trigger_delivery_proof(self):
+        from agent_subprocess import _run_rules
+
+        candidate = entry('claude', bits=(*BITS, 'usage_headroom', 'image_input'))
+        facts = dict(candidate._feature_checks)
+        run = dict(facts['run'])
+        names = ('usage_headroom', 'image_input')
+        run['route_checks'] = (*run['route_checks'], *(
+            (f'prompt_only/ephemeral/{name}', None) for name in names
+        ))
+        facts['run'] = tuple(run.items())
+        object.__setattr__(candidate, '_feature_checks', tuple(facts.items()))
+        rows = tuple((name, 'claude', 'win32', 'prompt_only', 'ephemeral', window, (0, 100, 0), 'haiku')
+                     for name, window in [('usage_headroom', 'session'), ('usage_headroom', 'weekly'),
+                                          ('image_input', ''), ('usage_headroom_with_images', '')])
+        with patch.object(_run_rules, 'host_os', return_value='win32'), patch.object(_run_rules._tables, 'ADMISSION_ROUTES', rows):
+            self.assertTrue(statuses(candidate)['image_input'].available)
+            combined = statuses(candidate, selected=('usage_headroom',))['image_input']
+        self.assertFalse(combined.available)
+        self.assertEqual(combined.code, 'unsupported_input')
 
     def test_previous_provider_pickle_layout_restores_auth_inventory(self):
         previous_state = [
@@ -255,10 +294,11 @@ class HelloCaptureTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                     ]}, observed)
                     with patch.object(_client, "CoreTransport",
                                       side_effect=lambda _, operation, sink: self.scoped_transport(binary, operation, sink)):
-                        codex, claude = await Client().list_providers(operation="auth")
+                        codex, claude = await Client().list_providers(operation="auth", include_models=True)
                     received = b"".join(bytes.fromhex(row["hex"])
                                         for row in read_observations(directory / observed) if row["event"] == "read")
                     request = json.loads(received)
+                    self.assertNotIn("include_models", request)
                     self.assertEqual(request.get("operation_facts_v1"),
                                      True if "operation_facts_v1" in features else None)
                     if mode in ("legacy", "valid", "gui"):
