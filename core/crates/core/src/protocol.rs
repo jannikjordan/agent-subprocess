@@ -1315,10 +1315,9 @@ impl Serialize for RunResult {
         let error_code = self.error.as_ref().and_then(|error| error["code"].as_str());
         // Authentication contradictions supersede any earlier route attestation.
         if let Some(source) = self.auth_source
-            && !matches!(
-                error_code,
-                Some("auth_required" | "subscription_required" | "auth_check_failed" | "invalid_request")
-            )
+            && !error_code.is_some_and(|code| {
+                code == "invalid_request" || crate::auth::invalidates_source(code)
+            })
         {
             result.serialize_entry(crate::auth::AUTH_SOURCE, &source)?;
         }

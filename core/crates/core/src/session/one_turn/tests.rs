@@ -2030,6 +2030,40 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn configured_claude_cancel_after_account_change_keeps_auth_source_absent() {
+        let (case, request, fixture) = setup(None, None);
+        edit(&case, |value| {
+            let script = value["session"]["script"].as_array_mut().unwrap();
+            let mut second_init = script[3].clone();
+            second_init["send"]["apiKeySource"] = json!("user");
+            script.truncate(4);
+            script.extend([
+                json!({"send":{"type":"control_request","request_id":"auth-card",
+                    "request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"tool-1",
+                    "input":{"file_path":"synthetic.txt","content":"Synthetic"}}}}),
+                json!({"wait_for_file":"auth-card-visible"}),
+                second_init,
+                json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}),
+                json!({"wait_for_file":"auth-card-revoked"}),
+            ]);
+        });
+        let visible = case.root.path().join("auth-card-visible");
+        let revoked = case.root.path().join("auth-card-revoked");
+        let (result, _) = case.run_controlled(request, fixture, vec![], |writer, stop, _| async move {
+            poll_fixture(|| writer.take_event_for_one_turn_test()
+                .filter(|event| event["kind"] == "approval_request")).await.unwrap();
+            fs::write(visible, "").unwrap();
+            poll_fixture(|| writer.take_event_for_one_turn_test()
+                .filter(|event| event["kind"] == "approval_resolved")).await.unwrap();
+            stop.request(StopReason::Cancel);
+            fs::write(revoked, "").unwrap();
+        }).await;
+        let result = &result["result"];
+        assert_eq!(result["error"]["code"], "cancelled", "{result}");
+        assert!(result.get("auth_source").is_none(), "{result}");
+    }
+
+    #[tokio::test]
     async fn uc_native_snapshots_exclude_nested_and_hook_text_and_deltas() {
         let (case, request, fixture) = setup(None, None);
         edit(&case, |v| {

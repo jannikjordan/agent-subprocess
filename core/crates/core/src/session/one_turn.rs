@@ -103,6 +103,13 @@ struct State {
 }
 
 impl State {
+    fn record_failure(&mut self, failure: &Failure) {
+        if crate::auth::invalidates_source(failure.code) {
+            self.auth_source = None;
+        }
+        self.failure.get_or_insert_with(|| failure.clone());
+    }
+
     fn new(provider: Provider, prompt: Option<String>, deadline: Instant) -> Self {
         Self {
             provider,
@@ -270,7 +277,10 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
                 state.model = frame["data"]["model"].as_str().map(str::to_owned);
                 // Native readiness follows Codex account/read or the Claude
                 // scoped status check and the provider's no-key init attestation.
-                if state.native_adapter && frame["data"]["state"] == "attested" {
+                if state.native_adapter
+                    && state.failure.is_none()
+                    && frame["data"]["state"] == "attested"
+                {
                     state.auth_source = Some(crate::auth::AuthSource::Subscription);
                 }
             }
@@ -288,7 +298,7 @@ pub(super) fn event(writer: &Writer, frame: Value, capacity: SessionCapacity) ->
                     limit - state.bytes
                 };
                 if let Err(failure) = crate::operation::check_answer_bytes(text.len(), remaining) {
-                    state.failure.get_or_insert(failure);
+                    state.record_failure(&failure);
                     return false;
                 }
                 if !final_answer {
@@ -347,10 +357,7 @@ pub(super) fn complete(failure: Option<&Failure>) -> bool {
     STATE
         .try_with(|state| {
             if let Some(failure) = failure {
-                state
-                    .borrow_mut()
-                    .failure
-                    .get_or_insert_with(|| failure.clone());
+                state.borrow_mut().record_failure(failure);
             }
         })
         .is_ok()

@@ -702,7 +702,8 @@ alongside a `subscription_required` error.
 Restricted and configured runs require a supported subscription and
 refuse API-key accounts. Their results can report `subscription` once the
 selected route has verified the account. An earlier refusal leaves the
-result field empty. App-tool runs currently return `None` for `auth_source`.
+result field empty, as does a later sign-in contradiction.
+App-tool runs currently return `None` for `auth_source`.
 
 Source formats are documented in the [Codex App Server account API](https://learn.chatgpt.com/docs/app-server#auth-endpoints)
 and the [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).

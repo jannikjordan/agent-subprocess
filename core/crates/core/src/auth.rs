@@ -26,6 +26,11 @@ pub(crate) enum AuthSource {
     ApiKey,
 }
 
+/// Whether a failure invalidates authentication evidence already collected.
+pub(crate) fn invalidates_source(code: &str) -> bool {
+    matches!(code, "auth_required" | "subscription_required" | "auth_check_failed")
+}
+
 const MAX_STATUS_BYTES: usize = 65_536;
 const CODEX_PLANS: [&str; 15] = [
     "go",

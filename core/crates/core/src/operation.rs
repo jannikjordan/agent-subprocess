@@ -1348,6 +1348,10 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         state.publish_report_updates(pending);
     }
     let early_reported = cleanup.reported();
+    // A guarded drain can time out after the decoder received an auth failure.
+    let auth_source = state.auth_source.filter(|_| {
+        !state.decoder.error.as_ref().is_some_and(|failure| crate::auth::invalidates_source(failure.code))
+    });
     RunOutcome {
         run_id: request.run_id,
         resolved_model: request.selection.model,
@@ -1364,7 +1368,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         image_run: !request.images.is_empty(),
         early_reported,
         usage_readings: state.usage_readings,
-        auth_source: state.auth_source,
+        auth_source,
     }
 }
 
@@ -3075,6 +3079,29 @@ mod schema_tests {
                 assert!(result.get("limits_hit").is_none());
                 assert!(result.get("partial_text").is_none());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_auth_failure_remains_invalidated_after_drain_timeout() {
+        if platform::current() != Some(Platform::Darwin) {
+            return;
+        }
+        let init = emit(json!({"type":"system","subtype":"init","session_id":"fixture",
+            "tools":["Read"],"mcp_servers":[],"permissionMode":"dontAsk"}));
+        let auth_failure = emit(json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "session_id":"fixture","num_turns":1,"result":"login required"}));
+        for (next, code) in [
+            (json!({"exit":1}), "auth_required"),
+            (json!({"wait_for_file":"unreleased","timeout_ms":15000}), "timeout"),
+        ] {
+            let bytes = WIRE_TURN_VERSION.scope("2.1.353 (Claude Code)", run_wire(
+                Provider::Claude, None, vec![init.clone(), auth_failure.clone(), next],
+                Duration::from_secs(4), |_, _| ready(()),
+            )).await;
+            let result = terminal(&bytes);
+            assert_error(&result, code);
+            assert!(result.get("auth_source").is_none(), "{result}");
         }
     }
 
