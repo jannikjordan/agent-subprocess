@@ -284,7 +284,8 @@ async def converse(trusted_workspace, prompts):
 ### Workspace and modes
 
 Set `workspace_trusted=True` after your app has approved the workspace for
-this user. The `user_cli` profile loads the provider's user configuration
+this user. Without it, `open_session` raises `RunSettingError` before launch.
+The `user_cli` profile loads the provider's user configuration
 and applicable workspace configuration, including instruction files, hooks,
 MCP servers and plugins. The CLI can act with the access of the worker
 account and the selected mode. Launches disable telemetry and forward a
@@ -1062,6 +1063,56 @@ Claude refused the call, or it was withdrawn before the app saw it. Native read 
 tool arguments, results or provider diagnostics.
 
 The provider guide lists [what can remain after a core kill](providers.md#app-tool-runs).
+
+#### App tools in interactive sessions
+
+Use `SessionRequest(permissions="app_tools", session="ephemeral", app_tools=...)`
+with Claude and one app-owned MCP server. The server config uses the same
+command, arguments and app allowlist as the run profile. Omit workspace trust,
+approval, environment passthrough, title, resume and native tool settings.
+The session reports `approval_mode="ask"` and emits no approval requests.
+The app server lives across turns. Check
+`feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`
+on the worker's Claude inventory before opening. The profile is available on
+Linux x86-64. Every other OS and architecture needs its own
+[passing live session checks](verification.md#claude-app-tool-sessions) first.
+
+The core forwards only allowlisted app tools. Built-in tools are switched off
+by CLI flags and confirmed absent in `init`, just after each prompt. Any
+deviation stops the CLI. A CLI that ignores its flags could act before the
+core detects it. Managed (admin) settings, including managed hooks, apply as
+in the CLI and run outside the relay.
+
+Before releasing the first prompt, the core checks the subscription and
+credential store, completes both MCP handshakes and checks the connected tool
+inventory. The inventory stays fixed for the session. A call needs an unused
+tool-use ID registered for that tool in the current turn after a valid
+`system/init`. A refusal returns an MCP error to Claude. The core drops late
+replies and refuses calls it can attribute to earlier turns.
+
+A delayed record that names no earlier prompt, message, call or result cannot be told apart from the open turn, so its call can reach the app once, for an allowlisted tool only.
+
+An interrupt revokes the turn's app calls and lets the session take a new turn
+after Claude acknowledges the interrupt and finishes the old turn. An interrupt
+before the turn starts can end that turn as `failed`. The interrupted
+prompt stays in Claude's conversation, so a later turn can still act on it and
+call allowlisted tools. Open a new session to rule that out. The core drops calls
+it has not started writing to the server. It completes a started write and
+sends MCP cancellation for an interrupted turn. Close, cancel and
+terminal failure instead close the pipe and stop the app server. An app
+action already handed over may still finish. On Windows, a write already
+handed to the operating system can still arrive. The app authorizes each call,
+validates arguments and owns idempotency.
+
+`ToolCall` events carry the unqualified tool name in `tool`, an opaque
+`call_id`, category `mcp`, and status `started`, `completed`, `failed` or
+`declined`. Arguments and results are absent. A server that cannot start
+fails the session with `provider_error` and reason `app_server_startup`.
+Loss of the server ends the session with `app_server_lost`. An MCP timeout
+can report `app_mcp_timeout`. The core never restarts the server during the
+session. The [provider guide](providers.md#app-tool-runs) describes what can
+remain if the core itself is killed.
+
 
 ### Tool inventory
 

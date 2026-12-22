@@ -1267,6 +1267,7 @@
         "interactive_event_credit",
         "interactive_permission_modes",
         "interactive_ephemeral",
+        "interactive_app_tools",
         "output_schema",
         "reports",
         "answer_deltas",

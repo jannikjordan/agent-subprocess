@@ -2,13 +2,24 @@
 
 from dataclasses import fields, replace
 import json
+import os
+import platform
 from pathlib import Path
 import pickle
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from agent_subprocess import AppToolEvent, AppToolsConfig, McpServer, Prompt, ProviderInfo, RunRequest, RunSettingError, ToolInventory
-from agent_subprocess._run_rules import preflight
+from _binaries import real_core
+from _repository import REPOSITORY
+from _scenarios import ScopedCoreTestMixin, install_fake, launches, workspace_directory
+from agent_subprocess import (
+    AppToolEvent, AppToolsConfig, Client, McpServer, Prompt, ProviderInfo,
+    RunRequest, RunSettingError, SessionRequest, ToolInventory,
+)
+from agent_subprocess._core import CORE_PATH_VARIABLE
+from agent_subprocess._session_wire import encode_open_session
+from agent_subprocess._run_rules import host_os, preflight
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
 
 
@@ -161,6 +172,84 @@ class AppToolsTest(unittest.TestCase):
         self.assertFalse(status.available)
         self.assertEqual(status.reason, "unqualified_platform")
         self.assertEqual(status.eligible_native_tools, ())
+
+
+class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(workspace_directory())).resolve()
+        self.request = SessionRequest(
+            "claude", self.root, permissions="app_tools", session="ephemeral", model="haiku",
+            app_tools=AppToolsConfig(self.root / "app-server", ["", "--literal"], allowed_tools=["ping"]),
+        )
+
+    def test_session_config_is_public_but_omits_inapplicable_wire_fields(self):
+        request = pickle.loads(pickle.dumps(self.request))
+        frame = json.loads(encode_open_session("synthetic", request))
+        self.assertEqual(frame["app_tools"], {
+            "command": str(request.app_tools.command), "args": ["", "--literal"], "allowed_tools": ["ping"],
+        })
+        self.assertEqual(set(frame), {"type", "session_ref", "provider", "cwd", "permissions", "session", "model", "app_tools"})
+        self.assertNotIn("--literal", repr(request))
+        old = object.__new__(SessionRequest)
+        old.__setstate__(request.__getstate__()[:-1])
+        self.assertIsNone(old.app_tools)
+
+    async def test_preflight_refuses_incompatible_settings_before_the_core_starts(self):
+        with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("core launched")):
+            for changes, code in (
+                ({"provider": "codex"}, "unsupported_setting"), ({"session": "persistent"}, "unsupported_setting"),
+                ({"workspace_trusted": True}, "unsupported_setting"), ({"trust_workspace": False}, "unsupported_setting"),
+                ({"approval_mode": "plan"}, "unsupported_setting"), ({"approval_policy": "auto_deny"}, "unsupported_setting"),
+                ({"approval_timeout_seconds": 1}, "unsupported_setting"), ({"acknowledge_unrestricted": True}, "unsupported_setting"),
+                ({"env_passthrough": ()}, "unsupported_setting"), ({"title": "Synthetic"}, "unsupported_setting"),
+                ({"resume_session_id": "00000000-0000-4000-8000-000000000001"}, "unsupported_setting"),
+                ({"native_tools": ["web_fetch"]}, "unsupported_setting"), ({"permissions": "user_cli"}, "unsupported_setting"),
+                ({"app_tools": replace(self.request.app_tools, native_tools=["Read"])}, "unsupported_setting"),
+                ({"app_tools": replace(self.request.app_tools, command="relative")}, "invalid_request"),
+                ({"app_tools": None}, "invalid_request"),
+            ):
+                with self.subTest(changes=changes), self.assertRaises(RunSettingError) as caught:
+                    await Client().open_session(replace(self.request, **changes))
+                self.assertEqual(caught.exception.code, code)
+
+    async def test_user_cli_requires_workspace_consent_before_launch(self):
+        with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("core launched")):
+            for request in (
+                SessionRequest("claude", self.root),
+                SessionRequest("codex", self.root, workspace_trusted=False),
+            ):
+                with self.subTest(provider=request.provider), self.assertRaises(RunSettingError) as caught:
+                    await Client().open_session(request)
+                self.assertEqual(caught.exception.code, "invalid_request")
+                self.assertIn("workspace_trusted=True", caught.exception.message)
+
+    async def test_real_core_refuses_unqualified_app_session_and_reports_it_in_discovery(self):
+        system = host_os()
+        self.assertIn(system, ("darwin", "linux", "win32"))
+        machine = platform.machine().lower()
+        architecture = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}.get(machine, machine)
+        evidence = json.loads((REPOSITORY / "protocol/run-evidence.json").read_text("utf-8"))
+        if any((row["os"], row["arch"]) == (system, architecture) for row in evidence["app_tools_session_routes"]):
+            self.skipTest("this worker has passing evidence for the app session")
+        core = real_core()
+        executables = {
+            "claude": install_fake(self.root, "claude", {"version": "2.1.353 (Claude Code)"}),
+            "codex": install_fake(self.root, "codex", {"version": "codex-cli 0.178.0"}),
+        }
+        with patch.dict(os.environ, {CORE_PATH_VARIABLE: str(core)}):
+            client = Client(executables=executables)
+            session = await client.open_session(self.request)
+            finished, = [event async for event in session.events()]
+            self.assertEqual((finished.result.status, finished.result.error.code), ("failed", "unsupported_setting"))
+            self.assertIn("pending live qualification", finished.result.error.message)
+            self.assertEqual(launches(self.root, "claude"), [])
+            codex, claude = await client.list_providers(operation="interactive")
+        selectors = dict(operation="interactive", permissions="app_tools", session="ephemeral")
+        app, = claude.feature_status(**selectors)
+        self.assertEqual((app.available, app.reason, app.live_verified), (False, "unqualified_platform", False))
+        self.assertIn("pending live qualification", app.message)
+        denied, = codex.feature_status(**selectors)
+        self.assertEqual((denied.available, denied.reason), (False, "unsupported_route"))
 
 
 if __name__ == "__main__":

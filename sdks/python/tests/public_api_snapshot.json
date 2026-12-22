@@ -672,7 +672,7 @@
         "open_session": {
           "kind": "coroutine",
           "signature": "(self, request: agent_subprocess.SessionRequest) -> agent_subprocess.AssistantSession",
-          "doc": "Open interactive transport; readiness or refusal arrives on its event stream."
+          "doc": "Open the interactive transport and report readiness on its event stream.\n\nInvalid app_tools selections and missing workspace consent raise\nRunSettingError before launch.\nWorker and provider refusals arrive on the event stream."
         },
         "revoke_workspace_trust": {
           "kind": "coroutine",
@@ -722,7 +722,7 @@
     },
     "AppToolsConfig": {
       "kind": "class",
-      "doc": "One app-owned stdio server and its exact per-run tool allowlists.",
+      "doc": "One app-owned stdio server and its exact tool allowlists.",
       "methods": {},
       "dataclass": {
         "frozen": true,
@@ -2891,12 +2891,12 @@
     },
     "SessionRequest": {
       "kind": "class",
-      "doc": "Settings for opening or resuming an interactive session.",
+      "doc": "Settings for opening or resuming an interactive session.\n\nThe default user_cli profile requires workspace_trusted=True. A fresh\nephemeral Claude session can use app_tools and one AppToolsConfig.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool, permissions: Literal['user_cli'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = ()) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool = False, permissions: Literal['user_cli', 'app_tools'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = (), app_tools: agent_subprocess.AppToolsConfig | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -2929,13 +2929,13 @@
           {
             "name": "workspace_trusted",
             "type": "bool",
-            "default": null,
+            "default": "False",
             "default_factory": false,
             "repr": true
           },
           {
             "name": "permissions",
-            "type": "Literal['user_cli']",
+            "type": "Literal['user_cli', 'app_tools']",
             "default": "'user_cli'",
             "default_factory": false,
             "repr": true
@@ -3030,6 +3030,13 @@
             "default": "()",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "app_tools",
+            "type": "agent_subprocess.AppToolsConfig | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
@@ -3254,7 +3261,7 @@
     },
     "ToolCall": {
       "kind": "class",
-      "doc": "A tool call's progress and any available action or execution details.",
+      "doc": "Tool progress and any available action or execution details.\n\nThe tool field holds the unqualified name for an app tool. Use call_id\nto correlate events for the same call.",
       "methods": {},
       "dataclass": {
         "frozen": true,
