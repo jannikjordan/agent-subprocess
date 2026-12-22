@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 mod relay;
+mod session;
 
 const PROMPT: &str = "Synthetic app_tools prompt";
 const ID: &str = "00000000-0000-4000-8000-00000000c1a0";
