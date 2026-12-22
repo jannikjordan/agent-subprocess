@@ -591,8 +591,9 @@ The test account stayed signed out and its installer-created files were
 removed.
 
 On December 21, 2026, a repeat as the same account with a system-only PATH
-confirmed that `list_providers` reports `unqualified_platform` for both
-providers and `install_cli` returns `installer_unavailable`.
+confirmed that `list_providers` reported `unqualified_platform` for both
+providers and `install_cli` returned `installer_unavailable`, before the
+macOS backend was enabled.
 
 ### macOS arm64 SDK installer qualification
 
@@ -601,7 +602,9 @@ candidate `c4e1c5a3` (integrated into dev as `2948137b`). The tests used a
 disposable non-admin, signed-out account with a system-only PATH. The
 candidate was built with
 `AGENT_SUBPROCESS_BUILD_TEST_MACOS_INSTALL=1 cargo build --manifest-path core/Cargo.toml -p agent-subprocess-core`.
-The passing receipts enable both providers in regular arm64 builds.
+The passing receipts enable both providers in regular arm64 builds. A regular
+release build of the enabling change passed the fresh and repeat rows for
+both providers on the same host.
 
 ```sh
 PYTHONPATH=sdks/python/src:scripts python3 tests/live_install_macos.py fresh \

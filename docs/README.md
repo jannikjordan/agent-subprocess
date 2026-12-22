@@ -8,7 +8,7 @@ It loads a file, starts a fake CLI and prints the result. Use it to check
 your Python SDK and core setup before signing in to a provider.
 
 The subscription usage guard, image input, and Claude app tools on Linux
-are deferred to 0.13.0.
+are unavailable in this release. They are deferred to 0.13.0.
 
 | Task | Guide |
 | --- | --- |
