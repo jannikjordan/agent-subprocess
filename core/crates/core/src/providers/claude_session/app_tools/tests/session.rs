@@ -156,6 +156,8 @@ fn playing(turns: impl FnOnce(&Fake) -> Vec<Value>) -> Fake {
         let script = scenario["session"]["script"].as_array_mut().unwrap();
         script.extend(turns);
         *script = with_notices(script);
+        // The core may close stdout right after the last result.
+        script.pop_if(|step| step["send"]["type"] == "command_lifecycle");
         scenario["session"]["eof_timeout_ms"] = json!(60_000);
     });
     // The fake server exits on its own when this time is over.
@@ -290,6 +292,7 @@ async fn app_tools_session_requires_current_init_and_stream_ownership() {
             start("between-turns"),
             call("unknown", "seen-in-gap", "ping"),
             refused("unknown"),
+            json!({"touch":"gap-refused"}),
             prompt("second"),
             delayed,
             used("before-init"),
@@ -322,7 +325,9 @@ async fn app_tools_session_requires_current_init_and_stream_ownership() {
         &fake,
         &[
             ("awaiting_attestation", send("first")),
-            ("turn_finished", send("second")),
+            // The refusal comes before the next prompt, as the fake expects.
+            ("turn_finished", json!({"touch":"first-turn-ended"})),
+            ("file:gap-refused", send("second")),
             ("turn_finished", json!({"type":"close"})),
         ],
     )
@@ -627,6 +632,7 @@ async fn app_tools_session_refuses_a_call_between_turns() {
             session_result(),
             call("gap", "toolu_1", "ping"),
             refused("gap"),
+            json!({"touch":"gap-refused"}),
             prompt("second"),
             init(fake, &[]),
             session_result(),
@@ -636,7 +642,9 @@ async fn app_tools_session_refuses_a_call_between_turns() {
         &fake,
         &[
             ("awaiting_attestation", send("first")),
-            ("turn_finished", send("second")),
+            // The refusal comes before the next prompt, as the fake expects.
+            ("turn_finished", json!({"touch":"first-turn-ended"})),
+            ("file:gap-refused", send("second")),
             ("turn_finished", json!({"type":"close"})),
         ],
     )
