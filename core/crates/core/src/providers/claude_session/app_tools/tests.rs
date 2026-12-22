@@ -680,8 +680,9 @@ async fn app_tools_post_prompt_init_refusals_accept_no_output() {
 
 #[test]
 fn app_tools_calls_ignore_unknown_stream_events() {
-    let config: Config =
-        serde_json::from_value(json!({"command":"app", "allowed_tools":["ping"]})).unwrap();
+    let config: Config = Config::single(
+        serde_json::from_value(json!({"command":"app", "allowed_tools":["ping"]})).unwrap(),
+    );
     let writer = crate::protocol::Writer::new();
     let observe = |event: Value| {
         calls::Calls::default().observe(
@@ -1001,7 +1002,7 @@ async fn app_tools_discovery_probes_without_a_session() {
                 fake.environment(),
                 discovery(
                     Provider::Claude,
-                    Route::Run,
+                    (Route::Run, false),
                     platform::current().unwrap(),
                     Some(&argv),
                     HelpCache::default(),

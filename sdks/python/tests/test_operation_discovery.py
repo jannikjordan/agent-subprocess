@@ -148,6 +148,14 @@ class OperationDiscoveryTest(unittest.TestCase):
                                                 'answer_deltas', 'auto_approve', 'auto_deny', 'set_mode', 'set_title',
                                                 'run_usage', 'live_usage', 'max_turns'})
 
+    def test_named_app_servers_require_the_app_tools_profile(self):
+        for operation in ("run", "interactive"):
+            options = entry("claude").feature_status(
+                operation=operation, selected=("app_tools_multi_server",), session="ephemeral",
+            )
+            named = next(feature for feature in options if feature.name == "app_tools_multi_server")
+            self.assertEqual((named.available, named.reason), (False, "unsupported_route"))
+
     def test_admission_discovery_separates_policy_from_live_evidence(self):
         candidate = entry(bits=(*BITS, "usage_headroom", "image_input"))
         facts = dict(candidate._feature_checks)

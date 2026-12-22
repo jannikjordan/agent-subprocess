@@ -295,7 +295,38 @@ def session_launch_config(request):
     return fields
 
 
+APP_TOOLS_MULTI_SERVER = "app_tools_multi_server"
+
+
+def app_server_name(name):
+    """Match the server names used by the app tools wire contract."""
+    return (type(name) is str and 1 <= len(name) <= 32
+            and name not in ("workspace", "claude-in-chrome", "computer-use", "claude-ai", "widgets")
+            and re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", name) is not None)
+
+
 def _app_tools_server_config(config):
+    from ._models import AppToolsConfig, AppToolsServers, RunSettingError
+
+    if not isinstance(config, AppToolsServers):
+        return _one_app_server(config)[0]
+    bad = ("invalid_request", "Supply 1 to 8 distinct named app servers with native tools set only on the wrapper.")
+    if not isinstance(config.servers, Mapping) or not 1 <= len(config.servers) <= 8:
+        raise RunSettingError(*bad)
+    servers, launch_bytes = [], 0
+    for name, server in config.servers.items():
+        if not app_server_name(name) or not isinstance(server, AppToolsConfig) or server.native_tools:
+            raise RunSettingError(*bad)
+        fields, size = _one_app_server(server)
+        del fields["native_tools"]
+        launch_bytes += size + len(name) * (1 + len(fields["allowed_tools"]))
+        servers.append((name, fields))
+    if launch_bytes > 8192:
+        raise RunSettingError(*bad)
+    return dict(servers=servers, native_tools=_app_native_tools(config.native_tools))
+
+
+def _one_app_server(config):
     from ._models import AppToolsConfig, RunSettingError
     from ._wire import WireError, _path_text
 
@@ -313,17 +344,23 @@ def _app_tools_server_config(config):
             or any(type(name) is not str or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name) for name in allowed)
             or len(set(allowed)) != len(allowed)):
         raise RunSettingError(*bad)
-    if (type(native) is not tuple
-            or any(type(name) is not str or name not in _tables.APP_TOOLS_NATIVE for name in native)
-            or len(set(native)) != len(native)):
-        raise RunSettingError("unsupported_setting", "Claude app_tools native tools must be distinct names from Read, Grep and Glob.")
     try:
         launch_bytes = sum(len(text.encode()) for text in (command, *args, *allowed))
     except UnicodeEncodeError:
         raise RunSettingError(*bad) from None
     if launch_bytes > 8192:
         raise RunSettingError(*bad)
-    return dict(command=command, args=args, allowed_tools=allowed, native_tools=native)
+    return dict(command=command, args=args, allowed_tools=allowed, native_tools=_app_native_tools(native)), launch_bytes
+
+
+def _app_native_tools(native):
+    from ._models import RunSettingError
+
+    if (type(native) is not tuple
+            or any(type(name) is not str or name not in _tables.APP_TOOLS_NATIVE for name in native)
+            or len(set(native)) != len(native)):
+        raise RunSettingError("unsupported_setting", "Claude app_tools native tools must be distinct names from Read, Grep and Glob.")
+    return native
 
 
 GUARD_REMEDY = "Use a fresh restricted prompt_only run without other opt-ins, or omit max_used_percent."
@@ -547,8 +584,10 @@ def freeze_facts(raw: dict) -> tuple:
                 raise ValueError()
             parsed.update(evidence=tuple(facts["evidence"]), minimum_version=facts.get("minimum_version"),
                           ephemeral_error=None if error is None else (error["code"], error["message"]))
-        app = facts.get("app_tools")
-        if app is not None:
+        for feature in ("app_tools", APP_TOOLS_MULTI_SERVER):
+            app = facts.get(feature)
+            if app is None:
+                continue
             if (type(app) is not dict or set(app) != {"problem", "minimum_version"}
                     or app["problem"] is not None and type(app["problem"]) is not str
                     or app["minimum_version"] is not None and (
@@ -556,7 +595,7 @@ def freeze_facts(raw: dict) -> tuple:
                         or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", app["minimum_version"])
                     ) or app["minimum_version"] is None and app["problem"] is None):
                 raise ValueError()
-            parsed["app_tools"] = (app["problem"], app["minimum_version"])
+            parsed[feature] = (app["problem"], app["minimum_version"])
         routes = facts.get("route_checks", {})
         if type(routes) is not dict or any(type(key) is not str or (value is not None and type(value) is not str) for key, value in routes.items()):
             raise ValueError()
@@ -631,29 +670,33 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     retention = "resume" if resume else session
 
     if permissions == "app_tools":
-        problem, minimum = facts.get("app_tools", (None, None))
-        reason = "unqualified_platform"
         interactive = operation == "interactive"
-        feature = "interactive_app_tools" if interactive else "app_tools"
-        required = ("interactive", "interactive_ephemeral", feature) if interactive else (feature,)
+        base_bit = "interactive_app_tools" if interactive else "app_tools"
+        required = ("interactive", "interactive_ephemeral", base_bit) if interactive else (base_bit,)
         route = "session" if interactive else "run"
-        if info.provider != "claude":
-            problem, reason = f"The app_tools profile requires a Claude {route}.", "unsupported_route"
-        elif retention != "ephemeral" or selected or native_tools or approval_mode != "ask":
-            problem, reason = f"Choose a fresh ephemeral Claude app_tools {route} with its own tool allowlists.", "unsupported_combination"
-        elif not all(bit in hello for bit in required):
-            problem, reason = f"Upgrade the SDK and bundled core together for {feature} support.", "worker"
-        elif "app_tools" not in facts:
-            problem, reason = f'Request a provider inventory with operation="{operation}".', "missing_inventory"
-        elif minimum is not None:
-            reason = "candidate"
-        return (FeatureStatus(
-            "app_tools", problem is None, "unsupported_setting" if problem else None, problem,
-            minimum_version=minimum, reason=reason if problem else None,
-            deferred_checks=("account", "mcp_status", "system_init") if not problem else (),
-            live_verified=minimum is not None,
-            eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum and not interactive else (),
-        ),)
+
+        def app_status(name, bit):
+            problem, minimum = facts.get(name, (None, None))
+            reason = "unqualified_platform"
+            if info.provider != "claude":
+                problem, reason = f"The app_tools profile requires a Claude {route}.", "unsupported_route"
+            elif retention != "ephemeral" or set(selected) - {APP_TOOLS_MULTI_SERVER} or native_tools or approval_mode != "ask":
+                problem, reason = f"Choose a fresh ephemeral Claude app_tools {route} with its own tool allowlists.", "unsupported_combination"
+            elif not all(item in hello for item in (*required, bit)):
+                problem, reason = f"Upgrade the SDK and bundled core together for {bit} support.", "worker"
+            elif name not in facts:
+                problem, reason = f'Request a provider inventory with operation="{operation}".', "missing_inventory"
+            elif minimum is not None:
+                reason = "candidate"
+            return FeatureStatus(
+                name, problem is None, "unsupported_setting" if problem else None, problem,
+                minimum_version=minimum, reason=reason if problem else None,
+                deferred_checks=("account", "mcp_status", "system_init") if not problem else (),
+                live_verified=minimum is not None,
+                eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum and not interactive else (),
+            )
+
+        return app_status("app_tools", base_bit), app_status(APP_TOOLS_MULTI_SERVER, APP_TOOLS_MULTI_SERVER)
 
     def admission_status(name):
         combination = set(selected) | {name}
@@ -889,6 +932,14 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 
     checks = []
     for name in registry:
+        if name == APP_TOOLS_MULTI_SERVER:
+            if name in selected:
+                checks.append(FeatureStatus(
+                    name, False, "unsupported_setting",
+                    'Named app servers require permissions="app_tools".',
+                    reason="unsupported_route", live_verified=False,
+                ))
+            continue
         if name in ("model_catalog", "codex_model_aliases"):
             if operation == "run":
                 checks.append(model_status(name))

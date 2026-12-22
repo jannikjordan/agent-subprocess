@@ -405,19 +405,35 @@ pub(crate) fn app_tools_minimum(
     platform: Platform,
     machine: &str,
     session: bool,
+    named: bool,
 ) -> Option<[u32; 3]> {
     #[cfg(test)]
     if let Ok(minimum) = APP_TOOLS_TEST_MINIMUM.try_with(|minimum| *minimum) {
         return Some(minimum);
     }
-    let routes = if session {
-        run_rules::table::APP_TOOLS_SESSION_ROUTES
-    } else {
-        run_rules::table::APP_TOOLS_ROUTES
+    use run_rules::table;
+    let lookup = |routes: &[(&str, &str, [u32; 3])]| {
+        routes.iter().find_map(|&(os, arch, version)| {
+            (os == platform.name() && arch == machine).then_some(version)
+        })
     };
-    routes.iter().find_map(|&(os, arch, version)| {
-        (os == platform.name() && arch == machine).then_some(version)
-    })
+    let (base, multi) = if session {
+        (
+            table::APP_TOOLS_SESSION_ROUTES,
+            table::APP_TOOLS_MULTI_SERVER_SESSION_ROUTES,
+        )
+    } else {
+        (
+            table::APP_TOOLS_ROUTES,
+            table::APP_TOOLS_MULTI_SERVER_ROUTES,
+        )
+    };
+    let base = lookup(base)?;
+    if named {
+        Some(base.max(lookup(multi)?))
+    } else {
+        Some(base)
+    }
 }
 
 #[cfg(target_os = "macos")]

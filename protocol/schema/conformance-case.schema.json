@@ -1268,6 +1268,7 @@
         "interactive_permission_modes",
         "interactive_ephemeral",
         "interactive_app_tools",
+        "app_tools_multi_server",
         "output_schema",
         "reports",
         "answer_deltas",

@@ -8,7 +8,7 @@ use super::fence::Fence;
 use super::server::{
     self, Catalog, Job, MAX_FRAME, MAX_PENDING, Outcome, PROTOCOL_VERSIONS, Reply,
 };
-use super::{Config, Events, SERVER, ToolEvent, codec};
+use super::{Config, Events, ToolEvent, codec, qualified};
 use crate::failure::{Failure, Result};
 use crate::tool_inventory::label;
 use serde_json::{Value, json};
@@ -32,6 +32,7 @@ pub(super) struct Call {
     pub(super) control: String,
     pub(super) rpc: Value,
     pub(super) upstream: u64,
+    pub(super) server: usize,
     pub(super) tool_use: String,
     pub(super) tool: String,
 }
@@ -63,12 +64,18 @@ impl Pending {
     }
 }
 
-pub(super) struct Relay<'a> {
-    config: &'a Config,
-    fence: &'a Fence,
+struct Peer {
     catalog: Catalog,
     jobs: mpsc::Sender<Job>,
     stage: Stage,
+}
+
+pub(super) struct Relay<'a> {
+    config: &'a Config,
+    fence: &'a Fence,
+    peers: Vec<Peer>,
+    // The local write fence spans all servers, so each permit has a unique ID.
+    next_id: u64,
     /// A valid `system/init` arrived and its turn has not ended.
     open: bool,
     pending: Pending,
@@ -84,15 +91,26 @@ impl<'a> Relay<'a> {
     pub(super) fn new(
         config: &'a Config,
         fence: &'a Fence,
-        catalog: Catalog,
-        jobs: mpsc::Sender<Job>,
+        links: Vec<(Catalog, mpsc::Sender<Job>)>,
     ) -> Self {
+        let next_id = links
+            .iter()
+            .map(|(catalog, _)| catalog.next_id)
+            .max()
+            .unwrap_or(1);
+        let peers = links
+            .into_iter()
+            .map(|(catalog, jobs)| Peer {
+                catalog,
+                jobs,
+                stage: Stage::Waiting,
+            })
+            .collect();
         Self {
             config,
             fence,
-            catalog,
-            jobs,
-            stage: Stage::Waiting,
+            peers,
+            next_id,
             open: false,
             pending: Pending::default(),
         }
@@ -100,7 +118,7 @@ impl<'a> Relay<'a> {
 
     /// Whether Claude requested every step of the MCP handshake.
     pub(super) fn ready(&self) -> bool {
-        self.stage == Stage::Listed
+        self.peers.iter().all(|peer| peer.stage == Stage::Listed)
     }
 
     /// Accept calls. Only a valid `system/init` of the current turn does this.
@@ -187,14 +205,20 @@ impl<'a> Relay<'a> {
             }
             return Ok(replies);
         };
+        let Some(index) = self.server_index(server) else {
+            return Ok(vec![deliver(
+                control,
+                error(rpc, -32601, "Unknown MCP server"),
+            )]);
+        };
+        let peer = &mut self.peers[index];
         let answer = match method {
-            _ if server != SERVER => error(rpc, -32601, "Unknown MCP server"),
-            "initialize" if self.stage != Stage::Waiting => {
+            "initialize" if peer.stage != Stage::Waiting => {
                 error(rpc, -32600, "The MCP session is already initialized.")
             }
-            "initialize" => match self.greet(params) {
+            "initialize" => match Self::greet(&peer.catalog, params) {
                 Some(greeting) => {
-                    self.stage = Stage::Greeted;
+                    peer.stage = Stage::Greeted;
                     result(rpc, greeting)
                 }
                 None => error(rpc, -32602, "Invalid initialize parameters."),
@@ -203,11 +227,11 @@ impl<'a> Relay<'a> {
             "tools/list" if params.get("cursor").is_some_and(|cursor| !cursor.is_null()) => {
                 error(rpc, -32602, "Unknown cursor.")
             }
-            "tools/list" if self.stage >= Stage::Initialized => {
-                self.stage = Stage::Listed;
-                result(rpc, json!({"tools": self.catalog.tools}))
+            "tools/list" if peer.stage >= Stage::Initialized => {
+                peer.stage = Stage::Listed;
+                result(rpc, json!({"tools": peer.catalog.tools}))
             }
-            "tools/call" => match self.forward(control, server, rpc, params, calls, events)? {
+            "tools/call" => match self.forward(control, index, rpc, params, calls, events)? {
                 Some(refused) => error(rpc, -32602, refused),
                 None => return Ok(Vec::new()),
             },
@@ -233,21 +257,23 @@ impl<'a> Relay<'a> {
     /// Return the app server's reply for Claude, unless the call is already over.
     pub(super) fn reply(
         &mut self,
-        reply: Reply,
+        (server, reply): (usize, Reply),
         calls: &mut Calls,
         events: &dyn Events,
     ) -> Option<Value> {
-        let call = self.pending.take(|call| call.upstream == reply.id)?;
+        let call = self
+            .pending
+            .take(|call| call.server == server && call.upstream == reply.id)?;
         let (failed, answer) = match reply.outcome {
             Outcome::Result(value) => (value["isError"] == true, result(&call.rpc, value)),
             Outcome::Error(value) => (true, json!({"jsonrpc":"2.0", "id":call.rpc, "error":value})),
         };
-        calls.answered(&call.tool_use, &call.tool, failed, events);
+        calls.answered(&call.tool_use, &call.tool, failed, self.config, events);
         Some(deliver(&call.control, answer))
     }
 
     /// Check Claude's `initialize` and answer with a revision both sides support.
-    fn greet(&self, params: &Value) -> Option<Value> {
+    fn greet(catalog: &Catalog, params: &Value) -> Option<Value> {
         let requested = label(&params["protocolVersion"])?;
         label(&params["clientInfo"]["name"])?;
         params["capabilities"].as_object()?;
@@ -255,16 +281,25 @@ impl<'a> Relay<'a> {
             .into_iter()
             .find(|version| *version == requested)
             .unwrap_or(PROTOCOL_VERSIONS[0]);
-        let mut greeting = self.catalog.greeting.clone();
+        let mut greeting = catalog.greeting.clone();
         greeting["protocolVersion"] = version.into();
         Some(greeting)
     }
 
+    fn server_index(&self, server: &str) -> Option<usize> {
+        self.config
+            .servers
+            .iter()
+            .position(|(name, _)| name == server)
+    }
+
     /// Apply a notification and return the call it cancels.
     fn notified(&mut self, server: &str, method: &str, params: &Value) -> Option<Call> {
+        let index = self.server_index(server)?;
+        let peer = &mut self.peers[index];
         match method {
-            "notifications/initialized" if server == SERVER && self.stage == Stage::Greeted => {
-                self.stage = Stage::Initialized;
+            "notifications/initialized" if peer.stage == Stage::Greeted => {
+                peer.stage = Stage::Initialized;
                 None
             }
             "notifications/cancelled" => self.pending.cancelled(server, &params["requestId"]),
@@ -276,7 +311,7 @@ impl<'a> Relay<'a> {
     fn forward(
         &mut self,
         control: &str,
-        server: &str,
+        index: usize,
         rpc: &Value,
         params: &Value,
         calls: &mut Calls,
@@ -284,7 +319,10 @@ impl<'a> Relay<'a> {
     ) -> Result<Option<&'static str>> {
         let name = params["name"].as_str().unwrap_or_default();
         let tool_use = label(&params["_meta"][TOOL_USE_ID]);
-        let upstream = self.catalog.next_id;
+        let (server, config) = &self.config.servers[index];
+        let peer = &self.peers[index];
+        let tool = qualified(server, name);
+        let upstream = self.next_id;
         let line = server::encode(&json!({
             "jsonrpc":"2.0", "id":upstream, "method":"tools/call",
             "params":{
@@ -292,7 +330,7 @@ impl<'a> Relay<'a> {
                 "_meta":{TOOL_USE_ID:tool_use},
             },
         }));
-        let refusal = if !self.config.allows(name) {
+        let refusal = if !config.allows(name) {
             Some("This tool is not available.")
         } else if !self.ready() || !self.open || self.fence.is_over() {
             Some("No turn is open for this tool call.")
@@ -305,17 +343,17 @@ impl<'a> Relay<'a> {
             Some("The tool call is too large.")
         } else if self.pending.0.len() >= MAX_PENDING
             // Keep a slot to cancel this and every other pending call.
-            || self.jobs.capacity() < self.pending.0.len() + 2
+            || peer.jobs.capacity() < self.pending.0.len() + 2
         {
             Some("Too many tool calls are waiting for the app.")
-        } else if !tool_use.is_some_and(|id| calls.claim(id, name)) {
+        } else if !tool_use.is_some_and(|id| calls.claim(id, &tool)) {
             Some("This tool call does not belong to the open turn.")
         } else {
             None
         };
         let Some(tool_use) = tool_use.filter(|_| refusal.is_none()) else {
             if let Some(id) = tool_use {
-                calls.refuse_request(id, name, events)?;
+                calls.refuse_request(id, &tool, self.config, events)?;
             }
             return Ok(refusal);
         };
@@ -323,18 +361,19 @@ impl<'a> Relay<'a> {
             control: control.to_owned(),
             rpc: rpc.clone(),
             upstream,
+            server: index,
             tool_use: tool_use.to_owned(),
-            tool: name.to_owned(),
+            tool,
         };
         self.pending.insert(server, call);
-        self.catalog.next_id += 1;
+        self.next_id += 1;
         self.fence.permit(upstream);
         // A closed queue means the server is gone. The driver learns that from
         // the reply channel and ends the run.
-        let _ = self.jobs.try_send(Job::Call {
+        let _ = peer.jobs.try_send(Job::Call {
             id: upstream,
             line,
-            event: ToolEvent::handed_over(name, tool_use),
+            event: ToolEvent::handed_over(self.config.named.then_some(server), name, tool_use),
         });
         Ok(None)
     }
@@ -342,10 +381,12 @@ impl<'a> Relay<'a> {
     fn cancel(&self, call: Call, calls: &mut Calls, events: &dyn Events) -> Value {
         if self.fence.revoke(call.upstream) {
             // The app never saw a byte of this call.
-            calls.refused(&call.tool_use, &call.tool, events);
+            calls.refused(&call.tool_use, &call.tool, self.config, events);
         } else {
-            let _ = self.jobs.try_send(Job::Cancel(call.upstream));
-            calls.answered(&call.tool_use, &call.tool, true, events);
+            let _ = self.peers[call.server]
+                .jobs
+                .try_send(Job::Cancel(call.upstream));
+            calls.answered(&call.tool_use, &call.tool, true, self.config, events);
         }
         deliver(
             &call.control,

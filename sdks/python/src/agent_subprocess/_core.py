@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from ._auth import AuthEvent, AuthFrames, AuthOperation
-from ._models import Prompt, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
+from ._models import AppToolsServers, Prompt, ProviderInfo, RunError, RunEvent, RunRequest, RunResult, SessionRequest
 from ._session_events import SessionFailure, SessionResult
 from ._session_wire import SessionFrames, SessionOpenEncodings, prepare_open_session
 from ._trust import TrustOperation
@@ -280,6 +280,7 @@ class SessionOperation:
             self.session_ref, self.request.provider, approval_mode=self.request.approval_mode,
             ephemeral=self.request.session == "ephemeral", policy=self.request.approval_policy is not None,
             app_tools=self.request.permissions == "app_tools",
+            app_tools_multi_server=isinstance(self.request.app_tools, AppToolsServers),
         )
 
     def failure(self, error: RunError) -> Finished:

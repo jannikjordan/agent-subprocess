@@ -118,11 +118,11 @@ impl AppSession {
         let (activity, reported) = mpsc::unbounded_channel();
         // The session itself reports the caller's own startup limit.
         let ready_by = Instant::now() + startup_budget();
-        let claude = |link: server::Link| async {
-            let catalog = tokio::select! {
+        let claude = |links| async {
+            let (relay, replies) = tokio::select! {
                 biased;
                 command = controls.recv() => return closed_before_spawn(command, events).await,
-                catalog = catalog(link.catalog, stop, ready_by) => catalog?,
+                connected = connect(config, &fence, links, stop, ready_by) => connected?,
             };
             verify_store(store, ready_by).await?;
             let app = App {
@@ -131,12 +131,12 @@ impl AppSession {
                     &settings.selection,
                     cwd,
                     &activity,
-                    Relay::new(config, &fence, catalog, link.jobs),
+                    relay,
                     ready_by,
                     None,
                 ),
                 fence: &fence,
-                replies: Some(link.replies),
+                replies: Some(replies),
                 activity: reported,
             };
             let spec = Spec {
@@ -167,7 +167,7 @@ impl AppSession {
             Ok(())
         };
         // The connection reports a lost server itself, unless it is closing.
-        beside_server(config, cwd, &fence, &activity, ready_by, claude)
+        beside_servers(config, cwd, &fence, &activity, ready_by, claude)
             .await
             .1
     }
@@ -178,13 +178,13 @@ pub(in crate::providers::claude_session) struct App<'a> {
     guard: Guard<'a>,
     fence: &'a Fence,
     /// Taken once the server is lost.
-    replies: Option<mpsc::Receiver<server::Reply>>,
+    replies: Option<server::Replies>,
     activity: mpsc::UnboundedReceiver<ToolEvent>,
 }
 
 pub(in crate::providers::claude_session) enum Input {
     Activity(ToolEvent),
-    Reply(server::Reply),
+    Reply((usize, server::Reply)),
     Lost,
     Due,
 }

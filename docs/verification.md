@@ -1639,6 +1639,12 @@ configured inventory row. Its approved `.mcp.json` names a server `fixture`
 that runs `tests/_live_app_tools_fixture.py server <log> normal`. Ordinary
 test discovery skips all live rows and checks only the fixture.
 
+Named servers qualify separately for runs and sessions. The opt-in Haiku
+rows call two servers with the same tool name, then exercise server loss.
+Record passing receipts per OS and architecture under
+`app_tools_multi_server_routes` and `app_tools_multi_server_session_routes`.
+These registries start empty.
+
 ## Claude app tool sessions
 
 Qualify sessions independently from one-shot runs. On each OS and architecture,

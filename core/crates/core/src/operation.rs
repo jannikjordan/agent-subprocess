@@ -1848,10 +1848,28 @@ async fn provider_info_with_models(
         && let Some(checks) = &mut info.feature_checks
         && checks[operation].is_object()
     {
-        checks[operation]["app_tools"] = Box::pin(claude_session::app_tools::discovery(
-            provider, route, platform, executable, help, stop, deadline,
-        ))
-        .await;
+        let (single, named) = tokio::join!(
+            Box::pin(claude_session::app_tools::discovery(
+                provider,
+                (route, false),
+                platform,
+                executable,
+                help.clone(),
+                stop,
+                deadline,
+            )),
+            Box::pin(claude_session::app_tools::discovery(
+                provider,
+                (route, true),
+                platform,
+                executable,
+                help,
+                stop,
+                deadline,
+            )),
+        );
+        checks[operation]["app_tools"] = single;
+        checks[operation][claude_session::app_tools::MULTI_SERVER] = named;
     }
     info
 }

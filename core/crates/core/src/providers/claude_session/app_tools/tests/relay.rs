@@ -8,12 +8,12 @@ use super::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 fn config() -> &'static Config {
-    Box::leak(Box::new(Config {
+    Box::leak(Box::new(Config::single(ServerConfig {
         command: "/synthetic".into(),
         args: Vec::new(),
         allowed_tools: vec!["ping".into(), "lookup".into()],
         native_tools: Vec::new(),
-    }))
+    })))
 }
 
 fn fence() -> (process::StopHandle, &'static Fence) {
@@ -42,7 +42,7 @@ impl Rig {
             next_id: 3,
         };
         Self {
-            relay: Relay::new(config(), fence, catalog, sender),
+            relay: Relay::new(config(), fence, vec![(catalog, sender)]),
             calls: Calls::default(),
             jobs,
             events: Writer::new(),
@@ -126,12 +126,12 @@ fn app_tools_relay_binds_each_call_to_its_tool_turn_and_first_use() {
     };
     assert!(
         rig.relay
-            .reply(reply(), &mut rig.calls, &rig.events)
+            .reply((0, reply()), &mut rig.calls, &rig.events)
             .is_some()
     );
     assert!(
         rig.relay
-            .reply(reply(), &mut rig.calls, &rig.events)
+            .reply((0, reply()), &mut rig.calls, &rig.events)
             .is_none(),
         "stale reply"
     );
@@ -198,6 +198,7 @@ fn pending_call(control: &str, rpc: Value) -> relay::Call {
         control: control.into(),
         rpc,
         upstream: 3,
+        server: 0,
         tool_use: "toolu_1".into(),
         tool: "ping".into(),
     }
@@ -354,7 +355,9 @@ impl App {
         let events = Writer::new();
         let writer = events.clone();
         let task = tokio::spawn(async move {
-            let Err(error) = port.serve(stdin, stdout, fence, config(), &writer).await;
+            let Err(error) = port
+                .serve(stdin, stdout, fence, &config().servers[0].1, &writer)
+                .await;
             error.into_failure()
         });
         Self {
@@ -372,7 +375,7 @@ impl App {
         let line = server::encode(&json!({
             "jsonrpc":"2.0", "id":id, "method":"tools/call", "padding":"x".repeat(self.overflow),
         }));
-        let event = ToolEvent::handed_over("ping", &format!("toolu_{id}"));
+        let event = ToolEvent::handed_over(None, "ping", &format!("toolu_{id}"));
         Job::Call { id, line, event }
     }
 

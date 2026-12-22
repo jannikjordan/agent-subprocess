@@ -88,7 +88,8 @@ def serve(log, mode):
                 time.sleep(600)
             if mode == "hang_ping" and frame["params"]["name"] == "ping":
                 continue
-            result = {"content": [{"type": "text", "text": f"code-{frame['params']['name']}"}]}
+            tag = os.path.basename(log) if mode == "named" else frame["params"]["name"]
+            result = {"content": [{"type": "text", "text": f"code-{tag}"}]}
         elif "id" in frame:
             # A newer client can probe with a method of its own revision first.
             append(log, {"refused": method})

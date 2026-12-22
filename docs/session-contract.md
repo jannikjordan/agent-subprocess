@@ -977,9 +977,9 @@ routes are currently closed.
 The Claude app tools profile is available on macOS arm64, Linux x86-64 and Windows x64.
 Other platforms refuse it until their [live rows](verification.md#claude-app-tools) pass.
 
-`permissions="app_tools"` selects a fresh ephemeral Claude run with one
-app-owned stdio MCP server. Supply an `AppToolsConfig`. The core assigns the
-server name `app`. Supply an absolute worker-local executable, literal argv
+`permissions="app_tools"` selects a fresh ephemeral Claude run with
+app-owned stdio MCP servers. An `AppToolsConfig` registers one server named
+`app`. Supply an absolute worker-local executable, literal argv
 and 1-32 unique app tool names matching `[a-z][a-z0-9_]{0,63}`. The config
 accepts at most 64 arguments and 8 KiB of UTF-8 across the command, arguments
 and tool names, measured before JSON escaping. The optional native allowlist
@@ -987,6 +987,18 @@ accepts only distinct `Read`, `Grep` and `Glob`. These tools can read paths acce
 including absolute paths and symlink targets. Apply OS-level confinement
 where the app needs a filesystem boundary. The profile supports usage and
 SDK-local tags.
+
+Use `AppToolsServers({"catalog": catalog, "lookup": lookup})` to name
+1-8 servers, each configured with an `AppToolsConfig`. Names contain 1-32
+lowercase ASCII letters or digits, with optional single hyphens or
+underscores between them. Reserved names include `workspace`,
+`claude-in-chrome`, `computer-use`, `claude-ai` and `widgets`.
+[Claude Code MCP reference](https://code.claude.com/docs/en/mcp)
+and [Claude Code changelog](https://code.claude.com/docs/en/changelog).
+The 8 KiB budget applies across all servers and counts the server name
+once per server and once per allowed tool. Set the native read allowlist on the wrapper for a
+run. Leave each nested `native_tools` empty. The `app_tools_multi_server`
+feature status requires separate live evidence for each platform and operation.
 
 The core guarantees this boundary:
 
@@ -1000,8 +1012,8 @@ The core guarantees this boundary:
 Two limits remain. A CLI that ignores its flags could act before the core
 detects it. An app action already handed over may finish after a cancel.
 
-The core starts the app server with the same restricted environment as other
-CLI launches, completes the MCP handshake and reads the tool list once. A
+The core starts each app server in the restricted environment used for CLI
+launches, completes its MCP handshake and reads its tool list once. A
 server that does not start or lacks an allowlisted tool ends the run with
 `app_server_startup` before Claude starts. Claude sees only the allowlisted
 definitions. The list stays fixed for the run: change notices are ignored,
@@ -1010,9 +1022,8 @@ and server requests such as sampling, roots and elicitation are refused.
 The core checks subscription authentication and the credential store before
 the launch, and the store again before the prompt. The prompt also waits
 until Claude has completed its MCP handshake with the core and `mcp_status`
-shows exactly the connected `app` server with exactly the requested tools.
-Until the startup deadline, an empty server list or a pending server means
-that Claude is not ready yet.
+shows every requested server connected with exactly its requested tools.
+An incomplete inventory can finish within the shared startup deadline.
 On `system/init`, the core checks the complete tool inventory, server,
 `dontAsk` mode, workspace, subscription authentication, model, session ID
 and any reported explicit effort. It also refuses loaded skills and slash
@@ -1067,11 +1078,10 @@ The provider guide lists [what can remain after a core kill](providers.md#app-to
 #### App tools in interactive sessions
 
 Use `SessionRequest(permissions="app_tools", session="ephemeral", app_tools=...)`
-with Claude and one app-owned MCP server. The server config uses the same
-command, arguments and app allowlist as the run profile. Omit workspace trust,
+with Claude and the same server configuration as the run profile. Omit workspace trust,
 approval, environment passthrough, title, resume and native tool settings.
 The session reports `approval_mode="ask"` and emits no approval requests.
-The app server lives across turns. Check
+App servers live across turns. Check
 `feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`
 on the worker's Claude inventory before opening. The profile is available on
 macOS arm64, Linux x86-64 and Windows x64. Every other OS and architecture needs its own
@@ -1086,8 +1096,8 @@ in the CLI and run outside the relay.
 Before releasing the first prompt, the core checks the subscription and
 credential store, completes both MCP handshakes and checks the connected tool
 inventory. The inventory stays fixed for the session. A call needs an unused
-tool-use ID registered for that tool in the current turn after a valid
-`system/init`. A refusal returns an MCP error to Claude. The core drops late
+tool-use ID registered for that server and tool in the current turn after a
+valid `system/init`. A refusal returns an MCP error to Claude. The core drops late
 replies and refuses calls it can attribute to earlier turns.
 
 A delayed record that names no earlier prompt, message, call or result cannot be told apart from the open turn, so its call can reach the app once, for an allowlisted tool only.
@@ -1108,9 +1118,9 @@ validates arguments and owns idempotency.
 `call_id`, category `mcp`, and status `started`, `completed`, `failed` or
 `declined`. Arguments and results are absent. A server that cannot start
 fails the session with `provider_error` and reason `app_server_startup`.
-Loss of the server ends the session with `app_server_lost`. An MCP timeout
-can report `app_mcp_timeout`. The core never restarts the server during the
-session. The [provider guide](providers.md#app-tool-runs) describes what can
+Loss of any server ends the session with `app_server_lost` and stops the
+remaining servers. An MCP timeout can report `app_mcp_timeout`. The core
+never restarts a server during the session. The [provider guide](providers.md#app-tool-runs) describes what can
 remain if the core itself is killed.
 
 

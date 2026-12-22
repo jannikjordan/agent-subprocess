@@ -1,6 +1,6 @@
-//! Claude processes that reach one app MCP server through the core.
+//! Claude processes that reach app MCP servers through the core.
 //!
-//! The core starts the server itself and answers Claude's MCP traffic on the
+//! The core starts each server itself and answers Claude's MCP traffic on the
 //! CLI control channel. It verifies the inventory before it releases the prompt.
 
 mod calls;
@@ -67,7 +67,7 @@ fn max_ignored() -> u32 {
     MAX_IGNORED
 }
 const SERVER: &str = "app";
-const APP_PREFIX: &str = "mcp__app__";
+pub(crate) const MULTI_SERVER: &str = "app_tools_multi_server";
 /// Bounds the app command line and the tool list in Claude's arguments.
 const MAX_LAUNCH_BYTES: usize = 8192;
 /// JSON can spell one byte with six. Any config within the launch limit fits.
@@ -84,9 +84,16 @@ impl Events for Writer {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct Config {
+    servers: Vec<(String, ServerConfig)>,
+    native_tools: Vec<String>,
+    named: bool,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Config {
+struct ServerConfig {
     command: String,
     #[serde(default)]
     args: Vec<String>,
@@ -95,24 +102,71 @@ pub(crate) struct Config {
     native_tools: Vec<String>,
 }
 
-impl Config {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedConfig {
+    servers: Vec<(String, ServerConfig)>,
+    #[serde(default)]
+    native_tools: Vec<String>,
+}
+
+impl ServerConfig {
     fn allows(&self, name: &str) -> bool {
         self.allowed_tools.iter().any(|allowed| allowed == name)
     }
 
-    fn launch_bytes(&self) -> usize {
-        std::iter::once(&self.command)
-            .chain(&self.args)
-            .chain(&self.allowed_tools)
-            .map(String::len)
-            .sum()
+    fn valid(&self) -> bool {
+        Path::new(&self.command).is_absolute()
+            && self.args.len() <= 64
+            && std::iter::once(&self.command)
+                .chain(&self.args)
+                .all(|s| !s.contains('\0') && !s.contains("${"))
+            && (1..=32).contains(&self.allowed_tools.len())
+            && self.allowed_tools.iter().all(|name| app_name(name))
+            && distinct(&self.allowed_tools)
+    }
+}
+
+impl Config {
+    fn single(mut server: ServerConfig) -> Self {
+        Self {
+            native_tools: std::mem::take(&mut server.native_tools),
+            servers: vec![(SERVER.into(), server)],
+            named: false,
+        }
     }
 
     fn qualified(&self) -> impl Iterator<Item = String> + '_ {
-        self.allowed_tools
-            .iter()
-            .map(|name| format!("{APP_PREFIX}{name}"))
+        self.servers.iter().flat_map(|(server, config)| {
+            config
+                .allowed_tools
+                .iter()
+                .map(move |tool| qualified(server, tool))
+        })
     }
+
+    fn resolve<'a>(&'a self, name: &'a str) -> Option<(Option<&'a str>, &'a str)> {
+        let name = name.strip_prefix("mcp__")?;
+        self.servers.iter().find_map(|(server, _)| {
+            let tool = name.strip_prefix(server)?.strip_prefix("__")?;
+            Some((self.named.then_some(server.as_str()), tool))
+        })
+    }
+}
+
+fn qualified(server: &str, tool: &str) -> String {
+    format!("mcp__{server}__{tool}")
+}
+
+fn server_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && !matches!(name, "workspace" | "claude-in-chrome" | "computer-use" | "claude-ai" | "widgets")
+        && name.split(['-', '_']).all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
 }
 
 fn app_name(name: &str) -> bool {
@@ -269,16 +323,34 @@ fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Fail
     if raw.len() > MAX_CONFIG_BYTES {
         return Err(bad_config());
     }
-    let config: Config = serde_json::from_str(raw).map_err(|_| bad_config())?;
-    if !Path::new(&config.command).is_absolute()
-        || config.args.len() > 64
-        || std::iter::once(&config.command)
-            .chain(&config.args)
-            .any(|s| s.contains('\0') || s.contains("${"))
-        || !(1..=32).contains(&config.allowed_tools.len())
-        || !config.allowed_tools.iter().all(|name| app_name(name))
-        || !distinct(&config.allowed_tools)
-    {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        Single(ServerConfig),
+        Named(NamedConfig),
+    }
+    let config = match serde_json::from_str(raw).map_err(|_| bad_config())? {
+        Input::Single(server) => Config::single(server),
+        Input::Named(NamedConfig {
+            servers,
+            native_tools,
+        }) => {
+            let mut names = HashSet::new();
+            if !(1..=8).contains(&servers.len())
+                || servers.iter().any(|(name, server)| {
+                    !server_name(name) || !names.insert(name) || !server.native_tools.is_empty()
+                })
+            {
+                return Err(bad_config());
+            }
+            Config {
+                servers,
+                native_tools,
+                named: true,
+            }
+        }
+    };
+    if !config.servers.iter().all(|(_, server)| server.valid()) {
         return Err(bad_config());
     }
     if !config
@@ -291,7 +363,23 @@ fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Fail
             "Claude app_tools native tools must be distinct names from Read, Grep and Glob.",
         ));
     }
-    if config.launch_bytes() > MAX_LAUNCH_BYTES {
+    let launch_bytes = config
+        .servers
+        .iter()
+        .map(|(name, server)| {
+            let tool_bytes: usize = server.allowed_tools.iter().map(String::len).sum();
+            let launch_bytes =
+                server.command.len() + server.args.iter().map(String::len).sum::<usize>();
+            launch_bytes
+                + tool_bytes
+                + if config.named {
+                    name.len() * (1 + server.allowed_tools.len())
+                } else {
+                    0
+                }
+        })
+        .sum::<usize>();
+    if launch_bytes > MAX_LAUNCH_BYTES {
         return Err(bad_config());
     }
     Ok(config)
@@ -327,7 +415,10 @@ fn launch(config: &Config, model: Option<&str>, effort: Option<&str>) -> Launch 
             "--mcp-config" | "--settings" | "--tools" => {
                 let value = match arg.as_str() {
                     "--mcp-config" => {
-                        json!({"mcpServers":{SERVER:{"type":"sdk", "name":SERVER}}}).to_string()
+                        let servers: Map<String, Value> = config.servers.iter()
+                            .map(|(name, _)| (name.clone(), json!({"type":"sdk", "name":name})))
+                            .collect();
+                        json!({"mcpServers":servers}).to_string()
                     }
                     "--tools" => config.native_tools.join(","),
                     _ => r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fastMode":false,"autoMemoryEnabled":false}"#.to_owned(),
@@ -359,15 +450,17 @@ fn minimum(
     provider: Provider,
     platform: platform::Platform,
     route: Route,
+    named: bool,
 ) -> std::result::Result<[u32; 3], Failure> {
     require_claude(Some(provider))?;
-    crate::evidence::app_tools_minimum(platform, platform::machine(), route == Route::Session)
+    crate::evidence::app_tools_minimum(platform, platform::machine(), route == Route::Session, named)
         .ok_or_else(|| {
-            unsupported(match route {
-                Route::Run => {
+            unsupported(match (route, named) {
+                (_, true) => "Claude app_tools_multi_server is pending live qualification on this worker platform.",
+                (Route::Run, false) => {
                     "Claude app_tools is pending live qualification on this worker platform."
                 }
-                Route::Session => {
+                (Route::Session, false) => {
                     "Claude app_tools sessions are pending live qualification on this worker platform."
                 }
             })
@@ -375,12 +468,12 @@ fn minimum(
 }
 
 pub(crate) fn requirements() -> Launch {
-    let example = Config {
+    let example = Config::single(ServerConfig {
         command: String::new(),
         args: Vec::new(),
         allowed_tools: vec!["ping".into()],
         native_tools: Vec::new(),
-    };
+    });
     launch(&example, Some("haiku"), Some("low"))
 }
 
@@ -388,7 +481,7 @@ pub(crate) fn requirements() -> Launch {
 #[allow(clippy::too_many_arguments)]
 async fn installation<'a>(
     provider: Provider,
-    route: Route,
+    (route, named): (Route, bool),
     platform: platform::Platform,
     executable: Option<&[String]>,
     (run, inventory_help): (&Launch, Option<HelpCache>),
@@ -396,7 +489,7 @@ async fn installation<'a>(
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    let minimum = minimum(provider, platform, route)?;
+    let minimum = minimum(provider, platform, route, named)?;
     let account = crate::auth::account_launch(provider, probe)?;
     let inventory = inventory_help.is_some();
     let installation = crate::operation::select_installation(
@@ -413,7 +506,9 @@ async fn installation<'a>(
         return Err(Failure::new("unsupported_setting", problem).into());
     }
     if inventory {
-        installation.inventory_version_floor(minimum, "app_tools").await?;
+        installation
+            .inventory_version_floor(minimum, "app_tools")
+            .await?;
     } else {
         installation.require_version(minimum, "app_tools").await?;
     }
@@ -422,14 +517,14 @@ async fn installation<'a>(
 
 pub(crate) async fn discovery(
     provider: Provider,
-    route: Route,
+    (route, named): (Route, bool),
     platform: platform::Platform,
     executable: Option<&[String]>,
     help: HelpCache,
     stop: &Stop,
     deadline: Instant,
 ) -> Value {
-    let minimum = minimum(provider, platform, route);
+    let minimum = minimum(provider, platform, route, named);
     let probe = async {
         minimum.clone()?;
         let profiles = crate::platform::schema_file::profile_directory::ProfileDirectory::new()?;
@@ -440,7 +535,7 @@ pub(crate) async fn discovery(
                     let probe = crate::operation::probe_directory(provider)?;
                     installation(
                         provider,
-                        route,
+                        (route, named),
                         platform,
                         executable,
                         (&requirements(), Some(help)),
@@ -487,7 +582,7 @@ async fn prepare(
     let probe = crate::operation::probe_directory(Provider::Claude)?;
     let installation = installation(
         provider,
-        route,
+        (route, config.named),
         platform,
         executable,
         (&launch, None),
@@ -523,34 +618,85 @@ async fn prepare(
     })
 }
 
-/// Run `claude` beside the app server. The server gets its stop once `claude`
-/// is done. Return how the server ended and what `claude` returned.
-async fn beside_server<T, Fut: Future<Output = Result<T>>>(
+/// Run Claude beside the app servers, with a common startup deadline and stop.
+async fn beside_servers<T, Fut: Future<Output = Result<T>>>(
     config: &Config,
     cwd: &Path,
     fence: &Fence,
     events: &dyn Events,
     startup: Instant,
-    claude: impl FnOnce(server::Link) -> Fut,
+    claude: impl FnOnce(Vec<server::Link>) -> Fut,
 ) -> (Result<()>, Result<T>) {
-    let (link, port) = server::channel();
     let (halt, halted) = process::stop_channel();
-    let app = Spec {
-        argv: process::command(&[OsString::from(&config.command)], &config.args),
-        cwd: cwd.to_owned(),
-        // Claude's private profile variables are not the app's business.
-        env: crate::providers::child_environment(),
-        label: hook_label!("app-server"),
-    };
-    let serving = process::with_server_child(app, &halted, startup, |input, output| {
-        port.serve(input, output, fence, config, events)
+    let mut links = Vec::new();
+    let mut servers = Vec::new();
+    for (_, config) in &config.servers {
+        let (link, port) = server::channel();
+        links.push(link);
+        let app = Spec {
+            argv: process::command(&[OsString::from(&config.command)], &config.args),
+            cwd: cwd.to_owned(),
+            // Claude's private profile variables are not the app's business.
+            env: crate::providers::child_environment(),
+            label: hook_label!("app-server"),
+        };
+        let revoke = server::Revoke(fence);
+        servers.push(Some(Box::pin(process::with_server_child(
+            app,
+            &halted,
+            startup,
+            move |input, output| async move {
+                let _revoke = revoke;
+                port.serve(input, output, fence, config, events).await
+            },
+        ))));
+    }
+    let mut outcome = Ok(());
+    let serving = poll_fn(|cx| {
+        let mut pending = false;
+        for server in &mut servers {
+            if let Some(worker) = server {
+                match worker.as_mut().poll(cx) {
+                    std::task::Poll::Ready(result) => {
+                        outcome = std::mem::replace(&mut outcome, Ok(())).and(result);
+                        *server = None;
+                    }
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(std::mem::replace(&mut outcome, Ok(())))
+        }
     });
     let claude = async {
-        let outcome = claude(link).await;
+        let outcome = claude(links).await;
         halt.request(process::StopReason::Cancel);
         outcome
     };
     tokio::join!(serving, claude)
+}
+
+async fn connect<'a>(
+    config: &'a Config,
+    fence: &'a Fence,
+    links: Vec<server::Link>,
+    stop: &Stop,
+    startup: Instant,
+) -> Result<(Relay<'a>, server::Replies)> {
+    let mut peers = Vec::with_capacity(links.len());
+    let mut replies = Vec::with_capacity(links.len());
+    for link in links {
+        peers.push((catalog(link.catalog, stop, startup).await?, link.jobs));
+        replies.push(link.replies);
+    }
+    let replies = server::Replies(replies);
+    if replies.is_closed() {
+        return Err(server_error(false).into());
+    }
+    Ok((Relay::new(config, fence, peers), replies))
 }
 
 /// Wait for the tool list of a server that finished its own startup.
@@ -601,10 +747,9 @@ pub(crate) async fn run(
     // Whether the server was already lost when Claude's exchange ended.
     let lost = Cell::new(false);
     let (executable, launch, store, fence, lost) = (&executable, &launch, &store, &fence, &lost);
-    let claude = |link: server::Link| async move {
-        let catalog = catalog(link.catalog, stop, startup).await?;
+    let claude = |links| async move {
+        let (relay, replies) = connect(config, fence, links, stop, startup).await?;
         verify_store(store, startup).await?;
-        let relay = Relay::new(config, fence, catalog, link.jobs);
         let mut turn = Turn {
             request,
             writer,
@@ -622,7 +767,7 @@ pub(crate) async fn run(
                 startup,
                 Some(deadline),
             ),
-            replies: link.replies,
+            replies,
         };
         let spec = Spec {
             argv: process::command(executable, launch.argv()),
@@ -643,7 +788,7 @@ pub(crate) async fn run(
         )
         .await
     };
-    match beside_server(config, cwd, fence, writer, startup, claude).await {
+    match beside_servers(config, cwd, fence, writer, startup, claude).await {
         // The app must survive until Claude settled, also after the final answer.
         (Err(_), Ok(())) => Err(server_error(true).into()),
         // Claude's later complaint is then only a consequence. A server that
@@ -710,7 +855,7 @@ struct Turn<'a> {
     startup: Instant,
     store: Store,
     guard: Guard<'a>,
-    replies: mpsc::Receiver<server::Reply>,
+    replies: server::Replies,
 }
 
 #[derive(Default)]
@@ -982,7 +1127,7 @@ fn relayed_origin(origin: Option<&str>) -> bool {
     matches!(origin, None | Some("sdk" | "dynamic"))
 }
 
-fn check_provenance(server: &Value) -> Result<()> {
+fn check_provenance(server: &Value, name: &str) -> Result<()> {
     let differs =
         |value: Option<&Value>, expected: &str| value.is_some_and(|value| value != expected);
     let launch = server.get("config");
@@ -993,7 +1138,7 @@ fn check_provenance(server: &Value) -> Result<()> {
         || launch.is_some_and(|launch| {
             !launch.is_object()
                 || differs(launch.get("type"), "sdk")
-                || differs(launch.get("name"), SERVER)
+                || differs(launch.get("name"), name)
         })
     {
         return Err(mismatch("Claude reported different app MCP launch metadata.").into());
@@ -1002,35 +1147,49 @@ fn check_provenance(server: &Value) -> Result<()> {
 }
 
 fn status_matches(inventory: &ToolInventory, config: &Config, active: bool) -> Result<bool> {
-    // Claude answers before it has registered the server.
-    if inventory.mcp_servers.is_empty() && !active {
+    let mut seen = HashSet::new();
+    let mut connected = true;
+    for server in &inventory.mcp_servers {
+        let expected = config.servers.iter().find(|(name, _)| *name == server.name);
+        let Some((_, expected)) = expected
+            .filter(|_| seen.insert(&server.name) && relayed_origin(server.source.as_deref()))
+        else {
+            return Err(
+                mismatch("Claude reported an unexpected app MCP server provenance.").into(),
+            );
+        };
+        match server.status.as_str() {
+            "pending" if !active => {
+                connected = false;
+                continue;
+            }
+            "failed" | "disconnected" | "needs-auth" | "pending" => {
+                return Err(server_error(active).into());
+            }
+            "connected" => {}
+            _ => {
+                return Err(
+                    Failure::protocol("Claude reported an unknown MCP server status.").into(),
+                );
+            }
+        }
+        let tools = server.tools.as_deref().ok_or_else(|| {
+            Failure::protocol("Claude did not report the connected app MCP tools.")
+        })?;
+        if !same_names(tools, &expected.allowed_tools) {
+            return Err(mismatch(
+                "Claude reported app MCP tools outside the exact requested inventory.",
+            )
+            .into());
+        }
+    }
+    if seen.len() != config.servers.len() {
+        if active {
+            return Err(mismatch("Claude did not report the requested app MCP servers.").into());
+        }
         return Ok(false);
     }
-    let [server] = inventory.mcp_servers.as_slice() else {
-        return Err(mismatch("Claude did not report exactly one app MCP server.").into());
-    };
-    if server.name != SERVER || !relayed_origin(server.source.as_deref()) {
-        return Err(mismatch("Claude reported an unexpected app MCP server provenance.").into());
-    }
-    match server.status.as_str() {
-        "pending" if !active => return Ok(false),
-        "failed" | "disconnected" | "needs-auth" | "pending" => {
-            return Err(server_error(active).into());
-        }
-        "connected" => {}
-        _ => return Err(Failure::protocol("Claude reported an unknown MCP server status.").into()),
-    }
-    let tools = server
-        .tools
-        .as_deref()
-        .ok_or_else(|| Failure::protocol("Claude did not report the connected app MCP tools."))?;
-    if !same_names(tools, &config.allowed_tools) {
-        return Err(mismatch(
-            "Claude reported app MCP tools outside the exact requested inventory.",
-        )
-        .into());
-    }
-    Ok(true)
+    Ok(connected)
 }
 
 #[cfg(test)]

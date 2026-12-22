@@ -7,6 +7,7 @@ docs/verification.md#claude-app-tools.
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from itertools import dropwhile
 import json
 import os
@@ -16,7 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from agent_subprocess import AppToolsConfig, Client, Prompt, RunRequest, SessionRequest
+from agent_subprocess import AppToolsConfig, AppToolsServers, Client, Prompt, RunRequest, SessionRequest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _live_app_tools_fixture as fixture  # noqa: E402
@@ -191,6 +192,30 @@ class AppToolsFixture:
             allowed_tools=("ping", "lookup"), native_tools=native,
         )
 
+    def named_servers(self, lost):
+        for name in ("primary", "secondary"):
+            (self.root / name).unlink(missing_ok=True)
+        return AppToolsServers({
+            name: AppToolsConfig(
+                PYTHON, (FIXTURE, "server", str(self.root / name), mode), allowed_tools=("ping",),
+            )
+            for name, mode in (("primary", "crash" if lost else "named"), ("secondary", "named"))
+        })
+
+    def assert_named_server_receipts(self, lost):
+        for name in ("primary", "secondary"):
+            log = rows(self.root / name)
+            expected = [] if lost and name == "secondary" else ["ping"]
+            self.assertEqual([row["call"] for row in log if "call" in row], expected)
+            pids = [row["pid"] for row in log if "pid" in row]
+            self.assertEqual(len(pids), 1)
+            self.assertFalse(alive(pids[0]))
+
+    def named_prompt(self, lost):
+        if lost:
+            return "Call mcp__primary__ping once. Do not call any other tool."
+        return "Call mcp__primary__ping and mcp__secondary__ping once each. Repeat both codes."
+
     def app_calls(self):
         return [row["call"] for row in rows(self.calls) if "call" in row]
 
@@ -210,7 +235,7 @@ class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTest
         """Open an app-only session and print sanitized evidence even on failure."""
         request = SessionRequest(
             "claude", self.cwd, permissions="app_tools", session="ephemeral", model="haiku",
-            app_tools=self.config(server),
+            app_tools=self.config(server) if isinstance(server, str) else server,
         )
         try:
             async with asyncio.timeout(240):
@@ -318,6 +343,24 @@ class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTest
             await self.close_app_session(session, stream)
         self.assertEqual(self.app_calls(), ["ping"])
 
+    async def test_session_named_servers(self):
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                async with self.app_session(server=self.named_servers(lost)) as (session, stream):
+                    await session.send(self.named_prompt(lost))
+                    if lost:
+                        event, _ = await self.session_until(stream, "finished")
+                        self.assertEqual(event.result.error.reason, "app_server_lost")
+                    else:
+                        event, calls = await self.session_until(stream, "turn_finished")
+                        self.assertEqual(event.outcome, "completed")
+                        self.assertCountEqual(
+                            [(call.server, call.tool) for call in calls if call.status == "completed"],
+                            [("primary", "ping"), ("secondary", "ping")],
+                        )
+                        await self.close_app_session(session, stream)
+                self.assert_named_server_receipts(lost)
+
     async def test_session_server_death(self):
         async with self.app_session(server="crash") as (session, stream):
             await session.send("Call the ping tool once.")
@@ -404,6 +447,24 @@ class AppToolsQualification(AppToolsFixture, unittest.IsolatedAsyncioTestCase):
         for report in [init["mcp_servers"], *reports]:
             self.assertEqual(report["count"], 1)
             self.assertIn(report["items"][0].get("source", "sdk"), ("sdk", "dynamic"))
+
+    async def test_run_named_servers(self):
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                request = replace(self.request(self.named_prompt(lost)), app_tools=self.named_servers(lost))
+                result, events = await self.run_row(request)
+                if lost:
+                    self.assertEqual(result.error.reason, "app_server_lost")
+                else:
+                    self.assertEqual(result.status, "succeeded", result.error)
+                    self.assertIn("code-primary", result.text)
+                    self.assertIn("code-secondary", result.text)
+                    self.assertCountEqual(
+                        [(event.app_tool.server, event.app_tool.name) for event in events
+                         if event.app_tool is not None and event.app_tool.phase == "result"],
+                        [("primary", "ping"), ("secondary", "ping")],
+                    )
+                self.assert_named_server_receipts(lost)
 
     async def test_native_opt_in(self):
         await self.check_success(native=("Read", "Grep", "Glob"))

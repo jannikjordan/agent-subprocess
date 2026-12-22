@@ -14,7 +14,7 @@ from _binaries import real_core
 from _repository import REPOSITORY
 from _scenarios import ScopedCoreTestMixin, install_fake, launches, workspace_directory
 from agent_subprocess import (
-    AppToolEvent, AppToolsConfig, Client, McpServer, Prompt, ProviderInfo,
+    AppToolEvent, AppToolsConfig, AppToolsServers, Client, McpServer, Prompt, ProviderInfo,
     RunRequest, RunSettingError, SessionRequest, ToolInventory,
 )
 from agent_subprocess._core import CORE_PATH_VARIABLE
@@ -61,6 +61,31 @@ class AppToolsTest(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(RunSettingError) as caught:
                 preflight(replace(self.request, **changes))
             self.assertEqual(caught.exception.code, "unsupported_setting")
+
+    def test_named_server_request_and_hello_check(self):
+        server = replace(self.request.app_tools, native_tools=())
+        mapping = {"local-cache": server}
+        options = AppToolsServers(mapping, native_tools=["Read"])
+        mapping["late"] = server
+        request = replace(self.request, app_tools=pickle.loads(pickle.dumps(options)))
+        line, opt_ins = prepare_run("run", request, None)
+        self.assertEqual(opt_ins, {"app_tools", "app_tools_multi_server"})
+        self.assertEqual(json.loads(line)["app_tools"], {
+            "servers": [["local-cache", {"command": server.command, "args": ["", "--literal"], "allowed_tools": ["ping"]}]],
+            "native_tools": ["Read"],
+        })
+        inbound = InboundFrames("run", "claude", opt_ins)
+        with self.assertRaises(WireError) as caught:
+            self.send(inbound, type="hello", protocol=1, core_version="0.12.0", features=["app_tools"])
+        self.assertEqual(caught.exception.code, "unsupported_setting")
+
+    def test_rejects_invalid_named_servers(self):
+        server = replace(self.request.app_tools, native_tools=())
+        for entries in ({}, {"a": self.request.app_tools}, {str(i): server for i in range(9)},
+                        *({name: server} for name in ("a__b", "A", "claude-ai", "widgets", "a" * 33))):
+            with self.subTest(entries=entries), self.assertRaises(RunSettingError) as caught:
+                preflight(replace(self.request, app_tools=AppToolsServers(entries)))
+            self.assertEqual(caught.exception.code, "invalid_request")
 
     def test_rejects_malformed_config(self):
         for changes in (
@@ -168,7 +193,8 @@ class AppToolsTest(unittest.TestCase):
         info = ProviderInfo("claude")
         object.__setattr__(info, "_hello_features", ("app_tools",))
         object.__setattr__(info, "_feature_checks", (("run", (("app_tools", ("Awaiting qualification.", None)),)),))
-        status, = info.feature_status(operation="run", permissions="app_tools")
+        status, multi = info.feature_status(operation="run", permissions="app_tools")
+        self.assertEqual((multi.name, multi.reason), ("app_tools_multi_server", "worker"))
         self.assertFalse(status.available)
         self.assertEqual(status.reason, "unqualified_platform")
         self.assertEqual(status.eligible_native_tools, ())
@@ -245,10 +271,11 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
             self.assertEqual(launches(self.root, "claude"), [])
             codex, claude = await client.list_providers(operation="interactive")
         selectors = dict(operation="interactive", permissions="app_tools", session="ephemeral")
-        app, = claude.feature_status(**selectors)
+        app, multi = claude.feature_status(**selectors)
+        self.assertEqual((multi.available, multi.reason), (False, "unqualified_platform"))
         self.assertEqual((app.available, app.reason, app.live_verified), (False, "unqualified_platform", False))
         self.assertIn("pending live qualification", app.message)
-        denied, = codex.feature_status(**selectors)
+        denied, _ = codex.feature_status(**selectors)
         self.assertEqual((denied.available, denied.reason), (False, "unsupported_route"))
 
 

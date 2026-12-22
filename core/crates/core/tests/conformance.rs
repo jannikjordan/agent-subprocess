@@ -846,7 +846,11 @@ impl Case<'_> {
         });
         for field in OPT_IN_FIELDS {
             if let Some(value) = request.get(field) {
-                frame[field] = value.clone();
+                frame[field] = if field == "app_tools" {
+                    substituted(value, &[("{cwd}", workspace.to_string_lossy().into_owned())])
+                } else {
+                    value.clone()
+                };
             }
         }
         let mut opted = opt_ins(request);

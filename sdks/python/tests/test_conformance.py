@@ -98,7 +98,7 @@ def excluded_tags(case: dict) -> list[str]:
     return excluded
 
 
-def opt_in_fields(spec: dict) -> dict:
+def opt_in_fields(spec: dict, workspace: Path | None = None) -> dict:
     """The case request's opt-in fields, as RunRequest keywords."""
     fields = {field: spec[field] for field in OPT_IN_FIELDS if field in spec}
     if "reports" in fields:
@@ -107,8 +107,17 @@ def opt_in_fields(spec: dict) -> dict:
         if field in spec:
             fields[field] = spec[field]
     if "app_tools" in spec:
-        from agent_subprocess import AppToolsConfig
-        fields["app_tools"] = AppToolsConfig(**spec["app_tools"])
+        from agent_subprocess import AppToolsConfig, AppToolsServers
+
+        config = spec["app_tools"]
+        if "servers" in config:
+            servers = {}
+            for name, server in config["servers"]:
+                command = workspace if server["command"] == "{cwd}" else server["command"]
+                servers[name] = AppToolsConfig(**{**server, "command": command})
+            fields["app_tools"] = AppToolsServers(servers, native_tools=config.get("native_tools", ()))
+        else:
+            fields["app_tools"] = AppToolsConfig(**config)
     return {**fields, **exact_schema_fields(spec)}
 
 
@@ -898,7 +907,7 @@ class ProcessConformanceTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
             effort=spec.get("effort"),
             permissions=spec.get("permissions", "prompt_only"),
             deadline_seconds=spec.get("deadline_seconds", DEFAULT_RUN_DEADLINE),
-            **opt_in_fields(spec),
+            **opt_in_fields(spec, workspace),
         )
         client = Client(executables=self.executables(case))
         locks = expect.get("released_locks", ())

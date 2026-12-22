@@ -188,7 +188,7 @@ impl<'a> Guard<'a> {
     }
 
     /// Return the app server's reply for Claude, unless the call is already over.
-    pub(super) fn reply(&mut self, reply: server::Reply) -> Option<Value> {
+    pub(super) fn reply(&mut self, reply: (usize, server::Reply)) -> Option<Value> {
         self.relay.reply(reply, &mut self.calls, self.events)
     }
 
@@ -284,8 +284,13 @@ impl<'a> Guard<'a> {
             .ok_or_else(|| Failure::protocol("Claude sent malformed MCP inventory."))?;
         let starting = self.phase == Phase::Starting;
         let connected = status_matches(&inventory, self.config, !starting)?;
-        if connected {
-            check_provenance(&body["mcpServers"][0])?;
+        for (record, server) in body["mcpServers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .zip(&inventory.mcp_servers)
+        {
+            check_provenance(record, &server.name)?;
         }
         // Claude's own report does not replace the observed handshake.
         if starting && !(connected && self.status_follows_handshake) {

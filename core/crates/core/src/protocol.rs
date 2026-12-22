@@ -40,6 +40,7 @@ pub const FEATURES: &[&str] = &[
     "interactive_permission_modes",
     "interactive_ephemeral",
     "interactive_app_tools",
+    crate::providers::claude_session::app_tools::MULTI_SERVER,
     crate::evidence::OUTPUT_SCHEMA,
     crate::evidence::REPORTS,
     crate::evidence::ANSWER_DELTAS,
