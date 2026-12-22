@@ -6,7 +6,6 @@
   "request": {
     "provider": "claude", "prompt": {"text": "Synthetic."}, "permissions": "app_tools",
     "app_tools": {"command": "/synthetic/app-server", "allowed_tools": ["ping"]},
-    "host_policy_attested": true,
     "max_turns": 1
   },
   "expect": {

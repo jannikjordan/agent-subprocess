@@ -2189,7 +2189,7 @@ pub struct Decoder {
     max_turns: Option<i32>,
     capped_answer: Option<Box<ClaudeReports>>,
     pub(crate) turn_cutoff: bool,
-    app_tool_names: Option<Vec<String>>,
+    app_tools: bool,
     native_web_search: bool,
     output_schema: bool,
     codex_authority: Option<CodexAuthority>,
@@ -2241,7 +2241,7 @@ impl Decoder {
             max_turns: None,
             capped_answer: None,
             turn_cutoff: false,
-            app_tool_names: None,
+            app_tools: false,
             native_web_search: false,
             output_schema: false,
             codex_authority: None,
@@ -2369,17 +2369,18 @@ impl Decoder {
         )
     }
 
-    pub(crate) fn attest_app_init(&mut self, id: &str, model: &str, tools: Vec<String>) {
+    pub(crate) fn attest_app_init(&mut self, id: &str, model: &str) {
         self.start();
         self.claude_initialized = true;
         self.native_session_id = Some(id.to_owned());
         self.actual_model = Some(model.to_owned());
-        self.app_tool_names = Some(tools);
+        self.app_tools = true;
     }
 
     fn allows_claude_tool(&self, name: &str) -> bool {
-        if let Some(tools) = &self.app_tool_names {
-            return tools.iter().any(|tool| tool == name);
+        if self.app_tools {
+            // The app_tools driver checks every tool record before decoding it.
+            return true;
         }
         if self.output_schema && name == "StructuredOutput" {
             return true;
@@ -3025,7 +3026,7 @@ impl Decoder {
             && event.get("is_error").and_then(Value::as_bool).is_some()
         {
             let mut summary = RunUsage::claude(event);
-            if self.permissions == Permission::PromptOnly && !self.native_web_search && !self.output_schema && self.app_tool_names.is_none() {
+            if self.permissions == Permission::PromptOnly && !self.native_web_search && !self.output_schema && !self.app_tools {
                 summary.tool_calls = Some(0);
             }
             self.usage_summary = Some(summary);

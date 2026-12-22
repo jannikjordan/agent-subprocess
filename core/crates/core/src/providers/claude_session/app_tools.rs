@@ -1,12 +1,20 @@
-//! Fresh Claude print runs whose app MCP inventory is verified before stdin release.
+//! Fresh Claude print runs that reach one app MCP server through the core.
+//!
+//! The core starts the server itself and answers Claude's MCP traffic on the
+//! CLI control channel. It verifies the inventory before it releases the prompt.
 
 mod calls;
-mod policy;
+mod fence;
+mod relay;
+mod server;
 
 use calls::Calls;
 pub(crate) use calls::ToolEvent;
+use fence::Fence;
+use relay::Relay;
 
-use super::{codec, configured, read_failure};
+use super::{STORE_FAILURE, codec, configured, read_failure};
+use crate::claims::Store;
 use crate::compat::{HelpCache, Installation};
 use crate::failure::{Failure, Result};
 use crate::platform;
@@ -17,23 +25,24 @@ use crate::providers::{
 };
 use crate::session::{CONTROL_QUEUE, CONTROL_TIMEOUT, transport};
 use crate::tool_inventory::{self, ToolInventory};
-pub(crate) use policy::Policy;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::future::poll_fn;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, BufReader};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 
 const POLL: Duration = Duration::from_millis(250);
 const FIRST_MCP_RETRY: Duration = Duration::from_millis(25);
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(test)]
-tokio::task_local! { static TEST_GENERATION_HOLD: Arc<transport::ApprovalHold>; }
-
+/// Informational records one run can ignore. Each is read and dropped at once.
+const MAX_IGNORED: u32 = 65_536;
 #[cfg(test)]
 tokio::task_local! { static TEST_STARTUP_BUDGET: Duration; }
 
@@ -44,7 +53,12 @@ fn startup_budget() -> Duration {
     }
     CONTROL_TIMEOUT
 }
+const SERVER: &str = "app";
 const APP_PREFIX: &str = "mcp__app__";
+/// Bounds the app command line and the tool list in Claude's arguments.
+const MAX_LAUNCH_BYTES: usize = 8192;
+/// JSON can spell one byte with six. Any config within the launch limit fits.
+const MAX_CONFIG_BYTES: usize = 8 * MAX_LAUNCH_BYTES;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,21 +72,22 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    fn mcp_config(&self) -> String {
-        json!({"mcpServers":{"app":{"type":"stdio","command":self.command,"args":self.args}}})
-            .to_string()
+    fn allows(&self, name: &str) -> bool {
+        self.allowed_tools.iter().any(|allowed| allowed == name)
+    }
+
+    fn launch_bytes(&self) -> usize {
+        std::iter::once(&self.command)
+            .chain(&self.args)
+            .chain(&self.allowed_tools)
+            .map(String::len)
+            .sum()
     }
 
     fn qualified(&self) -> impl Iterator<Item = String> + '_ {
         self.allowed_tools
             .iter()
             .map(|name| format!("{APP_PREFIX}{name}"))
-    }
-
-    fn all_tools(&self) -> Vec<String> {
-        self.qualified()
-            .chain(self.native_tools.iter().cloned())
-            .collect()
     }
 }
 
@@ -96,19 +111,21 @@ fn mismatch(message: &'static str) -> Failure {
     Failure::new("permission_denied", message)
 }
 
+fn app_failure(reason: &'static str, message: &'static str) -> Failure {
+    Failure::new("provider_error", message).with_reason(reason)
+}
+
 fn server_error(active: bool) -> Failure {
     if active {
-        Failure::new(
-            "provider_error",
+        app_failure(
+            "app_server_lost",
             "Claude lost the app MCP server during the run.",
         )
-        .with_reason("app_server_lost")
     } else {
-        Failure::new(
-            "provider_error",
-            "Claude could not start the app MCP server.",
+        app_failure(
+            "app_server_startup",
+            "The app MCP server could not be started.",
         )
-        .with_reason("app_server_startup")
     }
 }
 
@@ -120,9 +137,9 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
         )
     };
     if frame.get("permissions").and_then(Value::as_str) != Some("app_tools") {
-        return if frame.contains_key("app_tools") || frame.contains_key("host_policy_attested") {
+        return if frame.contains_key("app_tools") {
             Err(unsupported(
-                "app_tools config and host attestation require permissions=\"app_tools\".",
+                "app_tools config requires permissions=\"app_tools\".",
             ))
         } else {
             Ok(None)
@@ -136,11 +153,6 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
     if frame.get("provider").and_then(Value::as_str) != Some("claude") {
         return Err(unsupported(
             "The app_tools permission profile is available only with Claude.",
-        ));
-    }
-    if frame.get("host_policy_attested") != Some(&Value::Bool(true)) {
-        return Err(unsupported(
-            "Claude app_tools requires host_policy_attested=true and an enrolled worker.",
         ));
     }
     let incompatible = [
@@ -175,7 +187,7 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
         .get("app_tools")
         .and_then(Value::as_str)
         .ok_or_else(bad_config)?;
-    if raw.len() > 32 * 1024 {
+    if raw.len() > MAX_CONFIG_BYTES {
         return Err(bad_config());
     }
     let config: Config = serde_json::from_str(raw).map_err(|_| bad_config())?;
@@ -200,7 +212,7 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
             "Claude app_tools native tools must be distinct names from Read, Grep and Glob.",
         ));
     }
-    if config.mcp_config().len() + config.qualified().collect::<Vec<_>>().join(",").len() > 8192 {
+    if config.launch_bytes() > MAX_LAUNCH_BYTES {
         return Err(bad_config());
     }
     Ok(Some(config))
@@ -235,7 +247,9 @@ fn launch(config: &Config, model: Option<&str>, effort: Option<&str>) -> Launch 
             }
             "--mcp-config" | "--settings" | "--tools" => {
                 let value = match arg.as_str() {
-                    "--mcp-config" => config.mcp_config(),
+                    "--mcp-config" => {
+                        json!({"mcpServers":{SERVER:{"type":"sdk", "name":SERVER}}}).to_string()
+                    }
                     "--tools" => config.native_tools.join(","),
                     _ => r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fastMode":false,"autoMemoryEnabled":false}"#.to_owned(),
                 };
@@ -255,18 +269,10 @@ fn launch(config: &Config, model: Option<&str>, effort: Option<&str>) -> Launch 
     Launch::new(&[], args)
 }
 
-tokio::task_local! { static ACTIVE_POLICY: Arc<Policy>; }
-
 pub(crate) fn minimum(provider: Provider, platform: platform::Platform) -> Option<[u32; 3]> {
     (provider == Provider::Claude)
         .then(|| crate::evidence::app_tools_minimum(platform, platform::machine()))
         .flatten()
-}
-
-pub(crate) fn default_candidate(platform: platform::Platform) -> Option<std::path::PathBuf> {
-    crate::discovery::host_candidates(Provider::Claude, platform)
-        .into_iter()
-        .find_map(|path| platform::resolve(&path).ok())
 }
 
 pub(crate) fn availability_problem(provider: Provider) -> &'static str {
@@ -287,57 +293,75 @@ pub(crate) fn requirements() -> Launch {
     launch(&example, Some("haiku"), Some("low"))
 }
 
-pub(crate) fn spawn_policy() -> Option<Arc<Policy>> {
-    ACTIVE_POLICY.try_with(Arc::clone).ok()
+/// Select a CLI that supports the whole launch and meets the minimum version.
+async fn installation<'a>(
+    provider: Provider,
+    platform: platform::Platform,
+    executable: Option<&[String]>,
+    (run, inventory_help): (&Launch, Option<HelpCache>),
+    probe: &'a Path,
+    stop: &'a Stop,
+    deadline: Instant,
+) -> Result<Installation<'a>> {
+    let minimum =
+        minimum(provider, platform).ok_or_else(|| unsupported(availability_problem(provider)))?;
+    let account = crate::auth::account_launch(provider, probe)?;
+    let inventory = inventory_help.is_some();
+    let installation = crate::operation::select_installation(
+        provider,
+        platform,
+        executable,
+        (&[&account, run], inventory_help.unwrap_or_default()),
+        probe,
+        stop,
+        deadline,
+    )
+    .await?;
+    if let Some(problem) = installation.problem {
+        return Err(Failure::new("unsupported_setting", problem).into());
+    }
+    if inventory {
+        installation.inventory_version_floor(minimum, "app_tools").await?;
+    } else {
+        installation.require_version(minimum, "app_tools").await?;
+    }
+    Ok(installation)
 }
 
 pub(crate) async fn discovery(
     provider: Provider,
     platform: platform::Platform,
     executable: Option<&[String]>,
-    candidate: Option<&str>,
+    help: HelpCache,
     stop: &Stop,
     deadline: Instant,
 ) -> Value {
     let minimum = minimum(provider, platform);
     let probe = async {
-        let minimum = minimum.ok_or_else(|| unsupported(availability_problem(provider)))?;
-        let policy = Policy::acquire(platform, executable, None, stop, deadline).await?;
-        if policy
-            .argv()
-            .first()
-            .map(|path| platform::display_path(path))
-            .as_deref()
-            != candidate
-        {
-            return Err(unsupported("Select the enrolled Claude executable explicitly to check app_tools on that candidate.").into());
+        if minimum.is_none() {
+            return Err(unsupported(availability_problem(provider)).into());
         }
         let profiles = crate::platform::schema_file::profile_directory::ProfileDirectory::new()?;
-        let env = policy.environment(crate::operation::isolated_claude_environment(&profiles));
-        let result = ACTIVE_POLICY
+        let result = process::CHILD_ENVIRONMENT
             .scope(
-                Arc::clone(&policy),
-                process::CHILD_ENVIRONMENT.scope(env, async {
-                    let check = crate::operation::probe_directory(provider)?;
-                    let account = crate::auth::account_launch(provider, check.path())?;
-                    let mut installation = Installation::new(
+                crate::operation::isolated_claude_environment(&profiles),
+                async {
+                    let probe = crate::operation::probe_directory(provider)?;
+                    installation(
                         provider,
-                        policy.argv(),
-                        check.path(),
+                        platform,
+                        executable,
+                        (&requirements(), Some(help)),
+                        probe.path(),
                         stop,
                         deadline,
-                        HelpCache::default(),
-                    );
-                    installation.require_version(minimum, "app_tools").await?;
-                    installation.check(&[&account, &requirements()]).await?;
-                    if let Some(problem) = installation.problem {
-                        return Err(Failure::new("unsupported_setting", problem).into());
-                    }
-                    Ok::<_, crate::failure::Error>(())
-                }),
+                    )
+                    .await
+                    .map(drop)
+                },
             )
             .await;
-        result.and(profiles.cleanup().map_err(Into::into))
+        result.and(profiles.cleanup().map_err(crate::failure::Error::from))
     };
     json!({
         "problem": probe.await.err().map(|error| error.into_failure().message),
@@ -353,81 +377,137 @@ pub(crate) async fn run(
     writer: &Writer,
     stop: &Stop,
     deadline: Instant,
-) -> Result<Arc<Policy>> {
+) -> Result<()> {
     let platform = crate::operation::check_platform()?;
-    let minimum = minimum(request.provider, platform)
-        .ok_or_else(|| unsupported(availability_problem(request.provider)))?;
-    let policy = Policy::acquire(
-        platform,
-        request.executable.as_deref(),
-        Some(cwd),
-        stop,
-        deadline,
-    )
-    .await?;
     let model = request.selection.model.as_deref();
     let effort = request.selection.effort.as_deref();
     crate::providers::validate_model_effort(request.provider, model, effort)?;
     let run = launch(config, model, effort);
-    let env = policy.environment(process::restricted_environment());
-    ACTIVE_POLICY
-        .scope(
-            Arc::clone(&policy),
-            process::CHILD_ENVIRONMENT.scope(env.clone(), async {
-                let probe = crate::operation::probe_directory(Provider::Claude)?;
-                let account = crate::auth::account_launch(Provider::Claude, probe.path())?;
-                let mut installation = Installation::new(
-                    Provider::Claude,
-                    policy.argv(),
-                    probe.path(),
-                    stop,
-                    deadline,
-                    HelpCache::default(),
-                );
-                installation.require_version(minimum, "app_tools").await?;
-                installation.check(&[&account, &run]).await?;
-                if let Some(problem) = installation.problem {
-                    return Err(Failure::new("unsupported_setting", problem).into());
-                }
-                crate::auth::check_app_tools_subscription(
-                    &installation.argv,
-                    probe.path(),
-                    stop,
-                    deadline,
-                    &policy.store(),
-                )
-                .await?;
-                let spec = Spec {
-                    argv: process::command(&installation.argv, run.argv()),
-                    cwd: cwd.to_owned(),
-                    env,
-                    label: hook_label!("run"),
-                };
-                let startup = deadline.min(Instant::now() + startup_budget());
-                let turn = Turn {
-                    request,
-                    config,
-                    cwd,
-                    writer,
-                    decoder,
-                    stop,
-                    deadline,
-                    startup,
-                    policy: Arc::clone(&policy),
-                };
-                process::with_one_turn_child_diagnostics(
-                    spec,
-                    stop,
-                    deadline,
-                    |input, output| turn.exchange(input, output),
-                    classify_policy_conflict,
-                )
-                .await?;
-                Ok::<_, crate::failure::Error>(())
-            }),
-        )
-        .await?;
-    Ok(policy)
+    let probe = crate::operation::probe_directory(Provider::Claude)?;
+    let installation = installation(
+        request.provider,
+        platform,
+        request.executable.as_deref(),
+        (&run, None),
+        probe.path(),
+        stop,
+        deadline,
+    )
+    .await?;
+    let env = process::restricted_environment();
+    let store = Store::new(Provider::Claude, Provider::Claude.store(&env, cwd));
+    let binding = store.clone();
+    let bind = process::bounded_fs(
+        hook_label!("app-tools-store-bind"),
+        deadline,
+        STORE_FAILURE,
+        // A first-use store may not exist yet: macOS keeps the login in the
+        // Keychain. Pin where it will appear, as host sign-in does.
+        move || binding.bind_claude_auth(true, true),
+    );
+    process::before_stop(bind, stop, deadline).await??;
+    crate::auth::check_app_tools_subscription(
+        &installation.argv,
+        probe.path(),
+        stop,
+        deadline,
+        &store,
+    )
+    .await?;
+
+    let startup = deadline.min(Instant::now() + startup_budget());
+    let fence = Fence::new(stop.clone(), deadline);
+    let (link, port) = server::channel();
+    let (halt, halted) = process::stop_channel();
+    let app = Spec {
+        argv: process::command(&[OsString::from(&config.command)], &config.args),
+        cwd: cwd.to_owned(),
+        // Claude's private profile variables are not the app's business.
+        env: crate::providers::child_environment(),
+        label: hook_label!("app-server"),
+    };
+    let serving = process::with_server_child(app, &halted, startup, |input, output| {
+        port.serve(input, output, &fence, config, writer)
+    });
+    // Whether the server was already lost when Claude's exchange ended.
+    let lost = Cell::new(false);
+    let claude = async {
+        let outcome = async {
+            let catalog = process::before_stop(link.catalog, stop, startup)
+                .await
+                .map_err(|failure| {
+                    if failure.code == "timeout" {
+                        server_error(false)
+                    } else {
+                        failure
+                    }
+                })?
+                .map_err(|_| server_error(false))?
+                .map_err(|failure| failure.with_reason("app_server_startup"))?;
+            verify_store(&store, startup).await?;
+            let mut turn = Turn {
+                request,
+                config,
+                cwd,
+                writer,
+                decoder,
+                stop,
+                deadline,
+                startup,
+                store,
+                relay: Relay::new(config, &fence, catalog, link.jobs),
+                replies: link.replies,
+            };
+            let spec = Spec {
+                argv: process::command(&installation.argv, run.argv()),
+                cwd: cwd.to_owned(),
+                env,
+                label: hook_label!("run"),
+            };
+            process::with_one_turn_child_diagnostics(
+                spec,
+                stop,
+                deadline,
+                |input, output| async {
+                    let outcome = turn.exchange(input, output).await;
+                    lost.set(turn.replies.is_closed());
+                    outcome
+                },
+                classify_policy_conflict,
+            )
+            .await
+        }
+        .await;
+        halt.request(process::StopReason::Cancel);
+        outcome
+    };
+    let (served, outcome) = tokio::join!(serving, claude);
+    match (outcome, served) {
+        // The app must survive until Claude settled, also after the final answer.
+        (Ok(()), Err(_)) => Err(server_error(true).into()),
+        // Claude's later complaint is then only a consequence. A server that
+        // exits while Claude is cleaned up does not replace Claude's failure.
+        (Err(crate::failure::Error::Fail(failure)), Err(_))
+            if lost.get()
+                && failure.reason().is_none()
+                && matches!(failure.code, "provider_error" | "protocol_error") =>
+        {
+            Err(server_error(true).into())
+        }
+        (outcome, _) => outcome,
+    }
+}
+
+/// Recheck the store path that Claude resolves itself.
+async fn verify_store(store: &Store, deadline: Instant) -> Result<()> {
+    let store = store.clone();
+    process::bounded_fs(
+        hook_label!("app-tools-store-verify"),
+        deadline,
+        STORE_FAILURE,
+        move || store.verify_launch_path(),
+    )
+    .await
 }
 
 fn classify_policy_conflict(error: crate::failure::Error, stderr: &str) -> crate::failure::Error {
@@ -469,7 +549,9 @@ struct Turn<'a> {
     stop: &'a Stop,
     deadline: Instant,
     startup: Instant,
-    policy: Arc<Policy>,
+    store: Store,
+    relay: Relay<'a>,
+    replies: mpsc::Receiver<server::Reply>,
 }
 
 struct Control {
@@ -534,7 +616,7 @@ impl Control {
 
 impl Turn<'_> {
     async fn exchange(
-        self,
+        &mut self,
         stdin: impl transport::Input,
         stdout: impl AsyncRead + Unpin,
     ) -> Result<()> {
@@ -553,7 +635,6 @@ impl Turn<'_> {
         };
         control.send(input.as_ref().unwrap(), "initialize", self.startup)?;
         self.writer.event(RunEvent::Plain(EventKind::Started, None));
-        let mut next_policy = Instant::now() + POLL;
         let mut next_status = None;
         let mut startup_retry = FIRST_MCP_RETRY;
         let mut receipt: Option<transport::PromptReceipt> = None;
@@ -562,9 +643,12 @@ impl Turn<'_> {
         let mut initialized = false;
         let mut initialized_model: Option<String> = None;
         let prompt_id = codec::PromptIds::default().next();
-        let mut server_identity = None;
         let mut calls = Calls::default();
         let mut answer_bytes = 0;
+        let mut ignored = 0;
+        // Claude reads stdin in order. Only a status request sent after the MCP
+        // handshake proves that Claude has read the relay's handshake replies.
+        let mut status_follows_handshake = false;
         let startup = self.startup;
         loop {
             let now = Instant::now();
@@ -590,10 +674,6 @@ impl Turn<'_> {
                 }
                 .into());
             }
-            if now >= next_policy {
-                self.policy.validate(self.stop, self.deadline).await?;
-                next_policy = Instant::now() + POLL;
-            }
             if expired(next_status) {
                 next_status = None;
                 if !self.decoder.terminal {
@@ -603,6 +683,7 @@ impl Turn<'_> {
                         self.startup
                     };
                     control.send(input.as_ref().unwrap(), "mcp_status", by)?;
+                    status_follows_handshake = self.relay.ready();
                 }
             }
             if self.decoder.terminal
@@ -612,7 +693,6 @@ impl Turn<'_> {
                 input.finish().await?;
             }
             let wake = [
-                Some(next_policy),
                 next_status,
                 init_by.filter(|_| !initialized),
                 reply_by,
@@ -628,8 +708,8 @@ impl Turn<'_> {
                 () = self.stop.wait() => return Err(Failure::cancelled().into()),
                 () = sleep_until(self.deadline) => return Err(Failure::timeout().into()),
                 () = sleep_until(wake) => continue,
-                accepted = poll_fn(|cx| receipt.as_mut().unwrap().admitted(cx)), if receipt.is_some() && !sent => {
-                    if !accepted? {
+                accepted = poll_fn(|cx| receipt.as_mut().unwrap().started(cx)), if receipt.is_some() && !sent => {
+                    if !accepted {
                         return Err(Failure::protocol("Claude app_tools prompt release was withdrawn.").into());
                     }
                     sent = true;
@@ -637,6 +717,12 @@ impl Turn<'_> {
                     init_by = Some(self.deadline.min(Instant::now() + INIT_TIMEOUT));
                 }
                 failure = async { input.as_mut().unwrap().failure().await }, if input.is_some() => return Err(failure.into()),
+                reply = self.replies.recv(), if !self.decoder.terminal => {
+                    let reply = reply.ok_or_else(|| server_error(true))?;
+                    if let Some(answer) = self.relay.reply(reply, &mut calls, self.writer) {
+                        input.as_ref().unwrap().send(answer)?;
+                    }
+                }
                 frame = poll_fn(|cx| gate.poll_stdout(&mut output, cx)) => {
                     let Some(frame) = frame.map_err(read_failure)? else {
                         gate.attest(transport::Attestation::Failed, None);
@@ -655,7 +741,18 @@ impl Turn<'_> {
                         return Ok(());
                     };
                     let kind = frame["type"].as_str().ok_or_else(codec::invalid)?;
-                    if kind == "keep_alive" {
+                    if kind == "control_cancel_request" {
+                        self.relay.withdraw(&frame, &mut calls, self.writer)?;
+                        continue;
+                    }
+                    if kind == "control_request" && frame["request"]["subtype"] == "mcp_message" {
+                        let answers = self.relay.request(&frame, &mut calls, self.writer)?;
+                        // Stdin is closed once the finished turn needs no more replies.
+                        if let Some(input) = &input {
+                            for answer in answers {
+                                input.send(answer)?;
+                            }
+                        }
                         continue;
                     }
                     if kind == "control_response" {
@@ -672,25 +769,10 @@ impl Turn<'_> {
                         let inventory = ToolInventory::from_status(body).ok_or_else(|| Failure::protocol("Claude sent malformed MCP inventory."))?;
                         let ready = status_matches(&inventory, self.config, sent || receipt.is_some())?;
                         if ready {
-                            let server = &body["mcpServers"][0];
-                            let reported_launch = server.get("config");
-                            if server.get("transport").is_some_and(|value| value != "stdio")
-                                || server.get("scope").is_some_and(|value| value != "dynamic")
-                                || reported_launch.is_some_and(|launch| {
-                                    !launch.is_object()
-                                        || launch.get("type").is_some_and(|kind| kind != "stdio")
-                                        || launch.get("command").is_some_and(|command| command != &self.config.command)
-                                        || launch.get("args").is_some_and(|args| args != &json!(self.config.args))
-                                })
-                            {
-                                return Err(mismatch("Claude reported different app MCP launch metadata.").into());
-                            }
-                            let identity = server.get("serverInfo").cloned().unwrap_or(Value::Null);
-                            if server_identity.as_ref().is_some_and(|observed| *observed != identity) {
-                                return Err(mismatch("Claude reported changed app MCP server metadata.").into());
-                            }
-                            server_identity = Some(identity);
+                            check_provenance(&body["mcpServers"][0])?;
                         }
+                        // Claude's own report does not replace the observed handshake.
+                        let ready = ready && status_follows_handshake;
                         if !ready {
                             next_status = Some(Instant::now() + startup_retry);
                             startup_retry = (startup_retry * 2).min(POLL);
@@ -702,25 +784,13 @@ impl Turn<'_> {
                                 self.writer.event(RunEvent::ToolInventory(inventory.clone()));
                             }
                             self.decoder.tool_inventory = Some(inventory);
+                            verify_store(&self.store, startup).await?;
                             let stop = self.stop.clone();
-                            let check_stop = stop.clone();
-                            let policy = Arc::clone(&self.policy);
                             gate.set_deadline(startup);
                             gate.attest(transport::Attestation::Verified, None);
                             receipt = Some(input.as_ref().unwrap().guarded_prompt_with(
                                 codec::user(self.request.prompt.clone(), None, &prompt_id),
                                 Arc::clone(&gate),
-                                Some(Box::new(move || {
-                                    let policy = Arc::clone(&policy);
-                                    let stop = check_stop.clone();
-                                    Box::pin(async move {
-                                        let permit = policy
-                                            .admit(&stop, startup)
-                                            .await
-                                            .map_err(crate::failure::Error::into_failure)?;
-                                        Ok(Box::new(permit) as Box<dyn Send>)
-                                    })
-                                })),
                                 move |write| {
                                     stop.with_reason(|stop| {
                                         (stop.is_none() && Instant::now() < startup).then(write)
@@ -731,6 +801,10 @@ impl Turn<'_> {
                         continue;
                     }
                     check_mode(&frame)?;
+                    if !carries_turn(kind, &frame) {
+                        count_informational(kind, &mut ignored)?;
+                        continue;
+                    }
                     if !sent {
                         return Err(Failure::protocol("Claude sent turn data before the app_tools prompt was released.").into());
                     }
@@ -743,7 +817,8 @@ impl Turn<'_> {
                             self.writer.event(RunEvent::ToolInventory(inventory.clone()));
                         }
                         self.decoder.tool_inventory = Some(inventory);
-                        self.decoder.attest_app_init(frame["session_id"].as_str().unwrap(), frame["model"].as_str().unwrap(), self.config.all_tools());
+                        self.decoder.attest_app_init(frame["session_id"].as_str().unwrap(), frame["model"].as_str().unwrap());
+                        self.relay.open_turn(&mut calls);
                         self.writer.event(RunEvent::Plain(EventKind::Activity, Some("turn_started".to_owned())));
                         initialized = true;
                         continue;
@@ -762,7 +837,15 @@ impl Turn<'_> {
                     if self.decoder.terminal {
                         return Err(Failure::protocol("Claude sent a turn record after its terminal result.").into());
                     }
+                    if kind == "result" {
+                        for answer in self.relay.finish(&mut calls, self.writer) {
+                            input.as_ref().unwrap().send(answer)?;
+                        }
+                    }
                     calls.observe(&frame, self.config, self.writer)?;
+                    for answer in self.relay.reconcile(&mut calls, self.writer) {
+                        input.as_ref().unwrap().send(answer)?;
+                    }
                     let before = self.decoder.usage_summary;
                     let raw = serde_json::to_vec(&frame).map_err(|_| codec::invalid())?;
                     if let Some((kind, value)) = self.decoder.decode(&raw)? {
@@ -792,9 +875,11 @@ impl Turn<'_> {
             frame["event"]["message"].get("model"),
         ];
         if models.into_iter().flatten().any(|reported| {
-            !reported
-                .as_str()
-                .is_some_and(|reported| configured::model_matches(model, reported))
+            // The CLI writes its own error messages without asking a model.
+            reported != "<synthetic>"
+                && !reported
+                    .as_str()
+                    .is_some_and(|reported| configured::model_matches(model, reported))
         }) || frame
             .get("effort")
             .zip(self.request.selection.effort.as_deref())
@@ -816,6 +901,11 @@ impl Turn<'_> {
                 inventory.native_tools.as_deref().unwrap(),
                 &self.config.native_tools,
             )
+            || ["skills", "slash_commands"].into_iter().any(|extra| {
+                frame
+                    .get(extra)
+                    .is_some_and(|names| !names.as_array().is_some_and(Vec::is_empty))
+            })
             || frame["permissionMode"] != "dontAsk"
             || frame["cwd"]
                 .as_str()
@@ -835,7 +925,9 @@ impl Turn<'_> {
         }
         let model = frame["model"]
             .as_str()
-            .filter(|model| crate::providers::is_model_token(crate::providers::Provider::Claude, model))
+            .filter(|model| {
+                crate::providers::is_model_token(crate::providers::Provider::Claude, model)
+            })
             .ok_or_else(codec::invalid)?;
         for expected in [initial_model, self.request.selection.model.as_deref()]
             .into_iter()
@@ -861,6 +953,30 @@ impl Turn<'_> {
     }
 }
 
+fn count_informational(kind: &str, ignored: &mut u32) -> Result<()> {
+    // A long healthy run sends any number of heartbeats.
+    *ignored += u32::from(kind != "keep_alive");
+    if *ignored > MAX_IGNORED {
+        return Err(Failure::protocol("Claude sent too many informational app_tools records.").into());
+    }
+    Ok(())
+}
+
+/// Whether a record takes part in the turn or controls it. Claude adds other
+/// records at any time and in any phase. They only inform a user interface.
+fn carries_turn(kind: &str, frame: &Value) -> bool {
+    match kind {
+        "assistant" | "user" | "stream_event" | "result" | "tool_progress" | "tool_use_summary" => {
+            true
+        }
+        // A background task is tool activity.
+        "system" => frame["subtype"]
+            .as_str()
+            .is_some_and(|subtype| subtype == "init" || subtype.starts_with("task_")),
+        _ => kind.starts_with("control_"),
+    }
+}
+
 fn check_mode(frame: &Value) -> Result<()> {
     if frame
         .get("permissionMode")
@@ -871,11 +987,39 @@ fn check_mode(frame: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The CLI names a control-channel server's origin `sdk` or `dynamic`, or omits it.
+fn relayed_origin(origin: Option<&str>) -> bool {
+    matches!(origin, None | Some("sdk" | "dynamic"))
+}
+
+fn check_provenance(server: &Value) -> Result<()> {
+    let differs =
+        |value: Option<&Value>, expected: &str| value.is_some_and(|value| value != expected);
+    let launch = server.get("config");
+    if differs(server.get("transport"), "sdk")
+        || server
+            .get("scope")
+            .is_some_and(|scope| scope.is_null() || !relayed_origin(scope.as_str()))
+        || launch.is_some_and(|launch| {
+            !launch.is_object()
+                || differs(launch.get("type"), "sdk")
+                || differs(launch.get("name"), SERVER)
+        })
+    {
+        return Err(mismatch("Claude reported different app MCP launch metadata.").into());
+    }
+    Ok(())
+}
+
 fn status_matches(inventory: &ToolInventory, config: &Config, active: bool) -> Result<bool> {
+    // Claude answers before it has registered the server.
+    if inventory.mcp_servers.is_empty() && !active {
+        return Ok(false);
+    }
     let [server] = inventory.mcp_servers.as_slice() else {
         return Err(mismatch("Claude did not report exactly one app MCP server.").into());
     };
-    if server.name != "app" || server.source.as_deref() != Some("dynamic") {
+    if server.name != SERVER || !relayed_origin(server.source.as_deref()) {
         return Err(mismatch("Claude reported an unexpected app MCP server provenance.").into());
     }
     match server.status.as_str() {
@@ -899,5 +1043,5 @@ fn status_matches(inventory: &ToolInventory, config: &Config, active: bool) -> R
     Ok(true)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

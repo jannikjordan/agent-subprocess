@@ -35,8 +35,8 @@ coverage and limits.
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
-| [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
-| [Typed run tool inventory](#run-tool-inventory) | N | U | N | U | N | U |
+| [Claude app tools](#app-tool-runs), Linux on x86-64 | P | R | S | R | P | R |
+| [Typed run tool inventory](#run-tool-inventory), Linux on x86-64 | N | U | S | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | S | N | S | N | S |
 | [Subscription usage guard](#subscription-usage-guard) [11] | P | P | P | P | P | P |
 | [Image input](#image-input) [12] | P | R | P | R | P | R |
@@ -1197,21 +1197,41 @@ and [exec image-event mapping](https://github.com/openai/codex/blob/rust-v0.178.
 ## App tool runs
 
 Claude's `app_tools` route uses fresh ephemeral print mode with stream JSON
-on stdin and stdout. It loads one dynamic stdio MCP server named `app`.
-The app supplies its exact tool allowlist. The optional native allowlist
-accepts `Read`, `Grep` and `Glob` and defaults to empty. The Linux route
-is unavailable in this release. [Live qualification](verification.md#claude-app-tools)
-Codex, Windows and macOS workers return `unsupported_setting` before
-launch. macOS enrollment requires attestation of the active Keychain login.
+on stdin and stdout. The core starts one app MCP server named `app` itself.
+Claude reaches it only through the CLI's control channel: the launch names
+an `sdk` type server, and the core answers each `mcp_message` request. The
+app supplies its exact tool allowlist. The optional native allowlist accepts
+`Read`, `Grep` and `Glob` and defaults to empty.
+
+The Claude route is available on Linux x86-64 and has the same code on every
+platform. Elsewhere it returns `unsupported_setting` before launch until its
+[live rows](verification.md#claude-app-tools) pass on that platform. Codex
+has no app tools route.
 
 The launch uses `--restricted`, strict MCP configuration, empty setting
 sources and explicit settings for disabling hooks, connectors, fast mode
 and auto memory. A Haiku spike on Claude Code 2.1.353 observed
 `--safe-mode` suppressing the app server. The app launch omits that flag.
-A correlated `initialize` reply and a connected `mcp_status` reply
-establish the MCP inventory before prompt release. The core also polls
+Managed (admin) settings, including managed hooks, apply as in the CLI and
+run outside the relay. If the CLI reports that a managed setting blocks its
+MCP launch, the run fails with `managed_mcp_conflict`,
+`mcp_sideload_disabled` or `mcp_server_filtered`.
+
+The prompt waits for a completed MCP handshake through the core and a
+connected `mcp_status` reply with the exact tool list. The core also polls
 during the turn. `system/init` supplies the full inventory and effective
 mode. See the [permission boundary](session-contract.md#app-tools).
+
+The core stops the app server and its process group when the run ends. If the
+core itself is killed, the operating system decides what remains:
+
+| Platform | After the core is killed |
+| --- | --- |
+| Windows | The job object ends the app server and its descendants. |
+| Linux | The parent-death signal kills the app server. Its descendants can remain. |
+| macOS | Nothing is killed. The app server sees its stdin close. A server that ignores EOF remains, and so can its descendants. |
+
+Let the app server exit when stdin closes.
 
 ## Run tool inventory
 

@@ -198,8 +198,7 @@ class RunRequest(_ModelSelection, _RunInput):
     Only qualified ephemeral routes can launch. Optional approval policies and
     native deltas require their own qualification; request deltas explicitly with
     answer_deltas=True. Use events and reply for manual cards.
-    The app_tools profile takes an AppToolsConfig and requires explicit
-    host_policy_attested=True on a supervisor-enrolled worker.
+    The app_tools profile takes an AppToolsConfig naming one app MCP server.
     An excluded schema, report, delta or turn limit raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
@@ -222,7 +221,6 @@ class RunRequest(_ModelSelection, _RunInput):
     max_turns: int | None = field(default=None, kw_only=True)
 
     app_tools: AppToolsConfig | None = field(default=None, repr=False, kw_only=True)
-    host_policy_attested: bool = field(default=False, kw_only=True)
 
     max_used_percent: Mapping[RateLimitKind, float] | None = field(default=None, kw_only=True)
     on_unavailable: Literal["refuse", "allow"] = field(default="refuse", kw_only=True)
@@ -231,7 +229,17 @@ class RunRequest(_ModelSelection, _RunInput):
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
 
-    __setstate__ = _restore_slots
+    def __setstate__(self, state: list[object]) -> None:
+        """Restore a pickle, also one with the removed `host_policy_attested` slot."""
+        # The slot held a bool where `max_used_percent` holds a mapping or None.
+        removed = [definition.name for definition in fields(self)].index("max_used_percent")
+        if len(state) > removed and type(state[removed]) is bool:
+            if state[removed]:
+                raise RunSettingError(
+                    "unsupported_setting", "App tools no longer run under an attested supervisor. Build the request again.",
+                )
+            state = [*state[:removed], *state[removed + 1:]]
+        _restore_slots(self, state)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

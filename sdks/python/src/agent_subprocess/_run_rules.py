@@ -9,7 +9,6 @@ path or login.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-import json
 import math
 from types import MappingProxyType
 from pathlib import Path
@@ -246,7 +245,7 @@ def app_tools_config(request):
     from ._wire import WireError, _path_text
 
     if request.permissions != "app_tools":
-        if request.app_tools is not None or request.host_policy_attested is not False:
+        if request.app_tools is not None:
             raise RunSettingError("unsupported_setting", 'App tools settings require permissions="app_tools".')
         return None
     if request.max_turns is not None:
@@ -257,8 +256,6 @@ def app_tools_config(request):
         )
     if request.provider != "claude":
         raise RunSettingError("unsupported_setting", "The app_tools permission profile is available only with Claude.")
-    if request.host_policy_attested is not True:
-        raise RunSettingError("unsupported_setting", "Claude app_tools requires host_policy_attested=True and an enrolled worker.")
     if (request.session != "ephemeral" or request.resume_session_id is not None
             or request.native_tools != () or request.artifact_dir is not None
             or request.workspace_trusted is not False or request.approval_policy is not None
@@ -284,12 +281,11 @@ def app_tools_config(request):
             or any(type(name) is not str or name not in _tables.APP_TOOLS_NATIVE for name in native)
             or len(set(native)) != len(native)):
         raise RunSettingError("unsupported_setting", "Claude app_tools native tools must be distinct names from Read, Grep and Glob.")
-    mcp = {"mcpServers": {"app": {"type": "stdio", "command": command, "args": args}}}
     try:
-        config_size = len(json.dumps(mcp, ensure_ascii=False, separators=(",", ":")).encode())
+        launch_bytes = sum(len(text.encode()) for text in (command, *args, *allowed))
     except UnicodeEncodeError:
         raise RunSettingError(*bad) from None
-    if config_size + len(",".join(f"mcp__app__{name}" for name in allowed)) > 8192:
+    if launch_bytes > 8192:
         raise RunSettingError(*bad)
     return dict(command=command, args=args, allowed_tools=allowed, native_tools=native)
 
@@ -614,7 +610,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         return (FeatureStatus(
             "app_tools", problem is None, "unsupported_setting" if problem else None, problem,
             minimum_version=minimum, reason=reason if problem else None,
-            deferred_checks=("host_enrollment", "managed_policy", "account", "mcp_status", "system_init") if not problem else (),
+            deferred_checks=("account", "mcp_status", "system_init") if not problem else (),
             live_verified=minimum is not None, eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum else (),
         ),)
 

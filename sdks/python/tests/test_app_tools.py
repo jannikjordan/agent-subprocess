@@ -1,8 +1,9 @@
 """App tool request and typed inventory wire checks."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
 import json
 from pathlib import Path
+import pickle
 import tempfile
 import unittest
 
@@ -17,7 +18,6 @@ class AppToolsTest(unittest.TestCase):
         self.request = RunRequest(
             "claude", ".", Prompt.text("Synthetic"), permissions="app_tools",
             app_tools=AppToolsConfig(absolute, ("", "--literal"), allowed_tools=["ping"], native_tools=["Read"]),
-            host_policy_attested=True,
         )
 
     def send(self, inbound, **frame):
@@ -31,7 +31,7 @@ class AppToolsTest(unittest.TestCase):
         args.append("later")
         preflight(request)
         line, opt_ins = prepare_run("run", request, None)
-        self.assertEqual(opt_ins, {"app_tools", "host_policy_attested"})
+        self.assertEqual(opt_ins, {"app_tools"})
         config = json.loads(line)["app_tools"]
         self.assertEqual(config["allowed_tools"], ["ping"])
         self.assertEqual(config["args"], ["a b", ""])
@@ -39,7 +39,7 @@ class AppToolsTest(unittest.TestCase):
 
     def test_rejects_unsupported_request_combinations(self):
         for changes in (
-            {"provider": "codex"}, {"host_policy_attested": False}, {"session": "persistent"},
+            {"provider": "codex"}, {"session": "persistent"},
             {"resume_session_id": "00000000-0000-4000-8000-000000000001"}, {"native_tools": ["web_search"]},
             {"artifact_dir": "/synthetic"}, {"approval_timeout_seconds": 1},
             {"approval_policy": "auto_deny"}, {"output_schema": {}}, {"answer_deltas": True},
@@ -53,12 +53,34 @@ class AppToolsTest(unittest.TestCase):
 
     def test_rejects_malformed_config(self):
         for changes in (
-            {"command": "./relative"}, {"args": ["${HOME}"]}, {"args": ["a\0b"]}, {"args": ["a" * 8192]},
+            {"command": "./relative"}, {"args": ["${HOME}"]}, {"args": ["a\0b"]}, {"args": ["\u00e9" * 4096]},
             {"allowed_tools": ["Ping"]}, {"allowed_tools": ["ping", "ping"]}, {"allowed_tools": []},
         ):
             with self.subTest(changes=changes), self.assertRaises(RunSettingError) as caught:
                 preflight(replace(self.request, app_tools=replace(self.request.app_tools, **changes)))
             self.assertEqual(caught.exception.code, "invalid_request")
+
+    def test_longest_json_spelling_fits_the_core_limit(self):
+        config = replace(self.request.app_tools, args=["\x01" * 7900], allowed_tools=["ping"])
+        line, _ = prepare_run("run", replace(self.request, app_tools=config), None)
+        self.assertLess(len(json.dumps(json.loads(line)["app_tools"])), 64 * 1024)
+
+    def test_restores_pickles_with_the_removed_attestation_slot(self):
+        request = replace(self.request, app_tools=None, permissions="prompt_only",
+                          max_used_percent={"session": 80}, on_unavailable="allow", model_literal=True)
+        names = [definition.name for definition in fields(RunRequest)]
+        state = request.__getstate__()
+        position = names.index("app_tools") + 1
+        # 0.12.0 kept the slot between `app_tools` and `max_used_percent`.
+        previous = [*state[:position], False, *state[position:]]
+        for saved in (previous, state):
+            restored = object.__new__(RunRequest)
+            restored.__setstate__(saved)
+            self.assertEqual(restored, request)
+        self.assertEqual(pickle.loads(pickle.dumps(request)), request)
+        previous[position] = True
+        with self.assertRaises(RunSettingError):
+            object.__new__(RunRequest).__setstate__(previous)
 
     def test_refuses_app_tools_with_max_turns_before_encoding(self):
         request = replace(self.request, max_turns=1)
@@ -108,7 +130,7 @@ class AppToolsTest(unittest.TestCase):
 
     def test_app_tools_error_codes_match_app_specific_reasons(self):
         for reason, correct, wrong in (
-            ("enrollment_changed", "unsupported_setting", "provider_error"),
+            ("managed_mcp_conflict", "unsupported_setting", "provider_error"),
             ("app_server_lost", "provider_error", "unsupported_setting"),
         ):
             for code in (correct, wrong):

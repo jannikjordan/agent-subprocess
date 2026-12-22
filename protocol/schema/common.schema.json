@@ -140,8 +140,7 @@
           "if": {"required": ["reason"]},
           "then": {"oneOf": [
             {"properties": {"code": {"const": "unsupported_setting"}, "reason": {"enum": [
-              "workspace_untrusted", "enrollment_unverified", "enrollment_mismatch", "enrollment_expired",
-              "enrollment_changed", "managed_policy_unresolved", "managed_policy_present", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"
+              "workspace_untrusted", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"
             ]}}},
             {"properties": {"code": {"const": "provider_error"}, "reason": {"enum": [
               "app_server_startup", "app_server_lost", "app_mcp_timeout"

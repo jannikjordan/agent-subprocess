@@ -104,7 +104,6 @@
       }
     },
     "app_tools": {"$ref": "#/$defs/app_tools_config"},
-    "host_policy_attested": {"const": true, "description": "Explicit attestation from an app using a supervisor-enrolled worker."},
     "tool_inventory": {"const": true, "description": "Enable typed inventory events when the core advertises tool_inventory."},
     "run_usage": {"const": true, "description": "Opt in to typed run usage when advertised in hello."},
     "max_turns": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Exact integral JSON number within the wire range and shared exact decimal limits. The core checks the 64-byte number token limit before decoding. Requires max_turns in hello and a qualified native route."},
@@ -203,6 +202,7 @@
       }
     }
   },
+  "not": {"required": ["host_policy_attested"]},
   "allOf": [
     {
       "if": {"required": ["model_selector"]},
@@ -211,8 +211,9 @@
     {
       "if": {"properties": {"permissions": {"const": "app_tools"}}},
       "then": {
-        "required": ["app_tools", "host_policy_attested"],
+        "required": ["app_tools"],
         "properties": {
+          "provider": {"const": "claude"},
           "session": {"const": "ephemeral"},
           "answer_deltas": {"const": false},
           "native_tools": {"maxItems": 0}
@@ -226,7 +227,7 @@
           {"required": ["trust_workspace"]}, {"required": ["max_turns"]}
         ]}
       },
-      "else": {"not": {"anyOf": [{"required": ["app_tools"]}, {"required": ["host_policy_attested"]}]}}
+      "else": {"not": {"required": ["app_tools"]}}
     }
   ],
   "$defs": {

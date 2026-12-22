@@ -14,19 +14,12 @@ type SpawnHook = Box<dyn Fn(&Spec) -> io::Result<()>>;
 
 tokio::task_local! {
     pub(crate) static BEFORE_SPAWN: SpawnHook;
-    #[cfg(unix)]
-    pub(crate) static BEFORE_PROVIDER_EXEC: Box<dyn Fn()>;
     pub(crate) static SETTLEMENT: RefCell<Option<SettlementGate>>;
     pub(crate) static BEFORE_FINISHED: Box<dyn Fn()>;
 }
 
 pub(crate) fn before_spawn(spec: &Spec) -> io::Result<()> {
     BEFORE_SPAWN.try_with(|hook| hook(spec)).unwrap_or(Ok(()))
-}
-
-#[cfg(unix)]
-pub(crate) fn before_provider_exec() {
-    let _ = BEFORE_PROVIDER_EXEC.try_with(|hook| hook());
 }
 
 pub(crate) async fn pause_settlement() {

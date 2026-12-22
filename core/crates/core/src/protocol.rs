@@ -209,15 +209,24 @@ pub(crate) fn executable(value: Option<&Value>) -> Result<Option<Vec<String>>, (
     Ok(Some(argv))
 }
 
+/// Older SDKs request a supervised app tools run with this member. Unknown
+/// members are ignored, so it has to stay known to be refused.
+pub(crate) const REMOVED_ATTESTATION: &str = "host_policy_attested";
+
 /// Validate only the selection, before any opt-in payload is compiled.
 fn run_selector_failure(frame: &Map<String, Value>) -> Option<Failure> {
     let invalid = crate::run_rules::invalid_selector;
     if deadline(frame).is_err() {
         return Some(crate::run_rules::validation_failure("deadline"));
     }
+    if frame.contains_key(REMOVED_ATTESTATION) {
+        return Some(Failure::new(
+            "unsupported_setting",
+            "This core no longer runs app tools under an attested supervisor. Update the SDK.",
+        ));
+    }
     if frame.get("permissions").and_then(Value::as_str) == Some("app_tools")
         || frame.contains_key("app_tools")
-        || frame.contains_key("host_policy_attested")
     {
         return crate::providers::claude_session::app_tools::config(frame).err();
     }
@@ -359,7 +368,8 @@ fn parse_run(frame: &Map<String, Value>) -> Inbound {
         return Inbound::Invalid;
     };
     let scoped = matches!(frame.get("permissions").and_then(Value::as_str), Some("user_cli" | "app_tools"))
-        || frame.contains_key("app_tools") || frame.contains_key("host_policy_attested")
+        || frame.contains_key("app_tools")
+        || frame.contains_key(REMOVED_ATTESTATION)
         || frame.contains_key(crate::turn_limit::FEATURE)
         || frame
             .get("native_tools")
@@ -743,7 +753,7 @@ const OPEN_SESSION: &[Field] = &[
     consent("approval_policy"),
     payload("native_tools"),
     payload("app_tools"),
-    payload("host_policy_attested"),
+    payload(REMOVED_ATTESTATION),
     plain("executable"),
     plain("env_passthrough"),
     consent("trust_workspace"),
@@ -863,7 +873,7 @@ const RUN: &[Field] = &[
     payload("native_tools"),
     payload("tool_inventory"),
     raw_payload("app_tools"),
-    consent("host_policy_attested"),
+    payload(REMOVED_ATTESTATION),
     payload("approval_mode"),
     payload("acknowledge_unrestricted"),
     payload("env_passthrough"),
@@ -893,7 +903,7 @@ fn parse_run_frame(text: &str, header: Map<String, Value>) -> Inbound {
         run_id,
         provider,
         scoped: presence.contains_key("app_tools")
-            || presence.contains_key("host_policy_attested")
+            || presence.contains_key(REMOVED_ATTESTATION)
             || presence.contains_key("workspace_trusted")
             || presence.contains_key(crate::turn_limit::FEATURE)
             || presence.contains_key("native_tools")
@@ -2234,6 +2244,26 @@ mod tests {
             assert_eq!(failure["code"], "unsupported_setting");
             assert_eq!(failure["tool"], "image_generation");
             assert_eq!(failure["reason"], reason);
+        }
+    }
+
+    #[test]
+    fn removed_attestation_is_refused_on_every_operation() {
+        for (permissions, fields) in [
+            ("app_tools", r#","app_tools":{"command":"/synthetic/server","allowed_tools":["ping"]}"#),
+            ("prompt_only", ""),
+        ] {
+            for value in ["true", "false", "null"] {
+                let frame = format!(
+                    r#"{{"type":"run","run_id":"old","provider":"claude","cwd":"/synthetic","prompt":"Synthetic","deadline_seconds":5,"permissions":"{permissions}"{fields},"host_policy_attested":{value}}}"#
+                );
+                let Inbound::Run(request) = parse_frame(frame.as_bytes(), true) else {
+                    panic!("attributable request");
+                };
+                let failure = request.selector_failure.expect("refused");
+                assert_eq!(failure.code, "unsupported_setting", "{frame}");
+                assert!(failure.message.contains("supervisor"));
+            }
         }
     }
 
