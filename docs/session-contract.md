@@ -974,8 +974,8 @@ routes are currently closed.
 
 ### App tools
 
-The Claude app tools profile is available on Linux x86-64. Other platforms
-refuse it until their [live rows](verification.md#claude-app-tools) pass.
+The Claude app tools profile is available on macOS arm64, Linux x86-64 and Windows x64.
+Other platforms refuse it until their [live rows](verification.md#claude-app-tools) pass.
 
 `permissions="app_tools"` selects a fresh ephemeral Claude run with one
 app-owned stdio MCP server. Supply an `AppToolsConfig`. The core assigns the
@@ -1074,7 +1074,7 @@ The session reports `approval_mode="ask"` and emits no approval requests.
 The app server lives across turns. Check
 `feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`
 on the worker's Claude inventory before opening. The profile is available on
-Linux x86-64. Every other OS and architecture needs its own
+macOS arm64, Linux x86-64 and Windows x64. Every other OS and architecture needs its own
 [passing live session checks](verification.md#claude-app-tool-sessions) first.
 
 The core forwards only allowlisted app tools. Built-in tools are switched off
