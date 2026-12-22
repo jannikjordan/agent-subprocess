@@ -305,6 +305,13 @@ Session cases live in `protocol/conformance/cases/session/` (operation
   `slack_seconds`, measured from the request write; the harness's own
   give-up budget only stops a hung core.
 
+Public SDK session cases in `protocol/conformance/sdk/` use a scripted
+fake core. An optional `script` drives public session commands and event
+waits using the same step format as the interactive cases. When a script
+is present, `expect.events` can check the event sequence, counts, absent
+kinds and ordered patterns. These cases check the SDK's wire contract.
+[SDK case schema](../protocol/schema/sdk-case.schema.json)
+
 ### Session queue rules
 
 - The droppable set and every closed wire enumeration come from the

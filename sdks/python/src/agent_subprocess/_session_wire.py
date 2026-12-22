@@ -88,10 +88,10 @@ def encode_open_session(
 ) -> bytes:
     """Encode the session request, leaving provider settings to the core."""
     from ._models import RunSettingError
-    from ._run_rules import native_tool_failure, native_tool_selection, session_app_tools_config
+    from ._run_rules import native_tool_failure, native_tool_selection, session_launch_config
 
     try:
-        app_tools = session_app_tools_config(request)
+        app_tools = session_launch_config(request)
         tools = native_tool_selection(request.native_tools)
     except RunSettingError as error:
         raise WireError(error.code, error.message, error.reason, error.tool, error.remedy) from None
@@ -103,9 +103,7 @@ def encode_open_session(
         raise _bad_request("The session reference must be 1 to 128 safe characters.")
     if request.permissions not in ("user_cli", "app_tools"):
         raise _bad_request("An interactive session requires user_cli or app_tools permissions.")
-    if not _is_bool(request.workspace_trusted) or (
-        request.trust_workspace is not None and not _is_bool(request.trust_workspace)
-    ):
+    if request.trust_workspace is not None and not _is_bool(request.trust_workspace):
         raise _bad_request("Workspace trust settings must be true or false.")
     if not _IDENTIFIER(request.approval_mode):
         raise _bad_request("The approval mode must be an identifier.")

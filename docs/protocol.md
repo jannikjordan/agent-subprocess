@@ -1834,8 +1834,7 @@ App-only sessions emit `tool_call` on the turn with
 `data: {call_id, category: "mcp", tool, status}`. The name is unqualified
 and the status is `started`, `completed`, `failed` or `declined`. Session
 state reports `approval_mode: "ask"`. No approval frames are emitted.
-`provider_error` can carry `app_server_startup`, `app_server_lost` or
-`app_mcp_timeout` as its reason. An interactive provider inventory reports
+An interactive provider inventory reports
 the eligibility of this profile in `feature_checks.interactive.app_tools`
 with `problem` and `minimum_version`. Run eligibility lives separately in
 `feature_checks.run.app_tools`.

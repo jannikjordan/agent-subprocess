@@ -303,6 +303,9 @@ class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTest
             self.assertIn(ended.outcome, ("interrupted", "failed"))
             await self.completed_app_turn(session, stream, "lookup")
             await self.close_app_session(session, stream)
+        calls = self.app_calls()
+        print("early interrupt app calls:", json.dumps(calls))
+        self.assertIn(calls, (["lookup"], ["ping", "lookup"]))
 
     async def test_session_close_mid_call(self):
         async with self.app_session(server="hang_ping") as (session, stream):

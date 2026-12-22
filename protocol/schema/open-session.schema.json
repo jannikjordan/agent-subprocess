@@ -31,7 +31,7 @@
   "properties": {
     "app_tools": {
       "$ref": "run.schema.json#/$defs/app_tools_config",
-      "not": {"required": ["native_tools"]},
+      "properties": {"native_tools": {"maxItems": 0}},
       "description": "One app-owned stdio server. Requires interactive_app_tools in hello.features."
     },
     "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},

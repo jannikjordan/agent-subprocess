@@ -264,13 +264,18 @@ def app_tools_config(request):
     return _app_tools_server_config(request.app_tools)
 
 
-def session_app_tools_config(request):
-    """Validate an explicit app-only session selection before launch."""
+def session_launch_config(request):
+    """Check session consent and return the validated app server config, if selected."""
     from ._models import RunSettingError
 
     if request.permissions != "app_tools":
         if request.app_tools is not None:
             raise RunSettingError("unsupported_setting", 'App tools settings require permissions="app_tools".')
+        if request.permissions == "user_cli" and request.workspace_trusted is not True:
+            raise RunSettingError(
+                "invalid_request",
+                'Set workspace_trusted=True to acknowledge the workspace for a user_cli session.',
+            )
         return None
     if request.provider != "claude":
         raise RunSettingError("unsupported_setting", "The app_tools permission profile is available only with Claude.")

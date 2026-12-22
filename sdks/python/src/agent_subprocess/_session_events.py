@@ -135,7 +135,11 @@ class AnswerSnapshot(SessionEvent):
 
 @_session_event
 class ToolCall(SessionEvent):
-    """A tool call identified by its public tool name and opaque call ID."""
+    """Tool progress and any available action or execution details.
+
+    The tool field holds the unqualified name for an app tool. Use call_id
+    to correlate events for the same call.
+    """
 
     kind: Literal["tool_call"] = field(default="tool_call", init=False)
     call_id: str = field(repr=False)

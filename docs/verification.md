@@ -1658,9 +1658,9 @@ python -m unittest -v test_live_app_tools.AppToolsSessionQualification
 | Row | What must happen |
 | --- | --- |
 | Three turns | Each turn has one distinct call ID, a started and completed event, and one matching entry in the app log. |
-| Unlisted tool | The app log stays empty. |
+| Unlisted tool | The app log stays empty. If Claude makes no attempt, the row establishes only that the app received no call. |
 | Interrupt then next turn | Interrupt after the app sees its pending call. The turn ends interrupted and the next turn completes a different call. |
-| Interrupt right after send | Interrupt without waiting for the turn to start. The turn ends interrupted or failed and the next turn completes a call. The row prints the outcome. |
+| Interrupt right after send | Interrupt without waiting for the turn to start. The turn ends interrupted or failed and the next turn completes a lookup. The app log contains that lookup with at most one preceding ping. The row prints the outcome and call names. |
 | Close mid-call | Close after the app sees the call. The session closes and the app server exits. |
 | App server death | The server exits after receiving a call. The session fails with `provider_error` and reason `app_server_lost`. |
 | Earlier turn | The launcher replays the first turn's call just after the second turn's init. The relay refuses it and the app log shows only the two genuine calls. |

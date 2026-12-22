@@ -5,5 +5,5 @@
   "operation": "frames",
   "request": {"frames": [{"type": "open_session", "session_ref": "{session_ref}", "provider": "claude", "cwd": "{cwd}", "permissions": "app_tools", "session": "ephemeral", "app_tools": {"command": "{cwd}", "allowed_tools": ["ping"]}, "approval_mode": "ask"}]},
   "fake": {"claude": {"version": "2.1.353 (Claude Code)"}},
-  "expect": {"finished": {"type": "finished", "session": {"status": "failed", "error": {"code": "unsupported_setting"}}}, "observed": {"claude": {"invocations": []}}}
+  "expect": {"finished": {"type": "finished", "session": {"status": "failed", "error": {"code": "unsupported_setting", "message": "A Claude app_tools session has to be fresh and ephemeral, without trust, approval, environment or native tool settings."}}}, "observed": {"claude": {"invocations": []}}}
 }

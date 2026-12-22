@@ -212,6 +212,17 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
                     await Client().open_session(replace(self.request, **changes))
                 self.assertEqual(caught.exception.code, code)
 
+    async def test_user_cli_requires_workspace_consent_before_launch(self):
+        with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("core launched")):
+            for request in (
+                SessionRequest("claude", self.root),
+                SessionRequest("codex", self.root, workspace_trusted=False),
+            ):
+                with self.subTest(provider=request.provider), self.assertRaises(RunSettingError) as caught:
+                    await Client().open_session(request)
+                self.assertEqual(caught.exception.code, "invalid_request")
+                self.assertIn("workspace_trusted=True", caught.exception.message)
+
     async def test_real_core_refuses_unqualified_app_session_and_reports_it_in_discovery(self):
         system = host_os()
         self.assertIn(system, ("darwin", "linux", "win32"))

@@ -1091,9 +1091,10 @@ replies and refuses calls it can attribute to earlier turns.
 A delayed record that names no earlier prompt, message, call or result cannot be told apart from the open turn, so its call can reach the app once, for an allowlisted tool only.
 
 An interrupt revokes the turn's app calls and lets the session take a new turn
-after Claude acknowledges the interrupt and finishes the old turn. The core
-drops calls it has not started writing to the server. It completes a started
-write and sends MCP cancellation for an interrupted turn. Close, cancel and
+after Claude acknowledges the interrupt and finishes the old turn. An interrupt
+before the turn starts can end that turn as `failed`. The core drops calls
+it has not started writing to the server. It completes a started write and
+sends MCP cancellation for an interrupted turn. Close, cancel and
 terminal failure instead close the pipe and stop the app server. An app
 action already handed over may still finish. On Windows, a write already
 handed to the operating system can still arrive. The app authorizes each call,

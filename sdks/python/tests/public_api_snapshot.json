@@ -672,7 +672,7 @@
         "open_session": {
           "kind": "coroutine",
           "signature": "(self, request: agent_subprocess.SessionRequest) -> agent_subprocess.AssistantSession",
-          "doc": "Open the interactive transport and report readiness on its event stream.\n\nInvalid app_tools selections raise RunSettingError before launch.\nWorker and provider refusals arrive on the event stream."
+          "doc": "Open the interactive transport and report readiness on its event stream.\n\nInvalid app_tools selections and missing workspace consent raise\nRunSettingError before launch.\nWorker and provider refusals arrive on the event stream."
         },
         "revoke_workspace_trust": {
           "kind": "coroutine",
@@ -3261,7 +3261,7 @@
     },
     "ToolCall": {
       "kind": "class",
-      "doc": "A tool call identified by its public tool name and opaque call ID.",
+      "doc": "Tool progress and any available action or execution details.\n\nThe tool field holds the unqualified name for an app tool. Use call_id\nto correlate events for the same call.",
       "methods": {},
       "dataclass": {
         "frozen": true,
