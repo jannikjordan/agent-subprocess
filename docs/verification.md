@@ -1639,7 +1639,7 @@ test discovery skips all live rows and checks only the fixture.
 Qualify sessions independently from one-shot runs. On each OS and architecture,
 use the existing qualification build procedure with the temporary row in
 `app_tools_session_routes` in `protocol/run-evidence.json`. Build from the
-candidate under review and run the six session rows with Haiku.
+candidate under review and run the seven session rows with Haiku.
 
 ```sh
 AGENT_SUBPROCESS_CORE_PATH=/path/to/qualification/core \
@@ -1660,6 +1660,7 @@ python -m unittest -v test_live_app_tools.AppToolsSessionQualification
 | Three turns | Each turn has one distinct call ID, a started and completed event, and one matching entry in the app log. |
 | Unlisted tool | The app log stays empty. |
 | Interrupt then next turn | Interrupt after the app sees its pending call. The turn ends interrupted and the next turn completes a different call. |
+| Interrupt right after send | Interrupt without waiting for the turn to start. The turn ends interrupted or failed and the next turn completes a call. The row prints the outcome. |
 | Close mid-call | Close after the app sees the call. The session closes and the app server exits. |
 | App server death | The server exits after receiving a call. The session fails with `provider_error` and reason `app_server_lost`. |
 | Earlier turn | The launcher replays the first turn's call just after the second turn's init. The relay refuses it and the app log shows only the two genuine calls. |
