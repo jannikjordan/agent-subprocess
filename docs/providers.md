@@ -14,8 +14,8 @@ for chat.
 ## Feature support
 
 `S` = supported on a live-verified route. `R` = refused before provider
-launch. Static SDK refusals raise `RunSettingError`. See the footnotes for
-coverage and limits.
+launch. Static SDK refusals raise `RunSettingError` for runs and
+`SessionError` for sessions. See the footnotes for coverage and limits.
 
 | Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -33,6 +33,7 @@ coverage and limits.
 | [Configured ephemeral run and manual approvals](configured-runs.md) [9] | S | S | S | S | S | S |
 | [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
+| [Ephemeral interactive `ask` with `auto_deny`](verification.md#interactive-approval-policy-qualification) | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
 | [Claude app tools](#app-tool-runs), Linux on x86-64 | P | R | S | R | P | R |
@@ -99,7 +100,7 @@ provider inventory source is unavailable.
 9. Configured runs use `permissions="user_cli"`, `session="ephemeral"` and
    explicit workspace consent. Codex requires existing native workspace trust.
    Claude auto-approve applies to eligible workspace `Read`, `Write` and
-   `Edit` requests. Interactive approval policies remain unavailable.
+   `Edit` requests.
 
 ## Model catalog
 
@@ -1003,7 +1004,8 @@ workspace files using absolute native paths. New files require `Write` and an
 existing workspace directory. Other tools (including Bash, WebFetch, NotebookEdit
 and MCP), outside-workspace paths, nonregular or protected targets, multiply
 linked modification targets, Windows special path forms and unknown request or
-input fields are refused. Interactive policy cells remain disabled.
+input fields are refused. Fresh ephemeral interactive `ask` sessions qualify
+`auto_deny` separately. See the [interactive qualification procedure](verification.md#interactive-approval-policy-qualification).
 
 These checks assume a trusted stable workspace. Static file-type and identity
 exclusions apply independently of concurrency; rechecking identities before the

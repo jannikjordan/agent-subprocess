@@ -823,7 +823,7 @@ impl Turn<'_> {
                         return Err(Failure::protocol("Claude app_tools prompt release was withdrawn.").into());
                     }
                     receipt.take();
-                    self.guard.prompted(prompt_id.clone());
+                    self.guard.prompted(prompt_id.clone())?;
                 }
                 failure = async { input.as_mut().unwrap().failure().await }, if input.is_some() => return Err(failure.into()),
                 reply = self.replies.recv(), if !self.guard.ended() => {

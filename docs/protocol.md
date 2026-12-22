@@ -1650,7 +1650,8 @@ operation, provider, OS, mode, retention and policy value in
 `protocol/run-evidence.json`. Both providers support configured `auto_deny`
 on macOS, Linux and Windows. On those systems, Claude also supports configured
 `auto_approve` for eligible workspace `Read`, `Write` and `Edit` requests.
-Codex configured auto-approve and interactive policies remain disabled.
+Codex configured auto-approve remains disabled. Interactive sessions support
+`auto_deny` only, in fresh ephemeral `ask` sessions.
 [Policy qualification](configured-runs.md#optional-approval-policies)
 
 ## Negotiated interactive event credit

@@ -1118,7 +1118,7 @@ impl<'a> Connection<'a> {
                 self.attest_by = Some(deadline);
             }
         }
-        self.app_prompted(id, &prompt_id);
+        self.app_prompted(id, &prompt_id)?;
         self.output.start_turn();
         self.turn = Some(Turn {
             id,
@@ -1319,7 +1319,7 @@ impl<'a> Connection<'a> {
                 }
             }
             Some("result")
-                if frame["session_id"].as_str() == self.native_id.as_deref()
+                if self.app.is_none() && frame["session_id"].as_str() == self.native_id.as_deref()
                     && codec::id(&frame["uuid"]).is_ok_and(|id| self.result_ids.contains(id)) => {}
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
             Some("result")
@@ -1336,7 +1336,7 @@ impl<'a> Connection<'a> {
                 {
                     return Err(codec::invalid().into());
                 }
-                if let Ok(id) = codec::id(&frame["uuid"]) {
+                if self.app.is_none() && let Ok(id) = codec::id(&frame["uuid"]) {
                     self.result_ids.insert(id.to_owned());
                 }
                 if self.settings.configured.is_some() && frame["is_error"] == true {

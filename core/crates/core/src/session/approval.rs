@@ -767,21 +767,21 @@ fn policy_requires_one_use_scope_at_submission_and_native_write() {
 }
 
 #[test]
-fn policy_cells_follow_evidence_and_elevated_modes_refuse() {
+fn interactive_policy_cells_match_qualification_and_run_cells_follow_evidence() {
     use serde_json::json;
+    let os = crate::platform::current().map_or("unknown", |os| os.name());
     for provider in ["claude", "codex"] {
         for operation in ["run", "interactive"] {
             for mode in ["ask", "accept_edits", "plan", "auto_review", "full_access"] {
                 for retention in ["ephemeral", "persistent", "resume"] {
                     for policy in ["auto_approve", "auto_deny"] {
-                        let enabled = crate::run_rules::POLICY_EVIDENCE.contains(&(
-                            operation,
-                            provider,
-                            crate::platform::current().unwrap().name(),
-                            mode,
-                            retention,
-                            policy,
-                        ));
+                        let enabled = if operation == "interactive" {
+                            matches!(os, "darwin" | "linux" | "win32")
+                                && (mode, retention, policy) == ("ask", "ephemeral", "auto_deny")
+                        } else {
+                            crate::run_rules::POLICY_EVIDENCE
+                                .contains(&(operation, provider, os, mode, retention, policy))
+                        };
                         if enabled {
                             assert_eq!(
                                 check_policy(
@@ -813,7 +813,7 @@ fn policy_cells_follow_evidence_and_elevated_modes_refuse() {
                                 crate::run_rules::policy_unavailable(
                                     operation,
                                     provider,
-                                    crate::platform::current().unwrap().name(),
+                                    os,
                                     mode,
                                     retention,
                                     policy,

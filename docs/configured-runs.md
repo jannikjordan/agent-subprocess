@@ -243,6 +243,8 @@ an explicit approval bound is also capped by that deadline. No reply means deny.
 Policy qualification is separate from the manual route. Both providers enable
 `auto_deny` on macOS, Linux and Windows. The tested CLIs were Claude Code 2.1.348
 and codex-cli 0.178.0 on 2026-12-16. `protocol/run-evidence.json` is the qualification source.
+Interactive sessions use the same refusal rules and have their own provider and
+OS qualification. [Session approval policies](session-contract.md#optional-approval-policies)
 
 Claude `auto_approve` is enabled on macOS, Linux and Windows, qualified with
 Claude Code 2.1.351 and Haiku on 2026-12-17. It offers one-use approval only for

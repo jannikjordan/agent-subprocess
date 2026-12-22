@@ -7,12 +7,52 @@ use crate::providers::session_events;
 use crate::tool_inventory;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Calls Claude can announce in one turn.
 const MAX_CALLS: usize = 4096;
 /// IDs one process can leave behind for the checks of later turns.
 const MAX_IDS: usize = 262_144;
+const MAX_ID_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ID_LEN: usize = 256;
+
+/// Retain each identifier once. Zero marks an ID that can never open a call.
+#[derive(Default)]
+struct Ids {
+    owners: HashMap<String, u64>,
+    bytes: usize,
+}
+
+impl Ids {
+    fn remember(&mut self, id: &str, turn: u64) -> Result<()> {
+        self.remember_with_limits(id, turn, MAX_IDS, MAX_ID_BYTES)
+    }
+
+    fn remember_with_limits(
+        &mut self,
+        id: &str,
+        turn: u64,
+        count: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        if id.is_empty() || id.len() > MAX_ID_LEN || id.chars().any(char::is_control) {
+            return Err(Failure::protocol("Claude sent malformed app_tools call metadata.").into());
+        }
+        if self.owners.contains_key(id) {
+            return Ok(());
+        }
+        if self.owners.len() >= count || self.bytes + id.len() > bytes {
+            return Err(tracking_limit());
+        }
+        self.owners.insert(id.to_owned(), turn);
+        self.bytes += id.len();
+        Ok(())
+    }
+}
+
+fn tracking_limit() -> Error {
+    Failure::protocol("Claude exceeded the app_tools call tracking limit.").into()
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ToolEvent {
@@ -74,34 +114,61 @@ enum Origin {
 #[derive(Default)]
 pub(super) struct Calls {
     items: HashMap<String, Call>,
-    /// Assistant messages of the open turn.
-    messages: HashSet<String>,
-    /// Calls, messages and results that belong to earlier turns.
-    earlier: HashSet<String>,
-    /// The partial message being streamed belongs to an earlier turn.
-    late_stream: bool,
+    ids: Ids,
+    turn: u64,
+    /// An ordered message_start in this turn owns the subsequent stream blocks.
+    stream_open: bool,
 }
 
 impl Calls {
-    /// IDs announced so far authorize nothing in the new turn.
     pub(super) fn begin_turn(&mut self) {
-        self.earlier.extend(self.items.drain().map(|(id, _)| id));
-        self.earlier.extend(self.messages.drain());
-        self.late_stream = false;
+        self.turn += 1;
+        self.items.clear();
+        self.stream_open = false;
     }
 
-    /// Whether a record names a call, message or result of an earlier turn.
-    pub(super) fn is_late(&self, frame: &Value) -> bool {
-        let partial = frame["type"] == "stream_event";
-        let named = record_id(frame)
+    pub(super) fn seen(&self, id: &str) -> bool {
+        self.ids.owners.contains_key(id)
+    }
+
+    fn earlier(&self, id: &str) -> bool {
+        self.ids
+            .owners
+            .get(id)
+            .is_some_and(|&owner| owner == 0 || owner != self.turn)
+    }
+
+    pub(super) fn retire(&mut self, id: &str) -> Result<()> {
+        self.ids.remember(id, 0)?;
+        *self.ids.owners.get_mut(id).expect("recorded ID") = 0;
+        Ok(())
+    }
+
+    pub(super) fn finish_record(&mut self, frame: &Value) -> Result<()> {
+        if let Some(id) = record_id(frame) {
+            self.retire(id)?;
+        }
+        self.stream_open = false;
+        Ok(())
+    }
+
+    pub(super) fn is_late(&self, frame: &Value, session: bool) -> bool {
+        record_id(frame)
             .into_iter()
             .chain(call_ids(frame))
-            .any(|id| self.earlier.contains(id));
-        named || partial && self.late_stream && frame["event"]["type"] != "message_start"
+            .any(|id| self.earlier(id))
+            || frame["type"] == "stream_event"
+                && !self.stream_open
+                && frame["event"]["type"]
+                    .as_str()
+                    .is_some_and(stream_continuation)
+                && (session
+                    || frame["event"]["type"] == "content_block_start"
+                        && frame["event"]["content_block"]["type"] == "tool_use")
     }
 
-    /// Drop a record that fits no open turn. None of its IDs can authorize a
-    /// call later. A tool outside the allowlists still ends the run.
+    /// Drop a record that fits no open turn. None of its new IDs can authorize
+    /// a later call. A tool outside the allowlists still ends the run.
     pub(super) fn expire(&mut self, frame: &Value, config: &Config) -> Result<()> {
         if !matches!(
             frame["type"].as_str(),
@@ -123,35 +190,22 @@ impl Calls {
             Self::tool(name.as_str().unwrap_or_default(), config)?;
         }
         for id in record_id(frame).into_iter().chain(call_ids(frame)) {
-            self.items.remove(id);
-            self.messages.remove(id);
-            self.room()?;
-            self.earlier.insert(id.to_owned());
+            self.ids.remember(id, 0)?;
         }
-        if frame["event"]["type"] == "message_start" {
-            self.late_stream = true;
-        }
-        Ok(())
-    }
-
-    fn room(&self) -> Result<()> {
-        Self::within(
-            self.items.len() + self.messages.len() + self.earlier.len(),
-            MAX_IDS,
-        )
-    }
-
-    fn within(tracked: usize, limit: usize) -> Result<()> {
-        if tracked >= limit {
-            return Err(
-                Failure::protocol("Claude exceeded the app_tools call tracking limit.").into(),
-            );
+        if matches!(
+            frame["event"]["type"].as_str(),
+            Some("message_start" | "message_stop")
+        ) {
+            self.stream_open = false;
         }
         Ok(())
     }
 
     /// Spend an announced ID on one request for the same tool in this turn.
     pub(super) fn claim(&mut self, id: &str, app: &str) -> bool {
+        if self.earlier(id) {
+            return false;
+        }
         let Some(call) = self.items.get_mut(id).filter(|call| {
             call.name.strip_prefix(APP_PREFIX) == Some(app)
                 && !call.spent
@@ -172,11 +226,24 @@ impl Calls {
         Self::emit(writer, Some(app), id, "result", Some(is_error));
     }
 
+    pub(super) fn refuse_request(
+        &mut self,
+        id: &str,
+        app: &str,
+        writer: &dyn Events,
+    ) -> Result<()> {
+        self.refused(id, app, writer);
+        if !self.items.contains_key(id) {
+            self.retire(id)?;
+        }
+        Ok(())
+    }
+
     /// Report a request the relay kept from the app server. It spends the ID
     /// only for the tool that owns it. A call of an earlier turn is no event of
     /// this one.
     pub(super) fn refused(&mut self, id: &str, app: &str, writer: &dyn Events) {
-        if self.earlier.contains(id) {
+        if self.earlier(id) {
             return;
         }
         if let Some(call) = self.items.get_mut(id)
@@ -213,12 +280,8 @@ impl Calls {
     ) -> Result<()> {
         let kind = frame["type"].as_str().unwrap_or_default();
         let bad = || Failure::protocol("Claude sent malformed app_tools call metadata.");
-        if let Some(id) = record_id(frame).filter(|id| !self.messages.contains(*id)) {
-            self.room()?;
-            self.messages.insert(id.to_owned());
-        }
-        if frame["event"]["type"] == "message_start" {
-            self.late_stream = false;
+        if let Some(id) = record_id(frame) {
+            self.ids.remember(id, self.turn)?;
         }
         if frame
             .get("parent_tool_use_id")
@@ -257,6 +320,7 @@ impl Calls {
                         Origin::PartialAssistant,
                     )?,
                     Some("message_start") => {
+                        self.stream_open = true;
                         if event["message"]
                             .get("role")
                             .is_some_and(|role| role != "assistant")
@@ -267,6 +331,7 @@ impl Calls {
                             self.block(block, config, writer, Origin::PartialAssistant)?;
                         }
                     }
+                    Some("message_stop") => self.stream_open = false,
                     // Other types, such as `ping`, are informational.
                     Some(_) => {}
                     None => return Err(bad().into()),
@@ -293,7 +358,7 @@ impl Calls {
                     for denied in denials.as_array().ok_or_else(bad)? {
                         let name = denied["tool_name"].as_str().ok_or_else(bad)?;
                         let id = tool_inventory::label(&denied["tool_use_id"]).ok_or_else(bad)?;
-                        if self.earlier.contains(id) {
+                        if self.earlier(id) {
                             continue;
                         }
                         self.call(id, name, config, writer, true)?;
@@ -398,10 +463,15 @@ impl Calls {
         writer: &dyn Events,
         denied: bool,
     ) -> Result<&mut Call> {
+        if name.len() > MAX_ID_LEN {
+            return Err(Failure::protocol("Claude sent malformed app_tools call metadata.").into());
+        }
         let app = Self::tool(name, config)?;
         if !self.items.contains_key(id) {
-            Self::within(self.items.len(), MAX_CALLS)?;
-            self.room()?;
+            if self.items.len() >= MAX_CALLS {
+                return Err(tracking_limit());
+            }
+            self.ids.remember(id, self.turn)?;
         }
         let call = self.items.entry(id.to_owned()).or_insert_with(|| Call {
             name: name.to_owned(),
@@ -452,12 +522,26 @@ impl Calls {
     }
 }
 
+pub(super) fn stream_continuation(kind: &str) -> bool {
+    matches!(
+        kind,
+        "content_block_start"
+            | "content_block_delta"
+            | "content_block_stop"
+            | "message_delta"
+            | "message_stop"
+    )
+}
+
 /// The message a record belongs to, or a result's own ID.
 fn record_id(frame: &Value) -> Option<&str> {
     match frame["type"].as_str()? {
-        "result" => frame["uuid"].as_str(),
-        "stream_event" => frame["event"]["message"]["id"].as_str(),
-        _ => frame["message"]["id"].as_str(),
+        "system" | "result" => frame["uuid"].as_str(),
+        "stream_event" if frame["event"]["type"] == "message_start" => {
+            frame["event"]["message"]["id"].as_str()
+        }
+        "assistant" | "user" => frame["message"]["id"].as_str(),
+        _ => None,
     }
 }
 
@@ -498,4 +582,30 @@ fn fingerprint(value: &Value) -> Result<String> {
     let bytes = serde_json::to_vec(value)
         .map_err(|_| Failure::protocol("Claude sent unserializable app_tools call data."))?;
     Ok(crate::claims::sha256::hex(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_ids_check_length_count_and_bytes_before_insertion() {
+        let mut ids = Ids::default();
+        for bad in [
+            String::new(),
+            "a".repeat(MAX_ID_LEN + 1),
+            "line\nbreak".into(),
+        ] {
+            assert!(ids.remember_with_limits(&bad, 1, 2, MAX_ID_BYTES).is_err());
+        }
+        assert!(ids.owners.is_empty());
+
+        ids.remember_with_limits("aaa", 1, 2, 4).unwrap();
+        assert!(ids.remember_with_limits("bb", 2, 2, 4).is_err());
+        ids.remember_with_limits("d", 2, 2, 4).unwrap();
+        ids.remember_with_limits("aaa", 3, 2, 4).unwrap();
+        assert_eq!(ids.owners["aaa"], 1);
+        assert!(ids.remember_with_limits("e", 3, 2, 5).is_err());
+        assert_eq!(ids.bytes, 4);
+    }
 }

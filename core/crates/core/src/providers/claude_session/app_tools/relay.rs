@@ -207,7 +207,7 @@ impl<'a> Relay<'a> {
                 self.stage = Stage::Listed;
                 result(rpc, json!({"tools": self.catalog.tools}))
             }
-            "tools/call" => match self.forward(control, server, rpc, params, calls, events) {
+            "tools/call" => match self.forward(control, server, rpc, params, calls, events)? {
                 Some(refused) => error(rpc, -32602, refused),
                 None => return Ok(Vec::new()),
             },
@@ -281,7 +281,7 @@ impl<'a> Relay<'a> {
         params: &Value,
         calls: &mut Calls,
         events: &dyn Events,
-    ) -> Option<&'static str> {
+    ) -> Result<Option<&'static str>> {
         let name = params["name"].as_str().unwrap_or_default();
         let tool_use = label(&params["_meta"][TOOL_USE_ID]);
         let upstream = self.catalog.next_id;
@@ -315,9 +315,9 @@ impl<'a> Relay<'a> {
         };
         let Some(tool_use) = tool_use.filter(|_| refusal.is_none()) else {
             if let Some(id) = tool_use {
-                calls.refused(id, name, events);
+                calls.refuse_request(id, name, events)?;
             }
-            return refusal;
+            return Ok(refusal);
         };
         let call = Call {
             control: control.to_owned(),
@@ -336,7 +336,7 @@ impl<'a> Relay<'a> {
             line,
             event: ToolEvent::handed_over(name, tool_use),
         });
-        None
+        Ok(None)
     }
 
     fn cancel(&self, call: Call, calls: &mut Calls, events: &dyn Events) -> Value {

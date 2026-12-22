@@ -36,6 +36,7 @@
     },
     "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
     "approval_policy": {
+      "description": "Omit for manual approval. Interactive support requires a passing provider and OS evidence row for auto_deny in fresh ephemeral ask sessions.",
       "type": "string",
       "enum": [
         "auto_approve",
