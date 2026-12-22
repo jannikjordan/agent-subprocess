@@ -84,14 +84,20 @@ impl Adapter for AppSession {
             generation: 1,
             ephemeral: true,
         };
+        #[cfg(test)]
+        let max_ignored = max_ignored();
         transport::worker(
             events,
             TitleControl::Unsupported,
             move |controls, events, stop| {
-                Box::pin(async move {
+                let run = async move {
                     let outcome = self.run(&settings, startup, controls, events, stop).await;
                     outcome.and(self.profiles.cleanup().map_err(Error::from))
-                })
+                };
+                // The worker is a task of its own.
+                #[cfg(test)]
+                let run = TEST_MAX_IGNORED.scope(max_ignored, run);
+                Box::pin(run)
             },
         )
     }
@@ -110,7 +116,8 @@ impl AppSession {
         let store = &self.prepared.store;
         let fence = Fence::for_session(stop.clone(), Arc::clone(events));
         let (activity, reported) = mpsc::unbounded_channel();
-        let ready_by = startup.min(Instant::now() + startup_budget());
+        // The session itself reports the caller's own startup limit.
+        let ready_by = Instant::now() + startup_budget();
         let claude = |link: server::Link| async {
             let catalog = tokio::select! {
                 biased;

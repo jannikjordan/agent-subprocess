@@ -135,9 +135,14 @@ impl Calls {
     }
 
     fn room(&self) -> Result<()> {
-        if self.items.len() >= MAX_CALLS
-            || self.items.len() + self.messages.len() + self.earlier.len() >= MAX_IDS
-        {
+        Self::within(
+            self.items.len() + self.messages.len() + self.earlier.len(),
+            MAX_IDS,
+        )
+    }
+
+    fn within(tracked: usize, limit: usize) -> Result<()> {
+        if tracked >= limit {
             return Err(
                 Failure::protocol("Claude exceeded the app_tools call tracking limit.").into(),
             );
@@ -395,6 +400,7 @@ impl Calls {
     ) -> Result<&mut Call> {
         let app = Self::tool(name, config)?;
         if !self.items.contains_key(id) {
+            Self::within(self.items.len(), MAX_CALLS)?;
             self.room()?;
         }
         let call = self.items.entry(id.to_owned()).or_insert_with(|| Call {

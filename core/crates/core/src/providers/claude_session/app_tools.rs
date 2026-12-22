@@ -46,7 +46,10 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Informational records one run can ignore. Each is read and dropped at once.
 const MAX_IGNORED: u32 = 65_536;
 #[cfg(test)]
-tokio::task_local! { static TEST_STARTUP_BUDGET: Duration; }
+tokio::task_local! {
+    static TEST_STARTUP_BUDGET: Duration;
+    static TEST_MAX_IGNORED: u32;
+}
 
 fn startup_budget() -> Duration {
     #[cfg(test)]
@@ -54,6 +57,14 @@ fn startup_budget() -> Duration {
         return budget;
     }
     CONTROL_TIMEOUT
+}
+
+fn max_ignored() -> u32 {
+    #[cfg(test)]
+    if let Ok(limit) = TEST_MAX_IGNORED.try_with(|limit| *limit) {
+        return limit;
+    }
+    MAX_IGNORED
 }
 const SERVER: &str = "app";
 const APP_PREFIX: &str = "mcp__app__";
@@ -835,10 +846,7 @@ impl Turn<'_> {
                     match step {
                         Step::Settled => {}
                         Step::Notice => {
-                            ignored += 1;
-                            if ignored > MAX_IGNORED {
-                                return Err(Failure::protocol("Claude sent too many informational app_tools records.").into());
-                            }
+                            count_informational(frame["type"].as_str().unwrap_or_default(), &mut ignored)?;
                         }
                         Step::Ready(inventory) => {
                             self.report_inventory(inventory);
@@ -927,6 +935,15 @@ impl Turn<'_> {
         }
         Ok(())
     }
+}
+
+fn count_informational(kind: &str, ignored: &mut u32) -> Result<()> {
+    // A long healthy run sends any number of heartbeats.
+    *ignored += u32::from(kind != "keep_alive");
+    if *ignored > max_ignored() {
+        return Err(Failure::protocol("Claude sent too many informational app_tools records.").into());
+    }
+    Ok(())
 }
 
 /// Whether a record takes part in the turn or controls it. Claude adds other

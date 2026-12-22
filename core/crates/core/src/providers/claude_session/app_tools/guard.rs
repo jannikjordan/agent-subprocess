@@ -25,7 +25,7 @@ use tokio::time::Instant;
 pub(super) enum Step {
     /// The guard settled the frame itself.
     Settled,
-    /// The record only informs a user interface.
+    /// The record only informs a user interface. A session accepts any number.
     Notice,
     /// The inventory is attested. A prompt can follow.
     Ready(ToolInventory),
@@ -243,12 +243,7 @@ impl<'a> Guard<'a> {
         }
         check_mode(frame)?;
         if !carries_turn(kind, frame) {
-            // A long healthy run sends any number of heartbeats.
-            return Ok(if kind == "keep_alive" {
-                Step::Settled
-            } else {
-                Step::Notice
-            });
+            return Ok(Step::Notice);
         }
         if !self.prompt_sent() {
             return Err(Failure::protocol(
@@ -363,8 +358,11 @@ impl<'a> Guard<'a> {
         Ok(Step::Record)
     }
 
-    /// Whether a record names an earlier prompt, message, result or call. Claude
-    /// gives no such proof for every record; see the session contract.
+    /// Whether a record names an earlier prompt, message, result or call. Once
+    /// the next turn is open, only such a name proves that a record is delayed.
+    /// A delayed record without one, for example a partial content block with a
+    /// new call ID, looks like a record of the open turn. Its call can then
+    /// reach the app, but only for an allowlisted tool and once.
     fn is_late(&self, frame: &Value) -> bool {
         let earlier = |id: &Value| {
             id.as_str()
