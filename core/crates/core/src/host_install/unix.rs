@@ -932,11 +932,11 @@ mod tests {
     open my $pid, ">", "child" or die $!;
     print {$pid} "$$\n";
     close $pid;
-    for (1..500) {
+    for (1..5000) {
         last if getppid() != $parent;
-        select undef, undef, undef, 0.01;
+        select undef, undef, undef, 0.001;
     }
-    select undef, undef, undef, 0.10;
+    select undef, undef, undef, (-e "cancel-case" ? 0.01 : 0.10);
     open my $settled, ">", "escaped-finished" or die $!;
 ' &
 wait
@@ -950,6 +950,11 @@ wait
             let script = scratch.path().join("install.sh");
             let marker = scratch.path().join("child");
             fs::write(&script, contents).unwrap();
+            let escaped = contents.starts_with(b"\n/usr/bin/perl");
+            if cancel && escaped {
+                // Leave most of the cancel grace for scheduling after the leader exits.
+                fs::write(scratch.path().join("cancel-case"), []).unwrap();
+            }
             let (handle, stop) = process::stop_channel();
             let ctx = Context {
                 cwd: scratch.path(),
@@ -973,7 +978,7 @@ wait
                 outcome.unwrap_err().code,
                 if cancel { "cancelled" } else { "timeout" }
             );
-            if contents.starts_with(b"\n/usr/bin/perl") {
+            if escaped {
                 assert!(scratch.path().join("escaped-finished").exists());
                 // Darwin can report a settled process before launchd reaps its zombie.
                 let reap = Instant::now() + Duration::from_secs(2);
