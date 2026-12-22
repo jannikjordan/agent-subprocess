@@ -713,6 +713,10 @@ fn app_tools_every_background_task_record_is_turn_data() {
 
 #[tokio::test]
 async fn app_tools_heartbeats_do_not_count_as_informational_records() {
+    let mut ignored = MAX_IGNORED;
+    count_informational("keep_alive", &mut ignored).unwrap();
+    assert_eq!(ignored, MAX_IGNORED);
+
     let mut script = starting();
     script.extend([
         response(json!({"mcpServers":[server("connected")]})),
@@ -723,12 +727,21 @@ async fn app_tools_heartbeats_do_not_count_as_informational_records() {
         let steps = scenario["session"]["script"].as_array_mut().unwrap();
         steps.extend([
             init(&fake, &[]),
-            json!({"stdout":"{\"type\":\"keep_alive\"}\n", "repeat":MAX_IGNORED + 1}),
+            json!({"send":{"type":"keep_alive"}}),
             result(),
         ]);
     });
     let (result, _) = fake.run().await;
     assert_eq!(result["status"], "succeeded", "{result:?}");
+}
+
+#[test]
+fn app_tools_rejects_informational_records_over_the_limit() {
+    let mut ignored = MAX_IGNORED - 1;
+    count_informational("synthetic", &mut ignored).unwrap();
+    let error = count_informational("synthetic", &mut ignored).unwrap_err();
+    assert_eq!(error.code(), Some("protocol_error"));
+    assert!(error.into_failure().message.contains("too many informational"));
 }
 
 #[test]
@@ -782,7 +795,6 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
         "mode",
         "control",
         "background",
-        "flood",
         "synthetic",
         "timeout",
     ] {
@@ -862,8 +874,6 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
                 "background" => steps.push(
                     json!({"send":{"type":"system","subtype":"task_started","session_id":ID}}),
                 ),
-                "flood" => steps
-                    .push(json!({"stdout":"{\"type\":\"synthetic\"}\n", "repeat":MAX_IGNORED + 1})),
                 // The CLI reports an API error in its own words.
                 "synthetic" => {
                     settlement["is_error"] = json!(true);
@@ -895,7 +905,6 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
         if let Some(message) = match case {
             "unrequested_success" | "unanswered_success" => Some("the app did not complete"),
             "denial_after_success" => Some("after reporting its success"),
-            "flood" => Some("too many informational"),
             _ => None,
         } {
             let error = result["error"]["message"].as_str().unwrap();
@@ -995,6 +1004,7 @@ async fn app_tools_discovery_probes_without_a_session() {
                     Route::Run,
                     platform::current().unwrap(),
                     Some(&argv),
+                    HelpCache::default(),
                     &stop,
                     Instant::now() + Duration::from_secs(8),
                 ),
