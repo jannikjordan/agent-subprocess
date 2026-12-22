@@ -37,17 +37,19 @@ async fn chat_with(fake: &Fake, settings: Value, steps: &[(&str, Value)]) -> (Va
         let (sender, close) = receive.await.unwrap();
         let mut events = Vec::new();
         for (number, (awaited, command)) in steps.iter().enumerate() {
-            let limit = Instant::now() + Duration::from_secs(30);
-            while Instant::now() < limit {
-                let Some(event) = writer.take_session_event() else {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    continue;
-                };
-                let found = event.to_string().contains(awaited);
-                events.push(event);
-                if found {
-                    break;
-                }
+            if let Some(name) = awaited.strip_prefix("file:") {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while !fake.directory.join(name).is_file() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("missing fake receipt {name}"));
+            } else {
+                wait_event(&writer, &mut events, awaited, |event| {
+                    event.to_string().contains(awaited)
+                })
+                .await;
             }
             if let Some(name) = command["touch"].as_str() {
                 fs::write(fake.directory.join(name), "").unwrap();
@@ -59,15 +61,32 @@ async fn chat_with(fake: &Fake, settings: Value, steps: &[(&str, Value)]) -> (Va
                 close.send_replace(Some(id));
                 break;
             }
-            let command = command.as_object().unwrap().clone();
-            let _ = sender.send(Inbound::Command(id, command)).await;
+            let mut command = command.as_object().unwrap().clone();
+            let rejection = command.remove("expect_error");
+            sender
+                .send(Inbound::Command(id.clone(), command))
+                .await
+                .unwrap();
+            if let Some(rejection) = rejection {
+                wait_event(&writer, &mut events, &id, |event| {
+                    if event["kind"] != "command_result" || event["data"]["command_id"] != id {
+                        return false;
+                    }
+                    assert_eq!(event["data"]["error"]["code"], rejection, "{event}");
+                    true
+                })
+                .await;
+            }
         }
         (events, sender, close)
     };
     let (code, (mut events, _sender, _close)) = tokio::join!(
         crate::evidence::APP_TOOLS_TEST_MINIMUM.scope(
             [2, 1, 353],
-            process::CHILD_ENVIRONMENT.scope(fake.environment(), serve),
+            crate::claims::TEST_NAMESPACE.scope(
+                fake.directory.clone(),
+                process::CHILD_ENVIRONMENT.scope(fake.environment(), serve),
+            ),
         ),
         drive,
     );
@@ -76,6 +95,33 @@ async fn chat_with(fake: &Fake, settings: Value, steps: &[(&str, Value)]) -> (Va
         events.push(event);
     }
     (writer.take_finished_for_test().unwrap(), events)
+}
+
+async fn wait_event(
+    writer: &Writer,
+    events: &mut Vec<Value>,
+    description: &str,
+    matches: impl Fn(&Value) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let Some(event) = writer.take_session_event() else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            };
+            let found = matches(&event);
+            events.push(event);
+            if found {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing {description}, events: {events:?}"));
+}
+
+fn waiting_for(name: &str) -> Value {
+    json!({"wait_for_file":name, "timeout_ms":30_000})
 }
 
 fn poll() -> Value {
@@ -213,17 +259,137 @@ async fn app_tools_session_runs_turns_and_refuses_an_earlier_call() {
 }
 
 #[tokio::test]
+async fn app_tools_session_requires_current_init_and_stream_ownership() {
+    let fake = playing(|fake| {
+        let mut first = prompt("first");
+        first["capture"] = json!({"previous":"/uuid"});
+        let mut delayed = init(fake, &[]);
+        delayed["send"]["user_message_uuid"] = json!({"$var":"previous"});
+        let start = |id| {
+            json!({"send":{"type":"stream_event", "session_id":ID, "event":{
+                "type":"message_start", "message":{"id":id, "role":"assistant", "content":[]}
+            }}})
+        };
+        let partial = |id| {
+            json!({"send":{"type":"stream_event", "session_id":ID, "event":{
+                "type":"content_block_start", "content_block":{
+                    "type":"tool_use", "name":"mcp__app__ping", "id":id, "input":{}
+                }
+            }}})
+        };
+        vec![
+            first,
+            init(fake, &[]),
+            result(),
+            start("between-turns"),
+            call("unknown", "seen-in-gap", "ping"),
+            refused("unknown"),
+            prompt("second"),
+            delayed,
+            used("before-init"),
+            call("early", "before-init", "ping"),
+            refused("early"),
+            init(fake, &[]),
+            partial("late-partial"),
+            call("late", "late-partial", "ping"),
+            refused("late"),
+            used("seen-in-gap"),
+            call("reused", "seen-in-gap", "ping"),
+            refused("reused"),
+            start("current"),
+            partial("current-partial"),
+            call("good", "current-partial", "ping"),
+            answer("good", json!({"result":{"content":[]}})),
+            settled("current-partial"),
+            result(),
+        ]
+    });
+    serving_then(
+        &fake,
+        vec![
+            json!({"expect":{"method":"tools/call", "params":{"_meta":{"claudecode/toolUseId":"current-partial"}}},
+            "capture":{"rpc":"/id"}}),
+            json!({"send":{"jsonrpc":"2.0", "id":{"$var":"rpc"}, "result":{"content":[]}}}),
+        ],
+    );
+    let (finished, events) = chat(
+        &fake,
+        &[
+            ("awaiting_attestation", send("first")),
+            ("turn_finished", send("second")),
+            ("turn_finished", json!({"type":"close"})),
+        ],
+    )
+    .await;
+    assert_eq!(
+        finished["session"]["status"], "closed",
+        "{finished} {events:?}"
+    );
+    transcript(&fake);
+    assert_eq!(outcomes(&events), ["completed", "completed"]);
+    assert_eq!(relayed(&fake), 1);
+}
+
+#[tokio::test]
+async fn app_tools_session_drops_replayed_pre_init_interrupt_result() {
+    let fake = playing(|fake| {
+        let mut ending = aborted();
+        ending["send"]["uuid"] = json!("00000000-0000-4000-8000-000000000001");
+        vec![
+            prompt("first"),
+            json!({"touch":"prompt-read"}),
+            interrupted(),
+            ending.clone(),
+            response(json!({})),
+            prompt("second"),
+            init(fake, &[]),
+            ending,
+            result(),
+        ]
+    });
+    let (finished, events) = chat(
+        &fake,
+        &[
+            ("awaiting_attestation", send("first")),
+            ("file:prompt-read", json!({"type":"interrupt"})),
+            ("turn_finished", send("second")),
+            ("turn_finished", json!({"type":"close"})),
+        ],
+    )
+    .await;
+    assert_eq!(
+        finished["session"]["status"], "closed",
+        "{finished} {events:?}"
+    );
+    transcript(&fake);
+    assert_eq!(outcomes(&events), ["interrupted", "completed"]);
+}
+
+#[tokio::test]
 async fn app_tools_session_accepts_both_orders_of_result_and_interrupt_reply() {
     for result_first in [true, false] {
         let fake = playing(|fake| {
             let reply = response(json!({}));
             let end = if result_first {
-                [aborted(), reply]
+                [result(), reply]
             } else {
                 [reply, aborted()]
             };
-            let mut script = vec![prompt("first"), init(fake, &[]), interrupted()];
-            script.extend(end);
+            let mut script = vec![
+                prompt("first"),
+                init(fake, &[]),
+                json!({"touch":"prompt-read"}),
+                interrupted(),
+                end[0].clone(),
+                message(
+                    "barrier",
+                    json!({"jsonrpc":"2.0", "id":99, "method":"ping"}),
+                ),
+                answer("barrier", json!({"id":99, "result":{}})),
+                json!({"touch":"first-half-processed"}),
+                waiting_for("release-second-half"),
+                end[1].clone(),
+            ];
             script.extend([prompt("second"), init(fake, &[]), result()]);
             script
         });
@@ -231,7 +397,18 @@ async fn app_tools_session_accepts_both_orders_of_result_and_interrupt_reply() {
             &fake,
             &[
                 ("awaiting_attestation", send("first")),
-                ("turn_started", json!({"type":"interrupt"})),
+                ("file:prompt-read", json!({"type":"interrupt"})),
+                ("file:first-half-processed", json!({"type":"interrupt"})),
+                (
+                    "file:first-half-processed",
+                    json!({
+                        "type":"send", "text":"premature", "expect_error":"turn_active"
+                    }),
+                ),
+                (
+                    "file:first-half-processed",
+                    json!({"touch":"release-second-half"}),
+                ),
                 ("turn_finished", send("second")),
                 ("turn_finished", json!({"type":"close"})),
             ],
@@ -241,12 +418,27 @@ async fn app_tools_session_accepts_both_orders_of_result_and_interrupt_reply() {
             finished["session"]["status"], "closed",
             "{result_first} {finished} {events:?}"
         );
-        transcript(&fake);
+        let sent = transcript(&fake);
         assert_eq!(
-            outcomes(&events),
-            ["interrupted", "completed"],
-            "{result_first}"
+            sent.iter()
+                .filter(|frame| frame["request"]["subtype"] == "interrupt")
+                .count(),
+            1
         );
+        for id in ["c1", "c2"] {
+            assert!(
+                events.iter().any(|event| event["kind"] == "command_result"
+                    && event["data"]["command_id"] == id
+                    && event["data"]["outcome"] == "accepted"),
+                "{id}: {events:?}"
+            );
+        }
+        let first = if result_first {
+            "completed"
+        } else {
+            "interrupted"
+        };
+        assert_eq!(outcomes(&events), [first, "completed"], "{result_first}");
     }
 }
 
@@ -288,7 +480,12 @@ async fn app_tools_session_refuses_a_call_between_turns() {
 async fn app_tools_session_interrupt_before_init_keeps_the_turn_closed() {
     for opened in [true, false] {
         let fake = playing(|fake| {
-            let mut script = vec![prompt("first"), interrupted(), response(json!({}))];
+            let mut script = vec![
+                prompt("first"),
+                json!({"touch":"prompt-read"}),
+                interrupted(),
+                response(json!({})),
+            ];
             if opened {
                 script.extend([
                     init(fake, &[]),
@@ -304,7 +501,7 @@ async fn app_tools_session_interrupt_before_init_keeps_the_turn_closed() {
             &fake,
             &[
                 ("awaiting_attestation", send("first")),
-                ("turn_started", json!({"type":"interrupt"})),
+                ("file:prompt-read", json!({"type":"interrupt"})),
                 ("turn_finished", send("second")),
                 ("turn_finished", json!({"type":"close"})),
             ],
@@ -368,7 +565,7 @@ async fn app_tools_session_turn_deadline_withdraws_the_open_call_and_idle_closes
     let fake = unanswered();
     let (finished, events) = chat_with(
         &fake,
-        json!({"turn_deadline_seconds":1.0, "idle_close_seconds":0.5}),
+        json!({"turn_deadline_seconds":5.0, "idle_close_seconds":1.0}),
         &[("awaiting_attestation", send("first"))],
     )
     .await;
@@ -386,7 +583,7 @@ async fn app_tools_session_startup_has_a_deadline() {
     update(&fake, |scenario| {
         scenario["session"]["script"] = json!([{"wait_for_file":"never", "timeout_ms":60_000}]);
     });
-    let limit = json!({"startup_timeout_seconds":1.0});
+    let limit = json!({"startup_timeout_seconds":2.0});
     let (finished, events) = chat_with(&fake, limit, &[]).await;
     assert_eq!(
         finished["session"]["status"], "timed_out",
@@ -537,8 +734,11 @@ async fn app_tools_run_ends_at_its_limit_of_informational_records() {
 async fn app_tools_session_accepts_more_informational_records_than_a_run() {
     let fake = playing(|fake| {
         let turn = |text| {
-            let notice = json!({"type":"synthetic", "session_id":ID});
-            let floods = [flood(&notice), flood(&json!({"type":"keep_alive"}))];
+            let floods = [
+                flood(&json!({"type":"synthetic", "session_id":ID})),
+                flood(&json!({"type":"synthetic_mode", "permissionMode":"dontAsk"})),
+                flood(&json!({"type":"keep_alive"})),
+            ];
             [
                 vec![prompt(text), init(fake, &[])],
                 floods.to_vec(),

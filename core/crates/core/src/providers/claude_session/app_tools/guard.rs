@@ -16,7 +16,6 @@ use crate::protocol::ModelSelection;
 use crate::session::CONTROL_TIMEOUT;
 use crate::tool_inventory::{self, ToolInventory};
 use serde_json::Value;
-use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -71,7 +70,6 @@ pub(super) struct Guard<'a> {
     /// The session ID and model of the last valid `system/init`.
     session: Option<(String, String)>,
     prompt: String,
-    earlier_prompts: HashSet<String>,
 }
 
 impl<'a> Guard<'a> {
@@ -103,7 +101,6 @@ impl<'a> Guard<'a> {
             initial_model: None,
             session: None,
             prompt: String::new(),
-            earlier_prompts: HashSet::new(),
         }
     }
 
@@ -176,15 +173,18 @@ impl<'a> Guard<'a> {
     }
 
     /// The prompt with this ID reached Claude and starts a turn.
-    pub(super) fn prompted(&mut self, id: String) {
+    pub(super) fn prompted(&mut self, id: String) -> Result<()> {
         let previous = std::mem::replace(&mut self.prompt, id);
-        self.earlier_prompts.insert(previous);
+        if !previous.is_empty() {
+            self.calls.retire(&previous)?;
+        }
         let now = Instant::now();
         let by = now + INIT_TIMEOUT;
         self.phase = Phase::Prompted(self.deadline.map_or(by, |deadline| deadline.min(by)));
         self.revoked = false;
         self.interrupt = None;
         self.next_status = (self.control.outstanding.is_none()).then_some(now + POLL);
+        Ok(())
     }
 
     /// Return the app server's reply for Claude, unless the call is already over.
@@ -298,7 +298,12 @@ impl<'a> Guard<'a> {
                 Failure::protocol("Claude sent a repeated or late app_tools system/init.").into(),
             );
         }
+        if self.is_late(frame) {
+            return Ok(Step::Late);
+        }
+        self.check_prompt(frame)?;
         let inventory = self.attest_init(frame)?;
+        self.calls.finish_record(frame)?;
         self.phase = Phase::Open;
         if self.revoked {
             self.calls.begin_turn();
@@ -309,64 +314,74 @@ impl<'a> Guard<'a> {
     }
 
     fn record(&mut self, kind: &str, frame: &Value, replies: &mut Vec<Value>) -> Result<Step> {
-        let awaiting = matches!(self.phase, Phase::Prompted(_));
-        if awaiting && self.revoked && kind == "result" && !self.is_late(frame) {
-            // An interrupt can end the turn before Claude opened it.
-            self.phase = Phase::Ended;
-            self.next_status = None;
-            return Ok(Step::Record);
-        }
-        let Some((session, model)) = &self.session else {
-            return Err(Failure::protocol(
-                "Claude sent turn data before valid app_tools system/init.",
-            )
-            .into());
-        };
-        if (kind == "result" || frame.get("session_id").is_some())
-            && frame["session_id"] != **session
+        let result = kind == "result";
+        let before_init = matches!(self.phase, Phase::Prompted(_));
+        let aborted_before_init = before_init
+            && self.revoked
+            && result
+            && frame["is_error"] == true
+            && matches!(
+                frame["terminal_reason"].as_str(),
+                Some("aborted_tools" | "aborted_streaming")
+            );
+        if (result || frame.get("session_id").is_some())
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|(session, _)| frame["session_id"] != **session)
         {
             return Err(mismatch("Claude reported a contradictory app_tools session ID.").into());
         }
         let late = self.is_late(frame);
         if !late {
-            if codec::prompt_match(frame, &self.prompt) == Some(false) {
-                return Err(
-                    mismatch("Claude reported a contradictory app_tools prompt ID.").into(),
-                );
-            }
-            self.check_selection(frame, model)?;
-            if awaiting && kind == "result" {
-                return Err(Failure::protocol(
-                    "Claude ended a turn without valid app_tools system/init.",
-                )
-                .into());
+            self.check_prompt(frame)?;
+            if let Some((_, model)) = &self.session {
+                self.check_selection(frame, model)?;
             }
         }
-        if late || self.phase != Phase::Open {
+        if late || self.phase == Phase::Ended || before_init && !result {
             self.calls.expire(frame, self.config)?;
             return Ok(Step::Late);
         }
-        if kind == "result" {
+        if self.phase != Phase::Open && !aborted_before_init {
+            return Err(Failure::protocol(
+                "Claude sent turn data before valid app_tools system/init.",
+            )
+            .into());
+        }
+        if result {
+            if !frame["session_id"]
+                .as_str()
+                .is_some_and(crate::providers::is_session_id)
+            {
+                return Err(codec::invalid_field("result.session_id").into());
+            }
             replies.extend(self.relay.end_turn(&mut self.calls, self.events));
         }
         self.calls.observe(frame, self.config, self.events)?;
         replies.extend(self.relay.reconcile(&mut self.calls, self.events));
-        if kind == "result" {
+        if result {
+            self.calls.finish_record(frame)?;
             self.phase = Phase::Ended;
             self.next_status = None;
         }
         Ok(Step::Record)
     }
 
-    /// Whether a record names an earlier prompt, message, result or call. Once
-    /// the next turn is open, only such a name proves that a record is delayed.
-    /// A delayed record without one, for example a partial content block with a
-    /// new call ID, looks like a record of the open turn. Its call can then
-    /// reach the app, but only for an allowlisted tool and once.
+    fn check_prompt(&self, frame: &Value) -> Result<()> {
+        if codec::prompt_match(frame, &self.prompt) == Some(false) {
+            return Err(mismatch("Claude reported a contradictory app_tools prompt ID.").into());
+        }
+        Ok(())
+    }
+
+    /// Explicit attribution must agree with the open turn. A partial tool block
+    /// also needs a message start in this turn. An otherwise valid record with
+    /// no reference to an earlier turn cannot be distinguished from fresh output.
     fn is_late(&self, frame: &Value) -> bool {
         let earlier = |id: &Value| {
             id.as_str()
-                .is_some_and(|id| id != self.prompt && self.earlier_prompts.contains(id))
+                .is_some_and(|id| id != self.prompt && self.calls.seen(id))
         };
         earlier(&frame["user_message_uuid"])
             || frame["user_message_uuids"].as_array().is_some_and(|ids| {

@@ -276,11 +276,16 @@ impl Connection<'_> {
     }
 
     /// The prompt of this turn was written.
-    pub(in crate::providers::claude_session) fn app_prompted(&mut self, turn: u64, id: &str) {
+    pub(in crate::providers::claude_session) fn app_prompted(
+        &mut self,
+        turn: u64,
+        id: &str,
+    ) -> Result<()> {
         if let Some(app) = &mut self.app {
             app.fence.begin_turn(turn);
-            app.guard.prompted(id.to_owned());
+            app.guard.prompted(id.to_owned())?;
         }
+        Ok(())
     }
 
     /// Withdraw the turn's calls. Send the answers after the interrupt, so that

@@ -327,6 +327,7 @@ struct ProviderState {
     writing: Option<WritingApproval>,
     next_instance: u64,
     grants_closed_through: u64,
+    app_turn_deadline: Option<(u64, Instant)>,
     connected: bool,
     draining: bool,
     input_closed: bool,
@@ -342,6 +343,7 @@ impl Default for ProviderState {
             writing: None,
             next_instance: 0,
             grants_closed_through: 0,
+            app_turn_deadline: None,
             connected: true,
             draining: false,
             input_closed: false,
@@ -854,7 +856,12 @@ impl ProviderEvents {
         self.stop.with_reason(|stop| {
             let blocked = state.draining
                 || state.input_closed
-                || turn.is_some_and(|turn| turn <= state.grants_closed_through)
+                || turn.is_some_and(|turn| {
+                    turn <= state.grants_closed_through
+                        || state.app_turn_deadline.is_some_and(|(active, by)| {
+                            turn == active && Instant::now() >= by
+                        })
+                })
                 || stop.is_some()
                 || close.is_some();
             (!blocked).then(send)
@@ -1744,7 +1751,12 @@ impl<'a> Session<'a> {
                 self.closing = true;
                 return Ok(());
             }
-            "interrupt" => return self.interrupt(Some(command)),
+            "interrupt" => {
+                if self.request.app_tools.is_some() && let Some(turn) = &self.turn {
+                    self.gate.lock().unwrap().stop_grants(turn.id);
+                }
+                return self.interrupt(Some(command));
+            }
             "set_mode" => match mode.expect("set_mode").and_then(|(mode, acknowledged)| {
                 if self.request.approval_policy.is_some()
                     && !crate::run_rules::POLICY_MODES.contains(&mode)
@@ -1806,7 +1818,7 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn begin_turn(&mut self, permit: mpsc::Permit<'_, Control>) {
+    fn begin_turn(&mut self, permit: mpsc::Permit<'_, Control>, state: &mut ProviderState) {
         let (command, text) = self.pending_send.take().expect("send is pending");
         let Some(terminal) = self.writer.turn_slot() else {
             self.result(command, Some(&event_backlog()));
@@ -1814,6 +1826,10 @@ impl<'a> Session<'a> {
             return;
         };
         let id = self.turn_count + 1;
+        let deadline = self.request.turn.map(|seconds| deadline_after(seconds, Instant::now()));
+        if self.request.app_tools.is_some() {
+            state.app_turn_deadline = deadline.map(|by| (id, by));
+        }
         permit.send(Control::Send { turn: id, text });
         let command_id = command.id.clone();
         self.result(command, None);
@@ -1827,10 +1843,7 @@ impl<'a> Session<'a> {
         self.turn = Some(Turn {
             id,
             terminal,
-            deadline: self
-                .request
-                .turn
-                .map(|seconds| deadline_after(seconds, Instant::now())),
+            deadline,
             end: None,
             provider_failure: None,
             next_mode: None,
@@ -2029,6 +2042,13 @@ impl<'a> Session<'a> {
             return outcome;
         }
         self.settle_approvals(close);
+        if self.request.app_tools.is_some()
+            && self.interrupt.is_some()
+            && let Some(turn) = &self.turn
+            && turn.id > state.grants_closed_through
+        {
+            state.stop_grants(turn.id);
+        }
         let outcome = outcome.and(self.finish_turn());
         if outcome.is_err() && !self.closing {
             return outcome;
@@ -2045,7 +2065,9 @@ impl<'a> Session<'a> {
                 && let Some(turn) = &self.turn
             {
                 permit.send(Control::Interrupt(turn.id));
-                state.stop_grants(turn.id);
+                if self.request.app_tools.is_none() {
+                    state.stop_grants(turn.id);
+                }
                 interrupt.sent = true;
             } else if self.closing
                 && (eof || self.turn.is_none() || self.interrupt_ack)
@@ -2069,7 +2091,7 @@ impl<'a> Session<'a> {
                 {
                     permit.send(Control::SetTitle(title));
                 } else {
-                    self.begin_turn(permit);
+                    self.begin_turn(permit, &mut state);
                 }
             }
         }
@@ -2729,6 +2751,20 @@ mod tests {
             crate::process::StopHandle,
         ),
     ) {
+        with_request_turn(policy, None, test);
+    }
+
+    fn with_request_turn(
+        policy: Option<&str>,
+        app_tools: Option<Arc<claude_session::app_tools::Config>>,
+        test: impl FnOnce(
+            Session<'_>,
+            mpsc::Receiver<Control>,
+            ProviderEvents,
+            mpsc::Receiver<ProviderEvent>,
+            crate::process::StopHandle,
+        ),
+    ) {
         let (signal, stop) = stop_channel();
         let writer = Writer::new();
         let id = RunIdentity {
@@ -2749,10 +2785,10 @@ mod tests {
             trust_workspace: false,
             environment: Vec::new(),
             startup: 120.0,
-            turn: None,
+            turn: app_tools.as_ref().map(|_| 5.0),
             approval_timeout: None,
             approval_policy: policy.map(str::to_owned),
-            app_tools: None,
+            app_tools,
             idle: None,
         };
         let (control, controls) = mpsc::channel(1);
@@ -2800,6 +2836,52 @@ mod tests {
             next_mode: None,
         });
         test(session, controls, provider, rx, signal);
+    }
+
+    #[test]
+    fn app_tools_revokes_grants_before_interrupt_dispatch() {
+        let cwd = std::env::current_dir().unwrap();
+        let data = json!({
+            "permissions":"app_tools", "session":"ephemeral", "app_tools":
+            json!({"command":cwd.join("synthetic"), "allowed_tools":["ping"]}).to_string()
+        });
+        let config = claude_session::app_tools::session_config(
+            Provider::Claude, data.as_object().unwrap(),
+        ).unwrap().map(Arc::new);
+        assert!(config.is_some());
+        for expires in [false, true] {
+            with_request_turn(None, config.clone(), |mut session, mut controls, provider, _, _| {
+                runtime().block_on(async {
+                    tokio::time::pause();
+                    session.turn = None;
+                    session.pending_send = Some((
+                        Command {
+                            id: "send".into(),
+                            result: session.writer.command_slots_for_test(),
+                        },
+                        "first".into(),
+                    ));
+                    let control = session.control.clone();
+                    session.begin_turn(control.try_reserve().unwrap(), &mut provider.gate.lock().unwrap());
+                    assert!(provider.while_active(Some(1), || ()).is_some());
+                    if expires {
+                        tokio::time::advance(Duration::from_secs(5)).await;
+                    } else {
+                        session.command(
+                            "interrupt".into(),
+                            json!({"type":"interrupt"}).as_object().unwrap().clone(),
+                            session.writer.command_slots_for_test(),
+                        ).unwrap();
+                    }
+                    // The native send still occupies the queue. Neither the alarm
+                    // nor the interrupt command can have run the adapter yet.
+                    assert!(provider.while_active(Some(1), || ()).is_none());
+                    assert!(provider.while_active(None, || ()).is_some());
+                    assert!(matches!(controls.try_recv(), Ok(Control::Send { turn: 1, .. })));
+                    assert!(controls.try_recv().is_err());
+                });
+            });
+        }
     }
 
     #[test]
