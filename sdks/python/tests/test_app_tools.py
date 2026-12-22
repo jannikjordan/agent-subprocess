@@ -1,8 +1,9 @@
 """App tool request and typed inventory wire checks."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
 import json
 from pathlib import Path
+import pickle
 import tempfile
 import unittest
 
@@ -58,6 +59,28 @@ class AppToolsTest(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(RunSettingError) as caught:
                 preflight(replace(self.request, app_tools=replace(self.request.app_tools, **changes)))
             self.assertEqual(caught.exception.code, "invalid_request")
+
+    def test_longest_json_spelling_fits_the_core_limit(self):
+        config = replace(self.request.app_tools, args=["\x01" * 7900], allowed_tools=["ping"])
+        line, _ = prepare_run("run", replace(self.request, app_tools=config), None)
+        self.assertLess(len(json.dumps(json.loads(line)["app_tools"])), 64 * 1024)
+
+    def test_restores_pickles_with_the_removed_attestation_slot(self):
+        request = replace(self.request, app_tools=None, permissions="prompt_only",
+                          max_used_percent={"session": 80}, on_unavailable="allow", model_literal=True)
+        names = [definition.name for definition in fields(RunRequest)]
+        state = request.__getstate__()
+        position = names.index("app_tools") + 1
+        # 0.12.0 kept the slot between `app_tools` and `max_used_percent`.
+        previous = [*state[:position], False, *state[position:]]
+        for saved in (previous, state):
+            restored = object.__new__(RunRequest)
+            restored.__setstate__(saved)
+            self.assertEqual(restored, request)
+        self.assertEqual(pickle.loads(pickle.dumps(request)), request)
+        previous[position] = True
+        with self.assertRaises(RunSettingError):
+            object.__new__(RunRequest).__setstate__(previous)
 
     def test_refuses_app_tools_with_max_turns_before_encoding(self):
         request = replace(self.request, max_turns=1)

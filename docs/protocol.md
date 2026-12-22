@@ -1800,6 +1800,8 @@ A core that implements the app profile advertises `app_tools` in
 `app_tools: {command, args, allowed_tools, native_tools}`. The latter two
 lists refer to the unqualified app MCP tool names and exact native tool
 names respectively. `args` and the native list default to empty. The
+serialized `app_tools` value can take up to 64 KiB. A run with the
+removed `host_policy_attested` field fails with `unsupported_setting`. The
 profile accepts ephemeral Claude runs only. `app_tools` is
 exclusive to this profile and is forbidden on `open_session`.
 

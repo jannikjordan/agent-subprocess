@@ -141,7 +141,9 @@ fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
 
 impl OpenSession {
     fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
-        if frame.contains_key("app_tools") {
+        if frame.contains_key("app_tools")
+            || frame.contains_key(crate::protocol::REMOVED_ATTESTATION)
+        {
             return Err(invalid());
         }
         if let Some(failure) = crate::run_rules::native_tool_failure(
@@ -2661,6 +2663,26 @@ mod tests {
     use super::*;
     use crate::process::stop_channel;
     use crate::providers::Provider;
+
+    #[test]
+    fn open_session_refuses_app_tools_and_the_removed_attestation() {
+        for (field, accepted) in [
+            ("", true),
+            (r#","app_tools":{}"#, false),
+            (r#","host_policy_attested":true"#, false),
+        ] {
+            let text = format!(
+                r#"{{"type":"open_session","session_ref":"s","provider":"claude","cwd":".","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask"{field}}}"#
+            );
+            let Inbound::OpenSession(id, Some(frame)) =
+                crate::protocol::parse_frame(text.as_bytes(), true)
+            else {
+                panic!("attributable request");
+            };
+            let parsed = OpenSession::parse(id.provider, frame);
+            assert_eq!(parsed.is_ok(), accepted, "{field}");
+        }
+    }
 
     fn with_turn(
         test: impl FnOnce(

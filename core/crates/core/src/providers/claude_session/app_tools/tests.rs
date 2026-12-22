@@ -153,8 +153,12 @@ fn serving() -> Vec<Value> {
             "capabilities":{"tools":{"listChanged":true}, "prompts":{}}, "serverInfo":{"name":"synthetic", "version":"1"}}}}),
         json!({"expect":{"method":"notifications/initialized"}}),
         json!({"expect":{"id":2, "method":"tools/list"}}),
-        json!({"send":{"jsonrpc":"2.0", "id":2, "result":{"tools":[{"name":"ping"}, {"name":"unlisted"}]}}}),
+        json!({"send":{"jsonrpc":"2.0", "id":2, "result":{"tools":[tool("ping"), {"name":"unlisted"}]}}}),
     ]
+}
+
+fn tool(name: &str) -> Value {
+    json!({"name":name, "inputSchema":{"type":"object"}})
 }
 
 fn message(control: &str, rpc: Value) -> Value {
@@ -638,6 +642,18 @@ fn app_tools_raw_frame_rejects_duplicate_and_unknown_config_members() {
     frame.as_object_mut().unwrap().remove("app_tools");
     let base = frame.to_string();
     let command = fake.request["app_tools"]["command"].to_string();
+    // The launch limit counts text, not its longest JSON spelling.
+    for (length, accepted) in [(7000, true), (8192, false)] {
+        let escaped = r"\u0001".repeat(length);
+        let text = format!(
+            r#"{},"app_tools":{{"command":{command},"allowed_tools":["ping"],"args":["{escaped}"]}}}}"#,
+            &base[..base.len() - 1]
+        );
+        let Inbound::Run(parsed) = crate::protocol::parse_frame(text.as_bytes(), true) else {
+            panic!("attributable request");
+        };
+        assert_eq!(parsed.selector_failure.is_none(), accepted, "{length}");
+    }
     for config in [
         format!(r#"{{"command":{command},"command":{command},"allowed_tools":["ping"]}}"#),
         format!(r#"{{"command":{command},"allowed_tools":["ping"],"env":{{}}}}"#),
@@ -984,33 +1000,89 @@ async fn app_tools_loses_a_server_that_exits_or_breaks_the_protocol() {
 
 #[tokio::test]
 async fn app_tools_keeps_a_server_loss_after_the_final_answer() {
-    let fake = Fake::new(released());
-    update(&fake, |scenario| {
-        scenario["session"]["script"]
-            .as_array_mut()
-            .unwrap()
-            .extend([
-                init(&fake, &[]),
-                result(),
-                json!({"touch":"answered"}),
-                json!({"wait_for_file":"left"}),
-                json!({"sleep_ms":300}),
-                response(json!({"mcpServers":[server("connected")]})),
-            ])
-    });
-    rewrite(&fake, "server.json", |scenario| {
-        scenario["session"]["script"]
-            .as_array_mut()
-            .unwrap()
-            .extend([
-                json!({"wait_for_file":"answered"}),
-                json!({"touch":"left"}),
-                json!({"exit":0}),
-            ])
-    });
-    let (result, _) = fake.run().await;
-    assert_eq!(result["error"]["reason"], "app_server_lost", "{result:?}");
-    assert!(result["text"].is_null());
+    for consequence in [
+        response(json!({"mcpServers":[server("connected")]})),
+        // Claude itself then breaks off with a less useful error.
+        result(),
+        json!({"exit":3}),
+    ] {
+        let fake = Fake::new(released());
+        update(&fake, |scenario| {
+            scenario["session"]["script"]
+                .as_array_mut()
+                .unwrap()
+                .extend([
+                    init(&fake, &[]),
+                    result(),
+                    json!({"touch":"answered"}),
+                    json!({"wait_for_file":"left"}),
+                    json!({"sleep_ms":300}),
+                    consequence.clone(),
+                ])
+        });
+        rewrite(&fake, "server.json", |scenario| {
+            scenario["session"]["script"]
+                .as_array_mut()
+                .unwrap()
+                .extend([
+                    json!({"wait_for_file":"answered"}),
+                    json!({"touch":"left"}),
+                    json!({"exit":0}),
+                ])
+        });
+        let (result, _) = fake.run().await;
+        assert_eq!(
+            result["error"]["reason"], "app_server_lost",
+            "{consequence}: {result:?}"
+        );
+        assert!(result["text"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn app_tools_tells_an_exited_server_from_an_intended_stop() {
+    for leaves in [true, false] {
+        process::start_test_spawner();
+        let fake = Fake::new(vec![]);
+        rewrite(
+            &fake,
+            "server.json",
+            |scenario| {
+                scenario["session"]["script"] =
+                    json!([{"write_pid":"server.pid"}, {"wait_for_file":"leave"}, {"exit":0}])
+            },
+        );
+        let binary = crate::evidence::schema_fake_cli();
+        let spec = Spec {
+            argv: vec![
+                binary.into(),
+                fake.directory.join("server.json").into(),
+                "--input-format".into(),
+                "stream-json".into(),
+            ],
+            cwd: fake.directory.clone(),
+            env: fake.environment(),
+            label: hook_label!("app-server"),
+        };
+        let (handle, stop) = process::stop_channel();
+        let startup = Instant::now() + Duration::from_secs(8);
+        let served = process::with_server_child(spec, &stop, startup, |input, output| async move {
+            let _open = (input, output);
+            std::future::pending().await
+        });
+        let stopping = async {
+            let server = pid(fake.directory.join("server.pid")).await;
+            if leaves {
+                fs::write(fake.directory.join("leave"), "").unwrap();
+                // Block the runtime, so the exit and the stop become ready together.
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            assert!(leaves || alive(server));
+            handle.request(process::StopReason::Cancel);
+        };
+        let (served, ()) = tokio::join!(served, stopping);
+        assert_eq!(served.is_err(), leaves);
+    }
 }
 
 #[tokio::test]
@@ -1042,10 +1114,17 @@ async fn app_tools_needs_a_status_requested_after_the_handshake() {
 
 /// Change the credential store once the core starts the app server.
 async fn run_with_store_change(fake: &Fake, change: impl Fn() + 'static) -> Value {
-    let hook = Box::new(move |spec: &Spec| {
-        if spec.label == "app-server" {
+    run_with_spawn_hook(fake, move |label| {
+        if label == "app-server" {
             change();
         }
+    })
+    .await
+}
+
+async fn run_with_spawn_hook(fake: &Fake, hook: impl Fn(&str) + 'static) -> Value {
+    let hook = Box::new(move |spec: &Spec| {
+        hook(spec.label);
         Ok(())
     });
     crate::run_test_hooks::BEFORE_SPAWN
@@ -1084,6 +1163,29 @@ async fn app_tools_accepts_a_missing_store_that_claude_creates() {
     fs::remove_dir(&store).unwrap();
     let result = run_with_store_change(&fake, move || fs::create_dir(&store).unwrap()).await;
     assert_eq!(result["status"], "succeeded", "{result:?}");
+}
+
+#[tokio::test]
+async fn app_tools_replacing_a_created_store_withholds_the_prompt() {
+    let fake = Fake::new(released());
+    let store = fake.directory.join("credentials");
+    let moved = fake.directory.join("moved");
+    fs::remove_dir(&store).unwrap();
+    let result = run_with_spawn_hook(&fake, move |label| match label {
+        "app-server" => fs::create_dir(&store).unwrap(),
+        "run" => {
+            fs::rename(&store, &moved).unwrap();
+            fs::create_dir(&store).unwrap();
+        }
+        _ => {}
+    })
+    .await;
+    assert_eq!(result["error"]["code"], "core_error", "{result:?}");
+    assert!(
+        fake.observed()
+            .iter()
+            .all(|row| row["received"]["type"] != "user")
+    );
 }
 
 #[cfg(unix)]

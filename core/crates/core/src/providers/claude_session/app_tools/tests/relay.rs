@@ -4,7 +4,7 @@ use super::super::fence::Fence;
 use super::super::relay::{self, Pending, Relay};
 use super::super::server::{self, Catalog, Job, Outcome, Reply};
 use super::*;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 fn config() -> &'static Config {
     Box::leak(Box::new(Config {
@@ -282,18 +282,72 @@ fn app_tools_relay_negotiates_one_handshake() {
     }
 }
 
-/// The pipes of a server actor. Its stdin holds only a few bytes.
+type Output = Box<dyn AsyncRead + Send + Unpin>;
+
+/// The pipes of a server actor.
 struct App {
     link: server::Link,
-    lines: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+    lines: tokio::io::Lines<BufReader<Output>>,
     out: tokio::io::DuplexStream,
     events: Writer,
     task: tokio::task::JoinHandle<Failure>,
+    /// More than its stdin holds before somebody reads.
+    overflow: usize,
 }
 
+#[derive(Clone, Copy)]
+enum Pipe {
+    /// Holds only a few bytes and reports exactly what was read.
+    Memory,
+    /// The overlapped named pipe of a real child process.
+    #[cfg(windows)]
+    Named,
+}
+
+const PIPES: &[Pipe] = &[
+    Pipe::Memory,
+    #[cfg(windows)]
+    Pipe::Named,
+];
+
 impl App {
-    fn start(fence: &'static Fence) -> Self {
-        let (stdin, app_in) = tokio::io::duplex(16);
+    fn start(fence: &'static Fence, pipe: Pipe) -> Self {
+        match pipe {
+            Pipe::Memory => {
+                let (stdin, app_in) = tokio::io::duplex(16);
+                Self::on(
+                    fence,
+                    stdin,
+                    BufReader::with_capacity(1, Box::new(app_in)),
+                    200,
+                )
+            }
+            #[cfg(windows)]
+            Pipe::Named => {
+                use std::io::Read;
+                let (stdin, mut app_in, size) = process::stdin_pipe_for_test().unwrap();
+                // The child's end blocks. This copy reads on only when the test does.
+                let (mut copy, lines) = tokio::io::duplex(16);
+                let runtime = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    let mut chunk = [0; 4096];
+                    while let Ok(read @ 1..) = app_in.read(&mut chunk) {
+                        if runtime.block_on(copy.write_all(&chunk[..read])).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Self::on(fence, stdin, BufReader::new(Box::new(lines)), 4 * size)
+            }
+        }
+    }
+
+    fn on(
+        fence: &'static Fence,
+        stdin: impl transport::Input,
+        app_in: BufReader<Output>,
+        overflow: usize,
+    ) -> Self {
         let (out, stdout) = tokio::io::duplex(4096);
         let (link, port) = server::channel();
         let events = Writer::new();
@@ -304,16 +358,36 @@ impl App {
         });
         Self {
             link,
-            lines: BufReader::with_capacity(1, app_in).lines(),
+            lines: app_in.lines(),
             out,
             events,
             task,
+            overflow,
         }
     }
 
+    fn job(&self, fence: &Fence, id: u64) -> Job {
+        fence.permit(id);
+        let line = server::encode(&json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call", "padding":"x".repeat(self.overflow),
+        }));
+        let event = ToolEvent::handed_over("ping", &format!("toolu_{id}"));
+        Job::Call { id, line, event }
+    }
+
+    fn call(&self, fence: &Fence, id: u64) {
+        self.link.jobs.try_send(self.job(fence, id)).ok().unwrap();
+    }
+
+    /// The failure that ended the actor.
+    async fn failure(&mut self) -> Failure {
+        let ended = tokio::time::timeout(Duration::from_secs(2), &mut self.task).await;
+        ended.expect("the actor ends").unwrap()
+    }
+
     /// Start an actor and finish its handshake.
-    async fn ready(fence: &'static Fence) -> Self {
-        let mut app = Self::start(fence);
+    async fn ready(fence: &'static Fence, pipe: Pipe) -> Self {
+        let mut app = Self::start(fence, pipe);
         assert_eq!(app.receive().await["method"], "initialize");
         app.greet().await;
         assert_eq!(app.receive().await["method"], "notifications/initialized");
@@ -323,7 +397,7 @@ impl App {
             json!({"jsonrpc":"2.0", "id":"s", "method":"sampling/createMessage", "params":{}}),
             json!({"jsonrpc":"2.0", "method":"notifications/tools/list_changed"}),
             json!({"jsonrpc":"2.0", "id":99, "result":{}}),
-            json!({"jsonrpc":"2.0", "id":2, "result":{"tools":[{"name":"ping"}, {"name":"lookup"}, {"name":"secret"}]}}),
+            json!({"jsonrpc":"2.0", "id":2, "result":{"tools":[tool("ping"), tool("lookup"), {"name":"secret"}]}}),
         ] {
             app.send(&frame).await;
         }
@@ -377,70 +451,146 @@ fn phases(events: &Writer) -> Vec<(String, String)> {
         .collect()
 }
 
-fn job(fence: &Fence, id: u64) -> Job {
-    fence.permit(id);
-    let line = server::encode(
-        &json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "padding":"x".repeat(200)}),
-    );
-    let event = ToolEvent::handed_over("ping", &format!("toolu_{id}"));
-    Job::Call { id, line, event }
-}
-
 #[tokio::test]
 async fn app_tools_withdrawing_a_blocked_call_keeps_it_from_the_app() {
-    let (_stop, fence) = fence();
-    let mut app = App::ready(fence).await;
-    for id in [10, 11, 12] {
-        app.link.jobs.try_send(job(fence, id)).ok().unwrap();
+    for pipe in PIPES {
+        let (_stop, fence) = fence();
+        let mut app = App::ready(fence, *pipe).await;
+        for id in [10, 11, 12] {
+            app.call(fence, id);
+        }
+        // The first call fills the pipe. The others wait behind it.
+        app.blocked().await;
+        assert!(!fence.revoke(10), "already handed over");
+        assert!(fence.revoke(11), "still unwritten");
+        app.link.jobs.try_send(Job::Cancel(10)).ok().unwrap();
+        assert_eq!(app.receive().await["id"], 10);
+        // The withdrawn call disappears. Its neighbor is unaffected.
+        assert_eq!(app.receive().await["id"], 12);
+        let cancelled = app.receive().await;
+        assert_eq!(cancelled["method"], "notifications/cancelled");
+        assert_eq!(cancelled["params"]["requestId"], 10);
+        app.quiet().await;
+        let call = |id: &str| (id.to_owned(), "call".to_owned());
+        assert_eq!(app.phases(), [call("toolu_10"), call("toolu_12")]);
     }
-    // The first call fills the pipe. The others wait behind it.
-    app.blocked().await;
-    assert!(!fence.revoke(10), "already handed over");
-    assert!(fence.revoke(11), "still unwritten");
-    app.link.jobs.try_send(Job::Cancel(10)).ok().unwrap();
-    assert_eq!(app.receive().await["id"], 10);
-    // The withdrawn call disappears. Its neighbor is unaffected.
-    assert_eq!(app.receive().await["id"], 12);
-    let cancelled = app.receive().await;
-    assert_eq!(cancelled["method"], "notifications/cancelled");
-    assert_eq!(cancelled["params"]["requestId"], 10);
-    app.quiet().await;
-    let call = |id: &str| (id.to_owned(), "call".to_owned());
-    assert_eq!(app.phases(), [call("toolu_10"), call("toolu_12")]);
 }
 
 #[tokio::test]
 async fn app_tools_session_end_never_completes_a_started_frame() {
-    for settled in [true, false] {
+    for (pipe, settled) in PIPES.iter().flat_map(|pipe| [(pipe, true), (pipe, false)]) {
         let (stop, fence) = fence();
-        let mut app = App::ready(fence).await;
-        app.link.jobs.try_send(job(fence, 10)).ok().unwrap();
-        app.link.jobs.try_send(job(fence, 11)).ok().unwrap();
+        let mut app = App::ready(fence, *pipe).await;
+        app.call(fence, 10);
+        app.call(fence, 11);
         app.blocked().await;
         if settled {
             fence.end();
         } else {
             stop.request(process::StopReason::Cancel);
         }
+        // The reader drains the pipe and still never sees the end of a frame.
         app.quiet().await;
         // The server keeps its stdin until the core ends it.
         assert!(!app.task.is_finished());
         app.task.abort();
-        let mut rest = Vec::new();
-        app.lines.into_inner().read_to_end(&mut rest).await.unwrap();
-        assert!(!rest.contains(&b'\n'));
         assert!(app.link.replies.recv().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn app_tools_rejects_replies_that_violate_mcp() {
+    let result = |body: Value| json!({"jsonrpc":"2.0", "id":10, "result":body});
+    let error = |body: Value| json!({"jsonrpc":"2.0", "id":10, "error":body});
+    let text = json!({"type":"text", "text":"pong"});
+    for (frame, accepted) in [
+        (result(json!({"content":[]})), true),
+        (
+            result(json!({"content":[text], "isError":true, "structuredContent":{}})),
+            true,
+        ),
+        (
+            result(json!({"content":[{"type":"image", "data":"", "mimeType":"image/png"}]})),
+            true,
+        ),
+        (
+            error(json!({"code":-32000, "message":"Synthetic", "data":1})),
+            true,
+        ),
+        (result(json!({})), false),
+        (result(json!({"content":"pong"})), false),
+        (result(json!({"content":["pong"]})), false),
+        (result(json!({"content":[{"type":"text"}]})), false),
+        (result(json!({"content":[], "isError":"no"})), false),
+        (result(json!([])), false),
+        (error(json!({})), false),
+        (error(json!({"code":"x", "message":"Synthetic"})), false),
+        (error(json!({"code":1.5, "message":"Synthetic"})), false),
+        (error(json!({"code":-32000})), false),
+        (json!({"jsonrpc":"2.0", "result":{"content":[]}}), false),
+        (
+            json!({"jsonrpc":"2.0", "id":null, "error":{"code":-32700, "message":"Synthetic"}}),
+            false,
+        ),
+        (
+            json!({"jsonrpc":"2.0", "id":"10", "result":{"content":[]}}),
+            false,
+        ),
+        (json!({"jsonrpc":"2.0", "id":{}, "method":"ping"}), false),
+        (json!({"jsonrpc":"2.0", "id":null, "method":"ping"}), false),
+    ] {
+        let (_stop, fence) = fence();
+        let mut app = App::ready(fence, Pipe::Memory).await;
+        app.call(fence, 10);
+        assert_eq!(app.receive().await["id"], 10);
+        app.send(&frame).await;
+        let reply = tokio::time::timeout(Duration::from_secs(2), app.link.replies.recv()).await;
+        assert_eq!(reply.expect("an outcome").is_some(), accepted, "{frame}");
+        if !accepted {
+            assert_eq!(
+                app.failure().await.reason(),
+                Some("app_server_lost"),
+                "{frame}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn app_tools_rejects_malformed_catalog_pages() {
+    let both = json!([tool("ping"), tool("lookup")]);
+    for (page, accepted) in [
+        (json!({"tools":both, "nextCursor":null}), true),
+        (json!({"tools":both, "nextCursor":7}), false),
+        (json!({"tools":both, "nextCursor":{"page":2}}), false),
+        (json!({"tools":[{"name":"ping"}, tool("lookup")]}), false),
+        (
+            json!({"tools":[{"name":"ping", "inputSchema":[]}, tool("lookup")]}),
+            false,
+        ),
+        (json!({"tools":{}}), false),
+    ] {
+        let (_stop, fence) = fence();
+        let mut app = App::start(fence, Pipe::Memory);
+        app.receive().await;
+        app.greet().await;
+        app.receive().await;
+        app.receive().await;
+        app.send(&json!({"jsonrpc":"2.0", "id":2, "result":page}))
+            .await;
+        let catalog = tokio::time::timeout(Duration::from_secs(2), &mut app.link.catalog).await;
+        let catalog = catalog.expect("an outcome").unwrap();
+        assert_eq!(catalog.is_ok(), accepted, "{page}");
     }
 }
 
 #[tokio::test]
 async fn app_tools_refuses_a_reply_to_an_unwritten_request() {
     let (_stop, fence) = fence();
-    let mut app = App::start(fence);
+    let mut app = App::start(fence, Pipe::Memory);
     app.blocked().await;
     app.greet().await;
-    let ended = tokio::time::timeout(Duration::from_secs(2), app.task).await;
-    assert_eq!(ended.unwrap().unwrap().code, "provider_error");
+    assert_eq!(app.failure().await.code, "provider_error");
     assert!(app.link.catalog.await.unwrap().is_err());
 }
 
@@ -448,7 +598,7 @@ async fn app_tools_refuses_a_reply_to_an_unwritten_request() {
 async fn app_tools_bounds_the_allowlisted_definitions_of_all_pages() {
     for (name, accepted) in [("lookup", false), ("secret", true)] {
         let (_stop, fence) = fence();
-        let mut app = App::start(fence);
+        let mut app = App::start(fence, Pipe::Memory);
         app.receive().await;
         app.greet().await;
         app.receive().await;
@@ -458,7 +608,7 @@ async fn app_tools_bounds_the_allowlisted_definitions_of_all_pages() {
             assert_eq!(app.receive().await["id"], id);
             app.send(
                 &json!({"jsonrpc":"2.0", "id":id, "result":{"nextCursor":"more",
-                "tools":[{"name":tool, "description":padding}]}}),
+                "tools":[{"name":tool, "description":padding, "inputSchema":{"type":"object"}}]}}),
             )
             .await;
         }
@@ -475,15 +625,15 @@ async fn app_tools_bounds_the_allowlisted_definitions_of_all_pages() {
 #[tokio::test]
 async fn app_tools_holds_a_server_back_while_its_replies_wait() {
     let (_stop, fence) = fence();
-    let mut app = App::ready(fence).await;
+    let mut app = App::ready(fence, Pipe::Memory).await;
     for id in 10..20 {
-        app.link.jobs.try_send(job(fence, id)).ok().unwrap();
+        app.call(fence, id);
         assert_eq!(app.receive().await["id"], id);
     }
     let padding = "x".repeat(4000);
     let flood = async {
         for id in 10..20 {
-            app.send(&json!({"jsonrpc":"2.0", "id":id, "result":{"text":padding}}))
+            app.send(&json!({"jsonrpc":"2.0", "id":id, "result":{"content":[{"type":"text", "text":padding}]}}))
                 .await;
         }
     };

@@ -1531,12 +1531,12 @@ The spike did not qualify the route.
 
 | Live row | Evidence to collect | Result |
 | --- | --- | --- |
-| App-only calls and reported shapes | Both allowlisted tools run once in the app's own call log. The connected `mcp_status` reply precedes the prompt, and `init` follows it. Record the shape of both records for an `sdk` server. | Not run |
+| App-only calls and reported shapes | Both allowlisted tools run once in the app's own call log. The last `mcp_status` reply before the prompt shows exactly the connected server with both tools, and `init` follows the prompt. Record the shape of both records for an `sdk` server. | Not run |
 | Native opt-in | The same calls with `Read`, `Grep` and `Glob` selected, and one file read. | Not run |
 | Unlisted tool | The server offers a third tool. The app never receives a call to it. | Not run |
 | Workspace settings | Project instructions, a prompt hook and a project MCP server in the workspace have no effect. | Not run |
 | Server loss | A crash at startup prevents the Claude session. A crash during a call ends the run with `app_server_lost`. | Not run |
-| Pending cancellation and timeout | The run stops while one call is pending. No second call arrives and the server process is gone. | Not run |
+| Pending cancellation and timeout | Claude requests two calls while the server hangs in the first. The run stops, the server never handles the second call and its process is gone. The second call can already be in the server's pipe; the offline relay tests cover a call the core still holds back. | Not run |
 | Account email on the wire | Whether the request to the model names the signed-in address outside its metadata. | Not run |
 | Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Incomplete: Linux probes ran; the connected-tool witness is missing |
 

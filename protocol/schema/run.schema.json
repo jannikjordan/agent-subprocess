@@ -202,6 +202,7 @@
       }
     }
   },
+  "not": {"required": ["host_policy_attested"]},
   "allOf": [
     {
       "if": {"required": ["model_selector"]},
@@ -212,6 +213,7 @@
       "then": {
         "required": ["app_tools"],
         "properties": {
+          "provider": {"const": "claude"},
           "session": {"const": "ephemeral"},
           "answer_deltas": {"const": false},
           "native_tools": {"maxItems": 0}

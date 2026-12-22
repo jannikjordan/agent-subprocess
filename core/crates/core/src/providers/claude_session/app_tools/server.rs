@@ -124,6 +124,12 @@ impl Port {
                 () = fence.over(), if !peer.outbox.closed => peer.outbox.close(),
                 reply = peer.step() => {
                     let Some(reply) = reply? else { continue };
+                    // Every reply after the handshake settles a tool call.
+                    if let Outcome::Result(result) = &reply.outcome
+                        && !is_call_result(result)
+                    {
+                        return Err(invalid_frame().into());
+                    }
                     // One slot: a slow reader holds the server back instead of
                     // collecting its replies in memory.
                     tokio::select! {
@@ -199,6 +205,11 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
         let mut params = json!({});
         for id in 2..2 + MAX_PAGES {
             let mut page = self.request(id, "tools/list", params).await?;
+            let cursor = match page["nextCursor"].take() {
+                Value::Null => None,
+                Value::String(cursor) => Some(cursor),
+                _ => return Err(invalid_frame().into()),
+            };
             let Value::Array(items) = page["tools"].take() else {
                 return Err(invalid_frame().into());
             };
@@ -209,6 +220,9 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
                     continue;
                 }
                 bytes += tool.to_string().len();
+                if tool["inputSchema"]["type"] != "object" {
+                    return Err(invalid_frame().into());
+                }
                 if tools.iter().any(|known| known["name"] == name) {
                     return Err(invalid_frame().into());
                 }
@@ -217,7 +231,7 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
             if listed > MAX_LISTED || bytes > MAX_FRAME {
                 return Err(refused("The app MCP server's tool list is too large.").into());
             }
-            if let Some(cursor) = page.get("nextCursor").filter(|cursor| !cursor.is_null()) {
+            if let Some(cursor) = cursor {
                 params = json!({"cursor": cursor});
                 continue;
             }
@@ -277,7 +291,8 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
     }
 
     fn receive(&mut self, mut frame: Value) -> Result<Option<Reply>> {
-        if frame["jsonrpc"] != "2.0" {
+        let id = frame.get("id");
+        if frame["jsonrpc"] != "2.0" || id.is_some_and(|id| !is_request_id(id)) {
             return Err(invalid_frame().into());
         }
         if let Some(method) = frame.get("method") {
@@ -292,10 +307,13 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
         }
         let outcome = match (frame.get("result"), frame.get("error")) {
             (Some(result), None) if result.is_object() => Outcome::Result(frame["result"].take()),
-            (None, Some(error)) if error.is_object() => Outcome::Error(frame["error"].take()),
+            (None, Some(error)) if error["code"].is_i64() && error["message"].is_string() => {
+                Outcome::Error(frame["error"].take())
+            }
             _ => return Err(invalid_frame().into()),
         };
-        let id = frame["id"].as_u64();
+        // The core only uses numbers. No other reply can ever match.
+        let id = Some(frame["id"].as_u64().ok_or_else(invalid_frame)?);
         if self.outbox.awaits_write(id) {
             return Err(app_failure(
                 "app_server_lost",
@@ -436,6 +454,23 @@ pub(super) fn encode(frame: &Value) -> Vec<u8> {
     let mut line = frame.to_string().into_bytes();
     line.push(b'\n');
     line
+}
+
+/// A request ID as MCP allows it.
+pub(super) fn is_request_id(id: &Value) -> bool {
+    id.is_u64() || id.is_i64() || label(id).is_some()
+}
+
+fn is_call_result(result: &Value) -> bool {
+    let is_block = |block: &Value| {
+        block["type"]
+            .as_str()
+            .is_some_and(|kind| kind != "text" || block["text"].is_string())
+    };
+    result["content"]
+        .as_array()
+        .is_some_and(|content| content.iter().all(is_block))
+        && result.get("isError").is_none_or(Value::is_boolean)
 }
 
 fn invalid_frame() -> Failure {

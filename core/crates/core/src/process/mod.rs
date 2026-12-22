@@ -820,14 +820,20 @@ where
             let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
         })
     });
+    // Dropping the exchange closes the server's stdin and makes it exit, so it
+    // has to outlive the check for an earlier exit.
+    let mut exchange = Box::pin(exchange(input, output));
     let outcome = tokio::select! {
         biased;
-        () = stop.wait() => Ok(()),
-        result = exchange(input, output) => result.map(|never| match never {}),
-        _ = child.tree.wait() => {
-            Err(Failure::new("provider_error", "The server process exited.").into())
-        }
+        // The stop can arrive together with an exit it did not cause.
+        () = stop.wait() => match tokio::time::timeout(Duration::ZERO, child.tree.wait()).await {
+            Ok(_) => Err(server_exited()),
+            Err(_) => Ok(()),
+        },
+        result = &mut exchange => result.map(|never| match never {}),
+        _ = child.tree.wait() => Err(server_exited()),
     };
+    drop(exchange);
     // Its stdin is closed now. Give it the usual time to exit on its own.
     child.tree.wait_settled(GRACE).await;
     cleanup(&mut child).await;
@@ -835,6 +841,10 @@ where
         drain.abort();
     }
     outcome
+}
+
+fn server_exited() -> Error {
+    Failure::new("provider_error", "The server process exited.").into()
 }
 
 /// Run a session and classify a bounded stderr sample without forwarding it.

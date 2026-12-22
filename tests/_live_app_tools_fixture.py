@@ -12,7 +12,6 @@ import gzip
 import http.server
 import json
 import os
-import re
 import subprocess
 import sys
 import threading
@@ -25,7 +24,14 @@ LITERALS = frozenset((
     "app", "ping", "lookup", "hidden", "mcp__app__ping", "mcp__app__lookup", "mcp__app__hidden",
     "none", "dontAsk", "system", "init", "Read", "Grep", "Glob",
 ))
-FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,39}")
+# Field names the core checks or the rows assert. A record can use any key,
+# and a key can hold content, so every other name is only counted.
+FIELDS = frozenset((
+    "type", "subtype", "cwd", "model", "session_id", "uuid", "permissionMode", "apiKeySource",
+    "tools", "mcp_servers", "mcpServers", "skills", "slash_commands", "agents", "plugins",
+    "name", "status", "source", "scope", "config", "serverInfo", "version", "error",
+    "description", "annotations", "inputSchema", "effort",
+))
 TOOLS = ("ping", "lookup", "hidden")
 PROMPT_MARKER = "synthetic-wire-marker"
 
@@ -33,7 +39,8 @@ PROMPT_MARKER = "synthetic-wire-marker"
 def shape(value):
     """Describe JSON by its field names, counts and listed literals."""
     if isinstance(value, dict):
-        return {key if FIELD.fullmatch(key) else "<other>": shape(item) for key, item in value.items()}
+        known = {key: shape(item) for key, item in value.items() if key in FIELDS}
+        return known | ({"<other>": len(value) - len(known)} if len(known) < len(value) else {})
     if isinstance(value, list):
         kinds = []
         for item in map(shape, value):
@@ -68,7 +75,9 @@ def serve(log, mode):
         elif method == "tools/list":
             schema = {"type": "object", "properties": {}}
             result = {"tools": [
-                {"name": name, "description": f"Return the {name} code.", "inputSchema": schema} for name in TOOLS
+                # Claude can only run calls side by side if they are read-only.
+                {"name": name, "description": f"Return the {name} code.", "inputSchema": schema,
+                 "annotations": {"readOnlyHint": True}} for name in TOOLS
             ]}
         elif method == "tools/call":
             append(log, {"call": frame["params"]["name"]})
@@ -153,6 +162,11 @@ def observe(line, observations):
     body = (frame.get("response") or {}).get("response") if frame.get("type") == "control_response" else None
     if isinstance(body, dict) and "mcpServers" in body:
         append(observations, {"mcp_status": shape(body)})
+    request = frame.get("request") if frame.get("type") == "control_request" else None
+    message = request.get("message") if isinstance(request, dict) else None
+    if isinstance(message, dict) and message.get("method") == "tools/call":
+        params = message.get("params")
+        append(observations, {"app_request": shape(params.get("name") if isinstance(params, dict) else None)})
 
 
 def is_prompt(line):

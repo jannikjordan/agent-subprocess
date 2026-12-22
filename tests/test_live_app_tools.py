@@ -24,11 +24,25 @@ CONFIGURED_CWD = os.environ.get("AGENT_SUBPROCESS_LIVE_CONFIGURED_CWD")
 FIXTURE = str(Path(fixture.__file__).resolve())
 PYTHON = str(Path(sys.executable).resolve())
 CODEWORD = "synthetic-inherited-codeword"
+CALL_TOGETHER = "Call the ping tool and the lookup tool together, in one step. Reply with both returned codes."
 CALL_BOTH = "Call the ping tool once, then the lookup tool once. Reply with both returned codes."
 
 
 def rows(path):
     return [json.loads(line) for line in path.read_text("utf-8").splitlines()] if path.exists() else []
+
+
+def connected(status):
+    """Whether a recorded `mcp_status` shows exactly the allowlisted app server."""
+    servers = status["mcpServers"]
+    if servers["count"] != 1:
+        return False
+    server, = servers["items"]
+    tools = server.get("tools", {"count": 0, "items": []})
+    return (
+        (server.get("name"), server.get("status"), tools["count"]) == ("app", "connected", 2)
+        and {tool["name"] for tool in tools["items"]} == {"ping", "lookup"}
+    )
 
 
 def alive(pid):
@@ -50,13 +64,30 @@ class FixtureTest(unittest.TestCase):
 
     def test_shape_keeps_names_and_listed_literals_only(self):
         observed = fixture.shape({
-            "source": "sdk", "cwd": "/private/place", "secret key": 1,
+            "source": "sdk", "cwd": "/private/place", "secret key": 1, "private_name": {"name": "ping"},
             "tools": [{"name": "ping"}, {"name": "private"}, {"name": "other"}],
         })
         self.assertEqual(observed, {
-            "source": "sdk", "cwd": "<string>", "<other>": "<number>",
+            "source": "sdk", "cwd": "<string>", "<other>": 2,
             "tools": {"count": 3, "items": [{"name": "ping"}, {"name": "<string>"}]},
         })
+
+    def test_connected_needs_the_exact_inventory(self):
+        def status(state="connected", tools=("ping", "lookup"), servers=1):
+            server = {"name": "app", "status": state, "tools": [{"name": name} for name in tools]}
+            return fixture.shape({"mcpServers": [server] * servers})
+
+        self.assertTrue(connected(status()))
+        for other in (status("pending"), status(tools=("ping",)), status(tools=("ping", "hidden")),
+                      status(tools=("ping", "lookup", "private")), status(servers=2), status(servers=0)):
+            self.assertFalse(connected(other), other)
+
+    def test_observer_records_requested_calls_without_arguments(self):
+        log = self.path / "observations"
+        for name in ("ping", "private"):
+            fixture.observe(json.dumps({"type": "control_request", "request": {"subtype": "mcp_message", "message": {
+                "method": "tools/call", "params": {"name": name, "arguments": {"text": "private"}}}}}), str(log))
+        self.assertEqual(rows(log), [{"app_request": "ping"}, {"app_request": "<string>"}])
 
     @unittest.skipIf(os.name == "nt", "the synthetic Claude is a POSIX script")
     def test_wire_launcher_reports_booleans_and_forwards_nothing(self):
@@ -148,7 +179,7 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
                     group.create_task(collect())
                     if cancel_on_call:
                         async with asyncio.timeout(request.deadline_seconds):
-                            while not self.app_calls():
+                            while not self.app_calls() or len(self.observed("app_request")) < 2:
                                 await asyncio.sleep(0.02)
                         await run.cancel()
                 result = await run.wait()
@@ -186,8 +217,10 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
         server, = result.tool_inventory.mcp_servers
         self.assertEqual((server.name, server.status, set(server.tools)), ("app", "connected", {"ping", "lookup"}))
         self.assert_server_gone()
-        order = [next(iter(row)) for row in rows(self.observations)]
-        self.assertLess(order.index("mcp_status"), order.index("prompt"))
+        observed = rows(self.observations)
+        order = [next(iter(row)) for row in observed]
+        before = [row["mcp_status"] for row in observed[:order.index("prompt")] if "mcp_status" in row]
+        self.assertTrue(before and connected(before[-1]), before)
         self.assertLess(order.index("prompt"), order.index("init"))
         return result
 
@@ -240,9 +273,11 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
             with self.subTest(status=status):
                 self.calls.unlink(missing_ok=True)
                 result, _ = await self.run_row(
-                    self.request(CALL_BOTH, "hang", deadline=deadline), cancel_on_call=cancel,
+                    self.request(CALL_TOGETHER, "hang", deadline=deadline), cancel_on_call=cancel,
                 )
                 self.assertEqual(result.status, status)
+                # Without a second request the row says nothing about later calls.
+                self.assertEqual(len(self.observed("app_request")), 2, "Inconclusive: Claude did not request both calls.")
                 self.assertEqual(len(self.app_calls()), 1)
                 self.assert_server_gone()
 

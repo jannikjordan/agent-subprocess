@@ -13,7 +13,7 @@
     "workspace_trusted",
     "approval_mode"
   ],
-  "not": {"required": ["app_tools"]},
+  "not": {"anyOf": [{"required": ["app_tools"]}, {"required": ["host_policy_attested"]}]},
   "properties": {
     "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
     "approval_policy": {

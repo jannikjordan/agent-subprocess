@@ -107,9 +107,25 @@ struct Binding {
     identity: Identity,
     // For first use, path and identity describe the existing ancestor.
     missing_target: Option<PathBuf>,
+    // The first directory seen at that target. Later checks accept no other.
+    created: OnceLock<Identity>,
 }
 
 impl Binding {
+    /// Whether `path` still leads to the first-use `target`.
+    fn matches_first_use(&self, path: &Path, target: &Path) -> bool {
+        matches_first_use_target(path, target)
+            && match Identity::of(target) {
+                Ok(found) => {
+                    let first = self.created.get_or_init(|| Identity(found.0, found.1));
+                    *first == found
+                }
+                Err(error) => {
+                    error.kind() == io::ErrorKind::NotFound && self.created.get().is_none()
+                }
+            }
+    }
+
     fn launch_path(&self) -> &Path {
         self.missing_target.as_deref().unwrap_or(&self.path)
     }
@@ -198,7 +214,7 @@ impl Store {
                 // Follow the configured path again. An alias in it can move.
                 self.path
                     .as_deref()
-                    .is_some_and(|path| matches_first_use_target(path, target))
+                    .is_some_and(|path| binding.matches_first_use(path, target))
             } else {
                 self.resolve(false)
                     .is_ok_and(|current| current.identity == binding.identity)
@@ -233,12 +249,10 @@ impl Store {
 
     /// Match the reported directory for a Claude read, including a fresh install.
     pub(crate) fn verify_claude_status_store(&self, reported: &Path) -> Result<(), Failure> {
-        if let Some(target) = self
-            .binding
-            .get()
-            .and_then(|binding| binding.missing_target.as_deref())
+        if let Some(binding) = self.binding.get()
+            && let Some(target) = &binding.missing_target
         {
-            if reported.is_absolute() && matches_first_use_target(reported, target) {
+            if reported.is_absolute() && binding.matches_first_use(reported, target) {
                 return self.verify();
             }
             return Err(Failure::new(
@@ -492,6 +506,7 @@ fn resolve_path(path: &Path) -> io::Result<Binding> {
         path,
         identity,
         missing_target: None,
+        created: OnceLock::new(),
     })
 }
 
@@ -621,6 +636,19 @@ mod tests {
         store.verify_launch_path().unwrap();
         store.verify_claude_status_store(&pinned).unwrap();
         fs::create_dir_all(&path).unwrap();
+        store.verify_claude_status_store(&pinned).unwrap();
+
+        // Both callers share the pin of the directory that appeared first.
+        let first = path.with_file_name("first");
+        fs::rename(&path, &first).unwrap();
+        assert!(store.verify_launch_path().is_err(), "removed");
+        assert!(store.verify_claude_status_store(&pinned).is_err(), "removed");
+        fs::create_dir(&path).unwrap();
+        assert!(store.verify_launch_path().is_err(), "replaced");
+        assert!(store.verify_claude_status_store(&pinned).is_err(), "replaced");
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&first, &path).unwrap();
+        store.verify_launch_path().unwrap();
         store.verify_claude_status_store(&pinned).unwrap();
 
         #[cfg(unix)]

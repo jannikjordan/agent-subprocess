@@ -973,8 +973,8 @@ app-owned stdio MCP server. Supply an `AppToolsConfig`. The core assigns the
 server name `app`. Supply an absolute worker-local executable, literal argv
 and 1-32 unique app tool names matching `[a-z][a-z0-9_]{0,63}`. The config
 accepts at most 64 arguments and 8 KiB of UTF-8 across the command, arguments
-and tool names. The optional native allowlist accepts only distinct `Read`,
-`Grep` and `Glob`. These tools can read paths accessible to the worker,
+and tool names, measured before JSON escaping. The optional native allowlist
+accepts only distinct `Read`, `Grep` and `Glob`. These tools can read paths accessible to the worker,
 including absolute paths and symlink targets. Apply OS-level confinement
 where the app needs a filesystem boundary. The profile supports usage and
 SDK-local tags.
@@ -1016,11 +1016,14 @@ over. When Claude withdraws a call, the core drops it if the app has seen
 nothing of it. Otherwise the core finishes writing it and sends
 `notifications/cancelled`. Claude's final answer, cancellation, timeout and
 failure end all writes to the app. They drop the waiting calls, and a partly
-written call is never completed.
+written call is never completed. On Windows one exception remains: if the core
+already gave the last bytes of a call to the system, the call can still arrive.
+As on every run, a cancel that arrives after the core has settled the result
+does not change it.
 
 The app server has to run until Claude has finished, also after the final
-answer. If it exits, or sends a frame that is invalid or larger than 4 MiB,
-the run ends with `app_server_lost`. The core does not restart it. The
+answer. If it exits, or sends a frame that is larger than 4 MiB or violates
+MCP, the run ends with `app_server_lost`. The core does not restart it. The
 allowlisted tool definitions together can also take up to 4 MiB. At most 32
 calls can wait for the app at a time; the core refuses more. The run also
 fails if Claude reports success for a call the app did not complete.

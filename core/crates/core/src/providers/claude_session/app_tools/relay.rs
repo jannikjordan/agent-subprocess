@@ -166,7 +166,7 @@ impl<'a> Relay<'a> {
             || message
                 .get("params")
                 .is_some_and(|params| !params.is_object())
-            || rpc.is_some_and(|id| !id.is_u64() && !id.is_i64() && label(id).is_none())
+            || rpc.is_some_and(|id| !server::is_request_id(id))
         {
             return Err(malformed().into());
         }

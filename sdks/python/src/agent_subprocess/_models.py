@@ -229,7 +229,17 @@ class RunRequest(_ModelSelection, _RunInput):
     def __post_init__(self) -> None:
         _freeze_native_tools(self)
 
-    __setstate__ = _restore_slots
+    def __setstate__(self, state: list[object]) -> None:
+        """Restore a pickle, also one with the removed `host_policy_attested` slot."""
+        # The slot held a bool where `max_used_percent` holds a mapping or None.
+        removed = [definition.name for definition in fields(self)].index("max_used_percent")
+        if len(state) > removed and type(state[removed]) is bool:
+            if state[removed]:
+                raise RunSettingError(
+                    "unsupported_setting", "App tools no longer run under an attested supervisor. Build the request again.",
+                )
+            state = [*state[:removed], *state[removed + 1:]]
+        _restore_slots(self, state)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -54,6 +54,8 @@ const SERVER: &str = "app";
 const APP_PREFIX: &str = "mcp__app__";
 /// Bounds the app command line and the tool list in Claude's arguments.
 const MAX_LAUNCH_BYTES: usize = 8192;
+/// JSON can spell one byte with six. Any config within the launch limit fits.
+const MAX_CONFIG_BYTES: usize = 8 * MAX_LAUNCH_BYTES;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,7 +184,7 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
         .get("app_tools")
         .and_then(Value::as_str)
         .ok_or_else(bad_config)?;
-    if raw.len() > 32 * 1024 {
+    if raw.len() > MAX_CONFIG_BYTES {
         return Err(bad_config());
     }
     let config: Config = serde_json::from_str(raw).map_err(|_| bad_config())?;
@@ -465,9 +467,18 @@ pub(crate) async fn run(
         outcome
     };
     let (served, outcome) = tokio::join!(serving, claude);
-    outcome?;
-    // The app must survive until Claude settled, also after the final answer.
-    served.map_err(|_| server_error(true).into())
+    match (outcome, served) {
+        // The app must survive until Claude settled, also after the final answer.
+        (Ok(()), Err(_)) => Err(server_error(true).into()),
+        // Claude's own complaint is then only the consequence of the loss.
+        (Err(crate::failure::Error::Fail(failure)), Err(_))
+            if failure.reason().is_none()
+                && matches!(failure.code, "provider_error" | "protocol_error") =>
+        {
+            Err(server_error(true).into())
+        }
+        (outcome, _) => outcome,
+    }
 }
 
 /// Recheck the store path that Claude resolves itself.
