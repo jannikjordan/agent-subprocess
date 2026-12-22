@@ -1,0 +1,9 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Refuse the approval field on an app-only session before invoking the CLI.",
+  "requires": ["interactive", "interactive_ephemeral", "interactive_app_tools"],
+  "operation": "frames",
+  "request": {"frames": [{"type": "open_session", "session_ref": "{session_ref}", "provider": "claude", "cwd": "{cwd}", "permissions": "app_tools", "session": "ephemeral", "app_tools": {"command": "{cwd}", "allowed_tools": ["ping"]}, "approval_mode": "ask"}]},
+  "fake": {"claude": {"version": "2.1.353 (Claude Code)"}},
+  "expect": {"finished": {"type": "finished", "session": {"status": "failed", "error": {"code": "unsupported_setting"}}}, "observed": {"claude": {"invocations": []}}}
+}

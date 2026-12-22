@@ -21,6 +21,7 @@
       "items": {"$ref": "conformance-case.schema.json#/$defs/feature"}
     },
     "request": {"type": "object"},
+    "script": {"$ref": "session-case.schema.json#/$defs/script"},
     "core": {"$ref": "#/$defs/core"},
     "fake": {
       "description": "One fake-cli scenario per provider, passed as that provider's executable override. fake-core never starts a provider, so a case that lists provider_launched: false proves the SDK started none itself.",
@@ -69,10 +70,18 @@
         "properties": {
           "scope": {"const": "public"},
           "requires": {"contains": {"const": "interactive"}},
-          "request": {"$ref": "session-case.schema.json#/$defs/session_request"},
+          "request": {"oneOf": [
+            {"$ref": "session-case.schema.json#/$defs/session_request"},
+            {"$ref": "#/$defs/app_tools_session_request"}
+          ]},
           "expect": {"$ref": "#/$defs/session_expect"}
         }
-      }
+      },
+      "else": {"not": {"required": ["script"]}}
+    },
+    {
+      "if": {"not": {"required": ["script"]}, "properties": {"operation": {"const": "session"}}},
+      "then": {"properties": {"expect": {"not": {"required": ["events"]}}}}
     },
     {
       "if": {"properties": {"scope": {"const": "transport"}}},
@@ -125,12 +134,25 @@
     }
   ],
   "$defs": {
+    "app_tools_session_request": {
+      "description": "App-only SessionRequest. The runner supplies cwd and replaces {cwd} in the app command.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "permissions", "session", "app_tools"],
+      "properties": {
+        "provider": {"const": "claude"},
+        "permissions": {"const": "app_tools"},
+        "session": {"const": "ephemeral"},
+        "app_tools": {"$ref": "open-session.schema.json#/properties/app_tools"}
+      }
+    },
     "session_expect": {
       "type": "object",
       "additionalProperties": false,
       "required": ["result"],
       "properties": {
         "result": {"$ref": "session-case.schema.json#/$defs/session_expect/properties/result"},
+        "events": {"$ref": "session-case.schema.json#/$defs/session_expect/properties/events"},
         "core": {"$ref": "#/$defs/core_expect"},
         "sdk_first_write": {"$ref": "#/$defs/sdk_first_write"},
         "provider_launched": {"$ref": "#/$defs/provider_launched"}

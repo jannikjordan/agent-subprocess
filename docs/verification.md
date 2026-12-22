@@ -1572,7 +1572,7 @@ commit that row before every check passes. Then run:
 ```sh
 AGENT_SUBPROCESS_CORE_PATH=/path/to/qualification/core \
 AGENT_SUBPROCESS_LIVE_APP_TOOLS=/path/to/claude \
-PYTHONPATH=sdks/python/src python3 -m unittest discover -s tests -p test_live_app_tools.py -v
+PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_app_tools.AppToolsQualification
 ```
 
 The harness starts Claude through a launcher that passes every byte through.
@@ -1594,6 +1594,41 @@ Set `AGENT_SUBPROCESS_LIVE_CONFIGURED_CWD` to a trusted workspace for the
 configured inventory row. Its approved `.mcp.json` names a server `fixture`
 that runs `tests/_live_app_tools_fixture.py server <log> normal`. Ordinary
 test discovery skips all live rows and checks only the fixture.
+
+## Claude app tool sessions
+
+Qualify sessions independently from one-shot runs. On each OS and architecture,
+use the existing qualification build procedure with the temporary row in
+`app_tools_session_routes` in `protocol/run-evidence.json`. Build from the
+candidate under review and run the six session rows with Haiku.
+
+```sh
+AGENT_SUBPROCESS_CORE_PATH=/path/to/qualification/core \
+AGENT_SUBPROCESS_LIVE_APP_TOOLS=/path/to/claude \
+PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_app_tools.AppToolsSessionQualification
+```
+
+In PowerShell, set the two executable variables with `$env:` and use the
+Windows path separator in `PYTHONPATH`.
+
+```powershell
+$env:PYTHONPATH = "sdks/python/src;tests"
+python -m unittest -v test_live_app_tools.AppToolsSessionQualification
+```
+
+| Row | What must happen |
+| --- | --- |
+| Three turns | Each turn has one distinct call ID, a started and completed event, and one matching entry in the app log. |
+| Unlisted tool | The app log stays empty. |
+| Interrupt then next turn | Interrupt after the app sees its pending call. The turn ends interrupted and the next turn completes a different call. |
+| Close mid-call | Close after the app sees the call. The session closes and the app server exits. |
+| App server death | The server exits after receiving a call. The session fails with `provider_error` and reason `app_server_lost`. |
+| Earlier turn | The launcher replays the first turn's call just after the second turn's init. The relay refuses it and the app log shows only the two genuine calls. |
+
+The launcher keeps the replay in memory and records only whether it was sent
+and refused. Preserve the tool names, counts and booleans. Record the tested
+CLI version and candidate revision with the receipt. Add passing rows only
+after the checks pass on that OS and architecture.
 
 ## Subscription usage guard
 

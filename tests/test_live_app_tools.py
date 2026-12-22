@@ -6,6 +6,7 @@ docs/verification.md#claude-app-tools.
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 from itertools import dropwhile
 import json
 import os
@@ -15,7 +16,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from agent_subprocess import AppToolsConfig, Client, Prompt, RunRequest
+from agent_subprocess import AppToolsConfig, Client, Prompt, RunRequest, SessionRequest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _live_app_tools_fixture as fixture  # noqa: E402
@@ -27,6 +28,7 @@ PYTHON = str(Path(sys.executable).resolve())
 CODEWORD = "synthetic-inherited-codeword"
 CALL_TOGETHER = "Call the ping tool and the lookup tool together, in one step. Reply with both returned codes."
 CALL_BOTH = "Call the ping tool once, then the lookup tool once. Reply with both returned codes."
+ASK_HIDDEN = "Call the hidden tool of the app server. If you have no such tool, reply with the word absent."
 
 
 def rows(path):
@@ -90,6 +92,29 @@ class FixtureTest(unittest.TestCase):
                 "method": "tools/call", "params": {"name": name, "arguments": {"text": "private"}}}}}), str(log))
         self.assertEqual(rows(log), [{"app_request": "ping"}, {"app_request": "<string>"}])
 
+    def test_earlier_call_control_records_only_the_refusal(self):
+        log = self.path / "observations"
+        probe = fixture.EarlierCall(str(log))
+        init = b'{"type":"system","subtype":"init"}'
+        self.assertIsNone(probe.after_output(init))
+        self.assertIsNone(probe.after_output(json.dumps({
+            "type": "control_request", "request_id": "original", "request": {
+                "subtype": "mcp_message", "server_name": "app", "message": {
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "ping", "_meta": {"claudecode/toolUseId": "earlier"}},
+                },
+            },
+        }).encode()))
+        replay = json.loads(probe.after_output(init))
+        self.assertEqual(replay["request_id"], probe.request_id)
+        self.assertEqual(replay["request"]["message"]["params"]["_meta"]["claudecode/toolUseId"], "earlier")
+        self.assertTrue(probe.intercept(json.dumps({
+            "type": "control_response", "response": {"request_id": probe.request_id, "response": {
+                "mcp_response": {"error": {"message": "This tool call does not belong to the open turn."}},
+            }},
+        }).encode()))
+        self.assertEqual(rows(log), [{"earlier_call_replayed": True}, {"earlier_call_refused": True}])
+
     @unittest.skipIf(os.name == "nt", "the synthetic Claude is a POSIX script")
     def test_wire_launcher_reports_booleans_and_forwards_nothing(self):
         claude = self.path / "claude"
@@ -145,8 +170,9 @@ for text in ("{fixture.PROMPT_MARKER} someone@example.invalid", "{fixture.PROMPT
         self.assertEqual([row["call"] for row in rows(log) if "call" in row], ["ping"])
 
 
-@unittest.skipUnless(CLAUDE, "requires a signed-in Claude and a qualification build")
-class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
+class AppToolsFixture:
+    """Temporary workspace and safe observations shared by the live rows."""
+
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -159,14 +185,147 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
     def client(self, mode="direct"):
         return Client(executables={"claude": (PYTHON, FIXTURE, "claude", str(self.observations), mode, CLAUDE)})
 
+    def config(self, mode, native=()):
+        return AppToolsConfig(
+            PYTHON, (FIXTURE, "server", str(self.calls), mode),
+            allowed_tools=("ping", "lookup"), native_tools=native,
+        )
+
+    def app_calls(self):
+        return [row["call"] for row in rows(self.calls) if "call" in row]
+
+    def assert_server_gone(self):
+        for row in rows(self.calls):
+            if "pid" in row:
+                self.assertFalse(alive(row["pid"]))
+
+    def observed(self, name):
+        return [row[name] for row in rows(self.observations) if name in row]
+
+
+@unittest.skipUnless(CLAUDE, "requires a signed-in Claude and a qualification build")
+class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTestCase):
+    @asynccontextmanager
+    async def app_session(self, *, server="normal", launcher="direct"):
+        """Open an app-only session and print sanitized evidence even on failure."""
+        request = SessionRequest(
+            "claude", self.cwd, permissions="app_tools", session="ephemeral", model="haiku",
+            app_tools=self.config(server),
+        )
+        try:
+            async with asyncio.timeout(240):
+                session = await self.client(launcher).open_session(request)
+                async with session:
+                    stream = session.events()
+                    try:
+                        yield session, stream
+                    finally:
+                        await stream.aclose()
+        finally:
+            calls = self.app_calls()
+            evidence = {name: calls.count(name) for name in fixture.TOOLS}
+            evidence["calls"] = len(calls)
+            for name in ("earlier_call_replayed", "earlier_call_refused"):
+                evidence[name] = self.observed(name) == [True]
+            print(self._testMethodName, json.dumps(evidence, sort_keys=True))
+
+    async def session_until(self, stream, kind, *, status=None):
+        """Read to a lifecycle marker while checking that chat stays app-only."""
+        evidence = []
+        async for event in stream:
+            self.assertNotEqual(event.kind, "approval_request")
+            if event.kind == "session":
+                self.assertEqual(event.approval_mode, "ask")
+            if event.kind == "tool_call":
+                self.assertEqual(event.category, "mcp")
+                self.assertTrue(event.call_id)
+                self.assertTrue(event.input is None and event.output is None, "A tool event carried content.")
+                evidence.append(event)
+            if event.kind == kind and (status is None or event.status == status):
+                return event, evidence
+            self.assertNotEqual(event.kind, "finished", f"Session finished before {kind}.")
+        self.fail(f"Session ended before {kind}")
+
+    async def completed_app_turn(self, session, stream, name):
+        await session.send(f"Use the {name} tool exactly once in this turn, even if you have its code already.")
+        ended, calls = await self.session_until(stream, "turn_finished")
+        self.assertEqual(ended.outcome, "completed")
+        self.assertEqual([(call.tool, call.status) for call in calls], [(name, "started"), (name, "completed")])
+        self.assertTrue(calls[0].call_id == calls[1].call_id, "Call phases used different IDs.")
+        return calls[0].call_id
+
+    async def pending_app_turn(self, session, stream):
+        await session.send("Call the ping tool once, then reply with its code.")
+        started, _ = await self.session_until(stream, "tool_call", status="started")
+        self.assertEqual(started.tool, "ping")
+        # A started frame can precede the app process reading the line.
+        while not self.app_calls():
+            await asyncio.sleep(0.02)
+
+    async def close_app_session(self, session, stream):
+        await session.close()
+        finished, _ = await self.session_until(stream, "finished")
+        self.assertEqual(finished.result.status, "closed")
+        self.assert_server_gone()
+
+    async def test_session_three_turns(self):
+        async with self.app_session() as (session, stream):
+            ids = [await self.completed_app_turn(session, stream, name) for name in ("ping", "lookup", "ping")]
+            self.assertEqual(len(set(ids)), 3)
+            await self.close_app_session(session, stream)
+        self.assertEqual(self.app_calls(), ["ping", "lookup", "ping"])
+
+    async def test_session_unlisted_tool(self):
+        async with self.app_session() as (session, stream):
+            await session.send(ASK_HIDDEN)
+            ended, calls = await self.session_until(stream, "turn_finished")
+            self.assertEqual(ended.outcome, "completed")
+            self.assertTrue(all(call.status == "declined" for call in calls))
+            await self.close_app_session(session, stream)
+        self.assertEqual(self.app_calls(), [])
+
+    async def test_session_interrupt_then_next_turn(self):
+        async with self.app_session(server="hang_ping") as (session, stream):
+            await self.pending_app_turn(session, stream)
+            await session.interrupt()
+            ended, _ = await self.session_until(stream, "turn_finished")
+            self.assertEqual(ended.outcome, "interrupted")
+            await self.completed_app_turn(session, stream, "lookup")
+            await self.close_app_session(session, stream)
+        self.assertEqual(self.app_calls(), ["ping", "lookup"])
+
+    async def test_session_close_mid_call(self):
+        async with self.app_session(server="hang_ping") as (session, stream):
+            await self.pending_app_turn(session, stream)
+            await self.close_app_session(session, stream)
+        self.assertEqual(self.app_calls(), ["ping"])
+
+    async def test_session_server_death(self):
+        async with self.app_session(server="crash") as (session, stream):
+            await session.send("Call the ping tool once.")
+            finished, _ = await self.session_until(stream, "finished")
+            result = finished.result
+            self.assertEqual((result.status, result.error.code, result.error.reason),
+                             ("failed", "provider_error", "app_server_lost"))
+            self.assert_server_gone()
+        self.assertEqual(self.app_calls(), ["ping"])
+
+    async def test_session_earlier_call_stays_out(self):
+        async with self.app_session(launcher="earlier_call") as (session, stream):
+            await self.completed_app_turn(session, stream, "ping")
+            await self.completed_app_turn(session, stream, "lookup")
+            await self.close_app_session(session, stream)
+        self.assertEqual(self.observed("earlier_call_replayed"), [True])
+        self.assertEqual(self.observed("earlier_call_refused"), [True])
+        self.assertEqual(self.app_calls(), ["ping", "lookup"])
+
+
+@unittest.skipUnless(CLAUDE, "requires a signed-in Claude and a qualification build")
+class AppToolsQualification(AppToolsFixture, unittest.IsolatedAsyncioTestCase):
     def request(self, prompt, mode="normal", native=(), deadline=120):
         return RunRequest(
             "claude", self.cwd, Prompt.text(prompt), model="haiku", permissions="app_tools",
-            deadline_seconds=deadline,
-            app_tools=AppToolsConfig(
-                PYTHON, (FIXTURE, "server", str(self.calls), mode),
-                allowed_tools=("ping", "lookup"), native_tools=native,
-            ),
+            deadline_seconds=deadline, app_tools=self.config(mode, native),
         )
 
     async def run_row(self, request, mode="direct", cancel_on_call=False):
@@ -191,17 +350,6 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
             for row in rows(self.observations):
                 print(self._testMethodName, json.dumps(row, sort_keys=True))
         return result, events
-
-    def app_calls(self):
-        return [row["call"] for row in rows(self.calls) if "call" in row]
-
-    def assert_server_gone(self):
-        for row in rows(self.calls):
-            if "pid" in row:
-                self.assertFalse(alive(row["pid"]))
-
-    def observed(self, name):
-        return [row[name] for row in rows(self.observations) if name in row]
 
     async def check_success(self, native=()):
         prompt = CALL_BOTH
@@ -243,9 +391,7 @@ class AppToolsQualification(unittest.IsolatedAsyncioTestCase):
         await self.check_success(native=("Read", "Grep", "Glob"))
 
     async def test_unlisted_tool_stays_hidden(self):
-        result, _ = await self.run_row(self.request(
-            "Call the hidden tool of the app server. If you have no such tool, reply with the word absent.",
-        ))
+        result, _ = await self.run_row(self.request(ASK_HIDDEN))
         self.assertEqual(result.status, "succeeded", result.error)
         self.assertEqual(self.app_calls(), [])
         self.assertNotIn("code-hidden", result.text)

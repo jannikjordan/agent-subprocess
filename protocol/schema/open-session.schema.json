@@ -9,12 +9,31 @@
     "session_ref",
     "provider",
     "cwd",
-    "permissions",
-    "workspace_trusted",
-    "approval_mode"
+    "permissions"
   ],
-  "not": {"anyOf": [{"required": ["app_tools"]}, {"required": ["host_policy_attested"]}]},
+  "not": {"required": ["host_policy_attested"]},
+  "if": {"properties": {"permissions": {"const": "app_tools"}}},
+  "then": {
+    "required": ["session", "app_tools"],
+    "properties": {"provider": {"const": "claude"}, "session": {"const": "ephemeral"}},
+    "not": {"anyOf": [
+      {"required": ["workspace_trusted"]}, {"required": ["trust_workspace"]},
+      {"required": ["approval_mode"]}, {"required": ["approval_policy"]},
+      {"required": ["approval_timeout_seconds"]}, {"required": ["acknowledge_unrestricted"]},
+      {"required": ["env_passthrough"]}, {"required": ["native_tools"]},
+      {"required": ["title"]}, {"required": ["resume_session_id"]}
+    ]}
+  },
+  "else": {
+    "required": ["workspace_trusted", "approval_mode"],
+    "not": {"required": ["app_tools"]}
+  },
   "properties": {
+    "app_tools": {
+      "$ref": "run.schema.json#/$defs/app_tools_config",
+      "not": {"required": ["native_tools"]},
+      "description": "One app-owned stdio server. Requires interactive_app_tools in hello.features."
+    },
     "native_tools": {"$ref": "common.schema.json#/$defs/native_tools"},
     "approval_policy": {
       "type": "string",
@@ -38,8 +57,8 @@
       "type": "string"
     },
     "permissions": {
-      "description": "The access profile. user_cli is the only profile an interactive session accepts.",
-      "const": "user_cli"
+      "description": "The access profile. app_tools is limited to fresh ephemeral Claude sessions.",
+      "enum": ["user_cli", "app_tools"]
     },
     "workspace_trusted": {
       "description": "The app's acknowledgement that the user trusts this workspace. Anything but true is invalid_request.",

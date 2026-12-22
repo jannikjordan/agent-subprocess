@@ -18,7 +18,7 @@ from typing import Literal
 
 from . import _protocol_tables
 from ._auth import AuthAction, AuthMethod, AuthResult, AuthSession
-from ._run_rules import preflight, snapshot_usage_guard
+from ._run_rules import preflight, session_app_tools_config, snapshot_usage_guard
 from ._core import WATCHDOG_SECONDS, CoreLocation, CoreTransport, InventoryOperation, RunOperation, configured_core
 from ._models import (
     AppToolEvent,
@@ -543,7 +543,12 @@ class Client:
             return await session.wait()
 
     async def open_session(self, request: SessionRequest) -> AssistantSession:
-        """Open interactive transport; readiness or refusal arrives on its event stream."""
+        """Open the interactive transport and report readiness on its event stream.
+
+        Invalid app_tools selections raise RunSettingError before launch.
+        Worker and provider refusals arrive on the event stream.
+        """
+        session_app_tools_config(request)
         session = AssistantSession(self._core, request, self._executables.get(request.provider))
         await session._open()
         return session

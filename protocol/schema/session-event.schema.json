@@ -128,7 +128,7 @@
       "required": ["call_id", "tool", "category", "status"],
       "properties": {
         "call_id": {"$ref": "common.schema.json#/$defs/wire_id"},
-        "tool": {"type": "string"},
+        "tool": {"type": "string", "description": "Unqualified app tool name on an app_tools session."},
         "category": {
           "enum": ["read", "edit", "write", "delete", "move", "command", "search", "web", "mcp", "task", "think", "switch_mode", "other"]
         },
