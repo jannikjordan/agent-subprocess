@@ -471,9 +471,9 @@ def admission_routes() -> tuple:
     return tuple((*key, *proof) for key, proof in sorted(result.items()))
 
 
-def app_tools_routes() -> tuple:
+def app_tools_routes(registry: str) -> tuple:
     """Passing Claude app_tools cells and their minimum stable versions."""
-    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))["app_tools_routes"]
+    rows = json.loads(RUN_EVIDENCE.read_text(encoding="utf-8"))[registry]
     result = {}
     for row in rows:
         key = (row["os"], row["arch"])
@@ -629,9 +629,10 @@ def render_rust(data: dict) -> str:
     lines.append(f"pub(crate) const PERSISTENT_SESSION_COMMANDS: &[&str] = {rust_strs(load('common')['x-persistent-session-commands'])};")
     for name, message in load("run")["x-configured-run"].items():
         lines.append(f"pub(crate) const CONFIGURED_{name.upper()}: &str = {rust_str(message)};")
-    app_routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
-                           for os, arch, version in app_tools_routes())
-    lines.append(f"pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[{app_routes}];")
+    for registry in ("app_tools_routes", "app_tools_session_routes"):
+        routes = ", ".join(f"({rust_str(os)}, {rust_str(arch)}, {list(version)})"
+                           for os, arch, version in app_tools_routes(registry))
+        lines.append(f"pub(crate) const {registry.upper()}: &[(&str, &str, [u32; 3])] = &[{routes}];")
     lines.append('#[cfg(target_os = "macos")]')
     lines.append(f"pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = {rust_strs(macos_installer_routes())};")
     lines.append("pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[")

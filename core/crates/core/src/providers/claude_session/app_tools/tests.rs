@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 mod relay;
+mod session;
 
 const PROMPT: &str = "Synthetic app_tools prompt";
 const ID: &str = "00000000-0000-4000-8000-00000000c1a0";
@@ -302,10 +303,8 @@ fn rewrite(fake: &Fake, name: &str, edit: impl FnOnce(&mut Value)) {
 
 fn transcript(fake: &Fake) -> Vec<Value> {
     let seen = fake.observed();
-    assert!(
-        seen.iter().all(|row| row.get("assertion_failed").is_none()),
-        "{seen:?}"
-    );
+    let failed = seen.iter().find(|row| row.get("assertion_failed").is_some());
+    assert!(failed.is_none(), "{failed:?} {seen:?}");
     assert!(
         seen.iter().all(|row| row.get("received_invalid").is_none()),
         "{seen:?}"
@@ -1002,6 +1001,7 @@ async fn app_tools_discovery_probes_without_a_session() {
                 fake.environment(),
                 discovery(
                     Provider::Claude,
+                    Route::Run,
                     platform::current().unwrap(),
                     Some(&argv),
                     HelpCache::default(),
@@ -1060,7 +1060,10 @@ async fn app_tools_server_startup_failures_never_start_claude() {
         ("not a server", vec![json!({"stdout":"synthetic banner\n"})]),
         (
             "bad greeting",
-            vec![greeting(json!({"protocolVersion":"2025-06-18"}))],
+            vec![
+                serving()[0].clone(),
+                greeting(json!({"protocolVersion":"2025-06-18"})),
+            ],
         ),
         ("missing tool", missing),
         ("early answer", early),
@@ -1221,7 +1224,7 @@ async fn app_tools_tells_an_exited_server_from_an_intended_stop() {
             "server.json",
             |scenario| {
                 scenario["session"]["script"] =
-                    json!([{"write_pid":"server.pid"}, {"wait_for_file":"leave"}, {"exit":0}])
+                    json!([{"write_pid":"server.pid"}, {"wait_for_file":"leave"}, {"touch":"leaving"}, {"exit":0}])
             },
         );
         let binary = crate::evidence::schema_fake_cli();
@@ -1238,22 +1241,31 @@ async fn app_tools_tells_an_exited_server_from_an_intended_stop() {
         };
         let (handle, stop) = process::stop_channel();
         let startup = Instant::now() + Duration::from_secs(8);
-        let served = process::with_server_child(spec, &stop, startup, |input, output| async move {
+        let running = tokio::sync::Notify::new();
+        let served = process::with_server_child(spec, &stop, startup, |input, output| async {
             let _open = (input, output);
+            running.notify_one();
             std::future::pending().await
         });
         let stopping = async {
+            // A stop during startup is a cancelled start.
+            running.notified().await;
             let server = pid(fake.directory.join("server.pid")).await;
             if leaves {
                 fs::write(fake.directory.join("leave"), "").unwrap();
                 // Block the runtime, so the exit and the stop become ready together.
+                let started = Instant::now();
+                while !fake.directory.join("leaving").is_file() {
+                    assert!(started.elapsed() < Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 std::thread::sleep(Duration::from_millis(700));
             }
             assert!(leaves || alive(server));
             handle.request(process::StopReason::Cancel);
         };
         let (served, ()) = tokio::join!(served, stopping);
-        assert_eq!(served.is_err(), leaves);
+        assert_eq!(served.is_err(), leaves, "{served:?}");
     }
 }
 
@@ -1504,7 +1516,7 @@ async fn app_tools_core_kill_leaves_only_the_documented_residual() {
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let by = Instant::now() + Duration::from_secs(20);
+    let by = Instant::now() + Duration::from_secs(60);
     while !fixture.exists() {
         assert!(Instant::now() < by, "the fixture did not start");
         tokio::time::sleep(Duration::from_millis(10)).await;

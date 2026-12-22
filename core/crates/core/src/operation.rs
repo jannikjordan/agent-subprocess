@@ -1837,12 +1837,21 @@ async fn provider_info_with_models(
             info.feature_checks = Some(json!({operation: facts}));
         }
     }
-    if operation == Some("run") && let Some(checks) = &mut info.feature_checks {
-        if let Some(platform) = platform::current() {
-            checks["run"]["app_tools"] = Box::pin(claude_session::app_tools::discovery(
-                provider, platform, executable, help, stop, deadline,
-            )).await;
-        }
+    let route = match operation {
+        Some("run") => Some(("run", claude_session::app_tools::Route::Run)),
+        Some("interactive") => Some(("interactive", claude_session::app_tools::Route::Session)),
+        _ => None,
+    };
+    // Facts about the app profile only extend an operation that has its own.
+    if let Some((operation, route)) = route
+        && let Some(platform) = platform::current()
+        && let Some(checks) = &mut info.feature_checks
+        && checks[operation].is_object()
+    {
+        checks[operation]["app_tools"] = Box::pin(claude_session::app_tools::discovery(
+            provider, route, platform, executable, help, stop, deadline,
+        ))
+        .await;
     }
     info
 }

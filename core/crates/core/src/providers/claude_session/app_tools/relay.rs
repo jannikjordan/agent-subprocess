@@ -8,9 +8,8 @@ use super::fence::Fence;
 use super::server::{
     self, Catalog, Job, MAX_FRAME, MAX_PENDING, Outcome, PROTOCOL_VERSIONS, Reply,
 };
-use super::{Config, SERVER, ToolEvent, codec};
+use super::{Config, Events, SERVER, ToolEvent, codec};
 use crate::failure::{Failure, Result};
-use crate::protocol::Writer;
 use crate::tool_inventory::label;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -111,20 +110,20 @@ impl<'a> Relay<'a> {
     }
 
     /// Refuse further calls, withdraw the open ones and settle Claude's requests.
-    pub(super) fn end_turn(&mut self, calls: &mut Calls, events: &Writer) -> Vec<Value> {
+    pub(super) fn end_turn(&mut self, calls: &mut Calls, events: &dyn Events) -> Vec<Value> {
         self.open = false;
         self.withdraw_where(|_, _| true, calls, events)
     }
 
     /// End the turn and every write to the app. A started frame stays incomplete.
-    pub(super) fn finish(&mut self, calls: &mut Calls, events: &Writer) -> Vec<Value> {
+    pub(super) fn finish(&mut self, calls: &mut Calls, events: &dyn Events) -> Vec<Value> {
         let answers = self.end_turn(calls, events);
         self.fence.end();
         answers
     }
 
     /// Withdraw calls that Claude settled itself, for example after its own timeout.
-    pub(super) fn reconcile(&mut self, calls: &mut Calls, events: &Writer) -> Vec<Value> {
+    pub(super) fn reconcile(&mut self, calls: &mut Calls, events: &dyn Events) -> Vec<Value> {
         self.withdraw_where(|call, calls| calls.settled(&call.tool_use), calls, events)
     }
 
@@ -132,7 +131,7 @@ impl<'a> Relay<'a> {
         &mut self,
         wanted: impl Fn(&Call, &Calls) -> bool,
         calls: &mut Calls,
-        events: &Writer,
+        events: &dyn Events,
     ) -> Vec<Value> {
         let mut answers = Vec::new();
         while let Some(call) = self.pending.take(|call| wanted(call, calls)) {
@@ -147,7 +146,7 @@ impl<'a> Relay<'a> {
         &mut self,
         frame: &Value,
         calls: &mut Calls,
-        events: &Writer,
+        events: &dyn Events,
     ) -> Result<Vec<Value>> {
         let malformed = || Failure::protocol("Claude sent a malformed app MCP message.");
         let control = codec::id(&frame["request_id"])?;
@@ -208,7 +207,7 @@ impl<'a> Relay<'a> {
                 self.stage = Stage::Listed;
                 result(rpc, json!({"tools": self.catalog.tools}))
             }
-            "tools/call" => match self.forward(control, server, rpc, params, calls, events) {
+            "tools/call" => match self.forward(control, server, rpc, params, calls, events)? {
                 Some(refused) => error(rpc, -32602, refused),
                 None => return Ok(Vec::new()),
             },
@@ -222,7 +221,7 @@ impl<'a> Relay<'a> {
         &mut self,
         frame: &Value,
         calls: &mut Calls,
-        events: &Writer,
+        events: &dyn Events,
     ) -> Result<()> {
         let control = codec::id(&frame["request_id"])?;
         if let Some(call) = self.pending.take(|call| call.control == control) {
@@ -236,7 +235,7 @@ impl<'a> Relay<'a> {
         &mut self,
         reply: Reply,
         calls: &mut Calls,
-        events: &Writer,
+        events: &dyn Events,
     ) -> Option<Value> {
         let call = self.pending.take(|call| call.upstream == reply.id)?;
         let (failed, answer) = match reply.outcome {
@@ -281,8 +280,8 @@ impl<'a> Relay<'a> {
         rpc: &Value,
         params: &Value,
         calls: &mut Calls,
-        events: &Writer,
-    ) -> Option<&'static str> {
+        events: &dyn Events,
+    ) -> Result<Option<&'static str>> {
         let name = params["name"].as_str().unwrap_or_default();
         let tool_use = label(&params["_meta"][TOOL_USE_ID]);
         let upstream = self.catalog.next_id;
@@ -316,9 +315,9 @@ impl<'a> Relay<'a> {
         };
         let Some(tool_use) = tool_use.filter(|_| refusal.is_none()) else {
             if let Some(id) = tool_use {
-                calls.refused(id, name, events);
+                calls.refuse_request(id, name, events)?;
             }
-            return refusal;
+            return Ok(refusal);
         };
         let call = Call {
             control: control.to_owned(),
@@ -337,10 +336,10 @@ impl<'a> Relay<'a> {
             line,
             event: ToolEvent::handed_over(name, tool_use),
         });
-        None
+        Ok(None)
     }
 
-    fn cancel(&self, call: Call, calls: &mut Calls, events: &Writer) -> Value {
+    fn cancel(&self, call: Call, calls: &mut Calls, events: &dyn Events) -> Value {
         if self.fence.revoke(call.upstream) {
             // The app never saw a byte of this call.
             calls.refused(&call.tool_use, &call.tool, events);
