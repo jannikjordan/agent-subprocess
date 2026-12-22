@@ -261,3 +261,39 @@ fn session_turn_usage_codex_mode_reopen_uses_the_same_replay() {
     core.send(&json!({"type":"close","command_id":"close"}));
     finished(core, "closed", None, None);
 }
+
+#[test]
+fn session_turn_usage_codex_ahead_of_own_total_requires_rebase() {
+    if hooks_ignored() { return; }
+    for foreign_turn in ["unowned", "previous"] {
+        let work = Workspace::new();
+        let mut reply = attested(&work, false);
+        reply["result"]["thread"]["turns"] = json!([]);
+        let mut steps = open_trusted(&work, reply);
+        steps.extend(start(7, "previous"));
+        steps.extend([sample(ID, "previous", 100, 0, 5), done("previous", "completed")]);
+        steps.extend(start(8, "current"));
+        steps.extend([
+            sample(ID, "current", 140, 0, 8),
+            sample(ID, foreign_turn, 150, 0, 8),
+            done("current", "completed"),
+        ]);
+        steps.extend(start(9, "next"));
+        steps.extend([sample(ID, "next", 180, 0, 12), done("next", "completed")]);
+        steps.extend(start(10, "rebased"));
+        steps.extend([sample(ID, "rebased", 200, 0, 15), done("rebased", "completed")]);
+
+        let mut core = work.start(&script(steps), json!({}));
+        await_mode(&core, "ask");
+        send(&mut core, "previous", "previous");
+        reading(&core, "turn_finished", "t1", usage(Some(100), Some(0), 5, Some(1)));
+        send(&mut core, "current", "current");
+        read_until(&core, |frame| frame["kind"] == "turn_finished" && frame["turn_id"] == "t2");
+        send(&mut core, "next", "next");
+        reading(&core, "turn_finished", "t3", usage(None, Some(0), 4, Some(1)));
+        send(&mut core, "rebased", "rebased");
+        reading(&core, "turn_finished", "t4", usage(Some(20), Some(0), 3, Some(1)));
+        core.send(&json!({"type":"close","command_id":"close"}));
+        finished(core, "closed", None, None);
+    }
+}

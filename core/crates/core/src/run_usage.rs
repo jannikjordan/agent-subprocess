@@ -341,7 +341,12 @@ impl InteractiveUsage {
     }
 
     pub(crate) fn finish(&mut self, id: u64, native: String, completed: bool) {
-        let total = if self.sampled { self.totals.live } else { Totals::default() };
+        let total = if self.sampled {
+            // A foreign count ahead of our last sample cannot be charged to the next turn.
+            self.totals.high_water.verify(self.totals.live)
+        } else {
+            Totals::default()
+        };
         self.previous = Some(Boundary {
             id, native, baseline: self.baseline, total, completed, ambiguous: self.ambiguous,
         });
@@ -366,6 +371,7 @@ impl InteractiveUsage {
                         mask
                     }
                 });
+            self.totals.high_water.verify(total);
             if growth != 0 && !self.sampled {
                 self.previous = None;
                 self.ambiguous();
@@ -375,6 +381,7 @@ impl InteractiveUsage {
             return None;
         };
         if self.sampled {
+            self.totals.high_water.verify(total);
             for (index, (next, last)) in total.0.into_iter().zip(previous.total.0).enumerate() {
                 if next != last {
                     self.ambiguous |= 1 << index;
