@@ -303,34 +303,63 @@ jobs:
           ARTIFACTS: ${{ needs.artifacts.result }}
         run: python scripts/ci_validation.py verify-ci --pr "$PR" --base "$BASE" --sha "$HEAD_SHA"
 
-  publish-sync-status:
-    name: Publish sync status
-    needs: [candidate, verdict]
+  # GitHub ignores dispatched checks on a PR; a commit status counts.
+  mark-status-pending:
+    name: Mark the release status pending
+    needs: candidate
     if: >-
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/sync/main' &&
-      inputs.sync_head == github.sha && needs.candidate.outputs.base == 'dev' &&
-      needs.verdict.result == 'success'
+      github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/') &&
+      needs.candidate.outputs.base == 'main' && !inputs.sync_head
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      contents: read
       pull-requests: read
       statuses: write
     steps:
-      - name: Post the validated dev status for the live sync head
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Post the required status for the live bot PR head
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
-          HEAD_SHA: ${{ needs.candidate.outputs.head_sha }}
-        run: |
-          set -euo pipefail
-          [[ "$PR" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" == "$GITHUB_SHA" ]]
-          live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
-          jq -e --arg repo "$GITHUB_REPOSITORY" --arg head "$HEAD_SHA" '
-            .state == "open" and .draft == false and .base.ref == "dev" and .head.sha == $head and
-            .head.repo.full_name == $repo and .head.ref == "sync/main" and
-            .user.login == "github-actions[bot]"
-          ' <<< "$live" > /dev/null
-          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
-            -f 'context=ci-ok (dev)' -f 'state=success' -f "description=Sync PR #$PR" \
-            -f "target_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
-            --silent
+          BASE: ${{ needs.candidate.outputs.base || inputs.base }}
+          HEAD_SHA: ${{ needs.candidate.outputs.head_sha || github.sha }}
+          SYNC_HEAD: ${{ inputs.sync_head }}
+          STATE: pending
+        run: >-
+          python3 scripts/ci_validation.py publish-status
+          --pr "$PR" --base "$BASE" --sha "$HEAD_SHA" --state "$STATE"
+
+  publish-status:
+    name: Publish the required status
+    needs: [candidate, mark-status-pending, verdict]
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' &&
+      ((startsWith(github.ref, 'refs/heads/release/') && !inputs.sync_head &&
+        (needs.candidate.outputs.base || inputs.base) == 'main') ||
+       (github.ref == 'refs/heads/sync/main' && inputs.sync_head == github.sha &&
+        needs.candidate.result == 'success' && needs.candidate.outputs.base == 'dev' &&
+        needs.verdict.result == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Post the required status for the live bot PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          BASE: ${{ needs.candidate.outputs.base || inputs.base }}
+          HEAD_SHA: ${{ needs.candidate.outputs.head_sha || github.sha }}
+          SYNC_HEAD: ${{ inputs.sync_head }}
+          STATE: ${{ needs.verdict.result == 'success' && 'success' || 'failure' }}
+        run: >-
+          python3 scripts/ci_validation.py publish-status
+          --pr "$PR" --base "$BASE" --sha "$HEAD_SHA" --state "$STATE"
