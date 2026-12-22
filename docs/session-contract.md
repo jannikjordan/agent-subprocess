@@ -406,7 +406,8 @@ Both request types accept keyword-only `approval_policy=None`, `"auto_approve"`
 or `"auto_deny"`. Omission preserves manual chat behavior. Configured ephemeral
 runs enable `auto_deny` for Claude and Codex on macOS, Linux and Windows.
 Claude configured `auto_approve` is enabled on these OS, qualified with Claude
-Code 2.1.351 and Haiku. Interactive policy cells remain disabled; Codex configured
+Code 2.1.351 and Haiku. Interactive `auto_deny` requires a qualified provider
+and OS with `approval_mode="ask"` and `session="ephemeral"`. Codex configured
 `auto_approve` remains disabled. Disabled-cell errors and
 `ProviderInfo.feature_status()` use the same provider and OS cell:
 
@@ -430,10 +431,10 @@ Check availability before showing a policy option. This example keeps manual
 approvals until the selected policy cell has evidence:
 
 ```python
-checks = provider.feature_status(operation="interactive", approval_mode="ask")
+checks = provider.feature_status(operation="interactive", approval_mode="ask", session="ephemeral")
 auto_deny = next(item for item in checks if item.name == "auto_deny")
 request = SessionRequest(
-    "codex", workspace, workspace_trusted=True, approval_mode="ask",
+    "codex", workspace, workspace_trusted=True, approval_mode="ask", session="ephemeral",
     approval_timeout_seconds=30,
     approval_policy="auto_deny" if auto_deny.available else None,
 )
@@ -455,6 +456,12 @@ revision. Missing proof prevents automatic approval. The same evaluator filters
 public choices, validates SDK replies and authorizes the final native write.
 Python selects an offered one-use choice or refusal without interpreting tools,
 commands or paths.
+
+With `auto_deny`, the app still receives `approval_request`,
+`approval_resolved` and the reply's `command_result`. A `deny` or `decline`
+lets the turn continue. When `cancel` is the only refusal, it interrupts the
+turn and the session can accept the next prompt. If the provider offers no
+refusal choice, the adapter sends its native denial without publishing a card.
 
 Claude's closed action set is one-use `Read`, `Write` and `Edit` on regular files
 inside the canonical workspace, with absolute native paths and closed documented

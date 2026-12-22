@@ -67,7 +67,8 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(policy.decision("auto_deny", card(decisions=["cancel"])), "cancel")
         self.assertIsNone(policy.decision("auto_deny", card(decisions=["accept"])))
 
-    def test_disabled_cells_and_invalid_policy_before_transport(self):
+    @patch.object(_run_rules, "host_os", return_value="unknown")
+    def test_disabled_cells_and_invalid_policy_before_transport(self, _host_os):
         for provider in ("codex", "claude"):
             for mode in tables.APPROVAL_MODES:
                 for retention in ("ephemeral", "persistent"):
