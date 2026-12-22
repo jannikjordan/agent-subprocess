@@ -20,6 +20,8 @@ pub(super) struct Events {
     tool_frames: ReplayWindow<(String, String), TOOL_FRAME_IDS>,
     tasks: BTreeMap<String, (String, &'static str)>,
     task_snapshot_complete: bool,
+    /// The relay of an app-only session reports calls itself.
+    tool_calls_omitted: bool,
 }
 
 struct Call {
@@ -51,6 +53,10 @@ impl Call {
 }
 
 impl Events {
+    pub(super) fn omit_tool_calls(&mut self) {
+        self.tool_calls_omitted = true;
+    }
+
     pub(super) fn start_turn(&mut self) {
         self.calls.clear();
         self.seen_calls.clear();
@@ -139,6 +145,9 @@ impl Events {
         call_id: &str,
         matches_prompt: Option<bool>,
     ) -> bool {
+        if self.tool_calls_omitted {
+            return false;
+        }
         frame_id.map_or(matches_prompt == Some(true), |id| {
             self.tool_frames.insert((id.to_owned(), call_id.to_owned()))
         })

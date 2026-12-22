@@ -753,7 +753,7 @@ const OPEN_SESSION: &[Field] = &[
     plain("approval_timeout_seconds"),
     consent("approval_policy"),
     payload("native_tools"),
-    payload("app_tools"),
+    raw_payload("app_tools"),
     payload(REMOVED_ATTESTATION),
     plain("executable"),
     plain("env_passthrough"),
