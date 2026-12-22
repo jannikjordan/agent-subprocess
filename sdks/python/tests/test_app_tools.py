@@ -17,7 +17,6 @@ class AppToolsTest(unittest.TestCase):
         self.request = RunRequest(
             "claude", ".", Prompt.text("Synthetic"), permissions="app_tools",
             app_tools=AppToolsConfig(absolute, ("", "--literal"), allowed_tools=["ping"], native_tools=["Read"]),
-            host_policy_attested=True,
         )
 
     def send(self, inbound, **frame):
@@ -31,7 +30,7 @@ class AppToolsTest(unittest.TestCase):
         args.append("later")
         preflight(request)
         line, opt_ins = prepare_run("run", request, None)
-        self.assertEqual(opt_ins, {"app_tools", "host_policy_attested"})
+        self.assertEqual(opt_ins, {"app_tools"})
         config = json.loads(line)["app_tools"]
         self.assertEqual(config["allowed_tools"], ["ping"])
         self.assertEqual(config["args"], ["a b", ""])
@@ -39,7 +38,7 @@ class AppToolsTest(unittest.TestCase):
 
     def test_rejects_unsupported_request_combinations(self):
         for changes in (
-            {"provider": "codex"}, {"host_policy_attested": False}, {"session": "persistent"},
+            {"provider": "codex"}, {"session": "persistent"},
             {"resume_session_id": "00000000-0000-4000-8000-000000000001"}, {"native_tools": ["web_search"]},
             {"artifact_dir": "/synthetic"}, {"approval_timeout_seconds": 1},
             {"approval_policy": "auto_deny"}, {"output_schema": {}}, {"answer_deltas": True},
@@ -53,7 +52,7 @@ class AppToolsTest(unittest.TestCase):
 
     def test_rejects_malformed_config(self):
         for changes in (
-            {"command": "./relative"}, {"args": ["${HOME}"]}, {"args": ["a\0b"]}, {"args": ["a" * 8192]},
+            {"command": "./relative"}, {"args": ["${HOME}"]}, {"args": ["a\0b"]}, {"args": ["\u00e9" * 4096]},
             {"allowed_tools": ["Ping"]}, {"allowed_tools": ["ping", "ping"]}, {"allowed_tools": []},
         ):
             with self.subTest(changes=changes), self.assertRaises(RunSettingError) as caught:
@@ -108,7 +107,7 @@ class AppToolsTest(unittest.TestCase):
 
     def test_app_tools_error_codes_match_app_specific_reasons(self):
         for reason, correct, wrong in (
-            ("enrollment_changed", "unsupported_setting", "provider_error"),
+            ("managed_mcp_conflict", "unsupported_setting", "provider_error"),
             ("app_server_lost", "provider_error", "unsupported_setting"),
         ):
             for code in (correct, wrong):

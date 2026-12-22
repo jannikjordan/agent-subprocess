@@ -192,7 +192,7 @@ fn app_tools_rejects_configured_launch_fields_and_wrong_error_pairs() {
     let run = validator(&registry, "run.schema.json");
     let request = json!({
         "type":"run", "run_id":"synthetic", "provider":"claude", "cwd":"/w", "prompt":"Fixture",
-        "permissions":"app_tools","deadline_seconds": 1, "host_policy_attested":true,
+        "permissions":"app_tools","deadline_seconds": 1,
         "app_tools":{"command":"/synthetic/server", "allowed_tools":["ping"]}
     });
     assert!(run.is_valid(&request));
@@ -203,7 +203,7 @@ fn app_tools_rejects_configured_launch_fields_and_wrong_error_pairs() {
     }
     let finished = validator(&registry, "finished.schema.json");
     for (reason, correct, wrong) in [
-        ("enrollment_changed", "unsupported_setting", "provider_error"),
+        ("managed_mcp_conflict", "unsupported_setting", "provider_error"),
         ("app_server_lost", "provider_error", "unsupported_setting"),
     ] {
         let mut result = json!({"type":"finished","result":{

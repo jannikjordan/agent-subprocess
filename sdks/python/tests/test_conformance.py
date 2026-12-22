@@ -109,8 +109,6 @@ def opt_in_fields(spec: dict) -> dict:
     if "app_tools" in spec:
         from agent_subprocess import AppToolsConfig
         fields["app_tools"] = AppToolsConfig(**spec["app_tools"])
-    if "host_policy_attested" in spec:
-        fields["host_policy_attested"] = spec["host_policy_attested"]
     return {**fields, **exact_schema_fields(spec)}
 
 

@@ -198,8 +198,7 @@ class RunRequest(_ModelSelection, _RunInput):
     Only qualified ephemeral routes can launch. Optional approval policies and
     native deltas require their own qualification; request deltas explicitly with
     answer_deltas=True. Use events and reply for manual cards.
-    The app_tools profile takes an AppToolsConfig and requires explicit
-    host_policy_attested=True on a supervisor-enrolled worker.
+    The app_tools profile takes an AppToolsConfig naming one app MCP server.
     An excluded schema, report, delta or turn limit raises `RunSettingError` when the operation
     starts, before a handle or event exists. Catch around `client.run`,
     `client.start` context entry or direct `Session` construction.
@@ -222,7 +221,6 @@ class RunRequest(_ModelSelection, _RunInput):
     max_turns: int | None = field(default=None, kw_only=True)
 
     app_tools: AppToolsConfig | None = field(default=None, repr=False, kw_only=True)
-    host_policy_attested: bool = field(default=False, kw_only=True)
 
     max_used_percent: Mapping[RateLimitKind, float] | None = field(default=None, kw_only=True)
     on_unavailable: Literal["refuse", "allow"] = field(default="refuse", kw_only=True)

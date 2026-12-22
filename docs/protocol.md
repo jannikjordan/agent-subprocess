@@ -1796,15 +1796,16 @@ for admission and recovery.
 
 A core that implements the app profile advertises `app_tools` in
 `hello.features`. Require it before sending a run with
-`permissions: "app_tools"`, `host_policy_attested: true` and
+`permissions: "app_tools"` and
 `app_tools: {command, args, allowed_tools, native_tools}`. The latter two
 lists refer to the unqualified app MCP tool names and exact native tool
 names respectively. `args` and the native list default to empty. The
-profile accepts ephemeral Claude runs only. Both app config fields are
-exclusive to this profile and are forbidden on `open_session`.
+profile accepts ephemeral Claude runs only. `app_tools` is
+exclusive to this profile and is forbidden on `open_session`.
 
-The core assigns the MCP server `app` and checks same-process
-`initialize` and `mcp_status` replies before writing the user frame.
+The core starts the MCP server `app` itself and relays authorized calls
+over Claude's control channel. It checks same-process `initialize` and
+`mcp_status` replies and the MCP handshake before writing the user frame.
 The profile opts into `event(kind="app_tool")` with
 `app_tool: {name, call_id, phase, is_error?}`. Result phases include
 `is_error`. Call and denial phases omit it.

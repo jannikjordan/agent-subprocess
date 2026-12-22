@@ -7,7 +7,7 @@ Start with the [offline example](../examples/python/analysis_job/README.md).
 It loads a file, starts a fake CLI and prints the result. Use it to check
 your Python SDK and core setup before signing in to a provider.
 
-The subscription usage guard, image input, Claude app tools on Linux, and
+The subscription usage guard, image input, Claude app tools, and
 SDK-managed CLI installation on macOS are unavailable in this release.
 They are deferred to 0.13.0.
 
