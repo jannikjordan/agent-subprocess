@@ -656,8 +656,9 @@ record the tested CLI versions and results for each operating system.
 Check the selected worker before opening a run or granting app authority.
 Await `Client.list_providers(operation="run")` and inspect the Claude
 entry's `feature_status(operation="run", permissions="app_tools")`. The
-profile is unavailable in this release. The transport support in the
-core handshake is independent of route availability.
+profile is available on Linux x86-64. Other platforms refuse it until their
+[live rows](verification.md#claude-app-tools) pass. The transport support in
+the core handshake is independent of route availability.
 
 The core starts the app server and forwards only the tools you list. Give
 the server an executable that speaks MCP over stdio and exits when its stdin

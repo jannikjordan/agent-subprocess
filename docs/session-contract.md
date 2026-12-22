@@ -1015,7 +1015,7 @@ and lifecycle notices, before, during and after the turn. The core ignores
 them, including types it does not know, and publishes nothing about them.
 An unknown control request, a background task or a record of any type that
 names a different permission mode still ends the run. More than 65,536
-ignored records end it too.
+ignored records end it too. `keep_alive` lines do not count toward that limit.
 
 A call reaches the app only while the turn is open, between a valid init and
 the turn's result. Its tool-use ID must come from an earlier Claude record of

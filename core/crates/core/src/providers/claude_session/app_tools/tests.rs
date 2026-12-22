@@ -700,6 +700,39 @@ fn app_tools_calls_ignore_unknown_stream_events() {
 }
 
 #[test]
+fn app_tools_every_background_task_record_is_turn_data() {
+    for subtype in [
+        "task_started",
+        "task_progress",
+        "task_updated",
+        "task_notification",
+    ] {
+        let record = json!({"type":"system", "subtype":subtype});
+        assert!(carries_turn("system", &record), "{subtype}");
+    }
+}
+
+#[tokio::test]
+async fn app_tools_heartbeats_do_not_count_as_informational_records() {
+    let mut script = starting();
+    script.extend([
+        response(json!({"mcpServers":[server("connected")]})),
+        json!({"expect":{"type":"user"}}),
+    ]);
+    let fake = Fake::new(script);
+    update(&fake, |scenario| {
+        let steps = scenario["session"]["script"].as_array_mut().unwrap();
+        steps.extend([
+            init(&fake, &[]),
+            json!({"stdout":"{\"type\":\"keep_alive\"}\n", "repeat":MAX_IGNORED + 1}),
+            result(),
+        ]);
+    });
+    let (result, _) = fake.run().await;
+    assert_eq!(result["status"], "succeeded", "{result:?}");
+}
+
+#[test]
 fn app_tools_raw_frame_rejects_duplicate_and_unknown_config_members() {
     let fake = Fake::new(vec![]);
     let mut frame = fake.request.clone();

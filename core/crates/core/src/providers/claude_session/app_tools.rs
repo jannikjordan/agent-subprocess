@@ -796,7 +796,8 @@ impl Turn<'_> {
                     }
                     check_mode(&frame)?;
                     if !carries_turn(kind, &frame) {
-                        ignored += 1;
+                        // A long healthy run sends any number of heartbeats.
+                        ignored += u32::from(kind != "keep_alive");
                         if ignored > MAX_IGNORED {
                             return Err(Failure::protocol("Claude sent too many informational app_tools records.").into());
                         }
@@ -958,7 +959,9 @@ fn carries_turn(kind: &str, frame: &Value) -> bool {
             true
         }
         // A background task is tool activity.
-        "system" => matches!(frame["subtype"].as_str(), Some("init" | "task_started")),
+        "system" => frame["subtype"]
+            .as_str()
+            .is_some_and(|subtype| subtype == "init" || subtype.starts_with("task_")),
         _ => kind.starts_with("control_"),
     }
 }
