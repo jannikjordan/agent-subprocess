@@ -145,12 +145,22 @@ impl Retention {
     }
 }
 
+// Provider, OS and turn_usage/<profile>/<retention>/<approval mode>.
+// Add a row only after the SDK live scenario passes on that route.
+const TURN_USAGE_ROWS: &[(Provider, &str, &str)] = &[];
+
 /// The interactive cells enabled on this worker, independent of installation.
 pub(crate) fn inventory_interactive(provider: Provider) -> Vec<&'static str> {
     [INTERACTIVE]
         .into_iter()
         .chain(PERMISSION_MODES.iter().map(|(_, feature)| *feature))
         .filter(|feature| supports(provider, feature))
+        .chain(TURN_USAGE_ROWS.iter().filter_map(|&(candidate, os, route)| {
+            (candidate == provider
+                && crate::platform::current().is_some_and(|platform| platform.name() == os)
+                && !hooks::evidence_off(provider.name(), crate::run_usage::TURN_USAGE))
+                .then_some(route)
+        }))
         .collect()
 }
 

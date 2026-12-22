@@ -262,6 +262,11 @@ impl Connection<'_> {
             self.send_all(replies)?;
             return Ok(!relayed);
         }
+        if frame["type"] == "result"
+            && frame.as_object().is_some_and(|result| !crate::run_usage::claude_invocation(result))
+        {
+            return Ok(false);
+        }
         let step = self.check_app_frame(frame).await?;
         Ok(matches!(step, Step::Opened(_) | Step::Record))
     }

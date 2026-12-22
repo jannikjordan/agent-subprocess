@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 #[path = "codex_session/interactions.rs"]
 mod interactions;
+#[path = "codex_session/turn_usage.rs"]
+mod turn_usage;
 
 const ID: &str = "00000000-0000-7000-8000-00000000c0de";
 const OTHER_ID: &str = "00000000-0000-7000-8000-00000000c0df";
@@ -178,6 +180,12 @@ fn expect_thread(work: &Workspace, resume: bool, plan: bool) -> Value {
     }
     json!({"exact":true, "expect":{"id":4, "params":params,
         "method":if resume {"thread/resume"} else {"thread/start"}}})
+}
+
+fn expect_cold_open(work: &Workspace, resume: bool) -> Value {
+    let mut step = expect_thread(work, resume, false);
+    step["expect"]["params"].as_object_mut().unwrap().remove("excludeTurns");
+    step
 }
 
 fn local_thread(work: &Workspace) -> Value {
@@ -450,7 +458,7 @@ fn codex_attestation_refuses_settings_and_captured_workspace_mismatches() {
         let mut reply = attested(&work, false);
         *reply.pointer_mut(pointer).unwrap() = value;
         let mut steps = preflight(&work, work.trusted());
-        steps.extend([expect_thread(&work, resume, false), json!({"send":reply})]);
+        steps.extend([expect_cold_open(&work, resume), json!({"send":reply})]);
         let extra = if resume {
             json!({"resume_session_id":ID})
         } else {
@@ -521,7 +529,7 @@ fn codex_resume_classifies_only_the_native_writer_conflict_for_this_id() {
         let work = Workspace::new();
         let mut steps = preflight(&work, work.trusted());
         steps.extend([
-            expect_thread(&work, true, false),
+            expect_cold_open(&work, true),
             json!({"send":{"id":4,"error":{
                 "code":rpc_code,"message":message
             }}}),
@@ -980,7 +988,7 @@ fn codex_binds_early_settings_to_the_opening_thread() {
         let work = Workspace::new();
         let mut steps = preflight(&work, work.trusted());
         steps.extend([
-            expect_thread(&work, resume, false),
+            expect_cold_open(&work, resume),
             json!({"touch":"opening"}),
             json!({"wait_for_file":"respond"}),
         ]);

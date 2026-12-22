@@ -370,6 +370,7 @@ async fn writer_verification_orders_tool_use_and_results_and_discards_on_failure
                 interrupt: None,
                 interrupt_ack: false,
                 outcome: None,
+                pending_usage: None,
             });
             if existing_call {
                 connection.receive(tool_use(), false).await.unwrap();
@@ -612,6 +613,7 @@ async fn stdout_eof_waits_for_writer_verification_and_deferred_result() {
                 interrupt: None,
                 interrupt_ack: false,
                 outcome: None,
+                pending_usage: None,
             });
             connection.configured_turn.prompt = Some("prompt-1".into());
             let release = pending_verification(&mut connection);

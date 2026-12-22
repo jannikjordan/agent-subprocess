@@ -127,7 +127,7 @@ support. [Negotiation](protocol.md#versioning)
 | `cache_write_input_tokens` | Input tokens written to cache |
 | `output_tokens` | Output tokens as counted by the provider |
 | `reasoning_tokens` | Reasoning output tokens, when reported |
-| `turns` | Native turns attributable to the run |
+| `turns` | Native turns attributable to the run or submitted prompt |
 | `tool_calls` | Tool invocations on routes with complete accounting |
 
 A zero is a reading and `None` is unknown. Follow the
@@ -495,6 +495,23 @@ policy value, plus a qualified manual route. The SDK consumes policy receipts
 without an iterator and rejects competing manual run replies. See
 [configured run policies](configured-runs.md#optional-approval-policies) for
 request settings, bounds and mixed-version refusals.
+
+### Interactive turn usage
+
+`TurnFinished.usage_summary` and `UsageUpdate.usage_summary` carry the
+same optional `RunUsage` type as one-shot runs. Use `turn_id` to associate
+a reading with its turn and replace older readings when a new one arrives.
+The terminal summary is available independently of intermediate updates.
+A late Codex update can revise the reading for an already finished turn.
+The original `TurnFinished` remains immutable. Failed and interrupted
+turns may have partial counts. An absent summary means usage is unknown
+or the core predates `turn_usage`. The legacy `UsageUpdate.usage` dictionary
+still carries provider counters, which are cumulative for Codex.
+
+Check `list_providers(operation="interactive")` and
+`feature_status(operation="interactive", ...)` for the `turn_usage` status
+on the selected route. Live qualification is pending.
+[Provider accounting](providers.md#interactive-turn-usage)
 
 ### Turns and approvals
 

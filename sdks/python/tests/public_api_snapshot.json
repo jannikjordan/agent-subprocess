@@ -3411,7 +3411,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, outcome: str, error: agent_subprocess.SessionFailure | None, next_mode: str | None = None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, outcome: str, error: agent_subprocess.SessionFailure | None, next_mode: str | None = None, usage_summary: agent_subprocess.RunUsage | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3472,6 +3472,13 @@
           {
             "name": "next_mode",
             "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "usage_summary",
+            "type": "agent_subprocess.RunUsage | None",
             "default": "None",
             "default_factory": false,
             "repr": true
@@ -3547,7 +3554,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, usage: dict[str, int] | None) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, usage: dict[str, int] | None, usage_summary: agent_subprocess.RunUsage | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3597,6 +3604,13 @@
             "default": null,
             "default_factory": false,
             "repr": false
+          },
+          {
+            "name": "usage_summary",
+            "type": "agent_subprocess.RunUsage | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
           }
         ]
       }

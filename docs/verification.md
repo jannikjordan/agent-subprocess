@@ -1676,6 +1676,21 @@ interrupt ended `interrupted`: Claude sent `init` for the prompt and then an
 aborted result. In the next turn Haiku called ping before lookup, and both
 calls belonged to the new prompt. macOS and Windows have not run.
 
+## Interactive turn usage qualification
+
+Opt-in checks in `tests/test_live_turn_usage.py` compare SDK summaries with
+native counters. Set `AGENT_SUBPROCESS_LIVE_TURN_USAGE=1`, the absolute
+`AGENT_SUBPROCESS_LIVE_SESSION_CLAUDE` and
+`AGENT_SUBPROCESS_LIVE_SESSION_CODEX` paths, and
+`AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE` to a pre-trusted scratch workspace
+with a readable file. The app-only row needs an app-session qualification
+build. Rows use Haiku or gpt-6-luna with low effort. The recorder saves numeric
+observations, and the tests print counts, booleans and outcomes. Add a route
+receipt after its row passes. Installed help was checked with Codex CLI
+0.179.0 and Claude Code 2.1.353.
+[Codex App Server protocol](https://learn.chatgpt.com/docs/app-server)
+[Claude Code stream JSON](https://code.claude.com/docs/en/headless#stream-responses)
+
 ## Subscription usage guard
 
 The guard is unavailable in this release. Claude witnesses use explicit `model="haiku"`.

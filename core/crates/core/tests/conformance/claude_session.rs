@@ -2231,3 +2231,78 @@ fn claude_close_refuses_held_approval_while_fresh_claim_is_blocked() {
     );
     work.touch("resume");
 }
+
+#[test]
+fn session_turn_usage_claude_requires_top_level_prompt_attestation() {
+    let capture = |text, session| {
+        let mut step = user(text, session);
+        step["capture"] = json!({"prompt":"/uuid"});
+        step
+    };
+    let reading = |number, input, cache_read, cache_write, output, turns, error| {
+        json!({"type":"result", "uuid":format!("result-{number}"), "session_id":ID,
+            "user_message_uuid":{"$var":"prompt"}, "is_error":error,
+            "subtype":if error {"error_during_execution"} else {"success"},
+            "num_turns":turns, "usage":{"input_tokens":input,"cache_read_input_tokens":cache_read,
+                "cache_creation_input_tokens":cache_write,"output_tokens":output},
+            "modelUsage":{"unused":{"inputTokens":9999}},
+        })
+    };
+    let mut child = reading(1, 900, 800, 700, 600, 5, false);
+    child["parent_tool_use_id"] = json!("child");
+    let mut replay = reading(2, 900, 800, 700, 600, 5, false);
+    replay["isReplay"] = json!(true);
+    let mut other = reading(3, 900, 800, 700, 600, 5, false);
+    other["user_message_uuid"] = json!("old-prompt");
+    let mut no_prompt = reading(6, 90, 80, 70, 60, 5, false);
+    no_prompt.as_object_mut().unwrap().remove("user_message_uuid");
+    let mut interrupted = reading(7, 0, 0, 0, 0, 1, true);
+    interrupted["terminal_reason"] = json!("aborted_streaming");
+    let mut steps = initialize(Some("default"));
+    steps.extend([
+        capture("one", "default"), init("default"), send(child), send(replay), send(other),
+        send(reading(4, 15, 20, 7, 6, 2, false)),
+        capture("two", ID), init("default"), send(reading(4, 999, 999, 999, 999, 9, false)),
+        send(reading(5, 2, 30, 0, 10, 1, true)),
+        capture("unmatched", ID), init("default"), send(no_prompt),
+        capture("interrupt", ID), init("default"),
+        json!({"touch":"interrupt-prompt-read"}),
+    ]);
+    steps.extend(interrupt(4));
+    steps.push(send(interrupted));
+    let work = Workspace::new();
+    let mut core = work.open(&work.script(steps, "manual", false), json!({}));
+    session(&core, "awaiting_attestation", "ask");
+    let counts = |input, cached, writes, output, turns| json!({
+        "input_tokens":input,"cached_input_tokens":cached,"cache_write_input_tokens":writes,
+        "output_tokens":output,"turns":turns,"reasoning_tokens":null,"tool_calls":null,
+    });
+    for (text, outcome, expected) in [
+        ("one", "completed", counts(15, 20, 7, 6, 2)),
+        ("two", "failed", counts(2, 30, 0, 10, 1)),
+        ("unmatched", "completed", Value::Null),
+        ("interrupt", "interrupted", Value::Null),
+    ] {
+        prompt(&mut core, text, text);
+        if text == "interrupt" {
+            work.wait("interrupt-prompt-read");
+            core.send(&json!({"type":"interrupt","command_id":"stop"}));
+        }
+        let terminal = until(&core, |frame| frame["kind"] == "turn_finished");
+        assert_eq!(terminal["data"]["outcome"], outcome, "{terminal}");
+        assert_eq!(terminal["data"]["usage_summary"], expected, "{terminal}");
+    }
+    work.close_after_output(&mut core, false);
+    finish(core, None, "usage");
+
+    let work = Workspace::new();
+    let mut steps = initialize(Some("default"));
+    steps.extend([capture("resumed", ID), init("default"), send(reading(8, 3, 40, 4, 11, 1, false))]);
+    let mut core = work.open(&work.script(steps, "manual", true), json!({"resume_session_id":ID,"model":"claude-haiku-5-5"}));
+    session(&core, "awaiting_attestation", "ask");
+    prompt(&mut core, "resumed", "resumed");
+    let terminal = until(&core, |frame| frame["kind"] == "turn_finished");
+    assert_eq!(terminal["data"]["usage_summary"], counts(3, 40, 4, 11, 1), "{terminal}");
+    work.close_after_output(&mut core, true);
+    finish(core, None, "usage");
+}

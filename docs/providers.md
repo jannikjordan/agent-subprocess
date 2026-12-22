@@ -36,6 +36,7 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Ephemeral interactive `ask` with `auto_deny`](verification.md#interactive-approval-policy-qualification) | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
+| [Interactive turn usage](#interactive-turn-usage) | P | P | P | P | P | P |
 | [Claude app tools](#app-tool-runs), Linux on x86-64 | P | R | S | R | P | R |
 | [Claude app tool sessions](session-contract.md#app-tools-in-interactive-sessions), Linux on x86-64 | P | R | S | R | P | R |
 | [Typed run tool inventory](#run-tool-inventory), Linux on x86-64 | N | U | S | U | N | U |
@@ -725,6 +726,22 @@ default options for its profile and retention. Schema, reports, explicit
 deltas, native tool selections and approval policies need separate evidence.
 Missing evidence leaves counts opportunistic. The `workspace_read` profile
 is limited to macOS. [Live verification matrix](verification.md#run-usage-qualification)
+
+## Interactive turn usage
+
+Claude uses the result that identifies the submitted prompt in the attested
+session. It reads cache hits, cache writes and native turns from that result.
+The summary covers the main loop, including in app-only sessions. Error
+results with token counts can provide a lower bound.
+
+Codex subtracts the preceding boundary from the latest cumulative sample for
+the turn. A late sample can update the previous turn's usage until the next
+turn reports its first sample. The original turn result stays fixed. Later
+arrivals can make affected fields unknown on the new turn. A cold resume
+can use a replay that matches the final completed turn in the resume reply.
+Without that replay, the first turn can establish the next boundary.
+Repeats with no growth, including interrupts and standalone compaction,
+have unknown usage. In-turn compaction and subagent usage await qualification.
 
 ## Native turn limit
 

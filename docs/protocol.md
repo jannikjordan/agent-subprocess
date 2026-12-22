@@ -154,6 +154,10 @@ run members.
   [opening](#opening) for retention checks. The release does not implement
   `reports` or `output_schema`. Later cores list both; see
   [structured output](#structured-output) and [task reports](#task-reports).
+- `turn_usage` advertises optional `usage_summary` on session `usage` and
+  `turn_finished` event data. Both use the shared `run_usage` schema.
+  A missing summary indicates unknown usage. The feature bit describes
+  the wire fields, and interactive inventory carries route qualification.
 
 A usage event replaces the previous reading. An all-null observation clears
 it. The core retains accepted accounting before trying to enqueue the event

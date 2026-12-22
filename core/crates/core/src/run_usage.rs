@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
 
 pub(crate) const RUN_USAGE: &str = "run_usage";
+pub(crate) const TURN_USAGE: &str = "turn_usage";
 pub(crate) const LIVE_USAGE: &str = "live_usage";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -21,6 +22,23 @@ pub(crate) struct RunUsage {
 impl RunUsage {
     pub(crate) fn known(self) -> Option<Self> {
         (self != Self::default()).then_some(self)
+    }
+
+    pub(crate) fn claude_turn(result: &Map<String, Value>) -> Option<Self> {
+        let usage = Self::claude(result);
+        let any_tokens = [
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.cache_write_input_tokens,
+            usage.output_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|count| count > 0);
+        if result.get("is_error").and_then(Value::as_bool) == Some(true) && !any_tokens {
+            return None;
+        }
+        usage.known()
     }
 
     pub(crate) fn claude(result: &Map<String, Value>) -> Self {
@@ -200,6 +218,10 @@ impl CumulativeUsage {
         });
     }
 
+    pub(crate) fn live_totals(&self) -> Totals {
+        self.live
+    }
+
     pub(crate) fn final_totals(&self) -> Totals {
         self.final_totals
     }
@@ -253,13 +275,19 @@ impl ThreadUsage {
     }
 
     fn project(&self, total: Totals, turns: Option<u64>) -> RunUsage {
+        total.delta(self.baseline, turns)
+    }
+}
+
+impl Totals {
+    fn delta(self, baseline: Self, turns: Option<u64>) -> RunUsage {
         let [
             input_tokens,
             cached_input_tokens,
             cache_write_input_tokens,
             output_tokens,
             reasoning_tokens,
-        ] = std::array::from_fn(|index| total.0[index]?.checked_sub(self.baseline.0[index]?));
+        ] = std::array::from_fn(|index| self.0[index]?.checked_sub(baseline.0[index]?));
         RunUsage {
             input_tokens,
             cached_input_tokens,
@@ -269,6 +297,98 @@ impl ThreadUsage {
             turns,
             ..RunUsage::default()
         }
+    }
+}
+
+/// A completed turn stays eligible for correction until a new turn reports usage.
+#[derive(Default)]
+pub(crate) struct InteractiveUsage {
+    totals: CumulativeUsage,
+    baseline: Totals,
+    sampled: bool,
+    ambiguous: usize,
+    previous: Option<Boundary>,
+}
+
+struct Boundary {
+    id: u64,
+    native: String,
+    baseline: Totals,
+    total: Totals,
+    completed: bool,
+    ambiguous: usize,
+}
+
+impl InteractiveUsage {
+    pub(crate) fn seed(&mut self, baseline: Totals) {
+        self.baseline = baseline;
+        self.totals.high_water = baseline;
+    }
+
+    pub(crate) fn sample(&mut self, total: Totals) -> Option<RunUsage> {
+        self.sampled = true;
+        self.totals.record_counts(total);
+        self.summary(false)
+    }
+
+    pub(crate) fn summary(&self, completed: bool) -> Option<RunUsage> {
+        if !self.sampled {
+            return None;
+        }
+        Self::project(self.totals.live, self.baseline, self.ambiguous, completed)
+    }
+
+    pub(crate) fn finish(&mut self, id: u64, native: String, completed: bool) {
+        let total = if self.sampled { self.totals.live } else { Totals::default() };
+        self.previous = Some(Boundary {
+            id, native, baseline: self.baseline, total, completed, ambiguous: self.ambiguous,
+        });
+        self.baseline = total;
+        self.sampled = false;
+        self.ambiguous = 0;
+    }
+
+    pub(crate) fn late(&mut self, native: &str, total: Totals) -> Option<(u64, Option<RunUsage>)> {
+        let previous = self.previous.as_mut().filter(|previous| previous.native == native);
+        if self.sampled || previous.is_none() {
+            // An unowned total can reveal growth (for example during a native compact
+            // turn), but cannot establish a boundary for submitted prompts.
+            let boundary = previous.as_ref().map_or(self.baseline, |previous| previous.total);
+            for (index, (next, last)) in total.0.into_iter().zip(boundary.0).enumerate() {
+                let affected = if previous.is_some() {
+                    next != last
+                } else {
+                    next.zip(last).is_some_and(|(next, last)| next > last)
+                };
+                if affected {
+                    self.ambiguous |= 1 << index;
+                }
+            }
+            return None;
+        }
+        let previous = previous.expect("matching boundary");
+        let verified = self.totals.high_water.verify(total);
+        if verified == previous.total {
+            return None;
+        }
+        previous.total = verified;
+        self.baseline = verified;
+        Some((previous.id, Self::project(
+            verified, previous.baseline, previous.ambiguous, previous.completed,
+        )))
+    }
+
+    pub(crate) fn ambiguous(&mut self) {
+        self.ambiguous = usize::MAX;
+    }
+
+    fn project(total: Totals, baseline: Totals, ambiguous: usize, completed: bool) -> Option<RunUsage> {
+        let total = Totals(std::array::from_fn(|index| {
+            total.0[index].filter(|_| ambiguous & (1 << index) == 0)
+        }));
+        total.0.iter().zip(baseline.0)
+            .any(|(next, last)| next.zip(last).is_some_and(|(next, last)| next > last))
+            .then(|| total.delta(baseline, completed.then_some(1)))
     }
 }
 

@@ -35,6 +35,7 @@ from ._wire import (
     _one_of,
     _provider,
     _RUN_ID,
+    _USAGE_SUMMARY,
     _validate,
     _whole,
     _working_directory,
@@ -186,6 +187,7 @@ _COMMANDS = {
             ),
             required=False,
         ),
+        "usage_summary": _USAGE_SUMMARY,
         "next_mode": Field(_IDENTIFIER, required=False),
     },
     "interrupt": {},
@@ -344,7 +346,7 @@ _DATA = {
         },)),
         "truncated": _TRUNCATED,
     },
-    "usage": {"usage": _USAGE},
+    "usage": {"usage": _USAGE, "usage_summary": _USAGE_SUMMARY},
     "title": _TITLE,
     "notice": {
         "reason": Field(_one_of(*tables.NOTICE_REASONS)),
@@ -357,6 +359,7 @@ _DATA = {
     },
     "turn_finished": {
         "outcome": Field(_one_of(*tables.TURN_OUTCOMES)), "error": _ERROR,
+        "usage_summary": _USAGE_SUMMARY,
         "next_mode": Field(_one_of(*tables.PLAN_EXIT_MODES), required=False),
     },
 }

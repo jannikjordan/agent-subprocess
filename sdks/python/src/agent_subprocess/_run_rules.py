@@ -630,6 +630,9 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
     admission_names = ("usage_headroom", "image_input")
     retention = "resume" if resume else session
 
+    def turn_usage_verified(profile, keep, mode):
+        return f"turn_usage/{profile}/{keep}/{mode}" in facts.get("evidence", ())
+
     if permissions == "app_tools":
         problem, minimum = facts.get("app_tools", (None, None))
         reason = "unqualified_platform"
@@ -639,7 +642,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         route = "session" if interactive else "run"
         if info.provider != "claude":
             problem, reason = f"The app_tools profile requires a Claude {route}.", "unsupported_route"
-        elif retention != "ephemeral" or selected or native_tools or approval_mode != "ask":
+        elif retention != "ephemeral" or set(selected) - ({"turn_usage"} if interactive else set()) or native_tools or approval_mode != "ask":
             problem, reason = f"Choose a fresh ephemeral Claude app_tools {route} with its own tool allowlists.", "unsupported_combination"
         elif not all(bit in hello for bit in required):
             problem, reason = f"Upgrade the SDK and bundled core together for {feature} support.", "worker"
@@ -647,13 +650,22 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             problem, reason = f'Request a provider inventory with operation="{operation}".', "missing_inventory"
         elif minimum is not None:
             reason = "candidate"
-        return (FeatureStatus(
+        statuses = (FeatureStatus(
             "app_tools", problem is None, "unsupported_setting" if problem else None, problem,
             minimum_version=minimum, reason=reason if problem else None,
             deferred_checks=("account", "mcp_status", "system_init") if not problem else (),
             live_verified=minimum is not None,
             eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum and not interactive else (),
         ),)
+        if interactive:
+            verified_usage = (problem is None and "turn_usage" in hello
+                              and turn_usage_verified(permissions, retention, approval_mode))
+            statuses += (FeatureStatus(
+                "turn_usage", verified_usage, None if verified_usage else "unsupported_setting",
+                None if verified_usage else "Turn usage has no live evidence for this route.",
+                live_verified=verified_usage,
+            ),)
+        return statuses
 
     def admission_status(name):
         combination = set(selected) | {name}
@@ -768,6 +780,12 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
                         return failed
                 if "approval_policy" not in hello:
                     return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
+        if "turn_usage" in names:
+            if "turn_usage" not in hello:
+                return "core_error", "Upgrade the SDK and bundled core together for turn usage."
+            if (operation != "interactive" or tools or set(names) & {"auto_approve", "auto_deny"}
+                    or not turn_usage_verified(profile, keep, approval_mode)):
+                return "unsupported_setting", "Turn usage has no live evidence for this route."
         if operation == "run" and any(x in names for x in ("auto_approve", "auto_deny")) and "approval_policy" not in hello:
             return "core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together."
         bits = [*(opts if operation == "run" else ("interactive",))]
@@ -889,6 +907,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
 
     checks = []
     for name in registry:
+        if name == "turn_usage" and operation != "interactive":
+            continue
         if name in ("model_catalog", "codex_model_aliases"):
             if operation == "run":
                 checks.append(model_status(name))
@@ -901,7 +921,7 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             checks.append(FeatureStatus(name, False, "unsupported_setting",
                                         "This combination has no verified admission route.", live_verified=False))
             continue
-        if tools and not set((*selected, name)).intersection((*_tables.RUN_USAGE_FEATURES, "max_turns")):
+        if tools and not set((*selected, name)).intersection((*_tables.RUN_USAGE_FEATURES, "max_turns", "turn_usage")):
             checks.append(native_status(name, (*selected, name), tools))
             continue
         failed = evaluate((*selected, name))
@@ -912,7 +932,8 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             message = "Codex task reports (reports) are requestable. Codex checks developer_instructions at launch."
         checks.append(FeatureStatus(name, failed is None, failed[0] if failed else None, message,
                                     facts.get("minimum_version") if operation == "interactive" and retention == "ephemeral" else None,
-                                    deferred, remedy=TURN_LIMIT_REMEDY if failed and failed[0] == "limit_unsupported" else None))
+                                    deferred, remedy=TURN_LIMIT_REMEDY if failed and failed[0] == "limit_unsupported" else None,
+                                    live_verified=failed is None if name == "turn_usage" else None))
     if operation == "run" or tools:
         for name in _NATIVE_RULES["tools"]:
             if set(selected) & set(admission_names):
