@@ -1092,7 +1092,9 @@ A delayed record that names no earlier prompt, message, call or result cannot be
 
 An interrupt revokes the turn's app calls and lets the session take a new turn
 after Claude acknowledges the interrupt and finishes the old turn. An interrupt
-before the turn starts can end that turn as `failed`. The core drops calls
+before the turn starts can end that turn as `failed`. The interrupted
+prompt stays in Claude's conversation, so a later turn can still act on it and
+call allowlisted tools. Open a new session to rule that out. The core drops calls
 it has not started writing to the server. It completes a started write and
 sends MCP cancellation for an interrupted turn. Close, cancel and
 terminal failure instead close the pipe and stop the app server. An app

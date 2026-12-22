@@ -298,14 +298,19 @@ class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTest
         async with self.app_session() as (session, stream):
             await session.send("Call the ping tool once, then reply with its code.")
             await session.interrupt()
-            ended, _ = await self.session_until(stream, "turn_finished")
+            ended, calls = await self.session_until(stream, "turn_finished")
             print("early interrupt outcome:", ended.outcome)
             self.assertIn(ended.outcome, ("interrupted", "failed"))
-            await self.completed_app_turn(session, stream, "lookup")
+            self.assertEqual((calls, self.app_calls()), ([], []))
+            # The interrupted prompt stays in Claude's conversation, so Claude
+            # may also call ping in this turn.
+            await session.send("Use the lookup tool exactly once in this turn.")
+            ended, calls = await self.session_until(stream, "turn_finished")
+            self.assertEqual(ended.outcome, "completed")
+            names = [call.tool for call in calls if call.status == "completed"]
+            self.assertIn(names, (["lookup"], ["ping", "lookup"], ["lookup", "ping"]))
+            self.assertEqual(self.app_calls(), names)
             await self.close_app_session(session, stream)
-        calls = self.app_calls()
-        print("early interrupt app calls:", json.dumps(calls))
-        self.assertIn(calls, (["lookup"], ["ping", "lookup"]))
 
     async def test_session_close_mid_call(self):
         async with self.app_session(server="hang_ping") as (session, stream):
