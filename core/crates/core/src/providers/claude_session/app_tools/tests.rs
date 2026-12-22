@@ -725,6 +725,9 @@ async fn app_tools_heartbeats_do_not_count_as_informational_records() {
         steps.extend([
             init(&fake, &[]),
             json!({"stdout":"{\"type\":\"keep_alive\"}\n", "repeat":MAX_IGNORED + 1}),
+            // Settle the poll of this turn. The run waits for its reply.
+            expect("mcp_status"),
+            response(json!({"mcpServers":[server("connected")]})),
             result(),
         ]);
     });
@@ -993,6 +996,7 @@ async fn app_tools_discovery_probes_without_a_session() {
                 fake.environment(),
                 discovery(
                     Provider::Claude,
+                    Route::Run,
                     platform::current().unwrap(),
                     Some(&argv),
                     &stop,

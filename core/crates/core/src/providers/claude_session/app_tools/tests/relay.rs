@@ -1,5 +1,6 @@
 //! Authorization and write ordering without processes.
 
+use super::super::calls::Calls;
 use super::super::fence::Fence;
 use super::super::relay::{self, Pending, Relay};
 use super::super::server::{self, Catalog, Job, Outcome, Reply};

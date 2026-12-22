@@ -1,9 +1,8 @@
 //! The app's stdio MCP server: a child of the core, reached only through this module.
 
 use super::fence::{Fence, Revoked};
-use super::{Config, ToolEvent, app_failure};
+use super::{Config, Events, ToolEvent, app_failure};
 use crate::failure::{Failure, Result};
-use crate::protocol::{RunEvent, Writer};
 use crate::session::transport::{Input, Reader, poll_frame};
 use crate::tool_inventory::label;
 use serde_json::{Value, json};
@@ -46,7 +45,7 @@ pub(super) enum Job {
 }
 
 /// A `result` or `error` member for one handed-over call.
-pub(super) struct Reply {
+pub(in crate::providers::claude_session) struct Reply {
     pub(super) id: u64,
     pub(super) outcome: Outcome,
 }
@@ -96,7 +95,7 @@ impl Port {
         output: impl AsyncRead + Unpin,
         fence: &Fence,
         config: &Config,
-        events: &Writer,
+        events: &dyn Events,
     ) -> Result<Infallible> {
         let mut peer = Peer {
             outbox: Outbox {
@@ -382,7 +381,7 @@ struct Outbox<'a, W: Input> {
     offset: usize,
     /// The session is over. A started frame stays incomplete.
     closed: bool,
-    events: &'a Writer,
+    events: &'a dyn Events,
 }
 
 impl<W: Input> Outbox<'_, W> {
@@ -420,7 +419,7 @@ impl<W: Input> Outbox<'_, W> {
                 let started = *offset > 0;
                 if started {
                     // Published under the fence, so a revocation reports after it.
-                    events.event(RunEvent::AppTool(event.clone()));
+                    events.app_tool(event.clone());
                 }
                 (attempt, started)
             }),

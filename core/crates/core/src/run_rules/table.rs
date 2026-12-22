@@ -16,6 +16,7 @@ pub(crate) const CONFIGURED_CONSENT: &str = "Configured runs require workspace_t
 pub(crate) const CONFIGURED_SHAPE: &str = "Configured runs require session=\"ephemeral\", omit resume_session_id, output_schema and reports. Request answer_deltas=True only on a worker with verified configured delta support.";
 pub(crate) const CONFIGURED_TIMEOUT: &str = "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.";
 pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[("linux", "x64", [2, 1, 353])];
+pub(crate) const APP_TOOLS_SESSION_ROUTES: &[(&str, &str, [u32; 3])] = &[];
 #[cfg(target_os = "macos")]
 pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &["claude", "codex"];
 pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[

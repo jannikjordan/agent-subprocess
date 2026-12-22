@@ -1,14 +1,17 @@
 //! The one revocation point between Claude's stdout reader and the app server's stdin.
 
 use crate::process::Stop;
+use crate::session::ProviderEvents;
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 
 #[derive(Default)]
 struct State {
     ended: bool,
+    /// The session turn that may hand over calls.
+    turn: u64,
     /// Authorized calls whose first byte is still unwritten.
     waiting: HashSet<u64>,
 }
@@ -27,7 +30,9 @@ pub(super) struct Fence {
     state: Mutex<State>,
     ended: Notify,
     stop: Stop,
-    deadline: Instant,
+    deadline: Option<Instant>,
+    /// A session revokes a turn or its input here before its driver hears of it.
+    session: Option<Arc<ProviderEvents>>,
 }
 
 impl Fence {
@@ -36,8 +41,24 @@ impl Fence {
             state: Mutex::default(),
             ended: Notify::new(),
             stop,
-            deadline,
+            deadline: Some(deadline),
+            session: None,
         }
+    }
+
+    /// Follow a session's interrupts, timeouts and close instead of a deadline.
+    pub(super) fn for_session(stop: Stop, session: Arc<ProviderEvents>) -> Self {
+        Self {
+            state: Mutex::default(),
+            ended: Notify::new(),
+            stop,
+            deadline: None,
+            session: Some(session),
+        }
+    }
+
+    pub(super) fn begin_turn(&self, turn: u64) {
+        self.state.lock().unwrap().turn = turn;
     }
 
     pub(super) fn permit(&self, call: u64) {
@@ -60,7 +81,7 @@ impl Fence {
     pub(super) async fn over(&self) {
         tokio::select! {
             () = self.stop.wait() => {}
-            () = sleep_until(self.deadline) => {}
+            () = sleep_until(self.deadline.unwrap_or_else(Instant::now)), if self.deadline.is_some() => {}
             () = self.ended.notified() => {}
         }
     }
@@ -71,7 +92,7 @@ impl Fence {
 
     /// Run one write attempt while no revocation can take effect.
     pub(super) fn write<T>(&self, attempt: impl FnOnce() -> T) -> Result<T, Revoked> {
-        self.enter(|_| Ok(attempt()))
+        self.enter(false, |_| Ok(attempt()))
     }
 
     /// Attempt the first write of a call. `attempt` also says whether the pipe
@@ -81,7 +102,7 @@ impl Fence {
         call: u64,
         attempt: impl FnOnce() -> (T, bool),
     ) -> Result<T, Revoked> {
-        self.enter(|state| {
+        self.enter(true, |state| {
             if !state.waiting.contains(&call) {
                 return Err(Revoked::Call);
             }
@@ -93,13 +114,31 @@ impl Fence {
         })
     }
 
-    fn enter<T>(&self, run: impl FnOnce(&mut State) -> Result<T, Revoked>) -> Result<T, Revoked> {
+    fn enter<T>(
+        &self,
+        starts_call: bool,
+        run: impl FnOnce(&mut State) -> Result<T, Revoked>,
+    ) -> Result<T, Revoked> {
         let mut state = self.state.lock().unwrap();
-        self.stop.with_reason(|reason| {
-            if state.ended || reason.is_some() || Instant::now() >= self.deadline {
-                return Err(Revoked::Session);
-            }
-            run(&mut state)
+        let turn = starts_call.then_some(state.turn);
+        let run = || {
+            self.stop.with_reason(|reason| {
+                let expired = self.deadline.is_some_and(|by| Instant::now() >= by);
+                if state.ended || reason.is_some() || expired {
+                    return Err(Revoked::Session);
+                }
+                run(&mut state)
+            })
+        };
+        let Some(session) = &self.session else {
+            return run();
+        };
+        session.while_active(turn, run).unwrap_or_else(|| {
+            // Only an ended turn leaves the session's other writes allowed.
+            Err(match session.while_active(None, || ()) {
+                Some(()) => Revoked::Call,
+                None => Revoked::Session,
+            })
         })
     }
 }

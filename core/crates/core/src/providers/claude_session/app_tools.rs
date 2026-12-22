@@ -1,16 +1,18 @@
-//! Fresh Claude print runs that reach one app MCP server through the core.
+//! Claude processes that reach one app MCP server through the core.
 //!
 //! The core starts the server itself and answers Claude's MCP traffic on the
 //! CLI control channel. It verifies the inventory before it releases the prompt.
 
 mod calls;
 mod fence;
+mod guard;
 mod relay;
 mod server;
+pub(crate) mod session;
 
-use calls::Calls;
 pub(crate) use calls::ToolEvent;
 use fence::Fence;
+use guard::{Guard, Step};
 use relay::Relay;
 
 use super::{STORE_FAILURE, codec, configured, read_failure};
@@ -19,23 +21,23 @@ use crate::compat::Installation;
 use crate::failure::{Failure, Result};
 use crate::platform;
 use crate::process::{self, Spec, Stop};
-use crate::protocol::{RunEvent, RunFrame, Writer};
+use crate::protocol::{ModelSelection, RunEvent, RunFrame, Writer};
 use crate::providers::{
     CLAUDE_READ_TOOLS, Decoder, EventKind, Launch, Permission, Provider, Session,
 };
 use crate::session::{CONTROL_QUEUE, CONTROL_TIMEOUT, transport};
-use crate::tool_inventory::{self, ToolInventory};
+use crate::tool_inventory::ToolInventory;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 
 const POLL: Duration = Duration::from_millis(250);
@@ -59,6 +61,17 @@ const APP_PREFIX: &str = "mcp__app__";
 const MAX_LAUNCH_BYTES: usize = 8192;
 /// JSON can spell one byte with six. Any config within the launch limit fits.
 const MAX_CONFIG_BYTES: usize = 8 * MAX_LAUNCH_BYTES;
+
+/// Where the relay reports what happened to app calls.
+trait Events: Sync {
+    fn app_tool(&self, event: ToolEvent);
+}
+
+impl Events for Writer {
+    fn app_tool(&self, event: ToolEvent) {
+        self.event(RunEvent::AppTool(event));
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,12 +143,6 @@ fn server_error(active: bool) -> Failure {
 }
 
 pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<Config>, Failure> {
-    let bad_config = || {
-        Failure::new(
-            "invalid_request",
-            "Supply a valid app_tools config with an absolute command and distinct app tool names.",
-        )
-    };
     if frame.get("permissions").and_then(Value::as_str) != Some("app_tools") {
         return if frame.contains_key("app_tools") {
             Err(unsupported(
@@ -150,11 +157,10 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
             "Claude app_tools cannot be combined with max_turns.",
         ));
     }
-    if frame.get("provider").and_then(Value::as_str) != Some("claude") {
-        return Err(unsupported(
-            "The app_tools permission profile is available only with Claude.",
-        ));
-    }
+    require_claude(
+        (frame.get("provider").and_then(Value::as_str) == Some("claude"))
+            .then_some(Provider::Claude),
+    )?;
     let incompatible = [
         "resume_session_id",
         "artifact_dir",
@@ -183,6 +189,68 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
             "Claude app_tools requires a fresh ephemeral run and its own tool allowlists.",
         ));
     }
+    server_config(frame).map(Some)
+}
+
+/// Read the app config of a session, or `None` for the other profile.
+pub(crate) fn session_config(
+    provider: Provider,
+    frame: &Map<String, Value>,
+) -> std::result::Result<Option<Config>, Failure> {
+    if frame.get("permissions").and_then(Value::as_str) != Some("app_tools") {
+        return if frame.contains_key("app_tools") {
+            Err(unsupported(
+                "app_tools config requires permissions=\"app_tools\".",
+            ))
+        } else {
+            Ok(None)
+        };
+    }
+    require_claude(Some(provider))?;
+    let incompatible = [
+        "resume_session_id",
+        "title",
+        "workspace_trusted",
+        "trust_workspace",
+        "approval_mode",
+        "acknowledge_unrestricted",
+        "approval_policy",
+        "approval_timeout_seconds",
+        "env_passthrough",
+        "native_tools",
+    ];
+    if incompatible.iter().any(|key| frame.contains_key(*key))
+        || frame.get("session").and_then(Value::as_str) != Some("ephemeral")
+    {
+        return Err(unsupported(
+            "A Claude app_tools session has to be fresh and ephemeral, without trust, approval, environment or native tool settings.",
+        ));
+    }
+    let config = server_config(frame)?;
+    if !config.native_tools.is_empty() {
+        return Err(unsupported(
+            "A Claude app_tools session offers only app tools. Omit native_tools.",
+        ));
+    }
+    Ok(Some(config))
+}
+
+fn require_claude(provider: Option<Provider>) -> std::result::Result<(), Failure> {
+    if provider != Some(Provider::Claude) {
+        return Err(unsupported(
+            "The app_tools permission profile is available only with Claude.",
+        ));
+    }
+    Ok(())
+}
+
+fn server_config(frame: &Map<String, Value>) -> std::result::Result<Config, Failure> {
+    let bad_config = || {
+        Failure::new(
+            "invalid_request",
+            "Supply a valid app_tools config with an absolute command and distinct app tool names.",
+        )
+    };
     let raw = frame
         .get("app_tools")
         .and_then(Value::as_str)
@@ -215,7 +283,7 @@ pub(crate) fn config(frame: &Map<String, Value>) -> std::result::Result<Option<C
     if config.launch_bytes() > MAX_LAUNCH_BYTES {
         return Err(bad_config());
     }
-    Ok(Some(config))
+    Ok(config)
 }
 
 fn distinct(items: &[String]) -> bool {
@@ -269,18 +337,30 @@ fn launch(config: &Config, model: Option<&str>, effort: Option<&str>) -> Launch 
     Launch::new(&[], args)
 }
 
-pub(crate) fn minimum(provider: Provider, platform: platform::Platform) -> Option<[u32; 3]> {
-    (provider == Provider::Claude)
-        .then(|| crate::evidence::app_tools_minimum(platform, platform::machine()))
-        .flatten()
+/// A run and a session qualify with their own live evidence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Run,
+    Session,
 }
 
-pub(crate) fn availability_problem(provider: Provider) -> &'static str {
-    if provider == Provider::Claude {
-        "Claude app_tools is pending live qualification on this worker platform."
-    } else {
-        "The app_tools permission profile is available only with Claude."
-    }
+fn minimum(
+    provider: Provider,
+    platform: platform::Platform,
+    route: Route,
+) -> std::result::Result<[u32; 3], Failure> {
+    require_claude(Some(provider))?;
+    crate::evidence::app_tools_minimum(platform, platform::machine(), route == Route::Session)
+        .ok_or_else(|| {
+            unsupported(match route {
+                Route::Run => {
+                    "Claude app_tools is pending live qualification on this worker platform."
+                }
+                Route::Session => {
+                    "Claude app_tools sessions are pending live qualification on this worker platform."
+                }
+            })
+        })
 }
 
 pub(crate) fn requirements() -> Launch {
@@ -294,8 +374,10 @@ pub(crate) fn requirements() -> Launch {
 }
 
 /// Select a CLI that supports the whole launch and meets the minimum version.
+#[allow(clippy::too_many_arguments)]
 async fn installation<'a>(
     provider: Provider,
+    route: Route,
     platform: platform::Platform,
     executable: Option<&[String]>,
     run: &Launch,
@@ -303,8 +385,7 @@ async fn installation<'a>(
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    let minimum =
-        minimum(provider, platform).ok_or_else(|| unsupported(availability_problem(provider)))?;
+    let minimum = minimum(provider, platform, route)?;
     let account = crate::auth::account_launch(provider, probe)?;
     let installation = crate::operation::find_installation(
         provider,
@@ -325,16 +406,15 @@ async fn installation<'a>(
 
 pub(crate) async fn discovery(
     provider: Provider,
+    route: Route,
     platform: platform::Platform,
     executable: Option<&[String]>,
     stop: &Stop,
     deadline: Instant,
 ) -> Value {
-    let minimum = minimum(provider, platform);
+    let minimum = minimum(provider, platform, route);
     let probe = async {
-        if minimum.is_none() {
-            return Err(unsupported(availability_problem(provider)).into());
-        }
+        minimum.clone()?;
         let profiles = crate::platform::schema_file::profile_directory::ProfileDirectory::new()?;
         let result = process::CHILD_ENVIRONMENT
             .scope(
@@ -343,6 +423,7 @@ pub(crate) async fn discovery(
                     let probe = crate::operation::probe_directory(provider)?;
                     installation(
                         provider,
+                        route,
                         platform,
                         executable,
                         &requirements(),
@@ -359,30 +440,40 @@ pub(crate) async fn discovery(
     };
     json!({
         "problem": probe.await.err().map(|error| error.into_failure().message),
-        "minimum_version": minimum.map(|[a, b, c]| format!("{a}.{b}.{c}")),
+        "minimum_version": minimum.ok().map(|[a, b, c]| format!("{a}.{b}.{c}")),
     })
 }
 
-pub(crate) async fn run(
-    request: &RunFrame,
+/// A checked CLI, its bound store and the launch for one app process.
+struct Prepared {
+    executable: Vec<OsString>,
+    store: Store,
+    launch: Launch,
+}
+
+/// Check the CLI, the store and the subscription before anything starts.
+#[allow(clippy::too_many_arguments)]
+async fn prepare(
+    provider: Provider,
+    route: Route,
+    selection: &ModelSelection,
+    executable: Option<&[String]>,
     config: &Config,
     cwd: &Path,
-    decoder: &mut Decoder,
-    writer: &Writer,
     stop: &Stop,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<Prepared> {
     let platform = crate::operation::check_platform()?;
-    let model = request.selection.model.as_deref();
-    let effort = request.selection.effort.as_deref();
-    crate::providers::validate_model_effort(request.provider, model, effort)?;
-    let run = launch(config, model, effort);
+    let (model, effort) = (selection.model.as_deref(), selection.effort.as_deref());
+    crate::providers::validate_model_effort(provider, model, effort)?;
+    let launch = launch(config, model, effort);
     let probe = crate::operation::probe_directory(Provider::Claude)?;
     let installation = installation(
-        request.provider,
+        provider,
+        route,
         platform,
-        request.executable.as_deref(),
-        &run,
+        executable,
+        &launch,
         probe.path(),
         stop,
         deadline,
@@ -408,9 +499,23 @@ pub(crate) async fn run(
         &store,
     )
     .await?;
+    Ok(Prepared {
+        executable: installation.argv,
+        store,
+        launch,
+    })
+}
 
-    let startup = deadline.min(Instant::now() + startup_budget());
-    let fence = Fence::new(stop.clone(), deadline);
+/// Run `claude` beside the app server. The server gets its stop once `claude`
+/// is done. Return how the server ended and what `claude` returned.
+async fn beside_server<T, Fut: Future<Output = Result<T>>>(
+    config: &Config,
+    cwd: &Path,
+    fence: &Fence,
+    events: &dyn Events,
+    startup: Instant,
+    claude: impl FnOnce(server::Link) -> Fut,
+) -> (Result<()>, Result<T>) {
     let (link, port) = server::channel();
     let (halt, halted) = process::stop_channel();
     let app = Spec {
@@ -421,74 +526,119 @@ pub(crate) async fn run(
         label: hook_label!("app-server"),
     };
     let serving = process::with_server_child(app, &halted, startup, |input, output| {
-        port.serve(input, output, &fence, config, writer)
+        port.serve(input, output, fence, config, events)
     });
-    // Whether the server was already lost when Claude's exchange ended.
-    let lost = Cell::new(false);
     let claude = async {
-        let outcome = async {
-            let catalog = process::before_stop(link.catalog, stop, startup)
-                .await
-                .map_err(|failure| {
-                    if failure.code == "timeout" {
-                        server_error(false)
-                    } else {
-                        failure
-                    }
-                })?
-                .map_err(|_| server_error(false))?
-                .map_err(|failure| failure.with_reason("app_server_startup"))?;
-            verify_store(&store, startup).await?;
-            let mut turn = Turn {
-                request,
-                config,
-                cwd,
-                writer,
-                decoder,
-                stop,
-                deadline,
-                startup,
-                store,
-                relay: Relay::new(config, &fence, catalog, link.jobs),
-                replies: link.replies,
-            };
-            let spec = Spec {
-                argv: process::command(&installation.argv, run.argv()),
-                cwd: cwd.to_owned(),
-                env,
-                label: hook_label!("run"),
-            };
-            process::with_one_turn_child_diagnostics(
-                spec,
-                stop,
-                deadline,
-                |input, output| async {
-                    let outcome = turn.exchange(input, output).await;
-                    lost.set(turn.replies.is_closed());
-                    outcome
-                },
-                classify_policy_conflict,
-            )
-            .await
-        }
-        .await;
+        let outcome = claude(link).await;
         halt.request(process::StopReason::Cancel);
         outcome
     };
-    let (served, outcome) = tokio::join!(serving, claude);
-    match (outcome, served) {
+    tokio::join!(serving, claude)
+}
+
+/// Wait for the tool list of a server that finished its own startup.
+async fn catalog(
+    offer: oneshot::Receiver<std::result::Result<server::Catalog, Failure>>,
+    stop: &Stop,
+    startup: Instant,
+) -> Result<server::Catalog> {
+    Ok(process::before_stop(offer, stop, startup)
+        .await
+        .map_err(|failure| {
+            if failure.code == "timeout" {
+                server_error(false)
+            } else {
+                failure
+            }
+        })?
+        .map_err(|_| server_error(false))?
+        .map_err(|failure| failure.with_reason("app_server_startup"))?)
+}
+
+pub(crate) async fn run(
+    request: &RunFrame,
+    config: &Config,
+    cwd: &Path,
+    decoder: &mut Decoder,
+    writer: &Writer,
+    stop: &Stop,
+    deadline: Instant,
+) -> Result<()> {
+    let Prepared {
+        executable,
+        store,
+        launch,
+    } = prepare(
+        request.provider,
+        Route::Run,
+        &request.selection,
+        request.executable.as_deref(),
+        config,
+        cwd,
+        stop,
+        deadline,
+    )
+    .await?;
+    let startup = deadline.min(Instant::now() + startup_budget());
+    let fence = Fence::new(stop.clone(), deadline);
+    // Whether the server was already lost when Claude's exchange ended.
+    let lost = Cell::new(false);
+    let (executable, launch, store, fence, lost) = (&executable, &launch, &store, &fence, &lost);
+    let claude = |link: server::Link| async move {
+        let catalog = catalog(link.catalog, stop, startup).await?;
+        verify_store(store, startup).await?;
+        let relay = Relay::new(config, fence, catalog, link.jobs);
+        let mut turn = Turn {
+            request,
+            writer,
+            decoder,
+            stop,
+            deadline,
+            startup,
+            store: store.clone(),
+            guard: Guard::new(
+                config,
+                &request.selection,
+                cwd,
+                writer,
+                relay,
+                startup,
+                Some(deadline),
+            ),
+            replies: link.replies,
+        };
+        let spec = Spec {
+            argv: process::command(executable, launch.argv()),
+            cwd: cwd.to_owned(),
+            env: process::restricted_environment(),
+            label: hook_label!("run"),
+        };
+        process::with_one_turn_child_diagnostics(
+            spec,
+            stop,
+            deadline,
+            |input, output| async {
+                let outcome = turn.exchange(input, output).await;
+                lost.set(turn.replies.is_closed());
+                outcome
+            },
+            classify_policy_conflict,
+        )
+        .await
+    };
+    match beside_server(config, cwd, fence, writer, startup, claude).await {
         // The app must survive until Claude settled, also after the final answer.
-        (Ok(()), Err(_)) => Err(server_error(true).into()),
+        (Err(_), Ok(())) => Err(server_error(true).into()),
         // Claude's later complaint is then only a consequence. A server that
         // exits while Claude is cleaned up does not replace Claude's failure.
-        (Err(crate::failure::Error::Fail(failure)), Err(_))
+        (Err(_), Err(crate::failure::Error::Fail(failure)))
             if lost.get()
                 && failure.reason().is_none()
                 && matches!(failure.code, "provider_error" | "protocol_error") =>
         {
             Err(server_error(true).into())
         }
-        (outcome, _) => outcome,
+        (_, outcome) => outcome,
     }
 }
 
@@ -536,35 +686,29 @@ fn classify_policy_conflict(error: crate::failure::Error, stderr: &str) -> crate
 
 struct Turn<'a> {
     request: &'a RunFrame,
-    config: &'a Config,
-    cwd: &'a Path,
     writer: &'a Writer,
     decoder: &'a mut Decoder,
     stop: &'a Stop,
     deadline: Instant,
     startup: Instant,
     store: Store,
-    relay: Relay<'a>,
+    guard: Guard<'a>,
     replies: mpsc::Receiver<server::Reply>,
 }
 
+#[derive(Default)]
 struct Control {
     next_id: u64,
     outstanding: Option<(String, &'static str, Instant)>,
 }
 
 impl Control {
-    fn send(
-        &mut self,
-        writer: &transport::Writer,
-        subtype: &'static str,
-        deadline: Instant,
-    ) -> Result<()> {
+    fn request(&mut self, subtype: &'static str, deadline: Instant) -> Value {
         self.next_id += 1;
         let id = format!("app-tools-{}", self.next_id);
-        writer.send(codec::control(&id, subtype))?;
+        let frame = codec::control(&id, subtype);
         self.outstanding = Some((id, subtype, deadline));
-        Ok(())
+        frame
     }
 
     fn reply<'a>(&mut self, frame: &'a Value) -> Result<(&'static str, &'a Value)> {
@@ -623,161 +767,81 @@ impl Turn<'_> {
         let mut output = transport::Reader::<_, Value>::new(BufReader::new(stdout));
         let gate = Arc::new(transport::PromptGate::new(None));
         gate.attest(transport::Attestation::Pending, None);
-        let mut control = Control {
-            next_id: 0,
-            outstanding: None,
-        };
-        control.send(input.as_ref().unwrap(), "initialize", self.startup)?;
+        input.as_ref().unwrap().send(self.guard.begin())?;
         self.writer.event(RunEvent::Plain(EventKind::Started, None));
-        let mut next_status = None;
-        let mut startup_retry = FIRST_MCP_RETRY;
         let mut receipt: Option<transport::PromptReceipt> = None;
-        let mut init_by = None;
-        let mut sent = false;
-        let mut initialized = false;
-        let mut initialized_model: Option<String> = None;
         let prompt_id = codec::PromptIds::default().next();
-        let mut calls = Calls::default();
         let mut answer_bytes = 0;
         let mut ignored = 0;
-        // Claude reads stdin in order. Only a status request sent after the MCP
-        // handshake proves that Claude has read the relay's handshake replies.
-        let mut status_follows_handshake = false;
         let startup = self.startup;
         loop {
-            let now = Instant::now();
-            let expired = |limit: Option<Instant>| limit.is_some_and(|limit| now >= limit);
-            if now >= self.startup && !sent {
+            // An attested prompt still has to start before the startup deadline.
+            if receipt.is_some() && Instant::now() >= startup {
                 return Err(unsupported(
                     "Claude did not attest app_tools before the startup deadline.",
                 )
                 .into());
             }
-            if expired(init_by) && !initialized {
-                return Err(Failure::protocol(
-                    "Claude did not send app_tools system/init before its deadline.",
-                )
-                .into());
+            if let Some(request) = self.guard.tick()? {
+                input.as_ref().unwrap().send(request)?;
             }
-            let reply_by = control.outstanding.as_ref().map(|(_, _, by)| *by);
-            if expired(reply_by) {
-                return Err(if sent {
-                    server_error(true)
-                } else {
-                    unsupported("Claude did not return the required app_tools control reply.")
-                }
-                .into());
-            }
-            if expired(next_status) {
-                next_status = None;
-                if !self.decoder.terminal {
-                    let by = if sent {
-                        self.deadline.min(now + CONTROL_TIMEOUT)
-                    } else {
-                        self.startup
-                    };
-                    control.send(input.as_ref().unwrap(), "mcp_status", by)?;
-                    status_follows_handshake = self.relay.ready();
-                }
-            }
-            if self.decoder.terminal
-                && control.outstanding.is_none()
+            if self.guard.quiet()
                 && let Some(input) = input.take()
             {
                 input.finish().await?;
             }
-            let wake = [
-                next_status,
-                init_by.filter(|_| !initialized),
-                reply_by,
-                (!sent).then_some(self.startup),
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(self.deadline)
-            .min(self.deadline);
+            let wake = [self.guard.wake(), receipt.is_some().then_some(startup)]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(self.deadline)
+                .min(self.deadline);
             tokio::select! {
                 biased;
                 () = self.stop.wait() => return Err(Failure::cancelled().into()),
                 () = sleep_until(self.deadline) => return Err(Failure::timeout().into()),
-                () = sleep_until(wake) => continue,
-                accepted = poll_fn(|cx| receipt.as_mut().unwrap().started(cx)), if receipt.is_some() && !sent => {
+                () = sleep_until(wake) => {}
+                accepted = poll_fn(|cx| receipt.as_mut().unwrap().started(cx)), if receipt.is_some() => {
                     if !accepted {
                         return Err(Failure::protocol("Claude app_tools prompt release was withdrawn.").into());
                     }
-                    sent = true;
                     receipt.take();
-                    init_by = Some(self.deadline.min(Instant::now() + INIT_TIMEOUT));
+                    self.guard.prompted(prompt_id.clone());
                 }
                 failure = async { input.as_mut().unwrap().failure().await }, if input.is_some() => return Err(failure.into()),
-                reply = self.replies.recv(), if !self.decoder.terminal => {
+                reply = self.replies.recv(), if !self.guard.ended() => {
                     let reply = reply.ok_or_else(|| server_error(true))?;
-                    if let Some(answer) = self.relay.reply(reply, &mut calls, self.writer) {
+                    if let Some(answer) = self.guard.reply(reply) {
                         input.as_ref().unwrap().send(answer)?;
                     }
                 }
                 frame = poll_fn(|cx| gate.poll_stdout(&mut output, cx)) => {
                     let Some(frame) = frame.map_err(read_failure)? else {
                         gate.attest(transport::Attestation::Failed, None);
-                        if !sent {
-                            return Err(server_error(false).into());
-                        }
-                        if calls.pending() {
-                            return Err(Failure::protocol("Claude ended with pending app_tools calls.").into());
-                        }
-                        let Some(text) = &self.decoder.text else {
-                            return Err(self.decoder.error.clone().unwrap_or_else(|| Failure::protocol("Claude ended without an app_tools terminal result.")).into());
-                        };
-                        if text.trim().is_empty() && !calls.any() {
-                            return Err(Failure::protocol("Claude ended without a usable result and settled tool calls.").into());
-                        }
-                        return Ok(());
+                        return self.stdout_closed();
                     };
-                    let kind = frame["type"].as_str().ok_or_else(codec::invalid)?;
-                    if kind == "control_cancel_request" {
-                        self.relay.withdraw(&frame, &mut calls, self.writer)?;
-                        continue;
+                    let mut answers = Vec::new();
+                    let step = self.guard.receive(&frame, &mut answers)?;
+                    if frame["type"] == "result" && matches!(step, Step::Record) {
+                        // This process gets no second turn.
+                        answers.extend(self.guard.end_writes());
                     }
-                    if kind == "control_request" && frame["request"]["subtype"] == "mcp_message" {
-                        let answers = self.relay.request(&frame, &mut calls, self.writer)?;
-                        // Stdin is closed once the finished turn needs no more replies.
-                        if let Some(input) = &input {
-                            for answer in answers {
-                                input.send(answer)?;
+                    // Stdin is closed once the finished turn needs no more replies.
+                    if let Some(input) = &input {
+                        for answer in answers {
+                            input.send(answer)?;
+                        }
+                    }
+                    match step {
+                        Step::Settled => {}
+                        Step::Notice => {
+                            ignored += 1;
+                            if ignored > MAX_IGNORED {
+                                return Err(Failure::protocol("Claude sent too many informational app_tools records.").into());
                             }
                         }
-                        continue;
-                    }
-                    if kind == "control_response" {
-                        let (subtype, body) = control.reply(&frame)?;
-                        check_mode(body)?;
-                        if subtype == "initialize" {
-                            initialized_model = match body.get("model") {
-                                Some(model) => Some(tool_inventory::label(model).ok_or_else(codec::invalid)?.to_owned()),
-                                None => None,
-                            };
-                            next_status = Some(Instant::now());
-                            continue;
-                        }
-                        let inventory = ToolInventory::from_status(body).ok_or_else(|| Failure::protocol("Claude sent malformed MCP inventory."))?;
-                        let ready = status_matches(&inventory, self.config, sent || receipt.is_some())?;
-                        if ready {
-                            check_provenance(&body["mcpServers"][0])?;
-                        }
-                        // Claude's own report does not replace the observed handshake.
-                        let ready = ready && status_follows_handshake;
-                        if !ready {
-                            next_status = Some(Instant::now() + startup_retry);
-                            startup_retry = (startup_retry * 2).min(POLL);
-                        } else if !self.decoder.terminal {
-                            next_status = Some(Instant::now() + POLL);
-                        }
-                        if ready && !sent && receipt.is_none() {
-                            if self.request.inventory_events {
-                                self.writer.event(RunEvent::ToolInventory(inventory.clone()));
-                            }
-                            self.decoder.tool_inventory = Some(inventory);
+                        Step::Ready(inventory) => {
+                            self.report_inventory(inventory);
                             verify_store(&self.store, startup).await?;
                             let stop = self.stop.clone();
                             gate.set_deadline(startup);
@@ -792,162 +856,76 @@ impl Turn<'_> {
                                 },
                             )?);
                         }
-                        continue;
-                    }
-                    check_mode(&frame)?;
-                    if !carries_turn(kind, &frame) {
-                        // A long healthy run sends any number of heartbeats.
-                        ignored += u32::from(kind != "keep_alive");
-                        if ignored > MAX_IGNORED {
-                            return Err(Failure::protocol("Claude sent too many informational app_tools records.").into());
+                        Step::Opened(inventory) => {
+                            self.report_inventory(inventory);
+                            self.decoder.attest_app_init(frame["session_id"].as_str().unwrap(), frame["model"].as_str().unwrap());
+                            self.writer.event(RunEvent::Plain(EventKind::Activity, Some("turn_started".to_owned())));
                         }
-                        continue;
-                    }
-                    if !sent {
-                        return Err(Failure::protocol("Claude sent turn data before the app_tools prompt was released.").into());
-                    }
-                    if kind == "system" && frame["subtype"] == "init" {
-                        if initialized || expired(init_by) {
-                            return Err(Failure::protocol("Claude sent a repeated or late app_tools system/init.").into());
+                        Step::Late => {
+                            return Err(Failure::protocol("Claude sent a turn record after its terminal result.").into());
                         }
-                        let inventory = self.attest_init(&frame, initialized_model.as_deref())?;
-                        if self.request.inventory_events {
-                            self.writer.event(RunEvent::ToolInventory(inventory.clone()));
-                        }
-                        self.decoder.tool_inventory = Some(inventory);
-                        self.decoder.attest_app_init(frame["session_id"].as_str().unwrap(), frame["model"].as_str().unwrap());
-                        self.relay.open_turn(&mut calls);
-                        self.writer.event(RunEvent::Plain(EventKind::Activity, Some("turn_started".to_owned())));
-                        initialized = true;
-                        continue;
-                    }
-                    if !initialized {
-                        return Err(Failure::protocol("Claude sent turn data before valid app_tools system/init.").into());
-                    }
-                    let native_id = self.decoder.native_session_id.as_deref().unwrap();
-                    if (kind == "result" || frame.get("session_id").is_some()) && frame["session_id"] != native_id {
-                        return Err(mismatch("Claude reported a contradictory app_tools session ID.").into());
-                    }
-                    if codec::prompt_match(&frame, &prompt_id) == Some(false) {
-                        return Err(mismatch("Claude reported a contradictory app_tools prompt ID.").into());
-                    }
-                    self.check_turn_selection(&frame)?;
-                    if self.decoder.terminal {
-                        return Err(Failure::protocol("Claude sent a turn record after its terminal result.").into());
-                    }
-                    if kind == "result" {
-                        for answer in self.relay.finish(&mut calls, self.writer) {
-                            input.as_ref().unwrap().send(answer)?;
-                        }
-                    }
-                    calls.observe(&frame, self.config, self.writer)?;
-                    for answer in self.relay.reconcile(&mut calls, self.writer) {
-                        input.as_ref().unwrap().send(answer)?;
-                    }
-                    let before = self.decoder.usage_summary;
-                    let raw = serde_json::to_vec(&frame).map_err(|_| codec::invalid())?;
-                    if let Some((kind, value)) = self.decoder.decode(&raw)? {
-                        if matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta) {
-                            crate::operation::check_answer_bytes(value.len(), crate::operation::MAX_ANSWER_BYTES - answer_bytes)?;
-                            answer_bytes += value.len();
-                        }
-                        self.writer.event(RunEvent::Plain(kind, Some(value)));
-                    }
-                    if let Some(summary) = self.decoder.usage_summary.filter(|summary| Some(*summary) != before) {
-                        self.writer.event(RunEvent::Usage(summary));
+                        Step::Record => self.publish(&frame, &mut answer_bytes)?,
                     }
                 }
             }
         }
     }
 
-    fn check_turn_selection(&self, frame: &Value) -> Result<()> {
-        let model = self
+    fn report_inventory(&mut self, inventory: ToolInventory) {
+        if self.request.inventory_events {
+            self.writer
+                .event(RunEvent::ToolInventory(inventory.clone()));
+        }
+        self.decoder.tool_inventory = Some(inventory);
+    }
+
+    fn publish(&mut self, frame: &Value, answer_bytes: &mut usize) -> Result<()> {
+        let before = self.decoder.usage_summary;
+        let raw = serde_json::to_vec(frame).map_err(|_| codec::invalid())?;
+        if let Some((kind, value)) = self.decoder.decode(&raw)? {
+            if matches!(kind, EventKind::AnswerSnapshot | EventKind::AnswerDelta) {
+                crate::operation::check_answer_bytes(
+                    value.len(),
+                    crate::operation::MAX_ANSWER_BYTES - *answer_bytes,
+                )?;
+                *answer_bytes += value.len();
+            }
+            self.writer.event(RunEvent::Plain(kind, Some(value)));
+        }
+        if let Some(summary) = self
             .decoder
-            .actual_model
-            .as_deref()
-            .expect("attested model");
-        let models = [
-            frame.get("model"),
-            frame["message"].get("model"),
-            frame["event"]["message"].get("model"),
-        ];
-        if models.into_iter().flatten().any(|reported| {
-            // The CLI writes its own error messages without asking a model.
-            reported != "<synthetic>"
-                && !reported
-                    .as_str()
-                    .is_some_and(|reported| configured::model_matches(model, reported))
-        }) || frame
-            .get("effort")
-            .zip(self.request.selection.effort.as_deref())
-            .is_some_and(|(reported, expected)| reported != expected)
+            .usage_summary
+            .filter(|summary| Some(*summary) != before)
         {
-            return Err(
-                mismatch("Claude reported a contradictory app_tools model or effort.").into(),
-            );
+            self.writer.event(RunEvent::Usage(summary));
         }
         Ok(())
     }
 
-    fn attest_init(&self, frame: &Value, initial_model: Option<&str>) -> Result<ToolInventory> {
-        let inventory = ToolInventory::from_init(frame).ok_or_else(|| {
-            Failure::protocol("Claude sent malformed app_tools system/init inventory.")
-        })?;
-        if !status_matches(&inventory, self.config, true)?
-            || !same_names(
-                inventory.native_tools.as_deref().unwrap(),
-                &self.config.native_tools,
-            )
-            || ["skills", "slash_commands"].into_iter().any(|extra| {
-                frame
-                    .get(extra)
-                    .is_some_and(|names| !names.as_array().is_some_and(Vec::is_empty))
-            })
-            || frame["permissionMode"] != "dontAsk"
-            || frame["cwd"]
-                .as_str()
-                .is_none_or(|cwd| platform::simplify(cwd.into()) != self.cwd)
-        {
-            return Err(mismatch(
-                "Claude app_tools system/init contradicts the selected tools, mode or workspace.",
-            )
-            .into());
+    fn stdout_closed(&self) -> Result<()> {
+        if !self.guard.prompt_sent() {
+            return Err(server_error(false).into());
         }
-        if frame["apiKeySource"] != "none" {
-            return Err(Failure::new(
-                "subscription_required",
-                "Claude app_tools requires subscription authentication.",
+        if self.guard.calls.pending() {
+            return Err(Failure::protocol("Claude ended with pending app_tools calls.").into());
+        }
+        let Some(text) = &self.decoder.text else {
+            return Err(self
+                .decoder
+                .error
+                .clone()
+                .unwrap_or_else(|| {
+                    Failure::protocol("Claude ended without an app_tools terminal result.")
+                })
+                .into());
+        };
+        if text.trim().is_empty() && !self.guard.calls.any() {
+            return Err(Failure::protocol(
+                "Claude ended without a usable result and settled tool calls.",
             )
             .into());
         }
-        let model = frame["model"]
-            .as_str()
-            .filter(|model| {
-                crate::providers::is_model_token(crate::providers::Provider::Claude, model)
-            })
-            .ok_or_else(codec::invalid)?;
-        for expected in [initial_model, self.request.selection.model.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            if !configured::model_matches(expected, model) {
-                return Err(mismatch("Claude reported a different model for app_tools.").into());
-            }
-        }
-        if let (Some(expected), Some(effort)) =
-            (&self.request.selection.effort, frame.get("effort"))
-            && effort != expected
-        {
-            return Err(mismatch("Claude reported a different effort for app_tools.").into());
-        }
-        if !frame["session_id"]
-            .as_str()
-            .is_some_and(crate::providers::is_session_id)
-        {
-            return Err(codec::invalid_field("system/init.session_id").into());
-        }
-        Ok(inventory)
+        Ok(())
     }
 }
 

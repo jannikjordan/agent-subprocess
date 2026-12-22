@@ -1,14 +1,18 @@
 //! Correlate Claude tool activity without publishing tool inputs or outputs.
 
-use super::{APP_PREFIX, Config, app_name, mismatch};
-use crate::failure::{Failure, Result};
-use crate::protocol::{RunEvent, Writer};
+use super::{APP_PREFIX, Config, Events, app_name, mismatch};
+use crate::failure::{Error, Failure, Result};
+use crate::providers::claude_session::codec;
+use crate::providers::session_events;
 use crate::tool_inventory;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+/// Calls Claude can announce in one turn.
 const MAX_CALLS: usize = 4096;
+/// IDs one process can leave behind for the checks of later turns.
+const MAX_IDS: usize = 262_144;
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ToolEvent {
@@ -28,12 +32,27 @@ impl ToolEvent {
             is_error: None,
         }
     }
+
+    /// The `tool_call` event of an interactive session, without tool content.
+    pub(super) fn session_data(&self) -> Option<Value> {
+        codec::id(&self.call_id.as_str().into()).ok()?;
+        let status = match (self.phase, self.is_error) {
+            ("call", _) => "started",
+            ("denied", _) => "declined",
+            (_, Some(true)) => "failed",
+            _ => "completed",
+        };
+        Some(session_events::tool(
+            &self.call_id,
+            &self.name,
+            "mcp",
+            status,
+        ))
+    }
 }
 
 struct Call {
     name: String,
-    /// The turn whose records announced this call.
-    turn: u64,
     input: Option<String>,
     result: Option<(String, bool)>,
     denied: bool,
@@ -55,21 +74,81 @@ enum Origin {
 #[derive(Default)]
 pub(super) struct Calls {
     items: HashMap<String, Call>,
-    turn: u64,
+    /// Assistant messages of the open turn.
+    messages: HashSet<String>,
+    /// Calls, messages and results that belong to earlier turns.
+    earlier: HashSet<String>,
+    /// The partial message being streamed belongs to an earlier turn.
+    late_stream: bool,
 }
 
 impl Calls {
     /// IDs announced so far authorize nothing in the new turn.
     pub(super) fn begin_turn(&mut self) {
-        self.turn += 1;
+        self.earlier.extend(self.items.drain().map(|(id, _)| id));
+        self.earlier.extend(self.messages.drain());
+        self.late_stream = false;
+    }
+
+    /// Whether a record names a call, message or result of an earlier turn.
+    pub(super) fn is_late(&self, frame: &Value) -> bool {
+        let partial = frame["type"] == "stream_event";
+        let named = record_id(frame)
+            .into_iter()
+            .chain(call_ids(frame))
+            .any(|id| self.earlier.contains(id));
+        named || partial && self.late_stream && frame["event"]["type"] != "message_start"
+    }
+
+    /// Drop a record that fits no open turn. None of its IDs can authorize a
+    /// call later. A tool outside the allowlists still ends the run.
+    pub(super) fn expire(&mut self, frame: &Value, config: &Config) -> Result<()> {
+        if !matches!(
+            frame["type"].as_str(),
+            Some(
+                "assistant"
+                    | "user"
+                    | "stream_event"
+                    | "result"
+                    | "tool_progress"
+                    | "tool_use_summary"
+            )
+        ) {
+            return Err(unsupported_activity());
+        }
+        let used = blocks(frame)
+            .filter(|block| block["type"] == "tool_use")
+            .map(|block| &block["name"]);
+        for name in used.chain(frame.get("tool_name")) {
+            Self::tool(name.as_str().unwrap_or_default(), config)?;
+        }
+        for id in record_id(frame).into_iter().chain(call_ids(frame)) {
+            self.items.remove(id);
+            self.messages.remove(id);
+            self.room()?;
+            self.earlier.insert(id.to_owned());
+        }
+        if frame["event"]["type"] == "message_start" {
+            self.late_stream = true;
+        }
+        Ok(())
+    }
+
+    fn room(&self) -> Result<()> {
+        if self.items.len() >= MAX_CALLS
+            || self.items.len() + self.messages.len() + self.earlier.len() >= MAX_IDS
+        {
+            return Err(
+                Failure::protocol("Claude exceeded the app_tools call tracking limit.").into(),
+            );
+        }
+        Ok(())
     }
 
     /// Spend an announced ID on one request for the same tool in this turn.
     pub(super) fn claim(&mut self, id: &str, app: &str) -> bool {
-        let turn = self.turn;
         let Some(call) = self.items.get_mut(id).filter(|call| {
-            call.turn == turn
-                && call.name.strip_prefix(APP_PREFIX) == Some(app)
+            call.name.strip_prefix(APP_PREFIX) == Some(app)
                 && !call.spent
                 && !call.denied
                 && call.result.is_none()
@@ -81,7 +160,7 @@ impl Calls {
     }
 
     /// Record how the relay answered a call that reached the app.
-    pub(super) fn answered(&mut self, id: &str, app: &str, is_error: bool, writer: &Writer) {
+    pub(super) fn answered(&mut self, id: &str, app: &str, is_error: bool, writer: &dyn Events) {
         if let Some(call) = self.items.get_mut(id) {
             call.completed = !is_error;
         }
@@ -89,8 +168,12 @@ impl Calls {
     }
 
     /// Report a request the relay kept from the app server. It spends the ID
-    /// only for the tool that owns it.
-    pub(super) fn refused(&mut self, id: &str, app: &str, writer: &Writer) {
+    /// only for the tool that owns it. A call of an earlier turn is no event of
+    /// this one.
+    pub(super) fn refused(&mut self, id: &str, app: &str, writer: &dyn Events) {
+        if self.earlier.contains(id) {
+            return;
+        }
         if let Some(call) = self.items.get_mut(id)
             && call.name.strip_prefix(APP_PREFIX) == Some(app)
         {
@@ -121,10 +204,17 @@ impl Calls {
         &mut self,
         frame: &Value,
         config: &Config,
-        writer: &Writer,
+        writer: &dyn Events,
     ) -> Result<()> {
         let kind = frame["type"].as_str().unwrap_or_default();
         let bad = || Failure::protocol("Claude sent malformed app_tools call metadata.");
+        if let Some(id) = record_id(frame).filter(|id| !self.messages.contains(*id)) {
+            self.room()?;
+            self.messages.insert(id.to_owned());
+        }
+        if frame["event"]["type"] == "message_start" {
+            self.late_stream = false;
+        }
         if frame
             .get("parent_tool_use_id")
             .is_some_and(|id| !id.is_null())
@@ -198,6 +288,9 @@ impl Calls {
                     for denied in denials.as_array().ok_or_else(bad)? {
                         let name = denied["tool_name"].as_str().ok_or_else(bad)?;
                         let id = tool_inventory::label(&denied["tool_use_id"]).ok_or_else(bad)?;
+                        if self.earlier.contains(id) {
+                            continue;
+                        }
                         self.call(id, name, config, writer, true)?;
                     }
                 }
@@ -215,12 +308,7 @@ impl Calls {
                 }
             }
             // Informational records never get here.
-            _ => {
-                return Err(mismatch(
-                    "Claude reported unsupported app_tools control or system activity.",
-                )
-                .into());
-            }
+            _ => return Err(unsupported_activity()),
         }
         Ok(())
     }
@@ -240,7 +328,7 @@ impl Calls {
         &mut self,
         block: &Value,
         config: &Config,
-        writer: &Writer,
+        writer: &dyn Events,
         origin: Origin,
     ) -> Result<()> {
         let bad = || Failure::protocol("Claude sent malformed app_tools content or call metadata.");
@@ -302,20 +390,15 @@ impl Calls {
         id: &str,
         name: &str,
         config: &Config,
-        writer: &Writer,
+        writer: &dyn Events,
         denied: bool,
     ) -> Result<&mut Call> {
         let app = Self::tool(name, config)?;
-        let new = !self.items.contains_key(id);
-        if new && self.items.len() >= MAX_CALLS {
-            return Err(
-                Failure::protocol("Claude exceeded the app_tools call tracking limit.").into(),
-            );
+        if !self.items.contains_key(id) {
+            self.room()?;
         }
-        let turn = self.turn;
         let call = self.items.entry(id.to_owned()).or_insert_with(|| Call {
             name: name.to_owned(),
-            turn,
             input: None,
             result: None,
             denied: false,
@@ -323,9 +406,9 @@ impl Calls {
             refused: false,
             completed: false,
         });
-        if call.name != name || call.turn != turn {
+        if call.name != name {
             return Err(Failure::protocol(
-                "Claude reused an app_tools call ID for a different tool or turn.",
+                "Claude reused an app_tools call ID for a different tool.",
             )
             .into());
         }
@@ -345,7 +428,7 @@ impl Calls {
     }
 
     fn emit(
-        writer: &Writer,
+        writer: &dyn Events,
         app: Option<&str>,
         id: &str,
         phase: &'static str,
@@ -353,14 +436,56 @@ impl Calls {
     ) {
         // Claude can name any app tool. The event contract covers valid names.
         if let Some(app) = app.filter(|app| app_name(app)) {
-            writer.event(RunEvent::AppTool(ToolEvent {
+            writer.app_tool(ToolEvent {
                 name: app.to_owned(),
                 call_id: id.to_owned(),
                 phase,
                 is_error,
-            }));
+            });
         }
     }
+}
+
+/// The message a record belongs to, or a result's own ID.
+fn record_id(frame: &Value) -> Option<&str> {
+    match frame["type"].as_str()? {
+        "result" => frame["uuid"].as_str(),
+        "stream_event" => frame["event"]["message"]["id"].as_str(),
+        _ => frame["message"]["id"].as_str(),
+    }
+}
+
+fn blocks(frame: &Value) -> impl Iterator<Item = &Value> {
+    [&frame["message"], &frame["event"]["message"]]
+        .into_iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .chain(frame["event"].get("content_block"))
+}
+
+/// Every call a record names. A result's denials are not among them: they can
+/// repeat calls of earlier turns.
+fn call_ids(frame: &Value) -> impl Iterator<Item = &str> {
+    blocks(frame)
+        .flat_map(|block| {
+            let key = match block["type"].as_str() {
+                Some("tool_use") => "id",
+                _ => "tool_use_id",
+            };
+            block.get(key)
+        })
+        .chain(frame.get("tool_use_id"))
+        .chain(
+            frame["preceding_tool_use_ids"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(Value::as_str)
+}
+
+fn unsupported_activity() -> Error {
+    mismatch("Claude reported unsupported app_tools control or system activity.").into()
 }
 
 fn fingerprint(value: &Value) -> Result<String> {

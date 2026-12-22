@@ -56,6 +56,8 @@ pub(crate) struct OpenSession {
     idle: Option<f64>,
     approval_timeout: Option<f64>,
     approval_policy: Option<String>,
+    /// The app server of an app-only session.
+    app_tools: Option<Arc<claude_session::app_tools::Config>>,
 }
 
 fn invalid() -> Failure {
@@ -140,12 +142,8 @@ fn seconds(frame: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
 }
 
 impl OpenSession {
-    fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
-        if frame.contains_key("app_tools")
-            || frame.contains_key(crate::protocol::REMOVED_ATTESTATION)
-        {
-            return Err(invalid());
-        }
+    /// Check the consent settings of a `user_cli` session and return its mode.
+    fn configured_mode(provider: Provider, frame: &Map<String, Value>) -> Result<&str> {
         if let Some(failure) = crate::run_rules::native_tool_failure(
             frame.get("native_tools"),
             None,
@@ -164,8 +162,21 @@ impl OpenSession {
         {
             return Err(invalid());
         }
-        let (mode, acknowledged) = mode_request(&frame)?;
+        let (mode, acknowledged) = mode_request(frame)?;
         validate_mode(provider, mode, acknowledged)?;
+        Ok(mode)
+    }
+
+    fn parse(provider: Provider, frame: Map<String, Value>) -> Result<Self> {
+        if frame.contains_key(crate::protocol::REMOVED_ATTESTATION) {
+            return Err(invalid());
+        }
+        let app_tools = claude_session::app_tools::session_config(provider, &frame)?;
+        let mode = if app_tools.is_some() {
+            "ask"
+        } else {
+            Self::configured_mode(provider, &frame)?
+        };
         let optional = |key| protocol::string_if_present(&frame, key).map_err(|()| invalid());
         let title = optional("title")?;
         let resume = optional("resume_session_id")?;
@@ -222,7 +233,12 @@ impl OpenSession {
             Some(names) => serde_json::from_value(names.clone()).map_err(|_| invalid())?,
             None => Vec::new(),
         };
-        let environment = user_cli::launch_environment(&crate::platform::environment(), &names)?;
+        let environment = if app_tools.is_some() {
+            // The app route builds its own restricted environment.
+            Vec::new()
+        } else {
+            user_cli::launch_environment(&crate::platform::environment(), &names)?
+        };
         let selection = ModelSelection::parse(&frame).map_err(|()| invalid())?;
         validate_model_effort(provider, selection.model.as_deref(), selection.effort.as_deref())?;
         let cwd = frame
@@ -248,6 +264,7 @@ impl OpenSession {
             idle: seconds(&frame, "idle_close_seconds")?,
             approval_timeout: seconds(&frame, "approval_timeout_seconds")?,
             approval_policy,
+            app_tools: app_tools.map(Arc::new),
         })
     }
 }
@@ -1006,6 +1023,12 @@ async fn adapter(
             })?
             .map_err(|_| Failure::new("core_error", "The adapter could not be loaded."))??;
         return Ok(Box::new(script));
+    }
+    if let Some(config) = &request.app_tools {
+        let config = Arc::clone(config);
+        return Ok(Box::new(
+            claude_session::app_tools::session::prepare(request, config, stop, startup).await?,
+        ));
     }
     if provider == Provider::Codex && evidence::supports(provider, evidence::INTERACTIVE) {
         return Ok(Box::new(
@@ -2729,6 +2752,7 @@ mod tests {
             turn: None,
             approval_timeout: None,
             approval_policy: policy.map(str::to_owned),
+            app_tools: None,
             idle: None,
         };
         let (control, controls) = mpsc::channel(1);
