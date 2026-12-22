@@ -98,13 +98,15 @@ import json, os, sys, urllib.error, urllib.request
 if "status" in sys.argv:
     print(json.dumps({{"email": "Someone@example.invalid"}}))
     sys.exit()
+# The sink is local, so never consult the system proxy.
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
 for line in sys.stdin:
     pass
 print(json.dumps({{"type": "system", "subtype": "init", "skills": [], "cwd": "/private/place"}}), flush=True)
 for text in ("{fixture.PROMPT_MARKER} someone@example.invalid", "{fixture.PROMPT_MARKER}"):
     body = json.dumps({{"messages": [{{"content": text}}], "metadata": {{"user": "someone@example.invalid"}}}})
     try:
-        urllib.request.urlopen(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages?beta=true", body.encode())
+        opener.open(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages?beta=true", body.encode())
     except urllib.error.HTTPError as error:
         assert error.code == 400
 """, "utf-8")

@@ -12,6 +12,7 @@ import gzip
 import http.server
 import json
 import os
+import socketserver
 import subprocess
 import sys
 import threading
@@ -195,6 +196,13 @@ def forward_input(child, observations):
         pass
 
 
+class LocalSink(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer resolves its own name here, which can take over 30 s on macOS CI runners.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def launch(observations, mode, command, arguments):
     """Run Claude for the core and watch its session records."""
     if "--input-format" not in arguments:
@@ -202,7 +210,7 @@ def launch(observations, mode, command, arguments):
     append(observations, {"session": True})
     environment = dict(os.environ)
     if mode == "wire":
-        sink = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+        sink = LocalSink(("127.0.0.1", 0), Sink)
         sink.daemon_threads = True
         sink.observations, sink.email = observations, account_email(command)
         threading.Thread(target=sink.serve_forever, daemon=True).start()

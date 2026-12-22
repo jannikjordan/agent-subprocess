@@ -172,13 +172,9 @@ impl Calls {
                             self.block(block, config, writer, Origin::PartialAssistant)?;
                         }
                     }
-                    Some(
-                        "message_stop"
-                        | "message_delta"
-                        | "content_block_delta"
-                        | "content_block_stop",
-                    ) => {}
-                    _ => return Err(bad().into()),
+                    // Other types, such as `ping`, are informational.
+                    Some(_) => {}
+                    None => return Err(bad().into()),
                 }
             }
             "tool_progress" | "tool_use_summary" => {

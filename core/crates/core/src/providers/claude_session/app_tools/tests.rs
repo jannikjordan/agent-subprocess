@@ -680,6 +680,26 @@ async fn app_tools_post_prompt_init_refusals_accept_no_output() {
 }
 
 #[test]
+fn app_tools_calls_ignore_unknown_stream_events() {
+    let config: Config =
+        serde_json::from_value(json!({"command":"app", "allowed_tools":["ping"]})).unwrap();
+    let writer = crate::protocol::Writer::new();
+    let observe = |event: Value| {
+        calls::Calls::default().observe(
+            &json!({"type":"stream_event", "event":event}),
+            &config,
+            &writer,
+        )
+    };
+    for kind in ["ping", "synthetic_event"] {
+        assert!(observe(json!({"type":kind})).is_ok(), "{kind}");
+    }
+    for event in [json!({}), json!({"type":1})] {
+        assert!(observe(event.clone()).is_err(), "{event}");
+    }
+}
+
+#[test]
 fn app_tools_raw_frame_rejects_duplicate_and_unknown_config_members() {
     let fake = Fake::new(vec![]);
     let mut frame = fake.request.clone();
