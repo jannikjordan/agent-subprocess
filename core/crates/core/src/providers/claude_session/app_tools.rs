@@ -390,7 +390,9 @@ pub(crate) async fn run(
         hook_label!("app-tools-store-bind"),
         deadline,
         STORE_FAILURE,
-        move || binding.bind(false, true),
+        // A first-use store may not exist yet: macOS keeps the login in the
+        // Keychain. Pin where it will appear, as host sign-in does.
+        move || binding.bind_claude_auth(true, true),
     );
     process::before_stop(bind, stop, deadline).await??;
     crate::auth::check_app_tools_subscription(
@@ -413,14 +415,9 @@ pub(crate) async fn run(
         env: crate::providers::child_environment(),
         label: hook_label!("app-server"),
     };
-    let serving = process::with_session_child(
-        app,
-        &halted,
-        startup,
-        |input, output| port.serve(input, output, &fence, config),
-        |_| None,
-        None,
-    );
+    let serving = process::with_server_child(app, &halted, startup, |input, output| {
+        port.serve(input, output, &fence, config, writer)
+    });
     let claude = async {
         let outcome = async {
             let catalog = process::before_stop(link.catalog, stop, startup)
@@ -434,6 +431,7 @@ pub(crate) async fn run(
                 })?
                 .map_err(|_| server_error(false))?
                 .map_err(|failure| failure.with_reason("app_server_startup"))?;
+            verify_store(&store, startup).await?;
             let turn = Turn {
                 request,
                 config,
@@ -466,9 +464,22 @@ pub(crate) async fn run(
         halt.request(process::StopReason::Cancel);
         outcome
     };
-    // The server's own failure already reached the turn through its channels.
-    let (_, outcome) = tokio::join!(serving, claude);
-    outcome
+    let (served, outcome) = tokio::join!(serving, claude);
+    outcome?;
+    // The app must survive until Claude settled, also after the final answer.
+    served.map_err(|_| server_error(true).into())
+}
+
+/// Recheck the store path that Claude resolves itself.
+async fn verify_store(store: &Store, deadline: Instant) -> Result<()> {
+    let store = store.clone();
+    process::bounded_fs(
+        hook_label!("app-tools-store-verify"),
+        deadline,
+        STORE_FAILURE,
+        move || store.verify_launch_path(),
+    )
+    .await
 }
 
 fn classify_policy_conflict(error: crate::failure::Error, stderr: &str) -> crate::failure::Error {
@@ -512,7 +523,7 @@ struct Turn<'a> {
     startup: Instant,
     store: Store,
     relay: Relay<'a>,
-    replies: mpsc::UnboundedReceiver<server::Reply>,
+    replies: mpsc::Receiver<server::Reply>,
 }
 
 struct Control {
@@ -606,6 +617,9 @@ impl Turn<'_> {
         let prompt_id = codec::PromptIds::default().next();
         let mut calls = Calls::default();
         let mut answer_bytes = 0;
+        // Claude reads stdin in order. Only a status request sent after the MCP
+        // handshake proves that Claude has read the relay's handshake replies.
+        let mut status_follows_handshake = false;
         let startup = self.startup;
         loop {
             let now = Instant::now();
@@ -640,6 +654,7 @@ impl Turn<'_> {
                         self.startup
                     };
                     control.send(input.as_ref().unwrap(), "mcp_status", by)?;
+                    status_follows_handshake = self.relay.ready();
                 }
             }
             if self.decoder.terminal
@@ -675,7 +690,7 @@ impl Turn<'_> {
                 failure = async { input.as_mut().unwrap().failure().await }, if input.is_some() => return Err(failure.into()),
                 reply = self.replies.recv(), if !self.decoder.terminal => {
                     let reply = reply.ok_or_else(|| server_error(true))?;
-                    if let Some(answer) = self.relay.reply(reply, &calls, self.writer) {
+                    if let Some(answer) = self.relay.reply(reply, &mut calls, self.writer) {
                         input.as_ref().unwrap().send(answer)?;
                     }
                 }
@@ -701,7 +716,7 @@ impl Turn<'_> {
                         continue;
                     }
                     if kind == "control_cancel_request" {
-                        self.relay.withdraw(&frame, &calls, self.writer)?;
+                        self.relay.withdraw(&frame, &mut calls, self.writer)?;
                         continue;
                     }
                     if kind == "control_request" && frame["request"]["subtype"] == "mcp_message" {
@@ -731,7 +746,7 @@ impl Turn<'_> {
                             check_provenance(&body["mcpServers"][0])?;
                         }
                         // Claude's own report does not replace the observed handshake.
-                        let ready = ready && self.relay.ready();
+                        let ready = ready && status_follows_handshake;
                         if !ready {
                             next_status = Some(Instant::now() + startup_retry);
                             startup_retry = (startup_retry * 2).min(POLL);
@@ -743,14 +758,7 @@ impl Turn<'_> {
                                 self.writer.event(RunEvent::ToolInventory(inventory.clone()));
                             }
                             self.decoder.tool_inventory = Some(inventory);
-                            let store = self.store.clone();
-                            process::bounded_fs(
-                                hook_label!("app-tools-store-verify"),
-                                startup,
-                                STORE_FAILURE,
-                                move || store.verify_launch_path(),
-                            )
-                            .await?;
+                            verify_store(&self.store, startup).await?;
                             let stop = self.stop.clone();
                             gate.set_deadline(startup);
                             gate.attest(transport::Attestation::Verified, None);
@@ -800,11 +808,14 @@ impl Turn<'_> {
                         return Err(Failure::protocol("Claude sent a turn record after its terminal result.").into());
                     }
                     if kind == "result" {
-                        for answer in self.relay.end_turn(&calls, self.writer) {
+                        for answer in self.relay.finish(&mut calls, self.writer) {
                             input.as_ref().unwrap().send(answer)?;
                         }
                     }
                     calls.observe(&frame, self.config, self.writer)?;
+                    for answer in self.relay.reconcile(&mut calls, self.writer) {
+                        input.as_ref().unwrap().send(answer)?;
+                    }
                     let before = self.decoder.usage_summary;
                     let raw = serde_json::to_vec(&frame).map_err(|_| codec::invalid())?;
                     if let Some((kind, value)) = self.decoder.decode(&raw)? {
@@ -972,5 +983,5 @@ fn status_matches(inventory: &ToolInventory, config: &Config, active: bool) -> R
     Ok(true)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

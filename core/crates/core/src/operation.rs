@@ -1123,6 +1123,7 @@ pub struct RunOutcome {
     claim: Option<Claim>,
     schema_file: Option<SchemaFile>,
     claude_profile_directory: Option<ProfileDirectory>,
+    app_tools: bool,
     inventory_events: bool,
     structured_output: Option<Box<RawValue>>,
     partial_text: Option<String>,
@@ -1148,7 +1149,13 @@ impl RunOutcome {
 
     /// Publish the `finished` result after cleanup settles or reaches its bound.
     /// An invalid frame received during cleanup still wins.
-    pub fn finish(self, writer: &Writer, stop: &Stop, cleanup: Option<Failure>) {
+    pub fn finish(
+        self,
+        writer: &Writer,
+        stop: &Stop,
+        cleanup: Option<Failure>,
+        deadline: Instant,
+    ) {
         drop(self.schema_file);
         let profile_cleanup = self
             .claude_profile_directory
@@ -1165,6 +1172,14 @@ impl RunOutcome {
         let mut error = self.error
             .or_else(|| image_cleanup_error.map(|_| image_input::cleanup_failed()))
             .or(cleanup).or(profile_cleanup).or(release_error);
+        if self.app_tools && error.is_none() {
+            // An app must not see success after its cancel or deadline.
+            error = if stop.is_set() {
+                Some(Failure::cancelled())
+            } else {
+                check_deadline(deadline).err()
+            };
+        }
         if stop.reason() == Some(StopReason::Invalid) {
             error = Some(Failure::invalid_frame());
         }
@@ -1336,6 +1351,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         claim: state.claim,
         schema_file: state.schema_file,
         claude_profile_directory,
+        app_tools: request.app_tools.is_some(),
         inventory_events: state.inventory_events,
         structured_output: state.structured_output,
         partial_text: state.partial_text,

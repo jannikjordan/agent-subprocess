@@ -195,7 +195,10 @@ impl Store {
     pub(crate) fn verify_launch_path(&self) -> Result<(), Failure> {
         if let Some(binding) = self.binding.get() {
             let matches = if let Some(target) = &binding.missing_target {
-                matches_first_use_target(target, target)
+                // Follow the configured path again. An alias in it can move.
+                self.path
+                    .as_deref()
+                    .is_some_and(|path| matches_first_use_target(path, target))
             } else {
                 self.resolve(false)
                     .is_ok_and(|current| current.identity == binding.identity)
@@ -619,6 +622,18 @@ mod tests {
         store.verify_claude_status_store(&pinned).unwrap();
         fs::create_dir_all(&path).unwrap();
         store.verify_claude_status_store(&pinned).unwrap();
+
+        #[cfg(unix)]
+        {
+            let alias = directory.path().join("alias");
+            let elsewhere = directory.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            for (target, valid) in [(&elsewhere, false), (&parent, true)] {
+                fs::remove_file(&alias).unwrap();
+                std::os::unix::fs::symlink(target, &alias).unwrap();
+                assert_eq!(store.verify_launch_path().is_ok(), valid);
+            }
+        }
 
         fs::rename(&parent, directory.path().join("original")).unwrap();
         fs::create_dir_all(&path).unwrap();

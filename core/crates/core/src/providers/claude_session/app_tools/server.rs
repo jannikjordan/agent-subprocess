@@ -1,10 +1,11 @@
 //! The app's stdio MCP server: a child of the core, reached only through this module.
 
 use super::fence::{Fence, Revoked};
-use super::{Config, app_failure};
+use super::{Config, ToolEvent, app_failure};
 use crate::failure::{Failure, Result};
+use crate::protocol::{RunEvent, Writer};
 use crate::session::transport::{Input, Reader, poll_frame};
-use crate::tool_inventory::{label, names};
+use crate::tool_inventory::label;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
@@ -17,12 +18,16 @@ use tokio::sync::{mpsc, oneshot};
 pub(super) const MAX_FRAME: usize = 4 * 1024 * 1024;
 /// Calls waiting for the app server at one time.
 pub(super) const MAX_PENDING: usize = 32;
-const MAX_PAGES: usize = 16;
-const PROTOCOL_VERSION: &str = "2025-06-18";
+const MAX_PAGES: u64 = 16;
+const MAX_LISTED: usize = 1024;
+/// MCP revisions whose `initialize` and tool methods the core relays, newest
+/// first. They negotiate the same way on both sides of the relay.
+pub(super) const PROTOCOL_VERSIONS: [&str; 4] =
+    ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// What the server offered at startup. It stays fixed for the whole run.
 pub(super) struct Catalog {
-    /// The `initialize` result that Claude receives.
+    /// The server's `initialize` result without its protocol version.
     pub(super) greeting: Value,
     /// Definitions of the allowlisted tools only.
     pub(super) tools: Vec<Value>,
@@ -31,7 +36,12 @@ pub(super) struct Catalog {
 }
 
 pub(super) enum Job {
-    Call { id: u64, turn: u64, line: Vec<u8> },
+    Call {
+        id: u64,
+        line: Vec<u8>,
+        /// Published when the first byte is written.
+        event: ToolEvent,
+    },
     Cancel(u64),
 }
 
@@ -50,20 +60,20 @@ pub(super) struct Link {
     pub(super) catalog: oneshot::Receiver<std::result::Result<Catalog, Failure>>,
     pub(super) jobs: mpsc::Sender<Job>,
     /// Closed as soon as the server can no longer answer.
-    pub(super) replies: mpsc::UnboundedReceiver<Reply>,
+    pub(super) replies: mpsc::Receiver<Reply>,
 }
 
 /// The server's side of a [`Link`].
 pub(super) struct Port {
     catalog: oneshot::Sender<std::result::Result<Catalog, Failure>>,
     jobs: mpsc::Receiver<Job>,
-    replies: mpsc::UnboundedSender<Reply>,
+    replies: mpsc::Sender<Reply>,
 }
 
 pub(super) fn channel() -> (Link, Port) {
     let (offer, catalog) = oneshot::channel();
     let (jobs, queue) = mpsc::channel(3 * MAX_PENDING);
-    let (answer, replies) = mpsc::unbounded_channel();
+    let (answer, replies) = mpsc::channel(1);
     (
         Link {
             catalog,
@@ -86,12 +96,15 @@ impl Port {
         output: impl AsyncRead + Unpin,
         fence: &Fence,
         config: &Config,
+        events: &Writer,
     ) -> Result<Infallible> {
         let mut peer = Peer {
             outbox: Outbox {
                 input,
                 queue: VecDeque::new(),
                 offset: 0,
+                closed: false,
+                events,
             },
             reader: Reader::with_limit(BufReader::new(output), MAX_FRAME),
             fence,
@@ -108,9 +121,16 @@ impl Port {
         loop {
             tokio::select! {
                 biased;
+                () = fence.over(), if !peer.outbox.closed => peer.outbox.close(),
                 reply = peer.step() => {
-                    if let Some(reply) = reply? {
-                        let _ = self.replies.send(reply);
+                    let Some(reply) = reply? else { continue };
+                    // One slot: a slow reader holds the server back instead of
+                    // collecting its replies in memory.
+                    tokio::select! {
+                        biased;
+                        () = fence.over(), if !peer.outbox.closed => peer.outbox.close(),
+                        _ = self.replies.send(reply), if !peer.outbox.closed => {}
+                        else => {}
                     }
                 }
                 Some(job) = self.jobs.recv(), if peer.outbox.queue.is_empty() => peer.accept(job),
@@ -120,10 +140,10 @@ impl Port {
 }
 
 struct Peer<'a, W: Input, R> {
-    outbox: Outbox<W>,
+    outbox: Outbox<'a, W>,
     reader: Reader<BufReader<R>, Value>,
     fence: &'a Fence,
-    /// Written calls that still await a reply.
+    /// Completely written requests that still await a reply.
     handed: HashSet<u64>,
 }
 
@@ -134,12 +154,14 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
                 1,
                 "initialize",
                 json!({
-                    "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
+                    "protocolVersion": PROTOCOL_VERSIONS[0], "capabilities": {},
                     "clientInfo": {"name": "agent-subprocess", "version": env!("CARGO_PKG_VERSION")},
                 }),
             )
             .await?;
-        if label(&greeting["protocolVersion"]).is_none()
+        if !greeting["protocolVersion"]
+            .as_str()
+            .is_some_and(|version| PROTOCOL_VERSIONS.contains(&version))
             || label(&greeting["serverInfo"]["name"]).is_none()
             || label(&greeting["serverInfo"]["version"]).is_none()
             || !greeting["capabilities"]["tools"].is_object()
@@ -150,13 +172,14 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
             )
             .into());
         }
-        self.outbox
-            .push(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}));
+        self.outbox.push(
+            &json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+            Kind::Notice,
+        );
         let (tools, next_id) = self.list_tools(config).await?;
         // Only tools are relayed, so no other server capability is announced.
         let mut announced = json!({
-            "protocolVersion": greeting["protocolVersion"], "capabilities": {"tools":{}},
-            "serverInfo": greeting["serverInfo"],
+            "capabilities": {"tools":{}}, "serverInfo": greeting["serverInfo"],
         });
         if let Some(instructions) = greeting.get("instructions").filter(|text| text.is_string()) {
             announced["instructions"] = instructions.clone();
@@ -168,50 +191,51 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
         })
     }
 
+    /// Read every page, but keep only the allowlisted definitions.
     async fn list_tools(&mut self, config: &Config) -> Result<(Vec<Value>, u64)> {
-        let mut tools = Vec::new();
+        let refused = |message| app_failure("app_server_startup", message);
+        let mut tools: Vec<Value> = Vec::new();
+        let (mut listed, mut bytes) = (0, 0);
         let mut params = json!({});
-        for id in 2..2 + MAX_PAGES as u64 {
+        for id in 2..2 + MAX_PAGES {
             let mut page = self.request(id, "tools/list", params).await?;
-            if let Value::Array(items) = page["tools"].take() {
-                tools.extend(items);
-            } else {
+            let Value::Array(items) = page["tools"].take() else {
                 return Err(invalid_frame().into());
+            };
+            listed += items.len();
+            for tool in items {
+                let name = label(&tool["name"]).ok_or_else(invalid_frame)?;
+                if !config.allows(name) {
+                    continue;
+                }
+                bytes += tool.to_string().len();
+                if tools.iter().any(|known| known["name"] == name) {
+                    return Err(invalid_frame().into());
+                }
+                tools.push(tool);
+            }
+            if listed > MAX_LISTED || bytes > MAX_FRAME {
+                return Err(refused("The app MCP server's tool list is too large.").into());
             }
             if let Some(cursor) = page.get("nextCursor").filter(|cursor| !cursor.is_null()) {
                 params = json!({"cursor": cursor});
                 continue;
             }
-            let all = Value::Array(tools);
-            let offered = names(&all, |tool| label(&tool["name"])).ok_or_else(invalid_frame)?;
-            if config
-                .allowed_tools
-                .iter()
-                .any(|name| !offered.contains(name))
-            {
-                return Err(app_failure(
-                    "app_server_startup",
-                    "The app MCP server does not offer every allowlisted tool.",
-                )
-                .into());
+            if tools.len() != config.allowed_tools.len() {
+                return Err(
+                    refused("The app MCP server does not offer every allowlisted tool.").into(),
+                );
             }
-            let Value::Array(mut tools) = all else {
-                unreachable!("built as an array")
-            };
-            tools.retain(|tool| config.allows(tool["name"].as_str().unwrap_or_default()));
             return Ok((tools, id + 1));
         }
-        Err(app_failure(
-            "app_server_startup",
-            "The app MCP server returned too many tool list pages.",
-        )
-        .into())
+        Err(refused("The app MCP server returned too many tool list pages.").into())
     }
 
     async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
-        self.outbox
-            .push(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}));
-        self.handed.insert(id);
+        self.outbox.push(
+            &json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}),
+            Kind::Request(id),
+        );
         loop {
             match self.step().await? {
                 Some(Reply {
@@ -256,7 +280,10 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
         if frame["jsonrpc"] != "2.0" {
             return Err(invalid_frame().into());
         }
-        if frame["method"].is_string() {
+        if let Some(method) = frame.get("method") {
+            if !method.is_string() || frame.get("result").or(frame.get("error")).is_some() {
+                return Err(invalid_frame().into());
+            }
             // Notifications, including a changed tool list, are not relayed.
             if let Some(id) = frame.get("id") {
                 self.refuse(id, frame["method"] == "ping")?;
@@ -268,9 +295,16 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
             (None, Some(error)) if error.is_object() => Outcome::Error(frame["error"].take()),
             _ => return Err(invalid_frame().into()),
         };
+        let id = frame["id"].as_u64();
+        if self.outbox.awaits_write(id) {
+            return Err(app_failure(
+                "app_server_lost",
+                "The app MCP server answered a request before receiving it.",
+            )
+            .into());
+        }
         // A reply to a cancelled or unknown call has no recipient any more.
-        Ok(frame["id"]
-            .as_u64()
+        Ok(id
             .filter(|id| self.handed.remove(id))
             .map(|id| Reply { id, outcome }))
     }
@@ -286,75 +320,112 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
         } else {
             reply["error"] = json!({"code":-32601, "message":"Method not found"});
         }
-        self.outbox.push(&reply);
+        self.outbox.push(&reply, Kind::Notice);
         Ok(())
     }
 
     fn accept(&mut self, job: Job) {
         match job {
-            Job::Call { id, turn, line } => self.outbox.queue.push_back(Outgoing {
-                line,
-                call: Some((id, turn)),
-            }),
+            Job::Call { id, line, event } => {
+                self.outbox.queue(line, Kind::Call(id, event));
+            }
             // A call the fence dropped never reached the server.
-            Job::Cancel(id) if self.handed.remove(&id) => self.outbox.push(&json!({
-                "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":id},
-            })),
+            Job::Cancel(id) if self.handed.remove(&id) => self.outbox.push(
+                &json!({
+                    "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":id},
+                }),
+                Kind::Notice,
+            ),
             Job::Cancel(_) => {}
         }
     }
 }
 
-struct Outgoing {
-    line: Vec<u8>,
-    call: Option<(u64, u64)>,
+enum Kind {
+    Notice,
+    /// A startup request of the core.
+    Request(u64),
+    /// A relayed call. The fence decides whether it may start.
+    Call(u64, ToolEvent),
 }
 
-struct Outbox<W: Input> {
+impl Kind {
+    fn id(&self) -> Option<u64> {
+        match self {
+            Self::Notice => None,
+            Self::Request(id) | Self::Call(id, _) => Some(*id),
+        }
+    }
+}
+
+struct Outbox<'a, W: Input> {
     input: W,
-    queue: VecDeque<Outgoing>,
+    queue: VecDeque<(Vec<u8>, Kind)>,
     offset: usize,
+    /// The session is over. A started frame stays incomplete.
+    closed: bool,
+    events: &'a Writer,
 }
 
-impl<W: Input> Outbox<W> {
-    fn push(&mut self, frame: &Value) {
-        self.queue.push_back(Outgoing {
-            line: encode(frame),
-            call: None,
-        });
+impl<W: Input> Outbox<'_, W> {
+    fn push(&mut self, frame: &Value, kind: Kind) {
+        self.queue(encode(frame), kind);
     }
 
-    /// Write the first queued frame. Return its call ID once it is complete.
+    fn queue(&mut self, line: Vec<u8>, kind: Kind) {
+        if !self.closed {
+            self.queue.push_back((line, kind));
+        }
+    }
+
+    fn awaits_write(&self, id: Option<u64>) -> bool {
+        id.is_some() && self.queue.iter().any(|(_, kind)| kind.id() == id)
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.queue.clear();
+        // Windows keeps a submitted write alive without another poll. The pipe
+        // stays open: the server must not mistake settlement for its own end.
+        self.input.cancel_write();
+    }
+
+    /// Write the first queued frame. Return its ID once a reply may follow.
     fn poll(&mut self, fence: &Fence, cx: &mut Context<'_>) -> Poll<Result<Option<u64>>> {
-        let Self {
-            input,
-            queue,
-            offset,
-        } = self;
-        let Some(frame) = queue.front() else {
+        let Some((line, kind)) = self.queue.front() else {
             return Poll::Pending;
         };
-        // The first byte hands a call over. After it, only the end of the
-        // session may leave the frame incomplete.
-        let turn = frame.call.filter(|_| *offset == 0).map(|(_, turn)| turn);
-        let written = fence.write(turn, || {
-            poll_frame(input, cx, &frame.line, offset, frame.line.len())
-        });
+        let (input, offset, events) = (&mut self.input, &mut self.offset, self.events);
+        let written = match kind {
+            Kind::Call(id, event) if *offset == 0 => fence.start(*id, || {
+                let attempt = poll_frame(input, cx, line, offset, line.len());
+                let started = *offset > 0;
+                if started {
+                    // Published under the fence, so a revocation reports after it.
+                    events.event(RunEvent::AppTool(event.clone()));
+                }
+                (attempt, started)
+            }),
+            _ => fence.write(|| poll_frame(input, cx, line, offset, line.len())),
+        };
         let sent = match written {
             Ok(attempt) => {
                 ready!(attempt).map_err(|_| lost())?;
-                frame.call.map(|(id, _)| id)
+                kind.id()
             }
-            Err(Revoked::Turn) => None,
-            Err(Revoked::Session) => return Poll::Ready(Err(lost().into())),
+            Err(Revoked::Call) => None,
+            Err(Revoked::Session) => {
+                self.close();
+                return Poll::Pending;
+            }
         };
-        *offset = 0;
-        queue.pop_front();
+        self.offset = 0;
+        self.queue.pop_front();
         Poll::Ready(Ok(sent))
     }
 }
 
-impl<W: Input> Drop for Outbox<W> {
+impl<W: Input> Drop for Outbox<'_, W> {
     fn drop(&mut self) {
         // Windows would otherwise finish a pending write after the pipe closes.
         self.input.abandon_write();

@@ -19,6 +19,17 @@ pub(crate) struct ToolEvent {
     is_error: Option<bool>,
 }
 
+impl ToolEvent {
+    pub(super) fn handed_over(app: &str, call_id: &str) -> Self {
+        Self {
+            name: app.to_owned(),
+            call_id: call_id.to_owned(),
+            phase: "call",
+            is_error: None,
+        }
+    }
+}
+
 struct Call {
     name: String,
     /// The turn whose records announced this call.
@@ -29,6 +40,8 @@ struct Call {
     /// The relay decided about this call. An ID authorizes one request.
     spent: bool,
     refused: bool,
+    /// The app answered through the relay without an error.
+    completed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,13 +60,8 @@ pub(super) struct Calls {
 
 impl Calls {
     /// IDs announced so far authorize nothing in the new turn.
-    pub(super) fn begin_turn(&mut self) -> u64 {
+    pub(super) fn begin_turn(&mut self) {
         self.turn += 1;
-        self.turn
-    }
-
-    pub(super) fn turn(&self) -> u64 {
-        self.turn
     }
 
     /// Spend an announced ID on one request for the same tool in this turn.
@@ -72,17 +80,20 @@ impl Calls {
         true
     }
 
-    pub(super) fn forwarded(&self, id: &str, writer: &Writer) {
-        self.publish(id, "call", None, writer);
-    }
-
-    pub(super) fn settled(&self, id: &str, is_error: bool, writer: &Writer) {
-        self.publish(id, "result", Some(is_error), writer);
-    }
-
-    /// Report a request the relay kept from the app server.
-    pub(super) fn refused(&mut self, id: &str, app: &str, writer: &Writer) {
+    /// Record how the relay answered a call that reached the app.
+    pub(super) fn answered(&mut self, id: &str, app: &str, is_error: bool, writer: &Writer) {
         if let Some(call) = self.items.get_mut(id) {
+            call.completed = !is_error;
+        }
+        Self::emit(writer, Some(app), id, "result", Some(is_error));
+    }
+
+    /// Report a request the relay kept from the app server. It spends the ID
+    /// only for the tool that owns it.
+    pub(super) fn refused(&mut self, id: &str, app: &str, writer: &Writer) {
+        if let Some(call) = self.items.get_mut(id)
+            && call.name.strip_prefix(APP_PREFIX) == Some(app)
+        {
             call.spent = true;
             if std::mem::replace(&mut call.refused, true) {
                 return;
@@ -91,12 +102,9 @@ impl Calls {
         Self::emit(writer, Some(app), id, "denied", None);
     }
 
-    fn publish(&self, id: &str, phase: &'static str, is_error: Option<bool>, writer: &Writer) {
-        let app = self
-            .items
-            .get(id)
-            .and_then(|call| call.name.strip_prefix(APP_PREFIX));
-        Self::emit(writer, app, id, phase, is_error);
+    /// Whether Claude already reported a result for the call.
+    pub(super) fn settled(&self, id: &str) -> bool {
+        self.items.get(id).is_some_and(|call| call.result.is_some())
     }
 
     pub(super) fn any(&self) -> bool {
@@ -282,6 +290,12 @@ impl Calls {
                 if call.denied || call.result.as_ref().is_some_and(|prior| *prior != result) {
                     return Err(bad().into());
                 }
+                if !error && call.name.starts_with(APP_PREFIX) && !call.completed {
+                    return Err(Failure::protocol(
+                        "Claude reported success for an app call the app did not complete.",
+                    )
+                    .into());
+                }
                 call.result = Some(result);
             }
             Some("tool_use" | "tool_result") => return Err(bad().into()),
@@ -320,6 +334,7 @@ impl Calls {
             denied: false,
             spent: false,
             refused: false,
+            completed: false,
         });
         if call.name != name || call.turn != turn {
             return Err(Failure::protocol(

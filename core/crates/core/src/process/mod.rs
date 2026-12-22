@@ -798,6 +798,43 @@ where
     outcome
 }
 
+/// Run a helper that has to live until `stop`. Its exit is a failure, even if
+/// a descendant still holds its pipes open.
+pub(crate) async fn with_server_child<F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    startup: Instant,
+    exchange: F,
+) -> Result<()>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<std::convert::Infallible>>,
+{
+    let mut child = start_child(spec, stop, startup).await?;
+    let input = child.stdin.take().expect("the spawner supplies stdin");
+    let output = child.stdout.take().expect("the spawner supplies stdout");
+    let drain = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        })
+    });
+    let outcome = tokio::select! {
+        biased;
+        () = stop.wait() => Ok(()),
+        result = exchange(input, output) => result.map(|never| match never {}),
+        _ = child.tree.wait() => {
+            Err(Failure::new("provider_error", "The server process exited.").into())
+        }
+    };
+    // Its stdin is closed now. Give it the usual time to exit on its own.
+    child.tree.wait_settled(GRACE).await;
+    cleanup(&mut child).await;
+    if let Some(drain) = drain {
+        drain.abort();
+    }
+    outcome
+}
+
 /// Run a session and classify a bounded stderr sample without forwarding it.
 pub(crate) async fn with_session_child_diagnostics<T, F, Fut>(
     spec: Spec,

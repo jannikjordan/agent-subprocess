@@ -12,6 +12,7 @@ const ID: &str = "00000000-0000-4000-8000-00000000c1a0";
 struct Fake {
     _root: TemporaryDirectory,
     directory: PathBuf,
+    store: PathBuf,
     workspace: PathBuf,
     request: Value,
 }
@@ -52,6 +53,7 @@ impl Fake {
         });
         Self {
             _root: root,
+            store: directory.join("credentials"),
             directory,
             workspace,
             request,
@@ -101,14 +103,17 @@ impl Fake {
     }
 
     fn environment(&self) -> Vec<(OsString, OsString)> {
-        vec![
-            ("PATH".into(), "/bin:/usr/bin".into()),
-            ("HOME".into(), self.directory.clone().into()),
+        let mut environment: Vec<(OsString, OsString)> = vec![
+            ("CLAUDE_CONFIG_DIR".into(), self.store.clone().into()),
             (
-                "CLAUDE_CONFIG_DIR".into(),
-                self.directory.join("credentials").into(),
+                if cfg!(windows) { "USERPROFILE" } else { "HOME" }.into(),
+                self.directory.clone().into(),
             ),
-        ]
+        ];
+        for name in ["PATH", "SYSTEMROOT"] {
+            environment.extend(std::env::var_os(name).map(|value| (name.into(), value)));
+        }
+        environment
     }
 
     fn observed(&self) -> Vec<Value> {
@@ -159,7 +164,8 @@ fn message(control: &str, rpc: Value) -> Value {
 
 fn answer(control: &str, rpc: Value) -> Value {
     json!({"expect":{"type":"control_response", "response":{
-        "subtype":"success", "request_id":control, "response":{"mcp_response":rpc}}}})
+        "subtype":"success", "request_id":control, "response":{"mcp_response":rpc}}},
+        "defer":[expect("mcp_status")["expect"]]})
 }
 
 fn call(control: &str, tool_use: &str, name: &str) -> Value {
@@ -173,10 +179,7 @@ fn call(control: &str, tool_use: &str, name: &str) -> Value {
 fn starting() -> Vec<Value> {
     vec![
         expect("initialize"),
-        message(
-            "m1",
-            json!({"jsonrpc":"2.0", "id":0, "method":"initialize", "params":{}}),
-        ),
+        message("m1", greeting()),
         answer(
             "m1",
             json!({"id":0, "result":{"capabilities":{"tools":{}}, "serverInfo":{"name":"synthetic"}}}),
@@ -196,6 +199,11 @@ fn starting() -> Vec<Value> {
     ]
 }
 
+fn greeting() -> Value {
+    json!({"jsonrpc":"2.0", "id":0, "method":"initialize", "params":{"protocolVersion":"2025-06-18",
+        "capabilities":{}, "clientInfo":{"name":"claude-code", "version":"1"}}})
+}
+
 /// Release the prompt and keep the next status poll open during the turn.
 fn released() -> Vec<Value> {
     let mut script = starting();
@@ -206,6 +214,17 @@ fn released() -> Vec<Value> {
         poll,
     ]);
     script
+}
+
+/// Let the app server answer one call.
+fn answering(fake: &Fake) {
+    rewrite(fake, "server.json", |scenario| {
+        scenario["session"]["script"].as_array_mut().unwrap().extend([
+            json!({"expect":{"method":"tools/call", "params":{"name":"ping", "arguments":{"n":1},
+                "_meta":{"claudecode/toolUseId":"toolu_1"}}}, "capture":{"rpc":"/id"}}),
+            json!({"send":{"jsonrpc":"2.0", "id":{"$var":"rpc"}, "result":{"content":[{"type":"text","text":"pong"}]}}}),
+        ])
+    });
 }
 
 fn server(status: &str) -> Value {
@@ -468,13 +487,7 @@ async fn app_tools_relays_only_authorized_calls() {
                     response(json!({"mcpServers":[server("connected")]})),
                 ])
         });
-        rewrite(&fake, "server.json", |scenario| {
-            scenario["session"]["script"].as_array_mut().unwrap().extend([
-                json!({"expect":{"method":"tools/call", "params":{"name":"ping", "arguments":{"n":1},
-                    "_meta":{"claudecode/toolUseId":"toolu_1"}}}, "capture":{"rpc":"/id"}}),
-                json!({"send":{"jsonrpc":"2.0", "id":{"$var":"rpc"}, "result":{"content":[{"type":"text","text":"pong"}]}}}),
-            ])
-        });
+        answering(&fake);
         let (result, events) = fake.run().await;
         assert_eq!(
             result["status"],
@@ -649,6 +662,8 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
         "wrong_prompt_uuid",
         "wrong_assistant_model",
         "wrong_stream_model",
+        "unrequested_success",
+        "unanswered_success",
         "pending",
         "drift",
         "mode",
@@ -673,13 +688,24 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
                     tool["input"]["n"] = json!(2);
                     steps.push(wrap("assistant", tool));
                 }
+                "unrequested_success" => steps.extend([wrap("user", settlement), result()]),
+                "unanswered_success" => steps.extend([
+                    call("c1", "toolu_1", "ping"),
+                    wrap("user", settlement),
+                    result(),
+                ]),
                 "result_conflict" => {
+                    settlement["is_error"] = json!(true);
                     steps.push(wrap("user", settlement.clone()));
                     settlement["content"] = json!("Two");
                     steps.push(wrap("user", settlement));
                 }
                 "denial_after_success" => {
-                    steps.push(wrap("user", settlement.clone()));
+                    steps.extend([
+                        call("c1", "toolu_1", "ping"),
+                        answer("c1", json!({"id":"c1", "result":{}})),
+                        wrap("user", settlement.clone()),
+                    ]);
                     let mut terminal = result();
                     terminal["send"]["permission_denials"] =
                         json!([{"tool_name":"mcp__app__ping","tool_use_id":"toolu_1"}]);
@@ -692,6 +718,7 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
                     steps.push(result());
                 }
                 "wrong_prompt_uuid" => {
+                    settlement["is_error"] = json!(true);
                     steps.push(wrap("user", settlement));
                     let mut terminal = result();
                     terminal["send"]["user_message_uuid"] = json!(ID);
@@ -722,8 +749,19 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
                 _ => unreachable!(),
             }
         });
+        if case == "denial_after_success" {
+            answering(&fake);
+        }
         let (result, _) = fake.run().await;
         assert_eq!(result["status"], "failed", "{case}: {result:?}");
+        if let Some(message) = match case {
+            "unrequested_success" | "unanswered_success" => Some("the app did not complete"),
+            "denial_after_success" => Some("after reporting its success"),
+            _ => None,
+        } {
+            let error = result["error"]["message"].as_str().unwrap();
+            assert!(error.contains(message), "{case}: {result:?}");
+        }
         assert_eq!(
             result["error"]["code"],
             match case {
@@ -842,6 +880,24 @@ async fn app_tools_server_startup_failures_never_start_claude() {
     let greeting = |result: Value| json!({"send":{"jsonrpc":"2.0", "id":1, "result":result}});
     let mut missing = serving();
     missing[4]["send"]["result"]["tools"] = json!([{"name":"unlisted"}]);
+    // The reply to `tools/list` arrives together with the greeting.
+    let mut early = serving();
+    let greeted = format!("{}\n{}\n", early[1]["send"], early[4]["send"]);
+    early.splice(
+        1..,
+        [json!({"stdout":greeted}), json!({"wait_for_file":"never"})],
+    );
+    let mut unknown = serving();
+    unknown[1]["send"]["result"]["protocolVersion"] = json!("1999-01-01");
+    let page = |id: u64, tool: Value| {
+        [
+            json!({"expect":{"id":id, "method":"tools/list"}}),
+            json!({"send":{"jsonrpc":"2.0", "id":id, "result":{"tools":[tool], "nextCursor":"more"}}}),
+        ]
+    };
+    let mut endless = serving()[..3].to_vec();
+    endless.extend((2..18).flat_map(|id| page(id, json!({"name":format!("tool-{id}")}))));
+    endless.push(json!({"wait_for_file":"never"}));
     for (case, script) in [
         ("no program", vec![]),
         ("early exit", vec![json!({"exit":0})]),
@@ -852,6 +908,9 @@ async fn app_tools_server_startup_failures_never_start_claude() {
             vec![greeting(json!({"protocolVersion":"2025-06-18"}))],
         ),
         ("missing tool", missing),
+        ("early answer", early),
+        ("unknown revision", unknown),
+        ("endless catalog", endless),
     ] {
         let mut fake = Fake::new(vec![]);
         rewrite(&fake, "server.json", |scenario| {
@@ -865,6 +924,15 @@ async fn app_tools_server_startup_failures_never_start_claude() {
             result["error"]["reason"], "app_server_startup",
             "{case}: {result:?}"
         );
+        let message = result["error"]["message"].as_str().unwrap();
+        let cause = match case {
+            "missing tool" => "every allowlisted tool",
+            "early answer" => "before receiving it",
+            "unknown revision" | "bad greeting" => "invalid initialize result",
+            "endless catalog" => "too many tool list pages",
+            _ => "",
+        };
+        assert!(message.contains(cause), "{case}: {result:?}");
         assert!(
             fake.observed().iter().all(|row| row["kind"] != "session"),
             "{case}"
@@ -899,22 +967,198 @@ fn calling(steps: Vec<Value>) -> Fake {
 #[tokio::test]
 async fn app_tools_loses_a_server_that_exits_or_breaks_the_protocol() {
     for step in [
-        json!({"exit":0}),
-        json!({"stdout":"not json\n"}),
-        json!({"stdout":"x", "repeat":server::MAX_FRAME + 1}),
+        vec![json!({"exit":0})],
+        // The descendant keeps stdout open, so only the exit itself shows the loss.
+        vec![stubborn().remove(0), json!({"exit":0})],
+        vec![json!({"stdout":"not json\n"})],
+        vec![json!({"stdout":"x", "repeat":server::MAX_FRAME + 1})],
     ] {
-        let fake = calling(vec![step.clone()]);
+        let fake = calling(step.clone());
         let (result, _) = fake.run().await;
         assert_eq!(
             result["error"]["reason"], "app_server_lost",
-            "{step}: {result:?}"
+            "{step:?}: {result:?}"
         );
     }
 }
 
+#[tokio::test]
+async fn app_tools_keeps_a_server_loss_after_the_final_answer() {
+    let fake = Fake::new(released());
+    update(&fake, |scenario| {
+        scenario["session"]["script"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                init(&fake, &[]),
+                result(),
+                json!({"touch":"answered"}),
+                json!({"wait_for_file":"left"}),
+                json!({"sleep_ms":300}),
+                response(json!({"mcpServers":[server("connected")]})),
+            ])
+    });
+    rewrite(&fake, "server.json", |scenario| {
+        scenario["session"]["script"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!({"wait_for_file":"answered"}),
+                json!({"touch":"left"}),
+                json!({"exit":0}),
+            ])
+    });
+    let (result, _) = fake.run().await;
+    assert_eq!(result["error"]["reason"], "app_server_lost", "{result:?}");
+    assert!(result["text"].is_null());
+}
+
+#[tokio::test]
+async fn app_tools_needs_a_status_requested_after_the_handshake() {
+    let mut script = starting();
+    // Ask for the status first, then run the handshake, then answer.
+    let status = script.pop().unwrap();
+    let initialized = script.pop().unwrap();
+    script.splice(1..1, [initialized, status]);
+    let connected = response(json!({"mcpServers":[server("connected")]}));
+    script.extend([
+        connected.clone(),
+        expect("mcp_status"),
+        connected,
+        json!({"expect":{"type":"user"}}),
+        json!({"exit":0}),
+    ]);
+    let fake = Fake::new(script);
+    fake.run().await;
+    let order: Vec<_> = transcript(&fake)
+        .iter()
+        .filter_map(|frame| match frame["type"].as_str() {
+            Some("user") => Some("prompt".to_owned()),
+            _ => frame["request"]["subtype"].as_str().map(str::to_owned),
+        })
+        .collect();
+    assert_eq!(order, ["initialize", "mcp_status", "mcp_status", "prompt"]);
+}
+
+/// Change the credential store once the core starts the app server.
+async fn run_with_store_change(fake: &Fake, change: impl Fn() + 'static) -> Value {
+    let hook = Box::new(move |spec: &Spec| {
+        if spec.label == "app-server" {
+            change();
+        }
+        Ok(())
+    });
+    crate::run_test_hooks::BEFORE_SPAWN
+        .scope(hook, fake.run())
+        .await
+        .0
+}
+
+#[tokio::test]
+async fn app_tools_store_change_after_the_login_check_never_starts_claude() {
+    let fake = Fake::new(vec![]);
+    let store = fake.directory.join("credentials");
+    let moved = fake.directory.join("moved");
+    let result = run_with_store_change(&fake, move || {
+        fs::rename(&store, &moved).unwrap();
+        fs::create_dir(&store).unwrap();
+    })
+    .await;
+    assert_eq!(result["error"]["code"], "core_error", "{result:?}");
+    assert!(fake.observed().iter().all(|row| row["kind"] != "session"));
+}
+
+#[tokio::test]
+async fn app_tools_accepts_a_missing_store_that_claude_creates() {
+    // macOS keeps the login in the Keychain, so the directory can be absent.
+    let mut script = released();
+    script.truncate(script.len() - 1);
+    let fake = Fake::new(script);
+    update(&fake, |scenario| {
+        scenario["session"]["script"]
+            .as_array_mut()
+            .unwrap()
+            .extend([init(&fake, &[]), result()])
+    });
+    let store = fake.directory.join("credentials");
+    fs::remove_dir(&store).unwrap();
+    let result = run_with_store_change(&fake, move || fs::create_dir(&store).unwrap()).await;
+    assert_eq!(result["status"], "succeeded", "{result:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn app_tools_redirected_missing_store_never_starts_claude() {
+    let mut fake = Fake::new(vec![]);
+    let link = fake.directory.join("link");
+    for name in ["first", "second"] {
+        fs::create_dir(fake.directory.join(name)).unwrap();
+    }
+    std::os::unix::fs::symlink(fake.directory.join("first"), &link).unwrap();
+    fake.store = link.join("credentials");
+    update(&fake, |scenario| {
+        scenario["account"]["result"]["configDirectory"] = json!(fake.store)
+    });
+    let second = fake.directory.join("second");
+    let result = run_with_store_change(&fake, move || {
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+    })
+    .await;
+    assert_eq!(result["error"]["code"], "core_error", "{result:?}");
+    assert!(fake.observed().iter().all(|row| row["kind"] != "session"));
+}
+
+#[tokio::test]
+async fn app_tools_cancel_during_final_settlement_never_reports_success() {
+    use crate::run_test_hooks::{SETTLEMENT, SettlementGate};
+    let mut script = released();
+    script.truncate(script.len() - 1);
+    let fake = Fake::new(script);
+    update(&fake, |scenario| {
+        scenario["session"]["script"]
+            .as_array_mut()
+            .unwrap()
+            .extend([init(&fake, &[]), result()])
+    });
+    let (entered, settling) = tokio::sync::oneshot::channel();
+    let (resume, held) = tokio::sync::oneshot::channel();
+    let gate = std::cell::RefCell::new(Some(SettlementGate {
+        entered,
+        resume: held,
+    }));
+    let run = fake.run_with(|stop| async move {
+        settling.await.unwrap();
+        stop.request(process::StopReason::Cancel);
+        resume.send(()).unwrap();
+    });
+    let (result, _) = SETTLEMENT.scope(gate, run).await;
+    assert_eq!(result["status"], "cancelled", "{result:?}");
+    assert!(result["text"].is_null());
+}
+
+#[cfg(unix)]
 fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[cfg(windows)]
+fn alive(pid: i32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    // SAFETY: the handle is checked, polled without waiting and closed here.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32);
+        if process.is_null() {
+            return false;
+        }
+        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        running
+    }
 }
 
 async fn pid(path: PathBuf) -> i32 {
@@ -965,39 +1209,62 @@ const KILLED_CORE: &str = "AGENT_SUBPROCESS_TEST_KILLED_CORE";
 
 #[tokio::test]
 async fn app_tools_core_kill_leaves_only_the_documented_residual() {
-    if let Some(pids) = std::env::var_os(KILLED_CORE) {
+    if let Some(fixture) = std::env::var_os(KILLED_CORE) {
         let fake = calling(stubborn());
-        std::os::unix::fs::symlink(&fake.directory, pids).unwrap();
-        fake.run().await;
+        let started = async {
+            for name in ["server.pid", "descendant.pid", "claude.pid"] {
+                pid(fake.directory.join(name)).await;
+            }
+            let pending = PathBuf::from(&fixture).with_extension("part");
+            fs::write(&pending, json!(fake.directory).to_string()).unwrap();
+            fs::rename(pending, fixture).unwrap();
+        };
+        tokio::join!(fake.run(), started);
         return;
     }
     let root = TemporaryDirectory::for_test();
-    let link = root.path().join("fixture");
+    let fixture = root.path().join("fixture");
     let mut core = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "providers::claude_session::app_tools::tests::app_tools_core_kill_leaves_only_the_documented_residual"])
-        .env(KILLED_CORE, &link)
+        .env(KILLED_CORE, &fixture)
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let server = pid(link.join("server.pid")).await;
-    let descendant = pid(link.join("descendant.pid")).await;
-    let claude = pid(link.join("claude.pid")).await;
-    let directory = fs::canonicalize(&link).unwrap();
-    core.kill().unwrap();
-    core.wait().unwrap();
-    // Linux kills the direct child. macOS has no equivalent, and nothing
-    // reaches a descendant on either system.
-    let by = Instant::now() + Duration::from_secs(5);
-    while cfg!(target_os = "linux") && alive(server) {
-        assert!(Instant::now() < by, "the app server outlived the core");
+    let by = Instant::now() + Duration::from_secs(20);
+    while !fixture.exists() {
+        assert!(Instant::now() < by, "the fixture did not start");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(alive(descendant));
+    let directory: PathBuf = serde_json::from_slice(&fs::read(&fixture).unwrap()).unwrap();
+    let server = pid(directory.join("server.pid")).await;
+    let descendant = pid(directory.join("descendant.pid")).await;
+    let claude = pid(directory.join("claude.pid")).await;
+    core.kill().unwrap();
+    core.wait().unwrap();
+    // A Windows job closes with the core and ends the whole tree. Linux kills
+    // the direct child. macOS has no equivalent, and nothing reaches a
+    // descendant on either of the two.
+    let by = Instant::now() + Duration::from_secs(5);
+    let gone: &[i32] = if cfg!(windows) {
+        &[server, descendant, claude]
+    } else if cfg!(target_os = "linux") {
+        &[server]
+    } else {
+        &[]
+    };
+    while gone.iter().any(|pid| alive(*pid)) {
+        assert!(Instant::now() < by, "a process outlived the core");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(alive(descendant), cfg!(unix));
     assert_eq!(alive(server), cfg!(target_os = "macos"));
     // The fixture's processes write into the directory until they are gone.
     for pid in [server, descendant, claude] {
         // SAFETY: each process belongs to this test's fixture.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(pid, libc::SIGKILL)
+        };
         while alive(pid) {
             assert!(Instant::now() < by, "a fixture process survived");
             tokio::time::sleep(Duration::from_millis(10)).await;

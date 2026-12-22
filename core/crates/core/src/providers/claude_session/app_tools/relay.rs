@@ -5,8 +5,10 @@
 
 use super::calls::Calls;
 use super::fence::Fence;
-use super::server::{self, Catalog, Job, MAX_FRAME, MAX_PENDING, Outcome, Reply};
-use super::{Config, SERVER, codec};
+use super::server::{
+    self, Catalog, Job, MAX_FRAME, MAX_PENDING, Outcome, PROTOCOL_VERSIONS, Reply,
+};
+use super::{Config, SERVER, ToolEvent, codec};
 use crate::failure::{Failure, Result};
 use crate::protocol::Writer;
 use crate::tool_inventory::label;
@@ -32,6 +34,7 @@ pub(super) struct Call {
     pub(super) rpc: Value,
     pub(super) upstream: u64,
     pub(super) tool_use: String,
+    pub(super) tool: String,
 }
 
 /// Calls the app server has not answered. Servers number their RPCs
@@ -40,17 +43,15 @@ pub(super) struct Call {
 pub(super) struct Pending(HashMap<(String, String), Call>);
 
 impl Pending {
-    pub(super) fn insert(&mut self, server: &str, call: Call) -> bool {
-        let key = (server.to_owned(), call.rpc.to_string());
-        let free = !self.0.contains_key(&key) && !self.uses(&call.control);
-        if free {
-            self.0.insert(key, call);
-        }
-        free
+    pub(super) fn insert(&mut self, server: &str, call: Call) {
+        self.0
+            .insert((server.to_owned(), call.rpc.to_string()), call);
     }
 
-    fn uses(&self, control: &str) -> bool {
+    /// Whether a pending call already owns the outer or the RPC ID.
+    pub(super) fn collides(&self, control: &str, server: &str, rpc: Option<&Value>) -> bool {
         self.0.values().any(|call| call.control == control)
+            || rpc.is_some_and(|rpc| self.0.contains_key(&(server.to_owned(), rpc.to_string())))
     }
 
     pub(super) fn cancelled(&mut self, server: &str, rpc: &Value) -> Option<Call> {
@@ -69,6 +70,8 @@ pub(super) struct Relay<'a> {
     catalog: Catalog,
     jobs: mpsc::Sender<Job>,
     stage: Stage,
+    /// A valid `system/init` arrived and its turn has not ended.
+    open: bool,
     pending: Pending,
 }
 
@@ -91,27 +94,51 @@ impl<'a> Relay<'a> {
             catalog,
             jobs,
             stage: Stage::Waiting,
+            open: false,
             pending: Pending::default(),
         }
     }
 
-    /// Whether Claude completed the MCP handshake through this relay.
+    /// Whether Claude requested every step of the MCP handshake.
     pub(super) fn ready(&self) -> bool {
         self.stage == Stage::Listed
     }
 
     /// Accept calls. Only a valid `system/init` of the current turn does this.
-    pub(super) fn open_turn(&self, calls: &mut Calls) {
-        self.fence.open(calls.begin_turn());
+    pub(super) fn open_turn(&mut self, calls: &mut Calls) {
+        calls.begin_turn();
+        self.open = true;
     }
 
-    /// Stop forwarding, cancel what is still running and settle Claude's requests.
-    pub(super) fn end_turn(&mut self, calls: &Calls, events: &Writer) -> Vec<Value> {
-        self.fence.close();
-        let open: Vec<_> = self.pending.0.drain().map(|(_, call)| call).collect();
-        open.into_iter()
-            .map(|call| self.cancel(call, calls, events))
-            .collect()
+    /// Refuse further calls, withdraw the open ones and settle Claude's requests.
+    pub(super) fn end_turn(&mut self, calls: &mut Calls, events: &Writer) -> Vec<Value> {
+        self.open = false;
+        self.withdraw_where(|_, _| true, calls, events)
+    }
+
+    /// End the turn and every write to the app. A started frame stays incomplete.
+    pub(super) fn finish(&mut self, calls: &mut Calls, events: &Writer) -> Vec<Value> {
+        let answers = self.end_turn(calls, events);
+        self.fence.end();
+        answers
+    }
+
+    /// Withdraw calls that Claude settled itself, for example after its own timeout.
+    pub(super) fn reconcile(&mut self, calls: &mut Calls, events: &Writer) -> Vec<Value> {
+        self.withdraw_where(|call, calls| calls.settled(&call.tool_use), calls, events)
+    }
+
+    fn withdraw_where(
+        &mut self,
+        wanted: impl Fn(&Call, &Calls) -> bool,
+        calls: &mut Calls,
+        events: &Writer,
+    ) -> Vec<Value> {
+        let mut answers = Vec::new();
+        while let Some(call) = self.pending.take(|call| wanted(call, calls)) {
+            answers.push(self.cancel(call, calls, events));
+        }
+        answers
     }
 
     /// Handle one `mcp_message` request and return the frames to send back now.
@@ -127,49 +154,76 @@ impl<'a> Relay<'a> {
         let request = &frame["request"];
         let server = label(&request["server_name"]).ok_or_else(malformed)?;
         let message = &request["message"];
-        if message["jsonrpc"] != "2.0" {
+        let rpc = message.get("id");
+        let method = match message.get("method") {
+            Some(method) => Some(method.as_str().ok_or_else(malformed)?),
+            None => None,
+        };
+        let outcomes = ["result", "error"].map(|key| message.get(key).is_some());
+        if message["jsonrpc"] != "2.0"
+            || outcomes.into_iter().filter(|present| *present).count()
+                != usize::from(method.is_none())
+            || message
+                .get("params")
+                .is_some_and(|params| !params.is_object())
+            || rpc.is_some_and(|id| !id.is_u64() && !id.is_i64() && label(id).is_none())
+        {
             return Err(malformed().into());
         }
-        let Some(method) = message.get("method") else {
+        let requested = rpc.filter(|_| method.is_some());
+        if self.pending.collides(control, server, requested) {
+            return Err(
+                Failure::protocol("Claude reused the ID of a pending app MCP call.").into(),
+            );
+        }
+        let Some(method) = method else {
             // The relay sends Claude no requests, so a reply answers nothing.
             return Ok(vec![acknowledge(control)]);
         };
-        let method = method.as_str().ok_or_else(malformed)?;
-        let Some(rpc) = message.get("id") else {
+        let params = &message["params"];
+        let Some(rpc) = rpc else {
             let mut replies = vec![acknowledge(control)];
-            if let Some(call) = self.notified(server, method, &message["params"]) {
+            if let Some(call) = self.notified(server, method, params) {
                 replies.push(self.cancel(call, calls, events));
             }
             return Ok(replies);
         };
-        if !rpc.is_u64() && !rpc.is_i64() && label(rpc).is_none() {
-            return Err(malformed().into());
-        }
-        let refusal = |message| error(rpc, -32601, message);
         let answer = match method {
-            _ if server != SERVER => refusal("Unknown MCP server"),
-            "initialize" => {
-                self.stage = Stage::Greeted;
-                result(rpc, self.catalog.greeting.clone())
+            _ if server != SERVER => error(rpc, -32601, "Unknown MCP server"),
+            "initialize" if self.stage != Stage::Waiting => {
+                error(rpc, -32600, "The MCP session is already initialized.")
             }
+            "initialize" => match self.greet(params) {
+                Some(greeting) => {
+                    self.stage = Stage::Greeted;
+                    result(rpc, greeting)
+                }
+                None => error(rpc, -32602, "Invalid initialize parameters."),
+            },
             "ping" => result(rpc, json!({})),
+            "tools/list" if params.get("cursor").is_some_and(|cursor| !cursor.is_null()) => {
+                error(rpc, -32602, "Unknown cursor.")
+            }
             "tools/list" if self.stage >= Stage::Initialized => {
                 self.stage = Stage::Listed;
                 result(rpc, json!({"tools": self.catalog.tools}))
             }
-            "tools/call" => {
-                match self.forward(control, server, rpc, &message["params"], calls, events)? {
-                    Some(refused) => error(rpc, -32602, refused),
-                    None => return Ok(Vec::new()),
-                }
-            }
-            _ => refusal("Method not found"),
+            "tools/call" => match self.forward(control, server, rpc, params, calls, events) {
+                Some(refused) => error(rpc, -32602, refused),
+                None => return Ok(Vec::new()),
+            },
+            _ => error(rpc, -32601, "Method not found"),
         };
         Ok(vec![deliver(control, answer)])
     }
 
     /// Claude gave up on a control request and expects no response to it.
-    pub(super) fn withdraw(&mut self, frame: &Value, calls: &Calls, events: &Writer) -> Result<()> {
+    pub(super) fn withdraw(
+        &mut self,
+        frame: &Value,
+        calls: &mut Calls,
+        events: &Writer,
+    ) -> Result<()> {
         let control = codec::id(&frame["request_id"])?;
         if let Some(call) = self.pending.take(|call| call.control == control) {
             self.cancel(call, calls, events);
@@ -178,14 +232,33 @@ impl<'a> Relay<'a> {
     }
 
     /// Return the app server's reply for Claude, unless the call is already over.
-    pub(super) fn reply(&mut self, reply: Reply, calls: &Calls, events: &Writer) -> Option<Value> {
+    pub(super) fn reply(
+        &mut self,
+        reply: Reply,
+        calls: &mut Calls,
+        events: &Writer,
+    ) -> Option<Value> {
         let call = self.pending.take(|call| call.upstream == reply.id)?;
         let (failed, answer) = match reply.outcome {
             Outcome::Result(value) => (value["isError"] == true, result(&call.rpc, value)),
             Outcome::Error(value) => (true, json!({"jsonrpc":"2.0", "id":call.rpc, "error":value})),
         };
-        calls.settled(&call.tool_use, failed, events);
+        calls.answered(&call.tool_use, &call.tool, failed, events);
         Some(deliver(&call.control, answer))
+    }
+
+    /// Check Claude's `initialize` and answer with a revision both sides support.
+    fn greet(&self, params: &Value) -> Option<Value> {
+        let requested = label(&params["protocolVersion"])?;
+        label(&params["clientInfo"]["name"])?;
+        params["capabilities"].as_object()?;
+        let version = PROTOCOL_VERSIONS
+            .into_iter()
+            .find(|version| *version == requested)
+            .unwrap_or(PROTOCOL_VERSIONS[0]);
+        let mut greeting = self.catalog.greeting.clone();
+        greeting["protocolVersion"] = version.into();
+        Some(greeting)
     }
 
     /// Apply a notification and return the call it cancels.
@@ -200,7 +273,7 @@ impl<'a> Relay<'a> {
         }
     }
 
-    /// Hand an authorized call to the app server, or name the refusal.
+    /// Queue an authorized call for the app server, or name the refusal.
     fn forward(
         &mut self,
         control: &str,
@@ -209,7 +282,7 @@ impl<'a> Relay<'a> {
         params: &Value,
         calls: &mut Calls,
         events: &Writer,
-    ) -> Result<Option<&'static str>> {
+    ) -> Option<&'static str> {
         let name = params["name"].as_str().unwrap_or_default();
         let tool_use = label(&params["_meta"][TOOL_USE_ID]);
         let upstream = self.catalog.next_id;
@@ -220,10 +293,9 @@ impl<'a> Relay<'a> {
                 "_meta":{TOOL_USE_ID:tool_use},
             },
         }));
-        let turn = calls.turn();
         let refusal = if !self.config.allows(name) {
             Some("This tool is not available.")
-        } else if !self.ready() || !self.fence.is_open(turn) {
+        } else if !self.ready() || !self.open || self.fence.is_over() {
             Some("No turn is open for this tool call.")
         } else if params
             .get("arguments")
@@ -246,34 +318,36 @@ impl<'a> Relay<'a> {
             if let Some(id) = tool_use {
                 calls.refused(id, name, events);
             }
-            return Ok(refusal);
+            return refusal;
         };
         let call = Call {
             control: control.to_owned(),
             rpc: rpc.clone(),
             upstream,
             tool_use: tool_use.to_owned(),
+            tool: name.to_owned(),
         };
-        if !self.pending.insert(server, call) {
-            return Err(
-                Failure::protocol("Claude reused the ID of a pending app MCP call.").into(),
-            );
-        }
+        self.pending.insert(server, call);
         self.catalog.next_id += 1;
-        calls.forwarded(tool_use, events);
+        self.fence.permit(upstream);
         // A closed queue means the server is gone. The driver learns that from
         // the reply channel and ends the run.
         let _ = self.jobs.try_send(Job::Call {
             id: upstream,
-            turn,
             line,
+            event: ToolEvent::handed_over(name, tool_use),
         });
-        Ok(None)
+        None
     }
 
-    fn cancel(&self, call: Call, calls: &Calls, events: &Writer) -> Value {
-        calls.settled(&call.tool_use, true, events);
-        let _ = self.jobs.try_send(Job::Cancel(call.upstream));
+    fn cancel(&self, call: Call, calls: &mut Calls, events: &Writer) -> Value {
+        if self.fence.revoke(call.upstream) {
+            // The app never saw a byte of this call.
+            calls.refused(&call.tool_use, &call.tool, events);
+        } else {
+            let _ = self.jobs.try_send(Job::Cancel(call.upstream));
+            calls.answered(&call.tool_use, &call.tool, true, events);
+        }
         deliver(
             &call.control,
             error(&call.rpc, -32800, "The tool call was cancelled."),

@@ -1012,25 +1012,28 @@ the turn's result. Its tool-use ID must come from an earlier Claude record of
 the same turn, name the same tool and be unused. Any other call gets an MCP
 error and the turn continues. The core checks this again when it writes the
 first byte to the app server. From that byte on, the call counts as handed
-over. Cancellation, timeout, failure and the end of the turn revoke
-permission at once and drop calls that still wait. When a turn ends normally,
-the core completes a call it has started to write and then sends
-`notifications/cancelled`. When the run stops, a partly written call is never
-completed.
+over. When Claude withdraws a call, the core drops it if the app has seen
+nothing of it. Otherwise the core finishes writing it and sends
+`notifications/cancelled`. Claude's final answer, cancellation, timeout and
+failure end all writes to the app. They drop the waiting calls, and a partly
+written call is never completed.
 
-If the app server exits, or sends a frame that is invalid or larger than
-4 MiB, the run ends with `app_server_lost`. The core does not restart it. At
-most 32 calls can wait for the app at a time; the core refuses more.
+The app server has to run until Claude has finished, also after the final
+answer. If it exits, or sends a frame that is invalid or larger than 4 MiB,
+the run ends with `app_server_lost`. The core does not restart it. The
+allowlisted tool definitions together can also take up to 4 MiB. At most 32
+calls can wait for the app at a time; the core refuses more. The run also
+fails if Claude reports success for a call the app did not complete.
 
 The app still authorizes each call for its user and validates the arguments.
 A cancelled or failed run can have committed an action. Use app-owned
 idempotency before retrying.
 
 App calls emit `app_tool` events with the unqualified name, call ID and
-`call`, `result` or `denied` phase. `call` means the core forwarded the call.
-`result` follows the server's reply, with `is_error=True` for a tool or
-protocol error or a cancelled call. `denied` means the core or Claude refused
-the call. Native read calls use ordinary activity events. Events carry no
+`call`, `result` or `denied` phase. `call` means the core started to write the
+call to the app. `result` follows the server's reply, with `is_error=True` for
+a tool or protocol error or a cancelled call. `denied` means the core or
+Claude refused the call, or it was withdrawn before the app saw it. Native read calls use ordinary activity events. Events carry no
 tool arguments, results or provider diagnostics.
 
 The provider guide lists [what can remain after a core kill](providers.md#app-tool-runs).
