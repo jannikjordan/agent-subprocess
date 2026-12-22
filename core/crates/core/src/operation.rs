@@ -1841,8 +1841,11 @@ async fn provider_info_with_models(
         Some("interactive") => Some(("interactive", claude_session::app_tools::Route::Session)),
         _ => None,
     };
-    if let (Some((operation, route)), Some(checks), Some(platform)) =
-        (route, &mut info.feature_checks, platform::current())
+    // Facts about the app profile only extend an operation that has its own.
+    if let Some((operation, route)) = route
+        && let Some(platform) = platform::current()
+        && let Some(checks) = &mut info.feature_checks
+        && checks[operation].is_object()
     {
         checks[operation]["app_tools"] = Box::pin(claude_session::app_tools::discovery(
             provider, route, platform, executable, stop, deadline,
