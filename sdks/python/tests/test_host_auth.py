@@ -1074,7 +1074,9 @@ asyncio.run(main())
         if os.name == "posix":
             descendant[:0] = [{"setsid": True}, {"write_pid": "descendant-pid"}]
             spawn = {"spawn": {"steps": [
-                {"write_pid": "intermediate-pid"}, spawn, {"sleep_ms": 250},
+                {"write_pid": "intermediate-pid"}, spawn,
+                # Give Darwin's observer time to see the child before reparenting.
+                {"wait_for_file": "descendant-running"}, {"sleep_ms": 300},
                 {"touch": "intermediate-exiting"}, {"exit": 0},
             ]}}
         cli = self.install_claude(login={
@@ -1154,6 +1156,8 @@ asyncio.run(main())
             self.assertTrue(await wait_for_path(self.root / "escaped-running", 3))
             self.assertNotEqual(os.tcgetpgrp(fd), original[0])
             self.assertNotEqual(termios.tcgetattr(fd), original[1])
+            # Give Darwin's observer several polls before the child is reparented.
+            await asyncio.sleep(0.3)
             (self.root / "allow-login-exit").touch()
             async with asyncio.timeout(2):
                 while (os.tcgetpgrp(fd), termios.tcgetattr(fd)) != original:

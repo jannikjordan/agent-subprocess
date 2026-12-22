@@ -653,7 +653,9 @@ download limits) and `sha256sum`. The core passes `http_proxy`,
 child environment. Curl ignores uppercase `HTTP_PROXY` and prefers lowercase
 when both forms are present. Qualification observed `HTTPS_PROXY` on both
 Linux recipes. The installer receives a system PATH and runs with null stdin.
-The Codex installer may add a PATH entry to the user's shell startup file.
+On macOS, the core passes the account's login shell as `SHELL`. The Codex
+installer may add a PATH entry to `~/.zprofile` for zsh or the startup file
+it uses for the account's other shell.
 
 The core verifies the native binary reached by the launcher in
 `~/.local/bin`. Claude Code resolves under `~/.local/share/claude/versions`
@@ -668,8 +670,23 @@ policies blocked unattended execution. The PowerShell bootstrap steps also
 failed to use the configured proxy. Both official bootstraps passed fresh
 install, no-change and process-group cancellation checks on macOS arm64.
 SDK installation on macOS is unavailable in this release. The SDK reports
-`manual_install` on macOS and Windows. Its install recipes are available on
-Linux x86-64. [Installer verification](verification.md#official-installer-qualification)
+`manual_install` on macOS and Windows. The macOS arm64 backend uses the same
+bootstrap URLs, redirect allowlists and per-user destinations as Linux. It
+bounds bootstrap writes through the system Bash and uses the system
+`shasum` for binary content checks. When auth discovery selects a package
+manager installation, inventory and installation report
+`package_managed_installation` with the `manual_install` remedy and setup
+URL. Detection recognizes Homebrew and npm layouts, known pnpm and Volta
+directories, and launchers under `PNPM_HOME` or `VOLTA_HOME/bin`. Shims
+outside those paths may be indistinguishable from ordinary launchers. A
+lower-priority package copy does not block a selected standalone CLI from
+updating.
+
+On macOS, the core waits for observed descendants that leave the installer
+process group and refuses to verify the result if they remain live after
+the cleanup deadline. A descendant that reparents before the first
+observation may evade detection. The SDK route requires a passing macOS
+receipt for each provider. [Installer verification](verification.md#official-installer-qualification)
 [Claude Code setup](https://code.claude.com/docs/en/setup) ·
 [Codex CLI setup](https://developers.openai.com/codex/cli/)
 
@@ -905,6 +922,12 @@ for cancellation and cleanup, and requires the default Python Proactor
 event loop. Hosted or embedded applications using a Selector event loop
 can run the library in a dedicated worker process. If the Python host
 has no console, the SDK starts the core without opening one.
+
+Codex's elevated Windows sandbox can fail to start shell commands when Codex
+runs inside an SSH session: its command runner does not connect and the
+command times out. `codex exec` and a direct App Server client fail the same
+way without this library. Run tool turns from a signed-in desktop session.
+[Evidence](verification.md#run-usage-qualification)
 
 Restricted Claude runs can use a shared temporary base with grants to
 other accounts if those grants cannot replace entries or change permissions.

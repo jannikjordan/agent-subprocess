@@ -47,10 +47,10 @@ streaming is unchanged. [Delta contract](../../docs/session-contract.md#answer-d
 
 See the [structured output](../../docs/session-contract.md#structured-output)
 and [task report](../../docs/session-contract.md#task-reports) contracts for
-combinations and limits. Claude task reports do not work and remain refused
-on every route ([#142](https://github.com/jannikjordan/agent-subprocess/issues/142)).
-Codex reports are available only on verified fresh ephemeral `prompt_only`
-routes and are absent from provider inventory; use `feature_status()`.
+combinations and limits. Claude task reports are available on macOS for
+fresh ephemeral, fresh persistent and resumed `prompt_only` runs. Codex
+reports are available on fresh ephemeral `prompt_only` runs. Check a
+selection with `feature_status()`.
 
 Python 3.11 or newer, no Python dependencies. Release wheels cover macOS
 (Apple Silicon), Linux (x64 and arm64), and Windows (x64 and arm64). The

@@ -11,12 +11,27 @@ from uuid import UUID
 from _binaries import fake_core, real_core
 from _scenarios import ScopedCoreTestMixin, install_sidecar, read_observations, workspace_directory
 from agent_subprocess import Client
+from agent_subprocess._install import availability
 
 _ID = UUID(int=1)
 _HELLO = {"type": "hello", "protocol": 1, "core_version": "0.9.0", "features": ["install_cli"]}
 
 
 class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
+    async def test_package_managed_refusal_has_manual_setup(self):
+        setup = "https://developers.openai.com/codex/cli/"
+        reason = "package_managed_installation"
+        facts = {"reason": reason, "setup_url": setup, "source": None, "remedy": "manual_install"}
+        self.assertFalse(availability("codex", facts).available)
+        reply, _ = await self.fake_install(["install_cli"], {
+            "outcome": "error",
+            "error": {"code": "installer_unavailable", "reason": reason, "message": "Use the package manager."},
+            "remedy": "manual_install",
+            "setup_url": setup,
+        })
+        self.assertEqual((reply.error.code, reply.error.reason), ("installer_unavailable", reason))
+        self.assertEqual((reply.remedy, reply.setup_url), ("manual_install", setup))
+
     async def fake_install(self, features, result=None, *, provider="codex"):
         with workspace_directory() as path:
             directory = Path(path).resolve()
@@ -96,7 +111,20 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
     @skipIf(sys.platform.startswith("linux"), "the Linux installer can execute")
     async def test_unqualified_platform_exposes_manual_setup(self):
         real_core()
-        reply = await Client().install_cli("codex")
+        async with self.case_directory() as root:
+            with patch.dict(os.environ, {
+                "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(root),
+                "AGENT_SUBPROCESS_CORE_TEST_SYSTEM_BIN_DIRS": str(root),
+                "AGENT_SUBPROCESS_CORE_TEST_APPLICATIONS": str(root),
+                "HOME": str(root),
+                "USERPROFILE": str(root),
+                "PATH": str(root),
+            }):
+                client = Client()
+                codex = next(item for item in await client.list_providers(operation="auth")
+                             if item.provider == "codex")
+                self.assertEqual(codex.installer.reason, "unqualified_platform")
+                reply = await client.install_cli("codex")
         self.assertEqual(reply.error.reason, "unqualified_platform")
         self.assertEqual(reply.remedy, "manual_install")
         self.assertEqual(reply.setup_url, "https://developers.openai.com/codex/cli/")

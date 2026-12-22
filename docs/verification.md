@@ -585,16 +585,46 @@ null stdin and used the provider's default release channel.
 | Codex | Exit zero, native launcher target under the expected standalone releases directory, CLI 0.179.0 | Exit zero, identical binary content | SIGTERM during an active bootstrap, zero group members after 15 ms, installed binary unchanged |
 
 Both SDK calls returned `installer_unavailable` with
-`unqualified_platform`. The core only implements the Linux x86-64 recipes,
-so SDK install, no-change and cancellation remain unqualified on macOS.
+`unqualified_platform`. At the time, the core implemented only the Linux
+x86-64 recipes. SDK installation remained unqualified on macOS.
 The test account stayed signed out and its installer-created files were
 removed.
 
 On December 21, 2026, a repeat as the same account with a system-only PATH
 confirmed that `list_providers` reports `unqualified_platform` for both
-providers and `install_cli` returns `installer_unavailable`. The core
-compiles the install recipes for Linux only. macOS SDK installation is
-unavailable in this release. Nothing was installed.
+providers and `install_cli` returns `installer_unavailable`.
+
+### Pending macOS arm64 SDK installer rows
+
+Run each row as a disposable non-admin account on a macOS arm64 host.
+Use a dedicated debug build of the candidate revision with
+`AGENT_SUBPROCESS_BUILD_TEST_MACOS_INSTALL=1 cargo build --manifest-path core/Cargo.toml -p agent-subprocess-core`.
+Regular builds require a passing provider row in
+`protocol/run-evidence.json` before exposing the route.
+
+```sh
+PYTHONPATH=sdks/python/src:scripts python3 tests/live_install_macos.py fresh \
+  --provider claude --core core/target/debug/agent-subprocess-core \
+  --disposable-account REPLACE_WITH_DISPOSABLE_ACCOUNT
+```
+
+Run `fresh` for each provider on a clean account. Use `repeat` for the
+same release and confirm `installer_no_change`. Run `update` with an earlier
+standalone install in the disposable account after a newer release becomes
+available on the default channel. It must change the installed binary,
+select it through ordinary discovery and detect the signed-out state. The
+Codex row also checks which executable a new login shell selects from a
+system-only starting PATH.
+Record the candidate revision and version pairs as evidence. Dispose of the
+test account after recording the results.
+
+| Provider | Fresh install | No change | Update | Sign-in detection | New login shell |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code | Pending | Pending | Pending | Pending signed-out inventory | Not applicable |
+| Codex | Pending | Pending | Pending | Pending signed-out inventory | Pending |
+
+The fake installer tests cover download failures, invalid payloads, refused
+destinations, deadlines, cancellation and cleanup.
 
 ## Host authentication qualification
 
@@ -1289,7 +1319,7 @@ Codex counts list input, cached input, cache writes, output and reasoning.
 | Claude configured ephemeral text and file read | Incomplete | Both succeeded with matching usage events and summaries. The file read returned the fixture marker and reported `4 / 45506 / 16630 / 154` and two turns. Tool counts stayed unknown. |
 | Claude configured failure | Partial | An unknown model produced an attributable native failure result with `provider_error`, zero token counts and one turn. A failure with nonzero counts was not obtained. |
 | Codex configured ephemeral text | Pass for native pre-terminal usage | The default launch needed a native trust grant, applied and revoked through the SDK. Native `thread/tokenUsage/updated` with `16379 / 10112 / 0 / 5 / 0` preceded native `turn/completed` by 1.5 ms. The caller received the live event 0.5 ms after that completion was read, so delivery to the caller before completion is not shown. A turn-only usage event followed, and terminal token counts stayed unknown. |
-| Codex configured tool turn | Fail | Two attempts completed without a file read. Codex reported that its command runner timed out inside the ssh session, after 20 to 24 s. Live samples arrived but the controlled tool witness is missing. |
+| Codex configured tool turn | Pass for pre-terminal usage | At `60484c9`, from a signed-in desktop session under `auto_deny`, a shell read returned the synthetic file marker. Native samples `16423 / 10112 / 0 / 50 / 0` and `32929 / 26532 / 0 / 63 / 0` preceded native completion. The SDK emitted both, then a turn-only usage event, then `finished`. The second reading reached the caller 0.9 ms after native completion was read. One turn; terminal token and tool counts stayed unknown. Over SSH the command runner timed out, with `codex exec` and a direct App Server client as well. |
 | Codex configured successive late updates | Unqualified | No successive late updates were observed. |
 
 A follow-up run at `30a18a5` used pass-through `claude.exe` and `codex.exe`

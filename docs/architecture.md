@@ -455,9 +455,12 @@ Each phase is one or more PRs into `dev` with independent review.
    sign-in and negotiation of detailed authentication inventory. Version
    0.11.0 extends Claude GUI sign-in to macOS Aqua sessions.
    [Protocol](protocol.md#host-authentication)
-   macOS now supports Claude reports on fresh ephemeral, fresh persistent
-   and resumed `prompt_only` runs. Schemas are supported on those routes
-   with either provider on macOS, Linux x64 and Windows 11.
+   Version 0.12.0 adds typed run usage, a native turn limit for Claude on
+   macOS, the CLIs' model catalogs and Codex family selectors in configured
+   runs. [Feature support](providers.md#feature-support)
+   Claude reports are supported on macOS for fresh ephemeral, fresh
+   persistent and resumed `prompt_only` runs. Both providers support schemas
+   on those routes on macOS, Linux x64 and Windows 11.
    [Provider guide](providers.md#structured-output)
 10. **C# SDK (planned).** `Client.RunAsync`, `Client.Start` returning a
     session with `IAsyncEnumerable<RunEvent>`, `CancellationToken` support,

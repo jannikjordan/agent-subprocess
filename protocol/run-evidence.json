@@ -21,6 +21,7 @@
     {"feature": "usage_headroom_with_images", "provider": "claude", "os": "win32", "permissions": "prompt_only", "retention": "ephemeral", "window": "", "minimum": null, "model": null, "receipt": null}
   ],
   "app_tools_routes": [],
+  "macos_installer_routes": [],
   "usage_features": ["run_usage", "live_usage"],
   "usage_routes": [
     {"feature": "run_usage", "provider": "codex", "os": "darwin", "permissions": "prompt_only", "retention": "ephemeral", "receipt": "2026-12-21 macOS arm64, Codex CLI 0.179.0, gpt-6-luna low, fresh prompt, matching terminal usage event and summary"},

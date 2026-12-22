@@ -411,5 +411,10 @@ pub(crate) fn app_tools_minimum(platform: Platform, machine: &str) -> Option<[u3
     })
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_installer(provider: Provider) -> bool {
+    run_rules::table::MACOS_INSTALLER_ROUTES.contains(&provider.name())
+}
+
 #[cfg(test)]
 tokio::task_local! { pub(crate) static APP_TOOLS_TEST_MINIMUM: [u32; 3]; }

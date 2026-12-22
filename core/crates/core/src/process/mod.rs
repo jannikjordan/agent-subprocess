@@ -280,6 +280,8 @@ pub(super) enum StdioMode {
     Pipes,
     #[cfg(target_os = "macos")]
     ObservedPipes,
+    #[cfg(target_os = "macos")]
+    ObservedNull,
     Null,
     GuiAuth,
     Terminal,
@@ -1137,6 +1139,8 @@ pub(crate) const AUTH_VERIFICATION_UNSAFE: &str = "A Claude Code descendant may 
 
 pub(crate) enum AuthProgress<'a> {
     Quiet,
+    #[cfg(target_os = "macos")]
+    QuietObserved,
     Terminal(&'a dyn Fn() -> Result<()>),
     Gui {
         confirmed: &'a dyn Fn() -> Result<()>,
@@ -1154,6 +1158,8 @@ pub(crate) async fn run_auth_command(
 ) -> Result<()> {
     let (mode, started, execution_possible, cleanup_unsafe) = match progress {
         AuthProgress::Quiet => (StdioMode::Null, None, None, None),
+        #[cfg(target_os = "macos")]
+        AuthProgress::QuietObserved => (StdioMode::ObservedNull, None, None, None),
         AuthProgress::Terminal(started) => (StdioMode::Terminal, Some(started), None, None),
         AuthProgress::Gui {
             confirmed,
@@ -1181,7 +1187,11 @@ pub(crate) async fn run_auth_command(
         ),
     };
     let unsafe_cleanup = || {
-        let code = if mode == StdioMode::GuiAuth {
+        #[cfg(target_os = "macos")]
+        let observed_installer = mode == StdioMode::ObservedNull;
+        #[cfg(not(target_os = "macos"))]
+        let observed_installer = false;
+        let code = if mode == StdioMode::GuiAuth || observed_installer {
             "auth_cleanup_unsafe"
         } else {
             "auth_flow_failed"
@@ -1255,10 +1265,23 @@ pub(crate) async fn run_auth_command(
     let restoration = child.tree.restore_terminal();
     orphans.map_err(|_| unsafe_cleanup())?;
     #[cfg(target_os = "macos")]
-    let verification_safe = child
-        .tree
-        .wait_for_observed_descendants(deadline + GRACE)
-        .await;
+    let verification_safe = if mode == StdioMode::ObservedNull {
+        // The installer can receive a stop while it waits on an escaped child.
+        // Report unsafe cleanup before the SDK watchdog ends the core.
+        tokio::select! {
+            biased;
+            _ = stop.wait() => {
+                let until = (Instant::now() + GRACE).min(deadline + GRACE);
+                child.tree.wait_for_observed_descendants(until).await
+            }
+            settled = child.tree.wait_for_observed_descendants(deadline + GRACE) => settled,
+        }
+    } else {
+        child
+            .tree
+            .wait_for_observed_descendants(deadline + GRACE)
+            .await
+    };
     #[cfg(target_os = "macos")]
     if !verification_safe {
         return Err(unsafe_cleanup().into());

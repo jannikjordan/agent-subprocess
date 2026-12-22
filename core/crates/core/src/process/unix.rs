@@ -1003,7 +1003,10 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
     } else {
         None
     };
-    let null = if matches!(mode, StdioMode::Null | StdioMode::GuiAuth) {
+    let quiet = matches!(mode, StdioMode::Null | StdioMode::GuiAuth);
+    #[cfg(target_os = "macos")]
+    let quiet = quiet || mode == StdioMode::ObservedNull;
+    let null = if quiet {
         Some(
             std::fs::OpenOptions::new()
                 .read(true)
@@ -1123,7 +1126,10 @@ pub fn spawn(spec: &Spec, mode: StdioMode) -> crate::failure::Result<Child> {
             #[cfg(target_os = "macos")]
             descendants: matches!(
                 mode,
-                StdioMode::Terminal | StdioMode::GuiAuth | StdioMode::ObservedPipes
+                StdioMode::Terminal
+                    | StdioMode::GuiAuth
+                    | StdioMode::ObservedPipes
+                    | StdioMode::ObservedNull
             )
             .then(darwin_descendants::Descendants::default),
             #[cfg(target_os = "macos")]
@@ -1450,7 +1456,7 @@ mod darwin_descendants {
     #[test]
     fn observes_and_settles_a_live_darwin_descendant() {
         use std::os::unix::process::CommandExt;
-        use std::process::{Child, Command};
+        use std::process::{Child, Command, Stdio};
         use std::time::{Duration, Instant};
 
         struct Leader(Child);
@@ -1465,7 +1471,8 @@ mod darwin_descendants {
 
         let mut leader = Leader(
             Command::new("/bin/sh")
-                .args(["-c", "/bin/sleep 0.4 & wait"])
+                .args(["-c", "/bin/cat >/dev/null; wait"])
+                .stdin(Stdio::piped())
                 .process_group(0)
                 .spawn()
                 .unwrap(),
@@ -1484,6 +1491,8 @@ mod darwin_descendants {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        // Let the helper exit once the observer has recorded it.
+        drop(leader.0.stdin.take());
         let limit = Instant::now() + Duration::from_secs(3);
         loop {
             descendants.observe(Some(pid)).unwrap();
