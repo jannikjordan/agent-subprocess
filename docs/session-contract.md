@@ -1072,8 +1072,9 @@ approval, environment passthrough, title, resume and native tool settings.
 The session reports `approval_mode="ask"` and emits no approval requests.
 The app server lives across turns. Check
 `feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`
-on the worker's Claude inventory before opening. Each OS and architecture
-needs its own [passing live session checks](verification.md#claude-app-tool-sessions).
+on the worker's Claude inventory before opening. The profile is available on
+Linux x86-64. Every other OS and architecture needs its own
+[passing live session checks](verification.md#claude-app-tool-sessions) first.
 
 The core forwards only allowlisted app tools. Built-in tools are switched off
 by CLI flags and confirmed absent in `init`, just after each prompt. Any

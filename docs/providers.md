@@ -37,7 +37,7 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
 | [Claude app tools](#app-tool-runs), Linux on x86-64 | P | R | S | R | P | R |
-| [Claude app tool sessions](session-contract.md#app-tools-in-interactive-sessions) | P | R | P | R | P | R |
+| [Claude app tool sessions](session-contract.md#app-tools-in-interactive-sessions), Linux on x86-64 | P | R | S | R | P | R |
 | [Typed run tool inventory](#run-tool-inventory), Linux on x86-64 | N | U | S | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | S | N | S | N | S |
 | [Subscription usage guard](#subscription-usage-guard) [11] | P | P | P | P | P | P |

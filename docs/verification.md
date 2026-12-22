@@ -1670,6 +1670,12 @@ and refused. Preserve the tool names, counts and booleans. Record the tested
 CLI version and candidate revision with the receipt. Add passing rows only
 after the checks pass on that OS and architecture.
 
+All seven rows passed on December 22, 2026 on a lab Linux host (x86-64) with
+Claude Code 2.1.353, Haiku and a qualification build of `75f7cbca`. The early
+interrupt ended `interrupted`: Claude sent `init` for the prompt and then an
+aborted result. In the next turn Haiku called ping before lookup, and both
+calls belonged to the new prompt. macOS and Windows have not run.
+
 ## Subscription usage guard
 
 The guard is unavailable in this release. Claude witnesses use explicit `model="haiku"`.
