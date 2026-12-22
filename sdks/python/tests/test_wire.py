@@ -1419,6 +1419,11 @@ class AuthSourceTest(unittest.TestCase):
         with self.assertRaises(WireError):
             run_stream().accept(dump(response))
 
+        stream = InboundFrames()
+        stream.accept(dump(HELLO))
+        with self.assertRaises(WireError):
+            stream.accept(dump(inventory(info("codex", auth_source="oauth_token"), info("claude"))))
+
 
 class UnknownMembersTest(unittest.TestCase):
     """Unknown members are checked as JSON syntax only, like the Rust codec."""

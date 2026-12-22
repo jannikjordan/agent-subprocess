@@ -1992,6 +1992,44 @@ mod claude_configured {
     }
 
     #[tokio::test]
+    async fn configured_claude_auth_source_is_omitted_after_late_contradictions() {
+        for invalid in [false, true] {
+            let (case, request, fixture) = setup(None, None);
+            edit(&case, |value| {
+                let script = value["session"]["script"].as_array_mut().unwrap();
+                let mut second_init = script[3].clone();
+                second_init["send"]["apiKeySource"] = json!("user");
+                script.truncate(4);
+                script.push(json!({"send":{"type":"control_request","request_id":"auth-card",
+                    "request":{"subtype":"can_use_tool","tool_name":"Write","tool_use_id":"tool-1",
+                    "input":{"file_path":"synthetic.txt","content":"Synthetic"}}}}));
+                script.push(json!({"expect":{"type":"control_response","response":{
+                    "request_id":"auth-card","response":{"behavior":"deny"}}}}));
+                if !invalid {
+                    script.push(second_init);
+                }
+                script.push(json!({"expect":{"type":"control_request","request":{"subtype":"interrupt"}}}));
+                script.push(json!({"expect_eof":true}));
+            });
+            let (result, _) = case.run_controlled(request, fixture, vec![], |writer, stop, inbound| async move {
+                // Claude only surfaces the card once the first init has been attested.
+                let card = poll_fixture(|| writer.take_event_for_one_turn_test()
+                    .filter(|event| event["kind"] == "approval_request")).await.unwrap();
+                if invalid {
+                    stop.request(StopReason::Invalid);
+                } else {
+                    let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],
+                        "decision":"deny"});
+                    inbound.try_send(Inbound::Command("auth-deny".into(), reply.as_object().unwrap().clone())).unwrap();
+                }
+            }).await;
+            let result = &result["result"];
+            assert_eq!(result["error"]["code"], if invalid { "invalid_request" } else { "subscription_required" }, "{result}");
+            assert!(result.get("auth_source").is_none(), "{result}");
+        }
+    }
+
+    #[tokio::test]
     async fn uc_native_snapshots_exclude_nested_and_hook_text_and_deltas() {
         let (case, request, fixture) = setup(None, None);
         edit(&case, |v| {

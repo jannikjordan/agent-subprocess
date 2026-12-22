@@ -856,7 +856,8 @@ impl Case<'_> {
         if raw_request.is_some() {
             opted.push("output_schema");
         }
-        let mut core = self.started(start(&run_id, exact_output.is_some()));
+        let mut core = start(&run_id, exact_output.is_some());
+        self.check_redacted(&core.hello(), "")?;
         if let Some(raw) = raw_request {
             core.send_within(raw.as_bytes(), GIVE_UP)
                 .map_err(|error| format!("write raw schema fixture: {error}"))?;
@@ -884,6 +885,7 @@ impl Case<'_> {
                 None => return Err("no finished frame within the case budget".to_owned()),
             };
             let received = Instant::now();
+            self.check_redacted(&frame, "")?;
             match frame["type"].as_str() {
                 Some("event") => {
                     check_solicited(&frame, &opted)?;
@@ -959,7 +961,7 @@ impl Case<'_> {
             .collect();
         self.check_events(&views)?;
         self.check_result(result)?;
-        self.check_redacted(&json!([views, result]), &core.stderr_text())?;
+        self.check_redacted(&Value::Null, &core.stderr_text())?;
         Ok(terminal_bytes)
     }
 
@@ -1040,8 +1042,11 @@ impl Case<'_> {
     }
 
     fn check_redacted(&self, public: &Value, stderr: &str) -> Outcome {
+        let Some(secrets) = self.expect()["redacted"].as_array().filter(|secrets| !secrets.is_empty()) else {
+            return Ok(());
+        };
         let text = public.to_string();
-        for secret in self.expect()["redacted"].as_array().into_iter().flatten() {
+        for secret in secrets {
             let secret = secret.as_str().unwrap();
             ensure!(!text.contains(secret), "{secret} reached a public value");
             ensure!(!stderr.contains(secret), "{secret} reached core stderr");

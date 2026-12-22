@@ -1842,6 +1842,7 @@ async fn configured_codex_revokes_a_pending_approval_on_an_account_change() {
         result["result"]["error"]["code"], "auth_required",
         "{result}"
     );
+    assert!(result["result"].get("auth_source").is_none(), "{result}");
     assert!(!result.to_string().contains("apikey"));
     // The script consumes only the denial: a later grant would be an unconsumed frame.
     codex.assert_no_failed_assertions();

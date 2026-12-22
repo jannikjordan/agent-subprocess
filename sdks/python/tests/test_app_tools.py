@@ -7,6 +7,8 @@ import pickle
 import tempfile
 import unittest
 
+from _repository import REPOSITORY
+
 from agent_subprocess import AppToolEvent, AppToolsConfig, McpServer, Prompt, ProviderInfo, RunRequest, RunSettingError, ToolInventory
 from agent_subprocess._run_rules import preflight
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
@@ -118,6 +120,11 @@ class AppToolsTest(unittest.TestCase):
             "error": None, "tool_inventory": raw,
         })
         self.assertEqual(finished.result.tool_inventory.native_tools, ())
+        self.assertIsNone(finished.result.auth_source)
+
+    def test_auth_source_deferral_is_documented(self):
+        providers = (REPOSITORY / "docs/providers.md").read_text(encoding="utf-8")
+        self.assertIn("App-tool runs currently return `None` for `auth_source`.", providers)
 
     def test_rejects_unsolicited_terminal_inventory(self):
         inbound = InboundFrames("run", "claude")

@@ -1216,7 +1216,7 @@ impl RunOutcome {
                 self.usage_readings
             },
             image_cleanup_error,
-            auth_source: self.auth_source.filter(|_| stop.reason() != Some(StopReason::Invalid)),
+            auth_source: self.auth_source,
         });
     }
 }
@@ -1392,18 +1392,19 @@ pub struct ProviderInfo {
 
 impl ProviderInfo {
     fn to_json(&self) -> Value {
+        let auth_known = self.auth_status != "unknown";
         let mut entry = json!({
             "provider": self.provider.name(),
             "executable": self.executable,
             "version": self.version,
             "compatible": self.compatible,
             "auth_status": self.auth_status,
-            "plan": self.plan,
+            "plan": self.plan.as_deref().filter(|_| auth_known),
             "limits": self.limits.iter().map(Window::to_json).collect::<Vec<_>>(),
             "usage_status": self.usage_status,
             "error": self.error.as_ref().map(Failure::to_json),
         });
-        if let Some(source) = self.auth_source {
+        if let Some(source) = self.auth_source.filter(|_| auth_known) {
             entry["auth_source"] = json!(source);
         }
         let mut features = self.features.clone();
@@ -1825,7 +1826,10 @@ async fn provider_info_with_models(
             };
             info.error = Some(failure);
         }
-        Err(Error::Os(error)) => info.error = Some(os_failure(&error)),
+        Err(Error::Os(error)) => {
+            info.auth_status = "unknown";
+            info.error = Some(os_failure(&error));
+        }
     }
     if include_models && info.models.is_none() && info.model_catalog_error.is_none() {
         info.model_catalog_error = Some(crate::model_catalog::unavailable());
@@ -1914,8 +1918,6 @@ pub fn finish_inventory(
                 info.error = Some(failure);
                 info.compatible = false;
                 info.auth_status = "unknown";
-                info.auth_source = None;
-                info.plan = None;
                 if info.provider == Provider::Claude {
                     info.gui_sign_in_reason = Some("auth_check_failed");
                 }
@@ -2003,6 +2005,64 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn unknown_inventory_status_omits_auth_source_and_plan() {
+        crate::process::start_test_spawner();
+        let root = platform::TemporaryDirectory::for_test();
+        let binary = inventory_candidate(root.path(), "inventory", "2.1.352 (Claude Code)", &[]);
+        let directory = binary.parent().unwrap();
+        let scenario = directory.join("claude.exe.scenario.json");
+        let observations = directory.join("observed.jsonl");
+        let mut fixture: Value = serde_json::from_slice(&std::fs::read(&scenario).unwrap()).unwrap();
+        let executable = [binary.to_str().unwrap().to_owned()];
+        let deadline = || Instant::now() + Duration::from_secs(15);
+        for invalid in [false, true] {
+            let (handle, stop) = crate::process::stop_channel();
+            let info = provider_info_for(Provider::Claude, Some(&executable), false, None, &stop, deadline()).await;
+            assert_eq!(info.to_json()["auth_source"], "subscription");
+            assert_eq!(info.to_json()["plan"], "pro");
+            let cleanup = if invalid {
+                handle.request(StopReason::Invalid);
+                None
+            } else {
+                Some(Failure::timeout())
+            };
+            let entries = finish_inventory(vec![info], &stop, cleanup, None);
+            let row = &entries[0];
+            assert_eq!(row["error"]["code"], if invalid { "invalid_request" } else { "timeout" });
+            assert_eq!(row["auth_status"], "unknown");
+            assert!(row.get("auth_source").is_none(), "{row}");
+            assert_eq!(row["plan"], Value::Null);
+        }
+
+        fixture["version"] = json!({"hang":true});
+        fixture["observe"] = json!("observed.jsonl");
+        std::fs::write(&scenario, fixture.to_string()).unwrap();
+        let (handle, stop) = crate::process::stop_channel();
+        let during_version = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let log = std::fs::read_to_string(&observations).unwrap_or_default();
+                    if log.contains(r#""kind":"version""#) {
+                        assert!(log.contains(r#""kind":"account""#), "{log}");
+                        handle.request(StopReason::Cancel);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("version probe launched");
+        };
+        let (info, _) = tokio::join!(
+            provider_info_for(Provider::Claude, Some(&executable), false, None, &stop, deadline()),
+            during_version,
+        );
+        let row = info.to_json();
+        assert_eq!(row["error"]["code"], "cancelled", "{row}");
+        assert_eq!(row["auth_status"], "unknown");
+        assert!(row.get("auth_source").is_none(), "{row}");
+        assert_eq!(row["plan"], Value::Null);
     }
 
     #[tokio::test]

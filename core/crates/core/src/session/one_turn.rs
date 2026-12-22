@@ -715,7 +715,7 @@ pub(crate) async fn run(
                     state.family.as_ref()?.resolved.get().cloned()
                 }),
                 usage_summary,
-                auth_source: state.auth_source.filter(|_| stop.reason() != Some(StopReason::Invalid)),
+                auth_source: state.auth_source,
                 tool_inventory: state.tool_inventory.take().filter(|_| request.inventory_events),
                 structured_output: None,
                 partial_text: None,

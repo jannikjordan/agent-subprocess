@@ -1312,7 +1312,14 @@ impl Serialize for RunResult {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut result = serializer.serialize_map(None)?;
         result.serialize_entry("actual_model", &self.actual_model)?;
-        if let Some(source) = self.auth_source {
+        let error_code = self.error.as_ref().and_then(|error| error["code"].as_str());
+        // Authentication contradictions supersede any earlier route attestation.
+        if let Some(source) = self.auth_source
+            && !matches!(
+                error_code,
+                Some("auth_required" | "subscription_required" | "auth_check_failed" | "invalid_request")
+            )
+        {
             result.serialize_entry(crate::auth::AUTH_SOURCE, &source)?;
         }
         if let Some(model) = &self.resolved_model {
