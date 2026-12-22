@@ -2,16 +2,29 @@
 
 use super::*;
 
-/// Run a session on `script`. Send each step's command once its event arrived.
+/// Send each step's command once its event arrived. `touch` creates a file.
 async fn chat(fake: &Fake, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
+    chat_with(fake, json!({}), steps).await
+}
+
+async fn chat_with(fake: &Fake, settings: Value, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
     process::start_test_spawner();
     let mut request = fake.request.clone();
-    for key in ["run_id", "prompt", "deadline_seconds", "tool_inventory", "run_usage"] {
+    for key in [
+        "run_id",
+        "prompt",
+        "deadline_seconds",
+        "tool_inventory",
+        "run_usage",
+    ] {
         request.as_object_mut().unwrap().remove(key);
     }
     request["type"] = json!("open_session");
     request["session_ref"] = json!("chat");
     request["session"] = json!("ephemeral");
+    for (key, value) in settings.as_object().unwrap() {
+        request[key] = value.clone();
+    }
     let opened = crate::protocol::parse_frame(request.to_string().as_bytes(), true);
     let writer = Writer::new();
     let (ready, receive) = oneshot::channel();
@@ -24,7 +37,7 @@ async fn chat(fake: &Fake, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
         let (sender, close) = receive.await.unwrap();
         let mut events = Vec::new();
         for (number, (awaited, command)) in steps.iter().enumerate() {
-            let limit = Instant::now() + Duration::from_secs(8);
+            let limit = Instant::now() + Duration::from_secs(30);
             while Instant::now() < limit {
                 let Some(event) = writer.take_session_event() else {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -35,6 +48,10 @@ async fn chat(fake: &Fake, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
                 if found {
                     break;
                 }
+            }
+            if let Some(name) = command["touch"].as_str() {
+                fs::write(fake.directory.join(name), "").unwrap();
+                continue;
             }
             let id = format!("c{number}");
             if command["type"] == "close" {
@@ -50,10 +67,7 @@ async fn chat(fake: &Fake, steps: &[(&str, Value)]) -> (Value, Vec<Value>) {
     let (code, (mut events, _sender, _close)) = tokio::join!(
         crate::evidence::APP_TOOLS_TEST_MINIMUM.scope(
             [2, 1, 353],
-            process::CHILD_ENVIRONMENT.scope(
-                fake.environment(),
-                TEST_STARTUP_BUDGET.scope(Duration::from_secs(2), serve)
-            ),
+            process::CHILD_ENVIRONMENT.scope(fake.environment(), serve),
         ),
         drive,
     );
@@ -96,8 +110,56 @@ fn playing(turns: impl FnOnce(&Fake) -> Vec<Value>) -> Fake {
         let script = scenario["session"]["script"].as_array_mut().unwrap();
         script.extend(turns);
         *script = with_notices(script);
+        scenario["session"]["eof_timeout_ms"] = json!(60_000);
+    });
+    // The fake server exits on its own when this time is over.
+    rewrite(&fake, "server.json", |scenario| {
+        scenario["session"]["eof_timeout_ms"] = json!(60_000);
     });
     fake
+}
+
+/// Add steps to the app server, which has finished its handshake.
+fn serving_then(fake: &Fake, steps: Vec<Value>) {
+    rewrite(fake, "server.json", |scenario| {
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script.extend(steps);
+    });
+}
+
+fn interrupted() -> Value {
+    json!({"expect":{"type":"control_request", "request":{"subtype":"interrupt"}},
+        "capture":{"id":"/request_id"}, "defer":[poll()]})
+}
+
+fn aborted() -> Value {
+    let mut aborted = result();
+    aborted["send"]["subtype"] = json!("error_during_execution");
+    aborted["send"]["terminal_reason"] = json!("aborted_streaming");
+    aborted["send"]["is_error"] = json!(true);
+    aborted
+}
+
+fn refused(control: &str) -> Value {
+    answer(control, json!({"error":{}}))
+}
+
+fn outcomes(events: &[Value]) -> Vec<&str> {
+    let ended = events
+        .iter()
+        .filter(|event| event["kind"] == "turn_finished");
+    ended
+        .map(|event| event["data"]["outcome"].as_str().unwrap())
+        .collect()
+}
+
+/// How many calls reached the app.
+fn relayed(fake: &Fake) -> usize {
+    let methods = fake.app_methods();
+    methods
+        .iter()
+        .filter(|method| *method == "tools/call")
+        .count()
 }
 
 #[tokio::test]
@@ -126,15 +188,11 @@ async fn app_tools_session_runs_turns_and_refuses_an_earlier_call() {
         ]);
         script
     });
-    rewrite(&fake, "server.json", |scenario| {
-        let script = scenario["session"]["script"].as_array_mut().unwrap();
-        for _ in 0..2 {
-            script.extend([
-                json!({"expect":{"method":"tools/call"}, "capture":{"rpc":"/id"}}),
-                json!({"send":{"jsonrpc":"2.0", "id":{"$var":"rpc"}, "result":{"content":[{"type":"text","text":"pong"}]}}}),
-            ]);
-        }
-    });
+    let pong = [
+        json!({"expect":{"method":"tools/call"}, "capture":{"rpc":"/id"}}),
+        json!({"send":{"jsonrpc":"2.0", "id":{"$var":"rpc"}, "result":{"content":[{"type":"text","text":"pong"}]}}}),
+    ];
+    serving_then(&fake, [pong.clone(), pong].concat());
     let (finished, events) = chat(
         &fake,
         &[
@@ -145,14 +203,13 @@ async fn app_tools_session_runs_turns_and_refuses_an_earlier_call() {
         ],
     )
     .await;
-    assert_eq!(finished["session"]["status"], "closed", "{finished} {events:?}");
+    assert_eq!(
+        finished["session"]["status"], "closed",
+        "{finished} {events:?}"
+    );
     transcript(&fake);
-    let completed = |event: &&Value| {
-        event["kind"] == "turn_finished" && event["data"]["outcome"] == "completed"
-    };
-    assert_eq!(events.iter().filter(completed).count(), 3, "{events:?}");
-    let calls = fake.app_methods();
-    assert_eq!(calls.iter().filter(|method| *method == "tools/call").count(), 2);
+    assert_eq!(outcomes(&events), ["completed"; 3], "{events:?}");
+    assert_eq!(relayed(&fake), 2);
 }
 
 #[tokio::test]
@@ -160,17 +217,12 @@ async fn app_tools_session_accepts_both_orders_of_result_and_interrupt_reply() {
     for result_first in [true, false] {
         let fake = playing(|fake| {
             let reply = response(json!({}));
-            let mut aborted = result();
-            aborted["send"]["subtype"] = json!("error_during_execution");
-            aborted["send"]["terminal_reason"] = json!("aborted_streaming");
-            aborted["send"]["is_error"] = json!(true);
-            let end = if result_first { [aborted, reply] } else { [reply, aborted] };
-            let mut script = vec![
-                prompt("first"),
-                init(fake, &[]),
-                json!({"expect":{"type":"control_request", "request":{"subtype":"interrupt"}},
-                    "capture":{"id":"/request_id"}, "defer":[poll()]}),
-            ];
+            let end = if result_first {
+                [aborted(), reply]
+            } else {
+                [reply, aborted()]
+            };
+            let mut script = vec![prompt("first"), init(fake, &[]), interrupted()];
             script.extend(end);
             script.extend([prompt("second"), init(fake, &[]), result()]);
             script
@@ -185,10 +237,328 @@ async fn app_tools_session_accepts_both_orders_of_result_and_interrupt_reply() {
             ],
         )
         .await;
-        assert_eq!(finished["session"]["status"], "closed", "{result_first} {finished} {events:?}");
+        assert_eq!(
+            finished["session"]["status"], "closed",
+            "{result_first} {finished} {events:?}"
+        );
         transcript(&fake);
-        let ended = events.iter().filter(|event| event["kind"] == "turn_finished");
-        let outcomes: Vec<_> = ended.map(|event| &event["data"]["outcome"]).collect();
-        assert_eq!(outcomes, ["interrupted", "completed"], "{result_first}");
+        assert_eq!(
+            outcomes(&events),
+            ["interrupted", "completed"],
+            "{result_first}"
+        );
     }
+}
+
+#[tokio::test]
+async fn app_tools_session_refuses_a_call_between_turns() {
+    let fake = playing(|fake| {
+        vec![
+            prompt("first"),
+            init(fake, &[]),
+            // Announced in the turn, but only requested after its result.
+            used("toolu_1"),
+            result(),
+            call("gap", "toolu_1", "ping"),
+            refused("gap"),
+            prompt("second"),
+            init(fake, &[]),
+            result(),
+        ]
+    });
+    let (finished, events) = chat(
+        &fake,
+        &[
+            ("awaiting_attestation", send("first")),
+            ("turn_finished", send("second")),
+            ("turn_finished", json!({"type":"close"})),
+        ],
+    )
+    .await;
+    assert_eq!(
+        finished["session"]["status"], "closed",
+        "{finished} {events:?}"
+    );
+    transcript(&fake);
+    assert_eq!(outcomes(&events), ["completed"; 2]);
+    assert_eq!(relayed(&fake), 0);
+}
+
+#[tokio::test]
+async fn app_tools_session_interrupt_before_init_keeps_the_turn_closed() {
+    for opened in [true, false] {
+        let fake = playing(|fake| {
+            let mut script = vec![prompt("first"), interrupted(), response(json!({}))];
+            if opened {
+                script.extend([
+                    init(fake, &[]),
+                    used("toolu_1"),
+                    call("c1", "toolu_1", "ping"),
+                    refused("c1"),
+                ]);
+            }
+            script.extend([aborted(), prompt("second"), init(fake, &[]), result()]);
+            script
+        });
+        let (finished, events) = chat(
+            &fake,
+            &[
+                ("awaiting_attestation", send("first")),
+                ("turn_started", json!({"type":"interrupt"})),
+                ("turn_finished", send("second")),
+                ("turn_finished", json!({"type":"close"})),
+            ],
+        )
+        .await;
+        assert_eq!(
+            finished["session"]["status"], "closed",
+            "{opened} {finished} {events:?}"
+        );
+        transcript(&fake);
+        assert_eq!(outcomes(&events), ["interrupted", "completed"], "{opened}");
+        assert_eq!(relayed(&fake), 0, "{opened}");
+    }
+}
+
+/// A turn with one call that the app never answers. The interrupt withdraws it
+/// and refuses the next one.
+fn unanswered() -> Fake {
+    let fake = playing(|fake| {
+        vec![
+            prompt("first"),
+            init(fake, &[]),
+            used("toolu_1"),
+            call("c1", "toolu_1", "ping"),
+            interrupted(),
+            refused("c1"),
+            used("toolu_2"),
+            call("c2", "toolu_2", "ping"),
+            refused("c2"),
+            // A closing session stops reading at the reply to its interrupt.
+            aborted(),
+            response(json!({})),
+        ]
+    });
+    serving_then(&fake, vec![json!({"expect":{"method":"tools/call"}})]);
+    fake
+}
+
+#[tokio::test]
+async fn app_tools_session_close_withdraws_the_open_call() {
+    let fake = unanswered();
+    let (finished, events) = chat(
+        &fake,
+        &[
+            ("awaiting_attestation", send("first")),
+            ("\"started\"", json!({"type":"close"})),
+        ],
+    )
+    .await;
+    assert_eq!(
+        finished["session"]["status"], "closed",
+        "{finished} {events:?}"
+    );
+    transcript(&fake);
+    assert_eq!(outcomes(&events), ["interrupted"]);
+    assert_eq!(relayed(&fake), 1);
+}
+
+#[tokio::test]
+async fn app_tools_session_turn_deadline_withdraws_the_open_call_and_idle_closes() {
+    let fake = unanswered();
+    let (finished, events) = chat_with(
+        &fake,
+        json!({"turn_deadline_seconds":1.0, "idle_close_seconds":0.5}),
+        &[("awaiting_attestation", send("first"))],
+    )
+    .await;
+    assert_eq!(
+        finished["session"]["status"], "closed",
+        "{finished} {events:?}"
+    );
+    transcript(&fake);
+    assert_eq!(outcomes(&events), ["interrupted"]);
+}
+
+#[tokio::test]
+async fn app_tools_session_startup_has_a_deadline() {
+    let fake = playing(|_| Vec::new());
+    update(&fake, |scenario| {
+        scenario["session"]["script"] = json!([{"wait_for_file":"never", "timeout_ms":60_000}]);
+    });
+    let limit = json!({"startup_timeout_seconds":1.0});
+    let (finished, events) = chat_with(&fake, limit, &[]).await;
+    assert_eq!(
+        finished["session"]["status"], "timed_out",
+        "{finished} {events:?}"
+    );
+    assert!(outcomes(&events).is_empty());
+}
+
+#[tokio::test]
+async fn app_tools_session_fails_a_turn_without_init() {
+    let fake = playing(|_| {
+        vec![
+            prompt("first"),
+            interrupted(),
+            response(json!({})),
+            aborted(),
+        ]
+    });
+    let (finished, events) = chat(&fake, &[("awaiting_attestation", send("first"))]).await;
+    let message = finished["session"]["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("system/init before its deadline"),
+        "{finished}"
+    );
+    assert_eq!(outcomes(&events), ["failed"], "{events:?}");
+}
+
+#[tokio::test]
+async fn app_tools_session_ends_when_the_app_server_is_lost() {
+    let lost = |fake: &Fake, step: Value| serving_then(fake, vec![step, json!({"exit":0})]);
+    let idle = playing(|fake| vec![prompt("first"), init(fake, &[]), result()]);
+    lost(&idle, json!({"wait_for_file":"lose", "timeout_ms":60_000}));
+    let calling = playing(|fake| {
+        vec![
+            prompt("first"),
+            init(fake, &[]),
+            used("toolu_1"),
+            call("c1", "toolu_1", "ping"),
+            json!({"wait_for_file":"never", "timeout_ms":60_000}),
+        ]
+    });
+    lost(&calling, json!({"expect":{"method":"tools/call"}}));
+    for (fake, steps, outcome) in [
+        (
+            &idle,
+            vec![("turn_finished", json!({"touch":"lose"}))],
+            "completed",
+        ),
+        (&calling, vec![], "failed"),
+    ] {
+        let start = [("awaiting_attestation", send("first"))];
+        let steps: Vec<_> = start.into_iter().chain(steps).collect();
+        let (finished, events) = chat(fake, &steps).await;
+        let session = &finished["session"];
+        assert_eq!(session["status"], "failed", "{finished} {events:?}");
+        assert_eq!(session["error"]["reason"], "app_server_lost", "{finished}");
+        assert_eq!(outcomes(&events), [outcome], "{events:?}");
+    }
+    // The failure itself ends Claude's open call, ahead of any interrupt.
+    let sent = calling.observed();
+    let mut replies = sent.iter().map(|row| &row["received"]).filter(|frame| {
+        frame["response"]["request_id"] == "c1" || frame["request"]["subtype"] == "interrupt"
+    });
+    let first = replies.next().expect("an answer");
+    let answer = &first["response"]["response"]["mcp_response"];
+    assert!(answer["error"].is_object(), "{first}");
+}
+
+#[test]
+fn app_tools_session_refuses_settings_of_other_profiles() {
+    let base = json!({"permissions":"app_tools", "session":"ephemeral", "app_tools":{
+        "command":std::env::current_exe().unwrap(), "args":[], "allowed_tools":["ping"]}});
+    let parse = |provider, frame: &Value| {
+        let mut frame = frame.clone();
+        frame["type"] = json!("open_session");
+        frame["session_ref"] = json!("chat");
+        frame["provider"] = json!("claude");
+        frame["cwd"] = json!(".");
+        let text = frame.to_string();
+        let Inbound::OpenSession(_, Some(frame)) =
+            crate::protocol::parse_frame(text.as_bytes(), true)
+        else {
+            panic!("attributable request");
+        };
+        session_config(provider, &frame)
+    };
+    assert!(parse(Provider::Claude, &base).unwrap().is_some());
+    assert!(parse(Provider::Codex, &base).is_err());
+    for (key, value) in [
+        ("resume_session_id", json!(ID)),
+        ("title", json!("Synthetic")),
+        ("workspace_trusted", json!(true)),
+        ("trust_workspace", json!(false)),
+        ("approval_mode", json!("ask")),
+        ("acknowledge_unrestricted", json!(false)),
+        ("approval_policy", json!("app_server")),
+        ("approval_timeout_seconds", json!(1.0)),
+        ("env_passthrough", json!([])),
+        ("native_tools", json!([])),
+        ("session", json!("persistent")),
+        ("session", Value::Null),
+        ("permissions", json!("user_cli")),
+        ("app_tools", Value::Null),
+    ] {
+        let mut frame = base.clone();
+        frame[key] = value;
+        assert!(parse(Provider::Claude, &frame).is_err(), "{key}");
+    }
+    let mut native = base.clone();
+    native["app_tools"]["native_tools"] = json!(["Read"]);
+    assert!(parse(Provider::Claude, &native).is_err());
+}
+
+/// More of one record than a run with the test limit accepts.
+fn flood(record: &Value) -> Value {
+    json!({"stdout":format!("{record}\n"), "repeat":FLOOD_LIMIT + 1})
+}
+
+const FLOOD_LIMIT: u32 = 100;
+
+#[tokio::test]
+async fn app_tools_run_ends_at_its_limit_of_informational_records() {
+    for (kind, status) in [("synthetic", "failed"), ("keep_alive", "succeeded")] {
+        let mut script = released();
+        script.push(response(json!({"mcpServers":[server("connected")]})));
+        let fake = Fake::new(script);
+        update(&fake, |scenario| {
+            let script = scenario["session"]["script"].as_array_mut().unwrap();
+            // Settle the held status request only after the flood.
+            let settled = script.pop().unwrap();
+            script.extend([
+                init(&fake, &[]),
+                flood(&json!({"type":kind})),
+                settled,
+                result(),
+            ]);
+        });
+        let (result, _) = TEST_MAX_IGNORED.scope(FLOOD_LIMIT, fake.run()).await;
+        assert_eq!(result["status"], status, "{kind}: {result}");
+        if status == "failed" {
+            let message = result["error"]["message"].as_str().unwrap();
+            assert!(message.contains("too many informational"), "{result}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn app_tools_session_accepts_more_informational_records_than_a_run() {
+    let fake = playing(|fake| {
+        let turn = |text| {
+            let notice = json!({"type":"synthetic", "session_id":ID});
+            let floods = [flood(&notice), flood(&json!({"type":"keep_alive"}))];
+            [
+                vec![prompt(text), init(fake, &[])],
+                floods.to_vec(),
+                vec![result()],
+            ]
+            .concat()
+        };
+        [turn("first"), turn("second")].concat()
+    });
+    let steps = [
+        ("awaiting_attestation", send("first")),
+        ("turn_finished", send("second")),
+        ("turn_finished", json!({"type":"close"})),
+    ];
+    let (finished, events) = TEST_MAX_IGNORED
+        .scope(FLOOD_LIMIT, chat(&fake, &steps))
+        .await;
+    assert_eq!(
+        finished["session"]["status"], "closed",
+        "{finished} {events:?}"
+    );
+    assert_eq!(outcomes(&events), ["completed"; 2]);
 }

@@ -303,10 +303,8 @@ fn rewrite(fake: &Fake, name: &str, edit: impl FnOnce(&mut Value)) {
 
 fn transcript(fake: &Fake) -> Vec<Value> {
     let seen = fake.observed();
-    assert!(
-        seen.iter().all(|row| row.get("assertion_failed").is_none()),
-        "{seen:?}"
-    );
+    let failed = seen.iter().find(|row| row.get("assertion_failed").is_some());
+    assert!(failed.is_none(), "{failed:?} {seen:?}");
     assert!(
         seen.iter().all(|row| row.get("received_invalid").is_none()),
         "{seen:?}"
@@ -726,9 +724,6 @@ async fn app_tools_heartbeats_do_not_count_as_informational_records() {
         steps.extend([
             init(&fake, &[]),
             json!({"stdout":"{\"type\":\"keep_alive\"}\n", "repeat":MAX_IGNORED + 1}),
-            // Settle the poll of this turn. The run waits for its reply.
-            expect("mcp_status"),
-            response(json!({"mcpServers":[server("connected")]})),
             result(),
         ]);
     });

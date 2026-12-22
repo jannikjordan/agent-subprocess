@@ -481,6 +481,36 @@ async fn app_tools_withdrawing_a_blocked_call_keeps_it_from_the_app() {
 }
 
 #[tokio::test]
+async fn app_tools_session_interrupt_and_close_revoke_calls_at_the_fence() {
+    for (pipe, close) in PIPES.iter().flat_map(|pipe| [(pipe, false), (pipe, true)]) {
+        let (_handle, stop) = process::stop_channel();
+        let (session, _events) = crate::session::ProviderEvents::for_test();
+        let fence: &Fence = Box::leak(Box::new(Fence::for_session(stop, Arc::clone(&session))));
+        let mut app = App::ready(fence, *pipe).await;
+        fence.begin_turn(1);
+        app.call(fence, 10);
+        app.call(fence, 11);
+        app.blocked().await;
+        // The session decides alone. Its driver has not told the relay yet.
+        if close {
+            assert!(session.close_input(|| {}).await.unwrap());
+            app.quiet().await;
+            assert_eq!(app.phases(), [("toolu_10".to_owned(), "call".to_owned())]);
+            continue;
+        }
+        session.stop_grants(1);
+        // The server keeps its pipe for the next turn, so a started frame ends.
+        assert_eq!(app.receive().await["id"], 10);
+        app.quiet().await;
+        fence.begin_turn(2);
+        app.call(fence, 12);
+        assert_eq!(app.receive().await["id"], 12);
+        let call = |id: &str| (id.to_owned(), "call".to_owned());
+        assert_eq!(app.phases(), [call("toolu_10"), call("toolu_12")]);
+    }
+}
+
+#[tokio::test]
 async fn app_tools_session_end_never_completes_a_started_frame() {
     for (pipe, settled) in PIPES.iter().flat_map(|pipe| [(pipe, true), (pipe, false)]) {
         let (stop, fence) = fence();
