@@ -966,7 +966,8 @@ routes are currently closed.
 
 ### App tools
 
-The Claude app tools profile is unavailable in this release.
+The Claude app tools profile is available on Linux x86-64. Other platforms
+refuse it until their [live rows](verification.md#claude-app-tools) pass.
 
 `permissions="app_tools"` selects a fresh ephemeral Claude run with one
 app-owned stdio MCP server. Supply an `AppToolsConfig`. The core assigns the
