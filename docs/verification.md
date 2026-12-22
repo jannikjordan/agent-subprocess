@@ -171,6 +171,45 @@ version bump reaches `main`, open the **Publish release** run. Verify the
 tag points to the merged commit, the notes match `CHANGELOG.md` and the
 release lists five wheels, the sdist, five cores and `SHA256SUMS`.
 
+## Interactive approval policy qualification
+
+Run `SessionPolicyQualification` in `tests/test_live_session_policy.py` on
+each provider and OS to qualify fresh ephemeral `ask` sessions with
+`auto_deny`. Set `AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE` to an absolute,
+disposable workspace already trusted by the CLI. Set
+`AGENT_SUBPROCESS_LIVE_SESSION_CLAUDE` or `AGENT_SUBPROCESS_LIVE_SESSION_CODEX`
+to the absolute path to the installed, signed-in CLI. The test selects
+Haiku or `gpt-6-luna` with low effort, respectively.
+For Codex, grant native workspace trust first with
+`Client.grant_workspace_trust`. Without it, opening the session fails with
+the reason `workspace_untrusted`.
+
+Set `AGENT_SUBPROCESS_CORE_PATH` to the candidate core and `PYTHONPATH` to
+`sdks/python/src`. Run the provider's `test_<provider>_manual` method first.
+For the automatic check, stage the proposed evidence row on the local
+qualification candidate, regenerate the tables with
+`python3 scripts/gen_protocol_tables.py write`, and rebuild the core.
+Select a method from the repository root
+with `python3 -m unittest tests.test_live_session_policy.SessionPolicyQualification.test_codex_auto_deny`,
+substituting the method for the row under test.
+
+Each row must expose one approval card and one resolution. The manual
+acceptance must create the marker file. Automatic refusal must leave it
+absent. The first turn must end `completed` after manual acceptance,
+`deny` or `decline`, and `interrupted` after `cancel`. The second turn
+must end `completed` in the same session without requesting approval.
+A write with no approval card gives no qualification evidence. Retain the
+JSON row, including the refusal choice and first-turn outcome, along with
+the tested CLI version and platform. Keep prompts, answers and account
+data out of the receipt.
+
+Keep the evidence row only after both methods pass for the same provider
+and OS. In `protocol/run-evidence.json` under `policy_routes`, use
+`feature="approval_policy"`, `operation="interactive"`, `mode="ask"`,
+`retention="ephemeral"`, `policy="auto_deny"`, `status="PASS"` and
+`enabled=true`. Set `provider` to `claude` or `codex`, `os` to `darwin`,
+`linux` or `win32`, and `receipt` to the observed result.
+
 ## Interactive release evidence
 
 Version 0.5.1 ships all four provider and mode pairs. Version 0.5.0 kept
