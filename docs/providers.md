@@ -14,8 +14,8 @@ for chat.
 ## Feature support
 
 `S` = supported on a live-verified route. `R` = refused before provider
-launch. `P` = provisional. Static SDK refusals raise `RunSettingError` for
-runs and `SessionError` for sessions. See the footnotes for coverage and limits.
+launch. Static SDK refusals raise `RunSettingError` for runs and
+`SessionError` for sessions. See the footnotes for coverage and limits.
 
 | Feature | macOS Claude | macOS Codex | Linux Claude | Linux Codex | Windows Claude | Windows Codex |
 | --- | --- | --- | --- | --- | --- | --- |

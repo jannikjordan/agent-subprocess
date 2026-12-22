@@ -180,6 +180,9 @@ disposable workspace already trusted by the CLI. Set
 `AGENT_SUBPROCESS_LIVE_SESSION_CLAUDE` or `AGENT_SUBPROCESS_LIVE_SESSION_CODEX`
 to the absolute path to the installed, signed-in CLI. The test selects
 Haiku or `gpt-6-luna` with low effort, respectively.
+For Codex, grant native workspace trust first with
+`Client.grant_workspace_trust`. Without it, opening the session fails with
+the reason `workspace_untrusted`.
 
 Set `AGENT_SUBPROCESS_CORE_PATH` to the candidate core and `PYTHONPATH` to
 `sdks/python/src`. Run the provider's `test_<provider>_manual` method first.
@@ -192,11 +195,13 @@ substituting the method for the row under test.
 
 Each row must expose one approval card and one resolution. The manual
 acceptance must create the marker file. Automatic refusal must leave it
-absent. Both turns must complete in the same session and the second turn
-must request no approvals. A write with no approval card gives no
-qualification evidence. Retain the counts and booleans, the tested CLI
-version and the platform. Keep prompts, answers and account data out of the
-receipt.
+absent. The first turn must end `completed` after manual acceptance,
+`deny` or `decline`, and `interrupted` after `cancel`. The second turn
+must end `completed` in the same session without requesting approval.
+A write with no approval card gives no qualification evidence. Retain the
+JSON row, including the refusal choice and first-turn outcome, along with
+the tested CLI version and platform. Keep prompts, answers and account
+data out of the receipt.
 
 Keep the evidence row only after both methods pass for the same provider
 and OS. In `protocol/run-evidence.json` under `policy_routes`, use

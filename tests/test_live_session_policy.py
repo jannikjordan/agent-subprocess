@@ -50,14 +50,20 @@ class SessionPolicyQualification(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((len(cards), len(resolutions)), (1, 1))
                     self.assertEqual(resolutions[0].reason, "answered")
                     self.assertTrue(resolutions[0].request_id == cards[0].request_id)
-                    expected = ("deny" if automatic else "allow") if provider == "claude" else (
-                        "decline" if automatic else "accept")
+                    refusal = None
+                    if automatic:
+                        refusal = next((choice for choice in ("deny", "decline", "cancel")
+                                        if choice in cards[0].decisions), None)
+                        self.assertIsNotNone(refusal)
+                    expected = refusal if automatic else ("allow" if provider == "claude" else "accept")
                     self.assertTrue(resolutions[0].decision == expected)
+                    self.assertEqual(first.outcome, "interrupted" if refusal == "cancel" else "completed")
                     self.check_effect(marker, provider, automatic)
                     phase = "second_turn"
                     self.assertTrue((await session.send("Reply briefly with READY. Do not use tools.")).outcome == "accepted")
                     second, cards, resolutions = await self.turn(events, session, provider, None, automatic)
-                    self.assertTrue(first != second)
+                    self.assertEqual(second.outcome, "completed")
+                    self.assertNotEqual(first.turn_id, second.turn_id)
                     self.assertEqual((len(cards), len(resolutions)), (0, 0))
                     self.check_effect(marker, provider, automatic)
                     phase = "close"
@@ -70,7 +76,10 @@ class SessionPolicyQualification(unittest.IsolatedAsyncioTestCase):
         finally:
             marker.unlink(missing_ok=True)
         row = f"{provider}_{'auto_deny' if automatic else 'manual'}"
-        print(json.dumps({row: {"cards": 1, "resolutions": 1, "file_written": not automatic, "next_turn": True}}))
+        print(json.dumps({row: {
+            "cards": 1, "resolutions": 1, "file_written": not automatic, "next_turn": True,
+            "refusal": refusal, "first_turn_outcome": first.outcome,
+        }}))
 
     @classmethod
     def prompt(cls, provider, marker):
@@ -123,8 +132,7 @@ class SessionPolicyQualification(unittest.IsolatedAsyncioTestCase):
             elif isinstance(event, ApprovalResolved):
                 resolutions.append(event)
             elif event.kind == "turn_finished":
-                self.assertTrue(event.outcome == "completed")
-                return event.turn_id, cards, resolutions
+                return event, cards, resolutions
             elif event.kind == "finished":
                 break
-        self.fail("turn_completed=false")
+        self.fail("turn_finished=false")
