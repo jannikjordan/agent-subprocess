@@ -78,9 +78,9 @@ available installer. An older core may omit installer availability.
 
 Show the provider and `installer.source` before asking the user to confirm.
 After confirmation, call `await client.install_cli(provider)`. The helper
-runs the official installer as the worker's OS user on Linux x86-64.
-On macOS and Windows, show `installer.setup_url` for manual setup while the
-SDK route is unavailable. If `installer.reason` or the install error reason is
+runs the official installer as the worker's OS user on Linux x86-64 and
+macOS arm64. On Intel macOS and Windows, show `installer.setup_url` for
+manual setup. If `installer.reason` or the install error reason is
 `package_managed_installation`, direct the user to the existing package manager.
 Update custom executable overrides externally or change the path in the client.
 

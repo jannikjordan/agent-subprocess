@@ -17,7 +17,7 @@ pub(crate) const CONFIGURED_SHAPE: &str = "Configured runs require session=\"eph
 pub(crate) const CONFIGURED_TIMEOUT: &str = "Invalid approval_timeout_seconds. Expected a finite number of seconds above zero within ten years.";
 pub(crate) const APP_TOOLS_ROUTES: &[(&str, &str, [u32; 3])] = &[];
 #[cfg(target_os = "macos")]
-pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &[];
+pub(crate) const MACOS_INSTALLER_ROUTES: &[&str] = &["claude", "codex"];
 pub(crate) const ADMISSION_ROUTES: &[super::AdmissionRoute] = &[
     ("image_input", "claude", "darwin", "prompt_only", "ephemeral", "", None, None),
     ("image_input", "claude", "linux", "prompt_only", "ephemeral", "", None, None),

@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 import sys
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, skipIf
@@ -109,8 +110,15 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
         self.assertEqual(reply.setup_url, "https://code.claude.com/docs/en/setup")
 
     @skipIf(sys.platform.startswith("linux"), "the Linux installer can execute")
-    async def test_unqualified_platform_exposes_manual_setup(self):
+    async def test_platform_or_home_refusal_exposes_manual_setup(self):
         real_core()
+        # A regular macOS arm64 build reaches the home check without an installer fixture.
+        reason = ("unsafe_home" if sys.platform == "darwin" and platform.machine() == "arm64"
+                  else "unqualified_platform")
+        setup_urls = {
+            "codex": "https://developers.openai.com/codex/cli/",
+            "claude": "https://code.claude.com/docs/en/setup",
+        }
         async with self.case_directory() as root:
             with patch.dict(os.environ, {
                 "AGENT_SUBPROCESS_CORE_TEST_CONFINE": str(root),
@@ -121,13 +129,19 @@ class InstallCliTest(ScopedCoreTestMixin, IsolatedAsyncioTestCase):
                 "PATH": str(root),
             }):
                 client = Client()
-                codex = next(item for item in await client.list_providers(operation="auth")
-                             if item.provider == "codex")
-                self.assertEqual(codex.installer.reason, "unqualified_platform")
-                reply = await client.install_cli("codex")
-        self.assertEqual(reply.error.reason, "unqualified_platform")
-        self.assertEqual(reply.remedy, "manual_install")
-        self.assertEqual(reply.setup_url, "https://developers.openai.com/codex/cli/")
+                inventory = await client.list_providers(operation="auth")
+                self.assertEqual({item.provider for item in inventory}, set(setup_urls))
+                for item in inventory:
+                    with self.subTest(provider=item.provider):
+                        self.assertFalse(item.installer.available)
+                        self.assertEqual(item.installer.reason, reason)
+                        self.assertEqual(item.installer.remedy, "manual_install")
+                        self.assertEqual(item.installer.setup_url, setup_urls[item.provider])
+                        reply = await client.install_cli(item.provider)
+                        self.assertEqual(reply.error.code, "installer_unavailable")
+                        self.assertEqual(reply.error.reason, reason)
+                        self.assertEqual(reply.remedy, "manual_install")
+                        self.assertEqual(reply.setup_url, item.installer.setup_url)
 
     def test_shared_invalid_installer_results(self):
         from _repository import REPOSITORY
