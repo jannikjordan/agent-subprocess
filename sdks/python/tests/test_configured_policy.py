@@ -87,10 +87,10 @@ class ConfiguredPolicyTest(unittest.TestCase):
         spec.loader.exec_module(generator)
         data = json.loads((root / 'protocol/run-evidence.json').read_text())
         rows = data['policy_routes']
-        self.assertEqual(len(rows), 12)
-        self.assertEqual({(r['provider'], r['os'], r['policy']) for r in rows},
-                         {(p, o, c) for p in ('claude', 'codex') for o in ('darwin', 'linux', 'win32')
-                          for c in ('auto_approve', 'auto_deny')})
+        cells = (('run', 'auto_approve'), ('run', 'auto_deny'), ('interactive', 'auto_deny'))
+        self.assertEqual(sorted((r['operation'], r['policy'], r['provider'], r['os']) for r in rows),
+                         sorted((*cell, p, o) for cell in cells for p in ('claude', 'codex')
+                                for o in ('darwin', 'linux', 'win32')))
         for row in rows:
             enabled = row['policy'] == 'auto_deny' or row['provider'] == 'claude'
             self.assertEqual((row['status'], row['enabled']), ('PASS', True) if enabled else ('PROVISIONAL', False))
