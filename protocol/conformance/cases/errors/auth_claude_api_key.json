@@ -36,6 +36,7 @@
     },
     "result": {
       "status": "failed",
+      "auth_source": null,
       "error": {
         "code": "subscription_required"
       },

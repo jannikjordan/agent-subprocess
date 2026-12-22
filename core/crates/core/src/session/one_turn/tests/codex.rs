@@ -363,6 +363,7 @@ async fn configured_codex_usage_correlates_early_and_late_snapshots() {
         request.run_usage = true;
         let (result, frames) = codex.case.run(request, codex.case.fixture()).await;
         assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert_eq!(result["result"]["auth_source"], "subscription");
         assert_eq!(result["result"]["usage"], Value::Null);
         let usage = &result["result"]["usage_summary"];
         assert_eq!(usage["turns"], 1);
@@ -930,6 +931,7 @@ async fn configured_codex_refuses_account_requirements_and_experimental_failures
         codex.script(steps);
         let (result, _) = codex.run().await;
         assert_eq!(result["result"]["error"]["code"], code, "{name}: {result}");
+        assert!(result["result"].get("auth_source").is_none());
         assert!(
             !codex.methods().contains(&"thread/start".to_owned()),
             "{name}"

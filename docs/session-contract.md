@@ -897,6 +897,12 @@ one `finished` event carrying a `RunResult`, including when startup fails.
 | `app_tool` | Call, result or denial of an app tool. |
 | `finished` | Terminal result. The successful final text in the result is authoritative. |
 
+`RunResult.auth_source` and `ProviderInfo.auth_source` have type
+`AuthSource | None`. `AuthSource` is the literal union of
+`"subscription"` and `"api_key"`. Older cores and routes without
+verified evidence yield `None`. See [authentication source](providers.md#authentication-source)
+for the admission rules.
+
 `RunResult` includes the run ID, provider and a `status` of `succeeded`,
 `failed`, `timed_out` or `cancelled`. A successful result carries `text`.
 For a configured one-turn run, `text` is `""` if the provider completes the

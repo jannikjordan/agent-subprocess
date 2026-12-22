@@ -1388,6 +1388,38 @@ class OutboundLimitsTest(unittest.TestCase):
         encode_run("r1", request("x" * (2 * 1024 * 1024)))  # over 1 MiB, under 8 MiB
 
 
+class AuthSourceTest(unittest.TestCase):
+    def test_inventory_and_run_decode_literal_categories_and_older_cores(self):
+        for source in ("subscription", "api_key", None):
+            with self.subTest(source=source):
+                field = {} if source is None else {"auth_source": source}
+                stream = InboundFrames()
+                stream.accept(dump(HELLO))
+                providers = stream.accept(dump(inventory(info("codex", **field), info("claude"))))
+                run = run_stream().accept(dump({"type": "finished", "result": {**RESULT, **field}}))
+                self.assertEqual(providers.result[0].auth_source, source)
+                self.assertIsNone(providers.result[1].auth_source)
+                self.assertEqual(run.result.auth_source, source)
+
+    def test_old_decoder_skips_the_additive_members(self):
+        response = dump({"type": "finished", "result": {**RESULT, "auth_source": "subscription"}})
+        providers = dump(inventory(info("codex", auth_source="api_key"), info("claude")))
+        old_result = {key: field for key, field in wire._RESULT.items() if key != "auth_source"}
+        old_provider = {key: field for key, field in wire._PROVIDER_INFO.items() if key != "auth_source"}
+        with mock.patch.dict(wire._RESULT, old_result, clear=True), mock.patch.dict(
+            wire._PROVIDER_INFO, old_provider, clear=True,
+        ):
+            self.assertEqual(parse_frame(response)["result"], RESULT)
+            self.assertEqual(parse_frame(providers, "inventory")["providers"], [
+                info("codex"), info("claude"),
+            ])
+
+    def test_unknown_auth_source_is_rejected(self):
+        response = {"type": "finished", "result": {**RESULT, "auth_source": "oauth_token"}}
+        with self.assertRaises(WireError):
+            run_stream().accept(dump(response))
+
+
 class UnknownMembersTest(unittest.TestCase):
     """Unknown members are checked as JSON syntax only, like the Rust codec."""
 

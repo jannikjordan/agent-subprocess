@@ -50,6 +50,7 @@
     "SessionMode",
     "TaskReport",
     "UsageStatus",
+    "AuthSource",
     "AnswerDelta",
     "AnswerSnapshot",
     "ApprovalRequest",
@@ -1016,7 +1017,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], executable: pathlib.Path | None = None, version: str | None = None, compatible: bool = False, auth_status: Literal['signed_in', 'signed_out', 'subscription_required', 'unknown'] = 'unknown', plan: str | None = None, limits: tuple[agent_subprocess.RateLimitWindow, ...] = (), usage_status: Literal['not_requested', 'available', 'unavailable'] = 'not_requested', error: agent_subprocess.RunError | None = None, features: tuple[str, ...] = (), models: tuple[agent_subprocess.ModelInfo, ...] | None = None, model_catalog_error: agent_subprocess.RunError | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], executable: pathlib.Path | None = None, version: str | None = None, compatible: bool = False, auth_status: Literal['signed_in', 'signed_out', 'subscription_required', 'unknown'] = 'unknown', plan: str | None = None, limits: tuple[agent_subprocess.RateLimitWindow, ...] = (), usage_status: Literal['not_requested', 'available', 'unavailable'] = 'not_requested', error: agent_subprocess.RunError | None = None, features: tuple[str, ...] = (), models: tuple[agent_subprocess.ModelInfo, ...] | None = None, model_catalog_error: agent_subprocess.RunError | None = None, auth_source: Literal['subscription', 'api_key'] | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -1140,6 +1141,13 @@
           {
             "name": "model_catalog_error",
             "type": "agent_subprocess.RunError | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "auth_source",
+            "type": "Literal['subscription', 'api_key'] | None",
             "default": "None",
             "default_factory": false,
             "repr": true
@@ -1677,7 +1685,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = (), usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None, limits_hit: tuple[Literal['max_turns'], ...] = (), partial_text: str | None = None, tool_inventory: agent_subprocess.ToolInventory | None = None, usage_readings: tuple[agent_subprocess.RateLimitWindow, ...] = (), image_cleanup_error: agent_subprocess.RunError | None = None, resolved_model: str | None = None) -> None",
+        "signature": "(run_id: str, provider: Literal['codex', 'claude'], status: Literal['succeeded', 'failed', 'timed_out', 'cancelled'], text: str | None = None, error: agent_subprocess.RunError | None = None, native_session_id: str | None = None, actual_model: str | None = None, usage: dict[str, int] | None = None, structured_output: dict[str, object] | None = None, artifacts: tuple[agent_subprocess.RunArtifact, ...] = (), usage_summary: agent_subprocess.RunUsage | None = None, tags: collections.abc.Mapping[str, str] | None = None, limits_hit: tuple[Literal['max_turns'], ...] = (), partial_text: str | None = None, tool_inventory: agent_subprocess.ToolInventory | None = None, usage_readings: tuple[agent_subprocess.RateLimitWindow, ...] = (), image_cleanup_error: agent_subprocess.RunError | None = None, resolved_model: str | None = None, auth_source: Literal['subscription', 'api_key'] | None = None) -> None",
         "fields": [
           {
             "name": "run_id",
@@ -1801,6 +1809,13 @@
           {
             "name": "resolved_model",
             "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "auth_source",
+            "type": "Literal['subscription', 'api_key'] | None",
             "default": "None",
             "default_factory": false,
             "repr": true
@@ -1964,6 +1979,13 @@
         "not_requested",
         "available",
         "unavailable"
+      ]
+    },
+    "AuthSource": {
+      "kind": "literal",
+      "values": [
+        "subscription",
+        "api_key"
       ]
     },
     "AnswerDelta": {

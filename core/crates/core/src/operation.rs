@@ -1,6 +1,6 @@
 //! The two operations: one provider run and one provider inventory.
 
-use crate::auth::{Window, account_launch, check_subscription, usage_launches};
+use crate::auth::{AuthSource, Window, account_launch, check_account, check_subscription, usage_launches};
 use crate::claims::{Claim, Store};
 use crate::compat::{HelpCache, Installation};
 use crate::discovery;
@@ -370,6 +370,7 @@ struct RunState<'a> {
     schema_file: Option<SchemaFile>,
     structured_output: Option<Box<RawValue>>,
     usage_readings: Vec<Window>,
+    auth_source: Option<AuthSource>,
 }
 
 struct SchemaRun {
@@ -848,6 +849,7 @@ async fn execute(
                 false,
             )
             .await?;
+            state.auth_source = Some(AuthSource::Subscription);
         }
         (installation.argv, check)
     };
@@ -1131,6 +1133,7 @@ pub struct RunOutcome {
     image_run: bool,
     early_reported: bool,
     usage_readings: Vec<Window>,
+    auth_source: Option<AuthSource>,
 }
 
 impl RunOutcome {
@@ -1213,6 +1216,7 @@ impl RunOutcome {
                 self.usage_readings
             },
             image_cleanup_error,
+            auth_source: self.auth_source.filter(|_| stop.reason() != Some(StopReason::Invalid)),
         });
     }
 }
@@ -1308,6 +1312,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         schema_file: None,
         structured_output: None,
         usage_readings: Vec::new(),
+        auth_source: None,
     };
     let guarded =
         request.output_schema.is_some() || request.reports.is_some() || request.answer_deltas
@@ -1359,6 +1364,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         image_run: !request.images.is_empty(),
         early_reported,
         usage_readings: state.usage_readings,
+        auth_source: state.auth_source,
     }
 }
 
@@ -1374,6 +1380,7 @@ pub struct ProviderInfo {
     pub(crate) feature_checks: Option<Value>,
     pub(crate) gui_sign_in_reason: Option<&'static str>,
     pub(crate) auth_status: &'static str,
+    pub(crate) auth_source: Option<AuthSource>,
     pub(crate) plan: Option<String>,
     limits: Vec<Window>,
     usage_status: &'static str,
@@ -1396,6 +1403,9 @@ impl ProviderInfo {
             "usage_status": self.usage_status,
             "error": self.error.as_ref().map(Failure::to_json),
         });
+        if let Some(source) = self.auth_source {
+            entry["auth_source"] = json!(source);
+        }
         let mut features = self.features.clone();
         if let Some(models) = &self.models {
             entry["models"] = json!(models);
@@ -1716,13 +1726,14 @@ async fn account_info(
             .missing(&usage_launches(info.provider).iter().collect::<Vec<_>>())
             .await?
             .is_none();
-    let account = check_subscription(
+    let account = check_account(
         info.provider,
         &installation.argv,
         cwd,
         stop,
         deadline,
         usage,
+        &mut info.auth_source,
     )
     .await?;
     info.auth_status = "signed_in";
@@ -1765,6 +1776,7 @@ async fn provider_info_with_models(
         feature_checks: None,
         gui_sign_in_reason: Some("unsupported_provider"),
         auth_status: "unknown",
+        auth_source: None,
         plan: None,
         limits: Vec::new(),
         models: None,
@@ -1902,6 +1914,7 @@ pub fn finish_inventory(
                 info.error = Some(failure);
                 info.compatible = false;
                 info.auth_status = "unknown";
+                info.auth_source = None;
                 info.plan = None;
                 if info.provider == Provider::Claude {
                     info.gui_sign_in_reason = Some("auth_check_failed");
@@ -3280,6 +3293,7 @@ mod schema_tests {
             schema_file: None,
             structured_output: None,
             usage_readings: Vec::new(),
+            auth_source: None,
         };
         for _ in 0..crate::protocol::WRITER_QUEUE {
             state.publish(Some((EventKind::AnswerDelta, "x".to_owned())), true).unwrap();

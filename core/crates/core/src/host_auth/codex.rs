@@ -389,6 +389,9 @@ pub(crate) async fn inventory(
         Status::Unknown => "unknown",
     };
     info.plan = snapshot.plan.map(str::to_owned);
+    if info.compatible {
+        info.auth_source = snapshot.auth_source;
+    }
 }
 
 struct Exchange<'a> {
@@ -850,6 +853,7 @@ fn valid_query_value(value: &str) -> bool {
 }
 
 fn parse_snapshot(data: &Value) -> Option<Snapshot> {
+    use crate::auth::AuthSource;
     let required = data["requiresOpenaiAuth"].as_bool()?;
     let account = data.get("account")?;
     let status = match (required, account.is_null()) {
@@ -874,6 +878,7 @@ fn parse_snapshot(data: &Value) -> Option<Snapshot> {
                     Status::Ineligible
                 };
                 return Some(Snapshot {
+                    auth_source: (status == Status::Eligible).then_some(AuthSource::Subscription),
                     status,
                     plan: public_plan,
                 });
@@ -881,7 +886,11 @@ fn parse_snapshot(data: &Value) -> Option<Snapshot> {
             _ => return None,
         },
     };
-    Some(Snapshot { status, plan: None })
+    Some(Snapshot {
+        status,
+        plan: None,
+        auth_source: crate::auth::codex_api_key(data.as_object()?).then_some(AuthSource::ApiKey),
+    })
 }
 
 #[cfg(test)]

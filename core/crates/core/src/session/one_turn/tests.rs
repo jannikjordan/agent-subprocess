@@ -1371,6 +1371,7 @@ mod claude_configured {
             if success {
                 assert_eq!(result["result"]["text"], "Answer", "{result}");
                 assert_eq!(result["result"]["actual_model"], reported);
+                assert_eq!(result["result"]["auth_source"], "subscription");
             } else {
                 assert_eq!(
                     result["result"]["error"]["code"], "unsupported_setting",
@@ -1941,6 +1942,7 @@ mod claude_configured {
             });
             let (result, _) = case.run(request, fixture).await;
             assert_eq!(result["result"]["status"], "failed", "{kind}: {result}");
+            assert!(result["result"].get("auth_source").is_none());
             assert!(
                 records(&case)
                     .iter()

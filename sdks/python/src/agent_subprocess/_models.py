@@ -12,6 +12,7 @@ MAX_PROMPT_BYTES = 1_048_576
 
 Provider = Literal["codex", "claude"]
 AuthStatus = Literal["signed_in", "signed_out", "subscription_required", "unknown"]
+AuthSource = Literal["subscription", "api_key"]
 UsageStatus = Literal["not_requested", "available", "unavailable"]
 RateLimitKind = Literal["session", "weekly"]
 Permission = Literal["prompt_only", "workspace_read", "user_cli", "app_tools"]
@@ -378,6 +379,7 @@ class ProviderInfo:
     _gui_auth: FeatureStatus | None = field(default=None, repr=False, compare=False, init=False)
     models: tuple[ModelInfo, ...] | None = None
     model_catalog_error: RunError | None = None
+    auth_source: AuthSource | None = None
 
     __setstate__ = _restore_slots
 
@@ -498,6 +500,7 @@ class RunResult:
     usage_readings: tuple[RateLimitWindow, ...] = ()
     image_cleanup_error: RunError | None = None
     resolved_model: str | None = None
+    auth_source: AuthSource | None = None
 
     __setstate__ = _restore_slots
 
