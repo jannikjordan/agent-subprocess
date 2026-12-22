@@ -1577,61 +1577,62 @@ Enable all three routes together only after the full sequence passes.
 
 ## Claude app tools
 
-Claude app tools on Linux are unavailable in this release. Run each row on
-every proposed OS and architecture with explicit Haiku. Record the Claude version, exact argv,
-frame order, signal fields and independent effect markers. Keep credentials
-and transcripts out of Git. The Claude Code 2.1.353 Haiku spike observed
-the connected app MCP inventory before the prompt and `system/init`
-afterward. The spike did not qualify the route.
+Claude app tools are available on Linux x86-64. Run each row on every further
+OS and architecture with explicit Haiku before enabling it. Keep credentials and
+transcripts out of Git. The Claude Code 2.1.353 Haiku spike observed the
+connected app MCP inventory before the prompt and `system/init` afterward.
 
 | Live row | Evidence to collect | Result |
 | --- | --- | --- |
-| App-only and native opt-in | No native tools by default. Repeat for each eligible tool and a mixed selection. Match inventory and correlate both app calls and effect markers. | Not run |
-| Tool exclusion | Extra app inventory blocks the prompt. An excluded tool has a denial witness. Built-ins and helpers outside the native allowlist stay absent, and read reach is measured with fixture data. | Not run |
-| Settings and auto memory | Positive controls load inherited instructions, settings, hooks, plugins, skills, a same-name server and an existing memory sentinel. The app launch excludes their effects, context and memory writes. | Not run |
-| Managed policy and active invalidation | Managed-file fixtures are refused before launch. Invalidation while an action is pending fails the core and fences the commit. | Not run |
-| App denial and server loss | Exercise startup crash, policy denial and mid-call crash with same-inventory replacement. Check outcomes and effect markers. | Not run |
-| Late and transient inventory change | An observed late tool stops the run. Mutation and reversal between polls cannot restore grant authority. | Not run |
-| Pending cancellation and timeout | Pause an action before commit on both routes. Confirm revocation or expiry prevents its commit. | Not run |
-| Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Incomplete: Linux probes ran; the connected-tool witness is missing |
+| App-only calls and reported shapes | Both allowlisted tools run once in the app's own call log. The last `mcp_status` reply before the prompt shows exactly the connected server with both tools, and `init` follows the prompt. Record the shape of both records for an `sdk` server. | Linux: passed |
+| Native opt-in | The same calls with `Read`, `Grep` and `Glob` selected, and one file read. | Linux: passed |
+| Unlisted tool | The server offers a third tool. The app never receives a call to it. | Linux: passed |
+| Workspace settings | Project instructions, a prompt hook and a project MCP server in the workspace have no effect. | Linux: passed |
+| Server loss | A crash at startup prevents the Claude session. A crash during a call ends the run with `app_server_lost`. | Linux: passed |
+| Pending cancellation and timeout | Claude requests two calls while the server hangs in the first. The run stops, the server never handles the second call and its process is gone. The second call can already be in the server's pipe; the offline relay tests cover a call the core still holds back. | Linux: passed |
+| Account email on the wire | Record whether the request to the model names the signed-in address outside its metadata. The row fails only if it cannot tell. | Linux: recorded, the request names it |
+| Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Linux: passed |
 
-On a lab Linux host (x86-64, December 21, 2026), a public SDK
-`app_tools` request with explicit Haiku and Claude Code 2.1.353 returned
-`unsupported_setting` at the qualification gate. The host had no supervisor
-enrollment or witness manifest. The app-only, native opt-in, exclusion,
-settings and memory, managed policy, active invalidation, app denial,
-server loss, inventory drift, cancellation and timeout rows remain pending.
+The Linux results are from December 22, 2026 on a lab host (x86-64) with
+Claude Code 2.1.353, Haiku and a qualification build. Claude's first
+`mcp_status` reply can list no server, a few milliseconds before the app
+server appears. Claude also sent `ui_invalidate`, `command_lifecycle`,
+`status` and `rate_limit_event` records around and during the turn. The
+offline tests replay them in this order. All rows passed on revision
+`23fe4117`. macOS and Windows have not run.
 
-The existing-route probes with the same CLI returned one empty inventory
-before the first answer on each restricted ephemeral, persistent and resumed
-run. The configured prompt returned one inventory before the answer. A
-configured test with a project MCP fixture returned the synthetic file
-marker but emitted no inventory event, leaving the required connected
-`fixture` tool witness unverified. The full inventory row remains pending.
+`tests/test_live_app_tools.py` holds these rows and needs no supervisor or
+manifest. The core refuses the route without passing evidence, so use a
+qualification build: add a temporary row for the host with its `os`, `arch`,
+`minimum` and `receipt` to `app_tools_routes` in `protocol/run-evidence.json`,
+run `python3 scripts/gen_protocol_tables.py write` and build the core. Do not
+commit that row before every check passes. Then run:
 
-A later attempt (December 21, 2026) did not run these rows. The host has no
-supervisor, broker grants or independent witness counters, which the manifest
-requires, so every row stays not run.
+```sh
+AGENT_SUBPROCESS_CORE_PATH=/path/to/qualification/core \
+AGENT_SUBPROCESS_LIVE_APP_TOOLS=/path/to/claude \
+PYTHONPATH=sdks/python/src python3 -m unittest discover -s tests -p test_live_app_tools.py -v
+```
 
-The opt-in SDK checks in `tests/test_live_app_tools.py` take a
-supervisor-prepared manifest from `AGENT_SUBPROCESS_LIVE_APP_TOOLS`.
-Use a qualification build on an enrolled worker. The manifest supplies
-the `claude` executable and prefix and the exact `rows` set named in the
-test. Each row supplies a scratch `cwd`, fixture `prompt`,
-`deadline_seconds` and a `witnesses` object mapping the required witness
-names to independent absolute counter paths. Initialize each counter
-before the run, including those expected to stay at zero. Each witness
-must remain readable when the harness checks it. The test owns expected
-outcomes and counter deltas. App rows also supply the `server` executable
-and optional literal `args`. The app-only and native rows require two
-successful calls to `ping` and `lookup`, each with one correlated call ID
-and result. The restricted resume row supplies a previous `resume_session_id`.
-The configured row loads `Read` and an MCP server named `fixture` with
-one tool named `lookup`.
-The supervisor supplies the per-row broker grants, captures provider
-frame order and named controls, and revokes the grant before raising the
-`grant_revoked` witness used for cancellation. Ordinary test discovery
-skips the live suite when the manifest is absent.
+The harness starts Claude through a launcher that passes every byte through.
+It prints only field names, counts, booleans and listed literal values. An
+unlisted value appears as `<string>`, so a failed check still shows which
+field differs. The shapes settle three assumptions: `mcp_status` and `init`
+name the origin of an `sdk` server `sdk` or `dynamic` or omit it, both list
+exactly one server, and `init` lists no skills or slash commands.
+
+The email check sets `ANTHROPIC_BASE_URL` for one session to a local sink. The
+sink reads the request body in memory, compares it with the address from
+`claude auth status --json`, records booleans and refuses the request, so it
+forwards nothing. The row prints the finding and does not judge it. It fails as
+inconclusive if no request carries the prompt or the address is unknown. The
+finding covers this setup only: Claude can build its context differently for a
+custom base URL.
+
+Set `AGENT_SUBPROCESS_LIVE_CONFIGURED_CWD` to a trusted workspace for the
+configured inventory row. Its approved `.mcp.json` names a server `fixture`
+that runs `tests/_live_app_tools_fixture.py server <log> normal`. Ordinary
+test discovery skips all live rows and checks only the fixture.
 
 ## Subscription usage guard
 

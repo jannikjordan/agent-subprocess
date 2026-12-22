@@ -91,7 +91,6 @@ _OPT_IN_FIELDS = {
     "on_unavailable": "usage_headroom",
     "images": "image_input",
     "app_tools": "app_tools",
-    "host_policy_attested": "app_tools",
     "tool_inventory": "tool_inventory",
     "output_schema": "output_schema",
     "session": "session",
@@ -252,7 +251,7 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
         fields["on_unavailable"] = request.on_unavailable
     try:
         if (app_tools := app_tools_config(request)) is not None:
-            return {**fields, "app_tools": app_tools, "host_policy_attested": True}
+            return {**fields, "app_tools": app_tools}
         tools = native_tool_selection(request.native_tools)
         artifact_dir = native_artifact_dir(request.artifact_dir, tools)
         if request.max_turns is not None:

@@ -207,7 +207,7 @@ async fn dispatch(
             let deadline = operation::deadline_after(request.deadline_seconds, start);
             let mut outcome = operation::run(request, writer, &stop, deadline).await;
             let cleanup = outcome.settle(writer, &stop, deadline).await;
-            outcome.finish(writer, &stop, cleanup, deadline).await;
+            outcome.finish(writer, &stop, cleanup, deadline);
         }
         Inbound::Auth(id, request) => host_auth::run(id, request, writer, &stop, start).await,
         Inbound::WorkspaceTrust(id, request) => {

@@ -1,6 +1,6 @@
 //! Correlate Claude tool activity without publishing tool inputs or outputs.
 
-use super::{APP_PREFIX, Config, mismatch};
+use super::{APP_PREFIX, Config, app_name, mismatch};
 use crate::failure::{Failure, Result};
 use crate::protocol::{RunEvent, Writer};
 use crate::tool_inventory;
@@ -19,11 +19,29 @@ pub(crate) struct ToolEvent {
     is_error: Option<bool>,
 }
 
+impl ToolEvent {
+    pub(super) fn handed_over(app: &str, call_id: &str) -> Self {
+        Self {
+            name: app.to_owned(),
+            call_id: call_id.to_owned(),
+            phase: "call",
+            is_error: None,
+        }
+    }
+}
+
 struct Call {
     name: String,
+    /// The turn whose records announced this call.
+    turn: u64,
     input: Option<String>,
     result: Option<(String, bool)>,
     denied: bool,
+    /// The relay decided about this call. An ID authorizes one request.
+    spent: bool,
+    refused: bool,
+    /// The app answered through the relay without an error.
+    completed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,12 +51,62 @@ enum Origin {
     User,
 }
 
+/// Tool-use IDs in the order Claude's stdout announced them.
 #[derive(Default)]
 pub(super) struct Calls {
     items: HashMap<String, Call>,
+    turn: u64,
 }
 
 impl Calls {
+    /// IDs announced so far authorize nothing in the new turn.
+    pub(super) fn begin_turn(&mut self) {
+        self.turn += 1;
+    }
+
+    /// Spend an announced ID on one request for the same tool in this turn.
+    pub(super) fn claim(&mut self, id: &str, app: &str) -> bool {
+        let turn = self.turn;
+        let Some(call) = self.items.get_mut(id).filter(|call| {
+            call.turn == turn
+                && call.name.strip_prefix(APP_PREFIX) == Some(app)
+                && !call.spent
+                && !call.denied
+                && call.result.is_none()
+        }) else {
+            return false;
+        };
+        call.spent = true;
+        true
+    }
+
+    /// Record how the relay answered a call that reached the app.
+    pub(super) fn answered(&mut self, id: &str, app: &str, is_error: bool, writer: &Writer) {
+        if let Some(call) = self.items.get_mut(id) {
+            call.completed = !is_error;
+        }
+        Self::emit(writer, Some(app), id, "result", Some(is_error));
+    }
+
+    /// Report a request the relay kept from the app server. It spends the ID
+    /// only for the tool that owns it.
+    pub(super) fn refused(&mut self, id: &str, app: &str, writer: &Writer) {
+        if let Some(call) = self.items.get_mut(id)
+            && call.name.strip_prefix(APP_PREFIX) == Some(app)
+        {
+            call.spent = true;
+            if std::mem::replace(&mut call.refused, true) {
+                return;
+            }
+        }
+        Self::emit(writer, Some(app), id, "denied", None);
+    }
+
+    /// Whether Claude already reported a result for the call.
+    pub(super) fn settled(&self, id: &str) -> bool {
+        self.items.get(id).is_some_and(|call| call.result.is_some())
+    }
+
     pub(super) fn any(&self) -> bool {
         !self.items.is_empty()
     }
@@ -104,13 +172,9 @@ impl Calls {
                             self.block(block, config, writer, Origin::PartialAssistant)?;
                         }
                     }
-                    Some(
-                        "message_stop"
-                        | "message_delta"
-                        | "content_block_delta"
-                        | "content_block_stop",
-                    ) => {}
-                    _ => return Err(bad().into()),
+                    // Other types, such as `ping`, are informational.
+                    Some(_) => {}
+                    None => return Err(bad().into()),
                 }
             }
             "tool_progress" | "tool_use_summary" => {
@@ -150,30 +214,20 @@ impl Calls {
                     .into());
                 }
             }
-            "system"
-                if matches!(
-                    frame["subtype"].as_str(),
-                    Some("status" | "compact_boundary")
-                ) => {}
-            "control_request" | "system" => {
+            // Informational records never get here.
+            _ => {
                 return Err(mismatch(
                     "Claude reported unsupported app_tools control or system activity.",
                 )
                 .into());
             }
-            _ => {
-                return Err(
-                    Failure::protocol("Claude sent an unknown app_tools turn record.").into(),
-                );
-            }
         }
         Ok(())
     }
 
+    /// The relay decides about app tools. Any other unlisted tool ends the run.
     fn tool<'a>(name: &'a str, config: &Config) -> Result<Option<&'a str>> {
-        if let Some(app) = name.strip_prefix(APP_PREFIX)
-            && config.allowed_tools.iter().any(|allowed| allowed == app)
-        {
+        if let Some(app) = name.strip_prefix(APP_PREFIX) {
             return Ok(Some(app));
         }
         if config.native_tools.iter().any(|allowed| allowed == name) {
@@ -223,15 +277,13 @@ impl Calls {
                 if call.denied || call.result.as_ref().is_some_and(|prior| *prior != result) {
                     return Err(bad().into());
                 }
-                if call.result.replace(result).is_none() {
-                    Self::emit(
-                        writer,
-                        call.name.strip_prefix(APP_PREFIX),
-                        id,
-                        "result",
-                        Some(error),
-                    );
+                if !error && call.name.starts_with(APP_PREFIX) && !call.completed {
+                    return Err(Failure::protocol(
+                        "Claude reported success for an app call the app did not complete.",
+                    )
+                    .into());
                 }
+                call.result = Some(result);
             }
             Some("tool_use" | "tool_result") => return Err(bad().into()),
             Some("text" | "thinking" | "redacted_thinking") => {}
@@ -260,15 +312,20 @@ impl Calls {
                 Failure::protocol("Claude exceeded the app_tools call tracking limit.").into(),
             );
         }
+        let turn = self.turn;
         let call = self.items.entry(id.to_owned()).or_insert_with(|| Call {
             name: name.to_owned(),
+            turn,
             input: None,
             result: None,
             denied: false,
+            spent: false,
+            refused: false,
+            completed: false,
         });
-        if call.name != name {
+        if call.name != name || call.turn != turn {
             return Err(Failure::protocol(
-                "Claude reused an app_tools call ID for a different tool.",
+                "Claude reused an app_tools call ID for a different tool or turn.",
             )
             .into());
         }
@@ -278,11 +335,11 @@ impl Calls {
             )
             .into());
         }
-        if denied && !call.denied {
+        if denied {
             call.denied = true;
-            Self::emit(writer, app, id, "denied", None);
-        } else if new {
-            Self::emit(writer, app, id, "call", None);
+            if !std::mem::replace(&mut call.refused, true) {
+                Self::emit(writer, app, id, "denied", None);
+            }
         }
         Ok(call)
     }
@@ -294,7 +351,8 @@ impl Calls {
         phase: &'static str,
         is_error: Option<bool>,
     ) {
-        if let Some(app) = app {
+        // Claude can name any app tool. The event contract covers valid names.
+        if let Some(app) = app.filter(|app| app_name(app)) {
             writer.event(RunEvent::AppTool(ToolEvent {
                 name: app.to_owned(),
                 call_id: id.to_owned(),

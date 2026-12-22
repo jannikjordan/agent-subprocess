@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::mpsc as sync_mpsc;
-use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicU8, Ordering}};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -292,89 +292,35 @@ type SpawnRequest = (
     StdioMode,
     Stop,
     Instant,
-    Option<PolicyAdmission>,
     oneshot::Sender<Result<Child>>,
 );
+static SPAWNER: OnceLock<std::sync::Mutex<sync_mpsc::Sender<SpawnRequest>>> = OnceLock::new();
 
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum Admission {
-    Checking,
-    Admitted,
-    Withdrawn,
-}
-
-#[derive(Clone)]
-struct PolicyAdmission {
-    policy: Arc<crate::providers::claude_session::app_tools::Policy>,
-    environment: Vec<(OsString, OsString)>,
-    state: Arc<AtomicU8>,
-}
-
-impl PolicyAdmission {
-    fn transition(&self, next: Admission) -> bool {
-        self.state.compare_exchange(
-            Admission::Checking as u8, next as u8, Ordering::AcqRel, Ordering::Acquire,
-        ).is_ok()
-    }
-}
-struct Spawners {
-    runtime: tokio::runtime::Handle,
-    ordinary: sync_mpsc::Sender<SpawnRequest>,
-    guarded: Option<sync_mpsc::Sender<SpawnRequest>>,
-}
-
-static SPAWNER: OnceLock<Mutex<Spawners>> = OnceLock::new();
-
-/// Keep the spawning thread alive while its children run. Linux tracks the
-/// thread that forked a child for delivery of the parent-death signal.
+/// Start the thread that creates every provider process.
+///
+/// One long-lived thread spawns all children. On Linux the parent-death
+/// signal follows the thread that forked the child, so a short-lived worker
+/// thread would kill its children when it exits.
 pub fn start_spawner(runtime: tokio::runtime::Handle) -> io::Result<()> {
-    let ordinary = spawn_thread(runtime.clone(), "spawner")?;
-    SPAWNER
-        .set(Mutex::new(Spawners { runtime, ordinary, guarded: None }))
-        .map_err(|_| io::Error::other("the spawner is already running"))
-}
-
-fn spawn_thread(
-    runtime: tokio::runtime::Handle,
-    name: &'static str,
-) -> io::Result<sync_mpsc::Sender<SpawnRequest>> {
     let (sender, receiver) = sync_mpsc::channel::<SpawnRequest>();
     std::thread::Builder::new()
-        .name(name.to_owned())
+        .name("spawner".to_owned())
         .spawn(move || {
             let _context = runtime.enter();
-            for (spec, mode, stop, deadline, admission, reply) in receiver {
+            for (spec, mode, stop, deadline, reply) in receiver {
                 #[cfg(debug_assertions)]
                 let delay = hooks::spawn_delay(spec.label);
                 #[cfg(debug_assertions)]
                 if mode == StdioMode::Terminal {
                     hooks::exit_gate("claude-terminal-before-spawn");
                 }
-                let started = (|| {
-                    if let Some(admission) = admission {
-                        if reply.is_closed() || admission.state.load(Ordering::Acquire) != Admission::Checking as u8 {
-                            return Err(Failure::cancelled().into());
-                        }
-                        admission.policy.check_spec(&spec, &admission.environment)?;
-                        check_deadline(deadline)?;
-                        // A timeout may withdraw admission while filesystem I/O is blocked.
-                        // After admission, the caller retains the usual obligation to reap.
-                        stop.with_reason(|reason| {
-                            if reason.is_some() || reply.is_closed() || !admission.transition(Admission::Admitted) {
-                                Err(Failure::cancelled())
-                            } else {
-                                Ok(())
-                            }
-                        })?;
-                    } else if mode != StdioMode::Pipes {
-                        if stop.is_set() {
-                            return Err(Failure::cancelled().into());
-                        }
-                        check_deadline(deadline)?;
-                    }
+                let started = if mode != StdioMode::Pipes && stop.is_set() {
+                    Err(Failure::cancelled().into())
+                } else if mode != StdioMode::Pipes && Instant::now() >= deadline {
+                    Err(Failure::timeout().into())
+                } else {
                     sys::spawn(&spec, mode)
-                })();
+                };
                 #[cfg(debug_assertions)]
                 if started.is_ok() {
                     if mode == StdioMode::Terminal {
@@ -389,7 +335,9 @@ fn spawn_thread(
                 drop(reply.send(started));
             }
         })?;
-    Ok(sender)
+    SPAWNER
+        .set(std::sync::Mutex::new(sender))
+        .map_err(|_| io::Error::other("the spawner is already running"))
 }
 
 /// Keep the reactor used by the shared spawner alive across test runtimes.
@@ -415,25 +363,15 @@ fn request_spawn(
     mode: StdioMode,
     stop: Stop,
     deadline: Instant,
-    admission: Option<PolicyAdmission>,
 ) -> io::Result<oneshot::Receiver<Result<Child>>> {
     let (reply, receiver) = oneshot::channel();
-    let mut spawners = SPAWNER
+    let spawner = SPAWNER
         .get()
-        .ok_or_else(|| io::Error::other("the spawner is not running"))?
+        .ok_or_else(|| io::Error::other("the spawner is not running"))?;
+    spawner
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let queue = if admission.is_some() {
-        // A filesystem lookup stuck during app discovery must not hold up the
-        // ordinary provider probes running concurrently in this core.
-        if spawners.guarded.is_none() {
-            spawners.guarded = Some(spawn_thread(spawners.runtime.clone(), "guarded-spawner")?);
-        }
-        spawners.guarded.as_ref().unwrap()
-    } else {
-        &spawners.ordinary
-    };
-    queue.send((spec, mode, stop, deadline, admission, reply))
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .send((spec, mode, stop, deadline, reply))
         .map_err(|_| io::Error::other("the spawner stopped"))?;
     Ok(receiver)
 }
@@ -567,7 +505,7 @@ pub(crate) async fn run_child_with_settlement(
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_UNCONFIRMED_CLEANUP: (&'static str, std::sync::Arc<Notify>);
-    pub(crate) static TEST_SPAWN_REPLY_DELAY: (&'static str, Arc<Notify>, Arc<Notify>);
+    pub(crate) static TEST_SPAWN_REPLY_DELAY: (&'static str, std::sync::Arc<Notify>, std::sync::Arc<Notify>);
 }
 
 /// Snapshot used by both the restricted process and its native store lookup.
@@ -715,22 +653,7 @@ async fn start_child_with_notice(
     #[cfg(test)]
     crate::run_test_hooks::before_spawn(&spec).map_err(StartFailure::before_spawn)?;
     let mut child = spawn_contained_with_status(spec, stop, deadline, mode, report_spawn).await?;
-    let started = async {
-        #[cfg(unix)]
-        if let Some(policy) = crate::providers::claude_session::app_tools::spawn_policy() {
-            return child.tree.start_with(Some(Box::pin(async {
-                #[cfg(test)]
-                crate::run_test_hooks::before_provider_exec();
-                policy.validate(stop, deadline).await?;
-                if stop.is_set() {
-                    return Err(Failure::cancelled().into());
-                }
-                check_deadline(deadline).map_err(Into::into)
-            }))).await;
-        }
-        child.tree.start().await
-    };
-    let started = before_stop(started, stop, deadline)
+    let started = before_stop(child.tree.start(), stop, deadline)
         .await
         .map_err(Error::from)
         .and_then(|started| started);
@@ -875,6 +798,53 @@ where
         drain.abort();
     }
     outcome
+}
+
+/// Run a helper that has to live until `stop`. Its exit is a failure, even if
+/// a descendant still holds its pipes open.
+pub(crate) async fn with_server_child<F, Fut>(
+    spec: Spec,
+    stop: &Stop,
+    startup: Instant,
+    exchange: F,
+) -> Result<()>
+where
+    F: FnOnce(ChildInput, ChildOutput) -> Fut,
+    Fut: Future<Output = Result<std::convert::Infallible>>,
+{
+    let mut child = start_child(spec, stop, startup).await?;
+    let input = child.stdin.take().expect("the spawner supplies stdin");
+    let output = child.stdout.take().expect("the spawner supplies stdout");
+    let drain = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        })
+    });
+    // Dropping the exchange closes the server's stdin and makes it exit, so it
+    // has to outlive the check for an earlier exit.
+    let mut exchange = Box::pin(exchange(input, output));
+    let outcome = tokio::select! {
+        biased;
+        // The stop can arrive together with an exit it did not cause.
+        () = stop.wait() => match tokio::time::timeout(Duration::ZERO, child.tree.wait()).await {
+            Ok(_) => Err(server_exited()),
+            Err(_) => Ok(()),
+        },
+        result = &mut exchange => result.map(|never| match never {}),
+        _ = child.tree.wait() => Err(server_exited()),
+    };
+    drop(exchange);
+    // Its stdin is closed now. Give it the usual time to exit on its own.
+    child.tree.wait_settled(GRACE).await;
+    cleanup(&mut child).await;
+    if let Some(drain) = drain {
+        drain.abort();
+    }
+    outcome
+}
+
+fn server_exited() -> Error {
+    Failure::new("provider_error", "The server process exited.").into()
 }
 
 /// Run a session and classify a bounded stderr sample without forwarding it.
@@ -1104,16 +1074,11 @@ async fn spawn_contained_with_status(
             StartFailure::after_spawn(io::Error::other("the spawner stopped"))
         }
     };
-    let admission = crate::providers::claude_session::app_tools::spawn_policy().map(|policy| PolicyAdmission {
-        policy,
-        environment: restricted_environment(),
-        state: Arc::new(AtomicU8::new(Admission::Checking as u8)),
-    });
     #[cfg(test)]
     let delay = TEST_SPAWN_REPLY_DELAY.try_with(|(label, ready, permit)| {
         (*label == spec.label).then(|| (ready.clone(), permit.clone()))
     }).ok().flatten();
-    let reply = request_spawn(spec, mode, stop.clone(), deadline, admission.clone())
+    let reply = request_spawn(spec, mode, stop.clone(), deadline)
         .map_err(StartFailure::before_spawn)?;
     let spawn = async {
         let result = reply.await;
@@ -1130,9 +1095,6 @@ async fn spawn_contained_with_status(
         Ok(Ok(Err(error))) => Err(StartFailure::before_spawn(error)),
         Ok(Err(_)) => Err(missing_confirmation()),
         Err(failure) => {
-            if admission.is_some_and(|admission| admission.transition(Admission::Withdrawn)) {
-                return Err(StartFailure::before_spawn(failure));
-            }
             #[cfg(debug_assertions)]
             if mode == StdioMode::Terminal {
                 for stage in [

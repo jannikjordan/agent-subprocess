@@ -725,7 +725,6 @@
         "images": {"$ref": "run.schema.json#/properties/images"},
         "tool_inventory": {"$ref": "run.schema.json#/properties/tool_inventory"},
         "app_tools": {"$ref": "run.schema.json#/properties/app_tools"},
-        "host_policy_attested": {"$ref": "run.schema.json#/properties/host_policy_attested"},
         "native_tools": {"type": "array", "items": {"type": "string"}},
         "artifact_dir": {"$ref": "run.schema.json#/properties/artifact_dir"},
         "reports": {

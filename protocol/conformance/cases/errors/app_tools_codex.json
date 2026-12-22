@@ -5,8 +5,7 @@
   "requires": ["app_tools"],
   "request": {
     "provider": "codex", "prompt": {"text": "Synthetic."}, "permissions": "app_tools",
-    "app_tools": {"command": "/synthetic/app-server", "allowed_tools": ["ping"]},
-    "host_policy_attested": true
+    "app_tools": {"command": "/synthetic/app-server", "allowed_tools": ["ping"]}
   },
   "expect": {
     "events": {"kinds": ["finished"]},
