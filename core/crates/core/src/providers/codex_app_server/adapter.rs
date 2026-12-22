@@ -407,7 +407,6 @@ impl ResumeUsage {
         if thread["id"] == self.thread
             && let Some(last) = thread["turns"].as_array().and_then(|turns| turns.last())
             && last["status"] == "completed"
-            && last["error"].is_null()
         {
             self.turn = last["id"]
                 .as_str()
@@ -569,11 +568,7 @@ impl<'a> Connection<'a> {
             startup,
         )
         .await?;
-        if !connection.configured && request.resume.is_some() && request.generation == 1 {
-            // The final turn is needed to authenticate a cold-resume replay.
-            params.as_object_mut().expect("thread params").remove("excludeTurns");
-        }
-        if (!connection.configured || events.collect_usage) && let Some(thread) = request.resume.as_deref() {
+        if events.collect_usage && let Some(thread) = request.resume.as_deref() {
             connection.resume_usage = Some(ResumeUsage::new(thread));
         }
         let opened = connection
@@ -603,6 +598,8 @@ impl<'a> Connection<'a> {
         connection.thread = thread.to_owned();
         if let Some(baseline) = connection.resume_usage.as_mut() {
             baseline.confirm(&opened["thread"]);
+        } else if !connection.configured && request.resume.is_some() {
+            connection.interactive_usage.expect_replay();
         } else if (!connection.configured || events.collect_usage)
             && request.resume.is_none()
             && opened["thread"]["turns"].as_array().is_some_and(Vec::is_empty)
@@ -1083,6 +1080,7 @@ impl<'a> Connection<'a> {
                                 ThreadUsage::new(baseline)
                             });
                             let (start, revoked) = self.writer.turn_start(params, Arc::clone(self.events), id).map_err(write_failure)?;
+                            self.interactive_usage.start();
                             turn = Some(Turn {
                                 id, start: Some(start), start_by: Some(Instant::now() + CONTROL_TIMEOUT),
                                 revoked: Some(revoked),
@@ -1238,26 +1236,26 @@ impl<'a> Connection<'a> {
 
     fn observe_idle_usage(&mut self, method: &str, params: &Value) {
         if let Some(resume) = self.resume_usage.as_mut() {
-            if self.configured || method == "thread/tokenUsage/updated" {
-                resume.observe(method, params);
-            }
+            resume.observe(method, params);
+        } else if !self.configured
+            && params["threadId"] == self.thread
+            && method == "thread/tokenUsage/updated"
+            && let Some(native) = usage_turn_id(params)
+        {
+            // Startup RPCs can read the replay before the session is ready.
+            self.interactive_usage.late(native, Totals::app_server(params));
         }
     }
 
     async fn interactive_sample(&mut self, turn: Option<&Turn>, params: &Value) -> Result<()> {
-        let Some(native) = params["turnId"].as_str().filter(|id| crate::protocol::is_wire_id(id)) else {
+        let Some(native) = usage_turn_id(params) else {
             return Ok(());
         };
         let total = Totals::app_server(params);
         let active = turn.filter(|turn| !turn.ended());
         if let Some(turn) = active.filter(|turn| turn.matches(params)) {
-            if let Some(resume) = self.resume_usage.take() {
-                self.interactive_usage.seed(resume.totals.live_totals());
-            }
             let summary = self.interactive_usage.sample(total);
             self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
-        } else if self.resume_usage.is_some() {
-            self.observe_idle_usage("thread/tokenUsage/updated", params);
         } else if let Some((id, summary)) = self.interactive_usage.late(native, total) {
             let mut data = events::usage(&params["tokenUsage"]["total"]);
             if let Some(summary) = summary {
@@ -1332,12 +1330,13 @@ impl<'a> Connection<'a> {
                         }
                     }
                     _ => {
-                        if !self.configured && method == "thread/tokenUsage/updated" && !self.drifted() {
+                        let interactive_sample = !self.configured && method == "thread/tokenUsage/updated";
+                        if interactive_sample && !self.drifted() {
                             self.interactive_sample(turn.as_deref(), &params).await?;
                         }
                         if let Some(turn) = turn {
                             self.turn_notification(turn, &method, params).await?;
-                        } else {
+                        } else if !interactive_sample {
                             self.observe_idle_usage(&method, &params);
                         }
                     }
@@ -1389,17 +1388,16 @@ impl<'a> Connection<'a> {
                     self.events.send(ProviderEvent::RunUsage(summary)).await?;
                 }
             }
+            turn.outcome = Some(outcome);
+            self.events.stop_grants(turn.id);
             if !self.configured {
                 let completed = outcome == "completed" && params["turn"]["error"].is_null();
                 let summary = self.interactive_usage.summary(completed);
-                self.resume_usage = None;
                 self.interactive_usage.finish(
                     turn.id, turn.native.clone().expect("matching turn"), completed,
                 );
                 self.events.send(ProviderEvent::TurnUsage(turn.id, summary)).await?;
             }
-            turn.outcome = Some(outcome);
-            self.events.stop_grants(turn.id);
             if let Some(answer) = turn.answer.as_ref().filter(|_| outcome == "completed") {
                 answer.complete(turn.id, self.events).await?;
             }
@@ -1783,6 +1781,10 @@ impl Turn {
         }
         Some(ProviderEvent::Finished(self.id, self.outcome?))
     }
+}
+
+fn usage_turn_id(params: &Value) -> Option<&str> {
+    params["turnId"].as_str().filter(|id| crate::protocol::is_wire_id(id))
 }
 
 fn turn_id(value: &Value) -> Result<&str> {

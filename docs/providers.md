@@ -736,10 +736,13 @@ results with token counts can provide a lower bound.
 
 Codex subtracts the preceding boundary from the latest cumulative sample for
 the turn. A late sample can update the previous turn's usage until the next
-turn reports its first sample. The original turn result stays fixed. Later
-arrivals can make affected fields unknown on the new turn. A cold resume
-can use a replay that matches the final completed turn in the resume reply.
-Without that replay, the first turn can establish the next boundary.
+turn reports its first sample or native idle activity advances the total.
+The original turn result stays fixed. Later arrivals can make affected
+fields unknown on the new turn. A cold resume
+or a mode change that reopens the thread can use the first replay after the
+resume reply and before turn submission. If no replay arrives or a native
+idle turn advances the counters, the first submitted turn has unknown usage
+and can establish the next boundary.
 Repeats with no growth, including interrupts and standalone compaction,
 have unknown usage. In-turn compaction and subagent usage await qualification.
 

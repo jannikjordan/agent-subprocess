@@ -139,7 +139,7 @@ def codex_preflight(home, requirements=None):
     ]
 
 
-def codex_open(workspace, opened, *, resume, reopen, mode):
+def codex_open(workspace, opened, *, resume, mode):
     params = {
         "model": MODELS["codex"], **codex_policy(mode), "runtimeWorkspaceRoots": [str(workspace)],
         "sandbox": "danger-full-access" if mode == "full_access" else "workspace-write",
@@ -148,9 +148,7 @@ def codex_open(workspace, opened, *, resume, reopen, mode):
     if mode != "full_access":
         params["config"]["sandbox_workspace_write.exclude_tmpdir_env_var"] = True
     if resume:
-        params.update(cwd=str(workspace), threadId=CODEX_ID)
-        if reopen:
-            params["excludeTurns"] = True
+        params.update(cwd=str(workspace), threadId=CODEX_ID, excludeTurns=True)
     return rpc("thread/resume" if resume else "thread/start", 4, opened, exact=True, **params)
 
 
@@ -773,11 +771,11 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(error, SessionFailure)
         self.assertEqual((error.code, error.reason), ("permission_denied", "unrestricted_ack_required"))
 
-    def codex_start(self, *steps, resume=False, reopen=False, opened=None, mode="ask"):
+    def codex_start(self, *steps, resume=False, opened=None, mode="ask"):
         opened = opened if opened is not None else codex_opened(self.workspace, resume=resume, mode=mode)
         return codex_scenario(self.workspace,
             *codex_preflight(self.home), *codex_config(self.workspace, 3, "trusted"),
-            *codex_open(self.workspace, opened, resume=resume, reopen=reopen, mode=mode), *steps,
+            *codex_open(self.workspace, opened, resume=resume, mode=mode), *steps,
         )
 
     @asynccontextmanager
@@ -1028,7 +1026,7 @@ class NativeSessionTest(_CaseMixin, unittest.IsolatedAsyncioTestCase):
         if valid:
             steps = [*codex_ready(self.workspace), *(codex_loaded(codex_thread(self.workspace)) if resume else []),
                      *codex_turn(8 if resume else 7, "After attestation"), codex_completed(), {"touch": done}]
-        candidate = self.codex_start(*steps, resume=resume, reopen=reopen, opened=opened, mode=mode)
+        candidate = self.codex_start(*steps, resume=resume, opened=opened, mode=mode)
         legacy = self.codex_start(*codex_ready(self.workspace), *codex_turn(7, "Before reopen"),
                                   codex_completed(), {"touch": done + "-legacy"})
         full = mode == "full_access"

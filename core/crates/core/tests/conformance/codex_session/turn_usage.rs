@@ -1,5 +1,11 @@
 use super::*;
 
+#[test]
+fn session_turn_usage_contract_explains_pending_discovery() {
+    let contract = include_str!("../../../../../../docs/session-contract.md");
+    assert!(contract.contains("the route has no passing\nlive receipt. Events on that route can still carry a summary."));
+}
+
 fn sample(thread: &str, turn: &str, input: u64, cached: u64, output: u64) -> Value {
     json!({"send":{"method":"thread/tokenUsage/updated","params":{
         "threadId":thread,"turnId":turn,"tokenUsage":{
@@ -137,44 +143,121 @@ fn session_turn_usage_codex_replays_probe_order_and_late_cutoff() {
     finished(core, "closed", None, None);
 }
 
+fn cache_writes(mut reading: Value, count: u64) -> Value {
+    reading["send"]["params"]["tokenUsage"]["total"]["cacheWriteInputTokens"] = json!(count);
+    reading
+}
+
 #[test]
-fn session_turn_usage_codex_cold_resume_needs_the_final_completed_turn() {
+fn session_turn_usage_codex_resume_replays_without_history() {
     if hooks_ignored() { return; }
-    for (status, replay_thread, replay_turn) in [
-        ("completed", ID, Some("history")),
-        ("completed", ID, None),
-        ("completed", OTHER_ID, Some("history")),
-        ("completed", ID, Some("foreign")),
-        ("interrupted", ID, Some("history")),
-        ("interrupted", ID, Some("older")),
+    for (replay, unowned_growth, expected) in [
+        (Some(("completed", 85085, 400, 20, 7)), false, Some((21810, 100, 5, 6))),
+        (Some(("stream-interrupt", 85085, 400, 20, 7)), false, Some((21810, 100, 5, 6))),
+        (Some(("shell-interrupt", 90085, 450, 22, 10)), false, Some((16810, 50, 3, 3))),
+        (Some(("completed", 85085, 400, 20, 7)), true, None),
+        (None, false, None),
     ] {
         let work = Workspace::new();
-        let mut reply = attested(&work, false);
-        reply["result"]["thread"]["turns"] = json!([
-            {"id":"older","status":"completed"},{"id":"history","status":status},
-        ]);
+        let reply = attested(&work, false);
         let mut steps = preflight(&work, work.trusted());
-        steps.extend([expect_cold_open(&work, true), json!({"send":reply})]);
-        if let Some(replay) = replay_turn {
-            steps.push(sample(replay_thread, replay, 500, 50, 5));
+        steps.push(expect_thread(&work, true, false));
+        // Ignore usage before the resume reply, and usage from another thread.
+        steps.extend([sample(ID, "early", 70000, 300, 10), json!({"send":reply}),
+            sample(OTHER_ID, "foreign", 900000, 900000, 900000)]);
+        if let Some((id, input, cached, output, writes)) = replay {
+            steps.push(cache_writes(sample(ID, id, input, cached, output), writes));
+        }
+        if unowned_growth {
+            steps.push(sample(ID, "idle-goal", 85100, 400, 20));
         }
         steps.extend(resume_checks(&work));
         steps.extend(start(8, "resumed"));
-        steps.extend([sample(ID, "resumed", 580, 70, 9), done("resumed", "completed")]);
+        steps.extend([
+            cache_writes(sample(ID, "resumed", 106895, 500, 25), 13),
+            done("resumed", "completed"),
+        ]);
         steps.extend(start(9, "again"));
-        steps.extend([sample(ID, "again", 610, 74, 15), done("again", "completed")]);
+        steps.extend([
+            cache_writes(sample(ID, "again", 106925, 504, 31), 15),
+            done("again", "completed"),
+        ]);
         let mut core = work.start(&script(steps), json!({"resume_session_id":ID}));
         await_mode(&core, "ask");
         send(&mut core, "resumed", "resumed");
-        let expected = if status == "completed" && replay_thread == ID && replay_turn == Some("history") {
-            usage(Some(80), Some(20), 4, Some(1))
-        } else {
-            Value::Null
-        };
+        let expected = expected.map_or(Value::Null, |(input, cached, output, writes)| {
+            let mut summary = usage(Some(input), Some(cached), output, Some(1));
+            summary["cache_write_input_tokens"] = json!(writes);
+            summary
+        });
         reading(&core, "turn_finished", "t1", expected);
         send(&mut core, "again", "again");
-        reading(&core, "turn_finished", "t2", usage(Some(30), Some(4), 6, Some(1)));
+        let mut expected = usage(Some(30), Some(4), 6, Some(1));
+        expected["cache_write_input_tokens"] = json!(2);
+        reading(&core, "turn_finished", "t2", expected);
         core.send(&json!({"type":"close","command_id":"close"}));
         finished(core, "closed", None, None);
     }
+}
+
+#[test]
+fn session_turn_usage_codex_idle_growth_closes_the_previous_turn() {
+    if hooks_ignored() { return; }
+    let work = Workspace::new();
+    let mut reply = attested(&work, false);
+    reply["result"]["thread"]["turns"] = json!([]);
+    let mut steps = open_trusted(&work, reply);
+    steps.extend(start(7, "previous"));
+    steps.extend([sample(ID, "previous", 500, 80, 5), done("previous", "completed")]);
+    steps.extend([
+        sample(ID, "idle-goal", 530, 80, 6),
+        sample(ID, "previous", 530, 80, 6),
+    ]);
+    steps.extend(start(8, "next"));
+    steps.extend([sample(ID, "next", 610, 90, 8), done("next", "completed")]);
+    steps.extend(start(9, "again"));
+    steps.extend([sample(ID, "again", 640, 100, 12), done("again", "completed")]);
+    let mut core = work.start(&script(steps), json!({}));
+    await_mode(&core, "ask");
+    send(&mut core, "previous", "previous");
+    reading(&core, "turn_finished", "t1", usage(Some(500), Some(80), 5, Some(1)));
+    send(&mut core, "next", "next");
+    let terminal = read_until(&core, |frame| {
+        assert!(frame["kind"] != "usage" || frame["turn_id"] != "t1", "{frame}");
+        frame["kind"] == "turn_finished" && frame["turn_id"] == "t2"
+    });
+    assert!(terminal["data"]["usage_summary"].is_null(), "{terminal}");
+    send(&mut core, "again", "again");
+    reading(&core, "turn_finished", "t3", usage(Some(30), Some(10), 4, Some(1)));
+    core.send(&json!({"type":"close","command_id":"close"}));
+    finished(core, "closed", None, None);
+}
+
+#[test]
+fn session_turn_usage_codex_mode_reopen_uses_the_same_replay() {
+    if hooks_ignored() { return; }
+    let work = Workspace::new();
+    let mut reply = attested(&work, false);
+    reply["result"]["thread"]["turns"] = json!([]);
+    let mut steps = open_trusted(&work, reply);
+    steps.extend(start(7, "previous"));
+    steps.extend([sample(ID, "previous", 1200, 100, 10), done("previous", "completed")]);
+    let mut core = work.start(&script(steps), json!({}));
+    await_mode(&core, "ask");
+    send(&mut core, "previous", "previous");
+    reading(&core, "turn_finished", "t1", usage(Some(1200), Some(100), 10, Some(1)));
+
+    let mut steps = preflight(&work, work.trusted());
+    steps.extend([expect_thread(&work, true, true), json!({"send":attested(&work, true)})]);
+    steps.push(sample(ID, "previous", 1200, 100, 10));
+    steps.extend(resume_checks(&work));
+    steps.extend(start(8, "plan"));
+    steps.extend([sample(ID, "plan", 1300, 105, 18), done("plan", "completed")]);
+    work.replace(&script(steps));
+    core.send(&json!({"type":"set_mode","command_id":"mode","approval_mode":"plan"}));
+    await_mode(&core, "plan");
+    send(&mut core, "plan", "plan");
+    reading(&core, "turn_finished", "t2", usage(Some(100), Some(5), 8, Some(1)));
+    core.send(&json!({"type":"close","command_id":"close"}));
+    finished(core, "closed", None, None);
 }

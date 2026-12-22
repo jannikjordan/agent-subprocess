@@ -510,7 +510,9 @@ still carries provider counters, which are cumulative for Codex.
 
 Check `list_providers(operation="interactive")` and
 `feature_status(operation="interactive", ...)` for the `turn_usage` status
-on the selected route. Live qualification is pending.
+on the selected route. An unavailable status means the route has no passing
+live receipt. Events on that route can still carry a summary. For app-only
+sessions, pass `selected=("turn_usage",)` to query turn usage separately.
 [Provider accounting](providers.md#interactive-turn-usage)
 
 ### Turns and approvals

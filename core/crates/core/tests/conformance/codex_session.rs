@@ -182,12 +182,6 @@ fn expect_thread(work: &Workspace, resume: bool, plan: bool) -> Value {
         "method":if resume {"thread/resume"} else {"thread/start"}}})
 }
 
-fn expect_cold_open(work: &Workspace, resume: bool) -> Value {
-    let mut step = expect_thread(work, resume, false);
-    step["expect"]["params"].as_object_mut().unwrap().remove("excludeTurns");
-    step
-}
-
 fn local_thread(work: &Workspace) -> Value {
     json!({"id":ID,"cwd":work.cwd,"environments":[{
         "environmentId":"local","cwd":work.cwd,"runtimeWorkspaceRoots":[work.cwd]
@@ -458,7 +452,7 @@ fn codex_attestation_refuses_settings_and_captured_workspace_mismatches() {
         let mut reply = attested(&work, false);
         *reply.pointer_mut(pointer).unwrap() = value;
         let mut steps = preflight(&work, work.trusted());
-        steps.extend([expect_cold_open(&work, resume), json!({"send":reply})]);
+        steps.extend([expect_thread(&work, resume, false), json!({"send":reply})]);
         let extra = if resume {
             json!({"resume_session_id":ID})
         } else {
@@ -529,7 +523,7 @@ fn codex_resume_classifies_only_the_native_writer_conflict_for_this_id() {
         let work = Workspace::new();
         let mut steps = preflight(&work, work.trusted());
         steps.extend([
-            expect_cold_open(&work, true),
+            expect_thread(&work, true, false),
             json!({"send":{"id":4,"error":{
                 "code":rpc_code,"message":message
             }}}),
@@ -988,7 +982,7 @@ fn codex_binds_early_settings_to_the_opening_thread() {
         let work = Workspace::new();
         let mut steps = preflight(&work, work.trusted());
         steps.extend([
-            expect_cold_open(&work, resume),
+            expect_thread(&work, resume, false),
             json!({"touch":"opening"}),
             json!({"wait_for_file":"respond"}),
         ]);

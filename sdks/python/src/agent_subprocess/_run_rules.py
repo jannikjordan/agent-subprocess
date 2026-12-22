@@ -640,9 +640,10 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
         feature = "interactive_app_tools" if interactive else "app_tools"
         required = ("interactive", "interactive_ephemeral", feature) if interactive else (feature,)
         route = "session" if interactive else "run"
+        usage_query = interactive and selected == ("turn_usage",)
         if info.provider != "claude":
             problem, reason = f"The app_tools profile requires a Claude {route}.", "unsupported_route"
-        elif retention != "ephemeral" or set(selected) - ({"turn_usage"} if interactive else set()) or native_tools or approval_mode != "ask":
+        elif retention != "ephemeral" or (selected and not usage_query) or native_tools or approval_mode != "ask":
             problem, reason = f"Choose a fresh ephemeral Claude app_tools {route} with its own tool allowlists.", "unsupported_combination"
         elif not all(bit in hello for bit in required):
             problem, reason = f"Upgrade the SDK and bundled core together for {feature} support.", "worker"
@@ -650,22 +651,21 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             problem, reason = f'Request a provider inventory with operation="{operation}".', "missing_inventory"
         elif minimum is not None:
             reason = "candidate"
-        statuses = (FeatureStatus(
+        if usage_query:
+            verified_usage = (problem is None and "turn_usage" in hello
+                              and turn_usage_verified(permissions, retention, approval_mode))
+            return (FeatureStatus(
+                "turn_usage", verified_usage, None if verified_usage else "unsupported_setting",
+                None if verified_usage else problem or "Turn usage has no live evidence for this route.",
+                live_verified=verified_usage,
+            ),)
+        return (FeatureStatus(
             "app_tools", problem is None, "unsupported_setting" if problem else None, problem,
             minimum_version=minimum, reason=reason if problem else None,
             deferred_checks=("account", "mcp_status", "system_init") if not problem else (),
             live_verified=minimum is not None,
             eligible_native_tools=_tables.APP_TOOLS_NATIVE if minimum and not interactive else (),
         ),)
-        if interactive:
-            verified_usage = (problem is None and "turn_usage" in hello
-                              and turn_usage_verified(permissions, retention, approval_mode))
-            statuses += (FeatureStatus(
-                "turn_usage", verified_usage, None if verified_usage else "unsupported_setting",
-                None if verified_usage else "Turn usage has no live evidence for this route.",
-                live_verified=verified_usage,
-            ),)
-        return statuses
 
     def admission_status(name):
         combination = set(selected) | {name}

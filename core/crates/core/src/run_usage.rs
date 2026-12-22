@@ -35,10 +35,7 @@ impl RunUsage {
         .into_iter()
         .flatten()
         .any(|count| count > 0);
-        if result.get("is_error").and_then(Value::as_bool) == Some(true) && !any_tokens {
-            return None;
-        }
-        usage.known()
+        any_tokens.then_some(usage)
     }
 
     pub(crate) fn claude(result: &Map<String, Value>) -> Self {
@@ -218,10 +215,6 @@ impl CumulativeUsage {
         });
     }
 
-    pub(crate) fn live_totals(&self) -> Totals {
-        self.live
-    }
-
     pub(crate) fn final_totals(&self) -> Totals {
         self.final_totals
     }
@@ -300,7 +293,7 @@ impl Totals {
     }
 }
 
-/// A completed turn stays eligible for correction until a new turn reports usage.
+/// Scope cumulative readings to submitted turns and an optional resume replay.
 #[derive(Default)]
 pub(crate) struct InteractiveUsage {
     totals: CumulativeUsage,
@@ -308,6 +301,7 @@ pub(crate) struct InteractiveUsage {
     sampled: bool,
     ambiguous: usize,
     previous: Option<Boundary>,
+    awaiting_replay: bool,
 }
 
 struct Boundary {
@@ -320,6 +314,14 @@ struct Boundary {
 }
 
 impl InteractiveUsage {
+    pub(crate) fn expect_replay(&mut self) {
+        self.awaiting_replay = true;
+    }
+
+    pub(crate) fn start(&mut self) {
+        self.awaiting_replay = false;
+    }
+
     pub(crate) fn seed(&mut self, baseline: Totals) {
         self.baseline = baseline;
         self.totals.high_water = baseline;
@@ -349,24 +351,37 @@ impl InteractiveUsage {
     }
 
     pub(crate) fn late(&mut self, native: &str, total: Totals) -> Option<(u64, Option<RunUsage>)> {
-        let previous = self.previous.as_mut().filter(|previous| previous.native == native);
-        if self.sampled || previous.is_none() {
-            // An unowned total can reveal growth (for example during a native compact
-            // turn), but cannot establish a boundary for submitted prompts.
-            let boundary = previous.as_ref().map_or(self.baseline, |previous| previous.total);
-            for (index, (next, last)) in total.0.into_iter().zip(boundary.0).enumerate() {
-                let affected = if previous.is_some() {
-                    next != last
-                } else {
-                    next.zip(last).is_some_and(|(next, last)| next > last)
-                };
-                if affected {
+        if std::mem::take(&mut self.awaiting_replay) {
+            self.seed(total);
+            return None;
+        }
+        let Some(previous) = self.previous.as_mut().filter(|previous| previous.native == native) else {
+            // Unowned growth can belong to a native goal or compaction turn.
+            let growth = total.0.iter().zip(self.baseline.0).enumerate()
+                .fold(0, |mask, (index, (next, last))| {
+                    let last = last.or(self.totals.high_water.0[index]);
+                    if next.zip(last).is_some_and(|(next, last)| next > last) {
+                        mask | (1 << index)
+                    } else {
+                        mask
+                    }
+                });
+            if growth != 0 && !self.sampled {
+                self.previous = None;
+                self.ambiguous();
+            } else {
+                self.ambiguous |= growth;
+            }
+            return None;
+        };
+        if self.sampled {
+            for (index, (next, last)) in total.0.into_iter().zip(previous.total.0).enumerate() {
+                if next != last {
                     self.ambiguous |= 1 << index;
                 }
             }
             return None;
         }
-        let previous = previous.expect("matching boundary");
         let verified = self.totals.high_water.verify(total);
         if verified == previous.total {
             return None;

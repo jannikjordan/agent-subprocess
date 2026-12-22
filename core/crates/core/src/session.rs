@@ -2902,6 +2902,38 @@ mod tests {
     }
 
     #[test]
+    fn session_turn_usage_survives_a_discarded_update_under_backlog() {
+        with_turn(|mut session, _controls, _provider, _rx, _signal| {
+            for _ in 0..protocol::WRITER_QUEUE {
+                assert!(session.emit("answer_snapshot", Some(1), json!({"text":"fixture"}), SessionCapacity::Event));
+            }
+            let summary = crate::run_usage::RunUsage {
+                input_tokens: Some(31),
+                cache_write_input_tokens: Some(7),
+                output_tokens: Some(9),
+                ..Default::default()
+            };
+            session.provider_event(ProviderEvent::TurnUsage(1, Some(summary)), None).unwrap();
+            session.provider_event(
+                ProviderEvent::Event(1, "usage".into(), json!({"usage":{"input_tokens":80}})), None,
+            ).unwrap();
+            assert!(session.backlog);
+            session.provider_event(ProviderEvent::Finished(1, "interrupted"), None).unwrap();
+            session.finish_turn().unwrap();
+            let mut terminal = None;
+            while let Some(event) = session.writer.take_session_event() {
+                assert_ne!(event["kind"], "usage");
+                if event["kind"] == "turn_finished" {
+                    terminal = Some(event);
+                }
+            }
+            let terminal = terminal.expect("reserved terminal reading");
+            assert_eq!(terminal["data"]["error"]["reason"], "event_backlog_full");
+            assert_eq!(terminal["data"]["usage_summary"], json!(summary));
+        });
+    }
+
+    #[test]
     fn policy_credit_pressure_uses_the_timer_and_fails_closed() {
         with_policy_turn(
             Some("auto_approve"),

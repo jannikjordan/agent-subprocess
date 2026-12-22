@@ -196,4 +196,3 @@ class TurnUsageQualification(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({key: actual[key] for key in COUNTERS}, expected)
                 self.assertEqual(actual["turns"], 1 if event.outcome == "completed" else None)
             boundary = total
-

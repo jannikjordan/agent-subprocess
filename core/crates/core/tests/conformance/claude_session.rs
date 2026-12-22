@@ -2262,13 +2262,16 @@ fn session_turn_usage_claude_requires_top_level_prompt_attestation() {
     steps.extend([
         capture("one", "default"), init("default"), send(child), send(replay), send(other),
         send(reading(4, 15, 20, 7, 6, 2, false)),
-        capture("two", ID), init("default"), send(reading(4, 999, 999, 999, 999, 9, false)),
+        capture("two", ID), init("default"),
+        tool(&json!({"file_path":"notes.txt","content":"synthetic"})), deny(TOOL),
+        send(reading(4, 999, 999, 999, 999, 9, false)),
         send(reading(5, 2, 30, 0, 10, 1, true)),
         capture("unmatched", ID), init("default"), send(no_prompt),
+        capture("/compact", ID), init("default"), send(reading(9, 0, 0, 0, 0, 1, false)),
         capture("interrupt", ID), init("default"),
         json!({"touch":"interrupt-prompt-read"}),
     ]);
-    steps.extend(interrupt(4));
+    steps.extend(interrupt(5));
     steps.push(send(interrupted));
     let work = Workspace::new();
     let mut core = work.open(&work.script(steps, "manual", false), json!({}));
@@ -2281,9 +2284,16 @@ fn session_turn_usage_claude_requires_top_level_prompt_attestation() {
         ("one", "completed", counts(15, 20, 7, 6, 2)),
         ("two", "failed", counts(2, 30, 0, 10, 1)),
         ("unmatched", "completed", Value::Null),
+        ("/compact", "completed", Value::Null),
         ("interrupt", "interrupted", Value::Null),
     ] {
-        prompt(&mut core, text, text);
+        prompt(&mut core, text, if text == "/compact" { "compact" } else { text });
+        if text == "two" {
+            // The provider receives this reply only after writer verification.
+            let pending = approval(&core);
+            core.send(&json!({"type":"approval_reply","command_id":"deny-usage",
+                "request_id":pending["request_id"],"decision":"deny"}));
+        }
         if text == "interrupt" {
             work.wait("interrupt-prompt-read");
             core.send(&json!({"type":"interrupt","command_id":"stop"}));
