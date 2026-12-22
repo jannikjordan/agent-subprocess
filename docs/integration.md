@@ -656,7 +656,7 @@ record the tested CLI versions and results for each operating system.
 Check the selected worker before opening a run or granting app authority.
 Await `Client.list_providers(operation="run")` and inspect the Claude
 entry's `feature_status(operation="run", permissions="app_tools")`. The
-profile is available on Linux x86-64. Other platforms refuse it until their
+profile is available on macOS arm64, Linux x86-64 and Windows x64. Other platforms refuse it until their
 [live rows](verification.md#claude-app-tools) pass. The transport support in
 the core handshake is independent of route availability.
 
@@ -712,6 +712,48 @@ inventory. If streaming, update the display on each `tool_inventory` event.
 Claude `app_tools` runs report MCP inventory before the prompt. Other
 Claude runs use the inventory in `system/init` for reporting only, just
 after the prompt.
+
+## Open a session with app-owned tools
+
+Check the interactive inventory for the worker that will run the session.
+Use a fresh ephemeral Claude session and give it one stdio MCP server. The
+server's allowlist and grant apply for the whole session.
+
+```python
+from agent_subprocess import AppToolsConfig, SessionRequest, ToolCall
+
+providers = await client.list_providers(operation="interactive")
+claude = next(info for info in providers if info.provider == "claude")
+profile, = claude.feature_status(
+    operation="interactive", permissions="app_tools", session="ephemeral",
+)
+if profile.available:
+    app_names = ("lookup",)
+    grant = await grants.create(caller=caller, allowed_tools=app_names)
+    try:
+        request = SessionRequest(
+            "claude", worker.workspace, model="haiku",
+            permissions="app_tools", session="ephemeral",
+            app_tools=AppToolsConfig(
+                worker.server_executable, ("--grant-ref", grant.reference),
+                allowed_tools=app_names,
+            ),
+        )
+        async with await client.open_session(request) as session:
+            await session.send("Look up the requested record.")
+            async for event in session.events():
+                if isinstance(event, ToolCall):
+                    show_tool_status(event.tool, event.call_id, event.status)
+                elif event.kind == "turn_finished":
+                    await session.close()
+    finally:
+        await grants.revoke(grant)
+```
+
+For multi-turn chat, send the next message after `turn_finished` and close
+when the user leaves. Invalid app tool settings raise `RunSettingError`
+before the SDK launches the core. The stream delivers worker and provider
+failures in `SessionFinished`. See the [app-only session contract](session-contract.md#app-tools-in-interactive-sessions).
 
 ## Guard a subscription run
 

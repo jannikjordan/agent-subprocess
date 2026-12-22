@@ -204,10 +204,17 @@
       "allOf": [
         {
           "if": {
-            "properties": {"reason": {"enum": ["workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "configured"]}},
+            "properties": {"reason": {"enum": ["workspace_untrusted", "session_retention_mismatch", "effort_mismatch", "configured", "managed_mcp_conflict", "mcp_sideload_disabled", "mcp_server_filtered"]}},
             "required": ["reason"]
           },
           "then": {"properties": {"code": {"const": "unsupported_setting"}}}
+        },
+        {
+          "if": {
+            "properties": {"reason": {"enum": ["app_server_startup", "app_server_lost", "app_mcp_timeout"]}},
+            "required": ["reason"]
+          },
+          "then": {"properties": {"code": {"const": "provider_error"}}}
         },
         {
           "if": {"properties": {"reason": {"const": "event_backlog_full"}}, "required": ["reason"]},
@@ -640,6 +647,18 @@
         }
       }
     },
+    "app_tools_candidate_checks": {
+      "description": "App tools eligibility for this operation. A null minimum means the worker route has no passing live evidence.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["problem", "minimum_version"],
+      "properties": {
+        "problem": {"$ref": "#/$defs/optional_string"},
+        "minimum_version": {"oneOf": [{"type": "null"}, {"type": "string", "pattern": "^[0-9]+[.][0-9]+[.][0-9]+$"}]}
+      },
+      "if": {"properties": {"minimum_version": {"type": "null"}}},
+      "then": {"properties": {"problem": {"type": "string"}}}
+    },
     "candidate_checks": {
       "type": "object",
       "required": ["source", "version", "compatible", "problem", "evidence", "deferred"],
@@ -650,7 +669,8 @@
         "problem": {"$ref": "#/$defs/optional_string"},
         "deferred": {"type": "array", "items": {"type": "string"}},
         "probe_error": {"$ref": "#/$defs/optional_error"},
-        "route_checks": {"type": "object", "additionalProperties": {"$ref": "#/$defs/optional_string"}}
+        "route_checks": {"type": "object", "additionalProperties": {"$ref": "#/$defs/optional_string"}},
+        "app_tools": {"$ref": "#/$defs/app_tools_candidate_checks"}
       }
     },
     "run_candidate_checks": {
@@ -685,7 +705,7 @@
       "pattern": "^[A-Za-z0-9._:-]{1,128}$"
     },
     "error_reason": {
-      "description": "Typed details of a session error code. Workspace trust, session retention and effort reasons refine unsupported_setting. unrestricted_ack_required refines permission_denied. event_backlog_full refines cancelled when the SDK stopped reading turn events. The other reasons refine invalid_request on approval replies.",
+      "description": "Typed details of a session error code. Workspace trust, session retention and effort reasons refine unsupported_setting. unrestricted_ack_required refines permission_denied. event_backlog_full refines cancelled when the SDK stopped reading turn events. App server startup, loss and MCP timeout refine provider_error. Managed MCP restrictions refine unsupported_setting. Approval reply reasons refine invalid_request.",
       "enum": [
         "workspace_untrusted",
         "session_retention_mismatch",
@@ -695,6 +715,12 @@
         "decision_not_offered",
         "field_not_allowed",
         "event_backlog_full",
+        "app_server_startup",
+        "app_server_lost",
+        "app_mcp_timeout",
+        "managed_mcp_conflict",
+        "mcp_sideload_disabled",
+        "mcp_server_filtered",
         "unrestricted_ack_required",
         "configured",
         "invalid"

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from _repository import RUNNER
 from _scenarios import wait_for_path
-from agent_subprocess import CommandResult, SessionError, SessionFinished, SessionRequest
+from agent_subprocess import AppToolsConfig, CommandResult, SessionError, SessionFinished, SessionRequest
 from agent_subprocess import _session_api
 
 BOUND = 45
@@ -75,6 +75,18 @@ def event_data(event):
     return data
 
 
+def session_request(workspace, settings):
+    """Build the public request with the conformance workspace and profile defaults."""
+    fields = dict(settings)
+    fields.setdefault("workspace_trusted", fields.get("permissions") != "app_tools")
+    if "app_tools" in fields:
+        config = fields["app_tools"]
+        fields["app_tools"] = AppToolsConfig(**{
+            **config, "command": config["command"].replace("{cwd}", str(workspace)),
+        })
+    return SessionRequest(cwd=workspace, **fields)
+
+
 class SessionScript:
     """Run and check one case's commands, stream, barriers and terminal result."""
 
@@ -92,7 +104,7 @@ class SessionScript:
 
     def request(self, workspace):
         """Add the runner-owned working directory and default workspace trust."""
-        return SessionRequest(cwd=workspace, **{"workspace_trusted": True, **self.case["request"]})
+        return session_request(workspace, self.case["request"])
 
     def case_path(self, relative):
         """Resolve a file barrier within the fixture directory."""
@@ -100,12 +112,16 @@ class SessionScript:
         self.test.assertTrue(path.is_relative_to(self.root) and path != self.root, relative)
         return path
 
-    async def drive(self, client, request):
+    async def drive(self, client, request, *, session_ref=None):
         """Run the script under a bound and settle the session on assertion failure."""
         clock = asyncio.get_running_loop().time
         async with asyncio.timeout(BOUND), asyncio.TaskGroup() as tasks:
             with patch.object(_session_api, "uuid4", scripted_id):
-                session = await client.open_session(request)
+                token = _command_name.set(session_ref)
+                try:
+                    session = await client.open_session(request)
+                finally:
+                    _command_name.reset(token)
                 self.opened = clock()
                 stream = session.events()
                 try:
@@ -215,8 +231,10 @@ class SessionScript:
         if "adapter" in expect:
             actual = json.loads((self.root / "adapter-observed.json").read_text("utf-8"))
             self.check_pattern(actual, expect["adapter"])
-        test.assert_released(expect.get("released_locks", ()))
-        test.assert_redacted([repr(event) for event in self.events], expect.get("redacted", ()))
+        if "released_locks" in expect:
+            test.assert_released(expect["released_locks"])
+        if "redacted" in expect:
+            test.assert_redacted([repr(event) for event in self.events], expect["redacted"])
         # The raw close proof checks the bounded published wire and the debug cleanup marker.
         supported = {"result", "events", "commands", "timing", "adapter", "observed", "released_locks",
                      "redacted", "cleanup_before_finished", "held_terminal_max_bytes"}

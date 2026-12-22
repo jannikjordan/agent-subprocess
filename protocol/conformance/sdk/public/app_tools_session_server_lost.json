@@ -1,0 +1,35 @@
+{
+  "$schema": "../../../schema/sdk-case.schema.json",
+  "description": "Expose a typed terminal error when the app server exits during a call.",
+  "scope": "public",
+  "requires": ["interactive", "interactive_ephemeral", "interactive_app_tools"],
+  "operation": "session",
+  "request": {"provider": "claude", "permissions": "app_tools", "session": "ephemeral", "app_tools": {"command": "{cwd}", "args": ["literal argument"], "allowed_tools": ["ping", "lookup"]}},
+  "core": {"scenario": {"stdin": "on_demand", "steps": [
+    {"emit": {"type": "hello", "protocol": 1, "core_version": "0.12.0", "features": ["interactive", "interactive_ephemeral", "interactive_app_tools"]}},
+    {"read_stdin": {"lines": 1}},
+    {"check_frame": true},
+    {"emit": {"type": "session_event", "session_ref": "session-synthetic", "provider": "claude", "sequence": 1, "kind": "session", "turn_id": null, "data": {"state": "awaiting_attestation", "approval_mode": "ask", "model": null, "cwd": "workspace", "native_session_id": null, "title": null, "title_source": "unknown"}}},
+    {"read_stdin": {"lines": 1}},
+    {"emit": {"type": "session_event", "session_ref": "session-synthetic", "provider": "claude", "sequence": 2, "kind": "command_result", "turn_id": null, "data": {"command_id": "first", "outcome": "accepted", "error": null}}},
+    {"emit": {"type": "session_event", "session_ref": "session-synthetic", "provider": "claude", "sequence": 3, "kind": "turn_started", "turn_id": "first", "data": {"command_id": "first"}}},
+    {"emit": {"type": "session_event", "session_ref": "session-synthetic", "provider": "claude", "sequence": 4, "kind": "tool_call", "turn_id": "first", "data": {"call_id": "call-first", "tool": "ping", "category": "mcp", "status": "started"}}},
+    {"emit": {"type": "finished", "session": {"session_ref": "session-synthetic", "provider": "claude", "status": "failed", "error": {"code": "provider_error", "reason": "app_server_lost", "message": "The app server exited."}, "native_session_id": null}}},
+    {"read_stdin": {}}
+  ]}},
+  "script": [
+    {"send": "Use ping.", "as": "first"},
+    {"await_event": {"kind": "tool_call", "turn": "first", "data": {"call_id": "call-first", "tool": "ping", "category": "mcp", "status": "started"}}}
+  ],
+  "expect": {
+    "result": {"status": "failed", "error": {"code": "provider_error", "reason": "app_server_lost"}},
+    "sdk_first_write": "after_hello",
+    "events": {
+      "absent": ["approval_request"],
+      "counts": {"tool_call": 1, "turn_finished": 0},
+      "in_order": [
+        {"kind": "tool_call", "turn": "first", "data": {"call_id": "call-first", "tool": "ping", "category": "mcp", "status": "started"}}
+      ]
+    }
+  }
+}

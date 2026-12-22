@@ -1577,21 +1577,21 @@ Enable all three routes together only after the full sequence passes.
 
 ## Claude app tools
 
-Claude app tools are available on Linux x86-64. Run each row on every further
+Claude app tools are available on macOS arm64, Linux x86-64 and Windows x64. Run each row on every further
 OS and architecture with explicit Haiku before enabling it. Keep credentials and
 transcripts out of Git. The Claude Code 2.1.353 Haiku spike observed the
 connected app MCP inventory before the prompt and `system/init` afterward.
 
 | Live row | Evidence to collect | Result |
 | --- | --- | --- |
-| App-only calls and reported shapes | Both allowlisted tools run once in the app's own call log. The last `mcp_status` reply before the prompt shows exactly the connected server with both tools, and `init` follows the prompt. Record the shape of both records for an `sdk` server. | Linux: passed |
-| Native opt-in | The same calls with `Read`, `Grep` and `Glob` selected, and one file read. | Linux: passed |
-| Unlisted tool | The server offers a third tool. The app never receives a call to it. | Linux: passed |
-| Workspace settings | Project instructions, a prompt hook and a project MCP server in the workspace have no effect. | Linux: passed |
-| Server loss | A crash at startup prevents the Claude session. A crash during a call ends the run with `app_server_lost`. | Linux: passed |
-| Pending cancellation and timeout | Claude requests two calls while the server hangs in the first. The run stops, the server never handles the second call and its process is gone. The second call can already be in the server's pipe; the offline relay tests cover a call the core still holds back. | Linux: passed |
-| Account email on the wire | Record whether the request to the model names the signed-in address outside its metadata. The row fails only if it cannot tell. | Linux: recorded, the request names it |
-| Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Linux: passed |
+| App-only calls and reported shapes | Both allowlisted tools run once in the app's own call log. The last `mcp_status` reply before the prompt shows exactly the connected server with both tools, and `init` follows the prompt. Record the shape of both records for an `sdk` server. | Linux, macOS, Windows: passed |
+| Native opt-in | The same calls with `Read`, `Grep` and `Glob` selected, and one file read. | Linux, macOS, Windows: passed |
+| Unlisted tool | The server offers a third tool. The app never receives a call to it. | Linux, macOS, Windows: passed |
+| Workspace settings | Project instructions, a prompt hook and a project MCP server in the workspace have no effect. | Linux, macOS, Windows: passed |
+| Server loss | A crash at startup prevents the Claude session. A crash during a call ends the run with `app_server_lost`. | Linux, macOS, Windows: passed |
+| Pending cancellation and timeout | Claude requests two calls while the server hangs in the first. The run stops, the server never handles the second call and its process is gone. The second call can already be in the server's pipe; the offline relay tests cover a call the core still holds back. | Linux, macOS, Windows: passed |
+| Account email on the wire | Record whether the request to the model names the signed-in address outside its metadata. The row fails only if it cannot tell. | Linux: recorded, the request names it. macOS: the same. Windows: passed, outcome not kept |
+| Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Linux: passed. macOS and Windows: restricted routes passed, configured route not run |
 
 The Linux results are from December 22, 2026 on a lab host (x86-64) with
 Claude Code 2.1.353, Haiku and a qualification build. Claude's first
@@ -1599,7 +1599,12 @@ Claude Code 2.1.353, Haiku and a qualification build. Claude's first
 server appears. Claude also sent `ui_invalidate`, `command_lifecycle`,
 `status` and `rate_limit_event` records around and during the turn. The
 offline tests replay them in this order. All rows passed on revision
-`23fe4117`. macOS and Windows have not run.
+`23fe4117`.
+
+On the same day the rows passed on a macOS 26.6.1 host (arm64) with Claude
+Code 2.1.354 and on a Windows 11 host (x64) with 2.1.353, with Haiku and a
+qualification build of `187c9634`. The configured inventory row did not run
+there, because it needs a prepared trusted workspace.
 
 `tests/test_live_app_tools.py` holds these rows and needs no supervisor or
 manifest. The core refuses the route without passing evidence, so use a
@@ -1611,7 +1616,7 @@ commit that row before every check passes. Then run:
 ```sh
 AGENT_SUBPROCESS_CORE_PATH=/path/to/qualification/core \
 AGENT_SUBPROCESS_LIVE_APP_TOOLS=/path/to/claude \
-PYTHONPATH=sdks/python/src python3 -m unittest discover -s tests -p test_live_app_tools.py -v
+PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_app_tools.AppToolsQualification
 ```
 
 The harness starts Claude through a launcher that passes every byte through.
@@ -1633,6 +1638,50 @@ Set `AGENT_SUBPROCESS_LIVE_CONFIGURED_CWD` to a trusted workspace for the
 configured inventory row. Its approved `.mcp.json` names a server `fixture`
 that runs `tests/_live_app_tools_fixture.py server <log> normal`. Ordinary
 test discovery skips all live rows and checks only the fixture.
+
+## Claude app tool sessions
+
+Qualify sessions independently from one-shot runs. On each OS and architecture,
+use the existing qualification build procedure with the temporary row in
+`app_tools_session_routes` in `protocol/run-evidence.json`. Build from the
+candidate under review and run the seven session rows with Haiku.
+
+```sh
+AGENT_SUBPROCESS_CORE_PATH=/path/to/qualification/core \
+AGENT_SUBPROCESS_LIVE_APP_TOOLS=/path/to/claude \
+PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_app_tools.AppToolsSessionQualification
+```
+
+In PowerShell, set the two executable variables with `$env:` and use the
+Windows path separator in `PYTHONPATH`.
+
+```powershell
+$env:PYTHONPATH = "sdks/python/src;tests"
+python -m unittest -v test_live_app_tools.AppToolsSessionQualification
+```
+
+| Row | What must happen |
+| --- | --- |
+| Three turns | Each turn has one distinct call ID, a started and completed event, and one matching entry in the app log. |
+| Unlisted tool | The app log stays empty. If Claude makes no attempt, the row establishes only that the app received no call. |
+| Interrupt then next turn | Interrupt after the app sees its pending call. The turn ends interrupted and the next turn completes a different call. |
+| Interrupt right after send | Interrupt without waiting for the turn to start. The turn ends interrupted or failed and no call reaches the app. The next turn completes a lookup. Claude may also call ping there, because the interrupted prompt stays in its conversation. |
+| Close mid-call | Close after the app sees the call. The session closes and the app server exits. |
+| App server death | The server exits after receiving a call. The session fails with `provider_error` and reason `app_server_lost`. |
+| Earlier turn | The launcher replays the first turn's call just after the second turn's init. The relay refuses it and the app log shows only the two genuine calls. |
+
+The launcher keeps the replay in memory and records only whether it was sent
+and refused. Preserve the tool names, counts and booleans. Record the tested
+CLI version and candidate revision with the receipt. Add passing rows only
+after the checks pass on that OS and architecture.
+
+All seven rows passed on December 22, 2026 on a lab Linux host (x86-64) with
+Claude Code 2.1.353, Haiku and a regular release build of `177efed4`. The early
+interrupt ended `interrupted`: Claude sent `init` for the prompt and then an
+aborted result. In the next turn Haiku called ping before lookup, and both
+calls belonged to the new prompt. The seven rows also passed on macOS 26.6.1
+(arm64) with 2.1.354 and on Windows 11 (x64) with 2.1.353, on the same
+qualification build as the run rows.
 
 ## Subscription usage guard
 

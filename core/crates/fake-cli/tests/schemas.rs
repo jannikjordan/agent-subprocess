@@ -220,6 +220,25 @@ fn app_tools_rejects_configured_launch_fields_and_wrong_error_pairs() {
 }
 
 #[test]
+fn app_tools_session_allows_only_an_empty_nested_native_list() {
+    let registry = registry();
+    let open = validator(&registry, "open-session.schema.json");
+    let mut request = json!({
+        "type": "open_session", "session_ref": "synthetic", "provider": "claude",
+        "cwd": "/w", "permissions": "app_tools", "session": "ephemeral",
+        "app_tools": {"command": "/synthetic/server", "allowed_tools": ["ping"]}
+    });
+    assert!(open.is_valid(&request));
+    request["app_tools"]["native_tools"] = json!([]);
+    assert!(open.is_valid(&request));
+    request["app_tools"]["native_tools"] = json!(["Read"]);
+    assert!(!open.is_valid(&request));
+    request["app_tools"]["native_tools"] = json!([]);
+    request["native_tools"] = json!([]);
+    assert!(!open.is_valid(&request));
+}
+
+#[test]
 fn invalid_frames_are_rejected() {
     let registry = registry();
     let validator = validator(&registry, "message.schema.json");

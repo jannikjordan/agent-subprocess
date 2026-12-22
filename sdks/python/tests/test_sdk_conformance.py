@@ -47,9 +47,9 @@ from _process_fixture import ProcessHandle
 from _repository import RUNNER, SDK_CASES
 from _scenarios import install_fake, install_sidecar, launches, read_observations, wait_for_path, wait_until, with_run_id
 from _transport_clock import TransportClock
-from agent_subprocess import Client, Prompt, RunEvent, RunRequest, SessionFinished, SessionRequest, _core, _session_api, _wire
+from agent_subprocess import Client, Prompt, RunEvent, RunRequest, SessionFinished, _core, _session_api, _wire
 from agent_subprocess._wire import CANCEL_FRAME, Finished
-from _session_cases import subset
+from _session_cases import SessionScript, session_request, subset
 from test_conformance import PROVIDERS, _CaseMixin, exact_schema_fields, exact_vectors, opt_in_fields
 
 RUN_DEADLINE = RUNNER["run_deadline_seconds"]
@@ -137,16 +137,17 @@ SUPPORTED = {
         ),
     ),
 }  # fmt: skip
-# Session handshake cases have no run controls or run-specific assertions.
+# Session cases use their own commands, events and handshake assertions.
 PUBLIC_SESSION = keys(
     *CASE,
     operation=one_of("session"),
-    request=keys("provider", "approval_mode"),
+    script=None,
+    request=keys("provider", "approval_mode", "permissions", "session", "app_tools"),
     core=keys("scenario"),
     fake=keys("codex", "claude"),
     control=keys("touch_after_result"),
     expect=keys(
-        "sdk_first_write", "provider_launched",
+        "sdk_first_write", "provider_launched", "events",
         result=keys("status", error=keys("code", "reason")),
         core=keys("stdin", "reaped_by_sdk"),
     ),
@@ -1021,8 +1022,8 @@ class PublicWorker:
 class _PublicCase(_CoreCase):
     """Runs one public operation through `Client`, with fake-core as the deployment's core."""
 
-    async def check_session_handshake(self, case: dict) -> None:
-        """The public SDK refuses a missing feature before writing the open frame."""
+    async def check_public_session(self, case: dict) -> None:
+        """Drive a session against the scripted core and check its handshake and events."""
         control, expect = case.get("control", {}), case["expect"]
         binary = self.install_scenario(case["core"]["scenario"])
         fake = case.get("fake", {})
@@ -1036,16 +1037,26 @@ class _PublicCase(_CoreCase):
         with patch.dict(os.environ, {_core.CORE_PATH_VARIABLE: str(binary)}), patch.object(
             _session_api, "CoreTransport", start,
         ):
-            async with asyncio.timeout(REAP_BOUND):
-                session = await Client(executables=executables).open_session(
-                    SessionRequest(cwd=self.root, workspace_trusted=True, **case["request"]),
-                )
-                terminal, = [event async for event in session.events()]
+            client = Client(executables=executables)
+            request = session_request(self.root, case["request"])
+            if "script" in case:
+                checked = {key: expect[key] for key in ("result", "events") if key in expect}
+                script = SessionScript(self, {**case, "expect": checked})
+                await script.drive(client, request, session_ref="session-synthetic")
+                terminal = script.events[-1]
+            else:
+                async with asyncio.timeout(REAP_BOUND):
+                    session = await client.open_session(request)
+                    terminal, = [event async for event in session.events()]
         if release := control.get("touch_after_result"):
             (self.root / release).touch()
         self.assertIsInstance(terminal, SessionFinished)
         self.assertTrue(subset(dataclasses.asdict(terminal.result), expect["result"], {}), terminal.result)
-        self.assert_core(expect.get("core", {}), trace, self.observed())
+        entries = self.observed()
+        self.assert_core(expect.get("core", {}), trace, entries)
+        if any(step.get("check_frame") for step in case["core"]["scenario"]["steps"]):
+            checked, = [entry for entry in entries if entry["event"] == "frame_checked"]
+            self.assertTrue(checked["valid"], checked["errors"])
         self.assert_first_write(expect.get("sdk_first_write"), trace)
         if expect.get("provider_launched") is False:
             for provider in fake:
@@ -1102,7 +1113,7 @@ class _PublicRunCase(_PublicCase):
     async def check(self, case: dict, **worker_options) -> None:
         control, expect, spec = case.get("control", {}), case["expect"], case["request"]
         if case["operation"] == "session":
-            await self.check_session_handshake(case)
+            await self.check_public_session(case)
             return
         request = RunRequest(
             spec["provider"],
@@ -1264,7 +1275,7 @@ class PublicFixtureTest(_PublicRunCase):
         case["expect"] = {key: value for key, value in original["expect"].items() if key != "provider_launched"}
         [problems] = schema_problems([case])
         self.assertEqual(admission_problems(case, problems), [])
-        await self.check_session_handshake(case)
+        await self.check_public_session(case)
 
     async def test_public_worker_preserves_run_opt_ins(self):
         request = dataclasses.replace(self.request(), session="persistent")

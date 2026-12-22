@@ -162,7 +162,7 @@ class _RunInput(_ProviderTarget):
 
 @dataclass(frozen=True, slots=True)
 class AppToolsConfig:
-    """One app-owned stdio server and its exact per-run tool allowlists."""
+    """One app-owned stdio server and its exact tool allowlists."""
 
     command: str | Path = field(repr=False)
     args: tuple[str, ...] | list[str] = field(default=(), repr=False)
@@ -245,10 +245,14 @@ class RunRequest(_ModelSelection, _RunInput):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SessionRequest(_ModelSelection, _ProviderTarget):
-    """Settings for opening or resuming an interactive session."""
+    """Settings for opening or resuming an interactive session.
 
-    workspace_trusted: bool
-    permissions: Literal["user_cli"] = "user_cli"
+    The default user_cli profile requires workspace_trusted=True. A fresh
+    ephemeral Claude session can use app_tools and one AppToolsConfig.
+    """
+
+    workspace_trusted: bool = False
+    permissions: Literal["user_cli", "app_tools"] = "user_cli"
     approval_mode: str = "ask"
     resume_session_id: str | None = field(default=None, repr=False)
     title: str | None = field(default=None, repr=False)
@@ -262,6 +266,7 @@ class SessionRequest(_ModelSelection, _ProviderTarget):
     session: SessionMode = "persistent"
     approval_policy: Literal["auto_approve", "auto_deny"] | None = None
     native_tools: tuple[str, ...] | list[str] = ()
+    app_tools: AppToolsConfig | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         _freeze_native_tools(self)

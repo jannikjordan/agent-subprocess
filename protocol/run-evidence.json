@@ -21,9 +21,15 @@
     {"feature": "usage_headroom_with_images", "provider": "claude", "os": "win32", "permissions": "prompt_only", "retention": "ephemeral", "window": "", "minimum": null, "model": null, "receipt": null}
   ],
   "app_tools_routes": [
-    {"os": "linux", "arch": "x64", "minimum": "2.1.353", "receipt": "2026-12-22 Linux x86-64, Claude Code 2.1.353, haiku, qualification build of 23fe4117, all rows of tests/test_live_app_tools.py passed"}
+    {"os": "linux", "arch": "x64", "minimum": "2.1.353", "receipt": "2026-12-22 Linux x86-64, Claude Code 2.1.353, haiku, qualification build of 23fe4117, all rows of tests/test_live_app_tools.py passed"},
+    {"os": "darwin", "arch": "arm64", "minimum": "2.1.354", "receipt": "2026-12-22 macOS 26.6.1 arm64, Claude Code 2.1.354, haiku, qualification build of 187c9634, all runnable rows of tests/test_live_app_tools.py passed"},
+    {"os": "win32", "arch": "x64", "minimum": "2.1.353", "receipt": "2026-12-22 Windows 11 x64, Claude Code 2.1.353, haiku, qualification build of 187c9634, all runnable rows of tests/test_live_app_tools.py passed"}
   ],
-  "app_tools_session_routes": [],
+  "app_tools_session_routes": [
+    {"os": "linux", "arch": "x64", "minimum": "2.1.353", "receipt": "2026-12-22 Linux x86-64, Claude Code 2.1.353, haiku, regular release build of 177efed4, all seven session rows of tests/test_live_app_tools.py passed"},
+    {"os": "darwin", "arch": "arm64", "minimum": "2.1.354", "receipt": "2026-12-22 macOS 26.6.1 arm64, Claude Code 2.1.354, haiku, qualification build of 187c9634, all seven session rows of tests/test_live_app_tools.py passed"},
+    {"os": "win32", "arch": "x64", "minimum": "2.1.353", "receipt": "2026-12-22 Windows 11 x64, Claude Code 2.1.353, haiku, qualification build of 187c9634, all seven session rows of tests/test_live_app_tools.py passed"}
+  ],
   "macos_installer_routes": [
     {"provider": "claude", "receipt": "2026-12-22 macOS 26.6.1 arm64, candidate c4e1c5a3, fresh install 2.1.354, repeat installer_no_change, update 2.1.353 to 2.1.354, signed out in all rows"},
     {"provider": "codex", "receipt": "2026-12-22 macOS 26.6.1 arm64, candidate c4e1c5a3, fresh install 0.179.0, repeat installer_no_change, update 0.178.0 to 0.179.0, signed out and selected by a new login shell in all rows"}

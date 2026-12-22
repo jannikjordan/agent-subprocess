@@ -1,11 +1,11 @@
 """App server and Claude launcher for the live app_tools rows.
 
 Usage: _live_app_tools_fixture.py server <log> <mode>
-       _live_app_tools_fixture.py claude <observations> <direct|wire> <executable> [arguments...]
+       _live_app_tools_fixture.py claude <observations> <direct|wire|earlier_call> <executable> [arguments...]
 
-The launcher passes every byte through. It records only field names, counts,
-listed literals and booleans. In wire mode it points one session at a local
-sink that refuses every request instead of forwarding it.
+The launcher records only field names, counts, listed literals and booleans.
+In wire mode a local sink refuses every model request. In earlier_call mode
+the launcher tests the relay with a call from the preceding turn.
 """
 
 import gzip
@@ -86,6 +86,8 @@ def serve(log, mode):
                 return 1
             if mode == "hang":
                 time.sleep(600)
+            if mode == "hang_ping" and frame["params"]["name"] == "ping":
+                continue
             result = {"content": [{"type": "text", "text": f"code-{frame['params']['name']}"}]}
         elif "id" in frame:
             # A newer client can probe with a method of its own revision first.
@@ -183,10 +185,56 @@ def is_prompt(line):
         return False
 
 
-def forward_input(child, observations):
+class EarlierCall:
+    """Replay the first turn's call just after the second turn's init."""
+
+    request_id = "synthetic-earlier-call"
+
+    def __init__(self, observations):
+        self.observations = observations
+        self.call = None
+        self.turns = 0
+
+    def after_output(self, line):
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(frame, dict):
+            return None
+        if frame.get("type") == "system" and frame.get("subtype") == "init":
+            self.turns += 1
+            if self.turns == 2 and self.call is not None:
+                append(self.observations, {"earlier_call_replayed": True})
+                return json.dumps(self.call).encode() + b"\n"
+        if self.turns != 1 or self.call is not None or frame.get("type") != "control_request":
+            return None
+        request = frame.get("request", {})
+        message = request.get("message", {})
+        if request.get("subtype") == "mcp_message" and message.get("method") == "tools/call":
+            params = message.get("params", {})
+            if params.get("name") == "ping" and params.get("_meta", {}).get("claudecode/toolUseId"):
+                frame["request_id"] = message["id"] = self.request_id
+                self.call = frame
+        return None
+
+    def intercept(self, line):
+        frame = json.loads(line)
+        response = frame.get("response") or {}
+        if frame.get("type") != "control_response" or response.get("request_id") != self.request_id:
+            return False
+        error = response.get("response", {}).get("mcp_response", {}).get("error") or {}
+        append(self.observations, {"earlier_call_refused":
+                                  error.get("message") == "This tool call does not belong to the open turn."})
+        return True
+
+
+def forward_input(child, observations, earlier_call=None):
     """Copy the core's frames and note when the prompt is released."""
     try:
         for line in sys.stdin.buffer:
+            if earlier_call is not None and earlier_call.intercept(line):
+                continue
             if is_prompt(line):
                 append(observations, {"prompt": True})
             child.stdin.write(line)
@@ -216,10 +264,13 @@ def launch(observations, mode, command, arguments):
         threading.Thread(target=sink.serve_forever, daemon=True).start()
         environment["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{sink.server_port}"
     child = subprocess.Popen([*command, *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=environment)
-    threading.Thread(target=forward_input, args=(child, observations), daemon=True).start()
+    earlier_call = EarlierCall(observations) if mode == "earlier_call" else None
+    threading.Thread(target=forward_input, args=(child, observations, earlier_call), daemon=True).start()
     for line in child.stdout:
         observe(line, observations)
         sys.stdout.buffer.write(line)
+        if earlier_call is not None and (replay := earlier_call.after_output(line)) is not None:
+            sys.stdout.buffer.write(replay)
         sys.stdout.buffer.flush()
     return child.wait()
 

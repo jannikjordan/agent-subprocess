@@ -50,6 +50,7 @@ _REVIEW_ID = _matches(re.compile(rf"{_REVIEW_ID_PREFIX}[A-Za-z0-9._:-]{{1,121}}"
 _REQUEST_ID = Field(lambda value: _ID(value) and not value.startswith(_REVIEW_ID_PREFIX))
 PERMISSION_MODES_FEATURE = "interactive_permission_modes"
 EPHEMERAL_SESSIONS_FEATURE = "interactive_ephemeral"
+APP_TOOLS_FEATURE = "interactive_app_tools"
 
 
 def check_permission_modes(mode: str, features: tuple[str, ...]) -> None:
@@ -87,9 +88,10 @@ def encode_open_session(
 ) -> bytes:
     """Encode the session request, leaving provider settings to the core."""
     from ._models import RunSettingError
-    from ._run_rules import native_tool_failure, native_tool_selection
+    from ._run_rules import native_tool_failure, native_tool_selection, session_launch_config
 
     try:
+        app_tools = session_launch_config(request)
         tools = native_tool_selection(request.native_tools)
     except RunSettingError as error:
         raise WireError(error.code, error.message, error.reason, error.tool, error.remedy) from None
@@ -99,11 +101,9 @@ def encode_open_session(
         raise WireError(*failed)
     if not _ID(session_ref):
         raise _bad_request("The session reference must be 1 to 128 safe characters.")
-    if request.permissions != "user_cli":
-        raise _bad_request("An interactive session requires the user_cli permission profile.")
-    if not _is_bool(request.workspace_trusted) or (
-        request.trust_workspace is not None and not _is_bool(request.trust_workspace)
-    ):
+    if request.permissions not in ("user_cli", "app_tools"):
+        raise _bad_request("An interactive session requires user_cli or app_tools permissions.")
+    if request.trust_workspace is not None and not _is_bool(request.trust_workspace):
         raise _bad_request("Workspace trust settings must be true or false.")
     if not _IDENTIFIER(request.approval_mode):
         raise _bad_request("The approval mode must be an identifier.")
@@ -127,9 +127,11 @@ def encode_open_session(
         "provider": _provider(request.provider, launch=True),
         "cwd": _working_directory(request.cwd),
         "permissions": request.permissions,
-        "workspace_trusted": request.workspace_trusted,
-        "approval_mode": request.approval_mode,
     }
+    if app_tools is None:
+        frame.update(workspace_trusted=request.workspace_trusted, approval_mode=request.approval_mode)
+    else:
+        frame["app_tools"] = app_tools
     for key, value in {
         **_model_fields(request),
         "resume_session_id": request.resume_session_id,
@@ -157,7 +159,8 @@ def encode_open_session(
         frame["trust_workspace"] = request.trust_workspace
     if request.session == "ephemeral":
         frame["session"] = request.session
-    frame.update(mode_acknowledgement(request.approval_mode, request.acknowledge_unrestricted))
+    if app_tools is None:
+        frame.update(mode_acknowledgement(request.approval_mode, request.acknowledge_unrestricted))
     return _encode(frame)
 
 
@@ -492,11 +495,16 @@ def _validate_event(frame: dict[str, Any]) -> None:
 class SessionFrames:
     """Decode hello and one session's ordered, identity-checked frames."""
 
-    def __init__(self, session_ref: str, provider: Provider, *, approval_mode: str = "ask", ephemeral: bool = False, policy: bool = False, configured_run: bool = False):
+    def __init__(
+        self, session_ref: str, provider: Provider, *, approval_mode: str = "ask",
+        ephemeral: bool = False, policy: bool = False, configured_run: bool = False,
+        app_tools: bool = False,
+    ):
         self._identity = session_ref, provider
         self._approval_mode = approval_mode
         self._ephemeral = ephemeral
         self._policy = policy
+        self._app_tools = app_tools
         self._tables = {**_TABLES, "commands_done": _RUN_DONE} if configured_run else _TABLES
         self._greeted = False
         self._finished = False
@@ -538,6 +546,8 @@ class SessionFrames:
                 raise WireError("unsupported_setting", "The core does not support interactive sessions.")
             if self._policy and "approval_policy" not in hello.features:
                 raise WireError("core_error", "The core does not support approval_policy. Upgrade the SDK and bundled core together.")
+            if self._app_tools and APP_TOOLS_FEATURE not in hello.features:
+                raise WireError("unsupported_setting", "The core does not support app_tools sessions.")
             check_permission_modes(self._approval_mode, hello.features)
             if self._ephemeral and EPHEMERAL_SESSIONS_FEATURE not in hello.features:
                 raise WireError("unsupported_setting", "The core does not support ephemeral interactive sessions.")

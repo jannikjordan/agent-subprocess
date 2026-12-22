@@ -54,8 +54,9 @@ CONFIGURED_RUN_ONLY_ERROR_CODES = frozenset({"limit_unsupported", "model_catalog
 SESSION_ERROR_CODES = frozenset({"command_limit", "session_closing", "turn_active",
     "unsupported_operation"})
 SDK_ERROR_CODES = frozenset({"consumer_stalled"})
-ERROR_REASONS = frozenset({"configured", "decision_not_offered", "effort_mismatch",
-    "event_backlog_full", "field_not_allowed", "invalid", "request_not_pending",
+ERROR_REASONS = frozenset({"app_mcp_timeout", "app_server_lost", "app_server_startup", "configured",
+    "decision_not_offered", "effort_mismatch", "event_backlog_full", "field_not_allowed", "invalid",
+    "managed_mcp_conflict", "mcp_server_filtered", "mcp_sideload_disabled", "request_not_pending",
     "session_retention_mismatch", "unrestricted_ack_required", "workspace_untrusted", "wrong_kind"})
 APPROVAL_MODES = frozenset({"accept_edits", "ask", "auto_review", "full_access", "plan"})
 PLAN_EXIT_MODES = frozenset({"accept_edits", "ask"})
@@ -113,7 +114,8 @@ ERROR_REASONS_BY_CODE = {
     "cancelled": frozenset({"event_backlog_full"}),
     "invalid_request": frozenset({"decision_not_offered", "field_not_allowed", "invalid", "request_not_pending", "wrong_kind"}),
     "permission_denied": frozenset({"unrestricted_ack_required"}),
-    "unsupported_setting": frozenset({"configured", "effort_mismatch", "session_retention_mismatch", "workspace_untrusted"}),
+    "provider_error": frozenset({"app_mcp_timeout", "app_server_lost", "app_server_startup"}),
+    "unsupported_setting": frozenset({"configured", "effort_mismatch", "managed_mcp_conflict", "mcp_server_filtered", "mcp_sideload_disabled", "session_retention_mismatch", "workspace_untrusted"}),
 }
 INVENTORY_PROVIDERS = ("codex", "claude",)
 SESSION_QUEUE_FRAMES = 256
