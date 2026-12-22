@@ -15,7 +15,7 @@ use relay::Relay;
 
 use super::{STORE_FAILURE, codec, configured, read_failure};
 use crate::claims::Store;
-use crate::compat::Installation;
+use crate::compat::{HelpCache, Installation};
 use crate::failure::{Failure, Result};
 use crate::platform;
 use crate::process::{self, Spec, Stop};
@@ -298,7 +298,7 @@ async fn installation<'a>(
     provider: Provider,
     platform: platform::Platform,
     executable: Option<&[String]>,
-    run: &Launch,
+    (run, inventory_help): (&Launch, Option<HelpCache>),
     probe: &'a Path,
     stop: &'a Stop,
     deadline: Instant,
@@ -306,11 +306,12 @@ async fn installation<'a>(
     let minimum =
         minimum(provider, platform).ok_or_else(|| unsupported(availability_problem(provider)))?;
     let account = crate::auth::account_launch(provider, probe)?;
-    let installation = crate::operation::find_installation(
+    let inventory = inventory_help.is_some();
+    let installation = crate::operation::select_installation(
         provider,
         platform,
         executable,
-        &[&account, run],
+        (&[&account, run], inventory_help.unwrap_or_default()),
         probe,
         stop,
         deadline,
@@ -319,7 +320,11 @@ async fn installation<'a>(
     if let Some(problem) = installation.problem {
         return Err(Failure::new("unsupported_setting", problem).into());
     }
-    installation.require_version(minimum, "app_tools").await?;
+    if inventory {
+        installation.inventory_version_floor(minimum, "app_tools").await?;
+    } else {
+        installation.require_version(minimum, "app_tools").await?;
+    }
     Ok(installation)
 }
 
@@ -327,6 +332,7 @@ pub(crate) async fn discovery(
     provider: Provider,
     platform: platform::Platform,
     executable: Option<&[String]>,
+    help: HelpCache,
     stop: &Stop,
     deadline: Instant,
 ) -> Value {
@@ -345,7 +351,7 @@ pub(crate) async fn discovery(
                         provider,
                         platform,
                         executable,
-                        &requirements(),
+                        (&requirements(), Some(help)),
                         probe.path(),
                         stop,
                         deadline,
@@ -382,7 +388,7 @@ pub(crate) async fn run(
         request.provider,
         platform,
         request.executable.as_deref(),
-        &run,
+        (&run, None),
         probe.path(),
         stop,
         deadline,
@@ -796,11 +802,7 @@ impl Turn<'_> {
                     }
                     check_mode(&frame)?;
                     if !carries_turn(kind, &frame) {
-                        // A long healthy run sends any number of heartbeats.
-                        ignored += u32::from(kind != "keep_alive");
-                        if ignored > MAX_IGNORED {
-                            return Err(Failure::protocol("Claude sent too many informational app_tools records.").into());
-                        }
+                        count_informational(kind, &mut ignored)?;
                         continue;
                     }
                     if !sent {
@@ -949,6 +951,15 @@ impl Turn<'_> {
         }
         Ok(inventory)
     }
+}
+
+fn count_informational(kind: &str, ignored: &mut u32) -> Result<()> {
+    // A long healthy run sends any number of heartbeats.
+    *ignored += u32::from(kind != "keep_alive");
+    if *ignored > MAX_IGNORED {
+        return Err(Failure::protocol("Claude sent too many informational app_tools records.").into());
+    }
+    Ok(())
 }
 
 /// Whether a record takes part in the turn or controls it. Claude adds other
