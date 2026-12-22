@@ -35,10 +35,11 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Ephemeral interactive `ask` with `auto_deny`](verification.md#interactive-approval-policy-qualification) | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
+| [Authentication source](#authentication-source) | N | N | N | N | N | N |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
 | [Interactive turn usage](#interactive-turn-usage) | P | P | P | P | P | P |
-| [Claude app tools](#app-tool-runs), Linux on x86-64 | P | R | S | R | P | R |
-| [Claude app tool sessions](session-contract.md#app-tools-in-interactive-sessions), Linux on x86-64 | P | R | S | R | P | R |
+| [Claude app tools](#app-tool-runs), macOS arm64, Linux x86-64 and Windows x64 | S | R | S | R | S | R |
+| [Claude app tool sessions](session-contract.md#app-tools-in-interactive-sessions), macOS arm64, Linux x86-64 and Windows x64 | S | R | S | R | S | R |
 | [Typed run tool inventory](#run-tool-inventory), Linux on x86-64 | N | U | S | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | S | N | S | N | S |
 | [Subscription usage guard](#subscription-usage-guard) [11] | P | P | P | P | P | P |
@@ -689,6 +690,26 @@ receipt for each provider. [Installer verification](verification.md#official-ins
 [Claude Code setup](https://code.claude.com/docs/en/setup) ·
 [Codex CLI setup](https://developers.openai.com/codex/cli/)
 
+## Authentication source
+
+`subscription` means the provider reported sign-in with a supported
+ChatGPT or Claude plan, regardless of how its token was obtained.
+`ProviderInfo.auth_source` reports `api_key` for Codex `apiKey` on an
+OpenAI auth route or Claude `api_key` and `api_key_helper` on a first-party
+route or when the provider is unspecified. Claude's explicit `oauth_token`
+method, third-party methods, signed-out accounts and unrecognized or
+conflicting evidence leave the field empty. Inventory can report an API key
+alongside a `subscription_required` error.
+
+Restricted and configured runs require a supported subscription and
+refuse API-key accounts. Their results can report `subscription` once the
+selected route has verified the account. An earlier refusal leaves the
+result field empty, as does a later sign-in contradiction.
+App-tool runs currently return `None` for `auth_source`.
+
+Source formats are documented in the [Codex App Server account API](https://learn.chatgpt.com/docs/app-server#auth-endpoints)
+and the [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).
+
 ## Run usage
 
 `RunResult.usage_summary` and the run `usage` event use the fields in the
@@ -1226,8 +1247,8 @@ an `sdk` type server, and the core answers each `mcp_message` request. The
 app supplies its exact tool allowlist. The optional native allowlist accepts
 `Read`, `Grep` and `Glob` and defaults to empty.
 
-The Claude route is available on Linux x86-64 and has the same code on every
-platform. Elsewhere it returns `unsupported_setting` before launch until its
+The Claude route is available on macOS arm64, Linux x86-64 and Windows x64 and has the
+same code on every platform. Elsewhere it returns `unsupported_setting` before launch until its
 [live rows](verification.md#claude-app-tools) pass on that platform. Codex
 has no app tools route.
 

@@ -363,6 +363,7 @@ async fn configured_codex_usage_correlates_early_and_late_snapshots() {
         request.run_usage = true;
         let (result, frames) = codex.case.run(request, codex.case.fixture()).await;
         assert_eq!(result["result"]["status"], "succeeded", "{result}");
+        assert_eq!(result["result"]["auth_source"], "subscription");
         assert_eq!(result["result"]["usage"], Value::Null);
         let usage = &result["result"]["usage_summary"];
         assert_eq!(usage["turns"], 1);
@@ -930,6 +931,7 @@ async fn configured_codex_refuses_account_requirements_and_experimental_failures
         codex.script(steps);
         let (result, _) = codex.run().await;
         assert_eq!(result["result"]["error"]["code"], code, "{name}: {result}");
+        assert!(result["result"].get("auth_source").is_none());
         assert!(
             !codex.methods().contains(&"thread/start".to_owned()),
             "{name}"
@@ -1807,20 +1809,33 @@ async fn configured_codex_fails_closed_on_account_changes_before_the_prompt() {
 
 #[tokio::test]
 async fn configured_codex_revokes_a_pending_approval_on_an_account_change() {
+    check_account_change_with_pending_approval(false).await;
+}
+
+#[tokio::test]
+async fn configured_codex_cancel_after_account_change_keeps_auth_source_absent() {
+    check_account_change_with_pending_approval(true).await;
+}
+
+async fn check_account_change_with_pending_approval(cancel: bool) {
     let codex = Codex::new();
-    let traffic = vec![
+    let mut traffic = vec![
         command_request(&codex.cwd()),
         account_updated(Value::Null, Value::Null),
         json!({"expect":{"id":9,"method":"turn/interrupt","params":{"threadId":ID,"turnId":TURN}},
             "exact":true,"defer":[{"id":"srv-1"}]}),
         json!({"expect":{"id":"srv-1","result":{"decision":"decline"}},"exact":true}),
-        json!({"send":{"id":9,"result":{}}}),
-        completed("interrupted"),
     ];
+    let release = codex.case.root.path().join("release-auth-change");
+    if cancel {
+        traffic.push(json!({"wait_for_file":"release-auth-change"}));
+    } else {
+        traffic.extend([json!({"send":{"id":9,"result":{}}}), completed("interrupted")]);
+    }
     codex.script(codex.turn(traffic));
     let (result, events) = codex
         .case
-        .run_controlled(codex.request(), codex.case.fixture(), vec![], |writer, _, inbound| async move {
+        .run_controlled(codex.request(), codex.case.fixture(), vec![], |writer, stop, inbound| async move {
             // Accept only after the card was resolved by the account change.
             let mut card = None;
             let card = poll_fixture(|| {
@@ -1832,14 +1847,20 @@ async fn configured_codex_revokes_a_pending_approval_on_an_account_change() {
                 })
             .await
             .expect("resolved approval card");
+            if cancel {
+                stop.request(StopReason::Cancel);
+                fs::write(release, "").unwrap();
+                return;
+            }
             let reply = json!({"type":"approval_reply","request_id":card["data"]["request_id"],"decision":"accept"});
             let _ = inbound.try_send(Inbound::Command("late".into(), reply.as_object().unwrap().clone()));
         })
         .await;
     assert_eq!(
-        result["result"]["error"]["code"], "auth_required",
+        result["result"]["error"]["code"], if cancel { "cancelled" } else { "auth_required" },
         "{result}"
     );
+    assert!(result["result"].get("auth_source").is_none(), "{result}");
     assert!(!result.to_string().contains("apikey"));
     // The script consumes only the denial: a later grant would be an unconsumed frame.
     codex.assert_no_failed_assertions();

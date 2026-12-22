@@ -284,7 +284,8 @@ async def converse(trusted_workspace, prompts):
 ### Workspace and modes
 
 Set `workspace_trusted=True` after your app has approved the workspace for
-this user. The `user_cli` profile loads the provider's user configuration
+this user. Without it, `open_session` raises `RunSettingError` before launch.
+The `user_cli` profile loads the provider's user configuration
 and applicable workspace configuration, including instruction files, hooks,
 MCP servers and plugins. The CLI can act with the access of the worker
 account and the selected mode. Launches disable telemetry and forward a
@@ -916,6 +917,12 @@ one `finished` event carrying a `RunResult`, including when startup fails.
 | `app_tool` | Call, result or denial of an app tool. |
 | `finished` | Terminal result. The successful final text in the result is authoritative. |
 
+`RunResult.auth_source` and `ProviderInfo.auth_source` have type
+`AuthSource | None`. `AuthSource` is the literal union of
+`"subscription"` and `"api_key"`. Older cores and routes without
+verified evidence yield `None`. See [authentication source](providers.md#authentication-source)
+for the admission rules.
+
 `RunResult` includes the run ID, provider and a `status` of `succeeded`,
 `failed`, `timed_out` or `cancelled`. A successful result carries `text`.
 For a configured one-turn run, `text` is `""` if the provider completes the
@@ -992,8 +999,8 @@ routes are currently closed.
 
 ### App tools
 
-The Claude app tools profile is available on Linux x86-64. Other platforms
-refuse it until their [live rows](verification.md#claude-app-tools) pass.
+The Claude app tools profile is available on macOS arm64, Linux x86-64 and Windows x64.
+Other platforms refuse it until their [live rows](verification.md#claude-app-tools) pass.
 
 `permissions="app_tools"` selects a fresh ephemeral Claude run with one
 app-owned stdio MCP server. Supply an `AppToolsConfig`. The core assigns the
@@ -1092,7 +1099,7 @@ The session reports `approval_mode="ask"` and emits no approval requests.
 The app server lives across turns. Check
 `feature_status(operation="interactive", permissions="app_tools", session="ephemeral")`
 on the worker's Claude inventory before opening. The profile is available on
-Linux x86-64. Every other OS and architecture needs its own
+macOS arm64, Linux x86-64 and Windows x64. Every other OS and architecture needs its own
 [passing live session checks](verification.md#claude-app-tool-sessions) first.
 
 The core forwards only allowlisted app tools. Built-in tools are switched off

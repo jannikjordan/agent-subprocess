@@ -901,6 +901,11 @@ async fn injected_e2big_stops_help_account_and_inference_without_retry() {
         );
         let result = BEFORE_SPAWN.scope(hook, run).await;
         assert_eq!(result["error"]["code"], expected, "{result}");
+        if expected == "invalid_request" {
+            assert!(result.get("auth_source").is_none(), "{result}");
+        } else {
+            assert_eq!(result["auth_source"], "subscription");
+        }
         let attempts = attempts.borrow();
         assert_eq!(attempts.last().copied(), Some(fail_stage));
         assert_eq!(

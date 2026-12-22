@@ -18,6 +18,7 @@ release. They are deferred to 0.13.0.
 | Inspect or manage native workspace trust | [Workspace trust operations](session-contract.md#workspace-trust-operations) |
 | Request a validated final object | [Structured output](session-contract.md#structured-output) |
 | Display model-reported milestones | [Task reports and route limits](session-contract.md#task-reports) |
+| Check whether a CLI uses a subscription or API key | [Authentication source](providers.md#authentication-source) |
 | Read one-shot run accounting or carry local job metadata | [Run usage and tags](session-contract.md#run-usage-and-tags) |
 | Read token counts for one chat turn | [Interactive turn usage](session-contract.md#interactive-turn-usage) |
 | Check subscription usage before inference | [Subscription usage guard](integration.md#guard-a-subscription-run) |

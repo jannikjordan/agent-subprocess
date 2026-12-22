@@ -720,10 +720,6 @@ impl Case<'_> {
         confined_env(&self.root.path, self.path_directories(), &host_env)
     }
 
-    fn start_core(&self) -> Core {
-        self.started(Core::start(self.launch(None)))
-    }
-
     /// The case's launch; with a gate, the core's stdout is not read after
     /// `hello` until the gate opens.
     fn launch(&self, gate: Option<Gate>) -> Launch {
@@ -860,7 +856,8 @@ impl Case<'_> {
         if raw_request.is_some() {
             opted.push("output_schema");
         }
-        let mut core = self.started(start(&run_id, exact_output.is_some()));
+        let mut core = start(&run_id, exact_output.is_some());
+        self.check_redacted(&core.hello(), "")?;
         if let Some(raw) = raw_request {
             core.send_within(raw.as_bytes(), GIVE_UP)
                 .map_err(|error| format!("write raw schema fixture: {error}"))?;
@@ -888,6 +885,7 @@ impl Case<'_> {
                 None => return Err("no finished frame within the case budget".to_owned()),
             };
             let received = Instant::now();
+            self.check_redacted(&frame, "")?;
             match frame["type"].as_str() {
                 Some("event") => {
                     check_solicited(&frame, &opted)?;
@@ -963,7 +961,7 @@ impl Case<'_> {
             .collect();
         self.check_events(&views)?;
         self.check_result(result)?;
-        self.check_redacted(&json!([views, result]), &core.stderr_text())?;
+        self.check_redacted(&Value::Null, &core.stderr_text())?;
         Ok(terminal_bytes)
     }
 
@@ -1032,6 +1030,7 @@ impl Case<'_> {
             "actual_model",
             "usage",
             "usage_summary",
+            "auth_source",
             "tool_inventory",
             "structured_output",
         ] {
@@ -1043,8 +1042,11 @@ impl Case<'_> {
     }
 
     fn check_redacted(&self, public: &Value, stderr: &str) -> Outcome {
+        let Some(secrets) = self.expect()["redacted"].as_array().filter(|secrets| !secrets.is_empty()) else {
+            return Ok(());
+        };
         let text = public.to_string();
-        for secret in self.expect()["redacted"].as_array().into_iter().flatten() {
+        for secret in secrets {
             let secret = secret.as_str().unwrap();
             ensure!(!text.contains(secret), "{secret} reached a public value");
             ensure!(!stderr.contains(secret), "{secret} reached core stderr");
@@ -1524,7 +1526,8 @@ impl Case<'_> {
         if let Some(operation) = request.get("operation") {
             frame["operation"] = operation.clone();
         }
-        let mut core = self.start_core();
+        let mut core = Core::start(self.launch(None));
+        let hello = core.hello();
         core.send(&frame);
         let limit = Duration::from_secs_f64(frame["deadline_seconds"].as_f64().unwrap()) + GIVE_UP;
         let finished = match core.next_line(limit) {
@@ -1564,7 +1567,7 @@ impl Case<'_> {
         }
         let providers: Vec<&Value> = views.iter().map(|view| &view["provider"]).collect();
         ensure_eq(&json!(providers), &json!(PROVIDERS), "provider order")?;
-        self.check_redacted(&json!(views), &core.stderr_text())
+        self.check_redacted(&json!([hello, finished]), &core.stderr_text())
     }
 }
 

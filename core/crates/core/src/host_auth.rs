@@ -184,6 +184,7 @@ impl Progress {
 #[derive(Default)]
 struct Snapshot {
     status: Status,
+    auth_source: Option<crate::auth::AuthSource>,
     plan: Option<&'static str>,
 }
 

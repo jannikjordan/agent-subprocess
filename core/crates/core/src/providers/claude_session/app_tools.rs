@@ -358,10 +358,11 @@ pub(crate) enum Route {
 fn minimum(
     provider: Provider,
     platform: platform::Platform,
+    machine: &str,
     route: Route,
 ) -> std::result::Result<[u32; 3], Failure> {
     require_claude(Some(provider))?;
-    crate::evidence::app_tools_minimum(platform, platform::machine(), route == Route::Session)
+    crate::evidence::app_tools_minimum(platform, machine, route == Route::Session)
         .ok_or_else(|| {
             unsupported(match route {
                 Route::Run => {
@@ -396,7 +397,7 @@ async fn installation<'a>(
     stop: &'a Stop,
     deadline: Instant,
 ) -> Result<Installation<'a>> {
-    let minimum = minimum(provider, platform, route)?;
+    let minimum = minimum(provider, platform, platform::machine(), route)?;
     let account = crate::auth::account_launch(provider, probe)?;
     let inventory = inventory_help.is_some();
     let installation = crate::operation::select_installation(
@@ -429,7 +430,7 @@ pub(crate) async fn discovery(
     stop: &Stop,
     deadline: Instant,
 ) -> Value {
-    let minimum = minimum(provider, platform, route);
+    let minimum = minimum(provider, platform, platform::machine(), route);
     let probe = async {
         minimum.clone()?;
         let profiles = crate::platform::schema_file::profile_directory::ProfileDirectory::new()?;
