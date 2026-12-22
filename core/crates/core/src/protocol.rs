@@ -39,7 +39,6 @@ pub const FEATURES: &[&str] = &[
     "interactive_event_credit",
     "interactive_permission_modes",
     "interactive_ephemeral",
-    "interactive_app_tools",
     crate::evidence::OUTPUT_SCHEMA,
     crate::evidence::REPORTS,
     crate::evidence::ANSWER_DELTAS,
