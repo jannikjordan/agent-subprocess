@@ -152,15 +152,19 @@ impl Calls {
         Ok(())
     }
 
-    pub(super) fn is_late(&self, frame: &Value) -> bool {
+    pub(super) fn is_late(&self, frame: &Value, session: bool) -> bool {
         record_id(frame)
             .into_iter()
             .chain(call_ids(frame))
             .any(|id| self.earlier(id))
             || frame["type"] == "stream_event"
-                && frame["event"]["type"] == "content_block_start"
-                && frame["event"]["content_block"]["type"] == "tool_use"
                 && !self.stream_open
+                && frame["event"]["type"]
+                    .as_str()
+                    .is_some_and(stream_continuation)
+                && (session
+                    || frame["event"]["type"] == "content_block_start"
+                        && frame["event"]["content_block"]["type"] == "tool_use")
     }
 
     /// Drop a record that fits no open turn. None of its new IDs can authorize
@@ -516,6 +520,17 @@ impl Calls {
             });
         }
     }
+}
+
+pub(super) fn stream_continuation(kind: &str) -> bool {
+    matches!(
+        kind,
+        "content_block_start"
+            | "content_block_delta"
+            | "content_block_stop"
+            | "message_delta"
+            | "message_stop"
+    )
 }
 
 /// The message a record belongs to, or a result's own ID.

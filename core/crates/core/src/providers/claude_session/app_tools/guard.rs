@@ -3,7 +3,7 @@
 //! A one-shot run and a session feed the guard every stdout frame in order and
 //! send what it returns. They keep their own prompt release, events and exit.
 
-use super::calls::Calls;
+use super::calls::{Calls, stream_continuation};
 use super::relay::Relay;
 use super::{
     Config, Control, Events, FIRST_MCP_RETRY, INIT_TIMEOUT, POLL, carries_turn, check_mode,
@@ -242,6 +242,14 @@ impl<'a> Guard<'a> {
             return self.control_reply(frame);
         }
         check_mode(frame)?;
+        if kind == "stream_event"
+            && frame["event"]["type"]
+                .as_str()
+                .is_some_and(|kind| kind != "message_start" && !stream_continuation(kind))
+        {
+            // Stream pings and extensions do not contribute to the record cap.
+            return Ok(Step::Settled);
+        }
         if !carries_turn(kind, frame) {
             return Ok(Step::Notice);
         }
@@ -316,14 +324,10 @@ impl<'a> Guard<'a> {
     fn record(&mut self, kind: &str, frame: &Value, replies: &mut Vec<Value>) -> Result<Step> {
         let result = kind == "result";
         let before_init = matches!(self.phase, Phase::Prompted(_));
-        let aborted_before_init = before_init
-            && self.revoked
-            && result
-            && frame["is_error"] == true
-            && matches!(
-                frame["terminal_reason"].as_str(),
-                Some("aborted_tools" | "aborted_streaming")
-            );
+        let failed_before_init = before_init && self.revoked && result && frame["is_error"] == true;
+        if result && self.deadline.is_none() {
+            codec::id(&frame["uuid"]).map_err(|_| codec::invalid_field("result.uuid"))?;
+        }
         if (result || frame.get("session_id").is_some())
             && self
                 .session
@@ -343,7 +347,7 @@ impl<'a> Guard<'a> {
             self.calls.expire(frame, self.config)?;
             return Ok(Step::Late);
         }
-        if self.phase != Phase::Open && !aborted_before_init {
+        if self.phase != Phase::Open && !failed_before_init {
             return Err(Failure::protocol(
                 "Claude sent turn data before valid app_tools system/init.",
             )
@@ -375,7 +379,7 @@ impl<'a> Guard<'a> {
         Ok(())
     }
 
-    /// Explicit attribution must agree with the open turn. A partial tool block
+    /// Explicit attribution must agree with the open turn. A streamed message continuation
     /// also needs a message start in this turn. An otherwise valid record with
     /// no reference to an earlier turn cannot be distinguished from fresh output.
     fn is_late(&self, frame: &Value) -> bool {
@@ -387,7 +391,7 @@ impl<'a> Guard<'a> {
             || frame["user_message_uuids"].as_array().is_some_and(|ids| {
                 ids.iter().any(earlier) && !ids.iter().any(|id| *id == *self.prompt)
             })
-            || self.calls.is_late(frame)
+            || self.calls.is_late(frame, self.deadline.is_none())
     }
 
     fn check_selection(&self, frame: &Value, model: &str) -> Result<()> {
