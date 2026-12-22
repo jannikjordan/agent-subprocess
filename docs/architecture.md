@@ -1,9 +1,9 @@
 # Multi-language architecture plan
 
 The Rust core and Python SDK support host authentication and native workspace
-trust maintenance. The core offers opt-in Linux CLI installation, detailed
-authentication inventory and Claude GUI sign-in on qualified Linux, macOS
-and Windows desktops. The
+trust maintenance. The core offers opt-in CLI installation on Linux x86-64
+and macOS arm64, detailed authentication inventory, and Claude GUI sign-in on
+qualified Linux, macOS and Windows desktops. The
 [provider guide](providers.md) records limits for configured runs, clean runs
 and interactive sessions. The
 [delivery order](#delivery-order) puts C# before Node.js.

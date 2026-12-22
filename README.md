@@ -22,7 +22,7 @@ requested permissions.
   reports, on the [verified routes](docs/providers.md#feature-support).
 - Continue a saved session in the native CLI and back.
 - Check CLI compatibility before sending a prompt and run
-  [official installers on qualified Linux systems](docs/integration.md#install-the-provider-cli).
+  [official installers on Linux x86-64 and macOS arm64](docs/integration.md#install-the-provider-cli).
 - Offer [Claude GUI sign-in](docs/integration.md#claude-code-sign-in)
   on qualified Linux, macOS and Windows desktops.
 - Manage [CLI sign-in and sign-out](docs/session-contract.md#host-authentication)

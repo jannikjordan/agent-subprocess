@@ -594,13 +594,14 @@ On December 21, 2026, a repeat as the same account with a system-only PATH
 confirmed that `list_providers` reports `unqualified_platform` for both
 providers and `install_cli` returns `installer_unavailable`.
 
-### Pending macOS arm64 SDK installer rows
+### macOS arm64 SDK installer qualification
 
-Run each row as a disposable non-admin account on a macOS arm64 host.
-Use a dedicated debug build of the candidate revision with
+On December 22, 2026, both providers passed on macOS 26.6.1 arm64 using
+candidate `c4e1c5a3` (integrated into dev as `2948137b`). The tests used a
+disposable non-admin, signed-out account with a system-only PATH. The
+candidate was built with
 `AGENT_SUBPROCESS_BUILD_TEST_MACOS_INSTALL=1 cargo build --manifest-path core/Cargo.toml -p agent-subprocess-core`.
-Regular builds require a passing provider row in
-`protocol/run-evidence.json` before exposing the route.
+The passing receipts enable both providers in regular arm64 builds.
 
 ```sh
 PYTHONPATH=sdks/python/src:scripts python3 tests/live_install_macos.py fresh \
@@ -620,8 +621,18 @@ test account after recording the results.
 
 | Provider | Fresh install | No change | Update | Sign-in detection | New login shell |
 | --- | --- | --- | --- | --- | --- |
-| Claude Code | Pending | Pending | Pending | Pending signed-out inventory | Not applicable |
-| Codex | Pending | Pending | Pending | Pending signed-out inventory | Pending |
+| Claude Code | `installed`, 2.1.354 | `installer_no_change` | `installed`, 2.1.353 to 2.1.354 | `signed_out` in every row | Not applicable |
+| Codex | `installed`, 0.179.0 | `installer_no_change` | `installed`, 0.178.0 to 0.179.0 | `signed_out` in every row | Selected the installed Codex in every row |
+
+With the host's Homebrew and npm copies visible, the core reported
+`package_managed_installation` for both providers. For the rows above, a
+`sandbox-exec` profile hid only those copies and the Codex desktop app
+bundle from the test process.
+
+Codex fresh installs succeeded in all five attempts on a stable network,
+taking about 21 seconds each. Two earlier fresh attempts returned the typed
+`timeout` and left no CLI behind. One coincided with a measured network
+outage. The cause of the other is unconfirmed.
 
 The fake installer tests cover download failures, invalid payloads, refused
 destinations, deadlines, cancellation and cleanup.
@@ -1096,9 +1107,10 @@ The fake CLI cases use synthetic status and do not open a browser.
 ### CLI installation
 
 Live Linux checks covered fresh install, no-change, upgrade, proxy use and
-cancellation. On Windows and macOS, `install_cli()` reports `manual_install`
-by default and `update_override` for an explicit executable override.
-The official macOS bootstraps passed the recipe checks.
+cancellation. Live macOS arm64 SDK checks covered fresh install, no-change,
+upgrade and signed-out inventory for both providers. Windows and Intel macOS
+use the `manual_install` remedy. Explicit executable overrides use
+`update_override`.
 [Installer qualification](#official-installer-qualification)
 
 ### Restricted Claude runs on Windows

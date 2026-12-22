@@ -24,8 +24,8 @@ Use the client to check account status and sign out. Codex supports device
 code sign-in. Claude Code supports browser sign-in on qualified Linux,
 macOS and Windows desktops. Check `gui_sign_in` with
 `ProviderInfo.feature_status(operation="auth")` before offering the Claude
-browser flow. Claude also supports terminal sign-in. On qualified Linux
-systems, `Client.install_cli()` runs the official installer.
+browser flow. Claude also supports terminal sign-in. On Linux x86-64 and
+macOS arm64, `Client.install_cli()` runs the official installer.
 [CLI installation](https://github.com/jannikjordan/agent-subprocess/blob/main/docs/integration.md#install-the-provider-cli)
 Native workspace trust inspection, grant and revoke are available for both
 providers on Linux, macOS and Windows.

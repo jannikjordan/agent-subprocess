@@ -45,8 +45,11 @@ async def qualify(args, home, shell):
     before = snapshot(home, provider)
     info = next(item for item in await client.list_providers(operation="auth")
                 if item.provider == provider)
-    if not info.installer or not info.installer.available:
-        fail("The core does not offer the installer. Use the qualification debug build.")
+    installer = info.installer
+    if not installer or not installer.available:
+        if installer and installer.reason:
+            fail(f"The core does not offer the {provider} installer ({installer.reason}).")
+        fail("The core did not report installer availability. Check the qualification build.")
     if args.phase == "fresh":
         if before is not None or not info.error or info.error.code != "cli_missing":
             fail("Fresh install requires a disposable account without this CLI.")
