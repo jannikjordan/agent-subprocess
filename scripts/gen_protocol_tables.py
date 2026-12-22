@@ -575,6 +575,12 @@ def policy_tables() -> tuple:
         if value in seen:
             raise ValueError("Duplicate approval policy evidence row")
         seen.add(value)
+        if row["operation"] == "interactive" and (
+            not provisional or (row["mode"], row["retention"], row["policy"]) != (
+                "ask", "ephemeral", "auto_deny"
+            )
+        ):
+            raise ValueError("Interactive policy evidence requires a status and fresh ephemeral ask with auto_deny")
         if provisional:
             if (type(row["enabled"]) is not bool or row["status"] not in ("PROVISIONAL", "PASS")
                 or (row["enabled"] and row["status"] != "PASS")):

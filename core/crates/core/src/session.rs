@@ -2386,21 +2386,21 @@ impl<'a> Session<'a> {
             self.approvals.push(pending);
             return Ok(());
         }
-        if let Some(policy) = self.request.approval_policy.as_deref() {
+        let policy = self.request.approval_policy.as_deref();
+        let configured_run = one_turn::active();
+        if let Some(policy) = policy {
             pending.request.restrict_policy(policy);
-            if approval::offered_refusal(&pending.request.preview).is_none() {
-                pending.terminal = Some("turn_ended");
-                self.approvals.push(pending);
-                return Ok(());
-            }
         }
-        if one_turn::active() {
+        if configured_run {
             one_turn::restrict_request(&mut pending.request);
-            if approval::offered_refusal(&pending.request.preview).is_none() {
-                pending.terminal = Some("turn_ended");
-                self.approvals.push(pending);
-                return Ok(());
-            }
+        }
+        // Without a public refusal choice, settle through the adapter's native denial.
+        if (policy.is_some() || configured_run)
+            && approval::offered_refusal(&pending.request.preview).is_none()
+        {
+            pending.terminal = Some("turn_ended");
+            self.approvals.push(pending);
+            return Ok(());
         }
         if let Err(error) = pending.request.normalize() {
             pending.terminal = Some("draining");
@@ -3229,6 +3229,7 @@ mod tests {
                             .unwrap();
                         session.pump(&mut events, &close, false).unwrap();
                         assert!(session.approvals.is_empty());
+                        assert!(session.writer.take_session_event().is_none());
                     });
                 },
             );

@@ -5,6 +5,7 @@ import dataclasses
 import json
 import pickle
 import tempfile
+from itertools import product
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -68,21 +69,30 @@ class PolicyTest(unittest.TestCase):
         self.assertIsNone(policy.decision("auto_deny", card(decisions=["accept"])))
 
     def test_disabled_cells_and_invalid_policy_before_transport(self):
-        for provider in ("codex", "claude"):
-            for mode in tables.APPROVAL_MODES:
-                for retention in ("ephemeral", "persistent"):
-                    for choice in ("auto_approve", "auto_deny"):
-                        request = SessionRequest(provider, ".", workspace_trusted=True, approval_mode=mode,
-                                                 session=retention, approval_policy=choice)
-                        with patch("agent_subprocess._session_api.CoreTransport") as transport:
-                            with self.assertRaises(SessionError) as caught:
-                                AssistantSession(None, request, None)
-                            self.assertEqual(caught.exception.code, "unsupported_setting")
-                            transport.assert_not_called()
-                        with self.assertRaises(WireError):
-                            encode_open_session("s", request)
-                        with self.assertRaises(RunSettingError):
-                            _run_rules.preflight(RunRequest(provider, ".", Prompt.text("test"), approval_policy=choice))
+        systems = ("darwin", "linux", "win32")
+        for os_name, provider, mode, retention, choice in product(
+            (*systems, "unknown"), ("codex", "claude"), sorted(tables.APPROVAL_MODES),
+            ("ephemeral", "persistent"), ("auto_approve", "auto_deny"),
+        ):
+            with (
+                self.subTest(os=os_name, provider=provider, mode=mode, retention=retention, policy=choice),
+                patch.object(_run_rules, "host_os", return_value=os_name),
+            ):
+                with self.assertRaises(RunSettingError):
+                    _run_rules.preflight(RunRequest(provider, ".", Prompt.text("test"), approval_policy=choice))
+                request = SessionRequest(provider, ".", workspace_trusted=True, approval_mode=mode,
+                                         session=retention, approval_policy=choice)
+                if os_name in systems and (mode, retention, choice) == ("ask", "ephemeral", "auto_deny"):
+                    self.assertEqual(json.loads(encode_open_session("s", request))["approval_policy"], choice)
+                    continue
+                with patch("agent_subprocess._session_api.CoreTransport") as transport:
+                    with self.assertRaises(SessionError) as caught:
+                        AssistantSession(None, request, None)
+                    self.assertEqual(caught.exception.code, "unsupported_setting")
+                    transport.assert_not_called()
+                with self.assertRaises(WireError) as caught:
+                    encode_open_session("s", request)
+                self.assertEqual(caught.exception.code, "unsupported_setting")
         for value in (False, "allow", [], 4):
             failed = policy.check(value, operation="interactive", provider="codex", mode="ask", retention="persistent")
             self.assertEqual(failed, ("invalid_request", tables.APPROVAL_POLICY["invalid"]))
