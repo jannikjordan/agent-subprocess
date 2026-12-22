@@ -1002,10 +1002,19 @@ The core checks subscription authentication and the credential store before
 the launch, and the store again before the prompt. The prompt also waits
 until Claude has completed its MCP handshake with the core and `mcp_status`
 shows exactly the connected `app` server with exactly the requested tools.
+Until the startup deadline, an empty server list or a pending server means
+that Claude is not ready yet.
 On `system/init`, the core checks the complete tool inventory, server,
 `dontAsk` mode, workspace, subscription authentication, model, session ID
 and any reported explicit effort. It also refuses loaded skills and slash
 commands. Assistant output and tool calls require a valid init.
+
+Claude also sends records that only inform a user interface, such as status
+and lifecycle notices, before, during and after the turn. The core ignores
+them, including types it does not know, and publishes nothing about them.
+An unknown control request, a background task or a record of any type that
+names a different permission mode still ends the run. More than 65,536
+ignored records end it too.
 
 A call reaches the app only while the turn is open, between a valid init and
 the turn's result. Its tool-use ID must come from an earlier Claude record of
@@ -1023,7 +1032,12 @@ does not change it.
 
 The app server has to run until Claude has finished, also after the final
 answer. If it exits, or sends a frame that is larger than 4 MiB or violates
-MCP, the run ends with `app_server_lost`. The core does not restart it. The
+MCP, the run ends with `app_server_lost`. If Claude failed first, the run
+reports Claude's failure. The core does not restart the server. A tool result
+can contain `text`, `image`, `audio`, `resource_link` and `resource` blocks
+with their required fields. These are all types of MCP 2025-11-25, and the
+core accepts them for every supported revision. Any other type violates MCP.
+The core discards a reply whose valid ID matches no open call. The
 allowlisted tool definitions together can also take up to 4 MiB. At most 32
 calls can wait for the app at a time; the core refuses more. The run also
 fails if Claude reports success for a call the app did not complete.

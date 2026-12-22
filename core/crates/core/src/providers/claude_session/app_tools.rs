@@ -27,6 +27,7 @@ use crate::session::{CONTROL_QUEUE, CONTROL_TIMEOUT, transport};
 use crate::tool_inventory::{self, ToolInventory};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::future::poll_fn;
@@ -40,6 +41,8 @@ use tokio::time::{Instant, sleep_until};
 const POLL: Duration = Duration::from_millis(250);
 const FIRST_MCP_RETRY: Duration = Duration::from_millis(25);
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Informational records one run can ignore. Each is read and dropped at once.
+const MAX_IGNORED: u32 = 65_536;
 #[cfg(test)]
 tokio::task_local! { static TEST_STARTUP_BUDGET: Duration; }
 
@@ -420,6 +423,8 @@ pub(crate) async fn run(
     let serving = process::with_server_child(app, &halted, startup, |input, output| {
         port.serve(input, output, &fence, config, writer)
     });
+    // Whether the server was already lost when Claude's exchange ended.
+    let lost = Cell::new(false);
     let claude = async {
         let outcome = async {
             let catalog = process::before_stop(link.catalog, stop, startup)
@@ -434,7 +439,7 @@ pub(crate) async fn run(
                 .map_err(|_| server_error(false))?
                 .map_err(|failure| failure.with_reason("app_server_startup"))?;
             verify_store(&store, startup).await?;
-            let turn = Turn {
+            let mut turn = Turn {
                 request,
                 config,
                 cwd,
@@ -457,7 +462,11 @@ pub(crate) async fn run(
                 spec,
                 stop,
                 deadline,
-                |input, output| turn.exchange(input, output),
+                |input, output| async {
+                    let outcome = turn.exchange(input, output).await;
+                    lost.set(turn.replies.is_closed());
+                    outcome
+                },
                 classify_policy_conflict,
             )
             .await
@@ -470,9 +479,11 @@ pub(crate) async fn run(
     match (outcome, served) {
         // The app must survive until Claude settled, also after the final answer.
         (Ok(()), Err(_)) => Err(server_error(true).into()),
-        // Claude's own complaint is then only the consequence of the loss.
+        // Claude's later complaint is then only a consequence. A server that
+        // exits while Claude is cleaned up does not replace Claude's failure.
         (Err(crate::failure::Error::Fail(failure)), Err(_))
-            if failure.reason().is_none()
+            if lost.get()
+                && failure.reason().is_none()
                 && matches!(failure.code, "provider_error" | "protocol_error") =>
         {
             Err(server_error(true).into())
@@ -599,7 +610,7 @@ impl Control {
 
 impl Turn<'_> {
     async fn exchange(
-        mut self,
+        &mut self,
         stdin: impl transport::Input,
         stdout: impl AsyncRead + Unpin,
     ) -> Result<()> {
@@ -628,6 +639,7 @@ impl Turn<'_> {
         let prompt_id = codec::PromptIds::default().next();
         let mut calls = Calls::default();
         let mut answer_bytes = 0;
+        let mut ignored = 0;
         // Claude reads stdin in order. Only a status request sent after the MCP
         // handshake proves that Claude has read the relay's handshake replies.
         let mut status_follows_handshake = false;
@@ -723,9 +735,6 @@ impl Turn<'_> {
                         return Ok(());
                     };
                     let kind = frame["type"].as_str().ok_or_else(codec::invalid)?;
-                    if kind == "keep_alive" {
-                        continue;
-                    }
                     if kind == "control_cancel_request" {
                         self.relay.withdraw(&frame, &mut calls, self.writer)?;
                         continue;
@@ -786,6 +795,13 @@ impl Turn<'_> {
                         continue;
                     }
                     check_mode(&frame)?;
+                    if !carries_turn(kind, &frame) {
+                        ignored += 1;
+                        if ignored > MAX_IGNORED {
+                            return Err(Failure::protocol("Claude sent too many informational app_tools records.").into());
+                        }
+                        continue;
+                    }
                     if !sent {
                         return Err(Failure::protocol("Claude sent turn data before the app_tools prompt was released.").into());
                     }
@@ -856,9 +872,11 @@ impl Turn<'_> {
             frame["event"]["message"].get("model"),
         ];
         if models.into_iter().flatten().any(|reported| {
-            !reported
-                .as_str()
-                .is_some_and(|reported| configured::model_matches(model, reported))
+            // The CLI writes its own error messages without asking a model.
+            reported != "<synthetic>"
+                && !reported
+                    .as_str()
+                    .is_some_and(|reported| configured::model_matches(model, reported))
         }) || frame
             .get("effort")
             .zip(self.request.selection.effort.as_deref())
@@ -932,6 +950,19 @@ impl Turn<'_> {
     }
 }
 
+/// Whether a record takes part in the turn or controls it. Claude adds other
+/// records at any time and in any phase. They only inform a user interface.
+fn carries_turn(kind: &str, frame: &Value) -> bool {
+    match kind {
+        "assistant" | "user" | "stream_event" | "result" | "tool_progress" | "tool_use_summary" => {
+            true
+        }
+        // A background task is tool activity.
+        "system" => matches!(frame["subtype"].as_str(), Some("init" | "task_started")),
+        _ => kind.starts_with("control_"),
+    }
+}
+
 fn check_mode(frame: &Value) -> Result<()> {
     if frame
         .get("permissionMode")
@@ -967,6 +998,10 @@ fn check_provenance(server: &Value) -> Result<()> {
 }
 
 fn status_matches(inventory: &ToolInventory, config: &Config, active: bool) -> Result<bool> {
+    // Claude answers before it has registered the server.
+    if inventory.mcp_servers.is_empty() && !active {
+        return Ok(false);
+    }
     let [server] = inventory.mcp_servers.as_slice() else {
         return Err(mismatch("Claude did not report exactly one app MCP server.").into());
     };

@@ -69,6 +69,10 @@ impl Fake {
         trigger: impl FnOnce(process::StopHandle) -> F,
     ) -> (Value, Vec<Value>) {
         process::start_test_spawner();
+        update(self, |scenario| {
+            let script = &mut scenario["session"]["script"];
+            *script = with_notices(script.as_array().unwrap()).into();
+        });
         let Inbound::Run(request) =
             crate::protocol::parse_frame(self.request.to_string().as_bytes(), true)
         else {
@@ -180,6 +184,40 @@ fn call(control: &str, tool_use: &str, name: &str) -> Value {
     )
 }
 
+/// Add the informational records of a live session where Claude sent them, and
+/// one type that no CLI knows.
+fn with_notices(script: &[Value]) -> Vec<Value> {
+    let system = |subtype| json!({"send":{"type":"system", "subtype":subtype, "session_id":ID}});
+    let lifecycle =
+        |state| json!({"send":{"type":"command_lifecycle", "state":state, "session_id":ID}});
+    script
+        .iter()
+        .flat_map(|step| {
+            let sent = &step["send"];
+            let notices = match (sent["type"].as_str(), step["expect"]["type"].as_str()) {
+                _ if sent["request"]["message"]["method"] == "initialize" => {
+                    vec![
+                        system("ui_invalidate"),
+                        json!({"send":{"type":"keep_alive"}}),
+                    ]
+                }
+                (_, Some("user")) => {
+                    vec![lifecycle("queued"), lifecycle("started"), system("status")]
+                }
+                (Some("system"), _) if sent["subtype"] == "init" => vec![system("status")],
+                (Some("assistant" | "user"), _) => vec![
+                    json!({"send":{"type":"rate_limit_event", "session_id":ID}}),
+                    system("status"),
+                    json!({"send":{"type":"synthetic_notice", "parent_tool_use_id":"toolu_1"}}),
+                ],
+                (Some("result"), _) => vec![lifecycle("completed")],
+                _ => Vec::new(),
+            };
+            std::iter::once(step.clone()).chain(notices)
+        })
+        .collect()
+}
+
 fn starting() -> Vec<Value> {
     vec![
         expect("initialize"),
@@ -213,6 +251,8 @@ fn released() -> Vec<Value> {
     let mut script = starting();
     let poll = expect("mcp_status");
     script.extend([
+        response(json!({"mcpServers":[]})),
+        poll.clone(),
         response(json!({"mcpServers":[server("connected")]})),
         json!({"expect":{"type":"user","message":{"content":PROMPT}}, "defer":[poll["expect"]]}),
         poll,
@@ -317,7 +357,6 @@ async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
     ]);
     scenarios.push(("late status", late, "unsupported_setting"));
     let mut refused = vec![
-        ("absent app", json!({"mcpServers":[]}), "permission_denied"),
         (
             "extra server",
             json!({"mcpServers":[server("connected"), {"name":"other","source":"sdk","status":"connected"}]}),
@@ -377,6 +416,11 @@ async fn app_tools_status_gate_refusals_write_zero_prompt_bytes() {
             "provider_error",
         ));
     }
+    let mut absent = starting();
+    for _ in 0..3 {
+        absent.extend([response(json!({"mcpServers":[]})), expect("mcp_status")]);
+    }
+    scenarios.push(("absent app", absent, "unsupported_setting"));
     for (name, body, code) in refused {
         let mut script = starting();
         script.push(response(body));
@@ -682,7 +726,12 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
         "unanswered_success",
         "pending",
         "drift",
+        "vanished",
         "mode",
+        "control",
+        "background",
+        "flood",
+        "synthetic",
         "timeout",
     ] {
         let mut script = starting();
@@ -753,6 +802,27 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
                     expect("mcp_status"),
                     response(json!({"mcpServers":[server("disconnected")]})),
                 ]),
+                "vanished" => {
+                    steps.extend([expect("mcp_status"), response(json!({"mcpServers":[]}))])
+                }
+                "control" => steps.push(json!({"send":{"type":"control_request",
+                    "request_id":"c9", "request":{"subtype":"synthetic"}}})),
+                "background" => steps.push(
+                    json!({"send":{"type":"system","subtype":"task_started","session_id":ID}}),
+                ),
+                "flood" => steps
+                    .push(json!({"stdout":"{\"type\":\"synthetic\"}\n", "repeat":MAX_IGNORED + 1})),
+                // The CLI reports an API error in its own words.
+                "synthetic" => {
+                    settlement["is_error"] = json!(true);
+                    steps.push(wrap("user", settlement));
+                    steps.push(json!({"send":{"type":"assistant","message":{
+                        "model":"<synthetic>","content":[{"type":"text","text":"Synthetic"}]
+                    }}}));
+                    let mut terminal = result();
+                    terminal["send"]["is_error"] = json!(true);
+                    steps.push(terminal);
+                }
                 "mode" => steps.push(
                     json!({"send":{"type":"system","subtype":"status","permissionMode":"default"}}),
                 ),
@@ -773,6 +843,7 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
         if let Some(message) = match case {
             "unrequested_success" | "unanswered_success" => Some("the app did not complete"),
             "denial_after_success" => Some("after reporting its success"),
+            "flood" => Some("too many informational"),
             _ => None,
         } {
             let error = result["error"]["message"].as_str().unwrap();
@@ -781,9 +852,14 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
         assert_eq!(
             result["error"]["code"],
             match case {
-                "drift" | "timeout" => "provider_error",
-                "mode" | "wrong_prompt_uuid" | "wrong_assistant_model" | "wrong_stream_model" =>
-                    "permission_denied",
+                "drift" | "timeout" | "synthetic" => "provider_error",
+                "mode"
+                | "control"
+                | "background"
+                | "vanished"
+                | "wrong_prompt_uuid"
+                | "wrong_assistant_model"
+                | "wrong_stream_model" => "permission_denied",
                 _ => "protocol_error",
             },
             "{case}: {result:?}"
@@ -1037,6 +1113,39 @@ async fn app_tools_keeps_a_server_loss_after_the_final_answer() {
         );
         assert!(result["text"].is_null());
     }
+}
+
+#[tokio::test]
+async fn app_tools_keeps_claudes_failure_before_a_server_loss() {
+    let fake = Fake::new(released());
+    update(&fake, |scenario| {
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script.extend([init(&fake, &[]), init(&fake, &[])]);
+    });
+    rewrite(&fake, "server.json", |scenario| {
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script.extend([
+            json!({"write_pid":"server.pid"}),
+            json!({"wait_for_file":"leave"}),
+            json!({"exit":0}),
+        ]);
+    });
+    // The server exits while Claude is cleaned up after its own failure.
+    let hold = process::test_cleanup::Scope::new(&fake.workspace);
+    let (result, _) = fake
+        .run_with(|_| async {
+            hold.gate.entered.notified().await;
+            let server = pid(fake.directory.join("server.pid")).await;
+            assert!(alive(server));
+            fs::write(fake.directory.join("leave"), "").unwrap();
+            while alive(server) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            hold.gate.release.notify_one();
+        })
+        .await;
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("repeated or late"), "{result:?}");
 }
 
 #[tokio::test]

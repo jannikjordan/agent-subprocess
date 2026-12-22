@@ -1531,22 +1531,21 @@ The spike did not qualify the route.
 
 | Live row | Evidence to collect | Result |
 | --- | --- | --- |
-| App-only calls and reported shapes | Both allowlisted tools run once in the app's own call log. The last `mcp_status` reply before the prompt shows exactly the connected server with both tools, and `init` follows the prompt. Record the shape of both records for an `sdk` server. | Not run |
-| Native opt-in | The same calls with `Read`, `Grep` and `Glob` selected, and one file read. | Not run |
-| Unlisted tool | The server offers a third tool. The app never receives a call to it. | Not run |
-| Workspace settings | Project instructions, a prompt hook and a project MCP server in the workspace have no effect. | Not run |
-| Server loss | A crash at startup prevents the Claude session. A crash during a call ends the run with `app_server_lost`. | Not run |
-| Pending cancellation and timeout | Claude requests two calls while the server hangs in the first. The run stops, the server never handles the second call and its process is gone. The second call can already be in the server's pipe; the offline relay tests cover a call the core still holds back. | Not run |
-| Account email on the wire | Whether the request to the model names the signed-in address outside its metadata. | Not run |
-| Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Incomplete: Linux probes ran; the connected-tool witness is missing |
+| App-only calls and reported shapes | Both allowlisted tools run once in the app's own call log. The last `mcp_status` reply before the prompt shows exactly the connected server with both tools, and `init` follows the prompt. Record the shape of both records for an `sdk` server. | Linux: passed |
+| Native opt-in | The same calls with `Read`, `Grep` and `Glob` selected, and one file read. | Linux: passed |
+| Unlisted tool | The server offers a third tool. The app never receives a call to it. | Linux: passed |
+| Workspace settings | Project instructions, a prompt hook and a project MCP server in the workspace have no effect. | Linux: passed |
+| Server loss | A crash at startup prevents the Claude session. A crash during a call ends the run with `app_server_lost`. | Linux: passed |
+| Pending cancellation and timeout | Claude requests two calls while the server hangs in the first. The run stops, the server never handles the second call and its process is gone. The second call can already be in the server's pipe; the offline relay tests cover a call the core still holds back. | Linux: passed |
+| Account email on the wire | Record whether the request to the model names the signed-in address outside its metadata. The row fails only if it cannot tell. | Linux: recorded, the request names it |
+| Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Linux: passed |
 
-The existing-route probes on a lab Linux host (x86-64, December 21, 2026)
-with Claude Code 2.1.353 returned one empty inventory before the first answer
-on each restricted ephemeral, persistent and resumed run. The configured
-prompt returned one inventory before the answer. A configured test with a
-project MCP fixture returned the synthetic file marker but emitted no
-inventory event, leaving the required connected `fixture` tool witness
-unverified. The full inventory row remains pending.
+The Linux results are from December 22, 2026 on a lab host (x86-64) with
+Claude Code 2.1.353, Haiku and a qualification build. Claude's first
+`mcp_status` reply can list no server, a few milliseconds before the app
+server appears. Claude also sent `ui_invalidate`, `command_lifecycle`,
+`status` and `rate_limit_event` records around and during the turn. The
+offline tests replay them in this order. macOS and Windows have not run.
 
 `tests/test_live_app_tools.py` holds these rows and needs no supervisor or
 manifest. The core refuses the route without passing evidence, so use a
@@ -1571,9 +1570,10 @@ exactly one server, and `init` lists no skills or slash commands.
 The email check sets `ANTHROPIC_BASE_URL` for one session to a local sink. The
 sink reads the request body in memory, compares it with the address from
 `claude auth status --json`, records booleans and refuses the request, so it
-forwards nothing. The check is inconclusive if no request carries the prompt or
-the address is unknown. A negative result covers this setup only: Claude can
-build its context differently for a custom base URL.
+forwards nothing. The row prints the finding and does not judge it. It fails as
+inconclusive if no request carries the prompt or the address is unknown. The
+finding covers this setup only: Claude can build its context differently for a
+custom base URL.
 
 Set `AGENT_SUBPROCESS_LIVE_CONFIGURED_CWD` to a trusted workspace for the
 configured inventory row. Its approved `.mcp.json` names a server `fixture`

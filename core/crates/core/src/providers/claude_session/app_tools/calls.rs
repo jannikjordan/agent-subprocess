@@ -218,21 +218,12 @@ impl Calls {
                     .into());
                 }
             }
-            "system"
-                if matches!(
-                    frame["subtype"].as_str(),
-                    Some("status" | "compact_boundary")
-                ) => {}
-            "control_request" | "system" => {
+            // Informational records never get here.
+            _ => {
                 return Err(mismatch(
                     "Claude reported unsupported app_tools control or system activity.",
                 )
                 .into());
-            }
-            _ => {
-                return Err(
-                    Failure::protocol("Claude sent an unknown app_tools turn record.").into(),
-                );
             }
         }
         Ok(())

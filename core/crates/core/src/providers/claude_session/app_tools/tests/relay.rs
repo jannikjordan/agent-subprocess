@@ -425,8 +425,11 @@ impl App {
         serde_json::from_str(&self.lines.next_line().await.unwrap().unwrap()).unwrap()
     }
 
-    /// Let the actor write until its pipe is full.
-    async fn blocked(&self) {
+    /// See the start of a frame, then let the actor write until its pipe is full.
+    async fn blocked(&mut self) {
+        let prefix = self.lines.get_mut().fill_buf();
+        let prefix = tokio::time::timeout(Duration::from_secs(2), prefix).await;
+        assert!(!prefix.expect("a started frame").unwrap().is_empty());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -514,9 +517,44 @@ async fn app_tools_rejects_replies_that_violate_mcp() {
             true,
         ),
         (
+            result(json!({"content":[
+                {"type":"audio", "data":"", "mimeType":"audio/wav"},
+                {"type":"resource_link", "uri":"synthetic:one", "name":"one"},
+                {"type":"resource", "resource":{"uri":"synthetic:one", "text":"one"}},
+                {"type":"resource", "resource":{"uri":"synthetic:one", "blob":""}},
+            ]})),
+            true,
+        ),
+        (
             error(json!({"code":-32000, "message":"Synthetic", "data":1})),
             true,
         ),
+        (
+            result(json!({"content":[{"type":"image", "data":""}]})),
+            false,
+        ),
+        (
+            result(json!({"content":[{"type":"image", "mimeType":"image/png"}]})),
+            false,
+        ),
+        (
+            result(json!({"content":[{"type":"audio", "data":1, "mimeType":"audio/wav"}]})),
+            false,
+        ),
+        (
+            result(json!({"content":[{"type":"resource_link", "uri":"synthetic:one"}]})),
+            false,
+        ),
+        (result(json!({"content":[{"type":"resource"}]})), false),
+        (
+            result(json!({"content":[{"type":"resource", "resource":{"uri":"synthetic:one"}}]})),
+            false,
+        ),
+        (
+            result(json!({"content":[{"type":"resource", "resource":{"text":"one"}}]})),
+            false,
+        ),
+        (result(json!({"content":[{"type":"synthetic"}]})), false),
         (result(json!({})), false),
         (result(json!({"content":"pong"})), false),
         (result(json!({"content":["pong"]})), false),
@@ -530,10 +568,6 @@ async fn app_tools_rejects_replies_that_violate_mcp() {
         (json!({"jsonrpc":"2.0", "result":{"content":[]}}), false),
         (
             json!({"jsonrpc":"2.0", "id":null, "error":{"code":-32700, "message":"Synthetic"}}),
-            false,
-        ),
-        (
-            json!({"jsonrpc":"2.0", "id":"10", "result":{"content":[]}}),
             false,
         ),
         (json!({"jsonrpc":"2.0", "id":{}, "method":"ping"}), false),
@@ -554,6 +588,20 @@ async fn app_tools_rejects_replies_that_violate_mcp() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn app_tools_discards_replies_nobody_waits_for() {
+    let (_stop, fence) = fence();
+    let mut app = App::ready(fence, Pipe::Memory).await;
+    app.call(fence, 10);
+    assert_eq!(app.receive().await["id"], 10);
+    for id in [json!("10"), json!(-10), json!(99), json!(10)] {
+        app.send(&json!({"jsonrpc":"2.0", "id":id, "result":{"content":[]}}))
+            .await;
+    }
+    let reply = tokio::time::timeout(Duration::from_secs(2), app.link.replies.recv()).await;
+    assert_eq!(reply.unwrap().expect("the matching reply").id, 10);
 }
 
 #[tokio::test]

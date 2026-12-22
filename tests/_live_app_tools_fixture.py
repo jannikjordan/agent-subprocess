@@ -86,6 +86,12 @@ def serve(log, mode):
             if mode == "hang":
                 time.sleep(600)
             result = {"content": [{"type": "text", "text": f"code-{frame['params']['name']}"}]}
+        elif "id" in frame:
+            # A newer client can probe with a method of its own revision first.
+            append(log, {"refused": method})
+            error = {"code": -32601, "message": "Method not found"}
+            print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "error": error}), flush=True)
+            continue
         else:
             append(log, {"notification": method})
             continue

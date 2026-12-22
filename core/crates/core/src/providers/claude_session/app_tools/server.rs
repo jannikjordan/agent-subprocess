@@ -312,8 +312,11 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
             }
             _ => return Err(invalid_frame().into()),
         };
-        // The core only uses numbers. No other reply can ever match.
-        let id = Some(frame["id"].as_u64().ok_or_else(invalid_frame)?);
+        // A reply to a cancelled or unknown call has no recipient any more. The
+        // core numbers its requests, so another valid ID never has one.
+        let Some(id) = frame.get("id").ok_or_else(invalid_frame)?.as_u64() else {
+            return Ok(None);
+        };
         if self.outbox.awaits_write(id) {
             return Err(app_failure(
                 "app_server_lost",
@@ -321,10 +324,7 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
             )
             .into());
         }
-        // A reply to a cancelled or unknown call has no recipient any more.
-        Ok(id
-            .filter(|id| self.handed.remove(id))
-            .map(|id| Reply { id, outcome }))
+        Ok(self.handed.remove(&id).then_some(Reply { id, outcome }))
     }
 
     /// The server gets no access to Claude: sampling, roots and elicitation end here.
@@ -396,8 +396,8 @@ impl<W: Input> Outbox<'_, W> {
         }
     }
 
-    fn awaits_write(&self, id: Option<u64>) -> bool {
-        id.is_some() && self.queue.iter().any(|(_, kind)| kind.id() == id)
+    fn awaits_write(&self, id: u64) -> bool {
+        self.queue.iter().any(|(_, kind)| kind.id() == Some(id))
     }
 
     fn close(&mut self) {
@@ -461,16 +461,29 @@ pub(super) fn is_request_id(id: &Value) -> bool {
     id.is_u64() || id.is_i64() || label(id).is_some()
 }
 
+/// Whether Claude can take the result. Each revision in [`PROTOCOL_VERSIONS`]
+/// allows a closed set of content types. Accept the newest and largest set for
+/// all of them: Claude negotiates its revision with the core, not the server.
 fn is_call_result(result: &Value) -> bool {
-    let is_block = |block: &Value| {
-        block["type"]
-            .as_str()
-            .is_some_and(|kind| kind != "text" || block["text"].is_string())
-    };
     result["content"]
         .as_array()
-        .is_some_and(|content| content.iter().all(is_block))
+        .is_some_and(|content| content.iter().all(is_content_block))
         && result.get("isError").is_none_or(Value::is_boolean)
+}
+
+fn is_content_block(block: &Value) -> bool {
+    let texts =
+        |value: &Value, fields: &[&str]| fields.iter().all(|field| value[field].is_string());
+    match block["type"].as_str() {
+        Some("text") => texts(block, &["text"]),
+        Some("image" | "audio") => texts(block, &["data", "mimeType"]),
+        Some("resource_link") => texts(block, &["uri", "name"]),
+        Some("resource") => {
+            let resource = &block["resource"];
+            texts(resource, &["uri"]) && (texts(resource, &["text"]) || texts(resource, &["blob"]))
+        }
+        _ => false,
+    }
 }
 
 fn invalid_frame() -> Failure {
