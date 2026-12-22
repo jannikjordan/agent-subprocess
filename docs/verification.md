@@ -1590,7 +1590,7 @@ connected app MCP inventory before the prompt and `system/init` afterward.
 | Workspace settings | Project instructions, a prompt hook and a project MCP server in the workspace have no effect. | Linux, macOS, Windows: passed |
 | Server loss | A crash at startup prevents the Claude session. A crash during a call ends the run with `app_server_lost`. | Linux, macOS, Windows: passed |
 | Pending cancellation and timeout | Claude requests two calls while the server hangs in the first. The run stops, the server never handles the second call and its process is gone. The second call can already be in the server's pipe; the offline relay tests cover a call the core still holds back. | Linux, macOS, Windows: passed |
-| Account email on the wire | Record whether the request to the model names the signed-in address outside its metadata. The row fails only if it cannot tell. | Linux: recorded, the request names it. macOS: the same. Windows: passed |
+| Account email on the wire | Record whether the request to the model names the signed-in address outside its metadata. The row fails only if it cannot tell. | Linux: recorded, the request names it. macOS: the same. Windows: passed, outcome not kept |
 | Inventory on existing Claude routes | Check reporting from init just after the prompt on restricted ephemeral, persistent and resumed runs and configured ephemeral runs. | Linux: passed. macOS and Windows: restricted routes passed, configured route not run |
 
 The Linux results are from December 22, 2026 on a lab host (x86-64) with

@@ -1603,3 +1603,29 @@ async fn app_tools_revoked_writer_drains_only_control_bytes_through_eof() {
     assert_eq!(transcript, expected);
     drop(receipt);
 }
+
+#[test]
+fn unqualified_platforms_are_refused_for_runs_and_sessions() {
+    use platform::Platform::{Darwin, Linux, Win32};
+    for (platform, machine) in [(Darwin, "x64"), (Linux, "arm64"), (Win32, "arm64")] {
+        for (route, message) in [
+            (
+                Route::Run,
+                "Claude app_tools is pending live qualification on this worker platform.",
+            ),
+            (
+                Route::Session,
+                "Claude app_tools sessions are pending live qualification on this worker platform.",
+            ),
+        ] {
+            let failure = minimum(Provider::Claude, platform, machine, route).unwrap_err();
+            assert_eq!(failure.code, "unsupported_setting");
+            assert_eq!(failure.message, message);
+        }
+    }
+    for (platform, machine) in [(Darwin, "arm64"), (Linux, "x64"), (Win32, "x64")] {
+        for route in [Route::Run, Route::Session] {
+            assert!(minimum(Provider::Claude, platform, machine, route).is_ok());
+        }
+    }
+}
