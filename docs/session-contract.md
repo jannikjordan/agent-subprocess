@@ -406,8 +406,8 @@ Both request types accept keyword-only `approval_policy=None`, `"auto_approve"`
 or `"auto_deny"`. Omission preserves manual chat behavior. Configured ephemeral
 runs enable `auto_deny` for Claude and Codex on macOS, Linux and Windows.
 Claude configured `auto_approve` is enabled on these OS, qualified with Claude
-Code 2.1.351 and Haiku. Interactive `auto_deny` requires a qualified provider
-and OS with `approval_mode="ask"` and `session="ephemeral"`. Codex configured
+Code 2.1.351 and Haiku. Interactive `auto_deny` is enabled for
+both providers on these OS with `approval_mode="ask"` and `session="ephemeral"`. Codex configured
 `auto_approve` remains disabled. Disabled-cell errors and
 `ProviderInfo.feature_status()` use the same provider and OS cell:
 

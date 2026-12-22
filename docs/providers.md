@@ -33,7 +33,7 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Configured ephemeral run and manual approvals](configured-runs.md) [9] | S | S | S | S | S | S |
 | [Configured native answer deltas](configured-runs.md#native-delta-qualification) [9] | S | S | S | S | S | S |
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
-| [Ephemeral interactive `ask` with `auto_deny`](verification.md#interactive-approval-policy-qualification) | P | P | P | P | P | P |
+| [Ephemeral interactive `ask` with `auto_deny`](verification.md#interactive-approval-policy-qualification) | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
 | [Claude app tools](#app-tool-runs) | R | R | P | R | R | R |
