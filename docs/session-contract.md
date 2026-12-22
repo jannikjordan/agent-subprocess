@@ -284,7 +284,8 @@ async def converse(trusted_workspace, prompts):
 ### Workspace and modes
 
 Set `workspace_trusted=True` after your app has approved the workspace for
-this user. The `user_cli` profile loads the provider's user configuration
+this user. Without it, `open_session` raises `RunSettingError` before launch.
+The `user_cli` profile loads the provider's user configuration
 and applicable workspace configuration, including instruction files, hooks,
 MCP servers and plugins. The CLI can act with the access of the worker
 account and the selected mode. Launches disable telemetry and forward a
