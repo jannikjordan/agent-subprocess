@@ -907,6 +907,25 @@ Each event has a run ID, a provider, a kind and a per-run sequence number.
 Sequence gives the order observed by the library. The event stream ends with
 one `finished` event carrying a `RunResult`, including when startup fails.
 
+`event.run_id` is the correlation ID of the run. It is the same on every
+event, including each answer delta and snapshot, and equals
+`Session.run_id` and `RunResult.run_id`. An application that merges several
+runs into one stream routes text by this ID. `sequence` orders events within
+one run only. Chat events carry a `turn_id` instead.
+
+Which runs stream text depends on the route:
+
+| Route | Live answer text |
+| --- | --- |
+| Restricted Codex run | Complete snapshots only, because `codex exec --json` reports finished messages |
+| Restricted or app-only Claude run | Deltas, then a snapshot |
+| Configured Codex run | Snapshots. With [`answer_deltas=True`](#answer-deltas), deltas and then a snapshot |
+| Configured Claude run | Snapshots. With `answer_deltas=True`, deltas and then a snapshot |
+| Codex or Claude [chat](#turns-and-approvals), and app-only sessions | Deltas, then a snapshot |
+
+To stream Codex text, use a [configured run](configured-runs.md) with
+`answer_deltas=True` or a chat. Restricted Codex runs refuse the selector.
+
 | Event | Meaning |
 | --- | --- |
 | `started` | The managed launch is active. Native session metadata can arrive later. |

@@ -2645,7 +2645,9 @@ async fn configured_deltas_native_wire_barrier_snapshot_and_cancel() {
                 .filter(|f| f["kind"] == "answer_delta")
                 .collect();
             assert_eq!(deltas.len(), 1, "{provider:?}: {frames:?}");
+            assert_eq!(deltas[0]["run_id"], "configured", "{provider:?}: {frames:?}");
             let result = &frames.last().unwrap()["result"];
+            assert_eq!(result["run_id"], "configured", "{provider:?}: {frames:?}");
             assert_eq!(
                 result["status"],
                 if cancel { "cancelled" } else { "succeeded" },
@@ -2653,11 +2655,12 @@ async fn configured_deltas_native_wire_barrier_snapshot_and_cancel() {
             );
             if !cancel {
                 assert_eq!(result["text"], "Answer");
-                assert!(
-                    frames
-                        .iter()
-                        .any(|f| f["kind"] == "answer_snapshot" && f["text"] == "Answer")
-                );
+                let snapshots: Vec<_> = frames
+                    .iter()
+                    .filter(|f| f["kind"] == "answer_snapshot")
+                    .map(|f| (&f["run_id"], &f["text"]))
+                    .collect();
+                assert_eq!(snapshots, [(&json!("configured"), &json!("Answer"))], "{provider:?}: {frames:?}");
                 assert!(case.root.path().join("delta-completed").exists());
             }
         }

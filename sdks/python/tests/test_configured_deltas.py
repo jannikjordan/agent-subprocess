@@ -155,6 +155,7 @@ class PublicTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
                             async with asyncio.timeout(15):
                                 async for item in run.events():
                                     seen.append(item.kind)
+                                    self.assertEqual(item.run_id, 'd')
                                     if item.kind == 'answer_delta':
                                         self.assertEqual(item.text, 'Answer')
                                         if cancel:
