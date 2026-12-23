@@ -187,6 +187,8 @@ pub(crate) enum RecordMode {
     Text,
     Json,
     StrictJson,
+    /// Strict JSON whose records may be this long, for replayed attachments.
+    LongJson(usize),
     BoundedJson(usize),
 }
 
@@ -1748,9 +1750,12 @@ async fn read_records(
     };
     let mut reader = BufReader::with_capacity(65_536, stdout);
     let mut record = Vec::new();
-    let strict = matches!(mode, RecordMode::StrictJson | RecordMode::BoundedJson(_));
+    let strict = matches!(mode, RecordMode::StrictJson | RecordMode::LongJson(_) | RecordMode::BoundedJson(_));
     let mut total = 0;
-    let too_large = || Failure::protocol("The CLI sent a record larger than 1 MiB.");
+    let (max_record, too_large) = match mode {
+        RecordMode::LongJson(limit) => (limit, "The CLI sent a record larger than the attachment limit."),
+        _ => (MAX_RECORD, "The CLI sent a record larger than 1 MiB."),
+    };
     loop {
         let available = reader.fill_buf().await;
         // Nothing read after the deadline counts: no record, no size
@@ -1783,8 +1788,8 @@ async fn read_records(
                 return Err(Failure::protocol("The CLI exceeded the probe stdout budget.").into());
             }
         }
-        if record.len() + take > MAX_RECORD {
-            return Err(too_large().into());
+        if record.len() + take > max_record {
+            return Err(Failure::protocol(too_large).into());
         }
         record.extend_from_slice(&available[..take]);
         reader.consume(take);

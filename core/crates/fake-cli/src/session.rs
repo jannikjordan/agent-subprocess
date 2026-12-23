@@ -35,7 +35,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_WAIT_MS: u64 = 10_000;
-const MAX_LINE_BYTES: u64 = 1024 * 1024;
+/// Room for a prompt or attachments of the largest accepted size.
+const MAX_LINE_BYTES: u64 = 4 * 1024 * 1024;
 /// Input received but not yet consumed by the script, across all frames.
 const MAX_BUFFERED_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REPEAT: u64 = 100_000;

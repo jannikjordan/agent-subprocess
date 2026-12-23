@@ -26,13 +26,6 @@ pub(crate) struct Image {
     pub(crate) data: String,
 }
 
-impl Image {
-    /// Digest the source bytes before handing them to the provider.
-    pub(crate) fn digest(&self) -> Option<String> {
-        validator::base64(&self.data).map(crate::claims::sha256::hex)
-    }
-}
-
 impl std::fmt::Debug for Image {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.debug_struct("Image").finish_non_exhaustive()
@@ -106,4 +99,13 @@ pub(crate) fn unsupported() -> Failure {
         "unsupported_input",
         "Image input has no live-qualified route for this request.",
     )
+}
+
+/// Claude replaced or converted an attachment before inference.
+pub(crate) fn not_accepted() -> Failure {
+    Failure::new(
+        "unsupported_input",
+        "Claude did not accept the images unchanged. The prompt was not sent.",
+    )
+    .with_remedy("Attach valid PNG or JPEG images of at most 2,000 pixels per side.")
 }

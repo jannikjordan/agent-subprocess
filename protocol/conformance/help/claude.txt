@@ -31,6 +31,8 @@ Options:
   --disable-slash-commands
       --restricted is mentioned in a wrapped description
   --setting-sources <sources>
+  --replay-user-messages
+      --restricted is mentioned in a wrapped description
   --strict-mcp-config
       --restricted is mentioned in a wrapped description
   --mcp-config <configs...>
