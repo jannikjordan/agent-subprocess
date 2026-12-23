@@ -131,10 +131,6 @@ class AppToolsTest(unittest.TestCase):
         self.assertEqual(finished.result.tool_inventory.native_tools, ())
         self.assertIsNone(finished.result.auth_source)
 
-    def test_auth_source_deferral_is_documented(self):
-        providers = (REPOSITORY / "docs/providers.md").read_text(encoding="utf-8")
-        self.assertIn("App-tool runs currently return `None` for `auth_source`.", providers)
-
     def test_rejects_unsolicited_terminal_inventory(self):
         inbound = InboundFrames("run", "claude")
         self.send(inbound, type="hello", protocol=1, core_version="0.11.0", features=["tool_inventory"])

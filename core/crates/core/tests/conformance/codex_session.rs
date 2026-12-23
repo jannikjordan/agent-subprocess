@@ -4,6 +4,8 @@ use super::{
 use super::{Value, hooks_ignored, json, observations, write_scenario};
 use std::time::{Duration, Instant};
 
+#[path = "codex_session/auth_source.rs"]
+mod auth_source;
 #[path = "codex_session/interactions.rs"]
 mod interactions;
 #[path = "codex_session/turn_usage.rs"]

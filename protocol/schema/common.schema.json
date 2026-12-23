@@ -786,7 +786,8 @@
         "native_session_id": {
           "description": "The provider session the CLI stored, once known, so the app can resume it.",
           "$ref": "#/$defs/optional_string"
-        }
+        },
+        "auth_source": {"$ref": "#/$defs/auth_source"}
       },
       "if": {
         "properties": {

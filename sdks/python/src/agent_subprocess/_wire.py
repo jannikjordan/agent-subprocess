@@ -1241,7 +1241,7 @@ _APP_TOOL = Field(_is_object, required=False, inner=_ClosedMembers({
     "phase": Field(_one_of("call", "result", "denied")),
     "is_error": Field(_is_bool, required=False),
 }))
-_AUTH_SOURCE = Field(_one_of("subscription", "api_key"), required=False, unique=True)
+_AUTH_SOURCE = Field(_one_of(*_protocol_tables.AUTH_SOURCES), required=False, unique=True)
 _RESULT = {
     "auth_source": _AUTH_SOURCE,
     "tool_inventory": _TOOL_INVENTORY,

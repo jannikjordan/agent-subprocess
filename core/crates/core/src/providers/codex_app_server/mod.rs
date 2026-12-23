@@ -324,8 +324,7 @@ impl ThreadSettings {
     /// Verify the subscription provider, native tier shape and instruction sources.
     /// Preferences do not change the provider/account route. Sources stay private.
     fn attest_configured(result: &Value) -> Result<(), AttestationRefusal> {
-        // Codex 0.178.0 always serializes both providers.
-        if result["modelProvider"] != "openai" || result["thread"]["modelProvider"] != "openai" {
+        if !openai_route(result) {
             return Err(AttestationRefusal::ModelProvider);
         }
         if !result.get("serviceTier").is_some_and(|v| {
@@ -398,6 +397,12 @@ impl ThreadSettings {
         }
         Ok(())
     }
+}
+
+/// Whether an opened thread uses the provider that the Codex account signs in to.
+fn openai_route(opened: &Value) -> bool {
+    // Codex 0.178.0 always serializes both providers.
+    opened["modelProvider"] == "openai" && opened["thread"]["modelProvider"] == "openai"
 }
 
 #[cfg(test)]

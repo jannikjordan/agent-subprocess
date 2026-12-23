@@ -204,6 +204,7 @@ impl AppServer {
         stop: &Stop,
     ) -> Result<()> {
         loop {
+            events.account(crate::auth::Evidence::restart);
             let store = self.store.clone();
             tokio::select! {
                 biased;
@@ -332,6 +333,7 @@ struct Connection<'a> {
     answer_deltas: bool,
     /// The subscription plan this connection proved; later account reports must match it.
     account_plan: Option<String>,
+    chat_account: ChatAccount,
     empty_baseline: Totals,
     resume_usage: Option<ResumeUsage>,
     interactive_usage: InteractiveUsage,
@@ -448,13 +450,18 @@ impl<'a> Connection<'a> {
         let reader = rpc::Reader::new(BufReader::new(stdout));
         let writer = rpc::Writer::new(stdin);
         let mut unsupported = Vec::new();
+        let mut chat_account = ChatAccount::default();
         let (reader, writer, initialize) =
-            rpc::initialize(reader, writer, startup, true, |event| {
-                if let Received::UnsupportedRequest { method } = event
-                    && unsupported.len() < CONTROL_QUEUE
-                {
+            rpc::initialize(reader, writer, startup, true, |event| match event {
+                Received::UnsupportedRequest { method } if unsupported.len() < CONTROL_QUEUE => {
                     unsupported.push(method);
                 }
+                Received::Message(message)
+                    if !server.configured && chat_account.consistent(&message, "") == Some(false) =>
+                {
+                    events.account(crate::auth::Evidence::revoke);
+                }
+                _ => {}
             })
             .await
             .map_err(|error| {
@@ -483,6 +490,7 @@ impl<'a> Connection<'a> {
             configured: server.configured,
             answer_deltas: server.answer_deltas,
             account_plan: None,
+            chat_account,
             empty_baseline: Totals::default(),
             resume_usage: None,
             interactive_usage: InteractiveUsage::default(),
@@ -578,6 +586,8 @@ impl<'a> Connection<'a> {
             .settings
             .attest(&opened)
             .map_err(AttestationRefusal::failure)?;
+        connection.chat_account.openai_route = super::openai_route(&opened);
+        connection.confirm_account();
         if request.ephemeral
             && (opened["thread"]["ephemeral"] != true
                 || opened["thread"].get("path") != Some(&Value::Null))
@@ -915,8 +925,28 @@ impl<'a> Connection<'a> {
                 self.expired_probe = None;
                 continue;
             }
+            self.observe_account(&message);
             approvals::cap_permission_request(&mut message);
             return Ok(message);
+        }
+    }
+
+    /// Collect account evidence for a chat result. A chat accepts any account,
+    /// so nothing here refuses or delays it. Configured runs check their own.
+    fn observe_account(&mut self, message: &Message) {
+        if self.configured {
+            return;
+        }
+        match self.chat_account.consistent(message, &self.thread) {
+            Some(true) => self.confirm_account(),
+            Some(false) => self.events.account(crate::auth::Evidence::revoke),
+            None => {}
+        }
+    }
+
+    fn confirm_account(&self) {
+        if self.chat_account.openai_route && let Some(plan) = &self.chat_account.plan {
+            self.events.account(|account| account.confirm(Some(plan)));
         }
     }
 
@@ -1809,6 +1839,54 @@ fn one_turn_close(events: &ProviderEvents, diagnostic: Option<&process::CloseDia
         .map_or(budget, |until| until.min(budget))
 }
 
+/// What Codex tells a chat about its account, which the chat never asks for.
+#[derive(Default)]
+struct ChatAccount {
+    plan: Option<String>,
+    /// The opened thread uses the OpenAI provider that the account belongs to.
+    openai_route: bool,
+}
+
+impl ChatAccount {
+    /// Whether `message` agrees with one subscription, or `None` if it says
+    /// nothing about the account.
+    fn consistent(&mut self, message: &Message, thread: &str) -> Option<bool> {
+        let accepted = |failure: Option<Failure>| {
+            failure.is_none_or(|failure| !crate::auth::invalidates_source(failure.code))
+        };
+        let (method, params) = match message {
+            Message::Notification { method, params } => {
+                (method.as_str(), params.as_ref().unwrap_or(&Value::Null))
+            }
+            // The session can stop before it reports a rejected request.
+            Message::Error { error, .. } => {
+                return (!accepted(Some(remote_failure(error, None)))).then_some(false);
+            }
+            _ => return None,
+        };
+        match method {
+            "account/updated" | "account/login/completed" => Some(match &self.plan {
+                Some(plan) => account_drift(plan, message).is_ok(),
+                None => {
+                    self.plan = (method == "account/updated")
+                        .then(|| crate::auth::codex_reported_plan(params))
+                        .flatten();
+                    self.plan.is_some()
+                }
+            }),
+            _ if params["threadId"] != thread => None,
+            SETTINGS_UPDATED => Some(
+                params["threadSettings"]
+                    .get("modelProvider")
+                    .is_none_or(|provider| provider == "openai"),
+            ),
+            "turn/completed" => Some(accepted(turn_failure(&params["turn"]["error"]))),
+            "error" if params["willRetry"] != true => Some(accepted(turn_failure(&params["error"]))),
+            _ => None,
+        }
+    }
+}
+
 /// Configured runs keep the account `account/read` proved. Any other account
 /// report fails closed, through the same path as settings drift.
 fn account_drift(plan: &str, message: &Message) -> std::result::Result<(), Failure> {
@@ -2029,6 +2107,23 @@ fn remote_failure(error: &RemoteError, resume: Option<&str>) -> Failure {
         .and_then(|id| missing_session_failure(Provider::Codex, &error.message, id))
         .or_else(|| super::super::recognized_error(&error.message))
         .unwrap_or_else(|| Failure::new("provider_error", "Codex rejected an App Server request."))
+}
+
+#[cfg(test)]
+mod chat_account_tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_request_contradicts_the_account_only_for_its_sign_in() {
+        for (text, expected) in [
+            ("401 Unauthorized", Some(false)),
+            ("no active turn to interrupt", None),
+        ] {
+            let frame = json!({"id":7,"error":{"code":-32603,"message":text}}).to_string();
+            let message = Message::decode(frame.as_bytes()).unwrap();
+            assert_eq!(ChatAccount::default().consistent(&message, "thread"), expected, "{text}");
+        }
+    }
 }
 
 #[cfg(test)]

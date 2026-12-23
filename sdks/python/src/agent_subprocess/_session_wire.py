@@ -13,6 +13,7 @@ from ._wire import (
     Field,
     Hello,
     WireError,
+    _AUTH_SOURCE,
     _argv,
     _bad_frame,
     _bad_request,
@@ -395,7 +396,7 @@ _EVENT = {
 _FINISHED = {
     "session": Field(_is_object, inner={
         **_IDENTITY, "status": Field(_one_of(*tables.SESSION_STATUSES)),
-        "error": _ERROR, "native_session_id": _NATIVE,
+        "error": _ERROR, "native_session_id": _NATIVE, "auth_source": _AUTH_SOURCE,
     }),
     "result": _FORBIDDEN,
     "providers": _FORBIDDEN,

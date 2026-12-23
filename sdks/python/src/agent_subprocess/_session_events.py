@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any, Literal
 
-from ._models import Provider, RunUsage, _restore_slots
+from ._models import AuthSource, Provider, RunUsage, _restore_slots
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +58,9 @@ class SessionResult:
     status: str
     error: SessionFailure | None
     native_session_id: str | None = field(repr=False)
+    auth_source: AuthSource | None = None
+
+    __setstate__ = _restore_slots
 
 
 def _event_slots(event):

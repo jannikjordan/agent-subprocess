@@ -148,7 +148,7 @@ PUBLIC_SESSION = keys(
     control=keys("touch_after_result"),
     expect=keys(
         "sdk_first_write", "provider_launched", "events",
-        result=keys("status", error=keys("code", "reason")),
+        result=keys("status", "auth_source", error=keys("code", "reason")),
         core=keys("stdin", "reaped_by_sdk"),
     ),
 )

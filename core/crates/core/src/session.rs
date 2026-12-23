@@ -334,6 +334,7 @@ struct ProviderState {
     draining: bool,
     input_closed: bool,
     graceful_close_deadline: Option<Instant>,
+    account: crate::auth::Evidence,
 }
 
 impl Default for ProviderState {
@@ -350,6 +351,7 @@ impl Default for ProviderState {
             draining: false,
             input_closed: false,
             graceful_close_deadline: None,
+            account: crate::auth::Evidence::default(),
         }
     }
 }
@@ -475,10 +477,19 @@ impl ProviderEvents {
         Ok(())
     }
 
+    /// Update the account evidence at once. A queued event could be lost
+    /// behind a cancel and leave a contradicted value in the result.
+    pub(crate) fn account(&self, update: impl FnOnce(&mut crate::auth::Evidence)) {
+        update(&mut self.gate.lock().unwrap().account);
+    }
+
     pub(crate) async fn send(&self, mut event: ProviderEvent) -> Result<()> {
-        if matches!(event, ProviderEvent::Failed(_)) {
+        if let ProviderEvent::Failed(error) = &event {
             // Stop provider writes even when the event queue delays delivery.
             self.stop_grants(u64::MAX);
+            if crate::auth::invalidates_source(error.code) {
+                self.account(crate::auth::Evidence::revoke);
+            }
         }
         // A report carrying a native ID is acknowledged only after the driver
         // owns that ID. A provider may otherwise write before the report is consumed.
@@ -1126,7 +1137,7 @@ async fn run_open(
         Ok(Some((adapter, request, startup, claim, modes)))
     }
     .await;
-    let (outcome, native_id) = match prepared {
+    let (outcome, native_id, auth_source) = match prepared {
         Ok(Some((adapter, request, startup, claim, modes))) => {
             let (events_tx, mut events) = mpsc::channel(protocol::WRITER_QUEUE);
             let gate = Arc::new(Mutex::new(ProviderState {
@@ -1231,10 +1242,11 @@ async fn run_open(
             let outcome = outcome.and(transport.admission_dir.as_deref().map_or(Ok(()), |dir| {
                 scripted::record_admitted(dir, &session.commands)
             }));
-            (outcome, session.native_id)
+            let auth_source = session.gate.lock().unwrap().account.source();
+            (outcome, session.native_id, auth_source)
         }
-        Ok(None) => (Ok(()), Value::Null),
-        Err(error) => (Err(error), Value::Null),
+        Ok(None) => (Ok(()), Value::Null, None),
+        Err(error) => (Err(error), Value::Null, None),
     };
     if one_turn::complete(outcome.as_ref().err()) {
         return;
@@ -1245,10 +1257,16 @@ async fn run_open(
         Some("cancelled") => "cancelled",
         Some(_) => "failed",
     };
-    writer.finish_session(json!({
+    let auth_source =
+        crate::auth::result_source(auth_source, outcome.as_ref().err().map(|error| error.code));
+    let mut result = json!({
         "session_ref": id.run_id, "provider": id.provider.name(), "status": status,
         "error": outcome.err().map(|error| error.to_json()), "native_session_id": native_id,
-    }));
+    });
+    if let Some(source) = auth_source {
+        result[crate::auth::AUTH_SOURCE] = json!(source);
+    }
+    writer.finish_session(result);
 }
 
 struct Command {
@@ -2853,6 +2871,25 @@ mod tests {
             next_mode: None,
         });
         test(session, controls, provider, rx, signal);
+    }
+
+    #[test]
+    fn a_reported_sign_in_failure_revokes_the_source_before_it_is_consumed() {
+        for (code, expected) in [
+            ("provider_error", Some(crate::auth::AuthSource::Subscription)),
+            ("auth_required", None),
+            ("subscription_required", None),
+            ("auth_check_failed", None),
+        ] {
+            with_request_turn(None, None, |_, _, provider, _, _| {
+                provider.account(|account| account.confirm(None));
+                runtime()
+                    .block_on(provider.send(ProviderEvent::Failed(Failure::new(code, "Synthetic."))))
+                    .unwrap();
+                // A cancel can still end the session before it reads the failure.
+                assert_eq!(provider.gate.lock().unwrap().account.source(), expected, "{code}");
+            });
+        }
     }
 
     #[test]
