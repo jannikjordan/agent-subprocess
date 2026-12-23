@@ -18,6 +18,11 @@ const BASE_RUN: Needs = Needs {
 };
 const ID: &str = "00000000-0000-4000-8000-00000000c1a0";
 
+/// How long a fake process waits for its next frame or for the end of its
+/// input. It must outlive every run: one that gives up earlier is really gone,
+/// and the core reports that instead of the expected outcome.
+const PATIENCE_MS: u64 = 60_000;
+
 struct Fake {
     _root: TemporaryDirectory,
     directory: PathBuf,
@@ -41,14 +46,14 @@ impl Fake {
                 "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro",
                     "configDirectory": directory.join("credentials"),
             }},
-            "session": {"script": script, "eof_timeout_ms": 4000, "allow_unexpected": true},
+            "session": {"script": script, "eof_timeout_ms": PATIENCE_MS, "allow_unexpected": true},
         }).to_string()).unwrap();
         fs::create_dir(directory.join("credentials")).unwrap();
         fs::write(
             directory.join("server.json"),
             json!({
                 "observe": "server.jsonl",
-                "session": {"script": serving(), "eof_timeout_ms": 4000, "allow_unexpected": true},
+                "session": {"script": serving(), "eof_timeout_ms": PATIENCE_MS, "allow_unexpected": true},
             })
             .to_string(),
         )
@@ -267,6 +272,17 @@ fn released() -> Vec<Value> {
         poll,
     ]);
     script
+}
+
+/// Add a turn and answer the status request that [`released`] holds open only
+/// after it. The core sends one every [`POLL`] and waits for the reply, so a
+/// turn without a held request must not take longer than that.
+fn play(fake: &Fake, turn: impl IntoIterator<Item = Value>) {
+    update(fake, |scenario| {
+        let script = scenario["session"]["script"].as_array_mut().unwrap();
+        script.extend(turn);
+        script.push(response(json!({"mcpServers":[server("connected")]})));
+    });
 }
 
 /// Let the app server answer one call.
@@ -726,20 +742,9 @@ async fn app_tools_heartbeats_do_not_count_as_informational_records() {
     count_informational("keep_alive", &mut ignored).unwrap();
     assert_eq!(ignored, MAX_IGNORED);
 
-    let mut script = starting();
-    script.extend([
-        response(json!({"mcpServers":[server("connected")]})),
-        json!({"expect":{"type":"user"}}),
-    ]);
-    let fake = Fake::new(script);
-    update(&fake, |scenario| {
-        let steps = scenario["session"]["script"].as_array_mut().unwrap();
-        steps.extend([
-            init(&fake, &[]),
-            json!({"send":{"type":"keep_alive"}}),
-            result(),
-        ]);
-    });
+    let fake = Fake::new(released());
+    let heartbeat = json!({"send":{"type":"keep_alive"}});
+    play(&fake, [init(&fake, &[]), heartbeat, result()]);
     let (result, _) = fake.run().await;
     assert_eq!(result["status"], "succeeded", "{result:?}");
 }
@@ -807,105 +812,95 @@ async fn app_tools_turn_refuses_conflicting_calls_pending_eof_and_live_drift() {
         "synthetic",
         "timeout",
     ] {
-        let mut script = starting();
-        script.extend([
-            response(json!({"mcpServers":[server("connected")]})),
-            json!({"expect":{"type":"user"}}),
-        ]);
-        let fake = Fake::new(script);
+        let fake = Fake::new(released());
         let mut tool =
             json!({"type":"tool_use","id":"toolu_1","name":"mcp__app__ping","input":{"n":1}});
         let mut settlement =
             json!({"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":"One"});
         let wrap = |kind, block| json!({"send":{"type":kind,"message":{"content":[block]}}});
-        update(&fake, |scenario| {
-            let steps = scenario["session"]["script"].as_array_mut().unwrap();
-            steps.extend([init(&fake, &[]), wrap("assistant", tool.clone())]);
-            match case {
-                "input_conflict" => {
-                    tool["input"]["n"] = json!(2);
-                    steps.push(wrap("assistant", tool));
-                }
-                "unrequested_success" => steps.extend([wrap("user", settlement), result()]),
-                "unanswered_success" => steps.extend([
-                    call("c1", "toolu_1", "ping"),
-                    wrap("user", settlement),
-                    result(),
-                ]),
-                "result_conflict" => {
-                    settlement["is_error"] = json!(true);
-                    steps.push(wrap("user", settlement.clone()));
-                    settlement["content"] = json!("Two");
-                    steps.push(wrap("user", settlement));
-                }
-                "denial_after_success" => {
-                    steps.extend([
-                        call("c1", "toolu_1", "ping"),
-                        answer("c1", json!({"id":"c1", "result":{}})),
-                        wrap("user", settlement.clone()),
-                    ]);
-                    let mut terminal = result();
-                    terminal["send"]["permission_denials"] =
-                        json!([{"tool_name":"mcp__app__ping","tool_use_id":"toolu_1"}]);
-                    steps.push(terminal);
-                }
-                "partial_settlement" => {
-                    steps.push(json!({"send":{"type":"stream_event","event":{
-                        "type":"content_block_start","content_block":settlement
-                    }}}));
-                    steps.push(result());
-                }
-                "wrong_prompt_uuid" => {
-                    settlement["is_error"] = json!(true);
-                    steps.push(wrap("user", settlement));
-                    let mut terminal = result();
-                    terminal["send"]["user_message_uuid"] = json!(ID);
-                    steps.push(terminal);
-                }
-                "wrong_assistant_model" => {
-                    steps.push(json!({"send":{"type":"assistant","message":{
-                        "model":"claude-opus-4-7","content":[{"type":"text","text":"Never deliver"}]
-                    }}}))
-                }
-                "wrong_stream_model" => steps.push(json!({"send":{"type":"stream_event","event":{
-                    "type":"message_start","message":{"model":"claude-opus-4-7","content":[]}
-                }}})),
-                "pending" => steps.push(result()),
-                "drift" => steps.extend([
-                    expect("mcp_status"),
-                    response(json!({"mcpServers":[server("disconnected")]})),
-                ]),
-                "vanished" => {
-                    steps.extend([expect("mcp_status"), response(json!({"mcpServers":[]}))])
-                }
-                "control" => steps.push(json!({"send":{"type":"control_request",
-                    "request_id":"c9", "request":{"subtype":"synthetic"}}})),
-                "background" => steps.push(
-                    json!({"send":{"type":"system","subtype":"task_started","session_id":ID}}),
-                ),
-                // The CLI reports an API error in its own words.
-                "synthetic" => {
-                    settlement["is_error"] = json!(true);
-                    steps.push(wrap("user", settlement));
-                    steps.push(json!({"send":{"type":"assistant","message":{
-                        "model":"<synthetic>","content":[{"type":"text","text":"Synthetic"}]
-                    }}}));
-                    let mut terminal = result();
-                    terminal["send"]["is_error"] = json!(true);
-                    steps.push(terminal);
-                }
-                "mode" => steps.push(
-                    json!({"send":{"type":"system","subtype":"status","permissionMode":"default"}}),
-                ),
-                "timeout" => {
-                    let mut terminal = result();
-                    terminal["send"]["subtype"] = json!("error_mcp_timeout");
-                    terminal["send"]["is_error"] = json!(true);
-                    steps.push(terminal);
-                }
-                _ => unreachable!(),
+        let mut steps = vec![init(&fake, &[]), wrap("assistant", tool.clone())];
+        match case {
+            "input_conflict" => {
+                tool["input"]["n"] = json!(2);
+                steps.push(wrap("assistant", tool));
             }
-        });
+            "unrequested_success" => steps.extend([wrap("user", settlement), result()]),
+            "unanswered_success" => steps.extend([
+                call("c1", "toolu_1", "ping"),
+                wrap("user", settlement),
+                result(),
+            ]),
+            "result_conflict" => {
+                settlement["is_error"] = json!(true);
+                steps.push(wrap("user", settlement.clone()));
+                settlement["content"] = json!("Two");
+                steps.push(wrap("user", settlement));
+            }
+            "denial_after_success" => {
+                steps.extend([
+                    call("c1", "toolu_1", "ping"),
+                    answer("c1", json!({"id":"c1", "result":{}})),
+                    wrap("user", settlement.clone()),
+                ]);
+                let mut terminal = result();
+                terminal["send"]["permission_denials"] =
+                    json!([{"tool_name":"mcp__app__ping","tool_use_id":"toolu_1"}]);
+                steps.push(terminal);
+            }
+            "partial_settlement" => {
+                steps.push(json!({"send":{"type":"stream_event","event":{
+                    "type":"content_block_start","content_block":settlement
+                }}}));
+                steps.push(result());
+            }
+            "wrong_prompt_uuid" => {
+                settlement["is_error"] = json!(true);
+                steps.push(wrap("user", settlement));
+                let mut terminal = result();
+                terminal["send"]["user_message_uuid"] = json!(ID);
+                steps.push(terminal);
+            }
+            "wrong_assistant_model" => {
+                steps.push(json!({"send":{"type":"assistant","message":{
+                    "model":"claude-opus-4-7","content":[{"type":"text","text":"Never deliver"}]
+                }}}))
+            }
+            "wrong_stream_model" => steps.push(json!({"send":{"type":"stream_event","event":{
+                "type":"message_start","message":{"model":"claude-opus-4-7","content":[]}
+            }}})),
+            "pending" => steps.push(result()),
+            "drift" => {
+                steps.push(response(json!({"mcpServers":[server("disconnected")]})))
+            }
+            "vanished" => steps.push(response(json!({"mcpServers":[]}))),
+            "control" => steps.push(json!({"send":{"type":"control_request",
+                "request_id":"c9", "request":{"subtype":"synthetic"}}})),
+            "background" => steps.push(
+                json!({"send":{"type":"system","subtype":"task_started","session_id":ID}}),
+            ),
+            // The CLI reports an API error in its own words.
+            "synthetic" => {
+                settlement["is_error"] = json!(true);
+                steps.push(wrap("user", settlement));
+                steps.push(json!({"send":{"type":"assistant","message":{
+                    "model":"<synthetic>","content":[{"type":"text","text":"Synthetic"}]
+                }}}));
+                let mut terminal = result();
+                terminal["send"]["is_error"] = json!(true);
+                steps.push(terminal);
+            }
+            "mode" => steps.push(
+                json!({"send":{"type":"system","subtype":"status","permissionMode":"default"}}),
+            ),
+            "timeout" => {
+                let mut terminal = result();
+                terminal["send"]["subtype"] = json!("error_mcp_timeout");
+                terminal["send"]["is_error"] = json!(true);
+                steps.push(terminal);
+            }
+            _ => unreachable!(),
+        }
+        play(&fake, steps);
         if case == "denial_after_success" {
             answering(&fake);
         }
@@ -1343,15 +1338,8 @@ async fn app_tools_store_change_after_the_login_check_never_starts_claude() {
 #[tokio::test]
 async fn app_tools_accepts_a_missing_store_that_claude_creates() {
     // macOS keeps the login in the Keychain, so the directory can be absent.
-    let mut script = released();
-    script.truncate(script.len() - 1);
-    let fake = Fake::new(script);
-    update(&fake, |scenario| {
-        scenario["session"]["script"]
-            .as_array_mut()
-            .unwrap()
-            .extend([init(&fake, &[]), result()])
-    });
+    let fake = Fake::new(released());
+    play(&fake, [init(&fake, &[]), result()]);
     let store = fake.directory.join("credentials");
     fs::remove_dir(&store).unwrap();
     let result = run_with_store_change(&fake, move || fs::create_dir(&store).unwrap()).await;
@@ -1407,15 +1395,8 @@ async fn app_tools_redirected_missing_store_never_starts_claude() {
 #[tokio::test]
 async fn app_tools_cancel_during_final_settlement_never_reports_success() {
     use crate::run_test_hooks::{SETTLEMENT, SettlementGate};
-    let mut script = released();
-    script.truncate(script.len() - 1);
-    let fake = Fake::new(script);
-    update(&fake, |scenario| {
-        scenario["session"]["script"]
-            .as_array_mut()
-            .unwrap()
-            .extend([init(&fake, &[]), result()])
-    });
+    let fake = Fake::new(released());
+    play(&fake, [init(&fake, &[]), result()]);
     let (entered, settling) = tokio::sync::oneshot::channel();
     let (resume, held) = tokio::sync::oneshot::channel();
     let gate = std::cell::RefCell::new(Some(SettlementGate {
