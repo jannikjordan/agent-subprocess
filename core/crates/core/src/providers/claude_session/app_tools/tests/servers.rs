@@ -126,6 +126,21 @@ async fn app_tools_stops_a_healthy_server_when_its_peer_never_starts() {
 }
 
 #[tokio::test]
+async fn app_tools_reports_a_server_that_exits_after_its_startup_beside_a_starting_peer() {
+    let mut leaving = serving();
+    leaving.extend([waiting_for("two.pid"), json!({"exit":0})]);
+    let fake = starting_with(leaving, hanging(), true);
+    // Waiting for the peer would end as `timed_out` instead.
+    let limit = json!({"startup_timeout_seconds":15.0});
+    let (finished, _) = chat_with(&fake, limit, &[]).await;
+    assert_eq!(finished["session"]["status"], "failed", "{finished}");
+    let error = &finished["session"]["error"];
+    assert_eq!(error["reason"], "app_server_startup", "{finished}");
+    assert_eq!(transcript(&fake), Vec::<Value>::new());
+    assert_named_servers_gone(&fake);
+}
+
+#[tokio::test]
 async fn app_tools_ending_a_run_stops_both_servers_with_calls_in_flight() {
     let received = || vec![waiting_for("one-received"), waiting_for("two-received")];
     for (case, status, last) in [

@@ -793,7 +793,9 @@ async fn connect<'a>(
         replies.push(link.replies);
     }
     // A failed server ends the shared fence, so its peers cannot finish their
-    // startup. Report its failure at once instead of their missing one.
+    // startup. Report its failure at once instead of their missing one. This
+    // also covers a server that exits after it has offered its tools.
+    let mut over = Box::pin(fence.over());
     poll_fn(|cx| {
         for (offer, catalog) in &mut offers {
             if catalog.is_none()
@@ -808,7 +810,8 @@ async fn connect<'a>(
         if offers.iter().all(|(_, catalog)| catalog.is_some()) {
             Poll::Ready(Ok(()))
         } else {
-            Poll::Pending
+            // Polled last, so a server's own failure takes precedence.
+            over.as_mut().poll(cx).map(|()| Err(server_error(false).into()))
         }
     })
     .await?;
