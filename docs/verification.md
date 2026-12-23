@@ -1923,6 +1923,41 @@ returns the accepted messages and
 compaction off. The zero-turn result of a held message is observed behavior,
 so the core checks it on every run.
 
+### Codex images
+
+Codex image input stays closed on every system until these rows pass there.
+They run with `gpt-6-luna` at low effort.
+
+| Row | What must happen | macOS | Linux | Windows |
+| --- | --- | --- | --- | --- |
+| Stills | One PNG, one JPEG, portrait, four with a repeated one, about 1.5 MiB of base64 and one over 2,048 pixels are answered in order. | Pending | Pending | Pending |
+| Refusals | A broken still, a cancel during the hold and a withheld confirmation send no prompt. | Pending | Pending | Pending |
+| Defaults | An omitted model and effort come from the catalog. | Pending | Pending | Pending |
+| Long turn | A turn over 60 seconds after the release still succeeds. | Pending | Pending | Pending |
+| Residue | No file under `CODEX_HOME` or the temporary folder holds the images, the prompt or the instructions, and `config.toml` is unchanged. | Pending | Pending | Pending |
+| MCP and `notify` canary | Neither runs in an isolated thread, and both run in the control. | Pending | Pending | Pending |
+| Hook canary | Trusted user hooks do not run in an isolated thread, and run in the control. | Not run | Pending | Pending |
+| Pins through the product | A user configuration that inflates or compacts images has no effect. | Not run | Pending | Not run |
+| Managed hook | It runs, and the image run is answered. | Not run | Pending | Not run |
+
+There is no hook canary on macOS, because it would change the owner's Codex
+configuration. The evidence there is a spike with codex-cli 0.180.0, in
+which the trusted user hooks ran in no isolated thread and twice in the
+control, and the Codex source.
+
+On December 23, 2026 direct App Server runs on a lab Linux host with
+codex-cli 0.180.0 checked the three configuration overrides against a user
+configuration with the opposite values. Four stills with 112 KB of base64
+came back as a record of 49.5 MB without the overrides and unchanged with
+them. The user values compacted the thread before the prompt and after the
+answer, and the overrides prevented both. Codex still reported the
+compacted turns as completed, so the core stops on the compaction itself.
+
+Models other than `gpt-6-luna` are not live-tested. The refusal for models
+without image input is covered by fake App Server tests only.
+
+### Image rows with other features
+
 Combining images with the usage guard stays closed. It needs proof that quota
 expiry prevents delivery while the prompt write is blocked, and on Windows
 that the deadline holds through completion of the overlapped pipe write.
