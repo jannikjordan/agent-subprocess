@@ -1282,6 +1282,10 @@ What a Claude reading proves:
   stored. If someone switches between organizations of one account and
   Claude does not store a new profile time, a reading of the previous
   organization can pass for up to 90 seconds.
+- Claude also renews that profile time now and then without a sign-in. The
+  cached reading is then older than the profile, and guarded runs return
+  `usage_unavailable` until Claude fetches its usage again, for up to about
+  a minute. Retry the run after that.
 - The account, the credential backend and the endpoint of the run are
   Claude's own statements. If Claude reports an API key as the source of
   the run, the core stops it. That report arrives after the prompt was

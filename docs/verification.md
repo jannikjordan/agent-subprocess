@@ -1830,15 +1830,26 @@ provider needs these rows for every window it opens:
 
 These rows passed on December 23, 2026 on macOS 27.2 (arm64), Linux
 (x86-64) and Windows 11 (x64) with Claude Code 2.1.357 and codex-cli
-0.180.0. The Claude account on Linux and Windows reported both windows, so
-no missing window was observed there. The old record covers an unavailable
-reading under both policies. The first Claude run on Linux and Windows
-started without a usage record and passed with a new one. Refusals took
-about 2 seconds on Codex and 0.3 to 1.6 seconds on Claude.
+0.180.0, each with a build of `067781c8`. The Claude account on Linux and
+Windows reported both windows, so no missing window was observed there. An
+old record refuses under both policies. In an earlier build, the first Claude
+run on Linux and Windows started without a usage record and passed with a new
+one. Refusals took about 2 to 3 seconds on Codex and 0.4 to 3 seconds on
+Claude.
 
 The Codex account check no longer uses an empty state directory. With one,
 App Server indexed all saved sessions again before it answered: 8 to 10
 seconds on a Mac with 661 sessions, 0.1 to 0.2 seconds with Codex's own.
+On all three systems, four inventories with usage ran next to an active
+`codex exec`. Each took 1.6 to 2.7 seconds, and the session finished
+normally without a database or lock message.
+
+Six guarded Claude runs over about 80 seconds passed on each system with
+cached readings. On Linux, a stored profile time set back by three days made
+Claude refresh its profile. The run that did so passed. Guarded runs in the
+following 20 seconds returned `usage_unavailable`, because the cached reading
+was older than the new profile time. Claude did not refresh a profile that
+was 16 hours old.
 
 Not proven: that `codex exec` uses the account that App Server reported,
 that Claude's `.claude.json` is unmodified, and the windows marked as not
@@ -1889,9 +1900,9 @@ numbers, while the records have to be right on every try.
 
 On December 23, 2026 every row passed on macOS (arm64), on a lab Linux host
 (x86-64) and on a lab Windows host (x64), with Claude Code 2.1.357, which
-resolved `haiku` to `claude-haiku-5-5`. Each host used a release build of
-`0fd36482` with a provisional route row. The answered rows took 1 to 3
-seconds.
+resolved `haiku` to `claude-haiku-5-5`. Linux and Windows used release
+builds of `f9e65ac5`, macOS a build of `067781c8`. The answered rows took
+1 to 3 seconds.
 
 On macOS Haiku misread some stills, and sometimes answered one still with
 the same number twice. The records of those runs show one image and one
