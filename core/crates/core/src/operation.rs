@@ -10,7 +10,7 @@ use crate::evidence::{self, RunOptIn, RunRoute};
 use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::image_input::{self, validator};
-use crate::usage_headroom::{self, Guard};
+use crate::usage_headroom::{self, Guard, Route as GuardRoute};
 use crate::platform::schema_file::{SchemaFile, profile_directory::ProfileDirectory};
 use crate::platform::{self, Platform};
 use crate::process::{
@@ -763,6 +763,10 @@ async fn execute(
         },
     };
     let (_, session) = selection;
+    let guard = match &request.usage_guard {
+        Some(guard) => Some((guard, GuardRoute::select(request.provider).ok_or_else(usage_headroom::unsupported)?)),
+        None => None,
+    };
     let media = if image_route.is_some() {
         Some(validator::validate(&request.images, &cwd, stop, deadline, cleanup).await?)
     } else {
@@ -770,6 +774,8 @@ async fn execute(
     };
     let mut run = if image_route.is_some() {
         claude_session::images::launch(settings.model, settings.effort)
+    } else if reads_own_usage(request) {
+        claude_launch(selection.0, settings.model, settings.effort, "stream-json", selection.1)
     } else {
         run_launch(&settings, &cwd, selection)?
     };
@@ -838,6 +844,8 @@ async fn execute(
         }
         if let Some(route) = image_route {
             installation.require_image_version(route.minimum).await?;
+        } else if let Some((_, route)) = &guard {
+            installation.require_version(route.minimum, usage_headroom::FEATURE).await?;
         }
         if request.usage_guard.is_none() {
             check_subscription(
@@ -876,10 +884,24 @@ async fn execute(
         }
         command
     };
-    let guard = if let Some(guard) = &request.usage_guard {
+    if let Some((guard, route)) = &guard
+        && reads_own_usage(request)
+    {
+        let policy = claude_session::guarded::Policy {
+            guard: (*guard).clone(),
+            route: route.clone(),
+            state: crate::auth::guard::claude_state(&argv, &cwd, stop, deadline, cleanup).await?,
+            readings: Arc::default(),
+            stop: stop.clone(),
+            deadline,
+        };
+        return Box::pin(run_guarded_claude(policy, &run_command, &cwd, prompt, state, cleanup)).await;
+    }
+    let guard = if let Some((guard, route)) = guard {
         let admission = crate::auth::guard::preflight(
-            request.provider, &argv, probe_directory.path(), &cwd, guard, stop, deadline, cleanup,
+            request.provider, &argv, probe_directory.path(), &cwd, guard, &route, stop, deadline, cleanup,
         ).await?;
+        state.auth_source = Some(AuthSource::Subscription);
         state.usage_readings = admission.readings(guard, usage_headroom::Clock::now());
         guard.admit(&state.usage_readings)?;
         Some((guard.clone(), Arc::new(admission)))
@@ -936,7 +958,7 @@ async fn execute(
             invocation, &mut on_record, &held_stop, deadline, Some(&mut started), &settle,
         ));
         let exit = claude_session::images::within_acceptance(
-            child, |visit| visit(&mut turn.lock().unwrap().0), hold, stop,
+            child, || turn.lock().unwrap().0.expire(), hold, stop,
         ).await;
         let (held, state) = turn.into_inner().unwrap();
         state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
@@ -952,6 +974,12 @@ async fn execute(
             state.record(record)
         }
     };
+    if let Some((guard, admission)) = &guard {
+        // The readings must still hold when the process starts.
+        let mut readings = admitted_readings.lock().unwrap();
+        *readings = admission.readings(guard, usage_headroom::Clock::now());
+        guard.admit(&readings)?;
+    }
     let exit = run_child(invocation, &mut on_record, stop, deadline, Some(&mut started)).await;
     state.usage_readings = std::mem::take(&mut *admitted_readings.lock().unwrap());
     let exit = exit?;
@@ -987,6 +1015,77 @@ async fn execute(
         FailureOrder::Plain,
     )?;
     Ok(())
+}
+
+/// Claude reports its usage in the process that answers the prompt.
+fn reads_own_usage(request: &RunFrame) -> bool {
+    request.provider == Provider::Claude && request.usage_guard.is_some() && request.images.is_empty()
+}
+
+/// Run a Claude prompt that its own process holds until the usage guard passes.
+/// The started event marks the release of the prompt, not the process start.
+async fn run_guarded_claude(
+    policy: claude_session::guarded::Policy,
+    argv: &[std::ffi::OsString],
+    cwd: &Path,
+    prompt: &str,
+    state: &mut RunState<'_>,
+    cleanup: &RunCleanup<'_>,
+) -> Result<()> {
+    use claude_session::guarded::GuardedTurn;
+    let (stop, deadline, readings) = (policy.stop.clone(), policy.deadline, Arc::clone(&policy.readings));
+    let writer = state.writer.clone();
+    let invocation = Invocation {
+        argv,
+        cwd,
+        input: GuardedTurn::start(),
+        interactive: true,
+        records: crate::process::RecordMode::StrictJson,
+        label: hook_label!("run"),
+    };
+    let turn = std::sync::Mutex::new((GuardedTurn::new(policy, prompt), &mut *state));
+    let mut on_record = |record: &[u8]| {
+        let mut turn = turn.lock().unwrap();
+        let (held, state) = &mut *turn;
+        let writer = writer.clone();
+        held.record(
+            record,
+            move || writer.event(RunEvent::Plain(EventKind::Started, None)),
+            |record| state.record(record),
+        )
+    };
+    let settle = |primary: Option<&Failure>, _: Option<&crate::process::Exit>| {
+        if !turn.lock().unwrap().0.released() {
+            cleanup.probe_unsettled(primary.cloned().unwrap_or_else(crate::auth::guard::probe_failed));
+        }
+    };
+    let (hold, held_stop) = crate::process::stop_channel();
+    let env = claude_session::guarded::environment(restricted_environment());
+    let child = crate::process::CHILD_ENVIRONMENT.scope(env, Box::pin(
+        crate::process::run_child_with_settlement(
+            invocation, &mut on_record, &held_stop, deadline, None, &settle,
+        ),
+    ));
+    let exit = claude_session::images::within_acceptance(
+        child, || turn.lock().unwrap().0.expire(), hold, &stop,
+    ).await;
+    let (held, state) = turn.into_inner().unwrap();
+    state.usage_readings = std::mem::take(&mut *readings.lock().unwrap());
+    if held.verified() {
+        state.auth_source = Some(AuthSource::Subscription);
+    }
+    if held.expired() {
+        return Err(crate::auth::guard::probe_failed().into());
+    }
+    let exit = exit?;
+    if !held.released() {
+        return Err(crate::auth::guard::probe_failed().into());
+    }
+    if let Some(failure) = exit.incomplete() {
+        return Err(failure.into());
+    }
+    settle_provider(&state.decoder, &exit, None, usable_run_answer(&state.decoder), FailureOrder::Plain)
+        .map_err(Into::into)
 }
 
 fn image_run_result(decoder: &Decoder, released: bool, exit: &crate::process::Exit) -> std::result::Result<(), Failure> {
@@ -1250,7 +1349,9 @@ tokio::task_local! { pub(crate) static TEST_IMAGE_ROUTE: (); }
 
 fn new_admission(request: &RunFrame) -> Result<Option<ImageRoute>> {
     if request.images.is_empty() {
-        if request.usage_guard.is_some() && !Guard::eligible(request) {
+        if request.usage_guard.is_some()
+            && (!Guard::eligible(request) || GuardRoute::select(request.provider).is_none())
+        {
             return Err(usage_headroom::unsupported().into());
         }
         return Ok(None);

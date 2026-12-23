@@ -167,13 +167,19 @@ impl Stop {
 }
 
 /// What a record handler wants sent back to an interactive process.
-type InputGate = Box<dyn FnMut() -> std::result::Result<(), Failure> + Send>;
+pub(crate) type InputGate = Box<dyn FnMut() -> std::result::Result<(), Failure> + Send>;
+
+/// Decides whether to send, then returns the frame and its admission check.
+pub(crate) type Prepared =
+    Pin<Box<dyn Future<Output = Result<(Vec<u8>, InputGate)>> + Send>>;
 
 pub enum Reply {
     Nothing,
     Send(Vec<u8>),
     /// Check the admission proof at each actual write, including the JSON terminator.
     SendGuarded(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    /// Wait for the decision without holding up the output, then send as `SendGuarded`.
+    Prepare(Prepared, std::sync::Arc<std::sync::atomic::AtomicBool>),
     /// Close the process's stdin.
     Close,
 }
@@ -1319,6 +1325,7 @@ pub(crate) async fn hold_contained_fake(spec: Spec, stop: &Stop, deadline: Insta
 enum Input {
     Data(Vec<u8>),
     Guarded(Vec<u8>, InputGate, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    Prepared(Prepared, std::sync::Arc<std::sync::atomic::AtomicBool>),
     Close,
 }
 
@@ -1703,6 +1710,11 @@ async fn write_input(stdin: Option<ChildInput>, mut receiver: mpsc::UnboundedRec
                 write_guarded(&mut stdin, &data, &mut gate).await?;
                 delivered.store(true, std::sync::atomic::Ordering::Release);
             }
+            Input::Prepared(prepared, delivered) => {
+                let (data, mut gate) = prepared.await?;
+                write_guarded(&mut stdin, &data, &mut gate).await?;
+                delivered.store(true, std::sync::atomic::Ordering::Release);
+            }
             Input::Close => break,
         }
     }
@@ -1716,7 +1728,7 @@ async fn write_guarded(
     gate: &mut impl FnMut() -> std::result::Result<(), Failure>,
 ) -> Result<()> {
     let boundary = frame.len().checked_sub(2).filter(|&offset| &frame[offset..] == b"}\n")
-        .ok_or_else(|| Failure::protocol("The image trigger is not a complete JSON frame."))?;
+        .ok_or_else(|| Failure::protocol("The held prompt is not a complete JSON frame."))?;
     let mut offset = 0;
     for end in [boundary, frame.len()] {
         while offset < end {
@@ -1725,7 +1737,7 @@ async fn write_guarded(
                 Pin::new(&mut *stdin).poll_write(cx, &frame[offset..end]).map_err(Error::from)
             }).await?;
             if count == 0 || (end == frame.len() && count != end - offset) {
-                return Err(Failure::protocol("The image trigger write was incomplete.").into());
+                return Err(Failure::protocol("The held prompt was not written completely.").into());
             }
             offset += count;
         }
@@ -1833,7 +1845,11 @@ fn handle_record(
             }
             Reply::SendGuarded(data, gate, delivered) => {
                 replies.send(Input::Guarded(data, gate, delivered))
-                    .map_err(|_| Failure::protocol("The image trigger pipe closed."))?;
+                    .map_err(|_| Failure::protocol("The held prompt's pipe closed."))?;
+            }
+            Reply::Prepare(prepared, delivered) => {
+                replies.send(Input::Prepared(prepared, delivered))
+                    .map_err(|_| Failure::protocol("The held prompt's pipe closed."))?;
             }
             Reply::Close => {
                 let _ = replies.send(Input::Close);

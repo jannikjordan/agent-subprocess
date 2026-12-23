@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 /// Room for the fields the CLI adds around a replayed message.
 const ENVELOPE_BYTES: usize = 65_536;
-/// Time from launch until the CLI has to accept the images.
+/// Time from launch until the CLI has to accept the images or report its usage.
 const ACCEPTANCE_LIMIT: Duration = Duration::from_secs(30);
 /// A compacted history can lose the images between acceptance and inference.
 pub(crate) const NO_COMPACTION: (&str, &str) = ("DISABLE_COMPACT", "1");
@@ -68,13 +68,13 @@ pub(crate) struct HeldTurn {
     delivered: Arc<AtomicBool>,
 }
 
-fn line(value: &Value) -> Vec<u8> {
+pub(super) fn line(value: &Value) -> Vec<u8> {
     let mut line = value.to_string().into_bytes();
     line.push(b'\n');
     line
 }
 
-fn user(id: &str, query: bool, content: &Value) -> Value {
+pub(super) fn user(id: &str, query: bool, content: &Value) -> Value {
     json!({
         "type":"user", "uuid":id, "shouldQuery":query, "client_composed":true,
         "message":{"role":"user","content":content}, "parent_tool_use_id": null,
@@ -160,7 +160,7 @@ impl HeldTurn {
     }
 
     /// Give up on a turn that is still held. Returns whether it was.
-    fn expire(&mut self) -> bool {
+    pub(crate) fn expire(&mut self) -> bool {
         let held = !self.released();
         if held {
             self.stage = Stage::Expired;
@@ -343,11 +343,12 @@ impl HeldTurn {
     }
 }
 
-/// Run a held turn under its own stop signal, so that a CLI that never accepts
-/// the images is stopped before the run deadline. `turn` locks the held turn.
+/// Run a held turn under its own stop signal, so that a CLI that never gets to
+/// the prompt is stopped before the run deadline. `expire` gives up on a turn
+/// that is still held and returns whether it was.
 pub(crate) async fn within_acceptance<T>(
     run: impl Future<Output = T>,
-    turn: impl Fn(&mut dyn FnMut(&mut HeldTurn)),
+    expire: impl Fn() -> bool,
     hold: StopHandle,
     stop: &Stop,
 ) -> T {
@@ -358,9 +359,7 @@ pub(crate) async fn within_acceptance<T>(
     let watch = async {
         let mut requested = tokio::time::timeout(limit, stop.wait()).await.is_ok();
         if !requested {
-            let mut expired = false;
-            turn(&mut |held| expired = held.expire());
-            requested = expired;
+            requested = expire();
         }
         if !requested {
             stop.wait().await;

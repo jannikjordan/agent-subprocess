@@ -115,6 +115,10 @@ impl Fake {
         steps.extend(finish);
         let mut scenario = json!({
             "help": {"raw": help(provider, schema_help)},
+            "version": match provider {
+                Provider::Codex => "codex-cli 0.180.0",
+                Provider::Claude => "2.1.357 (Claude Code)",
+            },
             "observe": "observations.jsonl",
             "account": {"result": account},
             "run": {"steps": steps},
@@ -1355,12 +1359,12 @@ async fn image_run_reports_unsettled_descendant_before_release_of_ownership() {
 #[tokio::test]
 async fn guard_threshold_refusal_at_run_entry_prevents_inference() {
     use crate::auth::{LimitKind, Window, guard::TEST_PROVEN_USAGE};
-    let fake = Fake::new(Provider::Claude, true, Vec::new(), Vec::new());
+    let fake = Fake::new(Provider::Codex, true, Vec::new(), Vec::new());
     let mut request = fake.request(None, Permission::PromptOnly);
-    request.usage_guard = crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80,"weekly":100}"#)), None).unwrap();
+    request.usage_guard = guard(r#"{"session":80,"weekly":100}"#, "refuse");
     let sample = Window {kind: LimitKind::Session, used_percent: 85.0, resets_at: Some("2030-01-01T00:00:00Z".into())};
     let result = TEST_PROVEN_USAGE.scope((vec![sample], Duration::from_secs(10)),
-        drive(request, vec![], |_, _| async {})).await;
+        with_guard_route(drive(request, vec![], |_, _| async {}))).await;
     assert_eq!(result["error"]["code"], "usage_headroom");
     assert_eq!(result["usage_readings"][0]["used_percent"], 85.0);
     assert!(!fake.observations().iter().any(|row| row["kind"] == "run"));
@@ -1386,7 +1390,7 @@ async fn combined_image_guard_rechecks_expired_usage_before_release() {
         let lifetime = Duration::from_millis(if expires { 600 } else { 5000 });
         let result = TEST_VALIDATOR_ARGV.scope(validator_fixture(root, helper_success()),
             TEST_PROVEN_USAGE.scope((vec![sample], lifetime), TEST_IMAGE_ROUTE.scope((),
-                drive(request, vec![], |_, _| async {})))).await;
+                with_guard_route(drive(request, vec![], |_, _| async {}))))).await;
         let releases = fake.observations().into_iter()
             .filter(|record| record["received"]["shouldQuery"] == true).count();
         if expires {
@@ -1490,7 +1494,7 @@ async fn guarded_account_probe_reports_unsettled_before_releasing_ownership() {
     let fake = Fake::new(Provider::Claude, true, Vec::new(), Vec::new());
     let mut request = fake.request(None, Permission::PromptOnly);
     request.usage_guard = crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
-    let result = result_during_cleanup(request, "account", false).await;
+    let result = with_guard_route(result_during_cleanup(request, "account", false)).await;
     assert_eq!(result["error"]["code"], "usage_probe_failed", "{result}");
     assert!(result.get("image_cleanup_error").is_none());
     assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
@@ -1516,7 +1520,7 @@ async fn guarded_account_probe_preserves_diagnosis_during_delayed_cleanup() {
         let mut request = fake.request(None, Permission::PromptOnly);
         request.usage_guard =
             crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), None).unwrap();
-        let result = result_during_cleanup(request, "account", false).await;
+        let result = with_guard_route(result_during_cleanup(request, "account", false)).await;
         assert_eq!(result["error"]["code"], expected, "{result}");
         assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
     }
@@ -1545,44 +1549,329 @@ async fn windows_refuses_combined_run_before_any_provider_launch() {
     assert!(fake.observations().is_empty());
 }
 
-/// The configuration replies stand for a user with many trusted projects.
-#[tokio::test]
-async fn guarded_codex_probe_settles_with_notifications_and_a_large_configuration() {
-    for (policy, expected) in [("refuse", "usage_unavailable"), ("allow", "auth_check_failed")] {
-        let fake = Fake::new(Provider::Codex, true, Vec::new(), Vec::new());
-        let path = fake.root.path().join("scenario.json");
-        let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let account = json!({"account":{"type":"chatgpt","planType":"plus"}, "requiresOpenaiAuth":true,
-            "workspaceRouting":{"chatgptAccountId":"synthetic-workspace","backendOrigin":"https://chatgpt.com",
-                "accountRoutingOverride":"NO_CONSTRAINT"}});
-        let sign_in = json!({"authMethod":"chatgpt","requiresOpenaiAuth":true,"authToken":null});
-        let config = json!({"config":{"model_provider":"openai","chatgpt_base_url":"https://chatgpt.com/backend-api/",
-            "projects":"x".repeat(70_000)}});
-        let quota = json!({"accountId":"synthetic-workspace"});
-        let mut script = vec![
-            json!({"expect":{"id":1,"method":"initialize"}}),
-            json!({"send":{"id":1,"result":{}}}),
-            json!({"expect":{"method":"initialized"}}),
-            json!({"send":{"method":"remoteControl/status/changed","params":{}}}),
-            json!({"send":{"method":"skills/changed","params":{}}}),
-        ];
-        for (id, method, result) in [
-            (2, "account/read", &account), (3, "getAuthStatus", &sign_in), (4, "config/read", &config),
-            (5, "config/read", &config), (6, "account/read", &account), (7, "account/rateLimits/read", &quota),
-            (8, "account/read", &account), (9, "getAuthStatus", &sign_in),
-        ] {
-            script.push(json!({"expect":{"id":id,"method":method}}));
-            script.push(json!({"send":{"id":id,"result":result}}));
+fn guard(thresholds: &str, policy: &str) -> Option<crate::usage_headroom::Guard> {
+    crate::usage_headroom::Guard::parse(Some(&json!(thresholds)), Some(&json!(policy))).unwrap()
+}
+
+async fn with_guard_route<T>(run: impl Future<Output = T>) -> T {
+    let windows = crate::auth::LimitKind::ALL.to_vec();
+    // The run futures are large for the stack of a test thread.
+    crate::usage_headroom::TEST_GUARD_ROUTE.scope(windows, Box::pin(run)).await
+}
+
+/// App Server's replies by request ID. The configuration stands for a user
+/// with many trusted projects.
+fn codex_quota_replies() -> [Value; 9] {
+    let account = json!({"account":{"type":"chatgpt","planType":"plus"}, "requiresOpenaiAuth":true,
+        "workspaceRouting":{"chatgptAccountId":"synthetic-workspace","backendOrigin":"https://chatgpt.com",
+            "accountRoutingOverride":"NO_CONSTRAINT"}});
+    let sign_in = json!({"authMethod":"chatgpt","requiresOpenaiAuth":true,"authToken":null});
+    let config = json!({"config":{"model_provider":"openai","chatgpt_base_url":"https://chatgpt.com/backend-api/",
+        "projects":"x".repeat(70_000)}, "origins":{
+            "features.secret_auth_storage":{"name":{"type":"packagedDefaults"}},
+            "forced_login_method":{"name":{"type":"system"}},
+            "model":{"name":{"type":"user"}}}});
+    let quota = json!({"accountId":"synthetic-workspace","rateLimits":{"limitId":"codex","primary":{
+        "windowDurationMins":10080,"usedPercent":40,"resetsAt":1_950_000_000}}});
+    [json!({}), account.clone(), sign_in.clone(), config.clone(), config, account.clone(), quota, account, sign_in]
+}
+
+fn guarded_codex(replies: &[Value; 9]) -> (Fake, RunFrame) {
+    let fake = Fake::new(Provider::Codex, true, Vec::new(), terminal(Provider::Codex));
+    let path = fake.root.path().join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let methods = ["initialize", "account/read", "getAuthStatus", "config/read", "config/read",
+        "account/read", "account/rateLimits/read", "account/read", "getAuthStatus"];
+    let mut script = Vec::new();
+    for (index, (method, reply)) in methods.iter().zip(replies).enumerate() {
+        script.push(json!({"expect":{"id":index + 1,"method":method}}));
+        script.push(json!({"send":{"id":index + 1,"result":reply}}));
+        if index == 0 {
+            script.push(json!({"expect":{"method":"initialized"}}));
+            script.push(json!({"send":{"method":"remoteControl/status/changed","params":{}}}));
+            script.push(json!({"send":{"method":"skills/changed","params":{}}}));
         }
-        script.push(json!({"expect_eof":true}));
-        scenario["session"] = json!({"script":script});
-        fs::write(path, scenario.to_string()).unwrap();
-        let mut request = fake.request(None, Permission::PromptOnly);
-        request.usage_guard =
-            crate::usage_headroom::Guard::parse(Some(&json!(r#"{"session":80}"#)), Some(&json!(policy))).unwrap();
-        let result = drive(request, vec![], |_, _| ready(())).await;
-        assert_eq!(result["error"]["code"], expected, "{result}");
-        assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
+    }
+    script.push(json!({"expect_eof":true}));
+    scenario["session"] = json!({"script":script});
+    // Only this restricted run is under test, not its optional schema file.
+    scenario["run"].as_object_mut().unwrap().remove("record_file_arg");
+    fs::write(path, scenario.to_string()).unwrap();
+    let request = fake.request(None, Permission::PromptOnly);
+    (fake, request)
+}
+
+#[tokio::test]
+async fn guarded_codex_run_follows_the_account_and_its_quota() {
+    let edit = |index: usize, pointer: &str, value: Value| {
+        let mut replies = codex_quota_replies();
+        *replies[index - 1].pointer_mut(pointer).unwrap() = value;
+        replies
+    };
+    let user_layer = |key: &str| {
+        let mut replies = codex_quota_replies();
+        replies[4]["origins"][key] = json!({"name":{"type":"user"}});
+        replies
+    };
+    let (weekly, session) = (r#"{"weekly":80}"#, r#"{"session":80}"#);
+    let plain = codex_quota_replies;
+    let cases = [
+        ("allowed", plain(), weekly, "refuse", Value::Null, true),
+        ("equal", plain(), r#"{"weekly":40}"#, "refuse", Value::Null, true),
+        ("over", plain(), r#"{"weekly":39}"#, "refuse", json!("usage_headroom"), false),
+        ("over, allow", plain(), r#"{"weekly":39}"#, "allow", json!("usage_headroom"), false),
+        ("no window", plain(), session, "refuse", json!("usage_unavailable"), false),
+        ("no window, allow", plain(), session, "allow", Value::Null, true),
+        ("other account", edit(7, "/accountId", json!("other")), weekly, "refuse", json!("usage_unavailable"), false),
+        ("no account", edit(7, "/accountId", Value::Null), weekly, "refuse", json!("usage_unavailable"), false),
+        ("drift", edit(8, "/workspaceRouting/chatgptAccountId", json!("other")), weekly, "allow", json!("auth_check_failed"), false),
+        ("backend", edit(6, "/workspaceRouting/backendOrigin", json!("https://proxy.invalid")), weekly, "allow", json!("auth_check_failed"), false),
+        ("provider", edit(5, "/config/model_provider", json!("custom")), weekly, "allow", json!("auth_check_failed"), false),
+        ("api key", edit(3, "/authMethod", json!("apikey")), weekly, "allow", json!("subscription_required"), false),
+        ("user storage", user_layer("features.secret_auth_storage"), weekly, "allow", json!("auth_check_failed"), false),
+        ("user switching", user_layer("features.chatgpt_account_switching"), weekly, "allow", json!("auth_check_failed"), false),
+        ("user profile", user_layer("profiles.work.model"), weekly, "allow", json!("auth_check_failed"), false),
+        ("no origins", edit(4, "/origins", Value::Null), weekly, "allow", json!("auth_check_failed"), false),
+    ];
+    for (name, replies, thresholds, policy, expected, runs) in cases {
+        let (fake, mut request) = guarded_codex(&replies);
+        request.usage_guard = guard(thresholds, policy);
+        let result = with_guard_route(drive(request, vec![], |_, _| ready(()))).await;
+        assert_eq!(result["error"]["code"], expected, "{name}: {result}");
+        let started = fake.observations().iter().any(|entry| entry["kind"] == "run");
+        assert_eq!(started, runs, "{name}");
+        if runs {
+            assert_eq!(result["auth_source"], "subscription", "{name}");
+        }
+        let readings = result["usage_readings"].as_array().map_or(0, Vec::len);
+        let shown = thresholds.contains("weekly") && (runs || expected == "usage_headroom");
+        assert_eq!(readings, usize::from(shown), "{name}: {result}");
     }
 }
 
+#[tokio::test]
+async fn expired_usage_stops_a_codex_run_before_it_starts() {
+    use crate::auth::{LimitKind, Window, guard::TEST_PROVEN_USAGE};
+    let (fake, mut request) = guarded_codex(&codex_quota_replies());
+    request.usage_guard = guard(r#"{"weekly":80}"#, "refuse");
+    let sample = Window {kind: LimitKind::Weekly, used_percent: 40.0, resets_at: Some("2030-01-01T00:00:00Z".into())};
+    let result = TEST_PROVEN_USAGE.scope((vec![sample], Duration::ZERO),
+        with_guard_route(drive(request, vec![], |_, _| ready(())))).await;
+    assert_eq!(result["error"]["code"], "usage_unavailable", "{result}");
+    assert!(!fake.observations().iter().any(|entry| entry["kind"] == "run"));
+}
+
+#[tokio::test]
+async fn a_guard_without_live_evidence_starts_nothing() {
+    for policy in ["refuse", "allow"] {
+        let (fake, mut request) = guarded_codex(&codex_quota_replies());
+        request.usage_guard = guard(r#"{"weekly":80}"#, policy);
+        let result = crate::usage_headroom::TEST_GUARD_ROUTE
+            .scope(Vec::new(), drive(request, vec![], |_, _| ready(()))).await;
+        assert_eq!(result["error"]["code"], "limit_unsupported", "{result}");
+        assert!(fake.observations().is_empty());
+    }
+}
+
+/// Claude's own record next to the store that its status reports.
+fn write_claude_state(fake: &Fake, change: impl FnOnce(&mut Value)) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let mut state = json!({
+        "projects":{"/synthetic":{"history":[]}},
+        "oauthAccount":{"accountUuid":"synthetic-account","organizationUuid":"synthetic-organization",
+            "emailAddress":"user@example.test","organizationName":"Synthetic"},
+        "cachedUsageUtilization":{"accountUuid":"synthetic-account",
+            "fetchedAtMs":u64::try_from(now.as_millis()).unwrap(),
+            "utilization":{"five_hour":null,"seven_day":{"utilization":40,"resets_at":"2031-01-01T00:00:00Z"}}},
+    });
+    change(&mut state);
+    let path = fake.root.path().join(".claude.json");
+    let partial = path.with_extension("partial");
+    fs::write(&partial, state.to_string()).unwrap();
+    fs::rename(partial, path).unwrap();
+}
+
+fn guarded_claude(change: impl FnOnce(&mut Vec<Value>)) -> (Fake, RunFrame) {
+    use crate::providers::claude_session::images::native;
+    let fake = Fake::new(Provider::Claude, true, Vec::new(), Vec::new());
+    let root = fake.root.path();
+    let store = root.join(".claude");
+    fs::create_dir(&store).unwrap();
+    let path = root.join("scenario.json");
+    let mut scenario: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    scenario["account"]["result"]["configDirectory"] = json!(store);
+    let reply = |id: &str, response: Value| json!({"send":{"type":"control_response",
+        "response":{"subtype":"success","request_id":id,"response":response}}});
+    let mut script = vec![
+        json!({"expect":{"type":"control_request","request_id":"initialize","request":{"subtype":"initialize"}}}),
+        json!({"send":{"type":"system","subtype":"ui_invalidate","event":"ui.render"}}),
+        reply("initialize", json!({"account":{"email":"user@example.test","organization":"Synthetic",
+            "subscriptionType":"max","apiProvider":"firstParty"}})),
+        json!({"expect":{"type":"control_request","request_id":"usage","request":{"subtype":"get_usage"}}}),
+        reply("usage", json!({"rate_limits_available":true,"rate_limits":{"five_hour":null,
+            "seven_day":{"utilization":40,"resets_at":"2031-01-01T00:00:00Z"}}})),
+        json!({"expect":{"type":"user","message":{"role":"user","content":[{"type":"text","text":PROMPT}]}},
+            "capture":{"prompt":"/uuid"}}),
+        json!({"send":native::init()}),
+        json!({"send":native::result(json!({"$var":"prompt"}), 1, "Synthetic answer.")}),
+    ];
+    change(&mut script);
+    scenario["session"] = json!({"script":script});
+    scenario["record_env"] = json!(["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DO_NOT_TRACK", "DISABLE_TELEMETRY"]);
+    fs::write(path, scenario.to_string()).unwrap();
+    let request = fake.request(None, Permission::PromptOnly);
+    (fake, request)
+}
+
+/// Run with the fake's folder as the home directory.
+async fn drive_guarded_claude<C: Future<Output = ()>>(
+    fake: &Fake,
+    request: RunFrame,
+    wait: Duration,
+    control: impl FnOnce(mpsc::Sender<Inbound>, Writer) -> C,
+) -> Value {
+    let mut env = crate::providers::child_environment();
+    env.retain(|(key, _)| key != "HOME" && key != "USERPROFILE");
+    for name in ["HOME", "USERPROFILE"] {
+        env.push((name.into(), fake.root.path().into()));
+    }
+    process::CHILD_ENVIRONMENT.scope(env,
+        crate::providers::claude_session::guarded::TEST_RECORD_WAIT.scope(wait,
+            with_guard_route(drive(request, vec![], control)))).await
+}
+
+fn prompts(fake: &Fake) -> usize {
+    fake.observations().iter().filter(|entry| entry["received"]["type"] == "user").count()
+}
+
+#[tokio::test]
+async fn guarded_claude_run_follows_its_own_usage_record() {
+    fn unchanged(_: &mut Value) {}
+    fn set(state: &mut Value, pointer: &str, value: Value) {
+        *state.pointer_mut(pointer).unwrap() = value;
+    }
+    fn aged(state: &mut Value, by: impl Fn(u64) -> u64) {
+        let fetched = &mut state["cachedUsageUtilization"]["fetchedAtMs"];
+        *fetched = json!(by(fetched.as_u64().unwrap()));
+    }
+    type Change = fn(&mut Value);
+    let (weekly, session) = (r#"{"weekly":80}"#, r#"{"session":80}"#);
+    let cases: [(&str, Change, &str, &str, Value); 15] = [
+        ("allowed", unchanged, weekly, "refuse", Value::Null),
+        ("reused", |state| aged(state, |at| at - 60_000), weekly, "refuse", Value::Null),
+        ("over", unchanged, r#"{"weekly":39}"#, "refuse", json!("usage_headroom")),
+        ("over, allow", unchanged, r#"{"weekly":39}"#, "allow", json!("usage_headroom")),
+        ("no window", unchanged, session, "refuse", json!("usage_unavailable")),
+        ("no window, allow", unchanged, session, "allow", Value::Null),
+        ("stale", |state| aged(state, |at| at - 90_000), weekly, "refuse", json!("usage_unavailable")),
+        ("stale, allow", |state| aged(state, |at| at - 90_000), weekly, "allow", Value::Null),
+        ("future", |state| aged(state, |at| at + 60_000), weekly, "refuse", json!("usage_unavailable")),
+        ("renamed", |state| {
+            state.as_object_mut().unwrap().remove("cachedUsageUtilization");
+        }, weekly, "refuse", json!("usage_unavailable")),
+        ("other values", |state| set(state, "/cachedUsageUtilization/utilization/seven_day/utilization", json!(41)),
+            weekly, "refuse", json!("usage_unavailable")),
+        ("other recorded account", |state| set(state, "/cachedUsageUtilization/accountUuid", json!("other")),
+            weekly, "refuse", json!("usage_unavailable")),
+        ("other account", |state| set(state, "/oauthAccount/emailAddress", json!("other@example.test")),
+            weekly, "allow", json!("auth_check_failed")),
+        ("other organization", |state| set(state, "/oauthAccount/organizationName", json!("Other")),
+            weekly, "allow", json!("auth_check_failed")),
+        ("no organization", |state| set(state, "/oauthAccount/organizationUuid", Value::Null),
+            weekly, "allow", json!("auth_check_failed")),
+    ];
+    for (name, change, thresholds, policy, expected) in cases {
+        let (fake, mut request) = guarded_claude(|_| ());
+        write_claude_state(&fake, change);
+        request.usage_guard = guard(thresholds, policy);
+        let result = drive_guarded_claude(&fake, request, Duration::ZERO, |_, _| ready(())).await;
+        assert_eq!(result["error"]["code"], expected, "{name}: {result}");
+        assert_eq!(prompts(&fake), usize::from(expected.is_null()), "{name}");
+        let readings = result["usage_readings"].as_array().map_or(0, Vec::len);
+        let shown = matches!(name, "allowed" | "reused" | "over" | "over, allow");
+        assert_eq!(readings, usize::from(shown), "{name}: {result}");
+        if expected.is_null() {
+            assert_eq!(result["text"], "Synthetic answer.", "{name}");
+            assert_eq!(result["auth_source"], "subscription", "{name}");
+        }
+        let session = fake.observations().into_iter().find(|entry| entry["kind"] == "session").unwrap();
+        assert_eq!(session["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], Value::Null, "{name}");
+        assert_eq!(session["env"]["DO_NOT_TRACK"], "1", "{name}");
+        assert_eq!(session["env"]["DISABLE_TELEMETRY"], "1", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn guarded_claude_run_waits_for_the_record_of_a_cold_cache() {
+    let (fake, mut request) = guarded_claude(|script| {
+        script.insert(5, json!({"touch":"usage-sent"}));
+    });
+    request.usage_guard = guard(r#"{"weekly":80}"#, "refuse");
+    let ready = fake.root.path().join("usage-sent");
+    let result = drive_guarded_claude(&fake, request, Duration::from_secs(15), |_, _| async {
+        wait_fixture(&ready).await;
+        write_claude_state(&fake, |_| ());
+    }).await;
+    assert_eq!(result["status"], "succeeded", "{result}");
+    assert_eq!(result["usage_readings"][0]["used_percent"], 40.0);
+    assert_eq!(prompts(&fake), 1);
+}
+
+#[tokio::test]
+async fn guarded_claude_run_stops_on_records_that_break_the_admission() {
+    use crate::providers::claude_session::images::native;
+    fn sent(script: &mut [Value], index: usize) -> &mut Value {
+        &mut script[index]["send"]
+    }
+    type Change = fn(&mut Vec<Value>);
+    let cases: [(&str, Change, &str, usize); 7] = [
+        ("answer before usage", |script| {
+            script.insert(4, json!({"send":{"type":"assistant","message":{"content":[]}}}));
+        }, "usage_probe_failed", 0),
+        ("result before usage", |script| {
+            script.insert(4, json!({"send":native::result(Value::Null, 1, "early")}));
+        }, "usage_probe_failed", 0),
+        ("other endpoint", |script| {
+            sent(script, 2)["response"]["response"]["account"]["apiProvider"] = json!("bedrock");
+        }, "auth_check_failed", 0),
+        ("no organization", |script| {
+            sent(script, 2)["response"]["response"]["account"]["organization"] = Value::Null;
+        }, "auth_check_failed", 0),
+        ("refused usage", |script| sent(script, 4)["response"]["subtype"] = json!("error"), "usage_probe_failed", 0),
+        ("api key", |script| sent(script, 6)["apiKeySource"] = json!("user"), "auth_check_failed", 1),
+        ("no init", |script| {
+            script.remove(6);
+        }, "auth_check_failed", 1),
+    ];
+    for (name, change, expected, sent) in cases {
+        let (fake, mut request) = guarded_claude(change);
+        write_claude_state(&fake, |_| ());
+        request.usage_guard = guard(r#"{"weekly":80}"#, "allow");
+        let result = drive_guarded_claude(&fake, request, Duration::ZERO, |_, _| ready(())).await;
+        assert_eq!(result["error"]["code"], expected, "{name}: {result}");
+        assert!(result["text"].is_null(), "{name}");
+        assert_eq!(prompts(&fake), sent, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn guarded_claude_run_ends_a_cli_that_never_reports_and_keeps_a_cancel() {
+    use crate::providers::claude_session::images::TEST_ACCEPTANCE_LIMIT;
+    for (limit, cancel, expected) in [(300, false, "usage_probe_failed"), (15_000, true, "cancelled")] {
+        let (fake, mut request) = guarded_claude(|script| {
+            script.insert(4, json!({"touch":"usage-asked"}));
+            script.insert(5, json!({"wait_for_file":"never"}));
+        });
+        request.usage_guard = guard(r#"{"weekly":80}"#, "refuse");
+        let asked = fake.root.path().join("usage-asked");
+        let result = TEST_ACCEPTANCE_LIMIT.scope(Duration::from_millis(limit),
+            drive_guarded_claude(&fake, request, Duration::ZERO, |sender, _| async move {
+                if cancel {
+                    wait_fixture(&asked).await;
+                    sender.send(Inbound::Cancel).await.unwrap();
+                }
+            })).await;
+        assert_eq!(result["error"]["code"], expected, "{result}");
+        assert_eq!(prompts(&fake), 0);
+    }
+}

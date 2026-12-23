@@ -149,17 +149,30 @@ class OperationDiscoveryTest(unittest.TestCase):
                                                 'run_usage', 'live_usage', 'max_turns'})
 
     def test_admission_discovery_separates_policy_from_live_evidence(self):
+        from agent_subprocess import _run_rules
+
         candidate = entry(bits=(*BITS, "usage_headroom", "image_input"))
         facts = dict(candidate._feature_checks)
         run = dict(facts["run"])
         run["route_checks"] = (*run["route_checks"], ("prompt_only/ephemeral/usage_headroom", None))
         facts["run"] = tuple(run.items())
         object.__setattr__(candidate, "_feature_checks", tuple(facts.items()))
-        options = statuses(candidate)
-        self.assertFalse(options["usage_headroom"].available)
-        self.assertFalse(options["usage_headroom"].live_verified)
-        self.assertIn("account", options["usage_headroom"].deferred_checks)
-        self.assertEqual(options["image_input"].code, "unsupported_input")
+        def usage(*windows):
+            rows = tuple(("usage_headroom", "codex", _run_rules.host_os(), "prompt_only", "ephemeral", window, floor, None)
+                         for window, floor in zip(("session", "weekly"), windows))
+            with patch.object(_run_rules._tables, "ADMISSION_ROUTES", rows):
+                return statuses(candidate)["usage_headroom"]
+
+        closed = usage(None, None)
+        self.assertEqual((closed.available, closed.live_verified, closed.code), (False, False, "limit_unsupported"))
+        newer = usage(None, (999, 0, 0))
+        self.assertEqual((newer.available, newer.minimum_version), (False, "999.0.0"))
+        weekly = usage(None, (0, 1, 0))
+        self.assertEqual((weekly.available, weekly.live_verified, weekly.message),
+                         (True, True, "Only the weekly window is live-verified."))
+        self.assertIn("account", weekly.deferred_checks)
+        self.assertIsNone(usage((0, 1, 0), (0, 1, 0)).message)
+        self.assertEqual(statuses(candidate)["image_input"].code, "unsupported_input")
         self.assertFalse(statuses(candidate, selected=("image_input",))["usage_headroom"].available)
         self.assertEqual(statuses(candidate, permissions="user_cli")["usage_headroom"].code, "limit_unsupported")
 

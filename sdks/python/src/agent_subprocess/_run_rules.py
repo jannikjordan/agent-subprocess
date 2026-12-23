@@ -683,15 +683,18 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             return replace(pending, message=route_checks[route_key])
         version = facts.get("version")
         match = re.fullmatch(r"(?:codex-cli )?([0-9]+)\.([0-9]+)\.([0-9]+)(?: \(Claude Code\))?", version or "")
-        expected = 4 if combined else 2 if name == "usage_headroom" else 1
-        verified = bool(len(minimums) == expected and match
+        # One verified window opens the guard. The core treats the other as unavailable.
+        guard_only = name == "usage_headroom" and not combined
+        complete = bool(minimums) if guard_only else len(minimums) == (4 if combined else 1)
+        verified = bool(complete and match
                         and all(number == "0" or not number.startswith("0") for number in match.groups())
                         and tuple(map(int, match.groups())) >= max(minimums))
+        minimum = ".".join(map(str, max(minimums))) if minimums else None
         if name == "usage_headroom" and not verified:
             return replace(
-                pending, code="usage_unavailable",
-                message="Verified quota readings and independent inference routing are pending.",
-                deferred_checks=("account", "clock", "quota_probe", "thresholds"),
+                pending, minimum_version=minimum,
+                message=f"The usage guard requires {label} CLI {minimum} or newer." if minimum else
+                "The usage guard has no live verification for this provider and system.",
             )
         if (name == "image_input" or combined) and not verified:
             return pending
@@ -699,11 +702,12 @@ def operation_status(info, operation, permissions, session, resume, selected, ap
             ("model", "image_validation", "held_acceptance", "cleanup") if name == "image_input"
             else ("account", "clock", "quota_probe", "thresholds")
         )
+        windows = [row[5] for row in _tables.ADMISSION_ROUTES
+                   if row[:3] == (name, info.provider, host_os()) and row[6] is not None]
+        partial = guard_only and len(windows) < 2
         return FeatureStatus(
-            name, True,
-            message=None if verified else "Policy is available. Verified subscription readings are pending.",
-            minimum_version=".".join(map(str, max(minimums))) if minimums else None,
-            deferred_checks=deferred, live_verified=verified,
+            name, True, message=f"Only the {windows[0]} window is live-verified." if partial else None,
+            minimum_version=minimum, deferred_checks=deferred, live_verified=True,
         )
 
     usage_combination = "Run usage evidence covers default options for the selected profile and retention."

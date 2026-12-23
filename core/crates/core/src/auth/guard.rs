@@ -6,8 +6,7 @@ use crate::exact_json::Payload;
 use crate::process::{
     RecordMode, restricted_environment, run_child_with_settlement, settle_orphans,
 };
-use crate::providers::claude_session::codec::is_activity;
-use crate::usage_headroom::{Clock, Guard, Snapshot};
+use crate::usage_headroom::{Clock, Guard, Route, Sample, Snapshot};
 #[cfg(test)]
 use std::time::Duration;
 
@@ -194,7 +193,7 @@ fn codex_readings(result: &Value) -> std::result::Result<Vec<Window>, Failure> {
     Ok(keyed.or(legacy).unwrap_or_default())
 }
 
-fn claude_readings(result: &Value) -> std::result::Result<Vec<Window>, Failure> {
+pub(crate) fn claude_readings(result: &Value) -> std::result::Result<Vec<Window>, Failure> {
     match result.get("rate_limits_available") {
         None | Some(Value::Bool(false)) => return Ok(Vec::new()),
         Some(Value::Bool(true)) => (),
@@ -258,50 +257,6 @@ fn claude_readings(result: &Value) -> std::result::Result<Vec<Window>, Failure> 
     Ok(windows)
 }
 
-#[derive(Default)]
-struct ClaudeProbe {
-    stage: u8,
-    sent: Option<Clock>,
-    sample: Option<(Clock, Vec<Window>)>,
-}
-
-impl ControlProbe for ClaudeProbe {
-    fn initial(&self) -> Vec<u8> {
-        control("initialize", json!({"subtype":"initialize"}))
-    }
-
-    fn handle(&mut self, record: &[u8]) -> std::result::Result<Reply, Failure> {
-        let message = strict_record(record, MAX_PROBE_BYTES)?;
-        if !is_activity(&message) {
-            return Ok(Reply::Nothing);
-        }
-        let reply = &message["response"];
-        let result = &reply["response"];
-        if message["type"] != "control_response"
-            || reply["subtype"] != "success"
-            || !result.is_object()
-        {
-            return Err(probe_failed());
-        }
-        match (self.stage, reply["request_id"].as_str()) {
-            (0, Some("initialize")) => {
-                self.stage = 1;
-                self.sent = Some(Clock::now());
-                Ok(Reply::Send(control(
-                    "usage",
-                    json!({"subtype":"get_usage","skip_behaviors":true}),
-                )))
-            }
-            (1, Some("usage")) => {
-                self.sample = Some((Clock::now(), claude_readings(result)?));
-                self.stage = 2;
-                Ok(Reply::Close)
-            }
-            _ => Err(probe_failed()),
-        }
-    }
-}
-
 const WORKSPACE_READY: &str = "workspaceRoutingReady";
 
 fn readiness(message: &Value, plan: &str) -> bool {
@@ -336,7 +291,11 @@ struct CodexProbe {
     changed: bool,
     retried_baseline: bool,
     retried_quota: bool,
-    quota: Option<Value>,
+    quota_sent: Option<Clock>,
+    /// The readings of the signed-in account, with the clocks around them.
+    quota: Option<(Clock, Clock, Vec<Window>)>,
+    /// The account and its routing were the same before and after the quota.
+    bound: bool,
     step: CodexStep,
 }
 
@@ -372,6 +331,7 @@ impl CodexProbe {
     }
 
     fn quota(&mut self) -> Reply {
+        self.quota_sent = Some(Clock::now());
         self.request(CodexStep::Quota, "account/rateLimits/read", None)
     }
 
@@ -398,6 +358,36 @@ fn first_party_config(result: &Value) -> bool {
             providers.is_null() || providers.is_object() && providers.get("openai").is_none()
         })
         && config.get("usage_url").is_none_or(Value::is_null)
+}
+
+/// Settings that select the login, its store or its network route. The probe
+/// loads the user configuration and `codex exec --ignore-user-config` does not.
+/// https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/login/src/auth/manager.rs
+const LOGIN_SETTINGS: [&str; 8] = [
+    "features.secret_auth_storage",
+    "features.chatgpt_account_switching",
+    "features.respect_system_proxy",
+    "features.system_proxy_fallback",
+    "forced_login_method",
+    "forced_chatgpt_workspace_id",
+    "profile",
+    "profiles",
+];
+
+/// Managed and built-in layers apply to the probe and the run alike.
+fn same_login_as_exec(result: &Value) -> bool {
+    result["origins"].as_object().is_some_and(|origins| {
+        origins.iter().all(|(key, origin)| {
+            let selects_login = LOGIN_SETTINGS.iter().any(|setting| {
+                key.strip_prefix(setting).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            });
+            !selects_login
+                || matches!(
+                    origin["name"]["type"].as_str(),
+                    Some("packagedDefaults" | "mdm" | "system" | "enterpriseManaged" | "sessionFlags")
+                )
+        })
+    })
 }
 
 fn first_party_routing(route: &Value) -> bool {
@@ -467,10 +457,10 @@ impl ControlProbe for CodexProbe {
             }
             ManagedAuth if managed_auth(result) => Ok(self.config(None, ProbeConfig)),
             ManagedAuth => Err(subscription_required()),
-            ProbeConfig if first_party_config(result) => {
+            ProbeConfig if first_party_config(result) && same_login_as_exec(result) => {
                 Ok(self.config(Some(&self.task_cwd.clone()), TaskConfig))
             }
-            TaskConfig if first_party_config(result) => Ok(self.account(Baseline)),
+            TaskConfig if first_party_config(result) && same_login_as_exec(result) => Ok(self.account(Baseline)),
             ProbeConfig | TaskConfig => Err(unverified()),
             Baseline => {
                 if codex_account_plan(object)? != self.plan {
@@ -493,12 +483,14 @@ impl ControlProbe for CodexProbe {
                 Ok(self.quota())
             }
             Quota => {
-                codex_readings(result)?;
+                let received = Clock::now();
+                let windows = codex_readings(result)?;
+                let sent = self.quota_sent.take().ok_or_else(probe_failed)?;
                 self.quota = (result["accountId"]
                     .as_str()
                     .is_some_and(|id| !id.is_empty())
                     && result["accountId"] == self.routing["chatgptAccountId"])
-                    .then(|| result.clone());
+                    .then_some((sent, received, windows));
                 Ok(self.account(ConfirmAccount))
             }
             ConfirmAccount => {
@@ -519,6 +511,8 @@ impl ControlProbe for CodexProbe {
                         self.retried_quota = true;
                         return Ok(self.quota());
                     }
+                } else {
+                    self.bound = true;
                 }
                 Ok(self.finish())
             }
@@ -530,14 +524,15 @@ impl ControlProbe for CodexProbe {
 #[cfg(test)]
 tokio::task_local! { pub(crate) static TEST_PROVEN_USAGE: (Vec<Window>, Duration); }
 
-/// A guarded run reads fresh status under the restricted environment. Codex
-/// exec and Claude quota responses currently lack the required native binding.
+/// Read the account and its quota in the environment of the run. The caller
+/// starts the run while the readings last.
 pub(crate) async fn preflight(
     provider: Provider,
     argv: &[OsString],
     probe_cwd: &Path,
     task_cwd: &Path,
     guard: &Guard,
+    route: &Route,
     stop: &Stop,
     deadline: Instant,
     cleanup: &crate::operation::RunCleanup<'_>,
@@ -546,47 +541,51 @@ pub(crate) async fn preflight(
     if let Ok((readings, lifetime)) = TEST_PROVEN_USAGE.try_with(Clone::clone) {
         return Ok(Snapshot::test_proven(readings, lifetime));
     }
-    match provider {
-        Provider::Codex => {
-            let mut probe = CodexProbe {
-                expected: 1,
-                task_cwd: config_path(task_cwd)?.to_owned(),
-                ..Default::default()
-            };
-            let argv = command(argv, account_launch(provider, probe_cwd)?.argv());
-            settle_probe(&argv, probe_cwd, &mut probe, stop, deadline, cleanup).await?;
-            if !matches!(probe.step, CodexStep::Finished) {
-                return Err(probe_failed().into());
-            }
-            guard.admit(&[])?;
-            // App Server's account cannot currently be attested by exec.
-            Err(unverified().into())
-        }
-        Provider::Claude => {
-            let store = Store::new(
-                provider,
-                provider.store(&restricted_environment(), task_cwd),
-            );
-            let original =
-                claude_account_with(argv, task_cwd, stop, deadline, Some(&store), Some(cleanup)).await?;
-            claude_subscription_plan(original)?;
-            if store.bound_path().is_none() {
-                return Err(unverified().into());
-            }
-            let probe_argv = command(argv, claude_usage_launch().argv());
-            let mut probe = ClaudeProbe::default();
-            settle_probe(&probe_argv, task_cwd, &mut probe, stop, deadline, cleanup).await?;
-            let (received, windows) = probe.sample.take().ok_or_else(probe_failed)?;
-            let sent = probe.sent.ok_or_else(probe_failed)?;
-            // get_usage currently supplies neither generation binding nor
-            // runtime freshness. Discard its percentages even on new CLIs.
-            let snapshot = Snapshot::new(sent, received, None, windows);
-            guard.admit(&snapshot.readings(guard, Clock::now()))?;
-            // Auth status does not attest the inference account, credential
-            // backend, or endpoint. Opting into missing readings cannot waive this.
-            Err(unverified().into())
-        }
+    if provider == Provider::Claude {
+        // Claude reads its usage in the process of the run. No such route
+        // exists for images.
+        return Err(unverified().into());
     }
+    let mut probe = CodexProbe {
+        expected: 1,
+        task_cwd: config_path(task_cwd)?.to_owned(),
+        ..Default::default()
+    };
+    let argv = command(argv, account_launch(provider, probe_cwd)?.argv());
+    settle_probe(&argv, probe_cwd, &mut probe, stop, deadline, cleanup).await?;
+    if !matches!(probe.step, CodexStep::Finished) {
+        return Err(probe_failed().into());
+    }
+    if !probe.bound {
+        guard.admit(&[])?;
+        return Err(unverified().into());
+    }
+    let Some((sent, received, windows)) = probe.quota else {
+        let now = Clock::now();
+        return Ok(Snapshot::new(now, now, None, Vec::new()));
+    };
+    let windows = route.qualified(guard, windows)?;
+    Ok(Snapshot::new(sent, received, Some(Sample::Requested), windows))
+}
+
+/// Check the sign-in and its store before a guarded Claude run, and return the
+/// state file next to that store. A restricted run never moves either.
+pub(crate) async fn claude_state(
+    argv: &[OsString],
+    cwd: &Path,
+    stop: &Stop,
+    deadline: Instant,
+    cleanup: &crate::operation::RunCleanup<'_>,
+) -> Result<std::path::PathBuf> {
+    let path = Provider::Claude.store(&restricted_environment(), cwd).ok_or_else(unverified)?;
+    let state = path.with_file_name(".claude.json");
+    let store = Store::new(Provider::Claude, Some(path));
+    let account = claude_account_with(argv, cwd, stop, deadline, Some(&store), Some(cleanup)).await?;
+    claude_subscription_plan(account)?;
+    if store.bound_path().is_none() {
+        return Err(unverified().into());
+    }
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -601,7 +600,7 @@ mod tests {
         };
         let config = json!({"config": {
             "model_provider":"openai", "chatgpt_base_url":"https://chatgpt.com/backend-api/"
-        }});
+        }, "origins": {}});
         for (id, reply) in [
             (1, json!({})),
             (2, result.clone()),
@@ -734,29 +733,6 @@ mod tests {
         ));
         let request = br#"{"id":8,"method":"skills/changed","params":{}}"#;
         assert_eq!(probe.handle(request).err().unwrap().code, "usage_probe_failed");
-    }
-
-    #[test]
-    fn claude_informational_records_and_null_limits_leave_usage_unavailable() {
-        let mut probe = ClaudeProbe::default();
-        let informational: [&[u8]; 2] = [
-            br#"{"type":"system","subtype":"ui_invalidate","event":"ui.render"}"#,
-            br#"{"type":"command_lifecycle","state":"queued"}"#,
-        ];
-        for record in informational {
-            assert!(matches!(probe.handle(record), Ok(Reply::Nothing)));
-        }
-        let ready = br#"{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}"#;
-        assert!(matches!(probe.handle(ready), Ok(Reply::Send(_))));
-        assert_eq!(
-            probe.handle(br#"{"type":"assistant","message":{}}"#).err().unwrap().code,
-            "usage_probe_failed"
-        );
-        let usage = br#"{"type":"control_response","response":{"request_id":"usage","subtype":"success","response":{"rate_limits_available":true,"rate_limits":null}}}"#;
-        assert!(matches!(probe.handle(usage), Ok(Reply::Close)));
-        let (_, windows) = probe.sample.unwrap();
-        assert!(windows.is_empty());
-        assert!(claude_readings(&json!({"rate_limits_available":true,"rate_limits":[]})).is_err());
     }
 
     #[test]

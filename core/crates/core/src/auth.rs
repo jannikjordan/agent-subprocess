@@ -100,7 +100,7 @@ pub struct Subscription {
     pub limits: Vec<Window>,
 }
 
-fn unverified() -> Failure {
+pub(crate) fn unverified() -> Failure {
     Failure::new(
         "auth_check_failed",
         "The provider CLI could not verify subscription sign-in.",
