@@ -50,6 +50,8 @@ enum Stage {
     AwaitHeldResult,
     /// Claude reported a failure of its own. Only its result is still read.
     Refused,
+    /// The run decoder has Claude's failure, which is the outcome.
+    Failed,
     Released,
     Finished,
     Expired,
@@ -105,6 +107,13 @@ fn is_native_failure(value: &Value) -> bool {
 fn names_other(value: &Value, id: &str) -> bool {
     let named = &value["user_message_uuid"];
     !named.is_null() && named != id
+}
+
+fn too_late() -> Failure {
+    Failure::new(
+        "unsupported_input",
+        "Claude did not accept the images in time. The prompt was not sent.",
+    )
 }
 
 fn unordered() -> Failure {
@@ -169,17 +178,13 @@ impl HeldTurn {
     /// time. The limit can also pass while an ended CLI is cleaned up, so every
     /// other outcome keeps its own failure.
     pub(crate) fn expiry_behind(&self, code: &str) -> Option<Failure> {
-        (self.stage == Stage::Expired && code == "cancelled").then(|| {
-            Failure::new(
-                "unsupported_input",
-                "Claude did not accept the images in time. The prompt was not sent.",
-            )
-        })
+        (self.stage == Stage::Expired && code == "cancelled").then(too_late)
     }
 
-    /// Give up on a turn that is still held. Returns whether it was.
+    /// Give up on a turn that is still held and has no outcome yet. Returns
+    /// whether it did.
     pub(crate) fn expire(&mut self) -> bool {
-        let held = !self.released();
+        let held = !self.released() && self.stage != Stage::Failed;
         if held {
             self.stage = Stage::Expired;
         }
@@ -201,6 +206,11 @@ impl HeldTurn {
         if self.released() {
             return self.released_record(record, provider_record);
         }
+        match self.stage {
+            Stage::Expired => return Err(too_late()),
+            Stage::Failed => return Ok(Reply::Nothing),
+            _ => (),
+        }
         let value = strict_record(record, self.record_limit).map_err(|_| unsupported())?;
         if is_compaction(&value) {
             return Err(unsupported());
@@ -215,6 +225,7 @@ impl HeldTurn {
             }
             // The run decoder classifies the failure. The prompt stays here.
             provider_record(record)?;
+            self.stage = Stage::Failed;
             return Ok(Reply::Close);
         }
         match self.stage {
@@ -245,8 +256,9 @@ impl HeldTurn {
                     Arc::clone(&self.delivered),
                 ))
             }
-            Stage::Expired => Err(unsupported()),
-            Stage::Refused | Stage::Released | Stage::Finished => unreachable!("checked above"),
+            Stage::Refused | Stage::Failed | Stage::Released | Stage::Finished | Stage::Expired => {
+                unreachable!("checked above")
+            }
         }
     }
 
@@ -688,6 +700,34 @@ mod tests {
             let explained = held.lock().unwrap().expiry_behind(outcome);
             assert_eq!(explained.map(|failure| failure.code), expected);
         }
+    }
+
+    fn refusal(held: &mut HeldTurn) -> Result<Reply, Failure> {
+        let (_handle, stop) = stop_channel();
+        let mut refused = result(Value::Null, 0, "Synthetic sign-in failure.");
+        refused["is_error"] = json!(true);
+        held.record(
+            refused.to_string().as_bytes(), &stop, Instant::now() + Duration::from_secs(30),
+            || Ok(()), |_| Ok(Reply::Nothing),
+        )
+    }
+
+    #[test]
+    fn a_failure_after_the_expiry_keeps_the_expiry() {
+        let image = Image { data: DATA[0].to_owned() };
+        let mut held = held_turn(std::slice::from_ref(&image), &MEDIA[..1], PROMPT);
+        assert!(held.expire());
+        assert_eq!(refusal(&mut held).err().unwrap().code, "unsupported_input");
+        assert_eq!(held.expiry_behind("cancelled").unwrap().code, "unsupported_input");
+    }
+
+    #[test]
+    fn an_expiry_after_a_decoded_failure_keeps_the_failure() {
+        let image = Image { data: DATA[0].to_owned() };
+        let mut held = held_turn(std::slice::from_ref(&image), &MEDIA[..1], PROMPT);
+        assert!(matches!(refusal(&mut held), Ok(Reply::Close)));
+        assert!(!held.expire());
+        assert!(held.expiry_behind("cancelled").is_none());
     }
 
     #[tokio::test]
