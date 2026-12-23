@@ -800,8 +800,9 @@ result = await Client().run(RunRequest(
 
 Image input works on the hosts listed under
 [provider status](providers.md#image-input). Elsewhere the example returns
-`unsupported_input`. Check the `image_input` entry of
-`ProviderInfo.feature_status(operation="run")` before offering it.
+`unsupported_input`. Call `list_providers(operation="run")` and check the
+`image_input` entry of `ProviderInfo.feature_status(operation="run")` before
+offering it.
 Claude needs `model="haiku"`. For Codex, 0.180.0 or newer, pass `"codex"`
 and any model that its catalog lists with image input, or omit the model to
 use the catalog's default. For Claude, keep each image within 2,000 pixels per side and
