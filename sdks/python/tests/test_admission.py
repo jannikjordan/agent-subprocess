@@ -228,8 +228,10 @@ class ProtocolAdmission(unittest.TestCase):
         ):
             with self.assertRaises(WireError):
                 inbound("max_used_percent").accept(frame)
-        with self.assertRaises(WireError):
-            inbound("max_used_percent", policy="allow").accept(finished("usage_unavailable"))
+        # A reported window that cannot be verified refuses under both policies.
+        for policy in ("refuse", "allow"):
+            refused = inbound("max_used_percent", policy=policy).accept(finished("usage_unavailable"))
+            self.assertEqual(refused.result.error.code, "usage_unavailable")
         with self.assertRaises(WireError):
             inbound().accept(finished("usage_headroom", usage_readings=[reading]))
 
@@ -354,7 +356,8 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
             week = {"utilization": 40, "resets_at": "2031-01-01T00:00:00Z"}
             (path / ".claude.json").write_text(json.dumps({
                 "oauthAccount": {"accountUuid": "synthetic-account", "organizationUuid": "synthetic-organization",
-                                 "emailAddress": "user@example.test", "organizationName": "Synthetic"},
+                                 "emailAddress": "user@example.test", "organizationName": "Synthetic",
+                                 "profileFetchedAt": 1_700_000_000_000},
                 "cachedUsageUtilization": {"accountUuid": "synthetic-account", "fetchedAtMs": int(time.time() * 1000),
                                            "utilization": {"seven_day": week}},
             }))
@@ -366,7 +369,8 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
             script = [
                 {"expect": {"type": "control_request", "request_id": "initialize"}},
                 reply("initialize", {"account": {"email": "user@example.test", "organization": "Synthetic",
-                                                 "subscriptionType": "max", "apiProvider": "firstParty"}}),
+                                                 "subscriptionType": "max", "apiProvider": "firstParty"},
+                                     "stored_login_organization_uuid": "synthetic-organization"}),
                 {"expect": {"type": "control_request", "request_id": "usage"}},
                 reply("usage", {"rate_limits_available": True, "rate_limits": {"seven_day": week}}),
                 {"expect": {"type": "user"}},
