@@ -3,7 +3,7 @@
 //! so these checks are the boundary, not that sandbox.
 //! https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/orchestrator.rs
 
-use super::approvals::{members, nonempty};
+use super::approvals::{file_request_is_complete, members, nonempty};
 use super::path_uri::names_local_path;
 use crate::session::approval::{
     Qualification,
@@ -38,7 +38,9 @@ impl FileScope {
         turn: u64,
     ) -> Option<Qualification> {
         let changes = patch.as_array().filter(|all| all.len() <= MAX_CHANGES)?;
-        if !request_is_closed(params) {
+        // Codex fills these when it asks for more than the shown patch.
+        let wider = !params["reason"].is_null() || !params["grantRoot"].is_null();
+        if wider || !file_request_is_complete(params) {
             return None;
         }
         let paths = changes
@@ -74,17 +76,6 @@ impl FileScope {
             paths,
         ))
     }
-}
-
-/// Codex fills `reason` and `grantRoot` when it asks for more than the shown patch.
-fn request_is_closed(params: &Value) -> bool {
-    members(params, |key, value| match key {
-        "threadId" | "turnId" | "itemId" => nonempty(value),
-        "startedAtMs" => value.is_i64(),
-        "environmentId" => value == "local",
-        "reason" | "grantRoot" => value.is_null(),
-        _ => false,
-    })
 }
 
 /// Whether an `item/started` frame has only known members and only adds or edits files in
