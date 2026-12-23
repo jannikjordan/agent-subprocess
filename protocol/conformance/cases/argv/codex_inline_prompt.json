@@ -47,7 +47,8 @@
           ],
           "absent_substring": [
             "forced_login_method",
-            "model_catalog_url"
+            "model_catalog_url",
+            "sqlite_home"
           ]
         }
       },

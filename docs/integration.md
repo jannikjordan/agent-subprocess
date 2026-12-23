@@ -759,8 +759,6 @@ failures in `SessionFinished`. See the [app-only session contract](session-contr
 
 ## Guard a subscription run
 
-The subscription usage guard is unavailable in this release.
-
 ```python
 from agent_subprocess import Client, Prompt, RunRequest
 
@@ -769,7 +767,7 @@ result = await Client().run(RunRequest(
     workspace,
     Prompt.text("Summarize the supplied text."),
     model="haiku",
-    max_used_percent={"session": 80, "weekly": 90},
+    max_used_percent={"weekly": 90},
 ))
 if result.error:
     print(result.error.code)
@@ -777,12 +775,12 @@ for reading in result.usage_readings:
     print(reading.kind, reading.used_percent, reading.resets_at)
 ```
 
-All reading rows await live evidence. The default policy refuses a run
-when a requested reading is unavailable. On current Codex and Claude
-routes, `on_unavailable="allow"` still refuses with `auth_check_failed`
-until independent inference routing is verified. Run inventory reports
-route availability through `feature_status(operation="run")` and
-`live_verified=False`.
+The windows with live evidence depend on the provider and system, see
+[provider status](providers.md#subscription-usage-guard). The default
+policy refuses a run when a requested reading is unavailable.
+`on_unavailable="allow"` runs only if the provider did not report the window,
+and only for a verified account. Run inventory reports route availability through
+`feature_status(operation="run")`.
 [Subscription usage guard](session-contract.md#subscription-usage-guard)
 
 ## Attach an image

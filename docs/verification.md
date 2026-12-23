@@ -1467,7 +1467,8 @@ session window, and no Claude windows. Every guarded Claude and Codex run
 returned `usage_probe_failed` within one second, before inference, with
 the route receipts enabled in a local build. The core also ends its
 preflight in `auth_check_failed` after a successful read, so no allowed
-run can pass on any system with this code. The guard stays unavailable.
+run could pass on any system with that code. The later usage guard rows
+replace this result.
 
 Image input: with a local route receipt for Claude Haiku on Windows, the
 core of that build still returned `unsupported_input` before launch,
@@ -1806,43 +1807,55 @@ there. Ephemeral `user_cli` sessions and other approval modes have not run.
 
 ## Subscription usage guard
 
-The guard is unavailable in this release. Claude witnesses use explicit `model="haiku"`.
-Each platform and provider needs a settled quota-only read and allowed
-and refused guarded runs. Record session and weekly readings separately.
-A quota-only probe and each refusal must send no user input and start no
-inference. An all-zero snapshot leaves the over-threshold witness pending.
+`tests/test_live_usage_guard.py` runs the witnesses with explicit
+`model="haiku"` on Claude and `gpt-6-luna` at low effort on Codex. A
+pass-through launcher notes prompts and model output. Each platform and
+provider needs these rows for every window it opens:
 
-| OS | Provider | Quota-only read | Allowed run | Refused run | Session | Weekly |
-| --- | --- | --- | --- | --- | --- | --- |
-| macOS | Claude Haiku | Unavailable | Fail | Not run | Not run | Not run |
-| macOS | Codex | Weekly only | Fail | Fail | Not run | Read only |
-| Linux | Claude Haiku | Unavailable | Fail | Not run | Not run | Not run |
-| Linux | Codex | Unavailable | Fail | Not run | Not run | Not run |
-| Windows | Claude Haiku | Pending | Pending | Pending | Pending | Pending |
-| Windows | Codex | Pending | Pending | Pending | Pending | Pending |
+- allowed: the threshold is above the reading, and the run answers
+- refused: the threshold is below the reading, under both policies. The
+  launcher sees no prompt and no model output. An all-zero reading leaves
+  this row open.
+- missing window: `"refuse"` starts no inference, `"allow"` answers
+- Claude only, old record: with the refresh blocked, a record older than
+  90 seconds refuses. With the refresh, the same state gets a new reading.
 
-On macOS arm64 on December 21, 2026, `list_providers(include_usage=True)`
-returned no Claude windows (`usage_status` unavailable) and a weekly Codex
-window only. Every guarded run on both providers returned
-`usage_probe_failed` ("could not be verified and settled") before inference,
-with and without `on_unavailable="allow"` and with provisional route
-receipts present. The failing probe step was not isolated. The guard stays
-unqualified on macOS.
+| OS | Provider | Allowed | Refused | Missing window | Old record | Session | Weekly |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| macOS | Claude Haiku | Pass | Pass | Pass | Pass | Not reported | Pass |
+| macOS | Codex | Pass | Pass | Pass | Not applicable | Not reported | Pass |
+| Linux | Claude Haiku | Pass | Pass | Not observed | Pass | Pass | Pass |
+| Linux | Codex | Pass | Pass | Pass | Not applicable | Not reported | Pass |
+| Windows | Claude Haiku | Pass | Pass | Not observed | Pass | Pass | Pass |
+| Windows | Codex | Pass | Pass | Pass | Not applicable | Not reported | Pass |
 
-On the lab Linux host (December 21, 2026), a guarded request with
-`max_used_percent` on Claude Haiku and Codex returned `usage_probe_failed`
-with and without `on_unavailable="allow"`, about 0.3 to 0.5 seconds after
-the call and before any inference. `list_providers(include_usage=True)`
-returned no usage. The probe failed before the allowed and refused
-threshold witnesses could run.
+These rows passed on December 23, 2026 on macOS 27.2 (arm64), Linux
+(x86-64) and Windows 11 (x64) with Claude Code 2.1.357 and codex-cli
+0.180.0, each with a build of `067781c8`. The Claude account on Linux and
+Windows reported both windows, so no missing window was observed there. An
+old record refuses under both policies. In an earlier build, the first Claude
+run on Linux and Windows started without a usage record and passed with a new
+one. Refusals took about 2 to 3 seconds on Codex and 0.4 to 3 seconds on
+Claude.
 
-Record sanitized account binding across the probe and inference CLI,
-effective backend and credential store, a runtime fresh-fetch signal,
-clock skew, the settled exit, and the window resets. Codex requires a
-matching quota `accountId` and an independent pre-prompt binding to exec.
-The guard recognizes `workspaceRoutingReady`, the value in the tagged
-Serde declaration and generated schema. Confirm it for the installed CLI
-during qualification.
+The Codex account check no longer uses an empty state directory. With one,
+App Server indexed all saved sessions again before it answered: 8 to 10
+seconds on a Mac with 661 sessions, 0.1 to 0.2 seconds with Codex's own.
+On all three systems, four inventories with usage ran next to an active
+`codex exec`. Each took 1.6 to 2.7 seconds, and the session finished
+normally without a database or lock message.
+
+Six guarded Claude runs over about 80 seconds passed on each system with
+cached readings. On Linux, a stored profile time set back by three days made
+Claude refresh its profile. The run that did so passed. Guarded runs in the
+following 20 seconds returned `usage_unavailable`, because the cached reading
+was older than the new profile time. Claude did not refresh a profile that
+was 16 hours old.
+
+Not proven: that `codex exec` uses the account that App Server reported,
+that Claude's `.claude.json` is unmodified, and the windows marked as not
+reported. The guard recognizes `workspaceRoutingReady`, the value in the tagged Serde
+declaration and generated schema.
 [Account routing](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L672)
 [Quota response](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L392)
 [Quota reader](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/account_processor.rs#L1215)
@@ -1888,9 +1901,9 @@ numbers, while the records have to be right on every try.
 
 On December 23, 2026 every row passed on macOS (arm64), on a lab Linux host
 (x86-64) and on a lab Windows host (x64), with Claude Code 2.1.357, which
-resolved `haiku` to `claude-haiku-5-5`. Each host used a release build of
-`0fd36482` with a provisional route row. The answered rows took 1 to 3
-seconds.
+resolved `haiku` to `claude-haiku-5-5`. Linux and Windows used release
+builds of `f9e65ac5`, macOS a build of `067781c8`. The answered rows took
+1 to 3 seconds.
 
 On macOS Haiku misread some stills, and sometimes answered one still with
 the same number twice. The records of those runs show one image and one

@@ -7,8 +7,6 @@ Start with the [offline example](../examples/python/analysis_job/README.md).
 It loads a file, starts a fake CLI and prints the result. Use it to check
 your Python SDK and core setup before signing in to a provider.
 
-The subscription usage guard is unavailable in this release.
-
 | Task | Guide |
 | --- | --- |
 | Call the library from a script, personal assistant or job worker | [Integration guide](integration.md) |

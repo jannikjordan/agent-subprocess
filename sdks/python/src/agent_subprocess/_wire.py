@@ -1913,9 +1913,9 @@ class InboundFrames:
         code = (result["error"] or {}).get("code")
         over = any(item.used_percent > self._thresholds[item.kind] for item in readings)
         missing = len(readings) != len(self._thresholds)
-        if over != (code == "usage_headroom") or (code == "usage_unavailable" and (
-            not missing or self._on_unavailable != "refuse"
-        )) or (code is None and missing and self._on_unavailable == "refuse") or (
+        if over != (code == "usage_headroom") or (
+            code == "usage_unavailable" and not missing
+        ) or (code is None and missing and self._on_unavailable == "refuse") or (
             readings and code in ("usage_probe_failed", "limit_unsupported", "unsupported_input")
         ):
             raise _bad_frame("The core sent a result that contradicts the usage guard.")

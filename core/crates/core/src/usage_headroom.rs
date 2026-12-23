@@ -3,6 +3,7 @@
 use crate::auth::{LimitKind, Window};
 use crate::failure::Failure;
 use crate::protocol::RunFrame;
+use crate::providers::Provider;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -87,30 +88,65 @@ impl Guard {
         }
     }
 
-    /// Apply threshold policy after discarding unavailable or unrequested windows.
-    pub(crate) fn admit(&self, readings: &[Window]) -> Result<(), Failure> {
-        let mut missing = false;
-        for kind in [LimitKind::Session, LimitKind::Weekly] {
-            if let Some(threshold) = self.threshold(kind) {
-                match readings.iter().find(|reading| reading.kind == kind) {
-                    Some(reading) if reading.used_percent > threshold => {
-                        return Err(Failure::new(
-                            FEATURE,
-                            "Subscription usage exceeds a requested threshold.",
-                        ));
-                    }
-                    Some(_) => (),
-                    None => missing = true,
-                }
-            }
+    /// Apply the threshold policy. A window that the provider reported without
+    /// a usable reading refuses under both policies.
+    fn admit(&self, readings: &[Window], reported: &[LimitKind]) -> Result<(), Failure> {
+        let requested = || LimitKind::ALL.into_iter().filter_map(|kind| Some((kind, self.threshold(kind)?)));
+        let reading = |kind| readings.iter().find(|reading| reading.kind == kind);
+        if requested().any(|(kind, threshold)| {
+            reading(kind).is_some_and(|reading| reading.used_percent > threshold)
+        }) {
+            return Err(Failure::new(
+                FEATURE,
+                "Subscription usage exceeds a requested threshold.",
+            ));
         }
-        if missing && !self.allow {
+        if requested().any(|(kind, _)| {
+            reading(kind).is_none() && (!self.allow || reported.contains(&kind))
+        }) {
             return Err(Failure::new(
                 "usage_unavailable",
                 "Verified subscription usage is unavailable.",
             ));
         }
         Ok(())
+    }
+}
+
+/// The live evidence for one provider on this system.
+#[derive(Clone)]
+pub(crate) struct Route {
+    pub(crate) minimum: [u32; 3],
+    windows: Vec<LimitKind>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_GUARD_ROUTE: Vec<LimitKind>;
+    /// How many times a snapshot can be read before its readings expire.
+    pub(crate) static TEST_READS_BEFORE_EXPIRY: usize;
+}
+
+impl Route {
+    /// None when no window has a live receipt here.
+    pub(crate) fn select(provider: Provider) -> Option<Self> {
+        #[cfg(test)]
+        if let Ok(windows) = TEST_GUARD_ROUTE.try_with(Clone::clone) {
+            return (!windows.is_empty()).then_some(Self { minimum: [0, 1, 0], windows });
+        }
+        let platform = crate::platform::current()?;
+        let floors: Vec<_> = LimitKind::ALL.into_iter().filter_map(|kind| {
+            crate::run_rules::admission_evidence(FEATURE, provider.name(), platform.name(), kind.name())
+                .map(|(minimum, _)| (kind, minimum))
+        }).collect();
+        Some(Self {
+            minimum: floors.iter().map(|&(_, minimum)| minimum).max()?,
+            windows: floors.into_iter().map(|(kind, _)| kind).collect(),
+        })
+    }
+
+    pub(crate) fn covers(&self, kind: LimitKind) -> bool {
+        self.windows.contains(&kind)
     }
 }
 
@@ -126,6 +162,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 const MAX_AGE: Duration = Duration::from_secs(5);
+/// Claude reuses a reading for about a minute before it fetches a new one.
+const MAX_RECORDED_AGE: Duration = Duration::from_secs(90);
 const MAX_SKEW: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
@@ -155,15 +193,26 @@ impl Clock {
 
 /// A provider adapter may construct proof only after establishing native
 /// binding and attribution. A correlated reply by itself carries no proof.
-pub(crate) struct Sample {
-    pub(crate) wall: Option<SystemTime>,
-    pub(crate) skew: Duration,
+#[derive(Clone, Copy)]
+pub(crate) enum Sample {
+    /// The provider read its backend for this request.
+    Requested,
+    /// The provider recorded when it last read its backend.
+    Recorded(SystemTime),
 }
 
 pub(crate) struct Snapshot {
     sent: Clock,
-    skew: Duration,
     readings: Vec<(Window, Instant)>,
+    /// Every window the provider reported, usable or not.
+    reported: Vec<LimitKind>,
+    #[cfg(test)]
+    reads: Option<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+fn test_reads() -> Option<std::sync::atomic::AtomicUsize> {
+    TEST_READS_BEFORE_EXPIRY.try_with(|&reads| reads.into()).ok()
 }
 
 impl Snapshot {
@@ -172,7 +221,8 @@ impl Snapshot {
         let sent = Clock::now();
         Self {
             sent,
-            skew: MAX_SKEW,
+            reported: readings.iter().map(|reading| reading.kind).collect(),
+            reads: test_reads(),
             readings: readings
                 .into_iter()
                 .map(|reading| (reading, sent.instant + lifetime))
@@ -185,44 +235,37 @@ impl Snapshot {
         received: Clock,
         proof: Option<Sample>,
         windows: Vec<Window>,
+        route: &Route,
     ) -> Self {
-        let Some(proof) = proof.filter(|proof| proof.skew <= MAX_SKEW) else {
-            return Self {
-                sent,
-                skew: MAX_SKEW,
-                readings: Vec::new(),
-            };
-        };
         let mut snapshot = Self {
             sent,
-            skew: proof.skew,
             readings: Vec::new(),
+            reported: windows.iter().map(|window| window.kind).collect(),
+            #[cfg(test)]
+            reads: test_reads(),
         };
-        let Some(expected) = sent.consistent(received, proof.skew) else {
+        let (Some(proof), Some(expected)) = (proof, sent.consistent(received, MAX_SKEW)) else {
             return snapshot;
         };
-        let sample = proof.wall.unwrap_or(sent.wall);
-        let Some(earliest) = sent.wall.checked_sub(proof.skew) else {
-            return snapshot;
+        let (sample, max_age) = match proof {
+            Sample::Requested => (sent.wall, MAX_AGE),
+            Sample::Recorded(sample) => (sample, MAX_RECORDED_AGE),
         };
         // A provider timestamp in the future is never admitted.
-        if sample < earliest || sample > expected || sample > received.wall {
+        if sample > expected || sample > received.wall {
             return snapshot;
         }
-        let Some(sample_expiry) = sample
-            .checked_add(MAX_AGE)
-            .and_then(|expiry| expiry.checked_sub(proof.skew))
-        else {
+        let Some(sample_expiry) = sample.checked_add(max_age - MAX_SKEW) else {
             return snapshot;
         };
-        for window in windows {
+        for window in windows.into_iter().filter(|window| route.covers(window.kind)) {
             let Some(reset) = window
                 .resets_at
                 .as_ref()
                 .and_then(|reset| crate::time::from_iso_micros(&Value::String(reset.clone())))
                 .and_then(|micros| u64::try_from(micros).ok())
                 .and_then(|micros| UNIX_EPOCH.checked_add(Duration::from_micros(micros)))
-                .and_then(|reset| reset.checked_sub(proof.skew))
+                .and_then(|reset| reset.checked_sub(MAX_SKEW))
             else {
                 continue;
             };
@@ -232,15 +275,29 @@ impl Snapshot {
             {
                 snapshot
                     .readings
-                    .push((window, expiry.min(sent.instant + MAX_AGE)));
+                    .push((window, expiry.min(sent.instant + max_age)));
             }
         }
         snapshot
     }
 
+    /// Keep the readings that still hold and apply the policy to them.
+    pub(crate) fn admit(&self, guard: &Guard, readings: &mut Vec<Window>) -> Result<(), Failure> {
+        *readings = self.readings(guard, Clock::now());
+        guard.admit(readings, &self.reported)
+    }
+
     pub(crate) fn readings(&self, guard: &Guard, now: Clock) -> Vec<Window> {
-        if self.sent.consistent(now, self.skew).is_none() {
+        if self.sent.consistent(now, MAX_SKEW).is_none() {
             return Vec::new();
+        }
+        #[cfg(test)]
+        if let Some(reads) = &self.reads {
+            use std::sync::atomic::Ordering::Relaxed;
+            if reads.load(Relaxed) == 0 {
+                return Vec::new();
+            }
+            reads.fetch_sub(1, Relaxed);
         }
         [LimitKind::Session, LimitKind::Weekly]
             .into_iter()
@@ -280,29 +337,29 @@ mod tests {
     #[test]
     fn threshold_is_strict_and_overage_precedes_missing() {
         let selected = guard(r#"{"session":80,"weekly":100}"#, false);
-        assert_eq!(selected.admit(&[reading(85.)]).unwrap_err().code, FEATURE);
+        assert_eq!(selected.admit(&[reading(85.)], &[]).unwrap_err().code, FEATURE);
         assert_eq!(
-            selected.admit(&[reading(80.)]).unwrap_err().code,
+            selected.admit(&[reading(80.)], &[]).unwrap_err().code,
             "usage_unavailable"
         );
         assert!(
             guard(r#"{"session":80}"#, false)
-                .admit(&[reading(80.)])
+                .admit(&[reading(80.)], &[])
                 .is_ok()
         );
         assert!(
             guard(r#"{"session":100}"#, false)
-                .admit(&[reading(100.)])
+                .admit(&[reading(100.)], &[])
                 .is_ok()
         );
         assert!(
             guard(r#"{"session":0}"#, false)
-                .admit(&[reading(0.)])
+                .admit(&[reading(0.)], &[])
                 .is_ok()
         );
         assert!(
             guard(r#"{"session":80,"weekly":100}"#, true)
-                .admit(&[])
+                .admit(&[], &[])
                 .is_ok()
         );
     }
@@ -317,32 +374,47 @@ mod tests {
             wall: base.wall + Duration::from_secs(wall),
             instant: base.instant + Duration::from_secs(elapsed),
         };
-        let proof = |wall| {
-            Some(Sample {
-                wall: Some(wall),
-                skew: Duration::from_secs(1),
-            })
-        };
         let requested = guard(r#"{"session":80}"#, false);
-        let fresh = Snapshot::new(base, after(1, 1), proof(base.wall), vec![reading(85.)]);
+        let route = Route { minimum: [0, 1, 0], windows: LimitKind::ALL.to_vec() };
+        let sample = Some(Sample::Requested);
+        let fresh = Snapshot::new(base, after(1, 1), sample, vec![reading(85.)], &route);
         assert_eq!(fresh.readings(&requested, after(3, 3)).len(), 1);
         assert!(fresh.readings(&requested, after(4, 4)).is_empty());
         assert!(fresh.readings(&requested, after(3, 1)).is_empty());
-        let future = Snapshot::new(
-            base,
-            after(1, 1),
-            proof(after(2, 2).wall),
-            vec![reading(85.)],
-        );
-        assert!(future.readings(&requested, after(1, 1)).is_empty());
-        let stale = Snapshot::new(
-            base,
-            after(1, 1),
-            proof(base.wall - Duration::from_secs(2)),
-            vec![reading(85.)],
-        );
-        assert!(stale.readings(&requested, after(1, 1)).is_empty());
-        let pending = Snapshot::new(base, after(1, 1), None, vec![reading(85.)]);
+        let pending = Snapshot::new(base, after(1, 1), None, vec![reading(85.)], &route);
         assert!(pending.readings(&requested, after(1, 1)).is_empty());
+
+        let recorded = |wall| {
+            Snapshot::new(base, after(1, 1), Some(Sample::Recorded(wall)), vec![reading(85.)], &route)
+        };
+        let seconds = Duration::from_secs;
+        assert!(recorded(after(2, 2).wall).readings(&requested, after(1, 1)).is_empty());
+        assert!(recorded(base.wall - seconds(88)).readings(&requested, after(1, 1)).is_empty());
+        let old = recorded(base.wall - seconds(80));
+        assert_eq!(old.readings(&requested, after(8, 8)).len(), 1);
+        assert!(old.readings(&requested, after(9, 9)).is_empty());
+        assert!(old.readings(&requested, after(8, 3)).is_empty());
+    }
+
+    #[test]
+    fn allow_covers_only_a_window_the_provider_did_not_report() {
+        let now = Clock::now();
+        let reset = Window { resets_at: Some("2199-01-01T00:00:00Z".into()), ..reading(20.) };
+        let admit = |windows: Vec<LimitKind>, proof, reported: Vec<Window>, allow| {
+            let route = Route { minimum: [0, 1, 0], windows };
+            Snapshot::new(now, now, proof, reported, &route)
+                .admit(&guard(r#"{"session":80}"#, allow), &mut Vec::new())
+                .map_err(|failure| failure.code)
+        };
+        let fresh = Some(Sample::Requested);
+        let (session, weekly) = (vec![LimitKind::Session], vec![LimitKind::Weekly]);
+        assert_eq!(admit(session.clone(), fresh, vec![reset.clone()], true), Ok(()));
+        assert_eq!(admit(session.clone(), fresh, vec![], true), Ok(()));
+        assert_eq!(admit(session.clone(), fresh, vec![], false), Err("usage_unavailable"));
+        for allow in [false, true] {
+            // Without proof of its age, and without live evidence for the window.
+            assert_eq!(admit(session.clone(), None, vec![reset.clone()], allow), Err("usage_unavailable"));
+            assert_eq!(admit(weekly.clone(), fresh, vec![reset.clone()], allow), Err("usage_unavailable"));
+        }
     }
 }

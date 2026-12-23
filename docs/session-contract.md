@@ -1213,8 +1213,6 @@ also have unknown provenance or tool names.
 
 ## Subscription usage guard
 
-The subscription usage guard is unavailable in this release.
-
 Pass `max_used_percent={"session": 80, "weekly": 90}` on a fresh
 ephemeral restricted `prompt_only` run to check subscription headroom
 before inference. A value strictly above its threshold returns
@@ -1224,11 +1222,22 @@ verified, requested windows, in session then weekly order. These
 snapshots measure quota utilization. Token and tool counts remain in
 `usage_summary`.
 
+The guard opens per provider and system, and each window needs its own
+live evidence. See [provider status](providers.md#subscription-usage-guard).
+Without evidence for the provider and system, the run returns
+`limit_unsupported` and starts no CLI.
+
 The default `on_unavailable="refuse"` returns `usage_unavailable` if a
 requested window is unavailable and no verified reading exceeds its
-threshold. Explicit `"allow"` still requires independent proof of the
-inference account, credential backend and endpoint. Both providers
-currently return `auth_check_failed` when that proof is unavailable.
+threshold. A window counts as unavailable when the provider does not
+report it, its reading is too old or does not belong to the signed-in
+account, or the window has no live evidence. Explicit `"allow"` covers only
+a requested window that the provider does not report. If the provider
+reports it and the core cannot verify the reading, the run still returns
+`usage_unavailable`, so a reported number is never ignored. `"allow"` also
+still requires a verified account and returns `auth_check_failed` without
+one.
+
 A failed or unsettled probe without a specific diagnosis returns
 `usage_probe_failed`. A complete Claude auth status reply can report
 `auth_required` or `subscription_required` while the core still owns
@@ -1236,12 +1245,61 @@ the probe process and its resources. Login failure, invalid routing,
 timeout, and cancellation stop the run. A guard on
 an excluded route raises `RunSettingError` with `limit_unsupported` at entry. An
 older core without the hello bit returns the same code as a terminal
-result before receiving request data.
+result before receiving request data. The guard cannot be combined with
+image input.
+
+What a Codex reading proves:
+
+- Codex reports its saved login's account and endpoint. The quota reading
+  must match that account. The run launches within five seconds of the
+  quota request, with the same credential-store and routing settings.
+  Codex does not report the account the run uses; a login change in
+  between can go unnoticed.
+- A quota reading for another account returns `auth_check_failed`. The
+  core checks the age again directly before it starts the process.
+- The probe loads the user configuration and the run does not. The guard
+  returns `auth_check_failed` if a user or project setting selects the
+  credential store, the login method or workspace, an account or identity
+  feature, the proxy route or a profile. It recognizes them by name, so a
+  new Codex setting whose name refers to a login also refuses.
+
+What a Claude reading proves:
+
+- Claude reports its sign-in and its usage in the process that then
+  receives the prompt. The `started` event follows the delivery of the
+  whole prompt. A refused run has no `started` event.
+- Claude can reuse a reading for about a minute. The guard accepts a
+  reading up to 90 seconds old. The reply carries no time. The age comes
+  from `cachedUsageUtilization` in Claude's `.claude.json`, an
+  undocumented Claude record that any process of the same user can edit.
+  If a Claude version changes or drops the record, or its account or values
+  differ from the reply, the reading is unavailable.
+- The account and the organization that the running CLI names must match
+  the ones in that file, including the organization's ID. Otherwise the
+  run returns `auth_check_failed`.
+- The usage record names its account but not its organization. The guard
+  refuses a reading that is older than the account profile Claude last
+  stored. If someone switches between organizations of one account and
+  Claude does not store a new profile time, a reading of the previous
+  organization can pass for up to 90 seconds.
+- Claude also renews that profile time now and then without a sign-in. The
+  cached reading is then older than the profile, and guarded runs return
+  `usage_unavailable` until Claude fetches its usage again, for up to about
+  a minute. Retry the run after that.
+- The account, the credential backend and the endpoint of the run are
+  Claude's own statements. If Claude reports an API key as the source of
+  the run, the core stops it. That report arrives after the prompt was
+  sent, so it does not prevent the request.
+- Only a guarded run lets Claude refresh its usage. It replaces
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` with `DISABLE_TELEMETRY`,
+  `DISABLE_ERROR_REPORTING`, `DISABLE_AUTOUPDATER` and
+  `DISABLE_FEEDBACK_COMMAND`, and keeps `DO_NOT_TRACK`. Claude may then
+  also fetch release notes, availability checks and plugin sources, but
+  sends no telemetry.
 
 The worker owner must keep the executable, credential store and routing
-stable across admission. A residual race exists between separate native
-processes. Two concurrent runs can act on the same reading. The library
-makes no quota reservation. See [provider status](providers.md#subscription-usage-guard).
+stable across admission. Two concurrent runs can act on the same reading.
+The library makes no quota reservation.
 
 ## Image input
 
