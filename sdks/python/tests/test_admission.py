@@ -454,10 +454,15 @@ class PublicAdmission(unittest.IsolatedAsyncioTestCase):
 
     async def test_image_refusal_through_all_entry_points(self):
         real_core()
-        request = RunRequest("codex", Path.cwd(), Prompt.text("x", images=[ImageInput.from_bytes(b"bad")]))
+        media = RunRequest("codex", Path.cwd(), Prompt.text("x", images=[ImageInput.from_bytes(b"bad")]))
+        # The open route reads the media. A closed one is refused before that.
+        self.assertEqual((await Client().run(media)).error.code, "invalid_request")
+        request = replace(media, max_used_percent={"weekly": 90})
         self.assertEqual((await Client().run(request)).error.code, "unsupported_input")
-        claude = replace(request, provider="claude", model="haiku")
+        claude = replace(media, provider="claude", model="haiku")
         for excluded in (
+            replace(media, permissions="user_cli", workspace_trusted=True),
+            replace(media, output_schema={"type": "object"}),
             replace(claude, permissions="user_cli", workspace_trusted=True),
             replace(claude, max_used_percent={"weekly": 90}),
             replace(claude, output_schema={"type": "object"}),
@@ -498,7 +503,11 @@ class CoreAdmission(unittest.TestCase):
             line(self.request("AA==")).replace(b'"images":', b'"max_used_percent":{"session":80,"session":20},"images":'),
         ):
             self.assertEqual(self.raw(frame)["error"]["code"], "invalid_request")
-        self.assertEqual(self.raw(line(self.request("AA==")))["error"]["code"], "unsupported_input")
+        # The usage guard closes the image route, so nothing decodes the media.
+        closed = {**self.request("AA=="), "max_used_percent": {"weekly": 90}}
+        self.assertEqual(self.raw(line(closed))["error"]["code"], "unsupported_input")
+        self.assertEqual(self.raw(line(self.request("AA==")))["error"]["message"],
+                         "An image is malformed or outside the supported media limits.")
         guarded = self.request("AA==")
         del guarded["images"]
         guarded.update(permissions="user_cli", workspace_trusted=True, max_used_percent={"weekly": 85})
@@ -506,8 +515,8 @@ class CoreAdmission(unittest.TestCase):
 
 
     def test_raw_frame_cap_includes_the_newline(self):
-        frame = self.request("AA==")
-        body = line(frame)
+        # A closed route: its refusal shows that the frame itself was accepted.
+        body = line({**self.request("AA=="), "max_used_percent": {"weekly": 90}})
         at_cap = body[:-1] + b" " * (8 * 1024 * 1024 - len(body)) + b"\n"
         self.assertEqual(self.raw(at_cap)["error"]["code"], "unsupported_input")
         oversized = subprocess.run([real_core()], input=b" " + at_cap, capture_output=True, timeout=10)

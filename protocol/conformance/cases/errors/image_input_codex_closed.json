@@ -1,9 +1,9 @@
 {
   "$schema": "../../../schema/conformance-case.schema.json",
-  "description": "A valid image envelope with corrupt media is refused before Codex discovery.",
+  "description": "A Codex image request with a usage guard is refused before discovery and before the media are read.",
   "operation": "run",
-  "requires": ["image_input"],
-  "request": {"provider": "codex", "prompt": {"text": "Synthetic."}, "images": [{"data": "AAAA"}]},
+  "requires": ["image_input", "usage_headroom"],
+  "request": {"provider": "codex", "max_used_percent": {"weekly": 90}, "prompt": {"text": "Synthetic."}, "images": [{"data": "AAAA"}]},
   "fake": {"codex": {"version": "codex-cli 0.179.0"}},
   "expect": {
     "result": {"status": "failed", "error": {"code": "unsupported_input"}, "text": null},

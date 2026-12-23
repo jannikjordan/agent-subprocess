@@ -1,0 +1,12 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "A valid image envelope with corrupt media fails as an invalid request before Codex discovery.",
+  "operation": "run",
+  "requires": ["image_input"],
+  "request": {"provider": "codex", "prompt": {"text": "Synthetic."}, "images": [{"data": "AAAA"}]},
+  "fake": {"codex": {"version": "codex-cli 0.179.0"}},
+  "expect": {
+    "result": {"status": "failed", "error": {"code": "invalid_request"}, "text": null},
+    "observed": {"codex": {"invocations": []}}
+  }
+}
