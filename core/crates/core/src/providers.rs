@@ -444,12 +444,15 @@ pub fn codex_config_options(cwd: &str, extra: &[String]) -> Vec<String> {
 /// (`merge_configured_model_providers` in model-provider-info/src/lib.rs).
 const CODEX_PROBE_DISCOVERY: &str = "features.api_key_model_discovery=false";
 
-/// Build the App Server launch that reads account status. It keeps Codex's own
-/// state directory: with an empty one, App Server first indexes every saved
+/// Build the App Server launch that reads account status. It opens the user's
+/// Codex databases, as every normal `codex` start does: Codex can migrate them,
+/// write logs, index sessions or set a corrupt database aside. An empty state
+/// directory would avoid that, but App Server then first indexes every saved
 /// session again, which took 8 to 10 s with 661 sessions
 /// (`wait_for_backfill_gate` in
 /// https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/rollout/src/state_db.rs).
-/// The run that follows uses the same directory.
+/// A `sqlite_home` in the user configuration applies here. A run that ignores
+/// that configuration uses the default directory instead.
 pub fn codex_account_launch(cwd: &str) -> Launch {
     let directory = json_string(cwd);
     let config = codex_config_options(

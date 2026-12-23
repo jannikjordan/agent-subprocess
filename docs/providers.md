@@ -201,6 +201,11 @@ Separate fixture runs check OS-specific startup, pipes and process cleanup.
   credential at startup, so the account probe turns off API-key model
   discovery: a cached API key fetches nothing. A ChatGPT login keeps
   Codex's catalog routing and cache.
+- Account checks, inventory, model listing and the app-tools preflight open
+  the user's own Codex databases, as every normal `codex` start does. Codex
+  can migrate them, write logs, index sessions or move a corrupt database to
+  its backup folder. An empty directory would make App Server index every
+  saved session first.
 - Residual risk: the account probe reads the user's own Codex
   configuration, and a `model_providers.openai.model_catalog_url` set there
   receives that refresh with the ChatGPT login token, exactly as it does for
@@ -1353,7 +1358,7 @@ have live evidence:
 | Codex | weekly | weekly | weekly |
 
 The tested account did not report the other windows. If a provider reports
-one, the guard does not use it.
+one, a run that requests it is refused.
 [Policy for missing readings](session-contract.md#subscription-usage-guard)
 
 Codex reads its quota in App Server just before `codex exec`. Claude reads
