@@ -1293,7 +1293,8 @@ has no app tools route.
 | Named servers via `AppToolsServers` | `app_tools_multi_server`, available on macOS arm64, Linux x86-64 and Windows x64 | `app_tools_multi_server`, available on macOS arm64, Linux x86-64 and Windows x64 |
 | App system prompt via `system_prompt` | `app_tools_system_prompt`, available on macOS arm64, Linux x86-64 and Windows x64 | `app_tools_system_prompt`, available on macOS arm64, Linux x86-64 and Windows x64 |
 
-Both require Claude Code 2.1.357 or newer. Every other OS and architecture
+The base profile requires Claude Code 2.1.354 or newer on macOS and 2.1.353 or
+newer on Linux and Windows. Both additions require 2.1.357 or newer. Every other OS and architecture
 needs its own [live evidence](verification.md#claude-app-tools) per operation
 first. Before opening the route, pass the flag in `selected` to
 `feature_status` with `permissions="app_tools"` and `session="ephemeral"`.
@@ -1371,10 +1372,10 @@ image input are excluded. [Run usage](#run-usage) covers token accounting.
 ## Image input
 
 [12] Claude accepts images on fresh ephemeral restricted `prompt_only`
-runs with explicit `haiku`. The host needs a live receipt and at least the
-Claude Code version in it. The core sends the images first, in a message
-that starts no inference, and sends the prompt only after Claude replayed
-every image unchanged. Images cannot be combined with the subscription
+runs with explicit `haiku`. This works on macOS, Linux and Windows with
+Claude Code 2.1.357 or newer, while `haiku` resolves to `claude-haiku-5-5`.
+The core sends the images first, in a message that starts no inference, and
+sends the prompt only after Claude replayed every image unchanged. Images cannot be combined with the subscription
 usage guard. Codex image input is excluded before CLI discovery, including
 exec, resume and App Server. The `image_generation` native tool has
 independent qualification.

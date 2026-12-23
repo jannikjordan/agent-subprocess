@@ -22,8 +22,8 @@ requested permissions.
   reports, on the [verified routes](docs/providers.md#feature-support).
 - Continue a saved session in the native CLI and back.
 - Run Claude with only [your app's own tools](docs/integration.md#run-with-app-owned-tools),
-  in one-shot runs or a chat. The core refuses every other call.
-- Read token usage for each run and chat turn, and
+  in one-shot runs or a chat. The core forwards only the app tools you allow.
+- Read token usage for runs and chat turns on verified routes, and
   [stop a run before it starts](docs/integration.md#guard-a-subscription-run)
   when the subscription limit is nearly used up.
 - Check CLI compatibility before sending a prompt and run
