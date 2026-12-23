@@ -35,6 +35,7 @@ FIELDS = frozenset((
 ))
 TOOLS = ("ping", "lookup", "hidden")
 PROMPT_MARKER = "synthetic-wire-marker"
+PROMPT_FLAG = "--system-prompt-file"
 
 
 def shape(value):
@@ -81,14 +82,16 @@ def serve(log, mode):
                  "annotations": {"readOnlyHint": True}} for name in TOOLS
             ]}
         elif method == "tools/call":
-            append(log, {"call": frame["params"]["name"]})
+            tool_use = frame["params"].get("_meta", {}).get("claudecode/toolUseId")
+            append(log, {"call": frame["params"]["name"], "id": tool_use})
             if mode == "crash":
                 return 1
             if mode == "hang":
                 time.sleep(600)
             if mode == "hang_ping" and frame["params"]["name"] == "ping":
                 continue
-            result = {"content": [{"type": "text", "text": f"code-{frame['params']['name']}"}]}
+            tag = os.path.basename(log) if mode == "named" else frame["params"]["name"]
+            result = {"content": [{"type": "text", "text": f"code-{tag}"}]}
         elif "id" in frame:
             # A newer client can probe with a method of its own revision first.
             append(log, {"refused": method})
@@ -256,6 +259,10 @@ def launch(observations, mode, command, arguments):
     if "--input-format" not in arguments:
         return subprocess.run([*command, *arguments], check=False).returncode
     append(observations, {"session": True})
+    if PROMPT_FLAG in arguments:
+        # The row checks later that this file is gone. The path is never printed.
+        with open(observations + ".prompt-file", "w", encoding="utf-8") as output:
+            output.write(arguments[arguments.index(PROMPT_FLAG) + 1])
     environment = dict(os.environ)
     if mode == "wire":
         sink = LocalSink(("127.0.0.1", 0), Sink)

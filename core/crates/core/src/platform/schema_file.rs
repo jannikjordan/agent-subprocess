@@ -1,4 +1,4 @@
-//! A private file for one native schema argument.
+//! A private file for one native file argument: a schema or a system prompt.
 //!
 //! The caller holds this owner through process settlement. A forced core exit
 //! or refused cleanup can leave private residue. Cleanup diagnostics contain
@@ -21,16 +21,52 @@ use std::path::{Component, Path, PathBuf};
 
 pub(crate) mod profile_directory;
 
-const FILE_NAME: &str = "schema.json";
+/// What a private file holds. The messages name neither its content nor its path.
+pub(crate) struct Purpose {
+    directory_prefix: &'static str,
+    file_name: &'static str,
+    failure: &'static str,
+    overlay_failure: &'static str,
+    cleanup_failure: &'static str,
+}
 
-const OVERLAY_STORAGE_MESSAGE: &str = "The core could not prepare a private schema file: an OverlayFS temporary base was refused because stable file identity is not verified. For Codex structured output, mount a tmpfs for TMPDIR or set TMPDIR to a native ext4, btrfs or xfs volume outside the workspace.";
+pub(crate) static SCHEMA_FILE: Purpose = Purpose {
+    directory_prefix: "provider-cli-schema",
+    file_name: "schema.json",
+    failure: "The core could not prepare a private schema file.",
+    overlay_failure: "The core could not prepare a private schema file: an OverlayFS temporary base was refused because stable file identity is not verified. For Codex structured output, mount a tmpfs for TMPDIR or set TMPDIR to a native ext4, btrfs or xfs volume outside the workspace.",
+    cleanup_failure: "The core could not clean up a private schema file.",
+};
+
+pub(crate) static SYSTEM_PROMPT_FILE: Purpose = Purpose {
+    directory_prefix: "provider-cli-prompt",
+    file_name: "system-prompt.txt",
+    failure: "The core could not prepare a private system prompt file.",
+    overlay_failure: "The core could not prepare a private system prompt file: an OverlayFS temporary base was refused because stable file identity is not verified. Mount a tmpfs for TMPDIR or set TMPDIR to a native ext4, btrfs or xfs volume outside the workspace.",
+    cleanup_failure: "The core could not clean up a private system prompt file.",
+};
+
+impl Purpose {
+    fn preparation_failure(&self, error: &io::Error) -> Failure {
+        let message = if is_overlay_refusal(error) {
+            self.overlay_failure
+        } else {
+            self.failure
+        };
+        Failure::new("provider_error", message)
+    }
+
+    fn cleanup_diagnostic(&self) {
+        let _ = writeln!(io::stderr(), "{}", self.cleanup_failure);
+    }
+}
 
 #[derive(Debug)]
 struct OverlayStorageRefused;
 
 impl std::fmt::Display for OverlayStorageRefused {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(OVERLAY_STORAGE_MESSAGE)
+        formatter.write_str("An OverlayFS temporary base was refused.")
     }
 }
 
@@ -40,14 +76,6 @@ fn is_overlay_refusal(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<OverlayStorageRefused>())
-}
-
-fn preparation_failure(error: io::Error) -> Failure {
-    if is_overlay_refusal(&error) {
-        Failure::new("provider_error", OVERLAY_STORAGE_MESSAGE)
-    } else {
-        schema_file_error()
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -173,7 +201,8 @@ impl Default for Hooks<'_> {
 }
 
 /// Keeps permission-checked directory and file handles alive through settlement.
-pub(crate) struct SchemaFile {
+pub(crate) struct PrivateFile {
+    purpose: &'static Purpose,
     namespace: Namespace,
     base: Base,
     directory: DirectoryBinding<Node>,
@@ -181,9 +210,13 @@ pub(crate) struct SchemaFile {
     file: Option<Node>,
 }
 
-impl SchemaFile {
+impl PrivateFile {
     /// Writes and closes the writer before the path can be handed to the CLI.
-    pub(crate) fn new(workspace: &Path, schema: &[u8]) -> Result<Self, Failure> {
+    pub(crate) fn new(
+        purpose: &'static Purpose,
+        workspace: &Path,
+        content: &[u8],
+    ) -> Result<Self, Failure> {
         #[cfg(unix)]
         let bases = super::temp_bases();
         #[cfg(windows)]
@@ -191,33 +224,36 @@ impl SchemaFile {
             &|name| std::env::var_os(name),
             std::env::current_dir().ok(),
         );
-        Self::new_in(bases, workspace, schema)
+        Self::new_in(purpose, bases, workspace, content)
     }
 
     fn new_in(
+        purpose: &'static Purpose,
         bases: impl IntoIterator<Item = PathBuf>,
         workspace: &Path,
-        schema: &[u8],
+        content: &[u8],
     ) -> Result<Self, Failure> {
         Self::prepare(
+            purpose,
             bases,
             workspace,
-            |file| file.write_all(schema),
+            |file| file.write_all(content),
             Hooks::default(),
         )
-        .map_err(preparation_failure)
+        .map_err(|error| purpose.preparation_failure(&error))
     }
 
     fn prepare(
+        purpose: &'static Purpose,
         bases: impl IntoIterator<Item = PathBuf>,
         workspace: &Path,
         write: impl FnOnce(&mut File) -> io::Result<()>,
         hooks: Hooks<'_>,
     ) -> io::Result<Self> {
-        let mut owner = Self::reserve(bases, workspace, &hooks)?;
+        let mut owner = Self::reserve(purpose, bases, workspace, &hooks)?;
         owner.verify_directory()?;
         let parent = &owner.directory.identity.handle;
-        let name = OsStr::new(FILE_NAME);
+        let name = OsStr::new(purpose.file_name);
         let mut writer = os::create(&owner.namespace, parent, name, Kind::File)?;
         let writer_id = os::identity(&writer, Kind::File)?;
         let file = Node::bind(os::open_child(parent, name, Kind::File)?, Kind::File)?;
@@ -240,6 +276,7 @@ impl SchemaFile {
     }
 
     fn reserve(
+        purpose: &'static Purpose,
         bases: impl IntoIterator<Item = PathBuf>,
         workspace: &Path,
         hooks: &Hooks<'_>,
@@ -266,7 +303,7 @@ impl SchemaFile {
             }
             let base_path = location.root.join(&location.relative);
             let base = Base { location, nodes };
-            let directory = create_unique_directory("provider-cli-schema", |name| {
+            let directory = create_unique_directory(purpose.directory_prefix, |name| {
                 // Verification and binding failures stop selection. Only a
                 // creation failure can trigger a retry or the next candidate.
                 if let Err(error) = base.verify(&namespace) {
@@ -277,15 +314,16 @@ impl SchemaFile {
                 let handle =
                     os::create(&namespace, base.handle(), OsStr::new(name), Kind::Directory)?;
                 Ok(Node::bind(handle, Kind::Directory)
-                    .inspect_err(|_| cleanup_diagnostic())
+                    .inspect_err(|_| purpose.cleanup_diagnostic())
                     .map(|identity| DirectoryBinding { path, identity }))
             });
             if let Ok(directory) = directory {
                 let directory = directory?;
                 return Ok(Self {
+                    purpose,
                     namespace,
                     base,
-                    path: directory.path.join(FILE_NAME),
+                    path: directory.path.join(purpose.file_name),
                     directory,
                     file: None,
                 });
@@ -296,7 +334,7 @@ impl SchemaFile {
 
     /// Rechecks the protected namespace before passing the exact path to the CLI.
     pub(crate) fn path_for_launch(&self) -> Result<&Path, Failure> {
-        self.verify().map_err(|_| schema_file_error())?;
+        self.verify().map_err(|_| Failure::new("provider_error", self.purpose.failure))?;
         Ok(&self.path)
     }
 
@@ -323,7 +361,7 @@ impl SchemaFile {
         if let Some(expected) = &self.file {
             let child = os::open_child(
                 &self.directory.identity.handle,
-                OsStr::new(FILE_NAME),
+                OsStr::new(self.purpose.file_name),
                 Kind::File,
             )?;
             os::verify(&self.namespace, &child, Kind::File, Access::Private, false)?;
@@ -337,7 +375,7 @@ impl SchemaFile {
         if let Some(file) = self.file.take() {
             os::remove(
                 &self.directory.identity.handle,
-                OsStr::new(FILE_NAME),
+                OsStr::new(self.purpose.file_name),
                 &file,
                 Kind::File,
             )?;
@@ -354,10 +392,10 @@ impl SchemaFile {
     }
 }
 
-impl Drop for SchemaFile {
+impl Drop for PrivateFile {
     fn drop(&mut self) {
         if self.cleanup().is_err() {
-            cleanup_diagnostic();
+            self.purpose.cleanup_diagnostic();
         }
     }
 }
@@ -366,17 +404,11 @@ fn refused() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
 
-fn schema_file_error() -> Failure {
-    Failure::new(
-        "provider_error",
-        "The core could not prepare a private schema file.",
-    )
-}
-
+#[cfg(unix)]
 fn cleanup_diagnostic() {
     let _ = writeln!(
         io::stderr(),
-        "The core could not clean up a private schema file."
+        "The core could not clean up a private temporary directory."
     );
 }
 

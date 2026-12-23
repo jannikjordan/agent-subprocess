@@ -64,6 +64,40 @@ versions identify the runs.
 - Configuration: on Linux and Windows, trust was granted and revoked through
   the SDK, and the Codex `config.toml` hash matched before and after.
 
+## Authentication source qualification
+
+`tests/test_live_auth_source.py` checks the reported category on a machine
+that is signed in with subscriptions. It uses Haiku and `gpt-6-luna` at low
+effort and prints only statuses and categories. The chat and configured rows
+need a scratch workspace that both CLIs already trust.
+
+```sh
+AGENT_SUBPROCESS_CORE_PATH="$PWD/core/target/debug/agent-subprocess-core" \
+AGENT_SUBPROCESS_LIVE_AUTH_SOURCE=1 \
+AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE=/path/to/trusted/workspace \
+PYTHONPATH=sdks/python/src:tests python3 -m unittest -v test_live_auth_source
+```
+
+All rows passed on December 23, 2026 on macOS arm64, Linux x86-64 and Windows
+x64 with a debug core, Claude Code 2.1.357 and Codex CLI 0.180.0. The Windows
+rows ran in a desktop session.
+
+| Row | Claude | Codex |
+| --- | --- | --- |
+| Inventory | `subscription` | `subscription` |
+| Restricted `prompt_only` run | `subscription` | `subscription` |
+| Configured run | `subscription` | `subscription` |
+| App-only run | `subscription` | Not available |
+| Ephemeral app-only session, one turn | `subscription` | Not available |
+| Ephemeral chat, one turn | `None`, as documented | `subscription` |
+
+On the same day on macOS, Claude Code 2.1.357 started with a synthetic
+`ANTHROPIC_AUTH_TOKEN` and no prompt. Its `initialize` reply still described the
+stored subscription and named no token source. Claude chat therefore reports no
+category.
+
+API-key accounts, account changes and late contradictions are covered with fake CLIs only.
+
 ## Library checks
 
 Use synthetic child processes and event fixtures so the normal test suite
@@ -147,6 +181,8 @@ core and the fake CLI and cover:
 - the unit tests;
 - every conformance case in `protocol/conformance`, run through a Rust
   harness that acts as a minimal SDK;
+- whole runs and sessions on a core with a 768 KiB main thread stack, because
+  Windows reserves only 1 MiB and debug builds use far more than release builds;
 - the fault tests in `core/crates/core/tests/faults.rs`, which also cover
   handshake and frame cap cases.
 
@@ -1280,7 +1316,7 @@ native counts. Counts are input, cache reads, cache writes and output.
 | --- | --- | --- |
 | macOS arm64, configured ephemeral failure | Pass | `8 / 87060 / 51400 / 240`, four turns. |
 | Linux x64, configured ephemeral failure | Pass | `8 / 48949 / 58095 / 240`, four turns. |
-| Windows x64, configured ephemeral failure | Not run | The route stays without a receipt. |
+| Windows x64, configured ephemeral failure | Pass | `8 / 58136 / 66136 / 240`, four turns. |
 
 A native `--max-turns 1` cutoff in a macOS configured run also reported
 nonzero counts (`2 / 15236 / 16682 / 77`, two turns). Direct runs stopped by
@@ -1414,7 +1450,8 @@ Claude run (`thread 'main' has overflowed its stack`), which the SDK
 reported as `core_error`. A copy of the debug core with a 64 MiB stack
 reserve in its PE header passed the same runs, and the release core with
 the default stack passed a configured Claude text run. The restricted runs
-and the configured Codex runs were unaffected.
+and the configured Codex runs were unaffected. The overflow was fixed on
+December 23, 2026.
 
 Configured Codex close diagnostic: the Windows core refuses diagnostic
 arguments, as the previous section states. Running it with
@@ -1433,9 +1470,9 @@ preflight in `auth_check_failed` after a successful read, so no allowed
 run can pass on any system with this code. The guard stays unavailable.
 
 Image input: with a local route receipt for Claude Haiku on Windows, the
-core still returned `unsupported_input` before launch, because no native
-acceptance adapter exists in production code. No image reached the
-provider and the route stays closed.
+core of that build still returned `unsupported_input` before launch,
+because it had no native acceptance adapter. The
+[later rows](#image-input-qualification) replace this result.
 
 Native turn limit: skipped. `workspace_read` is refused on Windows, so the
 route has no eligible restricted tool turn.
@@ -1664,6 +1701,30 @@ configured inventory row. Its approved `.mcp.json` names a server `fixture`
 that runs `tests/_live_app_tools_fixture.py server <log> normal`. Ordinary
 test discovery skips all live rows and checks only the fixture.
 
+Named servers qualify separately for runs and sessions. The opt-in Haiku
+rows call two servers with the same tool name, then exercise server loss.
+Each server logs the tool-use ID of its call. The row matches it to the server
+and call ID of the event, so swapped servers fail.
+Record passing receipts per OS and architecture under
+`app_tools_multi_server_routes` and `app_tools_multi_server_session_routes`.
+
+An app system prompt qualifies separately too. The rows
+`test_run_system_prompt` and `test_session_system_prompt` put one codeword in
+the prompt and another in the workspace's `CLAUDE.md` and `AGENTS.md`. The
+answer has to name only the first, also on the second turn of a session, and
+the private file has to be gone afterwards. The run row repeats the check with
+named servers. Record passing receipts under `app_tools_system_prompt_routes`
+and `app_tools_system_prompt_session_routes`.
+
+On December 23, 2026 the named server and system prompt rows, run and session,
+passed on Linux (x86-64), macOS 27.2 (arm64) and Windows 11 (x64) with Claude
+Code 2.1.357, Haiku and a qualification build of `0db32a60`. The other rows of
+the file ran on the same build. They passed on Linux and macOS, except the
+configured inventory row, which did not run on any of the three hosts. On
+Windows the session row for the unlisted tool failed once, because Haiku called
+the allowed `lookup` and the row allowed no call at all. The unlisted tool
+never reached the app. Three repeats passed.
+
 ## Claude app tool sessions
 
 Qualify sessions independently from one-shot runs. On each OS and architecture,
@@ -1688,7 +1749,7 @@ python -m unittest -v test_live_app_tools.AppToolsSessionQualification
 | Row | What must happen |
 | --- | --- |
 | Three turns | Each turn has one distinct call ID, a started and completed event, and one matching entry in the app log. |
-| Unlisted tool | The app log stays empty. If Claude makes no attempt, the row establishes only that the app received no call. |
+| Unlisted tool | The app log never contains the unlisted tool, and no event reports it as started or finished. Claude may call an allowed tool instead. If Claude makes no attempt, the row establishes only that the app received no such call. |
 | Interrupt then next turn | Interrupt after the app sees its pending call. The turn ends interrupted and the next turn completes a different call. |
 | Interrupt right after send | Interrupt without waiting for the turn to start. The turn ends interrupted or failed and no call reaches the app. The next turn completes a lookup. Claude may also call ping there, because the interrupted prompt stays in its conversation. |
 | Close mid-call | Close after the app sees the call. The session closes and the app server exits. |
@@ -1707,6 +1768,41 @@ aborted result. In the next turn Haiku called ping before lookup, and both
 calls belonged to the new prompt. The seven rows also passed on macOS 26.6.1
 (arm64) with 2.1.354 and on Windows 11 (x64) with 2.1.353, on the same
 qualification build as the run rows.
+
+## Interactive turn usage qualification
+
+Opt-in checks in `tests/test_live_turn_usage.py` compare SDK summaries with
+native counters. Set `AGENT_SUBPROCESS_LIVE_TURN_USAGE=1`, the absolute
+`AGENT_SUBPROCESS_LIVE_SESSION_CLAUDE` and
+`AGENT_SUBPROCESS_LIVE_SESSION_CODEX` paths, and
+`AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE` to a pre-trusted scratch workspace
+with a readable file. The app-only row needs an app-session qualification
+build. Rows use Haiku or gpt-6-luna with low effort. The recorder saves numeric
+observations, and the tests print counts, booleans and outcomes. Add a route
+receipt after its row passes. Installed help was checked with Codex CLI
+0.179.0 and Claude Code 2.1.353.
+
+On December 22, 2026, every row compared five turns with the native
+counters: two with a tool call, one interrupted at an approval, the next
+one, and one after a cold resume. App-only rows compared two turns with one
+app call each.
+
+| Route | macOS arm64 | Linux x86-64 | Windows x64 |
+| --- | --- | --- | --- |
+| Claude, persistent `ask` | Passed | Passed | Passed |
+| Claude app tool session | Passed | Passed | Passed |
+| Codex, persistent `ask` | Passed | Passed | Open |
+
+Claude Code was 2.1.353 (2.1.354 for the macOS app session) and Codex CLI
+0.179.0. On December 23, the Codex row passed again on Linux with 0.180.0 and
+failed three of three times in a Windows desktop session with the same version.
+There Codex sends no usage sample for an interrupted turn. The next sample
+includes the tokens of both turns, so the SDK reports both as unknown instead
+of a wrong count. The Windows row stays open, and resume was not reached
+there. Ephemeral `user_cli` sessions and other approval modes have not run.
+
+[Codex App Server protocol](https://learn.chatgpt.com/docs/app-server)
+[Claude Code stream JSON](https://code.claude.com/docs/en/headless#stream-responses)
 
 ## Subscription usage guard
 
@@ -1756,41 +1852,62 @@ declaration and generated schema.
 
 ## Image input qualification
 
-Image input is unavailable in this release.
+Set `AGENT_SUBPROCESS_LIVE_IMAGE_INPUT` to the absolute path of a signed-in
+Claude CLI and `AGENT_SUBPROCESS_LIVE_SESSION_WORKSPACE` to a synthetic
+workspace. The core and the SDK need a route row for the host, so qualify a
+new one in a local build with a provisional row.
+
+```bash
+PYTHONPATH=sdks/python/src:tests python -m unittest -v test_live_image_input
+```
+
+| Row | What must happen |
+| --- | --- |
+| One PNG, one JPEG, portrait 1080x1920 | Claude reads the random number that only the still shows. |
+| Four stills with a repeated one | Claude reads all four numbers in attachment order. |
+| Long replay | Three stills with about 1.5 MiB of base64 come back in one record. |
+| Converted stills | One still over 2,000 pixels and one over 500 KiB return `unsupported_input`. No prompt is sent. |
+| Broken still | The run returns `invalid_request` and no turn starts. |
+| Cancel during the hold | The launcher keeps back the acceptance. The run ends `cancelled` and no prompt is sent. |
+| Never accepted | The run returns `unsupported_input` after 30 seconds and no prompt is sent. |
+
+The launcher records the kind of each turn record and the SHA-256 of each
+image. Every answered row requires one held message, its replay with the same
+digests in order, a result with zero turns and zero tokens, one prompt, one
+replay of it and one result with a turn. No row may leave a session file.
+Haiku sometimes misreads a digit, so an answer gets three tries with new
+numbers, while the records have to be right on every try.
 
 | OS | Restricted ephemeral Claude Haiku | Held-turn release | Guard with images |
 | --- | --- | --- | --- |
-| macOS | Fail | Not run | Not run |
-| Linux | Fail | Not run | Not run |
-| Windows | Pending | Pending | Closed pending delivery proof |
+| macOS | Pass | Pass | Closed |
+| Linux | Pass | Pass | Closed |
+| Windows | Pass | Pass | Closed |
 
-On macOS arm64 on December 21, 2026, a Claude Code 2.1.353 Haiku request
-with a PNG attachment returned `unsupported_input` ("no live-qualified
-route") with and without provisional admission receipts. Production has no
-live-qualified native acceptance adapter, so the held-turn witnesses could
-not run.
+On December 23, 2026 every row passed on macOS (arm64), on a lab Linux host
+(x86-64) and on a lab Windows host (x64), with Claude Code 2.1.357, which
+resolved `haiku` to `claude-haiku-5-5`. Each host used a release build of
+`0fd36482` with a provisional route row. The answered rows took 1 to 3
+seconds.
 
-On the lab Linux host (December 21, 2026), a Claude Haiku request with one
-synthetic PNG returned `unsupported_input` before launch, because no route
-is live-qualified.
+On macOS Haiku misread some stills, and sometimes answered one still with
+the same number twice. The records of those runs show one image and one
+prompt. In 96 direct CLI runs with one still, the input token count was the
+same for every run of the same size, so no image was delivered twice.
+Images up to 511,108 bytes came back unchanged and one of about 513,000
+bytes was converted to JPEG. A side over 2,000 pixels was scaled down.
 
-Use synthetic files to witness one PNG, one JPEG, repeated attachments,
-and a portrait 1080x1920 still. Confirm the effective canonical Haiku ID
-before sending content. Capture a sanitized request-level receipt
-showing the held submission, positive post-conversion acceptance with
-each source SHA-256 digest in attachment order, and one trigger that
-delivers exactly the accepted images with the
-original prompt text. A matched answer must describe a detail available
-only in the still. Also prove zero inference for a held or refused turn,
-and verify process settlement, retention, private residue, disabled
-tools and hooks, and restricted subscription routing. The combined
-witness repeats both qualifications and covers expiry during the hold.
-The synthetic receipt parser is compiled only into unit tests.
-Production requires a live-qualified native acceptance adapter and a
-matching route receipt. The combined witness must also verify that expiry
-prevents delivery while the inference trigger is blocked on stdin.
-Windows needs proof that the quota deadline holds through completion of
-the overlapped pipe write before the combined route can qualify.
+[`shouldQuery`](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage)
+holds a message without a turn,
+[`--replay-user-messages`](https://code.claude.com/docs/en/cli-reference)
+returns the accepted messages and
+[`DISABLE_COMPACT`](https://code.claude.com/docs/en/env-vars) turns
+compaction off. The zero-turn result of a held message is observed behavior,
+so the core checks it on every run.
+
+Combining images with the usage guard stays closed. It needs proof that quota
+expiry prevents delivery while the prompt write is blocked, and on Windows
+that the deadline holds through completion of the overlapped pipe write.
 
 The contained JPEG validator uses `zune-jpeg` 0.5.17 with strict mode and
 platform SIMD disabled. It adds `zune-core` 0.5.5. The previous

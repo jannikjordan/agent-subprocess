@@ -92,6 +92,8 @@ impl Adapter for AppSession {
             move |controls, events, stop| {
                 let run = async move {
                     let outcome = self.run(&settings, startup, controls, events, stop).await;
+                    // Claude has exited, so nothing reads the prompt file again.
+                    drop(self.prepared);
                     outcome.and(self.profiles.cleanup().map_err(Error::from))
                 };
                 // The worker is a task of its own.
@@ -118,11 +120,11 @@ impl AppSession {
         let (activity, reported) = mpsc::unbounded_channel();
         // The session itself reports the caller's own startup limit.
         let ready_by = Instant::now() + startup_budget();
-        let claude = |link: server::Link| async {
-            let catalog = tokio::select! {
+        let claude = |links| async {
+            let (relay, replies) = tokio::select! {
                 biased;
                 command = controls.recv() => return closed_before_spawn(command, events).await,
-                catalog = catalog(link.catalog, stop, ready_by) => catalog?,
+                connected = connect(config, &fence, links, stop, ready_by) => connected?,
             };
             verify_store(store, ready_by).await?;
             let app = App {
@@ -131,16 +133,16 @@ impl AppSession {
                     &settings.selection,
                     cwd,
                     &activity,
-                    Relay::new(config, &fence, catalog, link.jobs),
+                    relay,
                     ready_by,
                     None,
                 ),
                 fence: &fence,
-                replies: Some(link.replies),
+                replies: Some(replies),
                 activity: reported,
             };
             let spec = Spec {
-                argv: process::command(&self.prepared.executable, self.prepared.launch.argv()),
+                argv: self.prepared.command.clone(),
                 cwd: cwd.to_owned(),
                 env: settings.environment.clone(),
                 label: hook_label!("session"),
@@ -167,7 +169,7 @@ impl AppSession {
             Ok(())
         };
         // The connection reports a lost server itself, unless it is closing.
-        beside_server(config, cwd, &fence, &activity, ready_by, claude)
+        beside_servers(config, cwd, &fence, &activity, ready_by, claude)
             .await
             .1
     }
@@ -178,13 +180,13 @@ pub(in crate::providers::claude_session) struct App<'a> {
     guard: Guard<'a>,
     fence: &'a Fence,
     /// Taken once the server is lost.
-    replies: Option<mpsc::Receiver<server::Reply>>,
+    replies: Option<server::Replies>,
     activity: mpsc::UnboundedReceiver<ToolEvent>,
 }
 
 pub(in crate::providers::claude_session) enum Input {
     Activity(ToolEvent),
-    Reply(server::Reply),
+    Reply((usize, server::Reply)),
     Lost,
     Due,
 }
@@ -255,7 +257,11 @@ impl Connection<'_> {
         frame: &Value,
     ) -> Result<bool> {
         if self.failed {
-            // The relay refuses every call by now. The checks are over.
+            // The relay refuses every call by now. Only the account evidence
+            // can still change.
+            if contradicts_account(frame) {
+                self.events.account(Evidence::revoke);
+            }
             let mut replies = Vec::new();
             let app = self.app.as_mut().expect("app session");
             let relayed = app.guard.relay(frame, &mut replies).unwrap_or(true);
@@ -270,6 +276,8 @@ impl Connection<'_> {
         let mut replies = Vec::new();
         let app = self.app.as_mut().expect("app session");
         let step = app.guard.receive(frame, &mut replies);
+        self.events
+            .account(|account| observe_account(account, frame, step.as_ref().ok()));
         self.send_all(replies)?;
         self.publish_app_calls().await?;
         step

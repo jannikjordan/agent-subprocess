@@ -105,7 +105,7 @@ pub(crate) fn unsupported() -> Failure {
 pub(crate) fn not_accepted() -> Failure {
     Failure::new(
         "unsupported_input",
-        "Claude did not accept the images unchanged. The prompt was not sent.",
+        "Claude did not accept the images unchanged and the prompt was not sent. \
+         Attach valid PNG or JPEG images of at most 2,000 pixels per side and 500 KiB.",
     )
-    .with_remedy("Attach valid PNG or JPEG images of at most 2,000 pixels per side.")
 }

@@ -4,10 +4,18 @@ use crate::protocol::Inbound;
 use std::fs;
 use std::path::PathBuf;
 
+mod auth_source;
 mod relay;
+mod servers;
 mod session;
+mod system_prompt;
 
 const PROMPT: &str = "Synthetic app_tools prompt";
+const BASE_RUN: Needs = Needs {
+    route: Route::Run,
+    named: false,
+    system_prompt: false,
+};
 const ID: &str = "00000000-0000-4000-8000-00000000c1a0";
 
 struct Fake {
@@ -680,8 +688,9 @@ async fn app_tools_post_prompt_init_refusals_accept_no_output() {
 
 #[test]
 fn app_tools_calls_ignore_unknown_stream_events() {
-    let config: Config =
-        serde_json::from_value(json!({"command":"app", "allowed_tools":["ping"]})).unwrap();
+    let config: Config = Config::single(
+        serde_json::from_value(json!({"command":"app", "allowed_tools":["ping"]})).unwrap(),
+    );
     let writer = crate::protocol::Writer::new();
     let observe = |event: Value| {
         calls::Calls::default().observe(
@@ -1001,7 +1010,7 @@ async fn app_tools_discovery_probes_without_a_session() {
                 fake.environment(),
                 discovery(
                     Provider::Claude,
-                    Route::Run,
+                    BASE_RUN,
                     platform::current().unwrap(),
                     Some(&argv),
                     HelpCache::default(),
@@ -1618,14 +1627,70 @@ fn unqualified_platforms_are_refused_for_runs_and_sessions() {
                 "Claude app_tools sessions are pending live qualification on this worker platform.",
             ),
         ] {
-            let failure = minimum(Provider::Claude, platform, machine, route).unwrap_err();
-            assert_eq!(failure.code, "unsupported_setting");
-            assert_eq!(failure.message, message);
+            let base = Needs { route, ..BASE_RUN };
+            let named = Needs { named: true, ..base };
+            let prompt = Needs { system_prompt: true, ..base };
+            for (needs, message) in [
+                (base, message),
+                (named, "Claude app_tools_multi_server is pending live qualification on this worker platform."),
+                (prompt, "Claude app_tools_system_prompt is pending live qualification on this worker platform."),
+            ] {
+                let failure = minimum(Provider::Claude, platform, machine, needs).unwrap_err();
+                assert_eq!(failure.code, "unsupported_setting");
+                assert_eq!(failure.message, message);
+            }
         }
     }
     for (platform, machine) in [(Darwin, "arm64"), (Linux, "x64"), (Win32, "x64")] {
         for route in [Route::Run, Route::Session] {
-            assert!(minimum(Provider::Claude, platform, machine, route).is_ok());
+            let needs = Needs { route, ..BASE_RUN };
+            assert!(minimum(Provider::Claude, platform, machine, needs).is_ok());
+        }
+    }
+}
+
+/// Each part needs its own row, and the newest minimum of all needed rows applies.
+#[test]
+fn each_part_of_a_route_opens_only_with_its_own_evidence() {
+    use platform::Platform::{Darwin, Linux, Win32};
+    let evidence: Value =
+        serde_json::from_str(include_str!("../../../../../../../protocol/run-evidence.json")).unwrap();
+    for (platform, machine) in [(Darwin, "arm64"), (Linux, "x64"), (Win32, "x64")] {
+        let recorded = |registry: &str| -> Option<[u32; 3]> {
+            let rows = evidence[registry].as_array().unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row["os"] == platform.name() && row["arch"] == machine)?;
+            let version = row["minimum"].as_str().unwrap().split('.');
+            let numbers: Vec<u32> = version.map(|part| part.parse().unwrap()).collect();
+            Some(numbers.try_into().unwrap())
+        };
+        for (route, base, multi_server, prompt) in [
+            (
+                Route::Run,
+                "app_tools_routes",
+                "app_tools_multi_server_routes",
+                "app_tools_system_prompt_routes",
+            ),
+            (
+                Route::Session,
+                "app_tools_session_routes",
+                "app_tools_multi_server_session_routes",
+                "app_tools_system_prompt_session_routes",
+            ),
+        ] {
+            for (named, system_prompt) in [(true, false), (false, true), (true, true)] {
+                let needed = [(true, base), (named, multi_server), (system_prompt, prompt)];
+                let expected = needed
+                    .into_iter()
+                    .filter(|(needed, _)| *needed)
+                    .map(|(_, registry)| recorded(registry))
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(|versions| versions.into_iter().max());
+                let needs = Needs { route, named, system_prompt };
+                let actual = minimum(Provider::Claude, platform, machine, needs).ok();
+                assert_eq!(actual, expected, "{base} {machine} {named} {system_prompt}");
+            }
         }
     }
 }

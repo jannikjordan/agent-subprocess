@@ -16,6 +16,7 @@
       "const": "event"
     },
     "run_id": {
+      "description": "Correlation id of the run. Every event carries it, including each answer delta and snapshot, and it equals run_id in the finished result.",
       "$ref": "common.schema.json#/$defs/run_id"
     },
     "provider": {

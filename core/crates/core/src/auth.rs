@@ -31,6 +31,44 @@ pub(crate) fn invalidates_source(code: &str) -> bool {
     matches!(code, "auth_required" | "subscription_required" | "auth_check_failed")
 }
 
+/// The category a result may carry next to its error code. A sign-in
+/// contradiction supersedes any earlier attestation.
+pub(crate) fn result_source(source: Option<AuthSource>, code: Option<&str>) -> Option<AuthSource> {
+    source.filter(|_| !code.is_some_and(|code| code == "invalid_request" || invalidates_source(code)))
+}
+
+/// Subscription evidence a live connection collects. A contradiction is final.
+#[derive(Default)]
+pub(crate) struct Evidence {
+    plan: Option<String>,
+    confirmed: bool,
+    revoked: bool,
+}
+
+impl Evidence {
+    /// Record a verified subscription, with its plan where the route reports one.
+    pub(crate) fn confirm(&mut self, plan: Option<&str>) {
+        if self.plan.is_some() && self.plan.as_deref() != plan {
+            self.revoke();
+        }
+        self.plan = plan.map(str::to_owned);
+        self.confirmed = true;
+    }
+
+    /// A new provider process has to prove the account again.
+    pub(crate) fn restart(&mut self) {
+        self.confirmed = false;
+    }
+
+    pub(crate) fn revoke(&mut self) {
+        self.revoked = true;
+    }
+
+    pub(crate) fn source(&self) -> Option<AuthSource> {
+        (self.confirmed && !self.revoked).then_some(AuthSource::Subscription)
+    }
+}
+
 const MAX_STATUS_BYTES: usize = 65_536;
 const CODEX_PLANS: [&str; 15] = [
     "go",
@@ -474,6 +512,14 @@ pub(crate) fn codex_account_plan(
         return Err(subscription_required());
     }
     Ok(plan.to_lowercase())
+}
+
+/// The supported plan an unsolicited `account/updated` names for a ChatGPT sign-in.
+pub(crate) fn codex_reported_plan(params: &Value) -> Option<String> {
+    params["planType"]
+        .as_str()
+        .filter(|plan| params["authMode"] == "chatgpt" && plan_supported(plan, &CODEX_PLANS))
+        .map(str::to_lowercase)
 }
 
 /// Run a control probe. A rejected answer closes stdin, so the child can

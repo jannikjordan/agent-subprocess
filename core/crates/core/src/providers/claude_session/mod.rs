@@ -529,6 +529,7 @@ struct Turn {
     interrupt: Option<String>,
     interrupt_ack: bool,
     outcome: Option<&'static str>,
+    pending_usage: Option<crate::run_usage::RunUsage>,
 }
 
 struct Rename {
@@ -646,6 +647,17 @@ fn read_failure(error: transport::ReadError) -> Error {
         transport::ReadError::Io(error) => error.into(),
         _ => codec::invalid().into(),
     }
+}
+
+/// Classify the diagnostics of an error result.
+fn result_failure(frame: &Value) -> Option<Failure> {
+    frame["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(frame["result"].as_str())
+        .find_map(recognized_error)
 }
 
 fn connection_closed() -> Failure {
@@ -1127,6 +1139,7 @@ impl<'a> Connection<'a> {
             interrupt: None,
             interrupt_ack: false,
             outcome: None,
+            pending_usage: None,
         });
         Ok(())
     }
@@ -1320,8 +1333,11 @@ impl<'a> Connection<'a> {
                 }
             }
             Some("result")
-                if self.app.is_none() && frame["session_id"].as_str() == self.native_id.as_deref()
-                    && codec::id(&frame["uuid"]).is_ok_and(|id| self.result_ids.contains(id)) => {}
+                if self.app.is_none()
+                    && (frame["session_id"].as_str() == self.native_id.as_deref()
+                        && codec::id(&frame["uuid"]).is_ok_and(|id| self.result_ids.contains(id))
+                        || self.settings.configured.is_none()
+                            && frame.as_object().is_some_and(|result| !crate::run_usage::claude_invocation(result))) => {}
             Some("result") if self.rename.is_some() => self.finish_rename(&frame).await?,
             Some("result")
                 if self.turn.as_ref().is_some_and(|turn| {
@@ -1341,14 +1357,7 @@ impl<'a> Connection<'a> {
                     self.result_ids.insert(id.to_owned());
                 }
                 if self.settings.configured.is_some() && frame["is_error"] == true {
-                    let failure = frame["errors"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .chain(frame["result"].as_str())
-                        .find_map(recognized_error);
-                    if let Some(failure) = failure {
+                    if let Some(failure) = result_failure(&frame) {
                         return Err(failure.into());
                     }
                 }
@@ -1373,14 +1382,27 @@ impl<'a> Connection<'a> {
                 let turn = self.turn.as_mut().unwrap();
                 self.events.stop_grants(turn.id);
                 turn.outcome = Some(outcome);
+                let summary = if self.settings.configured.is_none()
+                    && !self.failed
+                    && self.native_id.is_some()
+                    && codec::id(&frame["uuid"]).is_ok()
+                    && codec::prompt_match(&frame, &turn.prompt_id) == Some(true)
+                {
+                    frame.as_object()
+                        .filter(|result| crate::run_usage::claude_invocation(result))
+                        .and_then(crate::run_usage::RunUsage::claude_turn)
+                } else {
+                    None
+                };
+                if let Some(summary) = summary {
+                    if self.attested && self.verification.is_none() {
+                        self.events.send(ProviderEvent::TurnUsage(turn.id, Some(summary))).await?;
+                    } else {
+                        turn.pending_usage = Some(summary);
+                    }
+                }
                 if !closing && let Some(usage) = super::usage(frame.get("usage")) {
-                    super::session_events::emit(
-                        self.events,
-                        turn.id,
-                        "usage",
-                        json!({"usage":usage}),
-                    )
-                    .await?;
+                    super::session_events::emit(self.events, turn.id, "usage", json!({"usage":usage})).await?;
                 }
             }
             _ if !closing
@@ -1476,7 +1498,7 @@ impl<'a> Connection<'a> {
     }
 
     async fn finish_turn(&mut self) -> Result<()> {
-        if let Some(turn) = self.turn.as_ref().filter(|turn| {
+        if let Some(turn) = self.turn.as_mut().filter(|turn| {
             turn.outcome.is_some()
                 && (turn.interrupt.is_none() || turn.interrupt_ack)
                 && (turn.outcome != Some("completed") || self.verification.is_none())
@@ -1492,6 +1514,11 @@ impl<'a> Connection<'a> {
                     json!({"text":text, "final":true}),
                 )
                 .await?;
+            }
+            if self.attested && self.verification.is_none()
+                && let Some(summary) = turn.pending_usage.take()
+            {
+                self.events.send(ProviderEvent::TurnUsage(turn.id, Some(summary))).await?;
             }
             let event = if turn.interrupt_ack {
                 ProviderEvent::FinishedAfterInterrupt(turn.id, outcome)

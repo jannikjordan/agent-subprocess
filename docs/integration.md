@@ -288,8 +288,10 @@ async def assistant_events(
 ```
 
 Append `answer_delta` and replace the current answer on `answer_snapshot`.
-Restricted Codex runs emit completed snapshots. Interactive Codex chat
-also emits deltas.
+Restricted Codex runs emit completed snapshots only. Interactive Codex chat
+also emits deltas, as do configured runs with `answer_deltas=True`. Use
+`event.run_id` to correlate each delta and snapshot with its run when several
+runs share one stream. [Streaming by route](session-contract.md#events-and-results)
 On `finished`, use the terminal result as the authoritative final answer and
 status. Feed `activity` into the progress UI. Some providers or
 runs produce no progress between start and completion. On disconnect, close
@@ -795,13 +797,13 @@ result = await Client().run(RunRequest(
 ))
 ```
 
-Image input is unavailable in this release. The example returns
-`unsupported_input`.
-On a qualified worker the prompt and validated PNG or JPEG bytes go to
-the selected CLI, which may forward image metadata along with the image.
-The live gate covers any CLI-owned temporary storage or re-encoding and
-checks for private residue after forced termination. Use a fresh,
+Image input works with Claude Haiku on the hosts listed under
+[provider status](providers.md#image-input). Elsewhere the example returns
+`unsupported_input`. Keep each image within 2,000 pixels per side and
+500 KiB. Claude converts larger ones, and the core then refuses the run
+before inference. The validated PNG or JPEG bytes go to the selected CLI,
+which may forward image metadata along with the image. Use a fresh,
 ephemeral restricted `prompt_only` request. Image combinations with
-schema, reports, deltas, native tools and turn limits are excluded.
-Combining the subscription guard with images requires separate qualification.
+schema, reports, deltas, native tools, turn limits and the subscription
+usage guard are excluded.
 [Image input contract](session-contract.md#image-input)

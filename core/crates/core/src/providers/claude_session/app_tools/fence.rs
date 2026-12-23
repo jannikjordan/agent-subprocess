@@ -74,15 +74,19 @@ impl Fence {
         let mut state = self.state.lock().unwrap();
         state.ended = true;
         state.waiting.clear();
-        self.ended.notify_one();
+        self.ended.notify_waiters();
     }
 
     /// Resolve once nothing may be written any more.
     pub(super) async fn over(&self) {
+        let ended = self.ended.notified();
+        if self.state.lock().unwrap().ended {
+            return;
+        }
         tokio::select! {
             () = self.stop.wait() => {}
             () = sleep_until(self.deadline.unwrap_or_else(Instant::now)), if self.deadline.is_some() => {}
-            () = self.ended.notified() => {}
+            () = ended => {}
         }
     }
 

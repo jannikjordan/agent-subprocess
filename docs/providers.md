@@ -35,14 +35,16 @@ launch. Static SDK refusals raise `RunSettingError` for runs and
 | [Configured `auto_deny`](configured-runs.md#optional-approval-policies) [9] | S | S | S | S | S | S |
 | [Ephemeral interactive `ask` with `auto_deny`](verification.md#interactive-approval-policy-qualification) | S | S | S | S | S | S |
 | [Configured `auto_approve`](configured-runs.md#optional-approval-policies) [9] | S | R | S | R | S | R |
-| [Authentication source](#authentication-source) | N | N | N | N | N | N |
+| [Authentication source](#authentication-source) [13] | S | S | S | S | S | S |
 | [Typed run usage](#run-usage) | S | S | S | S | S | S |
+| [Interactive turn usage](verification.md#interactive-turn-usage-qualification), persistent `ask` | S | S | S | S | S | P |
+| [Interactive turn usage in Claude app tool sessions](verification.md#interactive-turn-usage-qualification) | S | R | S | R | S | R |
 | [Claude app tools](#app-tool-runs), macOS arm64, Linux x86-64 and Windows x64 | S | R | S | R | S | R |
 | [Claude app tool sessions](session-contract.md#app-tools-in-interactive-sessions), macOS arm64, Linux x86-64 and Windows x64 | S | R | S | R | S | R |
 | [Typed run tool inventory](#run-tool-inventory), Linux on x86-64 | N | U | S | U | N | U |
 | [Pre-terminal run usage](#run-usage) | N | S | N | S | N | S |
 | [Subscription usage guard](#subscription-usage-guard) [11] | S | S | S | S | S | S |
-| [Image input](#image-input) [12] | P | R | P | R | P | R |
+| [Image input](#image-input) [12] | S | R | S | R | S | R |
 | [Native run turn limit](#native-turn-limit) | S | R | R | R | R | R |
 | [Structured output in fresh ephemeral runs](#structured-output) [6] | S | S | S | S | S | S |
 | [Structured output in persistent and resumed runs](#structured-output) [6] | S | S | S | S | S | S |
@@ -691,6 +693,13 @@ receipt for each provider. [Installer verification](verification.md#official-ins
 
 ## Authentication source
 
+[13] Verified live on macOS arm64, Linux x86-64 and Windows x64:
+`subscription` on inventory, restricted `prompt_only` runs, configured runs,
+Claude app-only runs, ephemeral Claude app-only sessions and ephemeral Codex
+chat. Claude chat reports `None`.
+`api_key` has fake-CLI coverage only.
+[Evidence](verification.md#authentication-source-qualification)
+
 `subscription` means the provider reported sign-in with a supported
 ChatGPT or Claude plan, regardless of how its token was obtained.
 `ProviderInfo.auth_source` reports `api_key` for Codex `apiKey` on an
@@ -703,8 +712,31 @@ alongside a `subscription_required` error.
 Restricted and configured runs require a supported subscription and
 refuse API-key accounts. Their results can report `subscription` once the
 selected route has verified the account. An earlier refusal leaves the
-result field empty, as does a later sign-in contradiction.
-App-tool runs currently return `None` for `auth_source`.
+result field empty, as does a later sign-in contradiction. The account's
+address, organization, plan and IDs never enter a result.
+
+| Route | Evidence for `subscription` | Otherwise |
+| --- | --- | --- |
+| Restricted run | Account check before the run | Refused |
+| Configured run | Account check, and Codex `account/read` or Claude's keyless `system/init` in the run's own process | Refused |
+| Claude app-only run or session | Account check and the keyless `system/init` of the first turn | Refused |
+| Codex chat | The `account/updated` notice Codex sends on its own, with a supported ChatGPT plan and the `openai` model provider | `None` |
+| Claude chat | None | `None` |
+
+Chat accepts any account the CLI accepts, including an API key, so its
+`auth_source` never affects admission. `None` in a chat result can mean an API
+key, a sign-in the library does not recognize, or a session that ended before
+the evidence arrived. Use inventory to look up the category before a chat.
+
+A Claude chat stays at `None` because its stream does not name the credential
+in use. With `ANTHROPIC_AUTH_TOKEN` set, the `initialize` reply can still name
+the stored plan ([observation](verification.md#authentication-source-qualification)).
+A Codex mode switch starts a new process
+that has to report the account again. A reported plan or sign-in change, a
+completed login, another model provider, a reported API key or a rejected
+sign-in clears the value for the rest of the session. Codex names no account
+in its notice, so a switch between two accounts with the same plan can go
+unnoticed.
 
 Source formats are documented in the [Codex App Server account API](https://learn.chatgpt.com/docs/app-server#auth-endpoints)
 and the [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).
@@ -722,8 +754,8 @@ three platforms support pre-terminal usage. Codex restricted resume reported
 cumulative output on all three platforms, so it has no usage receipt.
 Configured runs still need a post-completion update for terminal token
 accounting. Claude terminal usage is also qualified for default options on
-configured ephemeral runs on macOS and Linux, including a native failure
-with nonzero counts. On Windows that failure row has not run yet.
+configured ephemeral runs on macOS, Linux and Windows, including a native
+failure with nonzero counts.
 
 | Provider and route | Native counts and scope | Timing |
 | --- | --- | --- |
@@ -747,6 +779,25 @@ default options for its profile and retention. Schema, reports, explicit
 deltas, native tool selections and approval policies need separate evidence.
 Missing evidence leaves counts opportunistic. The `workspace_read` profile
 is limited to macOS. [Live verification matrix](verification.md#run-usage-qualification)
+
+## Interactive turn usage
+
+Claude uses the result that identifies the submitted prompt in the attested
+session. It reads cache hits, cache writes and native turns from that result.
+The summary covers the main loop, including in app-only sessions. Error
+results with token counts can provide a lower bound.
+
+Codex subtracts the preceding boundary from the latest cumulative sample for
+the turn. A late sample can update the previous turn's usage until the next
+turn reports its first sample or native idle activity advances the total.
+The original turn result stays fixed. Later arrivals can make affected
+fields unknown on the new turn. A cold resume
+or a mode change that reopens the thread can use the first replay after the
+resume reply and before turn submission. If no replay arrives or a native
+idle turn advances the counters, the first submitted turn has unknown usage
+and can establish the next boundary.
+Repeats with no growth, including interrupts and standalone compaction,
+have unknown usage. In-turn compaction and subagent usage await qualification.
 
 ## Native turn limit
 
@@ -1222,16 +1273,25 @@ and [exec image-event mapping](https://github.com/openai/codex/blob/rust-v0.178.
 ## App tool runs
 
 Claude's `app_tools` route uses fresh ephemeral print mode with stream JSON
-on stdin and stdout. The core starts one app MCP server named `app` itself.
-Claude reaches it only through the CLI's control channel: the launch names
-an `sdk` type server, and the core answers each `mcp_message` request. The
-app supplies its exact tool allowlist. The optional native allowlist accepts
+on stdin and stdout. The core starts the app MCP servers and registers each
+as an `sdk` server. Claude reaches them through `mcp_message` requests on
+the CLI control channel. The app supplies an exact tool allowlist per server. The optional native allowlist accepts
 `Read`, `Grep` and `Glob` and defaults to empty.
 
 The Claude route is available on macOS arm64, Linux x86-64 and Windows x64 and has the
 same code on every platform. Elsewhere it returns `unsupported_setting` before launch until its
 [live rows](verification.md#claude-app-tools) pass on that platform. Codex
 has no app tools route.
+
+| Request | Run inventory flag | Interactive inventory flag |
+| --- | --- | --- |
+| Named servers via `AppToolsServers` | `app_tools_multi_server`, available on macOS arm64, Linux x86-64 and Windows x64 | `app_tools_multi_server`, available on macOS arm64, Linux x86-64 and Windows x64 |
+| App system prompt via `system_prompt` | `app_tools_system_prompt`, available on macOS arm64, Linux x86-64 and Windows x64 | `app_tools_system_prompt`, available on macOS arm64, Linux x86-64 and Windows x64 |
+
+Both require Claude Code 2.1.357 or newer. Every other OS and architecture
+needs its own [live evidence](verification.md#claude-app-tools) per operation
+first. Before opening the route, pass the flag in `selected` to
+`feature_status` with `permissions="app_tools"` and `session="ephemeral"`.
 
 The launch uses `--restricted`, strict MCP configuration, empty setting
 sources and explicit settings for disabling hooks, connectors, fast mode
@@ -1242,12 +1302,20 @@ run outside the relay. If the CLI reports that a managed setting blocks its
 MCP launch, the run fails with `managed_mcp_conflict`,
 `mcp_sideload_disabled` or `mcp_server_filtered`.
 
+With `system_prompt`, the launch adds `--system-prompt-file` and the path of a
+private temporary file. The CLI documents the flag, but its help names it only
+in prose. The core therefore looks for the declared `--system-prompt` option.
+A CLI without the file flag exits on the unknown option. Nothing at runtime
+notices a CLI that accepts the flag and ignores it: Claude reports no system
+prompt that the core could check. Only the
+[live rows](verification.md#claude-app-tools) prove that the text takes effect.
+
 The prompt waits for a completed MCP handshake through the core and a
-connected `mcp_status` reply with the exact tool list. The core also polls
+connected `mcp_status` reply with the exact tool list for every server. The core also polls
 during the turn. `system/init` supplies the full inventory and effective
 mode. See the [permission boundary](session-contract.md#app-tools).
 
-The core stops the app server and its process group when the run ends. If the
+The core stops every app server and its process group when the run ends. If the
 core itself is killed, the operating system decides what remains:
 
 | Platform | After the core is killed |
@@ -1257,6 +1325,9 @@ core itself is killed, the operating system decides what remains:
 | macOS | Nothing is killed. The app server sees its stdin close. A server that ignores EOF remains, and so can its descendants. |
 
 Let the app server exit when stdin closes.
+
+A killed core also leaves the private system prompt file in the temporary
+directory. Only the worker account can read it.
 
 ## Run tool inventory
 
@@ -1294,11 +1365,12 @@ image input are excluded. [Run usage](#run-usage) covers token accounting.
 
 ## Image input
 
-[12] Image input is unavailable in this release. Claude candidates use fresh
-ephemeral restricted `prompt_only` with explicit `haiku`. The resolved
-canonical model, positive held-turn
-acceptance, exact once-only release, and cleanup each require live
-evidence. Codex image input is excluded before CLI discovery, including
+[12] Claude accepts images on fresh ephemeral restricted `prompt_only`
+runs with explicit `haiku`. The host needs a live receipt and at least the
+Claude Code version in it. The core sends the images first, in a message
+that starts no inference, and sends the prompt only after Claude replayed
+every image unchanged. Images cannot be combined with the subscription
+usage guard. Codex image input is excluded before CLI discovery, including
 exec, resume and App Server. The `image_generation` native tool has
 independent qualification.
 [Live witnesses](verification.md#image-input-qualification)

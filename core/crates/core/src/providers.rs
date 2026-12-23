@@ -220,7 +220,10 @@ impl Launch {
     }
 }
 
-pub(crate) struct SchemaOperand(usize);
+/// Claude lists this option only in prose. Its declared counterpart is `--system-prompt`.
+pub(crate) const SYSTEM_PROMPT_FILE_FLAG: &str = "--system-prompt-file";
+
+pub(crate) struct FileOperand(usize);
 
 impl Launch {
     /// Include the flag in the same scoped requirements as the other options.
@@ -228,7 +231,7 @@ impl Launch {
     ///
     /// Process listings can expose inline Claude schemas and both providers'
     /// report instructions. Keep secrets out of those values. Prompts stay on stdin.
-    pub(crate) fn add_output_schema(&mut self, provider: Provider) -> SchemaOperand {
+    pub(crate) fn add_output_schema(&mut self, provider: Provider) -> FileOperand {
         self.run_feature = Some(RunOptIn::OutputSchema);
         self.add_run_option(RunOptIn::OutputSchema.flag(provider), String::new())
     }
@@ -242,13 +245,18 @@ impl Launch {
         }
     }
 
-    fn add_run_option(&mut self, flag: &str, value: String) -> SchemaOperand {
+    /// Replace the default prompt. The text stays in a file, out of process listings.
+    pub(crate) fn add_system_prompt_file(&mut self) -> FileOperand {
+        self.add_run_option(SYSTEM_PROMPT_FILE_FLAG, String::new())
+    }
+
+    fn add_run_option(&mut self, flag: &str, value: String) -> FileOperand {
         // Codex exec options stay before the prompt positional or nested resume.
         let insertion =
             self.args.len() - usize::from(self.args.last().is_some_and(|arg| arg == "-"));
         self.args
             .splice(insertion..insertion, [flag.to_owned(), value]);
-        SchemaOperand(self.globals.len() + self.scope.len() + insertion + 1)
+        FileOperand(self.globals.len() + self.scope.len() + insertion + 1)
     }
 
     /// Add the instruction to the already restricted launch without changing its tools.
@@ -278,7 +286,7 @@ impl RunOptIn {
     }
 }
 
-impl SchemaOperand {
+impl FileOperand {
     pub(crate) fn bind(self, launch_args: &mut [OsString], value: &OsStr) {
         launch_args[self.0] = value.to_owned();
     }
