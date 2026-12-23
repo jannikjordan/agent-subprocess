@@ -265,8 +265,11 @@ cards with `events()` and `reply()`.
 
 This rule goes by folder name and has limits:
 
-- A bare repository, or a workspace that is itself a `.git` folder, is not
-  protected: its `hooks/` lies at the workspace root.
+- A Git directory under another name is not protected: a bare repository, a
+  `--separate-git-dir` folder in the workspace, or a workspace that is itself a
+  `.git` folder, whose `hooks/` lies at the root.
+- On Linux, short names that Windows makes in another form than `NAME~number`,
+  with the full folder name, are not recognized.
 - Other files that run later, such as build scripts, `package.json`, `.husky/`
   or CI files, stay in scope.
 
