@@ -716,3 +716,34 @@ async fn codex_images_exclude_every_other_route() {
         assert!(fake.observations().is_empty(), "{name}");
     }
 }
+
+#[tokio::test]
+async fn codex_images_stay_closed_without_a_verified_row() {
+    use crate::run_rules::{TEST_ADMISSION_ROUTES, table::ADMISSION_ROUTES};
+    let edited = |minimum: Option<Option<[u32; 3]>>| -> Vec<_> {
+        ADMISSION_ROUTES.iter().copied().filter_map(|mut row| {
+            if (row.0, row.1) == ("image_input", "codex") {
+                row.6 = minimum?;
+            }
+            Some(row)
+        }).collect()
+    };
+    for (name, rows, open) in [
+        ("generated rows", ADMISSION_ROUTES.to_vec(), true),
+        ("no row", edited(None), false),
+        ("row without a minimum", edited(Some(None)), false),
+    ] {
+        let server = Server::default();
+        let (fake, request) = server.install();
+        let media = vec!["image/png"; server.data.len()];
+        let helper = validator_fixture(fake.root.path(), vec![json!({"read_stdin":{}}), json!({"emit":media})]);
+        let result = TEST_VALIDATOR_ARGV.scope(helper,
+            TEST_ADMISSION_ROUTES.scope(rows, drive(request, vec![], |_, _| ready(())))).await;
+        if open {
+            assert_eq!(result["status"], "succeeded", "{name}: {result}");
+        } else {
+            assert_eq!(result["error"]["code"], "unsupported_input", "{name}: {result}");
+        }
+        assert_eq!(fake.observations().is_empty(), !open, "{name}");
+    }
+}

@@ -153,10 +153,26 @@ pub(crate) type AdmissionRoute = (
     Option<[u32; 3]>, Option<&'static str>,
 );
 
+#[cfg(test)]
+tokio::task_local! {
+    /// The admission rows a test uses in place of the generated ones.
+    pub(crate) static TEST_ADMISSION_ROUTES: Vec<AdmissionRoute>;
+}
+
 pub(crate) fn admission_evidence(
     feature: &str, provider: &str, os: &str, window: &str,
 ) -> Option<([u32; 3], Option<&'static str>)> {
-    table::ADMISSION_ROUTES.iter().find_map(|&(name, candidate, host, permissions, retention, kind, floor, model)| {
+    #[cfg(test)]
+    if let Ok(floor) = TEST_ADMISSION_ROUTES.try_with(|rows| admission_floor(rows, feature, provider, os, window)) {
+        return floor;
+    }
+    admission_floor(table::ADMISSION_ROUTES, feature, provider, os, window)
+}
+
+fn admission_floor(
+    rows: &[AdmissionRoute], feature: &str, provider: &str, os: &str, window: &str,
+) -> Option<([u32; 3], Option<&'static str>)> {
+    rows.iter().find_map(|&(name, candidate, host, permissions, retention, kind, floor, model)| {
         (name == feature && candidate == provider && host == os && permissions == "prompt_only"
             && retention == "ephemeral" && kind == window).then_some((floor?, model))
     })
