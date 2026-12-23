@@ -1932,6 +1932,23 @@ Codex CLI and use the command above. The stills show four colored squares
 instead of digits, because this model misread the dot matrix digits in 12 of
 12 runs while Codex kept the stills unchanged.
 
+The model also misread small stills. On December 23, 2026, on macOS and
+Linux, it never read the squares right at 512x256, although Codex kept every
+still of the library runs unchanged:
+
+| Squares | Route | Right answers |
+| --- | --- | --- |
+| JPEG 512x256 | Library | 0 of 9 |
+| JPEG 512x256 | Plain `codex exec --image` | 0 of 3 |
+| PNG 512x256 | Library | 0 of 2 |
+| PNG 512x256 | Plain `codex exec --image` | 0 of 1 |
+| JPEG 1024x512 | Library | 7 of 8 |
+
+The JPEG row therefore uses 1024x512. In the one miss there, the answer left
+out the line for the JPEG. Both routes sent the image part in the same form:
+the right media type, the unchanged file bytes and no `detail`. These counts
+are small and do not show why the model misreads a still.
+
 The hook canary and the pins row change `config.toml` and restore it. They run
 only with `AGENT_SUBPROCESS_LIVE_CODEX_CONFIG=1`, on lab hosts. The managed hook
 row needs `AGENT_SUBPROCESS_LIVE_MANAGED_HOOK`, the path of the file that the

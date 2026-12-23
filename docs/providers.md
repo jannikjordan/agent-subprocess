@@ -1385,5 +1385,7 @@ with an isolated ephemeral thread. The core puts the images into the thread
 without a turn, and starts the turn with the prompt only after Codex
 reported that it recorded every image. Any model that Codex's own catalog
 lists with image input can be selected.
+`gpt-6-luna` can misread small pictures, with `codex exec` as well. That
+Codex kept the images is no proof of a right answer.
 [Codex image runs](session-contract.md#codex-image-runs)
 [Live witnesses](verification.md#image-input-qualification)
