@@ -1291,7 +1291,7 @@ async fn image_run_keeps_a_native_failure_when_the_limit_stops_the_cli() {
         refused["is_error"] = json!(true);
         let script = scenario["session"]["script"].as_array_mut().unwrap();
         script.truncate(4);
-        script.extend([json!({"send":refused}), json!({"touch":"refused"}), json!({"wait_for_file":"never"})]);
+        script.extend([json!({"send":refused}), json!({"touch":"refused"}), json!({"sleep_ms":60_000})]);
         fs::write(path, scenario.to_string()).unwrap();
         // Long enough that the failure is read first on a loaded host.
         let limit = Duration::from_secs(if cancel { 60 } else { 8 });
