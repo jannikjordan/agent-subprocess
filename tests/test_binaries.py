@@ -9,11 +9,13 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SDK_TESTS = Path(__file__).resolve().parents[1] / "sdks" / "python" / "tests"
 sys.path.insert(0, str(SDK_TESTS))
 import _binaries  # noqa: E402
+import agent_subprocess  # noqa: E402
 import _case_outcomes  # noqa: E402
 from _case_outcomes import FEATURE_SKIPPED, FIXTURE_SKIPPED, HOST_EXCLUDED, SCOPE_PENDING  # noqa: E402
 
@@ -72,6 +74,57 @@ class FixtureExportTest(unittest.TestCase):
                 self.assertEqual(manifest[variable]["path"], path)
                 self.assertEqual(manifest[variable]["sha256"], _binaries.sha256(binary))
         self.assertIs(manifest[_binaries.DEBUG_CORE_VARIABLE]["debug_assertions"], True)
+
+    def test_a_published_fixture_survives_the_next_build(self):
+        for name in ("fake-cli", "agent-subprocess-core.exe"):
+            with self.subTest(name=name):
+                built = self.root / "target" / "debug" / name
+                built.parent.mkdir(parents=True, exist_ok=True)
+                built.write_bytes(b"with the feature")
+                fixture = _binaries._publish(built)
+                self.assertEqual(fixture, self.root.resolve() / "target" / "fixtures" / name)
+                built.write_bytes(b"plain")
+                self.assertEqual(fixture.read_bytes(), b"with the feature")
+                self.assertEqual(_binaries._publish(built), fixture)
+                self.assertEqual(fixture.read_bytes(), b"plain")
+                with patch.object(shutil, "copy2") as copy:
+                    _binaries._publish(built)
+                copy.assert_not_called()
+        self.assertEqual(len(list(fixture.parent.iterdir())), 2, "a stage was left behind")
+
+
+class SchemaFixturesTest(unittest.TestCase):
+    """A core without the schema-fixtures feature stops its tests with one message."""
+
+    def require(self, *reasons: str) -> int:
+        """Run the check against a core that gives `reasons`; return the number of requests."""
+        async def inspect(client, provider, folder, **options):
+            self.assertFalse(folder.exists())
+            result = SimpleNamespace(code="error", reason=next(replies))
+            requests.append(client._executables[provider])
+            raise agent_subprocess.WorkspaceTrustError(result)
+
+        replies, requests = iter(reasons), []
+        with (
+            patch.object(_binaries, "EXPECT_CORE", False),
+            patch.object(_binaries, "debug_core", return_value=Path(sys.executable)),
+            patch.object(agent_subprocess.Client, "inspect_workspace_trust", inspect),
+        ):
+            _binaries.require_schema_fixtures()
+        return len(requests)
+
+    def test_a_core_without_the_feature_names_the_build_command(self):
+        with self.assertRaisesRegex(RuntimeError, r"schema-fixtures.*_binaries\.py fixtures.*CORE_PATH"):
+            self.require("workspace_trust_unqualified", "workspace_trust_path")
+
+    def test_other_outcomes_leave_the_verdict_to_the_tests(self):
+        self.assertEqual(self.require("workspace_trust_path"), 1)
+        self.assertEqual(self.require("workspace_trust_unqualified", "workspace_trust_unqualified"), 2)
+
+    def test_the_release_smoke_needs_no_debug_core(self):
+        with patch.object(_binaries, "EXPECT_CORE", True), patch.object(_binaries, "debug_core") as core:
+            _binaries.require_schema_fixtures()
+        core.assert_not_called()
 
 
 class FixtureModeTest(unittest.TestCase):
