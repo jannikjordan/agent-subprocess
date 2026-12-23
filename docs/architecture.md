@@ -458,6 +458,11 @@ Each phase is one or more PRs into `dev` with independent review.
    Version 0.12.0 adds typed run usage, a native turn limit for Claude on
    macOS, the CLIs' model catalogs and Codex family selectors in configured
    runs. [Feature support](providers.md#feature-support)
+   Version 0.13.0 adds app-only Claude sessions on the core's own relay, with
+   several app servers and an app system prompt. It also adds usage for each
+   chat turn, the reported authentication source, Claude image input and the
+   subscription usage guard, and installs the CLIs on macOS arm64.
+   [App tools](session-contract.md#app-tools)
    Claude reports are supported on macOS for fresh ephemeral, fresh
    persistent and resumed `prompt_only` runs. Both providers support schemas
    on those routes on macOS, Linux x64 and Windows 11.

@@ -21,6 +21,11 @@ requested permissions.
 - Get JSON output validated against your schema, and structured task
   reports, on the [verified routes](docs/providers.md#feature-support).
 - Continue a saved session in the native CLI and back.
+- Run Claude with only [your app's own tools](docs/integration.md#run-with-app-owned-tools),
+  in one-shot runs or a chat. The core refuses every other call.
+- Read token usage for each run and chat turn, and
+  [stop a run before it starts](docs/integration.md#guard-a-subscription-run)
+  when the subscription limit is nearly used up.
 - Check CLI compatibility before sending a prompt and run
   [official installers on Linux x86-64 and macOS arm64](docs/integration.md#install-the-provider-cli).
 - Offer [Claude GUI sign-in](docs/integration.md#claude-code-sign-in)
