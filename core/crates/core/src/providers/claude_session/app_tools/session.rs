@@ -85,7 +85,7 @@ impl Adapter for AppSession {
             ephemeral: true,
         };
         #[cfg(test)]
-        let max_ignored = max_ignored();
+        let (max_ignored, status_limit) = (max_ignored(), status_limit());
         transport::worker(
             events,
             TitleControl::Unsupported,
@@ -99,6 +99,8 @@ impl Adapter for AppSession {
                 // The worker is a task of its own.
                 #[cfg(test)]
                 let run = TEST_MAX_IGNORED.scope(max_ignored, run);
+                #[cfg(test)]
+                let run = TEST_STATUS_LIMIT.scope(status_limit, run);
                 Box::pin(run)
             },
         )

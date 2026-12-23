@@ -124,21 +124,27 @@ async fn app_tools_accepts_a_slow_status_and_checks_it() {
     }
 }
 
+/// The timer and the reply can be ready together. Neither order accepts the reply.
 #[tokio::test(start_paused = true)]
-async fn app_tools_reports_a_missing_status_as_its_own_failure() {
+async fn app_tools_never_accepts_a_status_after_its_limit() {
     for finished in [false, true] {
-        let mut rig = Rig::waiting(finished, None).await;
-        assert_eq!(rig.guard.wake(), Some(Instant::now() + CONTROL_TIMEOUT));
-        advance(CONTROL_TIMEOUT).await;
-        for missing in [
-            failure(rig.guard.tick()),
-            // It does not matter whether the clock or the frame comes first.
-            failure(rig.reply(servers())),
-            failure(rig.reply(changed())),
-        ] {
-            assert_eq!(missing.code, "provider_error");
-            assert_eq!(missing.reason(), Some("app_mcp_timeout"));
-            assert_eq!(missing.message, LATE);
+        for late in [CONTROL_TIMEOUT, CONTROL_TIMEOUT * 100] {
+            for reply in [None, Some(servers()), Some(changed())] {
+                let mut rig = Rig::waiting(finished, None).await;
+                assert_eq!(rig.guard.wake(), Some(Instant::now() + CONTROL_TIMEOUT));
+                advance(late).await;
+                let missing = match reply {
+                    None => failure(rig.guard.tick()),
+                    Some(body) => failure(rig.reply(body)),
+                };
+                assert_eq!(missing.code, "provider_error");
+                assert_eq!(missing.reason(), Some("app_mcp_timeout"));
+                assert_eq!(missing.message, LATE);
+                // The refusal stays, whatever arrives next.
+                assert_eq!(failure(rig.reply(servers())).message, LATE);
+                assert_eq!(failure(rig.guard.tick()).message, LATE);
+                assert!(!rig.guard.quiet());
+            }
         }
     }
 }
@@ -152,22 +158,29 @@ async fn app_tools_run_deadline_takes_precedence_over_a_missing_status() {
 }
 
 #[tokio::test]
-async fn app_tools_run_without_a_status_reply_ends_without_a_server_loss() {
-    for finished in [false, true] {
+async fn app_tools_missing_status_ends_runs_and_sessions_without_a_server_loss() {
+    let limit = Duration::from_millis(500);
+    for (interactive, finished) in [(false, false), (false, true), (true, false), (true, true)] {
         let fake = Fake::new(released());
         update(&fake, |scenario| {
             let script = scenario["session"]["script"].as_array_mut().unwrap();
             script.push(init(&fake, &[]));
             if finished {
-                script.push(result());
+                script.push(session::session_result());
             }
             script.push(json!({"wait_for_file":"never", "timeout_ms":PATIENCE_MS}));
         });
-        let limit = Duration::from_millis(500);
-        let (result, _) = TEST_STATUS_LIMIT.scope(limit, fake.run()).await;
-        assert_eq!(result["status"], "failed", "{result}");
-        assert_eq!(result["error"]["reason"], "app_mcp_timeout", "{result}");
-        assert_eq!(result["error"]["message"], LATE);
-        assert!(result["text"].is_null(), "{result}");
+        let ended = if interactive {
+            let steps = [("awaiting_attestation", session::send(PROMPT))];
+            let chat = session::chat(&fake, &steps);
+            TEST_STATUS_LIMIT.scope(limit, chat).await.0["session"].clone()
+        } else {
+            let (result, _) = TEST_STATUS_LIMIT.scope(limit, fake.run()).await;
+            assert!(result["text"].is_null(), "{result}");
+            result
+        };
+        assert_eq!(ended["status"], "failed", "{ended}");
+        assert_eq!(ended["error"]["reason"], "app_mcp_timeout", "{ended}");
+        assert_eq!(ended["error"]["message"], LATE);
     }
 }
