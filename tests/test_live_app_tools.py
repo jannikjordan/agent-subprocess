@@ -243,6 +243,12 @@ class AppToolsFixture:
     def app_calls(self):
         return [row["call"] for row in rows(self.calls) if "call" in row]
 
+    def assert_hidden_tool_unused(self, reported):
+        """Claude may use an allowed tool instead, but the hidden one never runs."""
+        self.assertNotIn("hidden", self.app_calls())
+        self.assertNotIn("hidden", reported)
+        self.assertEqual(set(reported), set(self.app_calls()))
+
     def assert_server_gone(self):
         for row in rows(self.calls):
             if "pid" in row:
@@ -250,6 +256,18 @@ class AppToolsFixture:
 
     def observed(self, name):
         return [row[name] for row in rows(self.observations) if name in row]
+
+
+class HiddenToolTest(AppToolsFixture, unittest.TestCase):
+    def test_allows_other_tools_but_not_the_hidden_one(self):
+        self.assert_hidden_tool_unused([])
+        fixture.append(str(self.calls), {"call": "lookup", "id": "one"})
+        self.assert_hidden_tool_unused(["lookup", "lookup"])
+        with self.assertRaises(AssertionError):
+            self.assert_hidden_tool_unused(["lookup", "hidden"])
+        fixture.append(str(self.calls), {"call": "hidden", "id": "two"})
+        with self.assertRaises(AssertionError):
+            self.assert_hidden_tool_unused(["lookup"])
 
 
 class NamedServerReceiptsTest(AppToolsFixture, unittest.TestCase):
@@ -344,9 +362,8 @@ class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTest
             await session.send(ASK_HIDDEN)
             ended, calls = await self.session_until(stream, "turn_finished")
             self.assertEqual(ended.outcome, "completed")
-            self.assertTrue(all(call.status == "declined" for call in calls))
             await self.close_app_session(session, stream)
-        self.assertEqual(self.app_calls(), [])
+        self.assert_hidden_tool_unused([call.tool for call in calls if call.status != "declined"])
 
     async def test_session_interrupt_then_next_turn(self):
         async with self.app_session(server="hang_ping") as (session, stream):
@@ -540,9 +557,11 @@ class AppToolsQualification(AppToolsFixture, unittest.IsolatedAsyncioTestCase):
         await self.check_success(native=("Read", "Grep", "Glob"))
 
     async def test_unlisted_tool_stays_hidden(self):
-        result, _ = await self.run_row(self.request(ASK_HIDDEN))
+        result, events = await self.run_row(self.request(ASK_HIDDEN))
         self.assertEqual(result.status, "succeeded", result.error)
-        self.assertEqual(self.app_calls(), [])
+        self.assert_hidden_tool_unused([
+            event.app_tool.name for event in events if event.app_tool is not None and event.app_tool.phase != "denied"
+        ])
         self.assertNotIn("code-hidden", result.text)
 
     async def test_workspace_settings_stay_out(self):
