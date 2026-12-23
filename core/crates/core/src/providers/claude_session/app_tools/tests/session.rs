@@ -1172,6 +1172,49 @@ async fn app_tools_named_servers_session() {
 }
 
 #[tokio::test]
+async fn app_tools_long_parallel_calls_survive_their_heartbeats() {
+    let beat = |id: &str, server: &str, number: usize| {
+        let mut beat = relay::heartbeat(id, "ping", number);
+        beat["tool_name"] = json!(format!("mcp__{server}__ping"));
+        beat["session_id"] = json!(ID);
+        json!({"send":beat})
+    };
+    for interactive in [false, true] {
+        let fake = named_servers(interactive, false);
+        update(&fake, |scenario| {
+            let script = scenario["session"]["script"].as_array_mut().unwrap();
+            let called = script
+                .iter()
+                .position(|step| step["send"]["request_id"] == "two")
+                .unwrap();
+            let open = (0..3).flat_map(|number| {
+                [beat("one", "app", number), beat("two", "other-server", number)]
+            });
+            script.splice(called + 1..called + 1, open);
+            // The last one crosses the results.
+            let end = script.iter().position(|step| step["send"]["type"] == "result");
+            script.insert(end.unwrap(), beat("one", "app", 3));
+        });
+        let (outcome, events) = if interactive {
+            let steps = [
+                ("awaiting_attestation", send(PROMPT)),
+                ("turn_finished", json!({"type":"close"})),
+            ];
+            let (finished, events) = chat(&fake, &steps).await;
+            assert_eq!(outcomes(&events), ["completed"], "{finished}");
+            (finished["session"]["status"].clone(), events)
+        } else {
+            let (result, events) = fake.run().await;
+            (result["status"].clone(), events)
+        };
+        let expected = if interactive { "closed" } else { "succeeded" };
+        assert_eq!(outcome, expected, "{events:?}");
+        assert!(!json!(events).to_string().contains("heartbeat"), "{events:?}");
+        assert_named_calls(&fake);
+    }
+}
+
+#[tokio::test]
 async fn app_tools_named_servers_check_each_inventory_before_the_prompt() {
     let fake = named_servers(false, false);
     update(&fake, |scenario| {
