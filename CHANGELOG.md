@@ -4,6 +4,12 @@
 
 <!-- Generated from changes/ -->
 
+### Upgrade notes
+
+- **App tools runs:** remove `host_policy_attested` from `RunRequest`. The argument no longer exists, and Python raises `TypeError` if you still pass it. A supervisor is no longer needed.
+- **Chats with `user_cli`:** nothing changes if you already pass `workspace_trusted=True`. Without it, `open_session` now raises `RunSettingError` right away instead of reporting the error on the event stream. If you handle that case, catch the error around `open_session`.
+- No other changes are needed in consuming projects.
+
 ### Added
 
 - Fresh ephemeral `ask` chats can refuse every forwarded approval automatically with `auto_deny`, for Claude and Codex on macOS, Linux and Windows. [Session approval policies](docs/session-contract.md#optional-approval-policies)

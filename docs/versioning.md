@@ -107,15 +107,22 @@ prompts out of issues. [Open an issue](https://github.com/jannikjordan/agent-sub
 - Add one fragment per PR, or use the `no-changelog` label if the PR has no
   release note. Name the fragment
   `changes/<issue-or-slug>.<group>.md`, using lowercase letters, digits,
-  and hyphens for the issue or slug. Groups are `added`, `fixed`, `changed`,
-  `security`, and `maintenance`. Write one short line of Markdown without
-  a bullet marker. An issue link is optional. Record verification in the
+  and hyphens for the issue or slug. Groups are `upgrade`, `added`, `fixed`,
+  `changed`, `security`, and `maintenance`. Write one short line of Markdown
+  without a bullet marker. An issue link is optional. Record verification in the
   relevant docs or PR checks. Run `python scripts/release.py changelog --dry-run`
   from the repository root to preview the pending notes.
+- Add an `upgrade` fragment in the same PR for every change a consuming
+  project must make. It is required for removed or renamed public API, changed
+  defaults, new errors and new minimum versions. Write an instruction: what to
+  remove, add or catch, and what happens otherwise. Use one fragment, with its
+  own slug, per change. The release shows them first, as "Upgrade notes".
 - Choose the next version in `sdks/python/pyproject.toml` in the
   release PR. During `0.x`, use a minor version for new API behavior or
-  breaking changes and a patch for compatible fixes. Call out changes that
-  require a consuming project to adapt.
+  breaking changes and a patch for compatible fixes.
+- Check that the `upgrade` fragments are complete before cutting the release.
+  Collection and the release checks fail without one. If nothing has to be
+  adapted, add one that says "No changes needed in consuming projects."
 - Cut a short-lived release branch from tested `dev`. After bumping the
   version, run `python scripts/release.py changelog` from the repository
   root. Commit the new [changelog](../CHANGELOG.md) section and the consumed
@@ -123,7 +130,9 @@ prompts out of issues. [Open an issue](https://github.com/jannikjordan/agent-sub
   with the fragments at the release branch's shared ancestor with `dev`.
   Only `release/*` PRs into `main` can collect fragments. PRs without a
   version bump must leave `CHANGELOG.md` byte-identical apart from CRLF
-  normalization. Add or edit release notes in `changes/`. Fragment deletions
+  normalization. The one exception adds an "Upgrade notes" list as the first
+  group of a released section that has none.
+  Add or edit release notes in `changes/`. Fragment deletions
   from a release reach `dev` through the verified sync workflow.
   If collection is interrupted,
   restore the changelog and fragments from the pre-collection revision
