@@ -23,6 +23,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from urllib.parse import unquote
 
 try:
     import fcntl
@@ -2277,21 +2278,67 @@ def _codex_changes(item: dict) -> tuple[FileChange, ...] | None:
         return None
     result = []
     for change in changes:
-        if not isinstance(change, dict) or set(change) != {"path", "kind", "diff"}:
+        if not isinstance(change, dict) or set(change) - {"pathUri"} != {"path", "kind", "diff"}:
             return None
         kind = change["kind"]
         if (
             not isinstance(kind, dict)
-            or set(kind) - {"type", "move_path"}
             or not isinstance(kind.get("type"), str)
             or kind["type"] not in CODEX_PATCH_KINDS
+            or set(kind) - {"type", "move_path"}
+            - ({"movePathUri"} if kind["type"] == "update" else set())
             or not _nullable_string(kind.get("move_path"))
             or not isinstance(change["path"], str)
             or not isinstance(change["diff"], str)
+            or not _codex_location(change.get("pathUri"), change["path"])
+            or not _codex_location(kind.get("movePathUri"), kind.get("move_path"))
         ):
             return None
         result.append(FileChange(change["path"], kind["type"], change["diff"]))
     return tuple(result)
+
+
+def _codex_location(uri: object, path: str | None) -> bool:
+    """Whether a Codex 0.181 `env://local/...` reference is unknown or names exactly `path`.
+
+    The rules are those of `names_local_path` in the core.
+    """
+    if uri is None:
+        return True
+    prefix = f"env://{CODEX_LOCAL_ENVIRONMENT}/"
+    if not isinstance(uri, str) or path is None or not uri.startswith(prefix):
+        return False
+    encoded = uri.removeprefix(prefix)
+    # Codex escapes everything a URL would rewrite, so a raw or broken escape is not its own.
+    if not re.fullmatch(r"(?:%[0-9A-Fa-f]{2}|[!\"$&->@-\[\]-~])*", encoded):
+        return False
+    # A second leading slash introduces a UNC server.
+    server = None
+    if encoded.startswith("/"):
+        server, _, encoded = encoded[1:].partition("/")
+        if not server:
+            return False
+    try:
+        names = [unquote(name, errors="strict") for name in encoded.split("/")]
+    except UnicodeDecodeError:
+        return False
+    drive = re.fullmatch("[A-Za-z]:", names[0]) is not None
+    separators = "/\0\\" if server or drive else "/\0"
+    if any(name in ("", ".", "..") or set(name) & set(separators) for name in names):
+        return False
+    if server:
+        native, anchor = "\\\\" + "\\".join([server, *names]), 2 + len(server)
+    elif drive:
+        native, anchor = "\\".join(names), 1
+    else:
+        native, anchor = "/" + "/".join(names), 0
+    # Codex may fold the case of a drive letter or UNC server, never of a file name.
+    start = path[:anchor]
+    return (
+        start.isascii()
+        and start.lower() == native[:anchor].lower()
+        and path[anchor:] == native[anchor:]
+    )
 
 
 def _extra_fields(params: dict, allowed: set[str]) -> tuple[str, ...]:
