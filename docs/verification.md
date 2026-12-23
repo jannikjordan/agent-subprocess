@@ -1676,6 +1676,30 @@ configured inventory row. Its approved `.mcp.json` names a server `fixture`
 that runs `tests/_live_app_tools_fixture.py server <log> normal`. Ordinary
 test discovery skips all live rows and checks only the fixture.
 
+Named servers qualify separately for runs and sessions. The opt-in Haiku
+rows call two servers with the same tool name, then exercise server loss.
+Each server logs the tool-use ID of its call. The row matches it to the server
+and call ID of the event, so swapped servers fail.
+Record passing receipts per OS and architecture under
+`app_tools_multi_server_routes` and `app_tools_multi_server_session_routes`.
+
+An app system prompt qualifies separately too. The rows
+`test_run_system_prompt` and `test_session_system_prompt` put one codeword in
+the prompt and another in the workspace's `CLAUDE.md` and `AGENTS.md`. The
+answer has to name only the first, also on the second turn of a session, and
+the private file has to be gone afterwards. The run row repeats the check with
+named servers. Record passing receipts under `app_tools_system_prompt_routes`
+and `app_tools_system_prompt_session_routes`.
+
+On December 23, 2026 the named server and system prompt rows, run and session,
+passed on Linux (x86-64), macOS 27.2 (arm64) and Windows 11 (x64) with Claude
+Code 2.1.357, Haiku and a qualification build of `0db32a60`. The other rows of
+the file ran on the same build. They passed on Linux and macOS, except the
+configured inventory row, which did not run on any of the three hosts. On
+Windows the session row for the unlisted tool failed once, because Haiku called
+the allowed `lookup` and the row allowed no call at all. The unlisted tool
+never reached the app. Three repeats passed.
+
 ## Claude app tool sessions
 
 Qualify sessions independently from one-shot runs. On each OS and architecture,
@@ -1700,7 +1724,7 @@ python -m unittest -v test_live_app_tools.AppToolsSessionQualification
 | Row | What must happen |
 | --- | --- |
 | Three turns | Each turn has one distinct call ID, a started and completed event, and one matching entry in the app log. |
-| Unlisted tool | The app log stays empty. If Claude makes no attempt, the row establishes only that the app received no call. |
+| Unlisted tool | The app log never contains the unlisted tool, and no event reports it as started or finished. Claude may call an allowed tool instead. If Claude makes no attempt, the row establishes only that the app received no such call. |
 | Interrupt then next turn | Interrupt after the app sees its pending call. The turn ends interrupted and the next turn completes a different call. |
 | Interrupt right after send | Interrupt without waiting for the turn to start. The turn ends interrupted or failed and no call reaches the app. The next turn completes a lookup. Claude may also call ping there, because the interrupted prompt stays in its conversation. |
 | Close mid-call | Close after the app sees the call. The session closes and the app server exits. |

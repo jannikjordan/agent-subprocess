@@ -1,7 +1,7 @@
 //! The app's stdio MCP server: a child of the core, reached only through this module.
 
 use super::fence::{Fence, Revoked};
-use super::{Config, Events, ToolEvent, app_failure};
+use super::{Events, ServerConfig, ToolEvent, app_failure};
 use crate::failure::{Failure, Result};
 use crate::session::transport::{Input, Reader, poll_frame};
 use crate::tool_inventory::label;
@@ -15,8 +15,10 @@ use tokio::sync::{mpsc, oneshot};
 
 /// Leaves room for the control envelope below the provider's frame limit.
 pub(super) const MAX_FRAME: usize = 4 * 1024 * 1024;
-/// Calls waiting for the app server at one time.
+/// Calls waiting for one app server at one time.
 pub(super) const MAX_PENDING: usize = 32;
+/// Calls waiting for all app servers together. One server cannot use it up.
+pub(super) const MAX_PENDING_TOTAL: usize = 4 * MAX_PENDING;
 const MAX_PAGES: u64 = 16;
 const MAX_LISTED: usize = 1024;
 /// MCP revisions whose `initialize` and tool methods the core relays, newest
@@ -62,6 +64,45 @@ pub(super) struct Link {
     pub(super) replies: mpsc::Receiver<Reply>,
 }
 
+/// A server loss ends the operation and revokes queued writes to its peers.
+pub(super) struct Revoke<'a>(pub(super) &'a Fence);
+
+impl Drop for Revoke<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// The replies of every server, in their configured order.
+pub(super) struct Replies(pub(super) Vec<mpsc::Receiver<Reply>>);
+
+impl Replies {
+    pub(super) fn is_closed(&self) -> bool {
+        self.0.iter().any(mpsc::Receiver::is_closed)
+    }
+
+    /// The next reply, or `None` once a server is lost and no reply is left.
+    pub(super) async fn recv(&mut self) -> Option<(usize, Reply)> {
+        poll_fn(|cx| {
+            let mut lost = false;
+            for (index, replies) in self.0.iter_mut().enumerate() {
+                match replies.poll_recv(cx) {
+                    Poll::Ready(Some(reply)) => return Poll::Ready(Some((index, reply))),
+                    // A server can answer and exit. Deliver what arrived first.
+                    Poll::Ready(None) => lost = true,
+                    Poll::Pending => {}
+                }
+            }
+            if lost {
+                Poll::Ready(None)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
 /// The server's side of a [`Link`].
 pub(super) struct Port {
     catalog: oneshot::Sender<std::result::Result<Catalog, Failure>>,
@@ -94,7 +135,7 @@ impl Port {
         input: impl Input,
         output: impl AsyncRead + Unpin,
         fence: &Fence,
-        config: &Config,
+        config: &ServerConfig,
         events: &dyn Events,
     ) -> Result<Infallible> {
         let mut peer = Peer {
@@ -153,7 +194,7 @@ struct Peer<'a, W: Input, R> {
 }
 
 impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
-    async fn handshake(&mut self, config: &Config) -> Result<Catalog> {
+    async fn handshake(&mut self, config: &ServerConfig) -> Result<Catalog> {
         let greeting = self
             .request(
                 1,
@@ -197,7 +238,7 @@ impl<W: Input, R: AsyncRead + Unpin> Peer<'_, W, R> {
     }
 
     /// Read every page, but keep only the allowlisted definitions.
-    async fn list_tools(&mut self, config: &Config) -> Result<(Vec<Value>, u64)> {
+    async fn list_tools(&mut self, config: &ServerConfig) -> Result<(Vec<Value>, u64)> {
         let refused = |message| app_failure("app_server_startup", message);
         let mut tools: Vec<Value> = Vec::new();
         let (mut listed, mut bytes) = (0, 0);

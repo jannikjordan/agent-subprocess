@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import _protocol_tables
-from ._run_rules import invalid_selector
+from ._run_rules import APP_TOOLS_MULTI_SERVER, APP_TOOLS_SYSTEM_PROMPT, app_server_name, invalid_selector
 from ._models import (
     AppToolEvent,
     McpServer,
@@ -91,6 +91,7 @@ _OPT_IN_FIELDS = {
     "on_unavailable": "usage_headroom",
     "images": "image_input",
     "app_tools": "app_tools",
+    "system_prompt": APP_TOOLS_SYSTEM_PROMPT,
     "tool_inventory": "tool_inventory",
     "output_schema": "output_schema",
     "session": "session",
@@ -251,7 +252,10 @@ def run_opt_ins(request: RunRequest) -> dict[str, Any]:
         fields["on_unavailable"] = request.on_unavailable
     try:
         if (app_tools := app_tools_config(request)) is not None:
-            return {**fields, "app_tools": app_tools}
+            fields["app_tools"] = app_tools
+            if request.system_prompt is not None:
+                fields["system_prompt"] = request.system_prompt
+            return fields
         tools = native_tool_selection(request.native_tools)
         artifact_dir = native_artifact_dir(request.artifact_dir, tools)
         if request.max_turns is not None:
@@ -367,7 +371,10 @@ def prepare_run(run_id: str, request: RunRequest, executable: object) -> tuple[b
         spec = _report_spec(request.reports)
         line = _outbound_line(line[:-2] + b',"reports":' + spec + b"}")
         opt_ins["reports"] = None
-    return line, frozenset(opt_ins)
+    features = frozenset(opt_ins)
+    if "servers" in opt_ins.get("app_tools", {}):
+        features |= {APP_TOOLS_MULTI_SERVER}
+    return line, features
 
 
 def _report_spec(spec: object) -> bytes:
@@ -1236,6 +1243,7 @@ _TOOL_INVENTORY = Field(_is_object, required=False, inner=_ClosedMembers({
     }),)),
 }))
 _APP_TOOL = Field(_is_object, required=False, inner=_ClosedMembers({
+    "server": Field(app_server_name, required=False),
     "name": Field(_matches(re.compile(r"[a-z][a-z0-9_]{0,63}"))),
     "call_id": _INVENTORY_LABEL,
     "phase": Field(_one_of("call", "result", "denied")),
@@ -1772,6 +1780,8 @@ class InboundFrames:
         for field, bit, code in (
             ("max_used_percent", "usage_headroom", "limit_unsupported"),
             ("images", "image_input", "unsupported_input"),
+            (APP_TOOLS_MULTI_SERVER, APP_TOOLS_MULTI_SERVER, "unsupported_setting"),
+            ("system_prompt", APP_TOOLS_SYSTEM_PROMPT, "unsupported_setting"),
             ("model_selector", "codex_model_aliases", "model_catalog_unavailable"),
             ("model_catalog", "model_catalog", "model_catalog_unavailable"),
         ):
@@ -1866,6 +1876,8 @@ class InboundFrames:
         call = None
         if "app_tool" in frame:
             item = frame["app_tool"]
+            if "server" in item:
+                self._solicited(APP_TOOLS_MULTI_SERVER)
             if (item["phase"] == "result") != ("is_error" in item):
                 raise _bad_frame("The core sent an invalid app tool phase.")
             call = AppToolEvent(**item)

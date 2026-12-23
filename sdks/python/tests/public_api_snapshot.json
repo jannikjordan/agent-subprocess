@@ -24,6 +24,7 @@
     "Client",
     "EventKind",
     "AppToolsConfig",
+    "AppToolsServers",
     "AppToolEvent",
     "McpServer",
     "ToolInventory",
@@ -761,6 +762,32 @@
         ]
       }
     },
+    "AppToolsServers": {
+      "kind": "class",
+      "doc": "Ordered mapping of app-owned stdio servers and a run-wide read allowlist.",
+      "methods": {},
+      "dataclass": {
+        "frozen": true,
+        "slots": true,
+        "signature": "(servers: collections.abc.Mapping[str, agent_subprocess.AppToolsConfig], *, native_tools: tuple[str, ...] | list[str] = ()) -> None",
+        "fields": [
+          {
+            "name": "servers",
+            "type": "collections.abc.Mapping[str, agent_subprocess.AppToolsConfig]",
+            "default": null,
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "native_tools",
+            "type": "tuple[str, ...] | list[str]",
+            "default": "()",
+            "default_factory": false,
+            "repr": true
+          }
+        ]
+      }
+    },
     "AppToolEvent": {
       "kind": "class",
       "doc": "Status of one app tool call, without arguments or results.",
@@ -768,7 +795,7 @@
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(name: str, call_id: str, phase: Literal['call', 'result', 'denied'], is_error: bool | None = None) -> None",
+        "signature": "(name: str, call_id: str, phase: Literal['call', 'result', 'denied'], is_error: bool | None = None, server: str | None = None) -> None",
         "fields": [
           {
             "name": "name",
@@ -794,6 +821,13 @@
           {
             "name": "is_error",
             "type": "bool | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "server",
+            "type": "str | None",
             "default": "None",
             "default_factory": false,
             "repr": true
@@ -1507,12 +1541,12 @@
     },
     "RunRequest": {
       "kind": "class",
-      "doc": "Instructions and launch settings for one provider run.\n\nUse `model_literal=True` to send a bare Codex model ID without family selection.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nPass `max_turns` to require native turn enforcement on a qualified route.\nUse `max_used_percent` to request thresholds for the session or weekly\nsubscription windows. Unavailable readings refuse by default. Choose\n`on_unavailable=\"allow\"` to permit independently verified inference\nwith missing readings.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nThe app_tools profile takes an AppToolsConfig naming one app MCP server.\nAn excluded schema, report, delta or turn limit raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
+      "doc": "Instructions and launch settings for one provider run.\n\nUse `model_literal=True` to send a bare Codex model ID without family selection.\n\n`session=\"persistent\"` lets the CLI keep the session; the result's\n`native_session_id` names it. `resume_session_id` continues such a\nsession and needs `persistent`. Resume only an ID your application\nstored for the same provider, account and workspace.\nPass `output_schema` to request a final object validated against a\nsupported JSON Schema, or `reports` to receive typed milestone events.\nUse `answer_deltas=True` to require verified native live text.\nPass `max_turns` to require native turn enforcement on a qualified route.\nUse `max_used_percent` to request thresholds for the session or weekly\nsubscription windows. Unavailable readings refuse by default. Choose\n`on_unavailable=\"allow\"` to permit independently verified inference\nwith missing readings.\nConfigured ordinary text uses `permissions=\"user_cli\"` with keyword-only\n`workspace_trusted=True`, acknowledging the workspace and native CLI setup.\nOnly qualified ephemeral routes can launch. Optional approval policies and\nnative deltas require their own qualification; request deltas explicitly with\nanswer_deltas=True. Use events and reply for manual cards.\nThe app_tools profile takes an AppToolsConfig or an AppToolsServers mapping.\nIt also accepts `system_prompt`, up to 16 KiB of text that replaces\nClaude's default system prompt.\nAn excluded schema, report, delta or turn limit raises `RunSettingError` when the operation\nstarts, before a handle or event exists. Catch around `client.run`,\n`client.start` context entry or direct `Session` construction.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | None = None, max_used_percent: collections.abc.Mapping[Literal['session', 'weekly'], float] | None = None, on_unavailable: Literal['refuse', 'allow'] = 'refuse', model_literal: bool = False) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, prompt: agent_subprocess.Prompt, model: str | None = None, effort: str | None = None, permissions: Literal['prompt_only', 'workspace_read', 'user_cli', 'app_tools'] = 'prompt_only', deadline_seconds: float = 120, session: Literal['ephemeral', 'persistent'] = 'ephemeral', resume_session_id: str | None = None, output_schema: collections.abc.Mapping[str, object] | None = None, reports: agent_subprocess.ReportSpec | None = None, answer_deltas: bool = False, *, approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, approval_timeout_seconds: float | None = None, workspace_trusted: bool = False, native_tools: tuple[str, ...] | list[str] = (), artifact_dir: str | pathlib.Path | None = None, tags: collections.abc.Mapping[str, str] | None = None, max_turns: int | None = None, app_tools: agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None = None, max_used_percent: collections.abc.Mapping[Literal['session', 'weekly'], float] | None = None, on_unavailable: Literal['refuse', 'allow'] = 'refuse', model_literal: bool = False, system_prompt: str | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -1649,7 +1683,7 @@
           },
           {
             "name": "app_tools",
-            "type": "agent_subprocess.AppToolsConfig | None",
+            "type": "agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None",
             "default": "None",
             "default_factory": false,
             "repr": false
@@ -1674,6 +1708,13 @@
             "default": "False",
             "default_factory": false,
             "repr": true
+          },
+          {
+            "name": "system_prompt",
+            "type": "str | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
           }
         ]
       }
@@ -2913,12 +2954,12 @@
     },
     "SessionRequest": {
       "kind": "class",
-      "doc": "Settings for opening or resuming an interactive session.\n\nThe default user_cli profile requires workspace_trusted=True. A fresh\nephemeral Claude session can use app_tools and one AppToolsConfig.",
+      "doc": "Settings for opening or resuming an interactive session.\n\nThe default user_cli profile requires workspace_trusted=True. A fresh\nephemeral Claude session can use app_tools with AppToolsConfig or AppToolsServers.\nThat profile also accepts `system_prompt`, up to 16 KiB of text that\nreplaces Claude's default system prompt for the whole session.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool = False, permissions: Literal['user_cli', 'app_tools'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = (), app_tools: agent_subprocess.AppToolsConfig | None = None) -> None",
+        "signature": "(provider: Literal['codex', 'claude'], cwd: str | pathlib.Path, model: str | None = None, effort: str | None = None, *, workspace_trusted: bool = False, permissions: Literal['user_cli', 'app_tools'] = 'user_cli', approval_mode: str = 'ask', resume_session_id: str | None = None, title: str | None = None, startup_timeout_seconds: float | None = None, turn_deadline_seconds: float | None = None, approval_timeout_seconds: float | None = None, idle_close_seconds: float | None = None, env_passthrough: tuple[str, ...] | None = None, trust_workspace: bool | None = None, acknowledge_unrestricted: bool = False, session: Literal['ephemeral', 'persistent'] = 'persistent', approval_policy: Literal['auto_approve', 'auto_deny'] | None = None, native_tools: tuple[str, ...] | list[str] = (), app_tools: agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None = None, system_prompt: str | None = None) -> None",
         "fields": [
           {
             "name": "provider",
@@ -3055,7 +3096,14 @@
           },
           {
             "name": "app_tools",
-            "type": "agent_subprocess.AppToolsConfig | None",
+            "type": "agent_subprocess.AppToolsConfig | agent_subprocess.AppToolsServers | None",
+            "default": "None",
+            "default_factory": false,
+            "repr": false
+          },
+          {
+            "name": "system_prompt",
+            "type": "str | None",
             "default": "None",
             "default_factory": false,
             "repr": false
@@ -3290,12 +3338,12 @@
     },
     "ToolCall": {
       "kind": "class",
-      "doc": "Tool progress and any available action or execution details.\n\nThe tool field holds the unqualified name for an app tool. Use call_id\nto correlate events for the same call.",
+      "doc": "Tool progress and any available action or execution details.\n\nThe tool field holds the unqualified name for an app tool. Use call_id\nwith server to correlate events from a named app server.",
       "methods": {},
       "dataclass": {
         "frozen": true,
         "slots": true,
-        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, call_id: str, tool: str, category: str, status: str, input: Any = None, paths: tuple[str, ...] = (), command: str | None = None, cwd: str | None = None, output: str | None = None, exit_code: int | None = None, diff: str | None = None, parent_call_id: str | None = None, truncated: bool = False) -> None",
+        "signature": "(*, session_ref: str, provider: Literal['codex', 'claude'], sequence: int | None, turn_id: str | None, tags: collections.abc.Mapping[str, str] | None = None, call_id: str, tool: str, category: str, status: str, input: Any = None, paths: tuple[str, ...] = (), command: str | None = None, cwd: str | None = None, output: str | None = None, exit_code: int | None = None, diff: str | None = None, parent_call_id: str | None = None, truncated: bool = False, server: str | None = None) -> None",
         "fields": [
           {
             "name": "session_ref",
@@ -3427,6 +3475,13 @@
             "name": "truncated",
             "type": "bool",
             "default": "False",
+            "default_factory": false,
+            "repr": true
+          },
+          {
+            "name": "server",
+            "type": "str | None",
+            "default": "None",
             "default_factory": false,
             "repr": true
           }

@@ -435,22 +435,18 @@ fn configured_delta_row(provider: Provider, platform: Platform) -> bool {
     ))
 }
 
-/// Minimum versions are added per OS and architecture after full live qualification.
+/// The minimum version in one app tools registry. Rows are added per OS and
+/// architecture after full live qualification.
 pub(crate) fn app_tools_minimum(
     platform: Platform,
     machine: &str,
-    session: bool,
+    registry: &[(&str, &str, [u32; 3])],
 ) -> Option<[u32; 3]> {
     #[cfg(test)]
     if let Ok(minimum) = APP_TOOLS_TEST_MINIMUM.try_with(|minimum| *minimum) {
         return Some(minimum);
     }
-    let routes = if session {
-        run_rules::table::APP_TOOLS_SESSION_ROUTES
-    } else {
-        run_rules::table::APP_TOOLS_ROUTES
-    };
-    routes.iter().find_map(|&(os, arch, version)| {
+    registry.iter().find_map(|&(os, arch, version)| {
         (os == platform.name() && arch == machine).then_some(version)
     })
 }

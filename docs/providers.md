@@ -1272,16 +1272,25 @@ and [exec image-event mapping](https://github.com/openai/codex/blob/rust-v0.178.
 ## App tool runs
 
 Claude's `app_tools` route uses fresh ephemeral print mode with stream JSON
-on stdin and stdout. The core starts one app MCP server named `app` itself.
-Claude reaches it only through the CLI's control channel: the launch names
-an `sdk` type server, and the core answers each `mcp_message` request. The
-app supplies its exact tool allowlist. The optional native allowlist accepts
+on stdin and stdout. The core starts the app MCP servers and registers each
+as an `sdk` server. Claude reaches them through `mcp_message` requests on
+the CLI control channel. The app supplies an exact tool allowlist per server. The optional native allowlist accepts
 `Read`, `Grep` and `Glob` and defaults to empty.
 
 The Claude route is available on macOS arm64, Linux x86-64 and Windows x64 and has the
 same code on every platform. Elsewhere it returns `unsupported_setting` before launch until its
 [live rows](verification.md#claude-app-tools) pass on that platform. Codex
 has no app tools route.
+
+| Request | Run inventory flag | Interactive inventory flag |
+| --- | --- | --- |
+| Named servers via `AppToolsServers` | `app_tools_multi_server`, available on macOS arm64, Linux x86-64 and Windows x64 | `app_tools_multi_server`, available on macOS arm64, Linux x86-64 and Windows x64 |
+| App system prompt via `system_prompt` | `app_tools_system_prompt`, available on macOS arm64, Linux x86-64 and Windows x64 | `app_tools_system_prompt`, available on macOS arm64, Linux x86-64 and Windows x64 |
+
+Both require Claude Code 2.1.357 or newer. Every other OS and architecture
+needs its own [live evidence](verification.md#claude-app-tools) per operation
+first. Before opening the route, pass the flag in `selected` to
+`feature_status` with `permissions="app_tools"` and `session="ephemeral"`.
 
 The launch uses `--restricted`, strict MCP configuration, empty setting
 sources and explicit settings for disabling hooks, connectors, fast mode
@@ -1292,12 +1301,20 @@ run outside the relay. If the CLI reports that a managed setting blocks its
 MCP launch, the run fails with `managed_mcp_conflict`,
 `mcp_sideload_disabled` or `mcp_server_filtered`.
 
+With `system_prompt`, the launch adds `--system-prompt-file` and the path of a
+private temporary file. The CLI documents the flag, but its help names it only
+in prose. The core therefore looks for the declared `--system-prompt` option.
+A CLI without the file flag exits on the unknown option. Nothing at runtime
+notices a CLI that accepts the flag and ignores it: Claude reports no system
+prompt that the core could check. Only the
+[live rows](verification.md#claude-app-tools) prove that the text takes effect.
+
 The prompt waits for a completed MCP handshake through the core and a
-connected `mcp_status` reply with the exact tool list. The core also polls
+connected `mcp_status` reply with the exact tool list for every server. The core also polls
 during the turn. `system/init` supplies the full inventory and effective
 mode. See the [permission boundary](session-contract.md#app-tools).
 
-The core stops the app server and its process group when the run ends. If the
+The core stops every app server and its process group when the run ends. If the
 core itself is killed, the operating system decides what remains:
 
 | Platform | After the core is killed |
@@ -1307,6 +1324,9 @@ core itself is killed, the operating system decides what remains:
 | macOS | Nothing is killed. The app server sees its stdin close. A server that ignores EOF remains, and so can its descendants. |
 
 Let the app server exit when stdin closes.
+
+A killed core also leaves the private system prompt file in the temporary
+directory. Only the worker account can read it.
 
 ## Run tool inventory
 

@@ -129,6 +129,7 @@
       "properties": {
         "call_id": {"$ref": "common.schema.json#/$defs/wire_id"},
         "tool": {"type": "string", "description": "Unqualified app tool name on an app_tools session."},
+        "server": {"$ref": "common.schema.json#/$defs/app_server_name"},
         "category": {
           "enum": ["read", "edit", "write", "delete", "move", "command", "search", "web", "mcp", "task", "think", "switch_mode", "other"]
         },

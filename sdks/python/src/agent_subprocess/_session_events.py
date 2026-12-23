@@ -141,7 +141,7 @@ class ToolCall(SessionEvent):
     """Tool progress and any available action or execution details.
 
     The tool field holds the unqualified name for an app tool. Use call_id
-    to correlate events for the same call.
+    with server to correlate events from a named app server.
     """
 
     kind: Literal["tool_call"] = field(default="tool_call", init=False)
@@ -158,6 +158,7 @@ class ToolCall(SessionEvent):
     diff: str | None = field(default=None, repr=False)
     parent_call_id: str | None = field(default=None, repr=False)
     truncated: bool = False
+    server: str | None = None
 
 
 @_session_event

@@ -109,7 +109,7 @@ off, gets `unsupported_setting` before any provider starts.
 
 | Direction | Message | Content |
 | --- | --- | --- |
-| SDK to core | `open_session` | `session_ref`, provider, `cwd`, `permissions` (`user_cli` or `app_tools`). The `user_cli` profile takes workspace consent and an approval mode. The `app_tools` profile takes one app server config and requires a fresh ephemeral Claude session. See [wire fields](protocol.md#interactive-sessions). |
+| SDK to core | `open_session` | `session_ref`, provider, `cwd`, `permissions` (`user_cli` or `app_tools`). The `user_cli` profile takes workspace consent and an approval mode. The `app_tools` profile takes app server configurations and requires a fresh ephemeral Claude session. See [wire fields](protocol.md#interactive-sessions). |
 | SDK to core | commands: `send`, `approval_reply`, `interrupt`, `set_mode`, `set_title`, `close` | each carries an SDK-assigned `command_id` |
 | core to SDK | `command_result` | exactly one per command: `accepted`, or `rejected` with a typed code |
 | core to SDK | events | session, turn start and finish, answer deltas and snapshots, tool calls, approval requests and resolutions, plan, usage, title, notice |

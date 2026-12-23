@@ -3,7 +3,7 @@
   "$id": "https://agent-subprocess.invalid/protocol/v1/common.schema.json",
   "title": "Shared protocol definitions",
   "description": "Types shared by the protocol messages. Version 1 of the wire protocol.",
-  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases"],
+  "x-discovery-features": ["text", "workspace_read", "user_cli", "output_schema", "reports", "answer_deltas", "persistent", "resume", "approval_forwarding", "timeout", "auto_approve", "auto_deny", "interactive", "ask", "accept_edits", "plan", "auto_review", "full_access", "interrupt", "set_mode", "set_title", "usage", "run_usage", "live_usage", "turn_usage", "max_turns", "usage_headroom", "image_input", "model_catalog", "codex_model_aliases", "app_tools_multi_server", "app_tools_system_prompt"],
   "x-persistent-session-commands": ["set_mode", "set_title"],
   "x-native-tool-rules": {
     "tools": {
@@ -306,6 +306,11 @@
         "byte_count": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615}
       }
     },
+    "app_server_name": {
+      "description": "Claude Code reserves workspace, claude-in-chrome and computer-use for built-in servers, and widgets in cloud sessions and on self-hosted runners.",
+      "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[a-z0-9]+(?:[-_][a-z0-9]+)*$",
+      "not": {"enum": ["workspace", "claude-in-chrome", "computer-use", "widgets"]}
+    },
     "app_tool_name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
     "inventory_label": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"},
     "inventory_names": {
@@ -334,6 +339,7 @@
       "type": "object", "additionalProperties": false, "required": ["name", "call_id", "phase"],
       "properties": {
         "name": {"$ref": "#/$defs/app_tool_name"},
+        "server": {"$ref": "#/$defs/app_server_name"},
         "call_id": {"$ref": "#/$defs/inventory_label"},
         "phase": {"enum": ["call", "result", "denied"]},
         "is_error": {"type": "boolean"}
@@ -670,7 +676,9 @@
         "deferred": {"type": "array", "items": {"type": "string"}},
         "probe_error": {"$ref": "#/$defs/optional_error"},
         "route_checks": {"type": "object", "additionalProperties": {"$ref": "#/$defs/optional_string"}},
-        "app_tools": {"$ref": "#/$defs/app_tools_candidate_checks"}
+        "app_tools": {"$ref": "#/$defs/app_tools_candidate_checks"},
+        "app_tools_multi_server": {"$ref": "#/$defs/app_tools_candidate_checks"},
+        "app_tools_system_prompt": {"$ref": "#/$defs/app_tools_candidate_checks"}
       }
     },
     "run_candidate_checks": {

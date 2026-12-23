@@ -1,0 +1,15 @@
+{
+  "$schema": "../../../schema/conformance-case.schema.json",
+  "description": "Refuse a system prompt outside the app profile before starting Claude.",
+  "operation": "run",
+  "requires": ["app_tools_system_prompt"],
+  "request": {
+    "provider": "claude", "prompt": {"text": "Synthetic."}, "permissions": "prompt_only",
+    "system_prompt": "Synthetic app prompt."
+  },
+  "expect": {
+    "events": {"kinds": ["finished"]},
+    "result": {"status": "failed", "error": {"code": "unsupported_setting", "message": "system_prompt requires permissions=\"app_tools\"."}},
+    "observed": {"claude": {"invocations": []}}
+  }
+}

@@ -11,7 +11,7 @@ use crate::exact_json::Payload;
 use crate::failure::{Error, Failure, Result, os_failure};
 use crate::image_input::{self, validator};
 use crate::usage_headroom::{self, Guard};
-use crate::platform::schema_file::{SchemaFile, profile_directory::ProfileDirectory};
+use crate::platform::schema_file::{PrivateFile, SCHEMA_FILE, profile_directory::ProfileDirectory};
 use crate::platform::{self, Platform};
 use crate::process::{
     Invocation, Reply, Stop, StopReason, check_deadline, command, restricted_environment, run_child,
@@ -236,7 +236,7 @@ pub(crate) fn check_executable(executable: Option<&[String]>) -> std::result::Re
 }
 
 /// Python's `str.isspace`, which also counts the ASCII separators.
-fn is_python_space(character: char) -> bool {
+pub(crate) fn is_python_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
 }
 
@@ -367,7 +367,7 @@ struct RunState<'a> {
     writer: &'a Writer,
     claim: Option<Claim>,
     schema: Option<SchemaRun>,
-    schema_file: Option<SchemaFile>,
+    private_file: Option<PrivateFile>,
     structured_output: Option<Box<RawValue>>,
     usage_readings: Vec<Window>,
     auth_source: Option<AuthSource>,
@@ -752,7 +752,9 @@ async fn execute(
     if let Some(config) = &request.app_tools {
         // Keep the control-stream driver off the legacy run futures' stack.
         return Box::pin(claude_session::app_tools::run(
-            request, config, &cwd, &mut state.decoder, &mut state.auth_source, state.writer, stop, deadline,
+            request, config, &cwd,
+            (&mut state.decoder, &mut state.auth_source, &mut state.private_file),
+            state.writer, stop, deadline,
         )).await;
     }
     let selection = match &opt_in {
@@ -867,8 +869,8 @@ async fn execute(
             let value = match request.provider {
                 Provider::Claude => std::ffi::OsStr::new(schema.schema.compact()),
                 Provider::Codex => state
-                    .schema_file
-                    .insert(SchemaFile::new(&cwd, schema.schema.compact().as_bytes())?)
+                    .private_file
+                    .insert(PrivateFile::new(&SCHEMA_FILE, &cwd, schema.schema.compact().as_bytes())?)
                     .path_for_launch()?
                     .as_os_str(),
             };
@@ -1124,7 +1126,7 @@ pub struct RunOutcome {
     error: Option<Failure>,
     decoder: Decoder,
     claim: Option<Claim>,
-    schema_file: Option<SchemaFile>,
+    private_file: Option<PrivateFile>,
     claude_profile_directory: Option<ProfileDirectory>,
     app_tools: bool,
     inventory_events: bool,
@@ -1160,7 +1162,7 @@ impl RunOutcome {
         cleanup: Option<Failure>,
         deadline: Instant,
     ) {
-        drop(self.schema_file);
+        drop(self.private_file);
         let profile_cleanup = self
             .claude_profile_directory
             .and_then(|directory| directory.cleanup().err());
@@ -1309,7 +1311,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         writer,
         claim: None,
         schema: None,
-        schema_file: None,
+        private_file: None,
         structured_output: None,
         usage_readings: Vec::new(),
         auth_source: None,
@@ -1359,7 +1361,7 @@ pub async fn run(request: RunFrame, writer: &Writer, stop: &Stop, deadline: Inst
         error: outcome.err().map(Error::into_failure),
         decoder: state.decoder,
         claim: state.claim,
-        schema_file: state.schema_file,
+        private_file: state.private_file,
         claude_profile_directory,
         app_tools: request.app_tools.is_some(),
         inventory_events: state.inventory_events,
@@ -1868,10 +1870,22 @@ async fn provider_info_with_models(
         && let Some(checks) = &mut info.feature_checks
         && checks[operation].is_object()
     {
-        checks[operation]["app_tools"] = Box::pin(claude_session::app_tools::discovery(
-            provider, route, platform, executable, help, stop, deadline,
-        ))
-        .await;
+        let discover = |named, system_prompt| {
+            Box::pin(claude_session::app_tools::discovery(
+                provider,
+                claude_session::app_tools::Needs { route, named, system_prompt },
+                platform,
+                executable,
+                help.clone(),
+                stop,
+                deadline,
+            ))
+        };
+        let (single, named, prompt) =
+            tokio::join!(discover(false, false), discover(true, false), discover(false, true));
+        checks[operation]["app_tools"] = single;
+        checks[operation][claude_session::app_tools::MULTI_SERVER] = named;
+        checks[operation][claude_session::app_tools::SYSTEM_PROMPT] = prompt;
     }
     info
 }
@@ -3386,7 +3400,7 @@ mod schema_tests {
             writer: &Writer::new(),
             claim: None,
             schema: None,
-            schema_file: None,
+            private_file: None,
             structured_output: None,
             usage_readings: Vec::new(),
             auth_source: None,

@@ -103,7 +103,11 @@
         }
       }
     },
-    "app_tools": {"$ref": "#/$defs/app_tools_config"},
+    "app_tools": {"$ref": "#/$defs/app_tools_request"},
+    "system_prompt": {
+      "description": "Replaces Claude's default system prompt. Requires permissions=app_tools and app_tools_system_prompt in hello.features. The core also refuses blank text and more than 16 KiB of UTF-8.",
+      "type": "string", "minLength": 1, "maxLength": 16384, "pattern": "^[^\\u0000]+$"
+    },
     "tool_inventory": {"const": true, "description": "Enable typed inventory events when the core advertises tool_inventory."},
     "run_usage": {"const": true, "description": "Opt in to typed run usage when advertised in hello."},
     "max_turns": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Exact integral JSON number within the wire range and shared exact decimal limits. The core checks the 64-byte number token limit before decoding. Requires max_turns in hello and a qualified native route."},
@@ -227,10 +231,35 @@
           {"required": ["trust_workspace"]}, {"required": ["max_turns"]}
         ]}
       },
-      "else": {"not": {"required": ["app_tools"]}}
+      "else": {"not": {"anyOf": [{"required": ["app_tools"]}, {"required": ["system_prompt"]}]}}
     }
   ],
   "$defs": {
+    "app_tools_request": {
+      "oneOf": [
+        {"$ref": "#/$defs/app_tools_config"},
+        {
+          "description": "Ordered array of distinct [name, server] pairs. Requires app_tools_multi_server.",
+          "type": "object", "additionalProperties": false, "required": ["servers"],
+          "properties": {
+            "servers": {
+              "type": "array", "minItems": 1, "maxItems": 8,
+              "items": {
+                "type": "array", "minItems": 2, "items": false,
+                "prefixItems": [
+                  {"$ref": "common.schema.json#/$defs/app_server_name"},
+                  {
+                    "$ref": "#/$defs/app_tools_config",
+                    "properties": {"native_tools": {"maxItems": 0}}
+                  }
+                ]
+              }
+            },
+            "native_tools": {"$ref": "#/$defs/app_tools_config/properties/native_tools"}
+          }
+        }
+      ]
+    },
     "app_tools_config": {
       "type": "object",
       "additionalProperties": false,

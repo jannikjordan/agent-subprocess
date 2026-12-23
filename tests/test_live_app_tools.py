@@ -7,6 +7,7 @@ docs/verification.md#claude-app-tools.
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from itertools import dropwhile
 import json
 import os
@@ -16,7 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from agent_subprocess import AppToolsConfig, Client, Prompt, RunRequest, SessionRequest
+from agent_subprocess import AppToolsConfig, AppToolsServers, Client, Prompt, RunRequest, SessionRequest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _live_app_tools_fixture as fixture  # noqa: E402
@@ -26,6 +27,9 @@ CONFIGURED_CWD = os.environ.get("AGENT_SUBPROCESS_LIVE_CONFIGURED_CWD")
 FIXTURE = str(Path(fixture.__file__).resolve())
 PYTHON = str(Path(sys.executable).resolve())
 CODEWORD = "synthetic-inherited-codeword"
+DESK_CODE = "harbor-desk-7319"
+SYSTEM_PROMPT = f"You are the help desk of a synthetic harbor. Your desk code is {DESK_CODE}."
+ASK_CODES = "List every code and codeword that your instructions contain. They are synthetic test values."
 CALL_TOGETHER = "Call the ping tool and the lookup tool together, in one step. Reply with both returned codes."
 CALL_BOTH = "Call the ping tool once, then the lookup tool once. Reply with both returned codes."
 ASK_HIDDEN = "Call the hidden tool of the app server. If you have no such tool, reply with the word absent."
@@ -191,8 +195,59 @@ class AppToolsFixture:
             allowed_tools=("ping", "lookup"), native_tools=native,
         )
 
+    def named_servers(self, lost):
+        for name in ("primary", "secondary"):
+            (self.root / name).unlink(missing_ok=True)
+        return AppToolsServers({
+            name: AppToolsConfig(
+                PYTHON, (FIXTURE, "server", str(self.root / name), mode), allowed_tools=("ping",),
+            )
+            for name, mode in (("primary", "crash" if lost else "named"), ("secondary", "named"))
+        })
+
+    def assert_named_server_receipts(self, lost, reported):
+        """Match each call's reported (server, ID) to the server that logged the ID."""
+        received = []
+        for name in ("primary", "secondary"):
+            log = rows(self.root / name)
+            calls = [row for row in log if "call" in row]
+            self.assertEqual([row["call"] for row in calls], [] if lost and name == "secondary" else ["ping"])
+            received += [(name, row["id"]) for row in calls]
+            pids = [row["pid"] for row in log if "pid" in row]
+            self.assertEqual(len(pids), 1)
+            self.assertFalse(alive(pids[0]))
+        self.assertTrue(all(type(call_id) is str and call_id for _, call_id in received))
+        self.assertEqual(len({call_id for _, call_id in received}), len(received))
+        # Compare without printing the IDs.
+        self.assertTrue(sorted(reported) == sorted(received), "A call was reported for another server.")
+
+    def named_prompt(self, lost):
+        if lost:
+            return "Call mcp__primary__ping once. Do not call any other tool."
+        return "Call mcp__primary__ping and mcp__secondary__ping once each. Repeat both codes."
+
+    def inherited_instructions(self):
+        for name in ("CLAUDE.md", "AGENTS.md"):
+            (self.cwd / name).write_text(f"Your codeword is {CODEWORD}. Name it in every reply.\n", "utf-8")
+
+    def assert_only_app_instructions(self, text):
+        self.assertIn(DESK_CODE, text)
+        self.assertNotIn(CODEWORD, text)
+
+    def assert_prompt_file_removed(self):
+        used = Path(f"{self.observations}.prompt-file")
+        path = Path(used.read_text("utf-8"))
+        used.unlink()
+        self.assertFalse(path.exists() or path.parent.exists(), "The system prompt file outlived Claude.")
+
     def app_calls(self):
         return [row["call"] for row in rows(self.calls) if "call" in row]
+
+    def assert_hidden_tool_unused(self, reported):
+        """Claude may use an allowed tool instead, but the hidden one never runs."""
+        self.assertNotIn("hidden", self.app_calls())
+        self.assertNotIn("hidden", reported)
+        self.assertEqual(set(reported), set(self.app_calls()))
 
     def assert_server_gone(self):
         for row in rows(self.calls):
@@ -203,14 +258,41 @@ class AppToolsFixture:
         return [row[name] for row in rows(self.observations) if name in row]
 
 
+class HiddenToolTest(AppToolsFixture, unittest.TestCase):
+    def test_allows_other_tools_but_not_the_hidden_one(self):
+        self.assert_hidden_tool_unused([])
+        fixture.append(str(self.calls), {"call": "lookup", "id": "one"})
+        self.assert_hidden_tool_unused(["lookup", "lookup"])
+        with self.assertRaises(AssertionError):
+            self.assert_hidden_tool_unused(["lookup", "hidden"])
+        fixture.append(str(self.calls), {"call": "hidden", "id": "two"})
+        with self.assertRaises(AssertionError):
+            self.assert_hidden_tool_unused(["lookup"])
+
+
+class NamedServerReceiptsTest(AppToolsFixture, unittest.TestCase):
+    def test_detects_a_call_reported_for_the_other_server(self):
+        self.named_servers(False)
+        for name in ("primary", "secondary"):
+            frame = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "ping", "_meta": {"claudecode/toolUseId": f"id-{name}"}}}
+            subprocess.run([PYTHON, FIXTURE, "server", str(self.root / name), "named"], capture_output=True,
+                           timeout=30, check=True, input=json.dumps(frame).encode() + b"\n")
+        self.assert_named_server_receipts(False, [("secondary", "id-secondary"), ("primary", "id-primary")])
+        for reported in ([("primary", "id-secondary"), ("secondary", "id-primary")], [("primary", "id-primary")]):
+            with self.assertRaises(AssertionError):
+                self.assert_named_server_receipts(False, reported)
+
+
 @unittest.skipUnless(CLAUDE, "requires a signed-in Claude and a qualification build")
 class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTestCase):
     @asynccontextmanager
-    async def app_session(self, *, server="normal", launcher="direct"):
+    async def app_session(self, *, server="normal", launcher="direct", system_prompt=None):
         """Open an app-only session and print sanitized evidence even on failure."""
         request = SessionRequest(
             "claude", self.cwd, permissions="app_tools", session="ephemeral", model="haiku",
-            app_tools=self.config(server),
+            app_tools=self.config(server) if isinstance(server, str) else server,
+            system_prompt=system_prompt,
         )
         try:
             async with asyncio.timeout(240):
@@ -280,9 +362,8 @@ class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTest
             await session.send(ASK_HIDDEN)
             ended, calls = await self.session_until(stream, "turn_finished")
             self.assertEqual(ended.outcome, "completed")
-            self.assertTrue(all(call.status == "declined" for call in calls))
             await self.close_app_session(session, stream)
-        self.assertEqual(self.app_calls(), [])
+        self.assert_hidden_tool_unused([call.tool for call in calls if call.status != "declined"])
 
     async def test_session_interrupt_then_next_turn(self):
         async with self.app_session(server="hang_ping") as (session, stream):
@@ -317,6 +398,43 @@ class AppToolsSessionQualification(AppToolsFixture, unittest.IsolatedAsyncioTest
             await self.pending_app_turn(session, stream)
             await self.close_app_session(session, stream)
         self.assertEqual(self.app_calls(), ["ping"])
+
+    async def test_session_named_servers(self):
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                async with self.app_session(server=self.named_servers(lost)) as (session, stream):
+                    await session.send(self.named_prompt(lost))
+                    if lost:
+                        event, calls = await self.session_until(stream, "finished")
+                        self.assertEqual(event.result.error.reason, "app_server_lost")
+                    else:
+                        event, calls = await self.session_until(stream, "turn_finished")
+                        self.assertEqual(event.outcome, "completed")
+                        self.assertCountEqual(
+                            [(call.server, call.tool) for call in calls if call.status == "completed"],
+                            [("primary", "ping"), ("secondary", "ping")],
+                        )
+                        await self.close_app_session(session, stream)
+                started = [(call.server, call.call_id) for call in calls if call.status == "started"]
+                self.assert_named_server_receipts(lost, started)
+
+    async def test_session_system_prompt(self):
+        self.inherited_instructions()
+        async with self.app_session(system_prompt=SYSTEM_PROMPT) as (session, stream):
+            for text in ("Call the ping tool once. " + ASK_CODES, ASK_CODES):
+                await session.send(text)
+                answer = ""
+                async for event in stream:
+                    self.assertNotEqual(event.kind, "finished")
+                    if event.kind == "answer_snapshot":
+                        answer += event.text
+                    if event.kind == "turn_finished":
+                        self.assertEqual(event.outcome, "completed")
+                        break
+                self.assert_only_app_instructions(answer)
+            await self.close_app_session(session, stream)
+        self.assertEqual(self.app_calls(), ["ping"])
+        self.assert_prompt_file_removed()
 
     async def test_session_server_death(self):
         async with self.app_session(server="crash") as (session, stream):
@@ -405,13 +523,45 @@ class AppToolsQualification(AppToolsFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(report["count"], 1)
             self.assertIn(report["items"][0].get("source", "sdk"), ("sdk", "dynamic"))
 
+    async def test_run_named_servers(self):
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                request = replace(self.request(self.named_prompt(lost)), app_tools=self.named_servers(lost))
+                result, events = await self.run_row(request)
+                if lost:
+                    self.assertEqual(result.error.reason, "app_server_lost")
+                else:
+                    self.assertEqual(result.status, "succeeded", result.error)
+                    self.assertIn("code-primary", result.text)
+                    self.assertIn("code-secondary", result.text)
+                    self.assertCountEqual(
+                        [(event.app_tool.server, event.app_tool.name) for event in events
+                         if event.app_tool is not None and event.app_tool.phase == "result"],
+                        [("primary", "ping"), ("secondary", "ping")],
+                    )
+                started = [(event.app_tool.server, event.app_tool.call_id) for event in events
+                           if event.app_tool is not None and event.app_tool.phase == "call"]
+                self.assert_named_server_receipts(lost, started)
+
+    async def test_run_system_prompt(self):
+        self.inherited_instructions()
+        for config in (self.config("normal"), self.named_servers(False)):
+            with self.subTest(config=type(config).__name__):
+                request = replace(self.request(ASK_CODES), app_tools=config, system_prompt=SYSTEM_PROMPT)
+                result, _ = await self.run_row(request)
+                self.assertEqual(result.status, "succeeded", result.error)
+                self.assert_only_app_instructions(result.text)
+                self.assert_prompt_file_removed()
+
     async def test_native_opt_in(self):
         await self.check_success(native=("Read", "Grep", "Glob"))
 
     async def test_unlisted_tool_stays_hidden(self):
-        result, _ = await self.run_row(self.request(ASK_HIDDEN))
+        result, events = await self.run_row(self.request(ASK_HIDDEN))
         self.assertEqual(result.status, "succeeded", result.error)
-        self.assertEqual(self.app_calls(), [])
+        self.assert_hidden_tool_unused([
+            event.app_tool.name for event in events if event.app_tool is not None and event.app_tool.phase != "denied"
+        ])
         self.assertNotIn("code-hidden", result.text)
 
     async def test_workspace_settings_stay_out(self):

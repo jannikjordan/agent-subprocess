@@ -14,10 +14,10 @@ from _binaries import real_core
 from _repository import REPOSITORY
 from _scenarios import ScopedCoreTestMixin, install_fake, launches, workspace_directory
 from agent_subprocess import (
-    AppToolEvent, AppToolsConfig, Client, McpServer, Prompt, ProviderInfo,
+    AppToolEvent, AppToolsConfig, AppToolsServers, Client, McpServer, Prompt, ProviderInfo,
     RunRequest, RunSettingError, SessionRequest, ToolInventory,
 )
-from agent_subprocess._core import CORE_PATH_VARIABLE
+from agent_subprocess._core import CORE_PATH_VARIABLE, SessionOperation
 from agent_subprocess._session_wire import encode_open_session
 from agent_subprocess._run_rules import host_os, preflight
 from agent_subprocess._wire import InboundFrames, WireError, prepare_run
@@ -61,6 +61,58 @@ class AppToolsTest(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(RunSettingError) as caught:
                 preflight(replace(self.request, **changes))
             self.assertEqual(caught.exception.code, "unsupported_setting")
+
+    def test_named_server_request_and_hello_check(self):
+        server = replace(self.request.app_tools, native_tools=())
+        mapping = {"local-cache": server}
+        options = AppToolsServers(mapping, native_tools=["Read"])
+        mapping["late"] = server
+        request = replace(self.request, app_tools=pickle.loads(pickle.dumps(options)))
+        line, opt_ins = prepare_run("run", request, None)
+        self.assertEqual(opt_ins, {"app_tools", "app_tools_multi_server"})
+        self.assertEqual(json.loads(line)["app_tools"], {
+            "servers": [["local-cache", {"command": server.command, "args": ["", "--literal"], "allowed_tools": ["ping"]}]],
+            "native_tools": ["Read"],
+        })
+        inbound = InboundFrames("run", "claude", opt_ins)
+        with self.assertRaises(WireError) as caught:
+            self.send(inbound, type="hello", protocol=1, core_version="0.12.0", features=["app_tools"])
+        self.assertEqual(caught.exception.code, "unsupported_setting")
+
+    def test_system_prompt_request_and_hello_check(self):
+        request = replace(self.request, system_prompt="Synthetic house rules")
+        self.assertNotIn("house rules", repr(request))
+        self.assertEqual(pickle.loads(pickle.dumps(request)), request)
+        line, opt_ins = prepare_run("run", request, None)
+        self.assertEqual(opt_ins, {"app_tools", "system_prompt"})
+        self.assertEqual(json.loads(line)["system_prompt"], "Synthetic house rules")
+        self.assertNotIn("system_prompt", json.loads(prepare_run("run", self.request, None)[0]))
+        inbound = InboundFrames("run", "claude", opt_ins)
+        with self.assertRaises(WireError) as caught:
+            self.send(inbound, type="hello", protocol=1, core_version="0.12.0", features=["app_tools"])
+        self.assertEqual(caught.exception.code, "unsupported_setting")
+        self.assertIn("app_tools_system_prompt", caught.exception.message)
+
+    def test_system_prompt_limits(self):
+        preflight(replace(self.request, system_prompt="\u00e4" * 8192))
+        for text in ("", " \n", "a\0b", "\u00e4" * 8192 + "x", "\ud800", 7, b"text"):
+            with self.subTest(text=repr(text)[:20]), self.assertRaises(RunSettingError) as caught:
+                preflight(replace(self.request, system_prompt=text))
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertIsNone(caught.exception.__context__)
+        for permissions in ("prompt_only", "workspace_read", "user_cli"):
+            with self.subTest(permissions=permissions), self.assertRaises(RunSettingError) as caught:
+                preflight(replace(self.request, permissions=permissions, app_tools=None, system_prompt="text"))
+            self.assertEqual((caught.exception.code, str(caught.exception)),
+                             ("unsupported_setting", 'system_prompt requires permissions="app_tools".'))
+
+    def test_rejects_invalid_named_servers(self):
+        server = replace(self.request.app_tools, native_tools=())
+        for entries in ({}, {"a": self.request.app_tools}, {str(i): server for i in range(9)},
+                        *({name: server} for name in ("a__b", "A", "claude-in-chrome", "widgets", "a" * 33))):
+            with self.subTest(entries=entries), self.assertRaises(RunSettingError) as caught:
+                preflight(replace(self.request, app_tools=AppToolsServers(entries)))
+            self.assertEqual(caught.exception.code, "invalid_request")
 
     def test_rejects_malformed_config(self):
         for changes in (
@@ -174,6 +226,41 @@ class AppToolsTest(unittest.TestCase):
         self.assertEqual(status.reason, "unqualified_platform")
         self.assertEqual(status.eligible_native_tools, ())
 
+    def test_a_selected_part_reports_its_own_facts(self):
+        info = ProviderInfo("claude")
+        parts = ("app_tools_multi_server", "app_tools_system_prompt")
+        object.__setattr__(info, "_hello_features", ("app_tools", *parts))
+        profile = ("app_tools", (None, "2.1.353"))
+        for part in parts:
+            for facts, available in ((("Awaiting qualification.", None), False), ((None, "2.1.353"), True)):
+                with self.subTest(part=part, available=available):
+                    object.__setattr__(info, "_feature_checks", (("run", (profile, (part, facts))),))
+                    statuses = info.feature_status(operation="run", permissions="app_tools", selected=(part,))
+                    self.assertEqual([(item.name, item.available) for item in statuses],
+                                     [("app_tools", True), (part, available)])
+            refused = next(item for item in info.feature_status(operation="run", selected=(part,)) if item.name == part)
+            self.assertEqual((refused.available, refused.reason), (False, "unsupported_route"))
+        object.__setattr__(info, "_hello_features", ("app_tools",))
+        _, worker = info.feature_status(operation="run", permissions="app_tools", selected=parts[:1])
+        self.assertEqual((worker.available, worker.reason), (False, "worker"))
+
+    def test_turn_usage_is_a_selected_part_of_sessions_only(self):
+        info = ProviderInfo("claude")
+        object.__setattr__(info, "_hello_features", (
+            "app_tools", "interactive", "interactive_ephemeral", "interactive_app_tools", "turn_usage",
+        ))
+        profile = ("app_tools", (None, "2.1.353"))
+        selectors = dict(permissions="app_tools", session="ephemeral", selected=("turn_usage",))
+        for evidence, available in (((), False), (("turn_usage/app_tools/ephemeral/ask",), True)):
+            with self.subTest(available=available):
+                facts = (profile, ("evidence", evidence))
+                object.__setattr__(info, "_feature_checks", (("interactive", facts), ("run", facts)))
+                statuses = info.feature_status(operation="interactive", **selectors)
+                self.assertEqual([(item.name, item.available, item.live_verified) for item in statuses],
+                                 [("app_tools", True, True), ("turn_usage", available, available)])
+                run, = info.feature_status(operation="run", **selectors)
+                self.assertEqual((run.name, run.available, run.reason), ("app_tools", False, "unsupported_combination"))
+
 
 class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -192,8 +279,9 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(set(frame), {"type", "session_ref", "provider", "cwd", "permissions", "session", "model", "app_tools"})
         self.assertNotIn("--literal", repr(request))
         old = object.__new__(SessionRequest)
-        old.__setstate__(request.__getstate__()[:-1])
+        old.__setstate__(request.__getstate__()[:-2])
         self.assertIsNone(old.app_tools)
+        self.assertIsNone(old.system_prompt)
 
     async def test_preflight_refuses_incompatible_settings_before_the_core_starts(self):
         with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("core launched")):
@@ -208,10 +296,27 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
                 ({"app_tools": replace(self.request.app_tools, native_tools=["Read"])}, "unsupported_setting"),
                 ({"app_tools": replace(self.request.app_tools, command="relative")}, "invalid_request"),
                 ({"app_tools": None}, "invalid_request"),
+                ({"system_prompt": ""}, "invalid_request"),
+                ({"system_prompt": "text", "permissions": "user_cli", "app_tools": None}, "unsupported_setting"),
             ):
                 with self.subTest(changes=changes), self.assertRaises(RunSettingError) as caught:
                     await Client().open_session(replace(self.request, **changes))
                 self.assertEqual(caught.exception.code, code)
+
+    def test_system_prompt_reaches_only_a_core_that_supports_it(self):
+        request = replace(self.request, system_prompt="Synthetic house rules")
+        self.assertNotIn("house rules", repr(request))
+        self.assertEqual(json.loads(encode_open_session("s", request))["system_prompt"], "Synthetic house rules")
+        self.assertNotIn("system_prompt", json.loads(encode_open_session("s", self.request)))
+        features = ["interactive", "interactive_ephemeral", "interactive_app_tools"]
+        hello = {"type": "hello", "protocol": 1, "core_version": "0.12.0", "features": features}
+        operation = SessionOperation("s", request)
+        with self.assertRaises(WireError) as caught:
+            operation.inbound().accept(json.dumps(hello).encode())
+        self.assertEqual(caught.exception.code, "unsupported_setting")
+        self.assertIn("app_tools_system_prompt", caught.exception.message)
+        features.append("app_tools_system_prompt")
+        operation.inbound().accept(json.dumps(hello).encode())
 
     async def test_user_cli_requires_workspace_consent_before_launch(self):
         with patch("agent_subprocess._session_api.CoreTransport", side_effect=AssertionError("core launched")):
@@ -247,7 +352,7 @@ class AppToolsSessionTest(ScopedCoreTestMixin, unittest.IsolatedAsyncioTestCase)
             codex, claude = await client.list_providers(operation="interactive")
         selectors = dict(operation="interactive", permissions="app_tools", session="ephemeral")
         app, = claude.feature_status(**selectors)
-        usage, = claude.feature_status(**selectors, selected=("turn_usage",))
+        _, usage = claude.feature_status(**selectors, selected=("turn_usage",))
         self.assertEqual((usage.name, usage.available, usage.live_verified), ("turn_usage", False, False))
         self.assertEqual((app.available, app.reason, app.live_verified), (False, "unqualified_platform", False))
         self.assertIn("pending live qualification", app.message)

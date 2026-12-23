@@ -261,7 +261,7 @@ A provider without passing live evidence for sessions answers a
 persistent request with `unsupported_setting` before any launch.
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.12.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
+{"type":"hello","protocol":1,"core_version":"0.12.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
 {"type":"run","run_id":"6f1c2a9e","provider":"claude","cwd":"/work/analysis","prompt":"Read task.md and follow its instructions.","model":"haiku","effort":"low","permissions":"workspace_read","deadline_seconds":118.5}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":1,"kind":"started","text":null,"activity":null}
 {"type":"event","run_id":"6f1c2a9e","provider":"claude","sequence":2,"kind":"activity","text":null,"activity":"turn_started"}
@@ -721,7 +721,7 @@ A peer advertising `interactive_event_credit` also supports the optional
 | core to SDK, last | `finished` | [finished](../protocol/schema/finished.schema.json) | `session`: `session_ref`, `provider`, `status`, `error`, `native_session_id`, optional [`auth_source`](#provider-inventory) |
 
 ```jsonl
-{"type":"hello","protocol":1,"core_version":"0.12.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
+{"type":"hello","protocol":1,"core_version":"0.12.0","features":["auth","claude_gui_auth","operation_facts_v1","install_cli","run_user_cli","run_usage","max_turns","usage_headroom","image_input","session","interactive","interactive_event_credit","interactive_permission_modes","interactive_ephemeral","interactive_app_tools","app_tools_multi_server","app_tools_system_prompt","output_schema","reports","answer_deltas","workspace_trust","approval_policy","native_tools","tool_inventory","app_tools","auth_source","model_catalog","codex_model_aliases"]}
 {"type":"open_session","session_ref":"s-41","provider":"claude","cwd":"/work/app","permissions":"user_cli","workspace_trusted":true,"approval_mode":"ask","model":"haiku","env_passthrough":["ANTHROPIC_BASE_URL"]}
 {"type":"session_event","session_ref":"s-41","provider":"claude","sequence":1,"kind":"session","turn_id":null,"data":{"native_session_id":null,"state":"awaiting_attestation","approval_mode":"ask","model":"haiku","cwd":"/work/app","title":null,"title_source":"unknown"}}
 {"type":"send","command_id":"c1","text":"Add a test for parse()."}
@@ -1818,11 +1818,25 @@ serialized `app_tools` value can take up to 64 KiB. A run with the
 removed `host_policy_attested` field fails with `unsupported_setting`. The
 profile accepts ephemeral Claude runs only.
 
-The core starts the MCP server `app` itself and relays authorized calls
+With `app_tools_multi_server` in hello, the alternative payload is
+`app_tools: {servers: [[name, server_config], ...], native_tools?}`.
+The array preserves startup order. The top-level native allowlist applies
+only to runs. Each server config supplies its own command, args and tool
+allowlist. Both inventory operations report a separate
+`app_tools_multi_server` eligibility entry.
+
+With `app_tools_system_prompt` in hello, `run` and `open_session` accept
+`system_prompt` beside `app_tools`: 1 byte to 16 KiB of UTF-8 text that is not
+blank and contains no NUL. A malformed value returns `invalid_request`. Any
+other permission profile returns `unsupported_setting`. The field replaces
+Claude's default system prompt, and no frame repeats it. Both inventory
+operations report a separate `app_tools_system_prompt` eligibility entry.
+
+The core starts the named MCP servers itself and relays authorized calls
 over Claude's control channel. It checks same-process `initialize` and
 `mcp_status` replies and the MCP handshake before writing the user frame.
 The profile opts into `event(kind="app_tool")` with
-`app_tool: {name, call_id, phase, is_error?}`. Result phases include
+`app_tool: {name, call_id, phase, is_error?, server?}`. Result phases include
 `is_error`. Call and denial phases omit it.
 
 An interactive app-only session requires `interactive_app_tools` in hello,
@@ -1843,6 +1857,8 @@ App-only sessions emit `tool_call` on the turn with
 `data: {call_id, category: "mcp", tool, status}`. The name is unqualified
 and the status is `started`, `completed`, `failed` or `declined`. Session
 state reports `approval_mode: "ask"`. No approval frames are emitted.
+Both event shapes include `server` for named configurations. The single
+`AppToolsConfig` form omits it and registers its server as `app`.
 An interactive provider inventory reports
 the eligibility of this profile in `feature_checks.interactive.app_tools`
 with `problem` and `minimum_version`. Run eligibility lives separately in

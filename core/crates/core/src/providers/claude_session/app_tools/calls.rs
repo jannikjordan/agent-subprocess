@@ -1,6 +1,6 @@
 //! Correlate Claude tool activity without publishing tool inputs or outputs.
 
-use super::{APP_PREFIX, Config, Events, app_name, mismatch};
+use super::{Config, Events, app_name, mismatch};
 use crate::failure::{Error, Failure, Result};
 use crate::providers::claude_session::codec;
 use crate::providers::session_events;
@@ -57,6 +57,8 @@ fn tracking_limit() -> Error {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ToolEvent {
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<String>,
     call_id: String,
     phase: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,9 +66,10 @@ pub(crate) struct ToolEvent {
 }
 
 impl ToolEvent {
-    pub(super) fn handed_over(app: &str, call_id: &str) -> Self {
+    pub(super) fn handed_over(server: Option<&str>, app: &str, call_id: &str) -> Self {
         Self {
             name: app.to_owned(),
+            server: server.map(str::to_owned),
             call_id: call_id.to_owned(),
             phase: "call",
             is_error: None,
@@ -82,12 +85,11 @@ impl ToolEvent {
             (_, Some(true)) => "failed",
             _ => "completed",
         };
-        Some(session_events::tool(
-            &self.call_id,
-            &self.name,
-            "mcp",
-            status,
-        ))
+        let mut data = session_events::tool(&self.call_id, &self.name, "mcp", status);
+        if let Some(server) = &self.server {
+            data["server"] = server.as_str().into();
+        }
+        Some(data)
     }
 }
 
@@ -207,10 +209,7 @@ impl Calls {
             return false;
         }
         let Some(call) = self.items.get_mut(id).filter(|call| {
-            call.name.strip_prefix(APP_PREFIX) == Some(app)
-                && !call.spent
-                && !call.denied
-                && call.result.is_none()
+            call.name == app && !call.spent && !call.denied && call.result.is_none()
         }) else {
             return false;
         };
@@ -219,20 +218,28 @@ impl Calls {
     }
 
     /// Record how the relay answered a call that reached the app.
-    pub(super) fn answered(&mut self, id: &str, app: &str, is_error: bool, writer: &dyn Events) {
+    pub(super) fn answered(
+        &mut self,
+        id: &str,
+        app: &str,
+        is_error: bool,
+        config: &Config,
+        writer: &dyn Events,
+    ) {
         if let Some(call) = self.items.get_mut(id) {
             call.completed = !is_error;
         }
-        Self::emit(writer, Some(app), id, "result", Some(is_error));
+        Self::emit(writer, config.resolve(app), id, "result", Some(is_error));
     }
 
     pub(super) fn refuse_request(
         &mut self,
         id: &str,
         app: &str,
+        config: &Config,
         writer: &dyn Events,
     ) -> Result<()> {
-        self.refused(id, app, writer);
+        self.refused(id, app, config, writer);
         if !self.items.contains_key(id) {
             self.retire(id)?;
         }
@@ -242,19 +249,19 @@ impl Calls {
     /// Report a request the relay kept from the app server. It spends the ID
     /// only for the tool that owns it. A call of an earlier turn is no event of
     /// this one.
-    pub(super) fn refused(&mut self, id: &str, app: &str, writer: &dyn Events) {
+    pub(super) fn refused(&mut self, id: &str, app: &str, config: &Config, writer: &dyn Events) {
         if self.earlier(id) {
             return;
         }
         if let Some(call) = self.items.get_mut(id)
-            && call.name.strip_prefix(APP_PREFIX) == Some(app)
+            && call.name == app
         {
             call.spent = true;
             if std::mem::replace(&mut call.refused, true) {
                 return;
             }
         }
-        Self::emit(writer, Some(app), id, "denied", None);
+        Self::emit(writer, config.resolve(app), id, "denied", None);
     }
 
     /// Whether Claude already reported a result for the call.
@@ -384,8 +391,8 @@ impl Calls {
     }
 
     /// The relay decides about app tools. Any other unlisted tool ends the run.
-    fn tool<'a>(name: &'a str, config: &Config) -> Result<Option<&'a str>> {
-        if let Some(app) = name.strip_prefix(APP_PREFIX) {
+    fn tool<'a>(name: &'a str, config: &'a Config) -> Result<Option<(Option<&'a str>, &'a str)>> {
+        if let Some(app) = config.resolve(name) {
             return Ok(Some(app));
         }
         if config.native_tools.iter().any(|allowed| allowed == name) {
@@ -435,7 +442,7 @@ impl Calls {
                 if call.denied || call.result.as_ref().is_some_and(|prior| *prior != result) {
                     return Err(bad().into());
                 }
-                if !error && call.name.starts_with(APP_PREFIX) && !call.completed {
+                if !error && config.resolve(&call.name).is_some() && !call.completed {
                     return Err(Failure::protocol(
                         "Claude reported success for an app call the app did not complete.",
                     )
@@ -505,15 +512,16 @@ impl Calls {
 
     fn emit(
         writer: &dyn Events,
-        app: Option<&str>,
+        app: Option<(Option<&str>, &str)>,
         id: &str,
         phase: &'static str,
         is_error: Option<bool>,
     ) {
         // Claude can name any app tool. The event contract covers valid names.
-        if let Some(app) = app.filter(|app| app_name(app)) {
+        if let Some((server, app)) = app.filter(|(_, app)| app_name(app)) {
             writer.app_tool(ToolEvent {
                 name: app.to_owned(),
+                server: server.map(str::to_owned),
                 call_id: id.to_owned(),
                 phase,
                 is_error,
