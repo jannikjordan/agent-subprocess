@@ -850,7 +850,7 @@ mod policy_disabled_tests {
     #[test]
     fn disabled_policy_wording_matches_each_provider_and_os_cell() {
         for (provider, label, reason) in [
-            ("codex", "Codex", "missing native patch-locality proof"),
+            ("codex", "Codex", "file-change scope qualification incomplete"),
             (
                 "claude",
                 "Claude",

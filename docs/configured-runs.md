@@ -306,21 +306,19 @@ filesystem changes. Tools the user's own setup already allows run without an
 approval card and never reach this policy. Inherited hooks and plugins also
 remain outside this approval boundary.
 
-Codex `auto_approve` remains disabled on macOS, Linux and Windows because of
-missing native patch-locality proof. Installed 0.178.0 schemas omit environment
-identity on patch approvals; continuous locality is not established. Native
-request capture (X1) and the original shell-frame explanation (X2) require a
-signed-in live run. [Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173)
-remains open.
+Codex `auto_approve` remains disabled on macOS, Linux and Windows until its file
+scope has passed live checks on each OS
+([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)). Discovery
+and preflight report "file-change scope qualification incomplete" in the shared
+disabled-cell wording of the [session contract](session-contract.md). Omit
+`approval_policy` and handle approvals with `events()` and `reply()`, or select
+`approval_policy="auto_deny"` on a qualified worker. No switch or CLI version
+enables the policy.
 
-For Codex, omit `approval_policy` and handle approvals with `events()` and
-`reply()`, or select `approval_policy="auto_deny"` on a qualified worker. No
-switch or CLI version is established as enabling automatic approval. Discovery
-and preflight report the cell's qualification reason ("missing native
-patch-locality proof") in the shared disabled-cell wording of the
-[session contract](session-contract.md); it describes the missing
-qualification, not an enabled route.
-See [the refusal evidence and remaining gaps](verification.md#codex-auto-approve-disabled-outcome).
+The core already contains the scope that these checks have to confirm: new files
+and edits of existing files inside the workspace, once per request. The
+[session contract](session-contract.md#optional-approval-policies) lists the rules and the
+[verification guide](verification.md#codex-file-change-scope) the evidence so far.
 
 The core owns automatic action eligibility and retains native evidence through
 submission. Missing execution or file-effect proof removes positive choices.
@@ -352,8 +350,8 @@ manual runs independent of that bit.
 
 Automatic decisions use the same evaluator and native scope checks as chat.
 Claude auto-approve covers the bounded file-tool scope above, with an offered
-refusal for every eligible request. Codex auto-approve remains disabled pending
-locality proof. The policy controls forwarded requests; native allow rules can
+refusal for every eligible request. Codex auto-approve remains disabled until
+its file-change scope is qualified. The policy controls forwarded requests; native allow rules can
 permit other actions without a card.
 Auto-deny chooses an offered refusal. An accept-only request receives native denial or
 bounded interruption, never an automatic grant. Elevated modes remain rejected

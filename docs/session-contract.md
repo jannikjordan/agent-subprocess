@@ -417,7 +417,7 @@ applies to configured Claude runs only and manual cards are unaffected. Codex co
 > auto_approve is unavailable for configured {provider} runs on {os}: {qualified_reason}. Omit approval_policy and handle approvals with events() and reply(), or use approval_policy="auto_deny" on a qualified worker.
 
 OS labels are `macOS`, `Linux` and `Windows`. Codex configured auto-approve
-reports `missing native patch-locality proof`
+reports `file-change scope qualification incomplete`
 ([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)).
 A disabled cell raises `SessionError` at chat open or `RunSettingError` at run entry
 with `unsupported_setting`, before transport allocation or provider launch.
@@ -485,8 +485,31 @@ no isolation against concurrent filesystem changes. Policy controls apply only
 to forwarded requests and do not isolate inherited hooks, plugins, MCP servers
 or actions the CLI permits without asking.
 
-Codex commands and root-free patches still require qualified execution scope;
-Codex auto-approve cells remain disabled pending native patch-locality proof.
+Codex auto-approve cells remain disabled until the following closed action set is
+qualified live on each OS. It covers one-use `accept` for a patch that only adds
+files or edits existing ones. One other change, such as a delete or a move,
+refuses the whole patch, and so does each of these:
+
+- a request, item or change with an unknown field, a `reason` or a `grantRoot`;
+- a location that is null, given for some changes only, or not the shown path in
+  the `local` environment;
+- a patch that Codex reported again after it started the item;
+- more than 256 changes;
+- a path outside the canonical workspace, not in its exact canonical spelling,
+  through a link, or with a character Codex could not decode;
+- an added file that exists already (missing parent folders are fine);
+- an edited file that is missing, not regular, read-only or has several links;
+- a `.git`, `.agents`, `.codex`, `.aws` or `.claude` component below the workspace
+  root, or a configuration file the run was screened against.
+
+The paths are checked when the card is made, when the reply arrives and right
+before the native write. Codex repeats a failed patch without its own sandbox
+under the same `accept`, so these checks are the boundary, not that sandbox.
+
+Commands are never granted. Codex accepts `decline` for a command even when it
+offers only `accept` and `cancel`. Under `auto_approve` the core therefore adds
+`decline` to command cards, and one refused command does not end the run. Network
+requests, manual cards and `auto_deny` keep the choices Codex offers.
 
 Auto-deny and ineligible auto-approve choose offered `deny`, then `decline`,
 then `cancel`. Without an offered safe refusal, the core uses native denial or

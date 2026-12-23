@@ -111,7 +111,7 @@ class ProtocolTablesTest(unittest.TestCase):
             elif mutation == "unknown":
                 row["qualified_reason"] = "unreviewed explanation"
             elif mutation == "wrong_provider":
-                row["qualified_reason"] = ("missing native patch-locality proof" if row["provider"] == "claude"
+                row["qualified_reason"] = ("file-change scope qualification incomplete" if row["provider"] == "claude"
                                            else "file-tool scope qualification incomplete")
             elif mutation == "enabled":
                 row.update(enabled=True, status="PASS")

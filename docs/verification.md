@@ -890,42 +890,41 @@ Identity observations and rechecks followed by native reopening are non-atomic
 and assume a caller-owned trusted stable workspace; they do not isolate
 concurrent filesystem changes. See [the full scope](configured-runs.md#optional-approval-policies).
 
-### Codex auto-approve disabled outcome
+### Codex file-change scope
 
-The 2026-12-17 AA-X investigation retains disabled configured `auto_approve`
-cells on macOS, Linux and Windows: missing native patch-locality proof.
-[Issue #173](https://github.com/jannikjordan/agent-subprocess/issues/173) remains open.
+Configured Codex `auto_approve` stays disabled on macOS, Linux and Windows: file-change
+scope qualification incomplete
+([#173](https://github.com/jannikjordan/agent-subprocess/issues/173)).
+Discovery and errors report this reason in the shared disabled-cell wording.
 
-Installed codex-cli 0.178.0 generated both stable and experimental App Server
-schemas. Neither patch approval schema contains environment identity. Future-turn
-settings and a local working directory do not establish the pending patch's
-execution environment. Active-turn environment attachment and experimental
-turn settings also require correlation and invalidation proof that this
-investigation did not establish.
+On December 23, 2026, a raw App Server probe with the launch arguments of
+configured runs recorded real patch requests with manual replies and `gpt-6-luna`
+at low effort. No product code ran. The versions identify the runs.
 
-Dedicated Rust tests cover absent/null/claimed-local patch scope, command scope
-exclusions, root grants, missing changes, substituted patches, rename destinations,
-unknown fields and retired patch items. The serialized run entry refuses the
-disabled policy before adapter loading. Python SDK tests check refusal before
-transport or run identity allocation for all three OS selections. Four decoder
-guard mutations were caught. Existing fake-process policy cases verify network
-refusal with two effect observers, whose separate manual-grant positive control
-was also checked. These checks do not qualify automatic grants.
+| Check | macOS, 0.180.0 | Linux, 0.180.0 | Windows, 0.180.0 |
+| --- | --- | --- | --- |
+| Add in a new folder and edit, one patch, `accept` | Both written, one request | Both written, one request | Both written, one request |
+| Patch with a read-only second file, `accept` | First edit applied twice | First edit applied twice | First edit applied twice |
+| Shell write, `decline` although not offered | Not written, turn went on | Not written, turn went on | Not written, turn went on |
 
-Fixtures are schema-derived examples with synthetic data, not captured native
-frames. Cached source excerpts agree with the inspected schemas; their tagged
-provenance and the request constructor were not independently verified. Native
-request capture and negotiated capabilities (X1), and the original shell-frame
-explanation (X2), are **not established**. They require a signed-in live run
-outside this investigation's sandbox. Continuous patch locality, successful
-in-scope automatic grants and positive live qualification on all three OS are
-also **not established**.
+- On Linux, the first check gave the same result with 0.178.0 and
+  0.181.0-alpha.12. The newer one adds `pathUri` and `movePathUri`.
+- `item/started` carried the whole change set and came before the request.
+  Paths were absolute and began with the canonical workspace path.
+- The doubled edit shows that Codex applies a failed patch again under the same
+  `accept`. The core therefore refuses a patch with a read-only target.
 
-Omit `approval_policy` and handle approvals through `events()` and `reply()`, or
-use `auto_deny` on a qualified worker. No switch or CLI version is established
-as enabling this cell. Discovery and errors report the cell's qualification
-reason, "missing native patch-locality proof", in the shared disabled-cell
-wording.
+Fake App Servers replay these frame shapes through `serve` in
+`session/one_turn/tests/codex.rs` and `codex/files.rs`. Every case checks the
+native reply, every refusal also that the workspace is unchanged. Cases cover both
+Codex shapes, each unknown or changed field, deletes and moves, existing, missing,
+linked, read-only and special targets, outside paths, metadata folders with twins
+that differ only in the name, 256 and 257 changes, a second patch for the same
+file, disk changes and settings drift while a grant is queued, and shell cards.
+A chat session never qualifies. The Windows path forms run on Windows CI only.
+
+**Not established**: automatic grants with a real Codex CLI on any OS, and
+the sandbox state of the second try. They need the live rows that open the cells.
 
 ### Codex file change locations
 
@@ -938,6 +937,24 @@ Fake App Servers replay both shapes in a chat session and in a configured run.
 One replay has the shape of frames recorded from a live 0.181.0-alpha.12 turn
 on Linux, with synthetic IDs, times and paths. Unit tests cover the POSIX, drive
 and UNC spellings on every OS.
+
+On the same day the change was checked live on a Linux host (x86-64) through the
+Python SDK, with `gpt-6-luna` at low effort and manual replies. Each turn sent one
+patch that adds a file with a space and a non-ASCII letter in its name in a new
+folder and edits another file.
+
+| Core | Codex CLI | Route | Choices offered | Result |
+| --- | --- | --- | --- | --- |
+| 0.14.0 | 0.181.0-alpha.12 | Configured run | `decline`, `cancel` | Failed: incomplete preview, no file change possible |
+| 0.14.0 | 0.181.0-alpha.12 | Chat | `decline`, `cancel` | Failed, same card |
+| With the fix | 0.181.0-alpha.12 | Configured run | `accept`, `decline`, `cancel` | Passed, both files right |
+| With the fix | 0.181.0-alpha.12 | Chat | `accept`, `accept_for_session`, `decline`, `cancel` | Passed, both files right |
+| With the fix | 0.180.0 | Configured run | `accept`, `decline`, `cancel` | Passed, both files right |
+
+Configured runs refuse a prerelease CLI, so their two preview rows used a shim that
+answers `--version` with `codex-cli 0.181.0`. Everything else was the real preview.
+Not checked: a configured run with an unmodified 0.181 CLI, and 0.181 on macOS and
+Windows.
 
 ### Private Codex configured adapter checks
 
