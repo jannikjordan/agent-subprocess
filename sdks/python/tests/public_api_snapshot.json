@@ -912,7 +912,7 @@
     },
     "ImageInput": {
       "kind": "class",
-      "doc": "An immutable snapshot of one image for a starting prompt.",
+      "doc": "An immutable snapshot of one PNG or JPEG image for a starting prompt.\n\nUp to 1 MiB is accepted here. In practice keep an image within 500 KiB and\n2,000 pixels per side: Claude Code converts larger ones, and the run then\nends with ``unsupported_input`` before the prompt is sent.",
       "methods": {
         "from_bytes": {
           "kind": "classmethod",

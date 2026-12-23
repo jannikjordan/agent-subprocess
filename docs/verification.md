@@ -1874,7 +1874,10 @@ PYTHONPATH=sdks/python/src:tests python -m unittest -v test_live_image_input
 The launcher records the kind of each turn record and the SHA-256 of each
 image. Every answered row requires one held message, its replay with the same
 digests in order, a result with zero turns and zero tokens, one prompt, one
-replay of it and one result with a turn. No row may leave a session file.
+replay of it and one result with a turn. No row may leave a file or folder
+named after its session in the Claude configuration or the temporary folder.
+Only names are checked, so a copy under another name would not be found.
+The first rows on Linux and Windows searched only the `projects` folder.
 Haiku sometimes misreads a digit, so an answer gets three tries with new
 numbers, while the records have to be right on every try.
 
