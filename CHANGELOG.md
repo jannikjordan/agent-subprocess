@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.13.1
+
+<!-- Generated from changes/ -->
+
+### Upgrade notes
+
+- No changes needed in consuming projects. An app that splits long `app_tools` calls only to stay below 30 seconds can stop doing so.
+
+### Fixed
+
+- Claude `app_tools` calls that take 30 seconds or longer no longer end the run or session with `permission_denied`. (#324)
+
+### Maintenance
+
+- Release notes open with upgrade notes for consuming projects, and a release cannot be cut without them.
+
 ## 0.13.0
 
 <!-- Generated from changes/ -->
