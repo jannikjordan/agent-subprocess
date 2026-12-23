@@ -245,7 +245,7 @@ pub(super) fn members(value: &Value, mut valid: impl FnMut(&str, &Value) -> bool
 
 /// An unknown member can widen what accepting grants, as `grantRoot` does, and the
 /// preview would not show it. The patch alone cannot make such a request complete.
-fn file_request_is_complete(params: &Value) -> bool {
+pub(super) fn file_request_is_complete(params: &Value) -> bool {
     members(params, |key, value| match key {
         "threadId" | "turnId" | "itemId" => nonempty(value),
         "environmentId" => value == "local",
