@@ -480,7 +480,8 @@ class CoreAdmission(unittest.TestCase):
     def request(self, data):
         request = {"type": "run", "run_id": "test", "provider": "codex", "cwd": str(Path.cwd()),
                    "prompt": "Synthetic.", "permissions": "prompt_only", "deadline_seconds": 10,
-                   "executable": ["/missing"], "images": [{"data": data}]}
+                   # Windows counts a path as absolute only with a drive.
+                   "executable": [str(Path("/missing").absolute())], "images": [{"data": data}]}
         return request
 
     def raw(self, frame):
