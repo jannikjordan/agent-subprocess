@@ -1708,9 +1708,11 @@ app call each.
 | Codex, persistent `ask` | Passed | Passed | Open |
 
 Claude Code was 2.1.353 (2.1.354 for the macOS app session) and Codex CLI
-0.179.0. On Windows, Codex CLI 0.178.0 sent no usage sample for the turn
-after the interrupt. The SDK reported that turn as unknown, and the row
-stays open. Ephemeral sessions and other approval modes have not run.
+0.179.0. On Windows with Codex CLI 0.178.0, the row failed twice: over SSH
+its shell tool did not run, and in a desktop session the recorder saw no
+usage sample for the turn after the interrupt. The SDK reported that turn
+as unknown, and the row stays open. Ephemeral `user_cli` sessions and other
+approval modes have not run.
 
 [Codex App Server protocol](https://learn.chatgpt.com/docs/app-server)
 [Claude Code stream JSON](https://code.claude.com/docs/en/headless#stream-responses)
