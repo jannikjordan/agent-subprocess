@@ -21,8 +21,12 @@ fn config() -> &'static Config {
 }
 
 fn fence() -> (process::StopHandle, &'static Fence) {
+    fence_for(Duration::from_millis(PATIENCE_MS))
+}
+
+fn fence_for(limit: Duration) -> (process::StopHandle, &'static Fence) {
     let (handle, stop) = process::stop_channel();
-    let fence = Fence::new(stop, Instant::now() + Duration::from_millis(PATIENCE_MS));
+    let fence = Fence::new(stop, Instant::now() + limit);
     (handle, Box::leak(Box::new(fence)))
 }
 
@@ -366,6 +370,7 @@ type Output = Box<dyn AsyncRead + Send + Unpin>;
 
 /// The pipes of a server actor.
 struct App {
+    fence: &'static Fence,
     link: server::Link,
     lines: tokio::io::Lines<BufReader<Output>>,
     out: tokio::io::DuplexStream,
@@ -439,6 +444,7 @@ impl App {
             error.into_failure()
         });
         Self {
+            fence,
             link,
             lines: app_in.lines(),
             out,
@@ -483,7 +489,8 @@ impl App {
         ] {
             app.send(&frame).await;
         }
-        let catalog = (&mut app.link.catalog).await.unwrap().unwrap();
+        let catalog = before_end(fence, &mut app.link.catalog).await;
+        let catalog = catalog.unwrap().unwrap();
         assert_eq!(catalog.tools.len(), 2);
         assert_eq!(app.receive().await["error"]["code"], -32601);
         app
@@ -504,7 +511,8 @@ impl App {
     }
 
     async fn receive(&mut self) -> Value {
-        serde_json::from_str(&self.lines.next_line().await.unwrap().unwrap()).unwrap()
+        let line = before_end(self.fence, self.lines.next_line()).await;
+        serde_json::from_str(&line.unwrap().unwrap()).unwrap()
     }
 
     /// See the start of a frame, then let the actor write until its pipe is full.
@@ -523,6 +531,26 @@ impl App {
 
     fn phases(&self) -> Vec<(String, String)> {
         phases(&self.events)
+    }
+}
+
+/// An ended fence stops every write but keeps the app's stdin open until the
+/// core drops the actor. Nobody does that here, so a test would wait forever.
+async fn before_end<T>(fence: &Fence, wait: impl Future<Output = T>) -> T {
+    tokio::select! {
+        biased;
+        value = wait => value,
+        () = fence.over() => panic!("the fence ended while the test waited for the core"),
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "the fence ended while the test waited for the core")]
+async fn app_tools_relay_rig_fails_when_its_fence_ends() {
+    let (_stop, fence) = fence_for(Duration::from_millis(50));
+    let mut app = App::start(fence, Pipe::Memory);
+    loop {
+        app.receive().await;
     }
 }
 

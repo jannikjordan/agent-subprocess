@@ -1492,6 +1492,96 @@ async fn app_tools_cancel_reaps_a_server_that_ignores_eof_and_its_descendant() {
     assert_eq!(fake.app_methods().last().unwrap(), "tools/call");
 }
 
+/// Once the fence ends, the relay keeps each server's pipes open and waits.
+/// Only the run's own stop and deadline end it then.
+#[tokio::test]
+async fn app_tools_stop_and_deadline_end_a_run_whose_relay_only_waits() {
+    let hold = || json!({"wait_for_file":"never", "timeout_ms":PATIENCE_MS});
+    let used = |id: &str| {
+        json!({"send":{"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":id,"name":"mcp__app__ping","input":{}}]}}})
+    };
+    for (case, expired) in [
+        ("handshake", "failed"),
+        ("blocked call", "timed_out"),
+        ("blocked answer", "timed_out"),
+    ] {
+        for cancel in [true, false] {
+            let fake = Fake::new(released());
+            let mut claude = vec![init(&fake, &[]), used("toolu_1"), used("toolu_2")];
+            let mut app = serving();
+            match case {
+                // The tool list never comes.
+                "handshake" => {
+                    app.truncate(4);
+                    app.push(json!({"touch":"waiting"}));
+                }
+                // The server can still take one line. Another call fills its pipe.
+                "blocked call" => {
+                    let large = |control, tool_use| {
+                        let mut call = call(control, tool_use, "ping");
+                        call["send"]["request"]["message"]["params"]["arguments"] =
+                            json!({"text":"x".repeat(1 << 20)});
+                        call
+                    };
+                    claude.extend([
+                        large("c1", "toolu_1"),
+                        large("c2", "toolu_2"),
+                        // The refusal shows that the core has read both calls.
+                        call("c3", "toolu_3", "ping"),
+                        answer("c3", json!({"id":"c3", "error":{"code":-32602}})),
+                        json!({"touch":"waiting"}),
+                    ]);
+                    app.push(json!({"stop_reading":true}));
+                }
+                // Claude does not read the answer to its call.
+                _ => {
+                    claude.extend([json!({"stop_reading":true}), call("c1", "toolu_1", "ping")]);
+                    app.extend([
+                        json!({"expect":{"method":"tools/call"}, "capture":{"rpc":"/id"}}),
+                        json!({"send":{"jsonrpc":"2.0", "id":{"$var":"rpc"}, "result":{
+                            "content":[{"type":"text","text":"x".repeat(1 << 20)}]}}}),
+                        json!({"touch":"waiting"}),
+                    ]);
+                }
+            }
+            claude.push(hold());
+            app.splice(0..0, [json!({"write_pid":"server.pid"})]);
+            app.push(hold());
+            let mut fake = fake;
+            update(&fake, |scenario| {
+                let script = scenario["session"]["script"].as_array_mut().unwrap();
+                script.extend(claude);
+            });
+            rewrite(&fake, "server.json", |scenario| {
+                scenario["session"]["script"] = app.into();
+            });
+            if !cancel {
+                fake.request["deadline_seconds"] = json!(3.0);
+            }
+            let waiting = fake.directory.join("waiting");
+            let ended = fake.run_with(|stop| async move {
+                while cancel && !waiting.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if cancel {
+                    stop.request(process::StopReason::Cancel);
+                }
+            });
+            // Both processes would hold on for a minute.
+            let limit = Duration::from_millis(PATIENCE_MS / 2);
+            let ended = tokio::time::timeout(limit, ended).await;
+            let (result, _) = ended.unwrap_or_else(|_| panic!("{case} outlived its run"));
+            let expected = if cancel { "cancelled" } else { expired };
+            assert_eq!(result["status"], expected, "{case}: {result}");
+            assert!(!alive(pid(fake.directory.join("server.pid")).await), "{case}");
+            let calls = fake.app_methods();
+            let calls = calls.iter().filter(|method| *method == "tools/call");
+            assert!(calls.count() < 2, "{case}: the second call was not blocked");
+        }
+    }
+}
+
 const KILLED_CORE: &str = "AGENT_SUBPROCESS_TEST_KILLED_CORE";
 
 #[tokio::test]
